@@ -13,7 +13,12 @@
 //     the guest against Chromium's own DevTools endpoint;
 //   - export: a profile made or marked non-exportable (`exportable: false`, a
 //     "sealed profile" to the API) still loads, saves and uploads, but its
-//     state never leaves through a download, whoever asks. The mark is one way.
+//     state never leaves through a download, whoever asks. The mark is one way;
+//   - full profiles (`format: "full"`): the whole Chromium user-data-dir instead
+//     of a storageState, kept as sealed tar.zst versions in object storage
+//     (profileArchive.ts, profileArchiveStore.ts), captured and loaded by
+//     stopping Chromium in the guest (profileArchiveGuest.ts). A sealed full
+//     profile is never downloaded either.
 // browsers/service.ts knows only that a create may carry a step to run before
 // the browser is handed out (prepare).
 //
@@ -23,15 +28,23 @@
 
 import { ulid } from 'ulid';
 import { z } from 'zod';
-import { and, count, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, isNull, or, sql } from 'drizzle-orm';
 import { dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { orgScope } from '../api/_helpers';
 import { decryptWithAad, encryptWithAad } from '../secrets';
-import { deletePath, execInvm, writeFile } from '../invmAgent';
+import { deletePath, execInvm, maxWriteFilePayloadBytes, readFileStream, writeFile } from '../invmAgent';
 import type { AuthCtx } from '../auth';
 import { browserProfiles } from './schema';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { CHROME_FULL_VERSION } from './fingerprint';
+import {
+  ArchiveError, ArchiveInspector, PRUNED, PROFILE_CHROMIUM_NEWER, archiveAad, archiveLimits, decryptStream, encryptStream,
+  newDataKey, openDataKey, prunePatterns, refuseDowngrade, sealDataKey, type ArchiveFacts, type ArchiveVersion,
+} from './profileArchive';
+import { archiveObjectKey, profileArchiveStore, type ProfileArchiveStore } from './profileArchiveStore';
+import { archiveCaptureCmd, archiveLoadCmd } from './profileArchiveGuest';
+import { CDP_PROBE_EXEC_SLACK_MS, cdpProbeCmd, cdpProbeOk } from './image';
 import { BrowserError, getBrowser } from './service';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
@@ -113,10 +126,22 @@ const openState = (row: Row): string =>
 
 // ── store ───────────────────────────────────────────────────────────────────
 
-function view(r: Row) {
+/** A kept version as reads show it: never its object key or its sealed data key. */
+function archiveView(a: ArchiveVersion) {
   return {
-    id: r.id, name: r.name,
+    version: a.version, bytes: a.bytes, unpacked_bytes: a.unpacked_bytes, files: a.files,
+    chromium_version: a.chromium_version, sha256: a.sha256, source: a.source, browser_id: a.browser_id, saved_at: a.saved_at,
+  };
+}
+const currentArchive = (r: Row): ArchiveVersion | null =>
+  r.archiveVersion === null ? null : r.archives.find((a) => a.version === r.archiveVersion) ?? null;
+
+function view(r: Row) {
+  const current = currentArchive(r);
+  return {
+    id: r.id, name: r.name, format: r.format,
     cookie_count: r.cookieCount, origins: r.origins, state_bytes: r.stateBytes,
+    archive: current ? archiveView(current) : null,
     exportable: r.exportable, metadata: metadataView(r.metadata),
     saved_at: r.savedAt?.toISOString() ?? null,
     created_at: r.createdAt.toISOString(), updated_at: r.updatedAt.toISOString(),
@@ -133,23 +158,34 @@ async function load(auth: AuthCtx, id: string): Promise<Row> {
 
 async function store(row: Row, state: StorageState, json: string): Promise<ProfileView> {
   const now = new Date();
+  // A storage state goes into a state profile, or a full one that holds nothing yet (it becomes a state profile).
   const [r] = await dbGlobal.update(browserProfiles).set({
-    stateEnc: encryptWithAad(json, profileAad(row.orgId, row.id)),
+    stateEnc: encryptWithAad(json, profileAad(row.orgId, row.id)), format: 'state',
     stateBytes: Buffer.byteLength(json), cookieCount: state.cookies.length,
     origins: state.origins.map((o) => o.origin), savedAt: now, updatedAt: now,
-  }).where(eq(browserProfiles.id, row.id)).returning();
-  // Deleted between the read and the write.
-  if (!r) throw notFound();
+  }).where(and(eq(browserProfiles.id, row.id), or(eq(browserProfiles.format, 'state'), isNull(browserProfiles.archiveVersion)))).returning();
+  if (!r) throw (await exists(row.id)) ? formatMismatch('full') : notFound();
   return view(r);
 }
 
-export type ProfileCreate = { name: string; exportable?: boolean; metadata?: Metadata };
+const exists = async (id: string) =>
+  (await dbGlobal.select({ id: browserProfiles.id }).from(browserProfiles).where(eq(browserProfiles.id, id)).limit(1)).length > 0;
+
+/** The code a call answers that needs the other kind of profile (format state or full). */
+export const PROFILE_FORMAT_MISMATCH = 'profile_format_mismatch';
+const formatMismatch = (has: 'state' | 'full') => new BrowserError(409, PROFILE_FORMAT_MISMATCH, has === 'full'
+  ? 'this is a full profile (format: full): save it with save-profile format full, and upload or download it as an archive (/archive)'
+  : 'this profile holds a storage state (format: state): create a profile with format full to keep the whole browser profile');
+/** Nothing saved or uploaded yet: either format may still go in. */
+const isEmpty = (r: Row) => r.stateEnc === null && r.archiveVersion === null;
+
+export type ProfileCreate = { name: string; format?: 'state' | 'full'; exportable?: boolean; metadata?: Metadata };
 
 export async function createProfile(auth: AuthCtx, input: ProfileCreate): Promise<ProfileView> {
   const { name } = input;
   try {
     const [r] = await dbGlobal.insert(browserProfiles).values({
-      id: `bpf_${ulid()}`, orgId: auth.orgId, name, createdBy: auth.userId ?? null,
+      id: `bpf_${ulid()}`, orgId: auth.orgId, name, createdBy: auth.userId ?? null, format: input.format ?? 'state',
       exportable: input.exportable ?? true, metadata: input.metadata ?? null,
     }).returning();
     return view(r);
@@ -192,16 +228,21 @@ export async function updateProfile(auth: AuthCtx, id: string, patch: { exportab
   return view(r);
 }
 
-/** Gone for good: the encrypted state with it. Browsers started from it keep what they loaded.
- *  A non-exportable profile is deleted the same way: its owner may always drop it. */
+/** Gone for good: the encrypted state with it, and every archive version's object and sealed key.
+ *  Browsers started from it keep what they loaded. A non-exportable profile is deleted the same
+ *  way: its owner may always drop it. */
 export async function deleteProfile(auth: AuthCtx, id: string): Promise<{ id: string; deleted: true }> {
   const r = await load(auth, id);
+  // The objects first; the row's sealed data keys go with the row, so an object a failed delete
+  // leaves behind can no longer be opened by anyone.
+  for (const a of r.archives) await eraseObject(a);
   await dbGlobal.delete(browserProfiles).where(eq(browserProfiles.id, r.id));
   return { id: r.id, deleted: true };
 }
 
 export async function putProfileState(auth: AuthCtx, id: string, body: unknown): Promise<ProfileView> {
   const row = await load(auth, id);
+  if (row.format === 'full' && !isEmpty(row)) throw formatMismatch('full');
   const { state, json } = normalize(body);
   return store(row, state, json);
 }
@@ -211,6 +252,7 @@ export async function putProfileState(auth: AuthCtx, id: string, body: unknown):
 export async function getProfileState(auth: AuthCtx, id: string): Promise<{ name: string; json: string }> {
   const row = await load(auth, id);
   if (!row.exportable) throw notExportable();
+  if (row.format === 'full') throw formatMismatch('full');
   return { name: row.name, json: openState(row) };
 }
 
@@ -226,9 +268,19 @@ function guestAnswer(r: { ok?: boolean; exit_code?: number; stdout?: string; err
   return { ok: false, error: r.error ? `the browser could not run the step (${r.error})` : `the step exited ${r.exit_code ?? 'without a status'}` };
 }
 
-/** Capture the running browser's cookies and localStorage into the profile. */
-export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string): Promise<ProfileView> {
+export type SaveOptions = {
+  /** 'state' (cookies and localStorage) or 'full' (the whole profile directory); the profile's own when left out. */
+  format?: 'state' | 'full';
+  /** Full only: keep the Cache API storage of service workers, dropped by default. */
+  serviceWorkerCache?: boolean;
+};
+
+/** Capture the running browser into the profile: its cookies and localStorage, or (format full)
+ *  its whole profile directory, which restarts its Chromium. */
+export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string, opts: SaveOptions = {}): Promise<ProfileView & { chromium_restarted?: boolean }> {
   const row = await load(auth, profileId);
+  if ((opts.format ?? row.format) === 'full') return saveFullProfile(auth, row, browserId, opts);
+  if (row.format === 'full' && !isEmpty(row)) throw formatMismatch('full');
   const b = await getBrowser(auth, browserId);
   if (b.status !== 'running' || !b.sandbox_id) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);
@@ -252,6 +304,7 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
  */
 export async function profileLoader(auth: AuthCtx, profileId: string): Promise<((sandboxId: string) => Promise<void>) | undefined> {
   const row = await load(auth, profileId);
+  if (row.format === 'full') return fullLoader(row);
   if (!row.stateEnc) return undefined;
   const json = openState(row);
   return async (sandboxId) => {
@@ -270,4 +323,317 @@ export async function profileLoader(auth: AuthCtx, profileId: string): Promise<(
       throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
     }
   };
+}
+
+// ── full profiles: the whole profile directory ──────────────────────────────
+
+/** The browser user and Chromium's own DevTools port in the guest (image.ts AS_BROWSER, CHROMIUM_CDP_PORT). */
+const BROWSER_USER = 'kernel';
+const CHROMIUM_DEVTOOLS_PORT = 9222;
+/** Root's, on the root disk: where an archive waits between the guest and the control plane. */
+const STAGE_DIR = '/var/lib/pt-profile-stage';
+/** Close, tar and compress a profile of up to the size limit; and unpack one. */
+const CAPTURE_TIMEOUT_MS = 120_000;
+const LOAD_TIMEOUT_MS = 120_000;
+/** How long Chromium has to answer again after a capture or a load restarted it. */
+const CHROMIUM_BACK_MS = 60_000;
+/** A guest file is read in windows of this size (a single read returns at most 256 MiB). */
+const READ_WINDOW_BYTES = 64 * 1024 * 1024;
+/** The archive goes into the guest in parts this size, under the host proxy's per-write cap. */
+const partBytes = () => Math.max(1024 * 1024, Math.min(8 * 1024 * 1024, maxWriteFilePayloadBytes()));
+
+export const PROFILE_STORAGE_UNAVAILABLE = 'profile_storage_unavailable';
+const storageUnavailable = () => new BrowserError(503, PROFILE_STORAGE_UNAVAILABLE,
+  'full profiles need object storage, which this installation cannot reach right now; storage-state profiles still work');
+const asBrowserError = (e: unknown) => (e instanceof ArchiveError ? new BrowserError(e.status, e.code, e.message) : e);
+
+function storeFor(a?: ArchiveVersion): ProfileArchiveStore {
+  const s = profileArchiveStore(a?.bucket);
+  if (!s) throw storageUnavailable();
+  return s;
+}
+
+/** Best effort: an object left behind is unreadable once its row's sealed key is gone. */
+async function eraseObject(a: ArchiveVersion): Promise<void> {
+  const s = profileArchiveStore(a.bucket);
+  if (!s) { console.warn(`[browsers] profile archive ${a.bucket}/${a.key}: no credentials for that bucket here; its key is erased, the object stays`); return; }
+  await s.delete(a.key).catch((e) => console.warn(`[browsers] profile archive ${a.bucket}/${a.key}: delete failed (${(e as Error).message}); its key is erased`));
+}
+
+/** The next version number, which no other save of this profile is given. Refuses a state
+ *  profile that holds a state; an empty one becomes full when the version is recorded. */
+async function nextVersion(row: Row): Promise<number> {
+  const [r] = await dbGlobal.update(browserProfiles)
+    .set({ archiveSeq: sql`${browserProfiles.archiveSeq} + 1` })
+    .where(and(eq(browserProfiles.id, row.id),
+      or(eq(browserProfiles.format, 'full'), and(isNull(browserProfiles.stateEnc), isNull(browserProfiles.archiveVersion)))))
+    .returning({ seq: browserProfiles.archiveSeq });
+  if (r) return r.seq;
+  throw (await exists(row.id)) ? formatMismatch('state') : notFound();
+}
+
+/**
+ * Streams a tar.zst through the checks (profileArchive.ts ArchiveInspector) and the seal into a
+ * new object, then records it as the profile's current version and keeps the newest
+ * `versionsKept` (the current one always). Nothing unchecked is ever recorded: a refused archive's
+ * object is deleted, and the row only ever names an object whose every byte passed. Two saves at
+ * once each get their own version; the one that finishes last is current (last write wins, the
+ * other stays a version to roll back to).
+ */
+/** The bytes stopped coming (an upload cut off or over the request cap, a guest read that failed): not the archive's fault. */
+export class ArchiveSourceError extends Error {
+  override name = 'ArchiveSourceError';
+  constructor(readonly reason: unknown) { super((reason as Error)?.message ?? String(reason)); }
+}
+
+async function ingest(row: Row, source: ReadableStream<Uint8Array>, how: { source: 'capture' | 'upload'; browserId: string | null; savedBy: string | null }): Promise<Row> {
+  const store = storeFor();
+  const limits = archiveLimits();
+  const version = await nextVersion(row);
+  const aad = archiveAad(row.orgId, row.id, version);
+  const key = store.keyFor(archiveObjectKey(row.orgId, row.id, version));
+  const dataKey = newDataKey();
+  const inspector = new ArchiveInspector(limits);
+  const reader = source.getReader();
+  let facts: ArchiveFacts | null = null;
+  let refused: unknown = null;
+  const checked = new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      try {
+        let next: { value?: Uint8Array; done: boolean };
+        try { next = await reader.read(); } catch (e) { throw new ArchiveSourceError(e); }
+        const { value, done } = next;
+        if (done || !value) { facts = await inspector.end(); ctl.close(); return; }
+        await inspector.write(value);
+        ctl.enqueue(value);
+      } catch (e) {
+        refused = e;
+        inspector.abort();
+        reader.cancel(e).catch(() => {});
+        ctl.error(e);
+      }
+    },
+    cancel(reason) { inspector.abort(); reader.cancel(reason).catch(() => {}); },
+  });
+  try {
+    await store.put(key, checked.pipeThrough(encryptStream(dataKey, aad)));
+  } catch (e) {
+    await store.delete(key).catch(() => {});
+    throw asBrowserError(refused ?? e);
+  }
+  const f = facts as ArchiveFacts | null;
+  if (!f) { await store.delete(key).catch(() => {}); throw asBrowserError(refused ?? new Error('the archive did not end')); }
+
+  const entry: ArchiveVersion = {
+    version, bucket: store.bucket, key, ...sealDataKey(dataKey, aad),
+    bytes: f.archiveBytes, unpacked_bytes: f.unpackedBytes, files: f.files, chromium_version: f.chromiumVersion, sha256: f.sha256,
+    source: how.source, browser_id: how.browserId, saved_at: new Date().toISOString(), saved_by: how.savedBy,
+  };
+  const committed = await dbGlobal.transaction(async (tx) => {
+    const [cur] = await tx.select().from(browserProfiles).where(eq(browserProfiles.id, row.id)).for('update');
+    if (!cur) return null;
+    // A storage state went in while this archive streamed: the profile is a state profile now.
+    if (cur.format !== 'full' && !isEmpty(cur)) return 'mismatch' as const;
+    const all = [...cur.archives.filter((a) => a.version !== version), entry].sort((a, b) => a.version - b.version);
+    const keep = new Set([...all.slice(-limits.versionsKept).map((a) => a.version), version]);
+    const now = new Date();
+    const [r] = await tx.update(browserProfiles).set({
+      archives: all.filter((a) => keep.has(a.version)), archiveVersion: version, format: 'full', savedAt: now, updatedAt: now,
+    }).where(eq(browserProfiles.id, row.id)).returning();
+    return { row: r, dropped: all.filter((a) => !keep.has(a.version)) };
+  });
+  // Deleted, or given a storage state, while it was being saved: nothing names the new object.
+  if (!committed || committed === 'mismatch') { await store.delete(key).catch(() => {}); throw committed ? formatMismatch('state') : notFound(); }
+  for (const a of committed.dropped) await eraseObject(a);
+  return committed.row;
+}
+
+/** A guest file as one stream, read in windows (one read returns at most 256 MiB). */
+function guestFile(sandboxId: string, path: string, size: number): ReadableStream<Uint8Array> {
+  let offset = 0;
+  let body: { read(): Promise<{ value?: Uint8Array; done: boolean }>; cancel(reason?: unknown): Promise<void> } | null = null;
+  return new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      for (;;) {
+        if (!body) {
+          if (offset >= size) { ctl.close(); return; }
+          const length = Math.min(READ_WINDOW_BYTES, size - offset);
+          const r = await readFileStream(sandboxId, path, 60_000, undefined, size > READ_WINDOW_BYTES ? { offset, length } : undefined);
+          if (r.returned !== length) throw new Error(`the guest returned ${r.returned} bytes of ${length}`);
+          body = r.body.getReader();
+          offset += length;
+        }
+        const { value, done } = await body.read();
+        if (done || !value) { body = null; continue; }
+        ctl.enqueue(value);
+        return;
+      }
+    },
+    cancel(reason) { body?.cancel(reason).catch(() => {}); },
+  });
+}
+
+/** Chromium answers through the CDP proxy again (after a capture or a load restarted it). */
+async function chromiumBack(sandboxId: string, ms = CHROMIUM_BACK_MS): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const waitS = Math.max(1, Math.min(15, Math.ceil((end - Date.now()) / 1000)));
+    try { if (cdpProbeOk(await execInvm(sandboxId, cdpProbeCmd(waitS), waitS * 1000 + CDP_PROBE_EXEC_SLACK_MS))) return true; }
+    catch { await Bun.sleep(250); }
+  }
+  return false;
+}
+
+/**
+ * Save a running browser's whole profile directory as a new version. Chromium is closed
+ * gracefully so its stores are flushed and consistent, copied, and started again: open tabs close
+ * and CDP connections drop, which the answer says (`chromium_restarted`).
+ */
+async function saveFullProfile(auth: AuthCtx, row: Row, browserId: string, opts: SaveOptions): Promise<ProfileView & { chromium_restarted: boolean }> {
+  if (row.format === 'state' && !isEmpty(row)) throw formatMismatch('state');
+  storeFor();
+  const b = await getBrowser(auth, browserId);
+  if (b.status !== 'running' || !b.sandbox_id) {
+    throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);
+  }
+  const sid = b.sandbox_id;
+  const limits = archiveLimits();
+  const out = `${STAGE_DIR}/save-${ulid()}.tar.zst`;
+  let answer: ReturnType<typeof guestAnswer>;
+  let reached = true;
+  try {
+    answer = guestAnswer(await execInvm(sid, archiveCaptureCmd({
+      dir: PROFILE_DIR, out, port: CHROMIUM_DEVTOOLS_PORT, user: BROWSER_USER, exclude: prunePatterns(!!opts.serviceWorkerCache),
+      maxBytes: limits.maxArchiveBytes, maxUnpacked: limits.maxUnpackedBytes,
+    }), CAPTURE_TIMEOUT_MS));
+  } catch (e) {
+    answer = { ok: false, error: (e as Error).message };
+    reached = false;
+  }
+  try {
+    if (!answer.ok) {
+      if (answer.code === 'payload_too_large') throw new BrowserError(413, 'payload_too_large', String(answer.error));
+      throw new BrowserError(502, 'browser_profile_save_failed', `the browser's profile could not be copied: ${answer.error}`);
+    }
+    const size = Number(answer.bytes);
+    if (!Number.isSafeInteger(size) || size <= 0) throw new BrowserError(502, 'browser_profile_save_failed', 'the browser did not say how large its profile archive is');
+    let saved: Row;
+    try { saved = await ingest(row, guestFile(sid, out, size), { source: 'capture', browserId: b.id, savedBy: auth.userId ?? null }); }
+    catch (e) {
+      if (e instanceof BrowserError) throw e;
+      throw new BrowserError(502, 'browser_profile_save_failed', `the browser's profile could not be stored: ${(e as Error).message}`);
+    }
+    return { ...view(saved), chromium_restarted: true };
+  } finally {
+    await deletePath(sid, out).catch(() => {});
+    // The copy restarted Chromium: hand the browser back answering, as a create does.
+    if (reached) await chromiumBack(sid);
+  }
+}
+
+/** Puts the decrypted archive into the guest as parts under `stage`; returns how many. */
+async function stageArchive(sandboxId: string, stage: string, plain: ReadableStream<Uint8Array>): Promise<number> {
+  const max = partBytes();
+  let n = 0;
+  let held: Uint8Array[] = [];
+  let len = 0;
+  const flush = async (upTo: number) => {
+    const all = Buffer.concat(held, len);
+    await writeFile(sandboxId, `${stage}/part-${String(n++).padStart(5, '0')}`, all.subarray(0, upTo), 0o600, 60_000);
+    held = upTo < len ? [all.subarray(upTo)] : [];
+    len -= upTo;
+  };
+  for await (const chunk of plain as unknown as AsyncIterable<Uint8Array>) {
+    held.push(chunk);
+    len += chunk.byteLength;
+    while (len >= max) await flush(max);
+  }
+  if (len || n === 0) await flush(len);
+  return n;
+}
+
+/**
+ * For a create with a full profile: the current version's checks now (404 and 409 before any
+ * sandbox exists: a profile a newer Chromium wrote never loads into this one), and the step that
+ * loads it once Chromium answers. The archive is decrypted on the way into the guest, unpacked
+ * as the browser user beside the profile directory, and swapped in while Chromium is stopped.
+ */
+function fullLoader(row: Row): ((sandboxId: string) => Promise<void>) | undefined {
+  const current = currentArchive(row);
+  if (!current) return undefined;
+  const store = storeFor(current);
+  try { refuseDowngrade(current.chromium_version, CHROME_FULL_VERSION); } catch (e) { throw asBrowserError(e); }
+  const aad = archiveAad(row.orgId, row.id, current.version);
+  const dataKey = openDataKey(current.dek, aad);
+  return async (sandboxId) => {
+    const stage = `${STAGE_DIR}/load-${ulid()}`;
+    let answer: ReturnType<typeof guestAnswer>;
+    try {
+      const made = await execInvm(sandboxId, ['mkdir', '-p', '-m', '700', stage], 30_000);
+      if ((made?.exit_code ?? 1) !== 0) throw new Error('the staging directory could not be made');
+      const parts = await stageArchive(sandboxId, stage, (await store.get(current.key)).pipeThrough(decryptStream(dataKey, aad)));
+      answer = guestAnswer(await execInvm(sandboxId, archiveLoadCmd({
+        dir: PROFILE_DIR, stage, parts, user: BROWSER_USER, exclude: [...PRUNED], version: current.chromium_version,
+      }), LOAD_TIMEOUT_MS));
+    } catch (e) {
+      answer = { ok: false, error: (e as Error).message };
+    }
+    if (!answer.ok) {
+      await deletePath(sandboxId, stage, true).catch(() => {});
+      if (answer.code === PROFILE_CHROMIUM_NEWER) throw new BrowserError(409, PROFILE_CHROMIUM_NEWER, String(answer.error));
+      throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
+    }
+    if (!(await chromiumBack(sandboxId))) {
+      throw new BrowserError(502, 'browser_profile_load_failed', 'Chromium did not answer again after the profile was loaded');
+    }
+  };
+}
+
+/** Replace a full profile with an uploaded tar.zst of a Chromium user-data-dir (checked whole first). */
+export async function putProfileArchive(auth: AuthCtx, id: string, body: ReadableStream<Uint8Array>): Promise<ProfileView> {
+  const row = await load(auth, id);
+  if (row.format === 'state' && !isEmpty(row)) throw formatMismatch('state');
+  return view(await ingest(row, body, { source: 'upload', browserId: null, savedBy: auth.userId ?? null }));
+}
+
+/** The current version's tar.zst, decrypted as it streams. A sealed profile is refused before
+ *  its key is opened or its object read, for every caller: an admin key included. */
+export async function getProfileArchive(auth: AuthCtx, id: string): Promise<{ name: string; archive: ReturnType<typeof archiveView>; stream: ReadableStream<Uint8Array> }> {
+  const row = await load(auth, id);
+  if (!row.exportable) throw notExportable();
+  if (row.format !== 'full') throw formatMismatch('state');
+  const current = currentArchive(row);
+  if (!current) throw new BrowserError(404, 'not_found', 'this profile has no archive yet: save a browser into it or upload one');
+  const store = storeFor(current);
+  const aad = archiveAad(row.orgId, row.id, current.version);
+  const dataKey = openDataKey(current.dek, aad);
+  return { name: row.name, archive: archiveView(current), stream: (await store.get(current.key)).pipeThrough(decryptStream(dataKey, aad)) };
+}
+
+/** The versions a full profile keeps, newest first, and which one loads. */
+export async function listProfileVersions(auth: AuthCtx, id: string) {
+  const row = await load(auth, id);
+  return {
+    id: row.id, format: row.format, current: row.archiveVersion,
+    versions: [...row.archives].sort((a, b) => b.version - a.version).map(archiveView),
+  };
+}
+
+/** Make a kept version the one browsers load. A later save becomes current again. */
+export async function rollbackProfile(auth: AuthCtx, id: string, version: number): Promise<ProfileView> {
+  const row = await load(auth, id);
+  const r = await dbGlobal.transaction(async (tx) => {
+    const [cur] = await tx.select().from(browserProfiles).where(eq(browserProfiles.id, row.id)).for('update');
+    if (!cur) throw notFound();
+    if (!cur.archives.some((a) => a.version === version)) {
+      const kept = cur.archives.map((a) => a.version).sort((a, b) => a - b);
+      throw new BrowserError(404, 'not_found', kept.length
+        ? `version ${version} is not kept; this profile keeps ${kept.join(', ')}`
+        : 'this profile has no archive versions');
+    }
+    const [u] = await tx.update(browserProfiles).set({ archiveVersion: version, updatedAt: new Date() })
+      .where(eq(browserProfiles.id, row.id)).returning();
+    return u;
+  });
+  return view(r);
 }

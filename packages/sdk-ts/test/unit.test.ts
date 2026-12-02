@@ -1290,6 +1290,31 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 
+test('full browser profiles: create full, save full, upload and download the archive raw, versions, rollback', async () => {
+  const archive = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3]);
+  const { dn, calls } = client((c) => c.method === 'GET' && c.url.pathname.endsWith('/archive')
+    ? new Response(archive, { status: 200, headers: { 'content-type': 'application/zstd' } })
+    : json(200, { id: 'bpf_1', format: 'full', versions: [], current: null }));
+  await dn.browsers.profiles.create('work', { format: 'full' });
+  await dn.browsers.saveProfile('brw_1', 'bpf_1', { format: 'full', serviceWorkerCache: true });
+  const up = archive.slice();
+  await dn.browsers.profiles.uploadArchive('bpf_1', up);
+  const down = await dn.browsers.profiles.downloadArchive('bpf_1');
+  await dn.browsers.profiles.versions('bpf_1');
+  await dn.browsers.profiles.rollback('bpf_1', 2);
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers/profiles', 'POST /v1/browsers/brw_1/save-profile', 'PUT /v1/browsers/profiles/bpf_1/archive',
+    'GET /v1/browsers/profiles/bpf_1/archive', 'GET /v1/browsers/profiles/bpf_1/versions', 'POST /v1/browsers/profiles/bpf_1/rollback',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'work', format: 'full' });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ profile_id: 'bpf_1', format: 'full', service_worker_cache: true });
+  expect(calls[2].body).toBe(up);
+  expect(calls[2].headers!.get('content-type')).toBe('application/zstd');
+  expect(Array.from(down)).toEqual(Array.from(archive));
+  expect(JSON.parse(calls[5].body as string)).toEqual({ version: 2 });
+  await expect(dn.browsers.profiles.downloadArchive('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
 test('browser metadata and sealed profiles: tags on create, metadata[k]=v filters on list, seal by update', async () => {
   const { dn, calls } = client(() => json(200, { id: 'bpf_1', rows: [], total: 0, has_more: false }));
   await dn.browsers.create({ name: 'x', metadata: { owner: 'u1' } });

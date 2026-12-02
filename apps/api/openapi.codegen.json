@@ -577,7 +577,7 @@
       },
       "BrowserProfile": {
         "type": "object",
-        "description": "A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.",
+        "description": "A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values.",
         "properties": {
           "id": {
             "type": "string",
@@ -585,6 +585,25 @@
           },
           "name": {
             "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "state",
+              "full"
+            ],
+            "description": "state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it."
+          },
+          "archive": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserProfileArchive"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A full profile's current version; null for a state profile or before the first save."
           },
           "cookie_count": {
             "type": "integer"
@@ -631,14 +650,74 @@
         "required": [
           "id",
           "name",
+          "format",
           "cookie_count",
           "origins",
           "state_bytes",
+          "archive",
           "saved_at",
           "created_at",
           "updated_at",
           "exportable",
           "metadata"
+        ]
+      },
+      "BrowserProfileArchive": {
+        "type": "object",
+        "description": "One kept version of a full profile.",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "bytes": {
+            "type": "integer",
+            "description": "The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it."
+          },
+          "unpacked_bytes": {
+            "type": "integer",
+            "description": "The tar stream it decompresses to."
+          },
+          "files": {
+            "type": "integer"
+          },
+          "chromium_version": {
+            "type": "string",
+            "description": "The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer)."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Of the tar.zst."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "capture",
+              "upload"
+            ]
+          },
+          "browser_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The browser a capture came from."
+          },
+          "saved_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "version",
+          "bytes",
+          "unpacked_bytes",
+          "files",
+          "chromium_version",
+          "sha256",
+          "source",
+          "browser_id",
+          "saved_at"
         ]
       },
       "BrowserStorageState": {
@@ -7250,6 +7329,15 @@
                     "maxLength": 64,
                     "description": "Unique in the org."
                   },
+                  "format": {
+                    "type": "string",
+                    "enum": [
+                      "state",
+                      "full"
+                    ],
+                    "default": "state",
+                    "description": "full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload."
+                  },
                   "exportable": {
                     "type": "boolean",
                     "default": true,
@@ -7280,6 +7368,87 @@
         ],
         "responses": {
           "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/profiles/{id}/archive": {
+      "get": {
+        "operationId": "getV1BrowsersProfilesIdArchive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/zstd": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The current version's tar.zst. 403 profile_sealed for a sealed profile, whatever the key."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "put": {
+        "operationId": "putV1BrowsersProfilesIdArchive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/zstd": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "A tar.zst of a Chromium user-data-dir (tar -C <dir> -cf - . | zstd), at most 256 MiB by default and 100 MiB through api.platinum.dev. Regular files and directories only, relative paths, a Last Version file. Checked whole before it is kept."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
             "description": "OK",
             "content": {
               "application/json": {
@@ -7362,6 +7531,73 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/profiles/{id}/versions": {
+      "get": {
+        "operationId": "getV1BrowsersProfilesIdVersions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "format": {
+                      "type": "string",
+                      "enum": [
+                        "state",
+                        "full"
+                      ]
+                    },
+                    "current": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The version a browser loads."
+                    },
+                    "versions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserProfileArchive"
+                      },
+                      "description": "Newest first: the last 3 saves by default, and the current one."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "format",
+                    "current",
+                    "versions"
+                  ]
                 }
               }
             }
@@ -10952,6 +11188,60 @@
         }
       }
     },
+    "/v1/browsers/profiles/{id}/rollback": {
+      "post": {
+        "operationId": "postV1BrowsersProfilesIdRollback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "A kept version (GET /v1/browsers/profiles/{id}/versions)."
+                  }
+                },
+                "required": [
+                  "version"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/{id}/cdp-url": {
       "post": {
         "operationId": "postV1BrowsersIdCdpurl",
@@ -11100,7 +11390,20 @@
                 "properties": {
                   "profile_id": {
                     "type": "string",
-                    "description": "The profile to overwrite with this running browser's cookies and localStorage."
+                    "description": "The profile to save this running browser into: a new version of a full profile, or its storage state replaced."
+                  },
+                  "format": {
+                    "type": "string",
+                    "enum": [
+                      "state",
+                      "full"
+                    ],
+                    "description": "The profile's own format when left out. full closes and restarts the browser's Chromium to copy its profile directory consistently: open tabs close and CDP connections drop."
+                  },
+                  "service_worker_cache": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Full only: keep the Cache API storage of service workers, which is left out by default."
                   }
                 },
                 "required": [
@@ -11121,7 +11424,20 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BrowserProfile"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/BrowserProfile"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "chromium_restarted": {
+                          "type": "boolean",
+                          "description": "true after a full save: Chromium was closed and started again."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }

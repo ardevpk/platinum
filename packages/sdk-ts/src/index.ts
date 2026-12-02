@@ -1099,6 +1099,10 @@ export interface BrowserListOptions {
 }
 
 export interface BrowserProfileCreateOptions {
+  /** `'full'` keeps the whole Chromium profile directory (IndexedDB, service workers, saved
+   *  passwords): fill it with `saveProfile(id, profileId, { format: 'full' })` or `uploadArchive`.
+   *  Default `'state'`: cookies and localStorage. */
+  format?: 'state' | 'full';
   /** `false` makes a sealed profile: it loads into browsers and takes saves and uploads, but
    *  `download` is refused (403 `profile_sealed`) for every key. A sealed profile stays sealed. */
   exportable?: boolean;
@@ -1121,11 +1125,15 @@ const metadataQuery = (m?: Record<string, string>): Record<string, string> =>
     return [`metadata[${k}]`, v];
   }));
 
-/** A saved profile: a browser's cookies and localStorage under a name. Reads
- *  carry counts and origins, never the values. */
+/** A saved profile: a browser's cookies and localStorage (format `state`), or its whole
+ *  Chromium profile directory (format `full`), under a name. Reads carry counts, origins and
+ *  sizes, never the values. */
 export interface BrowserProfile {
   id: string;
   name: string;
+  format: 'state' | 'full';
+  /** A full profile's current version; null for a state profile or before the first save. */
+  archive: BrowserProfileArchive | null;
   cookie_count: number;
   /** Origins whose localStorage the profile holds. */
   origins: string[];
@@ -1139,6 +1147,29 @@ export interface BrowserProfile {
   exportable: boolean;
   /** The profile's tags (`{}` for none). */
   metadata: Record<string, string>;
+}
+
+/** One kept version of a full profile. */
+export interface BrowserProfileArchive {
+  version: number;
+  /** The tar.zst, as `downloadArchive` returns it. */
+  bytes: number;
+  unpacked_bytes: number;
+  files: number;
+  /** The Chromium that wrote it. It never loads into an older one (409 `profile_chromium_newer`). */
+  chromium_version: string;
+  sha256: string;
+  source: 'capture' | 'upload';
+  browser_id: string | null;
+  saved_at: string;
+}
+
+export interface BrowserSaveProfileOptions {
+  /** The profile's own format when left out. `'full'` closes and restarts the browser's Chromium
+   *  to copy its profile directory consistently: open tabs close and CDP connections drop. */
+  format?: 'state' | 'full';
+  /** Full only: keep the Cache API storage of service workers (left out by default). */
+  serviceWorkerCache?: boolean;
 }
 
 /** Playwright's storageState JSON: what `context.storageState()` writes and
@@ -1631,16 +1662,23 @@ export class Platinum {
       if (opts?.rotate !== undefined) body.rotate = opts.rotate;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
     },
-    /** POST /v1/browsers/:id/save-profile — overwrite the profile with this
-     *  running browser's cookies and localStorage. Answers with counts, not values. */
-    saveProfile: async (id: string, profileId: string): Promise<BrowserProfile> =>
-      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
+    /** POST /v1/browsers/:id/save-profile — save this running browser into the profile: its
+     *  cookies and localStorage, or (format `full`) a new version of its whole profile directory,
+     *  which restarts its Chromium (`chromium_restarted: true`). Answers with counts, not values. */
+    saveProfile: async (id: string, profileId: string, opts?: BrowserSaveProfileOptions): Promise<BrowserProfile & { chromium_restarted?: boolean }> => {
+      const body: Record<string, unknown> = { profile_id: profileId };
+      if (opts?.format !== undefined) body.format = opts.format;
+      if (opts?.serviceWorkerCache !== undefined) body.service_worker_cache = opts.serviceWorkerCache;
+      return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, body,
+        { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
+    },
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {
       /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`.
        *  `{ exportable: false }` makes it sealed: never downloaded. */
       create: async (name: string, opts?: BrowserProfileCreateOptions): Promise<BrowserProfile> => {
         const body: Record<string, unknown> = { name };
+        if (opts?.format !== undefined) body.format = opts.format;
         if (opts?.exportable !== undefined) body.exportable = opts.exportable;
         if (opts?.metadata !== undefined) body.metadata = opts.metadata;
         return this.request('POST', '/v1/browsers/profiles', body);
@@ -1650,6 +1688,24 @@ export class Platinum {
         this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
       get: async (id: string): Promise<BrowserProfile> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** PUT /v1/browsers/profiles/:id/archive — a new version of a full profile from a tar.zst of
+       *  a Chromium user-data-dir (`tar -C <dir> -cf - . | zstd`). Checked whole before it is kept. */
+      uploadArchive: async (id: string, archive: Uint8Array | ArrayBuffer | Blob | ReadableStream<Uint8Array>): Promise<BrowserProfile> =>
+        this.request('PUT', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/archive`, undefined,
+          { rawBody: archive, headers: { 'content-type': 'application/zstd' }, timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+      /** GET /v1/browsers/profiles/:id/archive — the current version's tar.zst (a credential).
+       *  A sealed profile refuses it (403 `profile_sealed`). */
+      downloadArchive: async (id: string): Promise<Uint8Array> => {
+        const res = await this.request<Response>('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/archive`, undefined,
+          { rawResponse: true, timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
+        return new Uint8Array(await res.arrayBuffer());
+      },
+      /** GET /v1/browsers/profiles/:id/versions — the kept versions of a full profile, newest first. */
+      versions: async (id: string): Promise<{ id: string; format: 'state' | 'full'; current: number | null; versions: BrowserProfileArchive[] }> =>
+        this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/versions`),
+      /** POST /v1/browsers/profiles/:id/rollback — make a kept version the one browsers load. */
+      rollback: async (id: string, version: number): Promise<BrowserProfile> =>
+        this.request('POST', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/rollback`, { version }),
       /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good) or replace its metadata. */
       update: async (id: string, patch: BrowserProfileUpdate): Promise<BrowserProfile> =>
         this.request('PATCH', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`, patch),

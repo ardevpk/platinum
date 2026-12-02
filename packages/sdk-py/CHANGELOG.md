@@ -11,6 +11,10 @@
 - `browsers.profiles.create(name, exportable=False)` and `browsers.profiles.update(profile_id, exportable=False)` make a
   sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
   `browsers.profiles.update(profile_id, metadata=...)` replaces a profile's metadata. The async client has the same methods.
+- Full browser profiles: `browsers.profiles.create(name, format="full")` and
+  `browsers.save_profile(browser_id, profile_id, format="full")` keep a browser's whole Chromium profile directory as versions
+  (the save restarts its Chromium: `chromium_restarted`). `browsers.profiles.upload_archive`, `download_archive`, `versions` and
+  `rollback`, sync and async. A profile carries `format` and `archive`.
 
 ## 0.8.0
 

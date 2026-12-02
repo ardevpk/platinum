@@ -1370,12 +1370,17 @@ class _Browsers:
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
             json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
 
-    def save_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
-        """Overwrite the profile with this running browser's cookies and
-        localStorage. Answers with counts, not values."""
+    def save_profile(self, browser_id: str, profile_id: str, format: Optional[str] = None,
+                     service_worker_cache: Optional[bool] = None) -> dict[str, Any]:
+        """Save this running browser into the profile: its cookies and localStorage, or
+        (``format="full"``) a new version of its whole profile directory, which restarts its
+        Chromium (``chromium_restarted``: open tabs close, CDP connections drop). The profile's own
+        format when ``format`` is left out. ``service_worker_cache=True`` keeps the Cache API
+        storage of service workers in a full save. Answers with counts, not values."""
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
-            json={"profile_id": profile_id}))
+            json=_compact({"profile_id": profile_id, "format": format, "service_worker_cache": service_worker_cache}),
+            timeout=_browser_wait(self._c)))
 
 
 class _BrowserProfiles:
@@ -1384,12 +1389,13 @@ class _BrowserProfiles:
         self._c = client
 
     def create(self, name: str, exportable: Optional[bool] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+               metadata: Optional[Dict[str, str]] = None, format: Optional[str] = None) -> dict[str, Any]:
         """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
-        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
-        (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
+        ``format="full"`` keeps the whole Chromium profile directory (``upload_archive``,
+        ``save_profile(..., format="full")``). ``exportable=False`` makes it sealed: it loads and
+        saves, and ``download`` is refused (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "exportable": exportable, "metadata": metadata})))
+            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "format": format, "exportable": exportable, "metadata": metadata})))
 
     def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
              metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
@@ -1399,6 +1405,28 @@ class _BrowserProfiles:
 
     def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def upload_archive(self, profile_id: str, archive: bytes) -> dict[str, Any]:
+        """A new version of a full profile from a tar.zst of a Chromium user-data-dir
+        (``tar -C <dir> -cf - . | zstd``). Checked whole before it is kept."""
+        return cast("dict[str, Any]", self._c.request(
+            "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/archive",
+            content=archive, headers={"content-type": "application/zstd"}, timeout=_browser_wait(self._c)))
+
+    def download_archive(self, profile_id: str) -> bytes:
+        """The current version's tar.zst (a credential). A sealed profile refuses it (403 ``profile_sealed``)."""
+        return cast(bytes, self._c.request(
+            "GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/archive",
+            raw=True, timeout=_browser_wait(self._c)))
+
+    def versions(self, profile_id: str) -> dict[str, Any]:
+        """The kept versions of a full profile, newest first: ``{id, format, current, versions}``."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/versions"))
+
+    def rollback(self, profile_id: str, version: int) -> dict[str, Any]:
+        """Make a kept version the one browsers load."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/rollback", json={"version": version}))
 
     def update(self, profile_id: str, exportable: Optional[bool] = None,
                metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:

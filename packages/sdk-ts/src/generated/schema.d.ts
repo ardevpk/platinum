@@ -356,6 +356,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdArchive"];
+        put: operations["putV1BrowsersProfilesIdArchive"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles/{id}/state": {
         parameters: {
             query?: never;
@@ -365,6 +381,22 @@ export interface paths {
         };
         get: operations["getV1BrowsersProfilesIdState"];
         put: operations["putV1BrowsersProfilesIdState"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdVersions"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -994,6 +1026,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patchV1SandboxesIdEnv"];
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersProfilesIdRollback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/browsers/{id}/cdp-url": {
@@ -1754,11 +1802,18 @@ export interface components {
             cdp_url: string;
             cdp_url_expires_at: string;
         };
-        /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
+        /** @description A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values. */
         BrowserProfile: {
             /** @description bpf_<ulid> */
             id: string;
             name: string;
+            /**
+             * @description state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.
+             * @enum {string}
+             */
+            format: "state" | "full";
+            /** @description A full profile's current version; null for a state profile or before the first save. */
+            archive: components["schemas"]["BrowserProfileArchive"] | null;
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
             origins: string[];
@@ -1774,6 +1829,25 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+        };
+        /** @description One kept version of a full profile. */
+        BrowserProfileArchive: {
+            version: number;
+            /** @description The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it. */
+            bytes: number;
+            /** @description The tar stream it decompresses to. */
+            unpacked_bytes: number;
+            files: number;
+            /** @description The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer). */
+            chromium_version: string;
+            /** @description Of the tar.zst. */
+            sha256: string;
+            /** @enum {string} */
+            source: "capture" | "upload";
+            /** @description The browser a capture came from. */
+            browser_id: string | null;
+            /** Format: date-time */
+            saved_at: string;
         };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
@@ -4652,6 +4726,12 @@ export interface operations {
                     /** @description Unique in the org. */
                     name: string;
                     /**
+                     * @description full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload.
+                     * @default state
+                     * @enum {string}
+                     */
+                    format?: "state" | "full";
+                    /**
                      * @description false makes a sealed profile: it loads and saves, and its state is never downloaded.
                      * @default true
                      */
@@ -4666,6 +4746,68 @@ export interface operations {
         responses: {
             /** @description OK */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdArchive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zstd": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1BrowsersProfilesIdArchive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/zstd": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4733,6 +4875,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {string} */
+                        format: "state" | "full";
+                        /** @description The version a browser loads. */
+                        current: number | null;
+                        /** @description Newest first: the last 3 saves by default, and the current one. */
+                        versions: components["schemas"]["BrowserProfileArchive"][];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -6778,6 +6957,42 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersProfilesIdRollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description A kept version (GET /v1/browsers/profiles/{id}/versions). */
+                    version: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersIdCdpurl: {
         parameters: {
             query?: never;
@@ -6889,8 +7104,18 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description The profile to overwrite with this running browser's cookies and localStorage. */
+                    /** @description The profile to save this running browser into: a new version of a full profile, or its storage state replaced. */
                     profile_id: string;
+                    /**
+                     * @description The profile's own format when left out. full closes and restarts the browser's Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.
+                     * @enum {string}
+                     */
+                    format?: "state" | "full";
+                    /**
+                     * @description Full only: keep the Cache API storage of service workers, which is left out by default.
+                     * @default false
+                     */
+                    service_worker_cache?: boolean;
                 };
             };
         };
@@ -6901,7 +7126,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["BrowserProfile"];
+                    "application/json": components["schemas"]["BrowserProfile"] & {
+                        /** @description true after a full save: Chromium was closed and started again. */
+                        chromium_restarted?: boolean;
+                    };
                 };
             };
             /** @description Unauthorized */

@@ -189,6 +189,9 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
 | `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manage saved profiles. `--sealed` makes a profile that no key can download. |
 | `pt browser profile seal <id>` | Seal a saved profile. Browsers still load it and save to it, and no key can download it again. Permanent. |
+| `pt browser profile create <name> --full` / `pt browser save-profile <id> <profile-id> --full [--service-worker-cache]` | Make a [full profile](browsers.md#full-profiles), and save a browser's whole profile directory into it as a new version. A full save restarts the browser's Chromium: open tabs close. |
+| `pt browser profile upload <id> <file.tar.zst> --archive` / `download <id> [file] --archive` | Add a version to a full profile from a tar.zst of a Chromium user-data-dir / write the current version's tar.zst (mode 0600). |
+| `pt browser profile versions <id>` / `rollback <id> <version>` | List the versions a full profile keeps / make a kept one current. |
 | `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |
 | `pt browser profile download <id> [file]` | Write the profile's `storageState` JSON to a file (mode 0600), or stdout. It holds live session cookies, so treat it as a credential. |
 

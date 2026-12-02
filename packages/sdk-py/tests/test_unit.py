@@ -2558,6 +2558,51 @@ def test_browser_profiles_routes_and_bodies():
     assert len(seen) == 8
 
 
+def test_full_browser_profiles_sync_and_async():
+    archive = bytes([0x28, 0xB5, 0x2F, 0xFD, 1, 2, 3])
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.headers.get("content-type"), req.content))
+        if req.method == "GET" and req.url.path.endswith("/archive"):
+            return httpx.Response(200, content=archive, headers={"content-type": "application/zstd"})
+        return httpx.Response(200, json={"id": "bpf_1", "format": "full", "current": None, "versions": []})
+
+    def check(down):
+        assert [(m, p) for m, p, *_ in seen] == [
+            ("POST", "/v1/browsers/profiles"), ("POST", "/v1/browsers/brw_1/save-profile"),
+            ("PUT", "/v1/browsers/profiles/bpf_1/archive"), ("GET", "/v1/browsers/profiles/bpf_1/archive"),
+            ("GET", "/v1/browsers/profiles/bpf_1/versions"), ("POST", "/v1/browsers/profiles/bpf_1/rollback"),
+        ]
+        assert json.loads(seen[0][3]) == {"name": "work", "format": "full"}
+        assert json.loads(seen[1][3]) == {"profile_id": "bpf_1", "format": "full", "service_worker_cache": True}
+        assert seen[2][2] == "application/zstd" and seen[2][3] == archive
+        assert down == archive
+        assert json.loads(seen[5][3]) == {"version": 2}
+
+    dn = make_client(handler)
+    dn.browsers.profiles.create("work", format="full")
+    dn.browsers.save_profile("brw_1", "bpf_1", format="full", service_worker_cache=True)
+    dn.browsers.profiles.upload_archive("bpf_1", archive)
+    down = dn.browsers.profiles.download_archive("bpf_1")
+    dn.browsers.profiles.versions("bpf_1")
+    dn.browsers.profiles.rollback("bpf_1", 2)
+    check(down)
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.profiles.create("work", format="full")
+            await adn.browsers.save_profile("brw_1", "bpf_1", format="full", service_worker_cache=True)
+            await adn.browsers.profiles.upload_archive("bpf_1", archive)
+            d = await adn.browsers.profiles.download_archive("bpf_1")
+            await adn.browsers.profiles.versions("bpf_1")
+            await adn.browsers.profiles.rollback("bpf_1", 2)
+            return d
+
+    check(run(go()))
+
+
 def test_browser_create_sends_proxy():
     seen = []
 

@@ -267,6 +267,8 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 | `saveProfile(id, profileId)` | Overwrite a saved profile with this running browser's cookies and localStorage |
 | `profiles.create(name, { exportable?, metadata? })` / `profiles.list({ limit?, offset?, metadata? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values. `exportable: false` makes a [sealed profile](../browsers.md#sealed-profiles) |
 | `profiles.update(id, { exportable?, metadata? })` | Seal a profile (`exportable: false`, permanent) or replace its metadata |
+| `saveProfile(id, profileId, { format: 'full', serviceWorkerCache? })` / `profiles.create(name, { format: 'full' })` | A [full profile](../browsers.md#full-profiles): the whole Chromium profile directory, saved as versions. A full save restarts the browser's Chromium |
+| `profiles.uploadArchive(id, bytes)` / `profiles.downloadArchive(id)` / `profiles.versions(id)` / `profiles.rollback(id, version)` | A full profile's tar.zst in and out, its kept versions, and rollback |
 | `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |
 
 ## Templates

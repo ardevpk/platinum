@@ -407,6 +407,115 @@ Reads show a sealed profile with `exportable: false`.
 
 Sealing stops downloads through the API. Code that drives a browser started from the profile can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
 
+### Full profiles
+
+A storage-state profile keeps cookies and `localStorage`. Many web apps also keep their login in IndexedDB or a service worker. A full profile keeps Chromium's whole profile directory instead.
+
+| A full profile holds | A full profile does not hold |
+|---|---|
+| Cookies with an expiry, including `httpOnly` cookies | Session cookies, which Chromium keeps only in memory |
+| `localStorage`, IndexedDB, and service worker registrations | Caches, GPU and shader caches, and crash reports |
+| Saved passwords and autofill data | The service worker Cache API storage, unless you keep it |
+| Preferences, site permissions, HSTS state, and history | Open tabs |
+
+Create a profile with `format: "full"`, then save a running browser into it.
+
+```ts
+const profile = await client.browsers.profiles.create("work", { format: "full" });
+// ... sign in through the browser's CDP URL ...
+const saved = await client.browsers.saveProfile(browser.id, profile.id, { format: "full" });
+console.log(saved.archive?.version, saved.chromium_restarted);
+```
+```python
+profile = client.browsers.profiles.create("work", format="full")
+# ... sign in through the browser's CDP URL ...
+saved = client.browsers.save_profile(browser["id"], profile["id"], format="full")
+print(saved["archive"]["version"], saved["chromium_restarted"])
+```
+```bash
+pt browser profile create work --full
+pt browser save-profile brw_01... bpf_01... --full
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "work", "format": "full"}'
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'", "format": "full"}'
+```
+
+A full save copies the directory while Chromium is stopped. Chromium closes cleanly first, so its databases are consistent. It then starts again on the same profile, usually within a second or two. Open tabs close and CDP connections drop. The response says so with `chromium_restarted: true`. Reconnect with the same CDP URL.
+
+Pass `service_worker_cache: true` (`--service-worker-cache`) to keep the service worker Cache API storage too. An empty profile of either format takes the format of its first save or upload.
+
+Start a browser from a full profile with `profile_id`, as with any profile. The directory is unpacked into the new browser before `create` returns. A profile written by a newer Chromium never loads into an older one. That create fails with `409 profile_chromium_newer` before any browser is made.
+
+Reads of a full profile show `format: "full"` and its current version in `archive`. `cookie_count`, `origins`, and `state_bytes` are `0`.
+
+#### Versions and rollback
+
+Each full save or upload adds a version. A profile keeps its last 3 versions. Roll back to any kept version.
+
+```ts
+const { current, versions } = await client.browsers.profiles.versions(profile.id);
+await client.browsers.profiles.rollback(profile.id, versions[1].version);
+```
+```python
+v = client.browsers.profiles.versions(profile["id"])
+client.browsers.profiles.rollback(profile["id"], v["versions"][1]["version"])
+```
+```bash
+pt browser profile versions bpf_01...
+pt browser profile rollback bpf_01... 2
+```
+```curl
+curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/versions" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/rollback" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"version": 2}'
+```
+
+Two browsers can save into one profile at the same time. Each save becomes its own version, and the last to finish is current. Nothing merges them. Save from one browser per profile at a time.
+
+#### Upload or download a full profile
+
+A full profile's archive is a tar of a Chromium user-data-dir, compressed with zstd.
+
+```ts
+import { readFile, writeFile } from "node:fs/promises";
+
+await client.browsers.profiles.uploadArchive(profile.id, await readFile("profile.tar.zst"));
+await writeFile("copy.tar.zst", await client.browsers.profiles.downloadArchive(profile.id), { mode: 0o600 });
+```
+```python
+with open("profile.tar.zst", "rb") as f:
+    client.browsers.profiles.upload_archive(profile["id"], f.read())
+data = client.browsers.profiles.download_archive(profile["id"])
+```
+```bash
+pt browser profile upload bpf_01... profile.tar.zst --archive
+pt browser profile download bpf_01... copy.tar.zst --archive
+```
+```curl
+curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/archive" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/zstd" --data-binary @profile.tar.zst
+curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/archive" -H "Authorization: Bearer $PT_TOKEN" -o copy.tar.zst
+```
+
+To archive a local Chromium or Playwright profile, close the browser first. Then archive the directory's contents, not the directory itself.
+
+```bash
+tar -C ~/playwright-profile -cf - . | zstd -o profile.tar.zst
+```
+
+With Playwright, the directory is the `userDataDir` you pass to `launchPersistentContext`. Chromium must have run on it once, so it holds a `Last Version` file.
+
+Every archive is checked before it is kept. It may hold only regular files and directories, under relative paths. Links, device files, and paths outside the directory fail with `400 archive_invalid`. An archive is at most 256 MiB, and 1 GiB unpacked. An upload through `api.platinum.dev` carries at most 100 MiB. Save a larger profile from a browser instead.
+
+Cookies and passwords travel only in a profile from Linux Chromium with `--password-store=basic`. Playwright uses that store on Linux by default. Desktop Chrome on macOS keeps its key in the Keychain. On Windows, the key is bound to the machine. Such a profile loads, but its cookies and saved passwords cannot be read. Sign in inside a Platinum browser instead, then save it.
+
+Downloading an archive needs `browsers:write`. No key can download a sealed full profile, an admin key included.
+
+Full profiles are encrypted before they are stored. Each version has its own key, sealed with Platinum's key. Deleting a profile deletes its archives and their keys. Full profiles are stored in one place, and browsers in every region load them.
+
 ## Tag browsers and profiles
 
 Tag a browser or a profile with `metadata` to tie it to your own records. A platform that runs all its users under one organization can tag each row with the user's id. Then it lists one user's browsers and profiles with a filter.
@@ -587,8 +696,12 @@ Errors use the standard `{ error, code }` shape.
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
+| `profile_format_mismatch` | 409 | The call needs the other format. A state profile has no archive, and a full profile has no state. |
+| `profile_chromium_newer` | 409 | A newer Chromium wrote the full profile than the browser runs. It never loads into an older one. |
+| `archive_invalid` | 400 | The archive is not a usable profile archive. The message says why. |
+| `profile_storage_unavailable` | 503 | Full profiles need object storage, which cannot be reached. Storage-state profiles still work. |
 | `profile_sealed` | 409 | You cannot make a sealed profile exportable again. |
-| `payload_too_large` | 413 | The profile state is over 4 MiB. |
+| `payload_too_large` | 413 | The profile state is over 4 MiB, or a full profile's archive is over its limit. |
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
@@ -613,6 +726,8 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Idle timeout | 0 (never) to 43200 minutes |
 | Saved profile size | 4 MiB of state JSON |
 | Page size for `list` | 1 to 200, default 50 |
+| Full profile archive | 256 MiB compressed, 1 GiB unpacked, 200,000 files; 100 MiB per upload through `api.platinum.dev` |
+| Full profile versions kept | 3, the current one included |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Metadata filter keys per `list` | 5 |
 

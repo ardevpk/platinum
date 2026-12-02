@@ -75,6 +75,14 @@ export const browserProfiles = pgTable('browser_profiles', {
   exportable: boolean('exportable').notNull().default(true),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // 'state' (the storageState above) or 'full': the whole Chromium user-data-dir, kept as sealed
+  // archives in object storage (browsers/profileArchive.ts). `archives` lists the versions kept,
+  // each with its object and its data key sealed under an AAD naming the org, the profile and the
+  // version; `archive_version` is the one a browser loads; `archive_seq` the last version given out.
+  format: text('format').$type<'state' | 'full'>().notNull().default('state'),
+  archiveSeq: integer('archive_seq').notNull().default(0),
+  archiveVersion: integer('archive_version'),
+  archives: jsonb('archives').$type<import('./profileArchive').ArchiveVersion[]>().notNull().default(sql`'[]'::jsonb`),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

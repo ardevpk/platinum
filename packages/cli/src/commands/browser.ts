@@ -115,6 +115,7 @@ const PROFILE_COLS: Column[] = [
   { key: 'origins', get: (r) => (r.origins?.length ?? 0) },
   { key: 'saved_at', get: (r) => r.saved_at ?? '-' },
   { key: 'sealed', get: (r) => (r.exportable === false ? 'yes' : '-') },
+  { key: 'format', get: (r) => (r.format === 'full' ? `full v${r.archive?.version ?? '-'}` : 'state') },
 ];
 
 const PROFILE_ID = { type: 'positional', required: true, description: 'Profile id (bpf_…)' } as const;
@@ -122,6 +123,12 @@ const PROFILE_ID = { type: 'positional', required: true, description: 'Profile i
 /** What a save or upload stored: counts and origins, never a cookie value. */
 function printStored(ctx: { output: string }, p: any): void {
   if (ctx.output !== 'table') return render(p, ctx.output);
+  if (p.format === 'full') {
+    const a = p.archive ?? {};
+    process.stdout.write(`${p.id}: full profile version ${a.version}, ${a.bytes} bytes (${a.files} files, Chromium ${termSafe(String(a.chromium_version))})\n`);
+    if (p.chromium_restarted) process.stdout.write('Chromium was restarted to copy the profile: its open tabs closed and CDP clients must reconnect.\n');
+    return;
+  }
   const origins = (p.origins ?? []).map(termSafe);
   process.stdout.write(`${p.id}: ${p.cookie_count} cookies, ${origins.length} origins${origins.length ? ' (' + origins.join(', ') + ')' : ''}\n`);
 }
@@ -132,10 +139,12 @@ const profileCreate = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Profile name' },
     sealed: { type: 'boolean', description: 'Never downloadable: it loads into browsers and takes saves, and `download` is refused for every key. Permanent' },
+    full: { type: 'boolean', description: 'A full profile: the whole Chromium profile directory (IndexedDB, service workers, saved passwords), not just cookies + localStorage' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = { name: args.name };
+    if (args.full) body.format = 'full';
     if (args.sealed) body.exportable = false;
     const metadata = metadataPairs(args.metadata);
     if (metadata) body.metadata = metadata;
@@ -170,10 +179,18 @@ const profileRm = defineCommand({
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/browsers/profiles/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
 });
 const profileUpload = defineCommand({
-  meta: { name: 'upload', description: 'Replace a profile with a Playwright storageState JSON file.' },
-  args: { ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: true, description: 'storageState JSON file' } },
+  meta: { name: 'upload', description: 'Replace a profile with a Playwright storageState JSON file, or (--archive) add a version to a full profile from a tar.zst of a Chromium user-data-dir.' },
+  args: {
+    ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: true, description: 'storageState JSON file, or the tar.zst with --archive' },
+    archive: { type: 'boolean', description: 'The file is a tar.zst of a Chromium user-data-dir: tar -C <dir> -cf - . | zstd' },
+  },
   run: handler(async (ctx, args) => {
     const file = String(args.file);
+    if (args.archive) {
+      let bytes: Uint8Array;
+      try { bytes = readFileSync(file); } catch (e) { throw new CliError(`cannot read ${file}: ${(e as Error).message}`); }
+      return printStored(ctx, await ctx.client.put(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}/archive`, bytes));
+    }
     let state: unknown;
     try { state = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { throw new CliError(`cannot read ${file}: ${(e as Error).message}`); }
     if (!state || typeof state !== 'object' || Array.isArray(state)) throw new CliError(`${file} is not a storageState object ({cookies, origins})`);
@@ -181,26 +198,64 @@ const profileUpload = defineCommand({
   }),
 });
 const profileDownload = defineCommand({
-  meta: { name: 'download', description: 'Write a profile\'s storageState JSON (a credential: live session cookies) to a file (mode 0600), or stdout.' },
-  args: { ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: false, description: 'Output file (default: stdout)' } },
+  meta: { name: 'download', description: 'Write a profile\'s storageState JSON, or (--archive) a full profile\'s tar.zst (a credential: live session cookies), to a file (mode 0600), or stdout.' },
+  args: {
+    ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: false, description: 'Output file (default: stdout)' },
+    archive: { type: 'boolean', description: 'Download a full profile\'s current version as a tar.zst' },
+  },
   run: handler(async (ctx, args) => {
-    const text = JSON.stringify(await ctx.client.get(`/v1/browsers/profiles/${args.id}/state`), null, 2) + '\n';
-    if (!args.file) return void process.stdout.write(text);
+    const pid = resourceIdSegment(args.id, 'profile id');
+    const data: Uint8Array = args.archive
+      ? await ctx.client.getBuffer(`/v1/browsers/profiles/${pid}/archive`)
+      : Buffer.from(JSON.stringify(await ctx.client.get(`/v1/browsers/profiles/${pid}/state`), null, 2) + '\n');
+    if (!args.file) return void process.stdout.write(data);
     const fd = openSync(String(args.file), 'w', 0o600);
-    try { fchmodSync(fd, 0o600); writeSync(fd, text); } finally { closeSync(fd); }
+    try { fchmodSync(fd, 0o600); writeSync(fd, data); } finally { closeSync(fd); }
     note(ctx, paint.green('✓') + ` wrote ${args.file} (mode 0600)`);
   }),
 });
+const VERSION_COLS: Column[] = [
+  { key: 'version' }, { key: 'bytes' }, { key: 'files' }, { key: 'chromium', get: (r) => r.chromium_version },
+  { key: 'source' }, { key: 'saved_at' },
+];
+const profileVersions = defineCommand({
+  meta: { name: 'versions', description: 'List the versions a full profile keeps (the current one marked *).' },
+  args: { ...GLOBAL_ARGS, id: PROFILE_ID },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}/versions`);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render(r.versions.map((v: any) => ({ ...v, version: v.version === r.current ? `${v.version} *` : String(v.version) })), ctx.output, VERSION_COLS);
+  }),
+});
+const profileRollback = defineCommand({
+  meta: { name: 'rollback', description: 'Make a kept version of a full profile the one browsers start from.' },
+  args: { ...GLOBAL_ARGS, id: PROFILE_ID, version: { type: 'positional', required: true, description: 'A kept version (see `profile versions`)' } },
+  run: handler(async (ctx, args) => {
+    const version = Number(args.version);
+    if (!Number.isInteger(version) || version < 1) throw new CliError(`version ${args.version}: expected a positive integer`);
+    printStored(ctx, await ctx.client.post(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}/rollback`, { version }));
+  }),
+});
 const profile = defineCommand({
-  meta: { name: 'profile', description: 'Manage saved profiles (cookies + localStorage a browser starts with).' },
-  subCommands: { create: profileCreate, list: profileList, ls: profileList, get: profileGet, seal: profileSeal, rm: profileRm, delete: profileRm, upload: profileUpload, download: profileDownload },
+  meta: { name: 'profile', description: 'Manage saved profiles (cookies + localStorage, or the whole profile directory, a browser starts with).' },
+  subCommands: {
+    create: profileCreate, list: profileList, ls: profileList, get: profileGet, seal: profileSeal, rm: profileRm, delete: profileRm,
+    upload: profileUpload, download: profileDownload, versions: profileVersions, rollback: profileRollback,
+  },
 });
 const saveProfile = defineCommand({
-  meta: { name: 'save-profile', description: 'Save a browser\'s cookies + localStorage into a profile.' },
-  args: { ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID },
+  meta: { name: 'save-profile', description: 'Save a browser\'s cookies + localStorage, or (--full) its whole profile directory, into a profile.' },
+  args: {
+    ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID,
+    full: { type: 'boolean', description: 'Save the whole profile directory as a new version. Restarts the browser\'s Chromium: open tabs close' },
+    'service-worker-cache': { type: 'boolean', description: 'With --full: keep the Cache API storage of service workers' },
+  },
   run: handler(async (ctx, args) => {
     const profileId = resourceIdSegment(args['profile-id'], 'profile id');
-    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/save-profile`, { profile_id: profileId }));
+    const body: Record<string, unknown> = { profile_id: profileId };
+    if (args.full) body.format = 'full';
+    if (args['service-worker-cache']) body.service_worker_cache = true;
+    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/save-profile`, body));
   }),
 });
 

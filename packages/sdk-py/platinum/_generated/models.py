@@ -192,20 +192,32 @@ class BrowserCdpUrl(BaseModel):
     expires_at: str
 
 
-class BrowserProfile(BaseModel):
+class Format(Enum):
     """
-    A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
+    state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.
     """
-    id: str = Field(..., description='bpf_<ulid>')
-    name: str
-    cookie_count: int
-    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
-    state_bytes: int = Field(..., description='Size of the stored state JSON.')
-    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
-    created_at: str
-    updated_at: str
-    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
-    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
+    state = 'state'
+    full = 'full'
+
+
+class Source(Enum):
+    capture = 'capture'
+    upload = 'upload'
+
+
+class BrowserProfileArchive(BaseModel):
+    """
+    One kept version of a full profile.
+    """
+    version: conint(ge=1)
+    bytes: int = Field(..., description='The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it.')
+    unpacked_bytes: int = Field(..., description='The tar stream it decompresses to.')
+    files: int
+    chromium_version: str = Field(..., description='The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer).')
+    sha256: str = Field(..., description='Of the tar.zst.')
+    source: Source
+    browser_id: str | None = Field(..., description='The browser a capture came from.')
+    saved_at: AwareDatetime
 
 
 class SameSite(Enum):
@@ -1474,6 +1486,24 @@ class Browser(BaseModel):
 class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
+
+
+class BrowserProfile(BaseModel):
+    """
+    A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values.
+    """
+    id: str = Field(..., description='bpf_<ulid>')
+    name: str
+    format: Format = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
+    archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
+    cookie_count: int
+    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    state_bytes: int = Field(..., description='Size of the stored state JSON.')
+    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
+    created_at: str
+    updated_at: str
+    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
 
 
 class RootDisk(BaseModel):
