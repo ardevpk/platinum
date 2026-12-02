@@ -1,0 +1,169 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-live-links",
+  "pr": 3924,
+  "commit": "e592cb2a5bc3d85630582dc6bbd76bce72e3d1a1",
+  "claim": "A browser's screen can be shared through a live link that reaches 12 (view) or 23 (control) of Chromium's 677 CDP methods instead of all 677, and a handoff refuses 2 of 2 agent actions.",
+  "metrics": [
+    {
+      "name": "CDP methods the credential handed to a viewer can send (Chromium 1255 protocol)",
+      "unit": "methods",
+      "before": 677,
+      "after": 12,
+      "n": 677,
+      "where": "local",
+      "source": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/live.e2e.test.ts (bun 1.4.2) prints 'CDP methods (domains) reachable: full 677 (59), restricted 313 (23), control 23 (5), view 12 (4)' from the browser's /json/protocol at e592cb2a5bc3, the same in 3 runs; before = the full CDP URL, the only credential the dashboard's viewer had; after = a view link"
+    },
+    {
+      "name": "CDP methods a control live link can send (Chromium 1255 protocol)",
+      "unit": "methods",
+      "before": 677,
+      "after": 23,
+      "n": 677,
+      "where": "local",
+      "source": "the same e2e run and line as the row above: 'control 23 (5)'; a control link adds Input, bring to front, history, reload and dialogs to the view set, and no Runtime, Network, Storage, DOM or navigation"
+    },
+    {
+      "name": "acting or reading attempts (input, script, cookies, network, navigation) accepted through a viewer's credential",
+      "unit": "attempts",
+      "before": 8,
+      "after": 0,
+      "n": 8,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at e592cb2a5bc3 prints 'view link: 3 screencast frames, 8/8 acting or reading attempts refused; through the full CDP URL 8/8 accepted', the same in 3 runs (real Chromium behind guest/cdp-proxy.cjs, through the control plane's relay functions)"
+    },
+    {
+      "name": "agent acting commands (Input.dispatchMouseEvent, Page.navigate) accepted on the browser's full CDP URL",
+      "unit": "commands",
+      "before": 2,
+      "after": 0,
+      "n": 2,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at e592cb2a5bc3 prints 'agent acting commands accepted: no handoff 2/2, during a handoff 0/2', the same in 3 runs; before = no handoff (the only state before this change), after = during a handoff with block input"
+    },
+    {
+      "name": "headless browser template entrypoint length (cap TEMPLATE_CMD_MAX 16384); the change adds nothing to the guest",
+      "unit": "chars",
+      "before": 15469,
+      "after": 15469,
+      "n": 1,
+      "where": "local",
+      "source": "bun -e 'import { BROWSER_TEMPLATE_BUILD } from apps/api/src/browsers/image; console.log(BROWSER_TEMPLATE_BUILD.entrypoint.length)' at 8eecee358077 (#3914) and at e592cb2a5bc3"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/live.e2e.test.ts (4 tests: view link frames and refusals beside the full CDP URL, control link click without the cookie jar, the handoff gate on the agent, protocol reach per scope)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/live.e2e.test.ts: 4 pass, 0 fail, 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with liveScope.ts's view scope replaced by the restricted allowlist (the only filter before this change), the view test fails: Input.dispatchMouseEvent reaches the page instead of answering 'this live link is view only'; with every source file reverted to #3914 the file fails to load (Cannot find module './liveRelay')"
+    },
+    {
+      "id": "apps/api/src/browsers/liveScope.test.ts (9 tests: view and control allowlists, chrome:// sessions, handoff gates, token scope cannot be raised, a live token never verifies as a preview token, every command the shared viewer sends is in scope)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/liveScope.test.ts: 9 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the view scope replaced by the restricted allowlist, 'view: the live view watches; nothing that acts ... gets through' fails (Expected true, Received false on the first Input method)"
+    },
+    {
+      "id": "apps/api/src/browsers/liveRelay.test.ts (8 tests: the relay's filtering, the agent gate, Platinum.* calls, handoff events, revoke, the event pass)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/liveRelay.test.ts: 8 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the view scope replaced by the restricted allowlist, 'a view link: the screencast goes on, input and script are answered here' fails: Input.dispatchMouseEvent is forwarded to the guest"
+    },
+    {
+      "id": "apps/api/src/api/browserLive.int.test.ts (7 tests: TTL and bounds, org scoping, the upgrade's token checks, revoke by id and by rotate, the handoff's life, timeout and audit, cross-process propagation by the poll)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<throwaway Postgres 18, both migration lanes> bun test src/api/browserLive.int.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with every source file reverted to #3914 (test kept): Cannot find module './browserLive', 0 pass 1 fail"
+    },
+    {
+      "id": "apps/web/test/live-session.test.ts and apps/web/test/live-embed.test.ts (node:test: the shared viewer session, input mapping, fragment allowlist, /live framing rule, one viewer for the dashboard and the page)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/live-session.test.ts test/live-embed.test.ts: 9 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the web sources reverted to #3914: Cannot find module '../app/dashboard/live-session', 0 pass 2 fail"
+    },
+    {
+      "id": "packages/sdk-ts/test/browser-live.test.ts, packages/sdk-py/tests/test_browser_live.py, packages/cli/test/browser-live.test.ts",
+      "kind": "unit",
+      "command": "bun test (sdk-ts 1 pass; cli 2 pass) and python -m pytest tests/test_browser_live.py (2 passed); verify/sdk-parity.sh clean",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK and CLI sources reverted to #3914: sdk-ts 0 pass 1 fail, cli 0 pass 2 fail"
+    },
+    {
+      "id": "verify/giga/checks_browsers_live.py::browsers.live_links_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.live_links_contract against bun src/server.ts at d542a46606c7: PASS, run 20261202T203025-e53162",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same run against an API at #3914's head with only the check copied in (run 20261202T203304-976269): FAIL, live-url mode -> 404 no such route"
+    },
+    {
+      "id": "regressions: apps/api src/browsers and src/api/browsers* unit, int and e2e tests, sandboxProxy tests, openapi generate.test.ts; full packages/cli (297) and packages/sdk-ts (244) suites; apps/web browser-tabs, security-headers and docs tests",
+      "kind": "unit",
+      "command": "bun test per file in apps/api (all pass), bun test in packages/cli and packages/sdk-ts (0 fail), bun test test/docs-*.test.* in apps/web (50 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "d542a46606c78a2b2f2dfc8e49ca8dd464b32141",
+      "result": "pass",
+      "detail": "browsers.live_links_contract PASS on a local API at this commit (run 20261202T203025-e53162): bad mode, ttl, block and timeout answer 400, an unknown browser 404 on mint and complete, a malformed link id 400 on revoke.",
+      "source": "verify/giga/giga.py run --target local --check browsers.live_links_contract, API from bun src/server.ts (NODE_ENV=development) on a throwaway Postgres 18 with both migration lanes applied"
+    },
+    {
+      "kind": "ci",
+      "commit": "d542a46606c78a2b2f2dfc8e49ca8dd464b32141",
+      "result": "pass",
+      "detail": "Local run at this commit: apps/api, cli and sdk-ts tsc clean, apps/web tsc only the 9 known blog/docs errors; emit-openapi --check up to date; sdk-ts and sdk-py regenerated with no drift. merge-tree against the 12 open browser branches adds no conflict pairwise; gh/main plus every branch that applies plus this one merges clean, and on that tree 36 web tests (browser-create included) and every browser API test pass.",
+      "source": "bun x tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; git merge-tree --write-tree pairwise and chained through git commit-tree; bun test on the merged tree"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test giga browsers.live_links (heavy) on the lane",
+      "why": "It creates a real browser and drives a view link, a control link, a handoff, a revoke and a rotate over the public preview host; no browser host runs locally. The bench lane runs it on the PR head once ready-for-test is on."
+    },
+    {
+      "what": "how long a handoff takes to reach a second control-plane process in prod",
+      "why": "The poll runs each second (POLL_MS 1000); the integration test drives it on one process with its memory cleared, not across two nodes behind the load balancer."
+    },
+    {
+      "what": "the /live page and the dashboard's viewer rendered against a real browser",
+      "why": "No browser host and no deployed preview from this session; the shared session is covered by node:test on a scripted CDP socket and by the e2e on real Chromium."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR. Browsers that never use a live link or a handoff change only by one region_state read on a CDP upgrade while no handoff poll is fresh."
+    },
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "The PR is stacked on #3914 and not merged, so Development still serves main."
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert. Live links stop opening (the edge refuses lv1 tokens), handoffs stop gating, and the dashboard viewer goes back to the CDP URL. Leftover browser.handoff.* and live:* rows are inert. No migration or flag.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3924",
+    "https://github.com/kortix-ai/platinum/pull/3914",
+    "apps/api/src/browsers/liveRelay.ts",
+    "apps/api/src/browsers/liveScope.ts",
+    "apps/api/src/browsers/live.e2e.test.ts",
+    "apps/web/app/dashboard/live-session.ts",
+    "verify/giga/checks_browsers_live.py",
+    "docs/browsers.md"
+  ]
+}
