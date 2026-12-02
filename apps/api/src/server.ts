@@ -144,6 +144,7 @@ import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
+import { sharedSnapshot } from './metricsSnapshot';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
@@ -2450,17 +2451,13 @@ app.get('/v1/capacity', async (c) => {
 // A network ACL on :3000 can't cover the Caddy vector; gating in-app does, on every
 // path. /health + /status stay public (status page). A scraper passes the admin
 // token; there's no external monitor today, so this breaks nothing.
-app.get('/metrics', async (c) => {
-  const who = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
-  if (who?.role !== 'admin') return c.text('# /metrics requires the admin token\n', 401);
-  const {
-    hosts: hostsT,
-    sandboxes: sbxT,
-    hostCommands: hcT,
-    billingEvents,
-  } = await import('./db/schema');
+// Every number /metrics reads from the database, in one read (metricsSnapshot.ts).
+// The statements run concurrently, on one refresh shared by all scrapers.
+const metricsDbSnapshot = sharedSnapshot(async () => {
+  const { hosts: hostsT, sandboxes: sbxT, hostCommands: hcT } = await import('./db/schema');
   const { sql: sqlExpr } = await import('drizzle-orm');
-  const hRows = await db.execute(sqlExpr`
+  const [hRows, bhm, regionLines, volLines, perHost] = await Promise.all([
+    db.execute(sqlExpr`
     SELECT
       (SELECT count(*)::int FROM ${hostsT} WHERE last_heartbeat > NOW() - INTERVAL '60 seconds') AS hosts_healthy,
       (SELECT count(*)::int FROM ${hostsT}) AS hosts_total,
@@ -2505,8 +2502,39 @@ app.get('/metrics', async (c) => {
       -- reader in billing.ts applies.
       (SELECT COALESCE(SUM(${usageMicros()}), 0)::bigint
          FROM ${usageWindow(Date.now() - 3600_000)} usage_events) AS billing_micros_last_hour
-  `);
-  const m = (hRows as any[])[0] ?? {};
+  `),
+    readBillingHealth(db),
+    regionHealthLines(),
+    // Volumes v1: unflushed mounts, merge backlog and parked jobs, commit.json
+    // lag, and the GC passes' age. A failing query drops the block, never the scrape.
+    import('./vol/gc').then((m) => m.volumeMetricsLines()).catch((e: any) => {
+      console.warn(`[metrics] volume gauges: ${e?.message ?? e}`);
+      return [] as string[];
+    }),
+    // metadata itself is not selected: only the three fields below are used, and
+    // the whole document is ~30 KB per host.
+    db.execute(sqlExpr`
+      SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
+             COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
+             COALESCE((metadata->>'mem_used_pct')::float, -1) AS mem_used_pct,
+             COALESCE((metadata->>'load1')::float, -1)        AS load1,
+             extract(epoch from now() - last_heartbeat)::int  AS hb_age_s
+        FROM ${hostsT}
+       WHERE state <> 'lost'
+    `),
+    // ledgerGuardReport() serves a CACHE that only the Stripe money path
+    // refreshes, so a quiet control plane would report its boot state for ever.
+    // Awaiting the predicate here re-probes on its own 60s TTL.
+    ledgerDedupReady().catch(() => {}),
+  ]);
+  return { m: ((hRows as any[])[0] ?? {}) as Record<string, any>, bhm, regionLines, volLines, perHost: perHost as any[] };
+}, 30_000);
+
+app.get('/metrics', async (c) => {
+  const who = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+  if (who?.role !== 'admin') return c.text('# /metrics requires the admin token\n', 401);
+  const snap = await metricsDbSnapshot();
+  const { m, bhm, regionLines, volLines, perHost } = snap.value;
   // ── billing health ────────────────────────────────────────────────────────
   // Bounded cardinality by construction: fleet totals, never a series per
   // organization. Everything here answers a question an operator currently has
@@ -2529,15 +2557,8 @@ app.get('/metrics', async (c) => {
   const holds = sandboxHoldStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
-  // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
-  // probe is driven by ledgerDedupReady, which only the Stripe money path calls,
-  // so on a quiet control plane the gauge would report the state at boot for
-  // ever and an index that stopped enforcing at 03:00 would still read healthy.
-  // Awaiting the predicate here re-probes on its own 60s TTL: at most one
-  // catalogue query per minute regardless of scrape interval.
-  await ledgerDedupReady().catch(() => {});
+  // Re-probed by the snapshot read above (ledgerDedupReady).
   const guard = ledgerGuardReport();
-  const bhm = await readBillingHealth(db);
   const sampler = billingSamplerCounters();
   // A SNAPSHOT of the leader's last sentinel scan — no queries on the scrape
   // path. The three checks behind it are bounded but they are still three
@@ -2554,22 +2575,6 @@ app.get('/metrics', async (c) => {
   // operator the only signal that distinguishes "sold a lot of tickets" from
   // "passengers are actually flying" — without it the scheduler-refusal at
   // PT_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
-  const regionLines = await regionHealthLines();
-  // Volumes v1: unflushed mounts, merge backlog and parked jobs, commit.json
-  // lag, and the GC passes' age. A failing query drops the block, never the scrape.
-  const volLines = await import('./vol/gc').then((m) => m.volumeMetricsLines()).catch((e: any) => {
-    console.warn(`[metrics] volume gauges: ${e?.message ?? e}`);
-    return [] as string[];
-  });
-  const perHost = await db.execute(sqlExpr`
-    SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb, metadata,
-           COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
-           COALESCE((metadata->>'mem_used_pct')::float, -1) AS mem_used_pct,
-           COALESCE((metadata->>'load1')::float, -1)        AS load1,
-           extract(epoch from now() - last_heartbeat)::int  AS hb_age_s
-      FROM ${hostsT}
-     WHERE state <> 'lost'
-  `);
   const hostLines: string[] = [
     `# HELP aec_host_cpu_used_pct Live host CPU utilisation % from /proc/stat (host-agent heartbeat). -1 = no recent sample.`,
     `# TYPE aec_host_cpu_used_pct gauge`,
@@ -2595,7 +2600,7 @@ app.get('/metrics', async (c) => {
     `# HELP aec_host_heartbeat_age_s Seconds since the host-agent's last heartbeat`,
     `# TYPE aec_host_heartbeat_age_s gauge`,
   ];
-  for (const r of perHost as any[]) {
+  for (const r of perHost) {
     const lbl = `{host_id="${r.id}",ip="${r.public_ip}"}`;
     hostLines.push(`aec_host_cpu_used_pct${lbl} ${r.cpu_used_pct}`);
     memLines.push(`aec_host_mem_used_pct${lbl} ${r.mem_used_pct}`);
@@ -3103,6 +3108,9 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_peak_persist_failed 1 = the high-water mark cannot be written, so the next restart will lose it.`,
     `# TYPE platinum_cp_memory_peak_persist_failed gauge`,
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
+    `# HELP platinum_metrics_snapshot_age_s Seconds since the database read behind this scrape's fleet, billing, region, volume and host gauges started. The read refreshes in the background once it is 30 s old; a value that keeps climbing means the refresh is failing or stuck.`,
+    `# TYPE platinum_metrics_snapshot_age_s gauge`,
+    `platinum_metrics_snapshot_age_s ${Math.round(snap.ageMs / 1000)}`,
     ...regionLines,
     ...volLines,
     ...conflictCopyMetricsLines(),

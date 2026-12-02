@@ -125,8 +125,15 @@ test('a failed probe serves the last good row and is not itself cached', async (
 // The guard's report is a cache with a 60s TTL that only the Stripe money path
 // refreshes. Reading it without driving the probe would pin the gauge to
 // whatever was true at boot.
+// The probe runs inside the shared database read the handler awaits first, so the
+// report it reads afterwards is at most one snapshot (30s) behind the probe.
 test('the ledger-guard gauge drives its own probe rather than serving a boot-time cache', () => {
+  const readStart = src.indexOf('const metricsDbSnapshot = sharedSnapshot(');
+  expect(readStart).toBeGreaterThan(-1);
+  expect(readStart).toBeLessThan(metricsStart);
+  expect(src.slice(readStart, metricsStart)).toContain('ledgerDedupReady()');
+  const awaited = metricsFn.indexOf('await metricsDbSnapshot()');
   const i = metricsFn.indexOf('const guard = ledgerGuardReport();');
-  expect(i).toBeGreaterThan(-1);
-  expect(metricsFn.slice(Math.max(0, i - 500), i)).toContain('await ledgerDedupReady()');
+  expect(awaited).toBeGreaterThan(-1);
+  expect(i).toBeGreaterThan(awaited);
 });
