@@ -1,0 +1,126 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "residential-provider-agnostic",
+  "pr": 3915,
+  "commit": "719e698b8eedbe81f86a555974203a0b754cf455",
+  "claim": "The managed residential proxy can list 3 providers (IPRoyal, Bright Data, Massive) in order instead of 1, skips a failing one for 10 minutes, and keeps a sandbox on its provider.",
+  "metrics": [
+    {
+      "name": "residential providers a deployment can select by env alone, with no host change",
+      "unit": "providers",
+      "before": 1,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "bun selectable.ts per provider name (iproyal, brightdata, massive): RESIDENTIAL_PROXY_PROVIDER=name plus that provider's env keys, then residentialProxyUrl('sbx_a', {country:'us'}) must return an http:// URL; before = apps/api/src/residentialProxy.ts at 4b824f31d (#3911), after = this commit"
+    },
+    {
+      "name": "grant refreshes that moved a sandbox off its provider while that provider was healthy",
+      "unit": "refreshes",
+      "after": 0,
+      "n": 24,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialProviders.test.ts, 'an unhealthy provider is skipped for the cooldown...': 12 refreshes 5 minutes apart before a Bright Data failure and 12 after its recovery, each asserted to return the same provider and URL"
+    },
+    {
+      "name": "time an unhealthy provider is skipped before new sandboxes get it again",
+      "unit": "s",
+      "after": 600,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialProviders.test.ts, fake clock: unhealthy at 599.999 s after markFailed, healthy and chosen for a new sandbox at 600 s; a moved sandbox stays on IPRoyal"
+    },
+    {
+      "name": "bytes one health probe attempt sends, largest of the three adapters (Massive)",
+      "unit": "bytes",
+      "after": 234,
+      "n": 3,
+      "where": "local",
+      "source": "bun probebytes.ts: probeResidentialProxy through each adapter's URL redirected to a loopback CONNECT server that counts received bytes; iproyal 178, brightdata 226, massive 234 (CONNECT www.cloudflare.com:443 plus Proxy-Authorization)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/residentialProvider.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_test bun test src/residentialProvider.int.test.ts (Postgres 18, bun run db:migrate plus migrations/*.sql), 3/3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sources reverted to 4b824f31d (#3911), tests kept: 0 pass, 3 fail. The grant gave iproyal where brightdata was expected (first in RESIDENTIAL_PROXY_PROVIDERS), and the caller's residentialProvider 'iproyal' was kept on the row"
+    },
+    {
+      "id": "apps/api/src/residentialProviders.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/residentialProviders.test.ts (26/26; 8 repeated runs, 0 failures; the probe talks to a loopback server only)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sources reverted to 4b824f31d: the file does not load, error Cannot find module './residentialHealth'; no provider list, adapter, choice or health exists to test"
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.reserved-metadata.test.ts + sandboxes.copy-markers.test.ts + config.validate.test.ts (the residentialProvider cases)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.reserved-metadata.test.ts src/api/sandboxes.copy-markers.test.ts src/config.validate.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sources reverted to 4b824f31d: 3 fail. stripReservedMetadata and carriedMetadata kept residentialProvider, and limits.org_overrides accepted residentialProvider: true"
+    },
+    {
+      "id": "verify/giga/checks_residential_provider.py::network.residential_provider_recorded",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_residential_provider (7/7): the check driven against an offline fake target, with and without the provider record; not yet run against a live API",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/residentialProxy.test.ts, residentialGrants.test.ts, residentialRefill.test.ts, residentialProxy.int.test.ts, residentialProxy.paid.int.test.ts, residentialSession.profile.int.test.ts (existing, with #3911's)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_test bun test (the six files), unchanged",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/destructivePaths.guard.test.ts, noDestructionWithoutProof.test.ts, dbEgress.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/destructivePaths.guard.test.ts src/noDestructionWithoutProof.test.ts src/dbEgress.guard.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "719e698b8eedbe81f86a555974203a0b754cf455",
+      "result": "pass",
+      "detail": "bun x tsc --noEmit -p apps/api printed nothing; 215 tests across 18 apps/api files pass (unit and integration, Postgres 18 with both migration lanes); 152 network and browsers unit tests pass; 1067 offline verify/giga tests pass",
+      "source": "the commands in tests[] on this commit, Linux, bun 1.4.2 (/opt/pt/mise/installs/bun/1.4.2), Postgres 18 at 127.0.0.1:55432"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live run of network.residential_provider_recorded",
+      "why": "a residential exit sends traffic through a provider, and this change was made without calling any provider; the PR lane and the pre-prod gate run the check on this head and the release"
+    },
+    {
+      "what": "pre-prod gate and a live-dev eval on this commit",
+      "why": "stacked on #3911 and deployed nowhere; Dev has only IPRoyal configured, so the multi-provider path needs a second provider's credential first"
+    },
+    {
+      "what": "Bright Data and Massive endpoints answering these URLs",
+      "why": "no account exists for either; the URL grammar was checked against their docs (links) and a loopback CONNECT server, never a real endpoint"
+    }
+  ],
+  "rollback": "git revert of this PR; no migration. Rows keep metadata.residentialProvider, which nothing reads after a revert. Without a revert: unset RESIDENTIAL_PROXY_PROVIDERS, and the deployment runs IPRoyal alone as before.",
+  "links": [
+    "OPS.md",
+    "apps/api/src/residentialProxy.ts",
+    "apps/api/src/residentialHealth.ts",
+    "apps/api/src/residentialGrants.ts",
+    "verify/giga/checks_residential_provider.py",
+    "https://docs.brightdata.com/proxy-networks/config-options",
+    "https://docs.brightdata.com/general/account/ssl-certificate",
+    "https://docs.brightdata.com/api-reference/proxy/rotate_ips",
+    "https://docs.brightdata.com/proxy-networks/faqs",
+    "https://docs.joinmassive.com/residential/authentication.md",
+    "https://docs.joinmassive.com/residential/sticky-sessions.md"
+  ]
+}
