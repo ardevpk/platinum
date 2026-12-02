@@ -157,7 +157,7 @@ test.skipIf(!chrome)('a view link gets screencast frames; its input, script, net
     ['Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left', clickCount: 1 }, s],
     ['Input.insertText', { text: 'x' }, s],
     ['Runtime.evaluate', { expression: 'document.cookie', returnByValue: true }, s],
-    ['Network.enable', {}, s], ['Network.getAllCookies', {}], ['Storage.getCookies', {}],
+    ['Network.enable', {}, s], ['Network.getAllCookies', {}, s], ['Storage.getCookies', {}],
     ['Page.navigate', { url: 'https://example.com/' }, s], ['Target.createTarget', { url: 'about:blank' }],
   ];
   for (const [method, params, sid] of tries) {
@@ -166,8 +166,17 @@ test.skipIf(!chrome)('a view link gets screencast frames; its input, script, net
   }
   // Nothing the view tried reached the page.
   expect((await agent.call('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, a)).result.result.value).toBe('ready');
-  console.log(`[live e2e] view link: ${frames} screencast frames, ${tries.length}/${tries.length} acting or reading attempts refused`);
-  view.close(); agent.close();
+  // The same attempts through the browser's full CDP URL, what a viewer held before live links.
+  const full = await cdp('agent');
+  const { result: { targetId: t2 } } = await full.call('Target.createTarget', { url: SITE() });
+  const f = await attach(full, t2);
+  await Bun.sleep(300);
+  let accepted = 0;
+  for (const [method, params, sid] of tries) if (!(await full.call(method, params, sid ? f : undefined)).error) accepted++;
+  console.log(`[live e2e] view link: ${frames} screencast frames, ${tries.length}/${tries.length} acting or reading attempts refused; `
+    + `through the full CDP URL ${accepted}/${tries.length} accepted`);
+  expect(accepted).toBe(tries.length);
+  full.close(); view.close(); agent.close();
 });
 
 test.skipIf(!chrome)('a control link clicks the page; it still cannot read the cookie jar', async () => {
@@ -199,10 +208,20 @@ test.skipIf(!chrome)('a handoff holds the agent: input refused while the person 
     id: 'hnd_E2E', browser_id: 'brw_E2E', org_id: 'org_e2e', sandbox_id: SBX, status: 'active', block: 'input', instructions: null,
     link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null,
   };
+  // The agent's acting commands, without and then with a handoff.
+  const acting = () => Promise.all([
+    agent.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 }, a),
+    agent.call('Page.navigate', { url: SITE() }, a),
+  ]);
+  const before = (await acting()).filter((r) => !r.error).length;
+  await Bun.sleep(300);
   _test.started(handoff);
   const blocked = await agent.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 50, y: 50, button: 'left', clickCount: 1 }, a);
   expect(blocked.error?.message).toContain('a person has control of this browser (handoff hnd_E2E)');
   expect((await agent.call('Page.navigate', { url: SITE() }, a)).error?.message).toContain('handoff hnd_E2E');
+  const during = (await acting()).filter((r) => !r.error).length;
+  console.log(`[live e2e] agent acting commands accepted: no handoff ${before}/2, during a handoff ${during}/2`);
+  expect([before, during]).toEqual([2, 0]);
   // The agent still reads; the person drives.
   expect((await agent.call('Runtime.evaluate', { expression: '1+1', returnByValue: true }, a)).result.result.value).toBe(2);
   const person = await cdp('control');
