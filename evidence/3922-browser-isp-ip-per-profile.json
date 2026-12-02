@@ -1,0 +1,152 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-isp-ip-per-profile",
+  "pr": 3922,
+  "commit": "9d8fd1509f4fdef56ac325c4fc3b053b9b999161",
+  "claim": "Browsers created with proxy {type: isp} and one profile leave from that profile's one static ISP IP: 30 claims got 1 IP, and 0 of 6 pool IPs had two orgs in a 12-way race.",
+  "metrics": [
+    {
+      "name": "residential bytes billed for 7 MiB of proxy traffic from a browser sandbox on an ISP IP",
+      "unit": "bytes",
+      "before": 7340032,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialIsp.int.test.ts -t 'egress only': ingestNetUsage of 3 MiB egress plus 7 MiB residential for the ISP sandbox, then SUM(residential_bytes); before = egressMetering.ts at 79ad1dd2c with the test kept, after = this commit. Egress stays 3145728 bytes either way."
+    },
+    {
+      "name": "browser creates with proxy {type: isp} from one profile answered with a browser on the profile's IP",
+      "unit": "creates",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/browsers.isp.int.test.ts, first test: two POST /v1/browsers with the same profile_id. Before = every source at 79ad1dd2c, tests kept: both answered 400. After = this commit: both 201 with proxy.ip 198.51.100.1, and GET /v1/browsers/profiles/:id isp.ip the same."
+    },
+    {
+      "name": "distinct IPs across 30 claims from one profile (20 sequential, 10 concurrent)",
+      "unit": "IPs",
+      "after": 1,
+      "n": 30,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts, 'every browser from one profile leaves from the same IP': pool of 5 IPs, one isp_claims row at the end"
+    },
+    {
+      "name": "pool IPs with open claims from two orgs, 4 orgs x 3 holders racing for 6 IPs",
+      "unit": "IPs",
+      "after": 0,
+      "n": 12,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts, the matrix test: 6 claims held, 6 refused 503 isp_pool_exhausted, then each pool IP checked for more than one open claim in Postgres"
+    },
+    {
+      "name": "claims that won one IP when 8 orgs raced for it",
+      "unit": "claims",
+      "after": 1,
+      "n": 8,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts, the race test: 1 fulfilled, 7 refused 503; a raw second open-claim INSERT on the IP fails with 23505 on isp_claims_open_ip_uniq"
+    },
+    {
+      "name": "IP-hours charged for a claim 3 hours old, then again within the hour",
+      "unit": "IP-hours",
+      "after": 4,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts, the billing test: billIspClaims writes one browser.isp_ip event of 4 IP-hours (4000 µ$ at 730000 µ$ per IP-month) and one usage debit; the second pass writes 0 events; a release then charges its last 2 hours once"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.isp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgresql://postgres@127.0.0.1:55432/platinum_isp bun test src/api/browsers.isp.int.test.ts (Postgres 18, db:migrate plus migrations/*.sql), 5/5",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "every source reverted to 79ad1dd2c, tests kept: 0 pass, 5 fail; POST /v1/browsers with proxy type isp answered 400 where 201 was expected"
+    },
+    {
+      "id": "apps/api/src/residentialIsp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgresql://postgres@127.0.0.1:55432/platinum_isp bun test src/residentialIsp.int.test.ts (real sandbox create and residentialGrants), 2/2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "residentialGrants.ts and egressMetering.ts reverted to 79ad1dd2c: 0 pass, 2 fail; the grant was a residential session (session-glob_a03298a4694cdb91) instead of the ISP IP 192.0.2.44, and 7340032 residential bytes were billed instead of 0"
+    },
+    {
+      "id": "apps/api/src/ispPool.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgresql://postgres@127.0.0.1:55432/platinum_isp bun test src/ispPool.int.test.ts, 11/11 (claim, reuse, cooldown, empty pool, race, idle and orphan sweeps, billing, grant, give-back, reservations, provider sync with a fake fetch)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "every source reverted to 79ad1dd2c: the file does not load, error Cannot find module './ispPool'; there is no pool, claim or sweep to test"
+    },
+    {
+      "id": "apps/api/src/browsers/isp.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/isp.test.ts, 6/6: the create schema, the stored view, the sandbox network, the Bright Data ISP username grammar and account API shapes, the reserved metadata key",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "every source reverted to 79ad1dd2c: 0 pass, 1 fail; the file does not load (brightDataIsp and ispProxyUrl are not exported by residentialProxy.ts)"
+    },
+    {
+      "id": "verify/giga/checks_browser_isp.py::browsers.isp_ip_per_profile",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_browser_isp (8/8): the check driven against an offline fake target only, never a live API; 1075 offline giga tests pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/browser-isp.test.ts, packages/sdk-py/tests/test_browser_isp.py, packages/cli/test/browser-isp.test.ts, verify/sdk-parity.sh",
+      "kind": "unit",
+      "command": "bun test (sdk-ts 2/2, cli 3/3, bun 1.3.14); python -m pytest tests/test_browser_isp.py (2/2); verify/sdk-parity.sh: TS and Python expose the same surface",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api destructivePaths.guard, noDestructionWithoutProof (unit and int), audit-coverage, db/ownership, config.validate, config.policy, lint-migrations, browsers.int, egressMetering int, residential suites, sandboxes.reserved-metadata, copy-markers, admin.billing.int, openapi",
+      "kind": "integration",
+      "command": "cd apps/api && bun test (those files, existing, two updated for the new price key), all pass; bun src/db/lint-migrations.ts clean (307 files); bun scripts/emit-openapi.ts --check up to date",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "9d8fd1509f4fdef56ac325c4fc3b053b9b999161",
+      "result": "pass",
+      "detail": "tsc --noEmit -p apps/api printed nothing; the tests above pass; TS and Python models regenerated with the pinned generators show no drift; on a merge-tree of every open browser branch plus this one, the ISP tests, browsers.int, browsers.tenancy.int, restrictedCdp.int, orphans.int and the dashboard contract test (11/11) pass",
+      "source": "the commands in tests[] on this commit, Linux, bun 1.4.2 and 1.3.14, Postgres 18 at 127.0.0.1:55432 (own databases platinum_isp and platinum_isp_merged)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live run of browsers.isp_ip_per_profile",
+      "why": "an ISP exit sends traffic through a provider, and this change was made without calling any provider; it ran against a fake upstream only. The PR lane and the pre-prod gate run the check on this head and the release"
+    },
+    {
+      "what": "Bright Data ISP endpoints answering these URLs and API calls",
+      "why": "no Bright Data ISP zone exists for any environment yet; the username grammar and the zone API shapes were matched to docs.brightdata.com (links) and a fake fetch"
+    },
+    {
+      "what": "pre-prod gate and a live-dev eval on this commit",
+      "why": "stacked on #3915 and #3911 and deployed nowhere; migration 0220 needs 0217 (#3899), 0218 (#3912) and 0219 (#3921) first"
+    }
+  ],
+  "rollback": "git revert of this PR. Migration 0220 only adds two tables, which nothing reads after a revert; existing browsers keep working. Without a revert: unset BRIGHTDATA_ISP_ZONE_PASSWORD, and proxy type isp answers 400 isp_unavailable while running ISP browsers fail closed within 5 minutes.",
+  "links": [
+    "apps/api/src/ispPool.ts",
+    "apps/api/src/ispSweep.ts",
+    "apps/api/src/residentialProxy.ts",
+    "apps/api/drizzle/migrations/0220_browser_isp_ips.sql",
+    "docs/browsers.md",
+    "OPS.md",
+    "verify/giga/checks_browser_isp.py",
+    "https://docs.brightdata.com/api-reference/proxy/select_a_specific_ip",
+    "https://docs.brightdata.com/proxy-networks/config-options",
+    "https://docs.brightdata.com/api-reference/account-management-api/Get_Zone_Static_Datacenter_ISP_IPs",
+    "https://docs.brightdata.com/api-reference/account-management-api/Add_Static_Datacenter_ISP_IPs",
+    "https://docs.brightdata.com/proxy-networks/isp/introduction"
+  ]
+}
