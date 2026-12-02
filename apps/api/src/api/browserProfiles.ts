@@ -10,12 +10,22 @@ import type { AuthCtx } from '../auth';
 import { scopeAllows } from '../scopes';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
 import { BrowserError } from '../browsers/service';
+import { MetadataBody, metadataFilter } from '../browsers/metadata';
 import {
   MAX_PROFILE_STATE_BYTES, createProfile, deleteProfile, getProfile, getProfileState,
-  listProfiles, putProfileState, saveProfile,
+  listProfiles, putProfileState, saveProfile, updateProfile,
 } from '../browsers/profiles';
 
-const NameBody = z.object({ name: z.string().min(1).max(64) }).strict();
+const CreateBody = z.object({
+  name: z.string().min(1).max(64),
+  // false: a sealed profile, whose state is never downloaded (browsers/profiles.ts).
+  exportable: z.boolean().optional(),
+  // Owner tags (browsers/metadata.ts): returned on reads, and what GET /profiles?metadata[k]=v matches.
+  metadata: MetadataBody.optional(),
+}).strict();
+// Seal (exportable: false; true is refused on a sealed profile) or replace the metadata.
+const PatchBody = z.object({ exportable: z.boolean().optional(), metadata: MetadataBody.optional() }).strict()
+  .refine((b) => b.exportable !== undefined || b.metadata !== undefined, { message: 'give exportable or metadata' });
 const SaveBody = z.object({ profile_id: z.string().min(1).max(64) }).strict();
 
 const bad = (c: any, e: z.ZodError) =>
@@ -38,21 +48,37 @@ const mayReadState = (auth: AuthCtx) => !Array.isArray(auth.scopes) || scopeAllo
 
 export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/profiles', async (c) => {
-    const parsed = NameBody.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const res = await answer(c, () => createProfile(c.get('auth'), parsed.data.name), 201);
+    const res = await answer(c, () => createProfile(c.get('auth'), parsed.data), 201);
     const body = res.status < 400 ? await res.clone().json() : null;
-    await audit(c, 'browser.profile_create', on(body?.id ?? null, res.status < 400));
+    await audit(c, 'browser.profile_create', { ...on(body?.id ?? null, res.status < 400), metadata: { exportable: parsed.data.exportable ?? true } });
     return res;
   })
 
   .get('/profiles', async (c) => {
+    // metadata[key]=value (browsers/metadata.ts): exact, every pair.
+    const filter = metadataFilter(c.req.queries());
+    if ('error' in filter) return c.json({ error: filter.error, code: 'bad_request' }, 400);
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
-    return c.json(await listProfiles(c.get('auth'), limit, offset));
+    return c.json(await listProfiles(c.get('auth'), limit, offset, filter.match));
   })
 
   .get('/profiles/:id', (c) => answer(c, () => getProfile(c.get('auth'), c.req.param('id'))))
+
+  .patch('/profiles/:id', async (c) => {
+    const pid = c.req.param('id');
+    const parsed = PatchBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return bad(c, parsed.error);
+    const res = await answer(c, () => updateProfile(c.get('auth'), pid, parsed.data));
+    // The fields asked for (never the tags' values), a seal by name, a refusal by its code.
+    const meta: Record<string, unknown> = { fields: Object.keys(parsed.data).sort() };
+    if (parsed.data.exportable !== undefined) meta.exportable = parsed.data.exportable;
+    if (res.status >= 400) meta.code = (await res.clone().json().catch(() => null))?.code ?? null;
+    await audit(c, 'browser.profile_update', { ...on(pid, res.status < 400), metadata: meta });
+    return res;
+  })
 
   .delete('/profiles/:id', async (c) => {
     const pid = c.req.param('id');
@@ -90,7 +116,8 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await audit(c, 'browser.profile_download', on(pid, true));
       return c.body(json, 200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     } catch (e) {
-      await audit(c, 'browser.profile_download', on(pid, false));
+      // A refusal says why: a sealed profile's (profile_sealed) is a download someone tried.
+      await audit(c, 'browser.profile_download', { ...on(pid, false), ...(e instanceof BrowserError ? { metadata: { code: e.code } } : {}) });
       if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
       throw e;
     }
