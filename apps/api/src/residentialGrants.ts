@@ -9,6 +9,7 @@ import { storedPolicy } from './api/network';
 import { creditGateBlockReason } from './billingGate';
 import { cfgBool, cfgJson, K } from './config';
 import { residentialHealth } from './residentialHealth';
+import { ispClaimOf, ispGrantUrls } from './ispPool';
 import {
   chooseResidentialProvider, configuredResidentialProviders, ResidentialProxyUnavailable,
   residentialProxyConfigured, residentialProxyUrl,
@@ -180,6 +181,11 @@ async function recordResidentialProvider(sandboxId: string, provider: string): P
  * out, which the host reads as a refusal. This is what withdraws a grant made
  * before either answer changed, within the host's re-check interval. A sandbox
  * whose provider changed (its first grant, or a failover) has it recorded.
+ *
+ * A browser's sandbox with a static ISP claim (ispPool.ts) gets the URL of its
+ * claimed IP instead of a residential session, under the same gates, and only
+ * while the claim is open and held by its org; it never falls back to a
+ * residential exit, which would be a different address.
  */
 export async function residentialGrants(
   hostId: string,
@@ -191,13 +197,18 @@ export async function residentialGrants(
     .from(sandboxes)
     .where(and(inArray(sandboxes.id, sandboxIds), eq(sandboxes.hostId, hostId)));
   const out: Array<{ sandboxId: string; url: string }> = [];
+  const isp: Array<{ id: string; orgId: string; claimId: string }> = [];
   for (const r of rows) {
     const res = storedPolicy(r)?.residential;
     if (!res || await creditGateBlockReason(r.orgId)) continue;
     if (!await residentialProxyPaidFor(r.orgId)) continue;
+    const claimId = ispClaimOf(r);
+    if (claimId) { isp.push({ id: r.id, orgId: r.orgId, claimId }); continue; }
     const grant = residentialGrantFor(r, res.country, healthy);
     if (grant.provider !== residentialProviderOf(r)) await recordResidentialProvider(r.id, grant.provider);
     out.push({ sandboxId: r.id, url: grant.url });
   }
+  // One read for every ISP sandbox of the batch: a claim no longer held is left out (refused).
+  for (const [sandboxId, url] of await ispGrantUrls(isp)) out.push({ sandboxId, url });
   return out;
 }

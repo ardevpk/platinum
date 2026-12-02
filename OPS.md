@@ -771,6 +771,52 @@ curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" https://resi-api.iproyal.c
 curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" "https://resi-api.iproyal.com/v1/residential-subusers?per_page=50"
 ```
 
+### Static ISP IPs (browsers, `proxy: {type: "isp"}`)
+
+Platinum owns a pool of static ISP IPs per country (`isp_pool_ips`, global). A
+saved profile claims one (`isp_claims`, global) and keeps it; every browser from
+the profile leaves from it. The browser's sandbox rides the residential channel,
+and its grant is `brd-customer-<id>-zone-<BRIGHTDATA_ISP_ZONE>-ip-<address>` on
+`brd.superproxy.io:44445` (`apps/api/src/residentialProxy.ts` cites the docs).
+So `flags.residential_proxy_enabled` and a configured residential provider are
+its kill switch and prerequisite too, and the same payment gate applies.
+
+| Env key | Default | Meaning |
+|---|---|---|
+| `BRIGHTDATA_ISP_ZONE`, `BRIGHTDATA_ISP_ZONE_PASSWORD` (+ `BRIGHTDATA_CUSTOMER_ID`) | unset | The ISP zone. Unset: `proxy.type: "isp"` answers 400 `isp_unavailable`. |
+| `BRIGHTDATA_API_TOKEN` | unset | Lets the leader list the zone's IPs every 15 minutes (`GET /zone/ips`). Unset: fill the pool by hand. |
+| `ISP_IDLE_RELEASE_DAYS` | 30 | An open claim no browser used this long is released. |
+| `ISP_REUSE_COOLDOWN_DAYS` | 14 | A released IP rests this long before another org may claim it. Its last org may take it back at once. |
+| `ISP_AUTO_TOPUP` | off | `1`: a country with no IP free for a new org buys `ISP_TOPUP_BATCH` (5) more (`POST /zone/ips`, billed by Bright Data). |
+| `ISP_POOL_MAX_PER_COUNTRY` | 50 | The top-up never grows one country past this. |
+
+Price: `pricing.isp_ip_month_micros` (default 5000000 = $5 per IP-month), charged
+per started claimed hour at 1/730 of it (`browser.isp_ip` events, `ispSweep.ts`).
+ISP traffic is billed as egress only.
+
+Reservations: `PATCH /internal/admin/org-overrides/<orgId> {"set":{"ispReserved":{"us":2}}}`
+keeps two US IPs for that org alone, held or not, within 5 minutes. Unbilled
+while unheld.
+
+Pages (`alertKey`): `isp.pool_exhausted.<country>` (a create got 503
+`isp_pool_exhausted`; at most hourly per node), `isp.pool_capped.<country>`,
+`isp.topup_failed.<country>`, `isp.sync_failed`.
+
+```bash
+# The pool, per country and state, and who holds each IP (admin key):
+curl -s -H "Authorization: Bearer $PT_ADMIN_TOKEN" https://api.platinum.dev/internal/admin/isp/pool
+# Sync with the provider now (also tops up when ISP_AUTO_TOPUP=1):
+curl -s -X POST -H "Authorization: Bearer $PT_ADMIN_TOKEN" https://api.platinum.dev/internal/admin/isp/sync
+# Fill by hand without an API token:
+psql "$DATABASE_URL" -c "INSERT INTO isp_pool_ips (id, provider, ip, country, zone) VALUES ('isp_' || gen_random_uuid(), 'brightdata', '203.0.113.9', 'us', '<zone>')"
+```
+
+After the migration has run in every region, publish both tables
+(`docs/multi-region-db.md`, "Adding a global table later"):
+`ALTER PUBLICATION pt_global ADD TABLE isp_pool_ips, isp_claims;`, then refresh
+each regional subscription and re-run `scripts/regional-grants.ts`. Until then a
+region reads them through `dbGlobal`, which is what claims and grants use anyway.
+
 ---
 
 ## 7. What to read when

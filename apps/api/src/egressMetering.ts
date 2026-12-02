@@ -25,6 +25,12 @@
 // What is counted is decided on the host: guest traffic to public addresses
 // and the egress proxy of domain-policy sandboxes. Preview/edge traffic,
 // sandbox-to-sandbox, volumes, object storage and downloads are not.
+//
+// A browser's sandbox on a static ISP IP (ispPool.ts) rides the residential
+// channel, so the host counts its proxy bytes as residential too. Those are
+// billed as the egress they already are and nothing more: its residential
+// increase moves the cursor and adds nothing to residential_bytes. The IP is
+// billed per claimed hour instead (ispSweep.ts).
 import { z } from 'zod';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -71,6 +77,7 @@ export function netUsageOwnersSql(hostId: string, finalIds: string[], input: str
   return sql`
       SELECT id, org_id, created_by, host_id,
              EXTRACT(EPOCH FROM now() - created_at)::float8 AS age_secs,
+             (metadata ? 'browser_isp_claim') AS isp,
              CASE WHEN id IN (SELECT jsonb_array_elements_text(${JSON.stringify(finalIds)}::jsonb))
                   THEN EXISTS (SELECT 1 FROM host_commands hc WHERE hc.sandbox_id = sandboxes.id AND hc.host_id = ${hostId} OFFSET 0)
                   ELSE false END AS ran_here
@@ -108,10 +115,10 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     // ran_here is only asked for sandboxes with a final record in the batch.
     const finalIds = [...new Set(recs.filter((r) => r.final).map((r) => r.sandboxId))];
     const owners = await tx.execute(netUsageOwnersSql(hostId, finalIds, input)) as any[];
-    const owner = new Map<string, { org: string; user: string | null; host: string | null; ageSecs: number; ranHere: boolean }>(
+    const owner = new Map<string, { org: string; user: string | null; host: string | null; ageSecs: number; ranHere: boolean; isp: boolean }>(
       owners.map((o: any) => [String(o.id), {
         org: String(o.org_id), user: o.created_by ?? null, host: o.host_id ?? null,
-        ageSecs: Number(o.age_secs), ranHere: o.ran_here === true,
+        ageSecs: Number(o.age_secs), ranHere: o.ran_here === true, isp: o.isp === true,
       }]));
     const known = recs.filter((r) => {
       if (owner.has(r.sandboxId)) return true;
@@ -181,7 +188,8 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
         delta = ceiling;
       }
       // Same rules for the residential counter: never backwards, never past the ceiling.
-      const resiDelta = Math.min(Math.max(0, r.residentialBytes - c.lastResi), ceiling);
+      // An ISP sandbox's is already egress: it moves the cursor and bills nothing more.
+      const resiDelta = owner.get(r.sandboxId)!.isp ? 0 : Math.min(Math.max(0, r.residentialBytes - c.lastResi), ceiling);
       // Every reported cursor is touched, idle or not: pruning keys on
       // updated_at, and a pruned cursor of a live epoch would bill its whole
       // counter again on the next report.

@@ -252,6 +252,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialProxy',
   // The residential provider one org's sandboxes use while it is healthy: residentialGrantFor().
   'residentialProvider',
+  // Static ISP IPs kept for one org, per country, even while it holds none: ispSweep.ts reserveIspIps().
+  'ispReserved',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
@@ -379,6 +381,14 @@ export function validateOrgOverrides(v: unknown): string | null {
         // a newer control plane knows must not invalidate the whole map here.
         if (typeof raw !== 'string' || !RESIDENTIAL_PROVIDER_NAME.test(raw)) {
           return `${at}.residentialProvider must be a provider name such as "brightdata", got ${j(raw)}`;
+        }
+        continue;
+      }
+      if (field === 'ispReserved') {
+        // {"us": 2}: how many of the pool's ISP IPs in each country only this org may claim.
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw)
+          || !Object.entries(raw as Record<string, unknown>).every(([c, n]) => /^[a-z]{2}$/.test(c) && Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= 1000)) {
+          return `${at}.ispReserved must map lowercase country codes to counts such as {"us": 2}, got ${j(raw)}`;
         }
         continue;
       }
@@ -1387,6 +1397,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // from the next settlement and never reprices what was already settled.
   'pricing.egress_gib_micros': { type: 'number', default: 40000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a sandbox sends to the internet (40000 = $0.04/GiB). Counted on the host: guest traffic to public addresses plus the egress proxy for domain-policy sandboxes. Not counted: preview/edge traffic, sandbox-to-sandbox, volumes and object storage, downloads. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'pricing.residential_proxy_gib_micros': { type: 'number', default: 8000000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB moved through the residential proxy (8000000 = $8/GiB), both directions, counted on the host at the provider socket (TLS and CONNECT overhead included, the unit the provider bills). Charged on top of pricing.egress_gib_micros. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
+  'pricing.isp_ip_month_micros': { type: 'number', default: 5000000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per IP-month'), description: 'µ$ per month for one static ISP IP a browser profile (or a browser without one) holds (5000000 = $5/month; ispSweep.ts). Charged per started hour the IP is claimed, at this price over 730 hours, whether or not a browser runs. The traffic through it is ordinary egress (pricing.egress_gib_micros), not residential. Applies from the next settlement; charged hours keep their price.' },
   'residential.keep_gb': { type: 'number', default: 2, min: 0, max: 1000, category: 'limits', description: 'GB of residential proxy traffic the provider sub-user of this deployment (IPROYAL_PROXY_USERNAME) keeps: every 5 minutes the leader moves the shortfall from the provider account pool, which the provider\'s own auto top-up refills (residentialRefill.ts). An empty sub-user fails every residential connection closed. 0 = never move traffic.' },
   'residential.monthly_cap_gb': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'Stop moving residential proxy traffic into the sub-user once the provider account has bought this many GB in the current UTC month (its orders, every environment together), and page. Bounds what the provider\'s auto top-up can spend in a month to this plus one top-up. 0 = no cap.' },
   'pricing.template_build_minute_micros': { type: 'number', default: 1800, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per build-minute'), description: 'µ$ per wall-clock minute of a template build (1800 = $0.108/hour). Billed for the final attempt when the build is ready, fails on the tenant\'s own step, or is cancelled mid-build; a build reaped past its visibility timeout bills only when its streamed log shows the tenant\'s own step failed (the host never reported, which is otherwise a platform fault). Platform faults, retried attempts, builds whose command was never claimed, and global templates are free. Applies to builds completing after the change.' },
@@ -1498,6 +1509,7 @@ export const K = {
   OUTPUT_TOKENS_PRICE: 'pricing.output_tokens_micros',
   EGRESS_PRICE:       'pricing.egress_gib_micros',
   RESIDENTIAL_PRICE:  'pricing.residential_proxy_gib_micros',
+  ISP_IP_PRICE:       'pricing.isp_ip_month_micros',
   BUILD_MINUTE_PRICE: 'pricing.template_build_minute_micros',
   SNAPSHOT_PRICE:     'pricing.snapshot_gib_hour_micros',
   WORKER_STORAGE_PRICE: 'pricing.worker_storage_gib_micros',
