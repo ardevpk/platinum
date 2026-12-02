@@ -421,6 +421,44 @@ class InferenceError(BaseModel):
     error: Error
 
 
+class BrowserEventType(Enum):
+    """
+    Also the webhook event name (x-pt-event).
+    """
+    browser_created = 'browser.created'
+    browser_ready = 'browser.ready'
+    browser_failed = 'browser.failed'
+    browser_paused = 'browser.paused'
+    browser_resumed = 'browser.resumed'
+    browser_deleted = 'browser.deleted'
+
+
+class BrowserEvent(BaseModel):
+    """
+    One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`.
+    """
+    id: str = Field(..., description='bev_… The same id in the list and in the webhook delivery: dedupe on it.')
+    type: BrowserEventType
+    browser_id: str
+    org_id: str
+    status: str = Field(..., description='The browser status when the event was recorded (a Browser `status` value).')
+    sandbox_id: str | None
+    region: str | None
+    seq: conint(ge=1) = Field(..., description='1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list.')
+    occurred_at: AwareDatetime
+    reason: str | None = Field(None, description='Why the browser failed. browser.failed only.')
+
+
+class BrowserEventPage(BaseModel):
+    """
+    Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored.
+    """
+    rows: list[BrowserEvent]
+    has_more: bool
+    next_cursor: str | None
+    retention_days: int = Field(..., description='Events older than this are not returned.')
+
+
 class StoredResourceKind(Enum):
     """
     What the volume meter bills.

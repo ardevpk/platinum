@@ -22,6 +22,7 @@ import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
+import { recordBrowserEvent } from './events';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
@@ -311,8 +312,9 @@ async function cleanIfDeleted(auth: AuthCtx, id: string): Promise<boolean> {
 // failed, and DELETE /v1/browsers/:id retries it.
 async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<void> {
   const now = new Date();
-  await db.update(browsers).set({ failedAt: now, lastError: why, updatedAt: now })
-    .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
+  const failed = await db.update(browsers).set({ failedAt: now, lastError: why, updatedAt: now })
+    .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+  if (failed.length) await recordBrowserEvent(id, 'browser.failed', 'failed', why);
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
   if (row) await deleteSandboxes(auth, row).catch((e) => console.warn('[browsers] cleanup', id, (e as Error).message));
 }
@@ -448,6 +450,7 @@ async function initialize(
       const kept = await db.update(browsers).set({ sandboxId, updatedAt: new Date() })
         .where(and(eq(browsers.id, id), isNull(browsers.deletedAt))).returning({ id: browsers.id });
       if (!kept.length && await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
+      if (kept.length) await recordBrowserEvent(id, 'browser.created', 'starting');
     }
     if (res.status >= 400 || !sandboxId) throw new Error(`sandbox create answered ${res.status}: ${res.body?.error ?? 'no sandbox id'}`);
     // Create exposes the port itself when its 60 s hold saw the box running, and
@@ -484,8 +487,9 @@ async function initialize(
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
     }
     const now = new Date();
-    await db.update(browsers).set({ readyAt: now, updatedAt: now })
-      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
+    const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
+      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+    if (readied.length) await recordBrowserEvent(id, 'browser.ready', 'running');
   } catch (e) {
     if (e instanceof BrowserError) throw e;
     if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
@@ -566,7 +570,9 @@ export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserVi
   if (res.status === 409 && res.body?.code === 'sandbox_not_running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
   if (res.status >= 400) throw passthrough(res);
   await touch(id);
-  return loadView(auth, id);
+  const v = await loadView(auth, id);
+  await recordBrowserEvent(id, 'browser.paused', v.status);
+  return v;
 }
 
 export async function resumeBrowser(auth: AuthCtx, id: string) {
@@ -585,7 +591,9 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   } catch (e) {
     throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
   }
-  return withCdp(await loadView(auth, id), await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
+  const v = await loadView(auth, id);
+  await recordBrowserEvent(id, 'browser.resumed', v.status);
+  return withCdp(v, await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
 
 export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: boolean) {
@@ -615,7 +623,8 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
   await deleteSandboxes(auth, row);
   if (!row.deletedAt) {
     const now = new Date();
-    await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
+    const marked = await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt))).returning({ id: browsers.id });
+    if (marked.length) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
   }
   return { id, status: 'deleted' };
 }

@@ -383,6 +383,39 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['error'],
   },
+  // ── Browser lifecycle events (/v1/browsers/events, browsers/events.ts) ──
+  BrowserEventType: {
+    type: 'string', enum: ['browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted'],
+    description: 'Also the webhook event name (x-pt-event).',
+  },
+  BrowserEvent: {
+    type: 'object',
+    description: 'One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`.',
+    properties: {
+      id: { type: 'string', description: 'bev_… The same id in the list and in the webhook delivery: dedupe on it.' },
+      type: ref('BrowserEventType'),
+      browser_id: { type: 'string' },
+      org_id: { type: 'string' },
+      status: { type: 'string', description: 'The browser status when the event was recorded (a Browser `status` value).' },
+      sandbox_id: { type: ['string', 'null'] },
+      region: { type: ['string', 'null'] },
+      seq: { type: 'integer', minimum: 1, description: '1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list.' },
+      occurred_at: { type: 'string', format: 'date-time' },
+      reason: { type: 'string', description: 'Why the browser failed. browser.failed only.' },
+    },
+    required: ['id', 'type', 'browser_id', 'org_id', 'status', 'sandbox_id', 'region', 'seq', 'occurred_at'],
+  },
+  BrowserEventPage: {
+    type: 'object',
+    description: 'Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored.',
+    properties: {
+      rows: { type: 'array', items: ref('BrowserEvent') },
+      has_more: { type: 'boolean' },
+      next_cursor: { type: ['string', 'null'] },
+      retention_days: { type: 'integer', description: 'Events older than this are not returned.' },
+    },
+    required: ['rows', 'has_more', 'next_cursor', 'retention_days'],
+  },
   // ── Billing (/v1/billing) ──
   StoredResourceKind: { type: 'string', enum: ['volume', 'volume_snapshot', 'scratch', 'worker_storage'], description: 'What the volume meter bills.' },
   MountImagePinCommit: {
@@ -2324,6 +2357,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '202': { type: 'object', description: 'The pull is still running: POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed with reason pull_pending and the command_id to POST again with. A pull sent while the mount is already pulling waits on that pull.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
     '409': ref('ApiError'), '503': ref('ApiError'),
   },
+  'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
+  'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
   'GET /v1/me': { '200': ref('Identity') },
   'GET /health': { '200': ref('Health') },
@@ -2350,6 +2385,17 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('since_ms', 'integer', false, { description: 'Window start, epoch ms (default 30 days ago).' }),
     q('until_ms', 'integer', false, { description: 'Window end, epoch ms (default now).' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Resources listed (default 200). Totals always cover the whole window.' }),
+  ],
+  // api/browserEvents.ts: the same three on both.
+  'GET /v1/browsers/events': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }),
+    q('cursor', 'string', false, { description: 'next_cursor from the previous page.' }),
+    q('since', 'string', false, { format: 'date-time', description: 'Only events at or after this time. Never older than 7 days.' }),
+  ],
+  'GET /v1/browsers/{id}/events': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }),
+    q('cursor', 'string', false, { description: 'next_cursor from the previous page.' }),
+    q('since', 'string', false, { format: 'date-time', description: 'Only events at or after this time. Never older than 7 days.' }),
   ],
   'POST /v1/sandboxes': [
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),

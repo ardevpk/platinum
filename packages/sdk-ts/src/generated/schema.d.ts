@@ -340,6 +340,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles": {
         parameters: {
             query?: never;
@@ -365,6 +381,22 @@ export interface paths {
         };
         get: operations["getV1BrowsersProfilesIdState"];
         put: operations["putV1BrowsersProfilesIdState"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdEvents"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1926,6 +1958,37 @@ export interface components {
                 type?: string;
                 code?: number | string;
             };
+        };
+        /**
+         * @description Also the webhook event name (x-pt-event).
+         * @enum {string}
+         */
+        BrowserEventType: "browser.created" | "browser.ready" | "browser.failed" | "browser.paused" | "browser.resumed" | "browser.deleted";
+        /** @description One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`. */
+        BrowserEvent: {
+            /** @description bev_… The same id in the list and in the webhook delivery: dedupe on it. */
+            id: string;
+            type: components["schemas"]["BrowserEventType"];
+            browser_id: string;
+            org_id: string;
+            /** @description The browser status when the event was recorded (a Browser `status` value). */
+            status: string;
+            sandbox_id: string | null;
+            region: string | null;
+            /** @description 1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list. */
+            seq: number;
+            /** Format: date-time */
+            occurred_at: string;
+            /** @description Why the browser failed. browser.failed only. */
+            reason?: string;
+        };
+        /** @description Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored. */
+        BrowserEventPage: {
+            rows: components["schemas"]["BrowserEvent"][];
+            has_more: boolean;
+            next_cursor: string | null;
+            /** @description Events older than this are not returned. */
+            retention_days: number;
         };
         /**
          * @description What the volume meter bills.
@@ -4543,6 +4606,37 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                since?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersProfiles: {
         parameters: {
             query?: {
@@ -4662,6 +4756,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                since?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserEventPage"];
                 };
             };
             /** @description Unauthorized */

@@ -264,6 +264,7 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 | `pause(id)` / `resume(id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | Mint `{ cdp_url, expires_at }`; `rotate` invalidates every earlier URL |
 | `delete(id)` | Delete the browser and its profile permanently |
+| `events(id, { limit?, cursor?, since? })` / `allEvents({ limit?, cursor?, since? })` | One page `{ rows, has_more, next_cursor }` of one browser's / every browser's [lifecycle events](../browsers.md#events), oldest first, last 7 days |
 | `saveProfile(id, profileId)` | Overwrite a saved profile with this running browser's cookies and localStorage |
 | `profiles.create(name)` / `profiles.list({ limit?, offset? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values |
 | `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |

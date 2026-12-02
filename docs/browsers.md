@@ -278,6 +278,64 @@ pt browser rm brw_01...
 curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+## Events
+
+A browser records an event each time the browsers API changes its state. Read the events, or receive them as [webhooks](webhooks.md#browser-events).
+
+| Event | When | `status` |
+|---|---|---|
+| `browser.created` | The create has made the browser's sandbox. | `starting` |
+| `browser.ready` | Chromium answers, and the create returns. | `running` |
+| `browser.failed` | The create failed. `reason` says why. | `failed` |
+| `browser.paused` | `pause` returned. | `paused`, or `pausing` while the stop finishes |
+| `browser.resumed` | `resume` returned, and Chromium answers again. | `running` |
+| `browser.deleted` | `delete` deleted the browser. A repeated `delete` adds no event. | `deleted` |
+
+Each event is `{ id, type, browser_id, org_id, status, sandbox_id, region, seq, occurred_at }`. A `browser.failed` event adds `reason`. `status` is the browser's status when the event was recorded.
+
+`seq` counts 1, 2, 3 for each browser. Sort a browser's events by `seq`. A gap in `seq` means you missed an event.
+
+A create refused before its sandbox exists records no event. The create call returns the error instead.
+
+```ts
+const { rows } = await client.browsers.events(browser.id);
+for (const e of rows) console.log(e.seq, e.type, e.status);
+
+// Every browser's events since a time, page by page.
+let cursor: string | undefined;
+do {
+  const page = await client.browsers.allEvents({ since: "2026-12-01T00:00:00Z", cursor });
+  for (const e of page.rows) console.log(e.browser_id, e.seq, e.type);
+  cursor = page.next_cursor ?? undefined;
+} while (cursor);
+```
+```python
+for e in client.browsers.events(browser["id"])["rows"]:
+    print(e["seq"], e["type"], e["status"])
+
+# Every browser's events since a time, page by page.
+cursor = None
+while True:
+    page = client.browsers.all_events(since="2026-12-01T00:00:00Z", cursor=cursor)
+    for e in page["rows"]:
+        print(e["browser_id"], e["seq"], e["type"])
+    cursor = page["next_cursor"]
+    if not cursor:
+        break
+```
+```bash
+pt browser events brw_01...
+pt browser events --since 2026-12-01T00:00:00Z
+```
+```curl
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID/events" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/browsers/events?since=2026-12-01T00:00:00Z&limit=100" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The list holds the last 7 days, oldest first. A page holds 1 to 200 events, default 50. Pass `next_cursor` back as `cursor` for the next page. `next_cursor` is `null` on the last page. `since` starts the list at that time.
+
+An idle pause, a resume on connect, and a Chromium restart send no browser event. The browser's sandbox sends `sandbox.state_updated` for the first two.
+
 ## Saved profiles
 
 A saved profile stores a browser's login state under a name. Sign in once, save the profile, and start later browsers already signed in.

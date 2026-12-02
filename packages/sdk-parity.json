@@ -29,6 +29,8 @@
     { "op": "browsers.pause", "ts": "browsers.pause", "py": "browsers.pause" },
     { "op": "browsers.resume", "ts": "browsers.resume", "py": "browsers.resume" },
     { "op": "browsers.delete", "ts": "browsers.delete", "py": "browsers.delete" },
+    { "op": "browsers.events", "ts": "browsers.events", "py": "browsers.events" },
+    { "op": "browsers.all_events", "ts": "browsers.allEvents", "py": "browsers.all_events" },
     { "op": "browsers.cdp_url", "ts": "browsers.cdpUrl", "py": "browsers.cdp_url" },
     { "op": "browsers.save_profile", "ts": "browsers.saveProfile", "py": "browsers.save_profile" },
     { "op": "browsers.profiles.create", "ts": "browsers.profiles.create", "py": "browsers.profiles.create" },

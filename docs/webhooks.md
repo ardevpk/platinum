@@ -1,10 +1,10 @@
 ---
 icon: Webhook
 title: Webhooks
-description: Signed HTTP events for sandbox, template, and billing changes.
+description: Signed HTTP events for sandbox, browser, template, and billing changes.
 ---
 
-Webhooks push org events to your endpoint as signed HTTP `POST` requests. Use them to react to [sandbox](sandboxes.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts without polling. Manage webhooks in the [dashboard](https://www.platinum.dev/dashboard#webhooks) or with the API.
+Webhooks push org events to your endpoint as signed HTTP `POST` requests. Use them to react to [sandbox](sandboxes.md) and [browser](browsers.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts without polling. Manage webhooks in the [dashboard](https://www.platinum.dev/dashboard#webhooks) or with the API.
 
 ## Configure a webhook
 
@@ -65,8 +65,65 @@ Subscribe with exact event names or `["*"]`. The API rejects patterns like `"san
 | `billing.credits_low` | The org's balance drops below the low-balance threshold. Sent once, and again only after the balance recovers | `balance_micros, balance_usd, threshold_usd` |
 | `billing.credits_exhausted` | The balance goes below zero. Running sandboxes stop after the grace period; nothing is deleted | `balance_micros, balance_usd, threshold_usd, negative_since, grace_minutes, grace_deadline, action` (`"sandboxes_stopped_after_grace"`) |
 | `billing.auto_topup_paused` | Auto top-up stops charging the saved card (a decline, an authentication request, or the daily limit). Sent once per pause | `cause, reason, balance_micros, balance_usd, resumes_automatically`; a daily-limit pause adds `daily_cap_usd, resumes_at` |
+| `browser.created` | A browser create has made its sandbox | One [browser event](#browser-events) |
+| `browser.ready` | A browser's Chromium answers and its create returns | One browser event |
+| `browser.failed` | A browser create failed | One browser event, with `reason` |
+| `browser.paused` | `POST /v1/browsers/:id/pause` returned | One browser event |
+| `browser.resumed` | `POST /v1/browsers/:id/resume` returned and Chromium answers | One browser event |
+| `browser.deleted` | `DELETE /v1/browsers/:id` deleted the browser | One browser event |
 
 The `ping` event comes only from the test endpoint.
+
+A webhook subscribed to `["*"]` also receives event types added later. Ignore types you do not handle.
+
+## Browser events
+
+A `browser.*` delivery's `data` is one item of the [browser events](browsers.md#events) list:
+
+```json
+{
+  "event":       "browser.ready",
+  "org_id":      "org_01K…",
+  "ts":          "2026-12-02T10:00:03.120Z",
+  "delivery_id": "whd_01K…",
+  "data": {
+    "id": "bev_01K…", "type": "browser.ready", "browser_id": "brw_01K…", "org_id": "org_01K…",
+    "status": "running", "sandbox_id": "sbx_01K…", "region": "eu-west", "seq": 2,
+    "occurred_at": "2026-12-02T10:00:03.105Z"
+  }
+}
+```
+
+Deliveries run in parallel and retry on their own schedule, so they can arrive out of order. Order a browser's events by `data.seq`, which counts 1, 2, 3 for each browser.
+
+A gap in `seq` means a missed or late delivery. Read the browser's events from the list to catch up. Dedupe on `data.id`, which is the same in the delivery and in the list.
+
+Subscribe to the browser events you handle:
+
+```ts
+const wh = await client.webhooks.create({
+  url: "https://your.app/hooks/platinum",
+  events: ["browser.ready", "browser.failed", "browser.deleted"],
+});
+```
+
+```python
+wh = client.webhooks.create(
+    "https://your.app/hooks/platinum",
+    events=["browser.ready", "browser.failed", "browser.deleted"],
+)
+```
+
+```bash
+pt webhook create --url https://your.app/hooks/platinum \
+  --events browser.ready,browser.failed,browser.deleted
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/webhooks" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://your.app/hooks/platinum", "events": ["browser.ready", "browser.failed", "browser.deleted"]}'
+```
 
 ## Receive a delivery
 

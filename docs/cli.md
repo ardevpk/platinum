@@ -186,6 +186,7 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |
+| `pt browser events [id] [--since time] [--limit n] [--cursor c]` | Show [lifecycle events](browsers.md#events) of the last 7 days, oldest first. Without an id, every browser's. |
 | `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
 | `pt browser profile create <name>` / `list` / `get <id>` / `rm <id>` | Manage saved profiles. |
 | `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |

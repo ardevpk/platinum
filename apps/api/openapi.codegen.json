@@ -1175,6 +1175,108 @@
           "error"
         ]
       },
+      "BrowserEventType": {
+        "type": "string",
+        "enum": [
+          "browser.created",
+          "browser.ready",
+          "browser.failed",
+          "browser.paused",
+          "browser.resumed",
+          "browser.deleted"
+        ],
+        "description": "Also the webhook event name (x-pt-event)."
+      },
+      "BrowserEvent": {
+        "type": "object",
+        "description": "One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bev_… The same id in the list and in the webhook delivery: dedupe on it."
+          },
+          "type": {
+            "$ref": "#/components/schemas/BrowserEventType"
+          },
+          "browser_id": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "description": "The browser status when the event was recorded (a Browser `status` value)."
+          },
+          "sandbox_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list."
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the browser failed. browser.failed only."
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "browser_id",
+          "org_id",
+          "status",
+          "sandbox_id",
+          "region",
+          "seq",
+          "occurred_at"
+        ]
+      },
+      "BrowserEventPage": {
+        "type": "object",
+        "description": "Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored.",
+        "properties": {
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserEvent"
+            }
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retention_days": {
+            "type": "integer",
+            "description": "Events older than this are not returned."
+          }
+        },
+        "required": [
+          "rows",
+          "has_more",
+          "next_cursor",
+          "retention_days"
+        ]
+      },
       "StoredResourceKind": {
         "type": "string",
         "enum": [
@@ -7043,6 +7145,63 @@
         }
       }
     },
+    "/v1/browsers/events": {
+      "get": {
+        "operationId": "getV1BrowsersEvents",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "next_cursor from the previous page."
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Only events at or after this time. Never older than 7 days."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserEventPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/profiles": {
       "get": {
         "operationId": "getV1BrowsersProfiles",
@@ -7219,6 +7378,71 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/events": {
+      "get": {
+        "operationId": "getV1BrowsersIdEvents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "next_cursor from the previous page."
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Only events at or after this time. Never older than 7 days."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserEventPage"
                 }
               }
             }

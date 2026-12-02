@@ -8,6 +8,7 @@ import { browserProfilesRoute } from './browserProfiles';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
+import { browserEventsRoute } from './browserEvents';
 import { browsersEnabled } from '../config';
 import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
@@ -143,6 +144,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })
+
+  // GET /events and GET /:id/events (api/browserEvents.ts); before /:id, so /events is no browser id.
+  .route('/', browserEventsRoute)
 
   .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
 
