@@ -11,10 +11,9 @@ import { scopeAllows } from '../scopes';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
 import { BrowserError } from '../browsers/service';
 import { MetadataBody, metadataFilter } from '../browsers/metadata';
-import {
-  MAX_PROFILE_STATE_BYTES, createProfile, deleteProfile, getProfile, getProfileState,
-  listProfiles, putProfileState, saveProfile, updateProfile,
-} from '../browsers/profiles';
+// One namespace, not named imports: route tests mock this module with only the functions they
+// use, and a named import of one they leave out would fail the whole file at link time.
+import * as profiles from '../browsers/profiles';
 
 const CreateBody = z.object({
   name: z.string().min(1).max(64),
@@ -50,7 +49,7 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/profiles', async (c) => {
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const res = await answer(c, () => createProfile(c.get('auth'), parsed.data), 201);
+    const res = await answer(c, () => profiles.createProfile(c.get('auth'), parsed.data), 201);
     const body = res.status < 400 ? await res.clone().json() : null;
     await audit(c, 'browser.profile_create', { ...on(body?.id ?? null, res.status < 400), metadata: { exportable: parsed.data.exportable ?? true } });
     return res;
@@ -62,16 +61,16 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ('error' in filter) return c.json({ error: filter.error, code: 'bad_request' }, 400);
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
-    return c.json(await listProfiles(c.get('auth'), limit, offset, filter.match));
+    return c.json(await profiles.listProfiles(c.get('auth'), limit, offset, filter.match));
   })
 
-  .get('/profiles/:id', (c) => answer(c, () => getProfile(c.get('auth'), c.req.param('id'))))
+  .get('/profiles/:id', (c) => answer(c, () => profiles.getProfile(c.get('auth'), c.req.param('id'))))
 
   .patch('/profiles/:id', async (c) => {
     const pid = c.req.param('id');
     const parsed = PatchBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const res = await answer(c, () => updateProfile(c.get('auth'), pid, parsed.data));
+    const res = await answer(c, () => profiles.updateProfile(c.get('auth'), pid, parsed.data));
     // The fields asked for (never the tags' values), a seal by name, a refusal by its code.
     const meta: Record<string, unknown> = { fields: Object.keys(parsed.data).sort() };
     if (parsed.data.exportable !== undefined) meta.exportable = parsed.data.exportable;
@@ -82,7 +81,7 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .delete('/profiles/:id', async (c) => {
     const pid = c.req.param('id');
-    const res = await answer(c, () => deleteProfile(c.get('auth'), pid));
+    const res = await answer(c, () => profiles.deleteProfile(c.get('auth'), pid));
     await audit(c, 'browser.profile_delete', on(pid, res.status < 400));
     return res;
   })
@@ -90,15 +89,15 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .put('/profiles/:id/state', async (c) => {
     const pid = c.req.param('id');
     let body: unknown;
-    try { body = JSON.parse(await readTextCapped(c.req.raw, MAX_PROFILE_STATE_BYTES)); }
+    try { body = JSON.parse(await readTextCapped(c.req.raw, profiles.MAX_PROFILE_STATE_BYTES)); }
     catch (e) {
       await audit(c, 'browser.profile_upload', on(pid, false));
       if (e instanceof JsonBodyTooLargeError) {
-        return c.json({ error: `a profile state is at most ${MAX_PROFILE_STATE_BYTES} bytes`, code: 'payload_too_large', max_bytes: MAX_PROFILE_STATE_BYTES }, 413);
+        return c.json({ error: `a profile state is at most ${profiles.MAX_PROFILE_STATE_BYTES} bytes`, code: 'payload_too_large', max_bytes: profiles.MAX_PROFILE_STATE_BYTES }, 413);
       }
       return c.json({ error: 'body: expected a storage state JSON object', code: 'bad_request' }, 400);
     }
-    const res = await answer(c, () => putProfileState(c.get('auth'), pid, body));
+    const res = await answer(c, () => profiles.putProfileState(c.get('auth'), pid, body));
     await audit(c, 'browser.profile_upload', on(pid, res.status < 400));
     return res;
   })
@@ -111,7 +110,7 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'reading a profile state needs browsers:write', code: 'forbidden' }, 403);
     }
     try {
-      const { json } = await getProfileState(auth, pid);
+      const { json } = await profiles.getProfileState(auth, pid);
       // A credential leaves: every download is recorded.
       await audit(c, 'browser.profile_download', on(pid, true));
       return c.body(json, 200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -127,7 +126,7 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const parsed = SaveBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const res = await answer(c, () => saveProfile(c.get('auth'), id, parsed.data.profile_id));
+    const res = await answer(c, () => profiles.saveProfile(c.get('auth'), id, parsed.data.profile_id));
     await audit(c, 'browser.save_profile', { ...on(parsed.data.profile_id, res.status < 400), metadata: { browser_id: id } });
     return res;
   });

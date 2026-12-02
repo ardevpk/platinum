@@ -564,11 +564,6 @@ export async function listBrowsers(auth: AuthCtx, limit: number, offset: number,
   };
 }
 
-/** listBrowsers bound to one metadata filter: GET /v1/browsers lists this region's page, or this
- *  region's share of a list merged across regions, through it, so every page it reads is filtered. */
-export const browserLister = (match: Metadata) =>
-  (auth: AuthCtx, limit: number, offset: number) => listBrowsers(auth, limit, offset, match);
-
 const touch = (id: string) => db.update(browsers).set({ updatedAt: new Date() }).where(eq(browsers.id, id));
 
 export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
