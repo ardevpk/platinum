@@ -10,6 +10,7 @@ import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
 import type { AuthCtx } from '../auth';
+import { handoffField } from '../browsers/live';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -136,7 +137,11 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(out.body, out.status as any);
   })
 
-  .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
+  // With the browser's handoff (browsers/live.ts): the active one, or the last to end.
+  .get('/:id', (c) => answer(c, async () => {
+    const v = await getBrowser(c.get('auth'), c.req.param('id'));
+    return { ...v, handoff: await handoffField(v) };
+  }))
 
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');

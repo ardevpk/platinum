@@ -308,6 +308,150 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/cdp-url" \
   -d '{"rotate": true}'
 ```
 
+## Live view
+
+A live link shows a browser's screen to someone who must not hold its CDP URL. Embed it in your app, or send it to a person.
+
+The control plane checks every command on the link against its mode. The page's own controls are not the boundary. A link holds no credential for the browser's CDP port, so it cannot become a full CDP connection.
+
+| Mode | The person can | The person cannot |
+|---|---|---|
+| `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
+| `control` | Also click, type, scroll, go back and forward, reload, and answer dialogs. | Run script, read cookies, storage or network traffic, or open a new URL. |
+
+### Create a live link
+
+```ts
+const link = await client.browsers.liveUrl(browser.id, { mode: "view", ttlSeconds: 600 });
+console.log(link.url);
+```
+```python
+link = client.browsers.live_url(browser["id"], mode="view", ttl_seconds=600)
+print(link["url"])
+```
+```bash
+pt browser live-url brw_01... --mode view --ttl 600
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "view", "ttl_seconds": 600}'
+```
+
+The answer has four fields you use:
+
+- `url` is the page to show or embed.
+- `cdp_url` is the same link as a CDP WebSocket URL, for a viewer of your own.
+- `expires_at` ends new connections. A connection already open stays open.
+- `id` names the link, so you can revoke it.
+
+`mode` defaults to `view`. `ttl_seconds` accepts 60 to 86400, and the default is 3600. Mint one link per viewer.
+
+### Embed the live page
+
+```html
+<iframe
+  src="https://platinum.dev/live#wss://3000-01kx....sbx.platinum.dev/?t=lv1...."
+  style="width: 100%; aspect-ratio: 16 / 10; border: 0"
+  allow="clipboard-read; clipboard-write"></iframe>
+```
+
+Use the `url` from the answer as `src`. The page shows the browser's tabs and follows the tab the agent uses. A `view` link shows "View only" and sends no input. A `control` link sends your mouse and keyboard after you press "Take control".
+
+Any site may frame the page. The link rides in the URL fragment, which no server receives. Whoever holds the URL has the link, so treat it as a secret.
+
+The page posts messages to its parent window. Each is `{ type: "platinum.live", event }`, where `event` is `connected`, `disconnected` or `handoff_ended`. A `handoff_ended` message also carries `status`.
+
+### Hand off to a person
+
+A handoff gives a person control of the browser while the agent waits. Use it when a page needs a 2FA code, a login or a CAPTCHA.
+
+```ts
+const h = await client.browsers.handoff.start(browser.id, {
+  instructions: "Enter the code we texted you, then press Done.",
+  timeoutSeconds: 600,
+});
+// Show h.url to the person.
+```
+```python
+h = client.browsers.handoff.start(browser["id"],
+                                  instructions="Enter the code we texted you, then press Done.",
+                                  timeout_seconds=600)
+# Show h["url"] to the person.
+```
+```bash
+pt browser handoff start brw_01... --instructions "Enter the code we texted you, then press Done." --timeout 600
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/handoff" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"instructions": "Enter the code we texted you, then press Done.", "timeout_seconds": 600}'
+```
+
+The answer is a `control` link plus `handoff`. The page shows the instructions with a Done and a "Can't do it" button. A browser has one active handoff at a time. A second start answers 409 `handoff_active`.
+
+While the handoff is active, the browser's other CDP connections lose what would race the person:
+
+- `block: "input"`, the default, refuses `Input` commands, navigation, opening and closing tabs, and dialogs. The agent can still read the page.
+- `block: "all"` refuses every command except what keeps the browser responsive.
+
+Each refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
+
+A handoff ends in one of three ways. The person presses Done or "Can't do it", you complete it, or its timeout passes. `timeout_seconds` accepts 30 to 3600, and the default is 600. The handoff's link stops working when the handoff ends.
+
+```ts
+await client.browsers.handoff.complete(browser.id, { result: "done" });
+const { handoff } = await client.browsers.handoff.get(browser.id);
+```
+```python
+client.browsers.handoff.complete(browser["id"], result="done")
+handoff = client.browsers.handoff.get(browser["id"])["handoff"]
+```
+```bash
+pt browser handoff complete brw_01...
+pt browser handoff status brw_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/handoff/complete" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{"result": "done"}'
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The `handoff` field of `GET /v1/browsers/{id}` holds the active handoff, or the last one to end. Its `status` is `active`, `done`, `failed` or `timeout`. Poll it to learn when the agent may go on. Completing a handoff that is not active answers 409 `no_active_handoff`.
+
+### Revoke a live link
+
+Revoking a link refuses new connections and closes open ones.
+
+```ts
+await client.browsers.revokeLiveUrl(browser.id, link.id);
+```
+```python
+client.browsers.revoke_live_url(browser["id"], link["id"])
+```
+```bash
+pt browser revoke-live-url brw_01... lvl_01...
+```
+```curl
+curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url/$LINK_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+[Rotating the CDP URL](#rotate-cdp-urls) revokes every live link of the browser.
+
+### Build your own viewer
+
+Connect any CDP client to `cdp_url`. Both modes accept discovery and screencast commands:
+
+- `Target.setDiscoverTargets`, `getTargets`, `getTargetInfo`, `attachToTarget` with `flatten: true`, and `detachFromTarget`.
+- `Page.startScreencast`, `stopScreencast`, `screencastFrameAck`, `captureScreenshot` and `getLayoutMetrics`.
+- `Browser.getVersion`, and `Runtime.evaluate` of `performance.timeOrigin` only, with `returnByValue: true`.
+
+A `control` link also accepts `Input.dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`, `imeSetComposition`, `dispatchTouchEvent` and `dispatchDragEvent`. It accepts `Page.bringToFront`, `reload`, `getNavigationHistory`, `navigateToHistoryEntry` and `handleJavaScriptDialog` too. Any other command answers a CDP error, and the connection stays open.
+
+Two more methods are answered by Platinum, not Chromium. `Platinum.getLiveInfo` returns the link's mode, expiry and active handoff. `Platinum.completeHandoff` with `{"result": "done"}` ends the handoff from its own link. The link also receives `Platinum.handoffStarted` and `Platinum.handoffEnded` events.
+
+The live view uses CDP screencast frames, so it shows page content only. Native pickers, permission prompts and file choosers do not appear.
+
 ## Delete a browser
 
 Deleting a browser deletes its disk and the profile on it, permanently. It never deletes a [saved profile](#saved-profiles). To keep the browser's logins, save them to a profile first.

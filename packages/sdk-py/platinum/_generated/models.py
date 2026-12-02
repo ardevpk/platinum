@@ -118,6 +118,54 @@ class SandboxKeyMinted(SandboxKey):
     token: str
 
 
+class BrowserLiveMode(Enum):
+    """
+    view: watch. control: watch and send mouse, keys and text.
+    """
+    view = 'view'
+    control = 'control'
+
+
+class BrowserHandoffStatus(Enum):
+    active = 'active'
+    done = 'done'
+    failed = 'failed'
+    timeout = 'timeout'
+
+
+class BrowserHandoffBlock(Enum):
+    """
+    What the browser's other CDP connections lose while a handoff is active.
+    """
+    input = 'input'
+    all = 'all'
+
+
+class BrowserLiveUrl(BaseModel):
+    """
+    A live link: the browser's screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.
+    """
+    id: str = Field(..., description='lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.')
+    mode: BrowserLiveMode
+    url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
+    cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
+    expires_at: str
+
+
+class BrowserHandoff(BaseModel):
+    """
+    A person has, or had, the browser. While `active`, the browser's other CDP connections lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error.
+    """
+    id: str = Field(..., description='hnd_<ulid>')
+    status: BrowserHandoffStatus
+    block: BrowserHandoffBlock
+    instructions: str | None
+    started_at: str
+    expires_at: str = Field(..., description='When an active handoff ends by itself, as timeout.')
+    ended_at: str | None
+    note: str | None = Field(..., description='What the person or the API said when it ended.')
+
+
 class Status(Enum):
     """
     Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.

@@ -85,6 +85,8 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
+import { browserLiveRoute } from './api/browserLive';
+import { cdpMessage, liveUpgrade, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
@@ -2231,6 +2233,8 @@ app.route('/v1/apps', appsRoute);
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
 app.route('/v1/browsers', browsersRoute);
+// Live links and the handoff (browsers/live.ts), behind the same gate.
+app.route('/v1/browsers', browserLiveRoute);
 // Runners: GitHub Actions jobs on sandboxes. runners.enabled off: every route
 // 404s. On: all but the label catalog answer 503 until the runner GitHub App
 // is configured.
@@ -3795,6 +3799,7 @@ const server = Bun.serve(scopeServe({
           // rewritten Host (and the stamped x-pt-peer-ip).
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
+          await tagCdpSocket(r.data);
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -3830,8 +3835,12 @@ const server = Bun.serve(scopeServe({
           // returns false, passing req works). Same pattern as the terminal
           // upgrade below. Header parsing inside resolveSandboxWebSocketUpgrade
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
-          const r = await resolveSandboxWebSocketUpgrade(reqWithPeer);
+          // A live link's token is checked first and swapped for one of ours (browsers/liveRelay.ts).
+          const live = await liveUpgrade(reqWithPeer);
+          if (live instanceof Response) return live;
+          const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer);
           if (r.kind === 'response') return r.response;
+          await tagCdpSocket(r.data, live?.link);
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -4134,6 +4143,8 @@ const server = Bun.serve(scopeServe({
       }
     },
     message(ws, message) {
+      // A live link's command, or an agent's while a person has control (browsers/liveRelay.ts).
+      if (cdpMessage(ws as any, message)) return;
       if ((ws.data as any)?.kind === 'sandbox-proxy') {
         forwardSandboxProxyMessage(ws as any, message);
         return;

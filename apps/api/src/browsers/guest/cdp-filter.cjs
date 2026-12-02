@@ -130,27 +130,32 @@ const REFUSED = 'this browser was created with cdp_access "restricted"';
 const answer = (id, sessionId, code, message) =>
   JSON.stringify({ id, error: { code, message }, ...(typeof sessionId === 'string' ? { sessionId } : {}) });
 
+/** What a connection may send: exact methods, parameter checks, and the reason a refusal names.
+ *  This file's own is the restricted browser's; a live link's view and control scopes are
+ *  narrower ones built from the same parts (apps/api/src/browsers/liveScope.ts). */
+const RESTRICTED = { methods: METHODS, checks: CHECKS, refused: REFUSED };
+
 /** One client message: what goes on to Chromium, or the error the client gets instead.
  *  `sessions`: this connection's sessions as their attach announced them (sessionId -> target). */
-function command(text, sessions) {
+function command(text, sessions, policy = RESTRICTED) {
   let m;
   try { m = JSON.parse(text); } catch { return { reply: answer(0, undefined, -32700, 'Message is not valid JSON') }; }
   if (!m || typeof m !== 'object' || Array.isArray(m)) return { reply: answer(0, undefined, -32600, 'Message must be an object') };
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
   if (id !== m.id) return { reply: answer(0, m.sessionId, -32600, "Message must have an integer 'id' property") };
   if (typeof m.method !== 'string') return { reply: answer(id, m.sessionId, -32600, "Message must have a string 'method' property") };
-  if (!METHODS.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${REFUSED}`) };
+  if (!policy.methods.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${policy.refused}`) };
   if (m.sessionId !== undefined) {
     const t = typeof m.sessionId === 'string' ? sessions.get(m.sessionId) : undefined;
     if (!t) return { reply: answer(id, m.sessionId, -32001, `No session ${JSON.stringify(m.sessionId)} on this connection`) };
     if (!webTarget(t) && !ON_CLOSED.has(m.method)) {
-      return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused on ${t.url || t.type}, which is not a web page: ${REFUSED}`) };
+      return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused on ${t.url || t.type}, which is not a web page: ${policy.refused}`) };
     }
   }
   const p = m.params === undefined ? {} : m.params;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { reply: answer(id, m.sessionId, -32602, "'params' must be an object") };
-  const check = CHECKS.get(m.method);
-  if (check && !check(p)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${REFUSED}`) };
+  const check = policy.checks.get(m.method);
+  if (check && !check(p)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
   return { forward: JSON.stringify(m) };
 }
 
@@ -342,4 +347,4 @@ function relay(client, upstream, head, log = () => {}) {
   if (head && head.length) { try { fromClient(head); } catch (e) { close(e.message); } }
 }
 
-module.exports = { relay, command, event, webTarget, METHODS, CHECKS, NEEDLES, MAX_CLIENT_MESSAGE };
+module.exports = { relay, command, event, webTarget, webUrl, METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE };

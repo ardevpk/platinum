@@ -1,0 +1,238 @@
+// Live links and the handoff lock end to end: a real Chromium with the guest's switches behind
+// the real CDP proxy (guest/cdp-proxy.cjs, full access), and in front of it the control plane's
+// relay as the preview gateway runs it (liveRelay.ts: the upgrade's tag, each client message
+// through cdpMessage, each guest message through the link's client). A view link gets frames
+// and has its input refused; a control link clicks and still cannot read a cookie; an agent is
+// held while a handoff is active. Prints how many of Chromium's own CDP methods each scope reaches.
+// Skipped where no Chromium is found (PT_TEST_CHROME, or Playwright's cache).
+
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from './image';
+import { forwardSandboxProxyMessage } from '../sandboxProxy';
+import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
+import { CONTROL_METHODS, VIEW_METHODS, filter } from './liveScope';
+import type { HandoffRecord, LiveClaims } from './live';
+
+function findChrome(): string | null {
+  if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
+  if (process.platform !== 'linux') return null;
+  for (const cache of [process.env.PLAYWRIGHT_BROWSERS_PATH, join(homedir(), '.cache/ms-playwright'), '/opt/pt/ms-playwright']) {
+    if (!cache || !existsSync(cache)) continue;
+    for (const d of readdirSync(cache).filter((x) => /^chromium-\d+$/.test(x)).sort().reverse()) {
+      const p = join(cache, d, 'chrome-linux64/chrome');
+      if (existsSync(p)) return p;
+    }
+  }
+  return null;
+}
+const chrome = findChrome();
+const SBX = 'sbx_01KXE2E0000000000000000000';
+const procs: { kill: (s?: number) => void }[] = [];
+const dirs: string[] = [];
+let guestUrl = '', chromiumPort = 0;
+
+// A page with a button that names its click in the title, and a session cookie.
+const SESSION = 'live-httponly-session-3b7d';
+const site = Bun.serve({
+  port: 0, hostname: '127.0.0.1',
+  fetch: () => new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
+<button onclick="document.title='clicked'">go</button><script>let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`, {
+    headers: { 'content-type': 'text/html', 'set-cookie': `sid=${SESSION}; HttpOnly; Path=/` },
+  }),
+});
+
+// The control plane, as far as these sockets go: the upgrade is tagged before the 101, the edge
+// leg is a WebSocket to the guest's proxy, and messages go through cdpMessage first.
+type As = 'view' | 'control' | 'agent';
+const cp = Bun.serve<any>({
+  port: 0, hostname: '127.0.0.1',
+  async fetch(req, srv) {
+    const as = new URL(req.url).searchParams.get('as') as As;
+    const data: any = { kind: 'sandbox-proxy', sbxId: SBX, previewPort: 3000, pendingFromClient: [], pendingBytes: 0 };
+    const link: LiveClaims | undefined = as === 'agent' ? undefined
+      : { s: SBX, b: 'brw_E2E', o: 'org_e2e', m: as, k: `lvl_${as}`, g: 0, x: Math.floor(Date.now() / 1000) + 600 };
+    _test.markFresh();
+    await tagCdpSocket(data, link);
+    return srv.upgrade(req, { data }) ? undefined : new Response('no upgrade', { status: 400 });
+  },
+  websocket: {
+    open(ws) {
+      const up = new WebSocket(guestUrl);
+      const client = ws.data.wrapClient(ws);
+      up.onmessage = (e) => client.send(String(e.data));
+      up.onclose = () => { try { ws.close(); } catch { /* gone */ } };
+      up.onopen = () => {
+        ws.data.upstream = { get readyState() { return up.readyState; }, bufferedAmount: 0, send: (m: string) => up.send(m), close: () => up.close() };
+        for (const m of ws.data.pendingFromClient) up.send(m);
+        ws.data.pendingFromClient = [];
+      };
+      ws.data.guest = up;
+    },
+    message(ws, m) { if (!cdpMessage(ws as any, m as string)) forwardSandboxProxyMessage(ws as any, m as string); },
+    close(ws) { try { ws.data.guest?.close(); } catch { /* gone */ } },
+  },
+});
+
+beforeAll(async () => {
+  // The handoffs here are set by the tests, not read from a database.
+  _test.setPolling(false);
+  if (!chrome) return;
+  const port = 23000 + Math.floor(Math.random() * 3000) * 2;
+  chromiumPort = port + 1;
+  const profile = mkdtempSync(join(tmpdir(), 'pt-live-e2e-'));
+  dirs.push(profile);
+  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${chromiumPort}`
+    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+  procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { stdout: 'ignore', stderr: 'ignore' }));
+  procs.push(Bun.spawn(['node', join(import.meta.dir, 'guest/cdp-proxy.cjs')], {
+    env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chromiumPort), PT_PROXY_HOST: '127.0.0.1',
+      PT_CDP_FILTER_FILE: join(profile, 'no-filter-here.cjs') } as Record<string, string>,
+    stdout: 'ignore', stderr: 'inherit',
+  }));
+  for (let i = 0; i < 100; i++) {
+    await Bun.sleep(100);
+    if (await fetch(`http://127.0.0.1:${chromiumPort}/json/version`).then((r) => r.ok, () => false)) break;
+  }
+  guestUrl = `ws://127.0.0.1:${port}/`;
+});
+afterAll(() => {
+  for (const p of procs) p.kill(9);
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  site.stop(true); cp.stop(true); _test.reset();
+});
+
+type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
+async function cdp(as: As) {
+  const w = new WebSocket(`ws://127.0.0.1:${cp.port}/?as=${as}`);
+  await new Promise((r, j) => { w.onopen = r; w.onerror = () => j(new Error('no connection')); });
+  let id = 0;
+  const pend = new Map<number, (m: Msg) => void>();
+  const events: Msg[] = [];
+  w.onmessage = (m) => { const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); else events.push(x); };
+  const call = (method: string, params: object = {}, sessionId?: string) => new Promise<Msg>((r) => {
+    const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
+  });
+  return { call, events, close: () => w.close() };
+}
+const SITE = () => `http://127.0.0.1:${site.port}/`;
+
+/** The agent's page on the test site, and a session on it for the given link. */
+async function setUp() {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: SITE() });
+  const { result: { sessionId: a } } = await agent.call('Target.attachToTarget', { targetId, flatten: true });
+  await Bun.sleep(500);
+  return { agent, targetId, a };
+}
+const attach = async (c: Awaited<ReturnType<typeof cdp>>, targetId: string) => {
+  const r = await c.call('Target.attachToTarget', { targetId, flatten: true });
+  return r.result.sessionId as string;
+};
+
+test.skipIf(!chrome)('a view link gets screencast frames; its input, script, network and navigation are refused', async () => {
+  const { agent, targetId, a } = await setUp();
+  const view = await cdp('view');
+  await view.call('Target.setDiscoverTargets', { discover: true });
+  const targets = await view.call('Target.getTargets');
+  expect(targets.result.targetInfos.some((t: any) => t.targetId === targetId)).toBe(true);
+  const s = await attach(view, targetId);
+  expect((await view.call('Page.startScreencast', { format: 'jpeg', quality: 50, maxWidth: 800, maxHeight: 600 }, s)).error).toBeUndefined();
+  let frames = 0;
+  for (let i = 0; i < 60 && frames < 3; i++) {
+    await Bun.sleep(100);
+    for (const e of view.events.splice(0)) {
+      if (e.method === 'Page.screencastFrame' && e.sessionId === s) { frames++; await view.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s); }
+    }
+  }
+  expect(frames).toBeGreaterThanOrEqual(3);
+  const shot = await view.call('Page.captureScreenshot', { format: 'jpeg', quality: 50 }, s);
+  expect(shot.result.data.length).toBeGreaterThan(100);
+  const probe = await view.call('Runtime.evaluate', { expression: 'performance.timeOrigin', returnByValue: true }, s);
+  expect(probe.result.result.value).toBeGreaterThan(1.7e12);
+
+  const tries: [string, object, string?][] = [
+    ['Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left', clickCount: 1 }, s],
+    ['Input.insertText', { text: 'x' }, s],
+    ['Runtime.evaluate', { expression: 'document.cookie', returnByValue: true }, s],
+    ['Network.enable', {}, s], ['Network.getAllCookies', {}], ['Storage.getCookies', {}],
+    ['Page.navigate', { url: 'https://example.com/' }, s], ['Target.createTarget', { url: 'about:blank' }],
+  ];
+  for (const [method, params, sid] of tries) {
+    const r = await view.call(method, params, sid);
+    expect(r.error?.message).toContain('this live link is view only');
+  }
+  // Nothing the view tried reached the page.
+  expect((await agent.call('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, a)).result.result.value).toBe('ready');
+  console.log(`[live e2e] view link: ${frames} screencast frames, ${tries.length}/${tries.length} acting or reading attempts refused`);
+  view.close(); agent.close();
+});
+
+test.skipIf(!chrome)('a control link clicks the page; it still cannot read the cookie jar', async () => {
+  const { agent, targetId, a } = await setUp();
+  const ctl = await cdp('control');
+  const s = await attach(ctl, targetId);
+  await ctl.call('Page.bringToFront', {}, s);
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    const r = await ctl.call('Input.dispatchMouseEvent', { type, x: 50, y: 50, button: 'left', clickCount: 1 }, s);
+    expect(r.error).toBeUndefined();
+  }
+  await Bun.sleep(200);
+  expect((await agent.call('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, a)).result.result.value).toBe('clicked');
+  // The agent can read the cookie; the control link cannot, by any of these.
+  const full = await agent.call('Storage.getCookies', {});
+  expect(JSON.stringify(full)).toContain(SESSION);
+  for (const [method, params, sid] of [['Storage.getCookies', {}], ['Network.getAllCookies', {}], ['Network.getCookies', {}, s],
+    ['Runtime.evaluate', { expression: 'document.cookie' }, s], ['Page.reload', { scriptToEvaluateOnLoad: 'document.cookie' }, s]] as [string, object, string?][]) {
+    const r = await ctl.call(method, params, sid);
+    expect(JSON.stringify(r)).not.toContain(SESSION);
+    expect(r.error?.message).toContain('a control live link sends input and watches');
+  }
+  ctl.close(); agent.close();
+});
+
+test.skipIf(!chrome)('a handoff holds the agent: input refused while the person clicks; it lets go when it ends', async () => {
+  const { agent, targetId, a } = await setUp();
+  const handoff: HandoffRecord = {
+    id: 'hnd_E2E', browser_id: 'brw_E2E', org_id: 'org_e2e', sandbox_id: SBX, status: 'active', block: 'input', instructions: null,
+    link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null,
+  };
+  _test.started(handoff);
+  const blocked = await agent.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 50, y: 50, button: 'left', clickCount: 1 }, a);
+  expect(blocked.error?.message).toContain('a person has control of this browser (handoff hnd_E2E)');
+  expect((await agent.call('Page.navigate', { url: SITE() }, a)).error?.message).toContain('handoff hnd_E2E');
+  // The agent still reads; the person drives.
+  expect((await agent.call('Runtime.evaluate', { expression: '1+1', returnByValue: true }, a)).result.result.value).toBe(2);
+  const person = await cdp('control');
+  const s = await attach(person, targetId);
+  await person.call('Page.bringToFront', {}, s);
+  for (const type of ['mousePressed', 'mouseReleased']) await person.call('Input.dispatchMouseEvent', { type, x: 50, y: 50, button: 'left', clickCount: 1 }, s);
+  await Bun.sleep(200);
+  expect((await agent.call('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, a)).result.result.value).toBe('clicked');
+  // block "all": reads stop too, but a new target is still let go.
+  _test.started({ ...handoff, id: 'hnd_E2E2', block: 'all' });
+  _test.gates.set(SBX, { ...handoff, id: 'hnd_E2E2', block: 'all' });
+  expect((await agent.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a)).error?.message).toContain('handoff hnd_E2E2');
+  expect((await agent.call('Runtime.runIfWaitingForDebugger', {}, a)).error).toBeUndefined();
+  _test.ended({ ...handoff, id: 'hnd_E2E2', status: 'done' });
+  const after = await agent.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }, a);
+  expect(after.error).toBeUndefined();
+  person.close(); agent.close();
+});
+
+test.skipIf(!chrome)('how much of Chromium\'s protocol each connection reaches', async () => {
+  const proto = await fetch(`http://127.0.0.1:${chromiumPort}/json/protocol`).then((r) => r.json()) as { domains: { domain: string; commands?: { name: string }[] }[] };
+  const all = proto.domains.flatMap((d) => (d.commands ?? []).map((c) => `${d.domain}.${c.name}`));
+  const has = new Set(all);
+  const count = (ms: Iterable<string>) => { const xs = [...ms].filter((m) => has.has(m)); return { methods: xs.length, domains: new Set(xs.map((m) => m.split('.')[0])).size }; };
+  const full = { methods: all.length, domains: proto.domains.length };
+  const restricted = count(filter.RESTRICTED.methods), control = count(CONTROL_METHODS), view = count(VIEW_METHODS);
+  console.log(`[live e2e] CDP methods (domains) reachable: full ${full.methods} (${full.domains}), restricted ${restricted.methods} (${restricted.domains}), `
+    + `control ${control.methods} (${control.domains}), view ${view.methods} (${view.domains})`);
+  expect(view.methods).toBe(VIEW_METHODS.length);
+  expect(control.methods).toBe(CONTROL_METHODS.length);
+  expect(view.methods).toBeLessThan(control.methods);
+  expect(control.methods).toBeLessThan(restricted.methods);
+});

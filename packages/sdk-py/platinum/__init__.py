@@ -1288,6 +1288,40 @@ class _Secrets:
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
 
+class _BrowserHandoff:
+    """A person takes the browser for a while (2FA, a CAPTCHA), then hands it back.
+    While a handoff is active, the browser's other CDP connections (the agent's) lose
+    what would race the person: ``block="input"`` (default) refuses Input, navigation,
+    tab and dialog commands; ``block="all"`` refuses everything but what keeps the
+    browser responsive. Each refusal is a CDP error naming the handoff."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def start(self, browser_id: str, instructions: Optional[str] = None,
+              timeout_seconds: Optional[int] = None, block: Optional[str] = None) -> dict[str, Any]:
+        """A control link for the person (``url``, ``cdp_url``) and the ``handoff``.
+        One at a time: a second answers 409 ``handoff_active``. It ends by
+        ``complete``, by the person's Done on the page, or after ``timeout_seconds``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff",
+            json=_compact({"instructions": instructions, "timeout_seconds": timeout_seconds, "block": block})))
+
+    def get(self, browser_id: str) -> dict[str, Any]:
+        """``{"handoff": ...}`` from the browser (``GET /v1/browsers/{id}``): the active handoff,
+        or the last to end; ``None`` when none."""
+        b = cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+        return {"handoff": b.get("handoff")}
+
+    def complete(self, browser_id: str, result: Optional[str] = None,
+                 note: Optional[str] = None) -> dict[str, Any]:
+        """Ends the active handoff (``result`` ``"done"`` or ``"failed"``) and lets the agent go.
+        409 ``no_active_handoff`` when none is active."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff/complete",
+            json=_compact({"result": result, "note": note})))
+
+
 class _Browsers:
     """Headless Chromium with a persistent profile, driven over CDP. Off until
     the operator enables it; every call 404s while it is off."""
@@ -1362,6 +1396,26 @@ class _Browsers:
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
             json={"profile_id": profile_id}))
+
+    def live_url(self, browser_id: str, mode: Optional[str] = None,
+                 ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+        """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
+        for a viewer of your own. ``mode="view"`` (default) watches; ``"control"`` also sends
+        mouse, keys and text. Neither runs script, reads cookies or navigates to a new URL:
+        the control plane enforces it. ``cdp_url(rotate=True)`` revokes every link."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
+            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds})))
+
+    def revoke_live_url(self, browser_id: str, link_id: str) -> dict[str, Any]:
+        """New connections on the link are refused, and open ones close."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url/{_resource_id_segment(link_id, 'live link id')}"))
+
+    @property
+    def handoff(self) -> "_BrowserHandoff":
+        """Hand the browser to a person and back: ``start``, ``get``, ``complete``."""
+        return _BrowserHandoff(self._c)
 
 
 class _BrowserProfiles:
