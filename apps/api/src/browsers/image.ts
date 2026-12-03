@@ -289,12 +289,14 @@ const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && DISPLAY=${X_DIS
  * The socket directory is made afresh by root (a symlink left there is removed, not followed).
  * openbox reads the image's own config with margins added, root's in the run directory: they keep
  * the work area's top bar (HEADFUL_WORK_AREA) out of a maximized window and out of _NET_WORKAREA,
- * which Chromium reads for screen.avail*. Without the image's config, openbox reads its own.
+ * which Chromium reads for screen.avail*. An image with no config to add them to (sed says so in
+ * the log) gets a minimal one: the window still leaves the bar the fingerprint says is there.
  */
 const OPENBOX_RC = '/etc/xdg/openbox/rc.xml';
 const HEADFUL_DISPLAY = `X=${X_SOCKETS}
 rm -rf $X /tmp/.X1-lock; mkdir -m 1777 $X || exit 1
-ob=; sed 's#</openbox_config>#<margins><top>${HEADFUL_WORK_AREA.top}</top>${HEADFUL_WORK_AREA.bottom ? `<bottom>${HEADFUL_WORK_AREA.bottom}</bottom>` : ''}</margins>&#' ${OPENBOX_RC} >$R/openbox.xml && ob="--config-file $R/openbox.xml"
+m='<margins><top>${HEADFUL_WORK_AREA.top}</top></margins>' o=$R/openbox.xml
+sed "s#</openbox_config>#$m&#" ${OPENBOX_RC} >$o; grep -q margins $o || echo "<openbox_config>$m</openbox_config>" >$o
 (while :; do
   ${AS_BROWSER} Xvfb ${X_DISPLAY} -screen 0 ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height}x${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp
   echo "[pt-browser] the display server exited ($?); starting it again"
@@ -303,7 +305,7 @@ ob=; sed 's#</openbox_config>#<margins><top>${HEADFUL_WORK_AREA.top}</top>${HEAD
 done) &
 (while :; do
   until [ -S $X/X1 ]; do sleep 0.1; done
-  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable $ob
+  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable --config-file $o
   echo "[pt-browser] the window manager exited ($?); starting it again"
   sleep 0.5
 done) &

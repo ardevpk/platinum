@@ -65,14 +65,14 @@ function ptStealth(fp, inWorker) {
     Object.defineProperty(proto, prop, { ...d, value: fn });
   };
 
-  /** The drawn network as Chromium shows it to a page (network_state_notifier.cc): the RTT in
-   *  50 ms steps up to 3 s, the downlink in 50 kbit/s steps up to 10 Mbit/s, and the effective
-   *  type of the RTT (net/nqe: 272 ms and up is 3g, 1420 2g, 2010 slow-2g). The native effective
-   *  type is the guest's own estimate: 3g through a slow exit, beside a 4g RTT of 100 ms (Dev,
-   *  residential, 2026-12-03). */
-  function netInfo({ rtt, downlink }) {
-    return { rtt: Math.min(Math.round(rtt / 50) * 50, 3000), downlink: Math.min(Math.round(downlink * 20) / 20, 10),
-      effectiveType: rtt < 272 ? '4g' : rtt < 1420 ? '3g' : rtt < 2010 ? '2g' : 'slow-2g' };
+  /** navigator.connection on this site: the fingerprint's figures for it (fingerprint.ts
+   *  siteFigures), picked by its host, and the effective type. Picked once, before any page
+   *  script, and read through a Reflect.apply taken now: a read calls nothing a page can replace. */
+  function connection(NP, { sites, effectiveType }, host, apply = Reflect.apply) {
+    let h = 0;
+    for (const c of host) h = h * 31 + c.charCodeAt() >>> 0;
+    const [rtt, downlink] = sites[host ? h % 21 : 21], n = { rtt, downlink, effectiveType };
+    for (const k in n) getter(NP, k, (orig) => function () { apply(orig, this, []); return n[k]; });
   }
 
   // navigator.deviceMemory: the native getter first, so a wrong receiver throws its own TypeError.
@@ -95,13 +95,9 @@ function ptStealth(fp, inWorker) {
 
   // navigator.connection: headless Chromium has no network quality estimate (rtt 0). A CDP
   // override of it does not outlive a renderer swap, so it is set here, in pages and workers.
-  if (fp.network) fp = { ...fp, network: netInfo(fp.network) };
-  if (fp.network && g.NetworkInformation) {
-    const NP = g.NetworkInformation.prototype;
-    getter(NP, 'rtt', (orig) => function () { orig.call(this); return fp.network.rtt; });
-    getter(NP, 'downlink', (orig) => function () { orig.call(this); return fp.network.downlink; });
-  }
-  if (fp.network && g.NetworkInformation) getter(g.NetworkInformation.prototype, 'effectiveType', (orig) => function () { orig.call(this); return fp.network.effectiveType; });
+  // A worker takes no host, as Chromium's blob and data workers have none: reading a worker's
+  // location before its own script runs hangs it (Chromium 159).
+  if (fp.network?.sites && g.NetworkInformation) connection(g.NetworkInformation.prototype, fp.network, inWorker ? '' : g.location.hostname);
 
   // Speech voices: the guest has no speech service, so Chromium lists none; a desktop Chrome
   // lists its network voices at least. Voices of our own are SpeechSynthesisVoice objects whose

@@ -49,14 +49,14 @@ const PROBE = `(async () => {
   const worker = await new Promise((res) => { const w = new Worker(URL.createObjectURL(new Blob([
     'let h=0;Error.prepareStackTrace=()=>{h++};console.log(new Error("w"));Error.prepareStackTrace=undefined;'
     + 'const c=new OffscreenCanvas(1,1).getContext("webgl");const e=c&&c.getExtension("WEBGL_debug_renderer_info");'
-    + 'postMessage({h,ua:navigator.userAgent,hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,gl:c&&c.getParameter(e.UNMASKED_RENDERER_WEBGL),rtt:navigator.connection.rtt,ect:navigator.connection.effectiveType})']))); w.onmessage = (e) => res(e.data); });
+    + 'postMessage({h,ua:navigator.userAgent,hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,gl:c&&c.getParameter(e.UNMASKED_RENDERER_WEBGL),rtt:navigator.connection.rtt,dl:navigator.connection.downlink,ect:navigator.connection.effectiveType})']))); w.onmessage = (e) => res(e.data); });
   return {
     hit, worker, tableMs, logMs, ua: navigator.userAgent, brands: navigator.userAgentData.brands.map((b) => b.brand),
     hc: navigator.hardwareConcurrency, dm: navigator.deviceMemory, gl: gl && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL),
     screen: [screen.width, screen.height, screen.availHeight], outer: [outerWidth, outerHeight],
     langs: navigator.languages, locale: Intl.DateTimeFormat().resolvedOptions().locale, tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
     voices: speechSynthesis.getVoices().length, notification: typeof Notification, devices: (await navigator.mediaDevices.enumerateDevices()).length,
-    rtt: navigator.connection.rtt, ect: navigator.connection.effectiveType,
+    rtt: navigator.connection.rtt, dl: navigator.connection.downlink, ect: navigator.connection.effectiveType,
     native: [Navigator.prototype.__lookupGetter__('deviceMemory'), WebGLRenderingContext.prototype.getParameter, console.log, Function.prototype.toString]
       .map((f) => Function.prototype.toString.call(f)),
     // A frame's toString on this realm's functions (each realm has its own registry).
@@ -99,9 +99,15 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   expect([r.hc, r.worker.hc]).toEqual([fp.hardwareConcurrency, fp.hardwareConcurrency]);
   expect([r.dm, r.worker.dm]).toEqual([fp.deviceMemory, fp.deviceMemory]);
   expect([r.gl, r.worker.gl]).toEqual([fp.webgl.renderer, fp.webgl.renderer]);
-  // The drawn RTT in Chromium's own 50 ms steps, and the effective type of an RTT under 272 ms.
-  const rtt = Math.round(fp.network.rtt / 50) * 50;
-  expect([r.rtt, r.worker.rtt, r.ect, r.worker.ect]).toEqual([rtt, rtt, '4g', '4g']);
+  // navigator.connection as Chromium shows it: on the page's host, the drawn figures times a
+  // multiplier of 0.90 to 1.10, then rounded; in the blob worker (no host), only rounded.
+  const { rtt, downlink, effectiveType } = fp.network;
+  const steps = Array.from({ length: 21 }, (_, i) => 0.9 + i / 100);
+  expect(steps.map((m) => Math.round(rtt * m / 50) * 50)).toContain(r.rtt);
+  expect(steps.map((m) => Math.round(Math.min(downlink * m, 10) * 20) / 20)).toContain(r.dl);
+  expect([r.worker.rtt, r.worker.dl]).toEqual([Math.round(rtt / 50) * 50, downlink]);
+  expect([r.ect, r.worker.ect]).toEqual([effectiveType, effectiveType]);
+  expect(effectiveType).toBe('4g');
   expect(r.screen).toEqual([fp.screen.width, fp.screen.height, fp.screen.height - fp.workArea.top - fp.workArea.bottom]);
   expect(r.outer).toEqual([fp.window.width, fp.window.height]);
   expect(r.langs).toEqual(fp.languages);

@@ -808,7 +808,7 @@ Every browser presents one consistent desktop Chrome. The user agent and client 
 `HeadlessChrome` and agree with the platform. The browser also reports a real screen and window
 size, core and memory counts, a WebGL GPU, languages, locale, timezone, network figures and
 speech voices. The same values hold in every page, frame and worker, whatever client library
-you connect with.
+you connect with. Only the network figures vary a little from site to site, as Chrome's do.
 
 The fingerprint is drawn from the saved profile when you pass `profile_id`, and from the browser
 otherwise. So every browser you start from one profile is the same machine.

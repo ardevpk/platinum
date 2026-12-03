@@ -66,9 +66,9 @@ export type Fingerprint = {
   hardwareConcurrency: number;
   deviceMemory: number;
   webgl: { vendor: string; renderer: string };
-  /** The network's RTT (ms) and downlink (Mbit/s) behind navigator.connection, which a page reads
-   *  as Chromium rounds them, with the effective type of that RTT (guest/stealth.cjs netInfo). */
-  network: { rtt: number; downlink: number };
+  /** navigator.connection: the network's RTT (ms) and downlink (Mbit/s), the effective type of
+   *  that RTT, and what a page reads of them on each site (`sites`, siteFigures). */
+  network: { rtt: number; downlink: number; effectiveType: string; sites: [number, number][] };
   /** speechSynthesis.getVoices(): what Chrome on this platform lists with no speech service of
    *  the guest's own (its network voices, plus the OS's local ones). */
   voices: { name: string; lang: string; local: boolean; default?: boolean }[];
@@ -107,6 +107,22 @@ const MAX_WINDOW = { width: 1920, height: 1080 };
 
 const RTTS: readonly (readonly [number, number])[] = [[50, 40], [75, 20], [100, 25], [150, 15]];
 const DOWNLINKS: readonly (readonly [number, number])[] = [[10, 50], [5.65, 15], [8.75, 15], [3.4, 20]];
+/** Chromium's per-site noise on the RTT and downlink is 0.90 to 1.10 in 21 steps, picked by the
+ *  site's host plus a salt of the browser's own (network_state_notifier.cc GetRandomMultiplier). */
+const NET_SALTS: readonly (readonly [number, number])[] = Array.from({ length: 21 }, (_, i) => [i, 1] as const);
+
+/** navigator.connection's [rtt, downlink] as Chromium shows them (network_state_notifier.cc): the
+ *  network's times the site's multiplier, then the RTT in 50 ms steps to 3 s and the downlink in
+ *  50 kbit/s steps to 10 Mbit/s. Entry i is the site whose host hashes to i (guest/stealth.cjs
+ *  connection), at multiplier step i + salt; entry 21 is a context with no host (a worker,
+ *  about:blank), at 1. Drawn here, so the guest only picks. */
+export function siteFigures(rtt: number, downlink: number, salt: number): [number, number][] {
+  const shown = (m: number): [number, number] => [Math.min(Math.round(rtt * m / 50) * 50, 3000), Math.min(Math.round(downlink * m * 20) / 20, 10)];
+  return [...Array.from({ length: 21 }, (_, i) => shown(0.9 + ((i + salt) % 21) / 100)), shown(1)];
+}
+
+/** The effective type Chromium gives an RTT (net/nqe thresholds: 272 ms 3g, 1420 2g, 2010 slow-2g). */
+export const effectiveTypeOf = (rtt: number) => rtt < 272 ? '4g' : rtt < 1420 ? '3g' : rtt < 2010 ? '2g' : 'slow-2g';
 
 // Chrome's network voices (listed by Chrome on every desktop OS), then the OS's own local voices.
 const NETWORK_VOICES: { name: string; lang: string }[] = [
@@ -458,6 +474,7 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
   const { brands, fullVersionList } = chromeBrands(major, fullVersion);
   const screen = pick('screen', SCREENS[platform]);
   const workArea = WORK_AREA[platform];
+  const rtt = pick('rtt', RTTS), downlink = pick('downlink', DOWNLINKS);
   return {
     v: FINGERPRINT_VERSION,
     platform,
@@ -480,7 +497,7 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
     hardwareConcurrency: pick('cores', CORES),
     deviceMemory: pick('memory', MEMORY),
     webgl: pick('gpu', GPUS[platform]),
-    network: { rtt: pick('rtt', RTTS), downlink: pick('downlink', DOWNLINKS) },
+    network: { rtt, downlink, effectiveType: effectiveTypeOf(rtt), sites: siteFigures(rtt, downlink, pick('netsalt', NET_SALTS)) },
     voices: voicesFor(platform, languages[0]),
   };
 }
