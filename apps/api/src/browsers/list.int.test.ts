@@ -189,9 +189,10 @@ describe('the cursor pages a list that is changing', () => {
     const base = Date.now() - 2 * 3_600_000;
     const initial: string[] = [];
     // 30 live browsers, one a second, except a run of 5 that share one millisecond and so are
-    // ordered by id alone; with limit=7 they straddle the boundary between pages 2 and 3.
+    // ordered by id alone. Newest first they hold places 12-16, so with limit=7 the boundary
+    // between pages 2 and 3 (after place 13) cuts through them.
     for (let i = 0; i < 30; i++) {
-      const t = i >= 10 && i < 15 ? base + 10_000 : base + i * 1000;
+      const t = i >= 13 && i < 18 ? base + 17_000 : base + i * 1000;
       initial.push(await browser({ tag, createdAt: new Date(t) }));
     }
     const want = (await pg`SELECT id FROM browsers WHERE metadata->>'run' = ${tag} ORDER BY created_at DESC, id DESC`).map((r: any) => r.id);
