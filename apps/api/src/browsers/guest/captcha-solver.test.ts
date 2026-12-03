@@ -11,7 +11,10 @@ const { watch, path, readWidget } = require('./captcha-solver.cjs');
 const CHALLENGE = 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/light/fbE/new/normal/auto/';
 const FRAME_BOX = { x: 40, y: 250, w: 300, h: 65 };
 const CHECKBOX = { x: 16, y: 20, w: 24, h: 24 };
-const model = (b: typeof FRAME_BOX) => ({ border: [b.x, b.y, b.x + b.w, b.y, b.x + b.w, b.y + b.h, b.x, b.y + b.h], width: b.w, height: b.h });
+const quad = (b: typeof FRAME_BOX) => [b.x, b.y, b.x + b.w, b.y, b.x + b.w, b.y + b.h, b.x, b.y + b.h];
+// The frame has a 2 px border: the checkbox is placed from its content box.
+const model = (b: typeof FRAME_BOX, border = 0) => ({ border: quad({ x: b.x - border, y: b.y - border, w: b.w + 2 * border, h: b.h + 2 * border }), content: quad(b), width: b.w + 2 * border, height: b.h + 2 * border });
+let pages = 0;
 const widgetDoc = (state: 'checkbox' | 'verifying' | 'success') => ({
   nodeType: 9, nodeName: '#document', children: [{ nodeType: 1, nodeName: 'HTML', children: [{ nodeType: 1, nodeName: 'BODY', children: [{
     nodeType: 1, nodeName: 'DIV', shadowRoots: [{ nodeType: 11, nodeName: '#document-fragment', children: [
@@ -23,9 +26,12 @@ const widgetDoc = (state: 'checkbox' | 'verifying' | 'success') => ({
     ] }] }] }] }],
 });
 
-/** A page with one frame. `state(clicks, t)` is what the widget shows; `url(t)` the frame's URL. */
-function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying' | 'success'; url?: (t: number) => string; pageIsFrame?: boolean }) {
+/** A page with one frame. `state(clicks, t)` is what the widget shows; `url(t)` the frame's URL; `hit(sent)` the node
+ *  under the pointer (5 is the widget's frame); `typing(t)` whether a field of the page took a key in the last 2 s. */
+function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying' | 'success'; url?: (t: number) => string; pageIsFrame?: boolean;
+  hit?: (sent: { method: string; params: any }[]) => number; typing?: (t: number) => boolean; page?: string }) {
   let t = 0, clicks = 0;
+  const page = o.page ?? `PS${++pages}`;
   const sent: { method: string; params: any; session?: string; t: number }[] = [];
   const send = async (method: string, params: any = {}, session?: string): Promise<any> => {
     sent.push({ method, params, session, t });
@@ -34,22 +40,29 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
       case 'Target.getTargetInfo': return { targetInfo: { targetId: 'F', type: 'iframe', url: (o.url ?? (() => CHALLENGE))(t) } };
       case 'DOM.getDocument': return { root: widgetDoc(o.state(clicks, t)) };
       case 'DOM.getFrameOwner': return { backendNodeId: 5 };
-      case 'DOM.getBoxModel': return { model: model(params.backendNodeId === 5 ? FRAME_BOX : CHECKBOX) };
+      case 'DOM.getBoxModel': return { model: params.backendNodeId === 5 ? model(FRAME_BOX, 2) : model(CHECKBOX) };
+      case 'DOM.getNodeForLocation': return { backendNodeId: (o.hit ?? (() => 5))(sent) };
       case 'Page.getLayoutMetrics': return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 } };
+      case 'Page.createIsolatedWorld': return { executionContextId: 9 };
+      case 'Runtime.evaluate':
+        if (params.expression === 'document.activeElement') return { result: { type: 'object', subtype: 'node', objectId: 'focused-input' } };
+        if (params.expression.includes('activeElement')) return { result: { type: 'boolean', value: (o.typing ?? (() => false))(t) } };
+        return { result: { type: 'undefined' } };
       case 'Input.dispatchMouseEvent': if (params.type === 'mouseReleased') clicks++; return {};
       default: return {};
     }
   };
-  const run = () => watch({ send, page: 'PS', frame: 'FS', target: { targetId: 'F', type: 'iframe', url: '', parentFrameId: 'P' },
+  const run = () => watch({ send, page, frame: 'FS', target: { targetId: 'F', type: 'iframe', url: '', parentFrameId: 'P' },
     sleep: async (ms: number) => { t += ms; }, now: () => t });
-  return { run, sent, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent') };
+  return { run, sent, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent'), presses: () => sent.filter((s) => s.params?.type === 'mousePressed') };
 }
 
 test('an interactive widget: after the wait for a pass without a click, one click on its checkbox, along a path, in the page', async () => {
   const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox') });
   expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
   const ev = f.input();
-  expect(ev.every((e) => e.session === 'PS')).toBe(true);
+  expect(new Set(ev.map((e) => e.session)).size).toBe(1);
+  expect(ev[0].session).toMatch(/^PS\d+$/);
   const moves = ev.filter((e) => e.params.type === 'mouseMoved');
   const press = ev.find((e) => e.params.type === 'mousePressed')!, release = ev.find((e) => e.params.type === 'mouseReleased')!;
   expect(moves.length).toBeGreaterThanOrEqual(10);
@@ -67,6 +80,48 @@ test('an interactive widget: after the wait for a pass without a click, one clic
   expect(press.t - moves.at(-1)!.t).toBeGreaterThanOrEqual(90);
   expect(release.t - press.t).toBeGreaterThanOrEqual(60);
   expect(press.t).toBeGreaterThanOrEqual(3000);
+});
+
+test('another site\'s frame laid over the checkbox gets no press, whether it is there from the start or appears during the approach', async () => {
+  const still = fake({ state: () => 'checkbox', hit: () => 99 });
+  expect(await still.run()).toEqual({ clicks: 0, why: 'covered' });
+  expect(still.presses()).toEqual([]);
+  // The page shows the overlay once the mouse starts toward the widget: the check at the press sees it.
+  const late = fake({ state: () => 'checkbox', hit: (sent) => (sent.some((s) => s.params?.type === 'mouseMoved') ? 99 : 5) });
+  expect(await late.run()).toEqual({ clicks: 0, why: 'covered' });
+  expect(late.input().some((e) => e.params.type === 'mouseMoved')).toBe(true);
+  expect(late.presses()).toEqual([]);
+});
+
+test('covered between the press and the release: the release still goes (the pressed frame holds the mouse), and no more tries', async () => {
+  const f = fake({ state: () => 'checkbox', hit: (sent) => (sent.some((s) => s.params?.type === 'mousePressed') ? 99 : 5) });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'covered' });
+  expect(f.input().filter((e) => e.params.type !== 'mouseMoved').map((e) => e.params.type)).toEqual(['mousePressed', 'mouseReleased']);
+});
+
+test('a page gets at most three clicks a minute, however many widgets it renders', async () => {
+  const page = `PS-farm-${Date.now()}`;
+  let presses = 0;
+  for (let i = 0; i < 3; i++) {
+    const f = fake({ state: () => 'checkbox', page });
+    await f.run();
+    presses += f.presses().length;
+  }
+  // Each widget alone would take three; the page's three are spent by the first, in under a minute of the fake clock.
+  expect(presses).toBe(3);
+});
+
+test('no click while a field of the page is being typed into; the focus goes back to it after the click', async () => {
+  const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), typing: (t) => t < 12_000 });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+  expect(f.presses()[0].t).toBeGreaterThanOrEqual(12_000);
+  const release = f.sent.findIndex((s) => s.params?.type === 'mouseReleased');
+  const refocus = f.sent.findIndex((s) => s.method === 'Runtime.callFunctionOn');
+  expect(refocus).toBeGreaterThan(release);
+  expect(f.sent[refocus].params).toMatchObject({ objectId: 'focused-input' });
+  expect(f.sent[refocus].params.functionDeclaration).toContain('focus');
+  // All of it in the isolated world the solver made, never the page's own (no contextId-less evaluate).
+  expect(f.sent.filter((s) => s.method === 'Runtime.evaluate').every((s) => s.params.contextId === 9)).toBe(true);
 });
 
 test('a frame attached before its first navigation (no URL yet) is followed until it is the challenge', async () => {

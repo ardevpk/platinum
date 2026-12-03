@@ -31,10 +31,24 @@ afterAll(() => { for (const p of procs) p.kill(9); for (const d of dirs) rmSync(
 
 // Cloudflare's documented test sitekey that always shows the interactive checkbox.
 const INTERACTIVE = '3x00000000000000000000FF';
+// Clicks another site's frame took (the victim of a page that lays it over the widget).
+let victimClicks = 0;
+const html = (body: string) => new Response(body, { headers: { 'content-type': 'text/html' } });
+const widget = `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script><form><div class="cf-turnstile" data-sitekey="${INTERACTIVE}"></div></form>`;
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: () => new Response(`<!doctype html><html><head><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>
-<body style="margin:40px"><form><div class="cf-turnstile" data-sitekey="${INTERACTIVE}"></div></form></body></html>`, { headers: { 'content-type': 'text/html' } }),
+  fetch: (req) => {
+    const u = new URL(req.url);
+    if (u.pathname === '/hit') { victimClicks++; return new Response('ok'); }
+    // Served as http://localhost:<port>, a different site from 127.0.0.1: an out-of-process frame, as a real victim is.
+    if (u.pathname === '/victim') return html(`<body style="margin:0;background:#fee"><button style="width:100%;height:100%" onclick="fetch('/hit')">Delete account</button></body>`);
+    // The overlay: another site's frame over the widget, from the start, or shown at the page's first mouse move.
+    const overlay = (show: boolean) => `<iframe id="v" src="http://localhost:${u.port}/victim" style="position:absolute;left:0;top:0;width:460px;height:200px;border:0;z-index:9;display:${show ? 'block' : 'none'}"></iframe>`;
+    if (u.pathname === '/overlay') return html(`<body style="margin:40px">${widget}${overlay(true)}</body>`);
+    if (u.pathname === '/overlay-late') return html(`<body style="margin:40px">${widget}${overlay(false)}<script>addEventListener('mousemove', () => { document.getElementById('v').style.display = 'block'; }, { once: true });</script></body>`);
+    if (u.pathname === '/typing') return html(`<body style="margin:40px">${widget}<input id="t" style="margin-top:20px;width:400px"></body>`);
+    return html(`<body style="margin:40px">${widget}</body>`);
+  },
 });
 afterAll(() => site.stop(true));
 
@@ -49,8 +63,9 @@ async function cdp(url: string) {
   return { send, close: () => w.close() };
 }
 
-/** Starts Chromium and the proxy (with the solver file or without), opens the page, and waits up to `ms` for a token. */
-async function tokenAfter(withSolver: boolean, ms: number): Promise<number> {
+/** Starts Chromium and the proxy (with the solver file or without), opens the page, and waits up to `ms` for a token.
+ *  `during(send, sessionId)` runs alongside, as a client typing into the page would. */
+async function tokenAfter(withSolver: boolean, ms: number, path = '/', during?: (send: (m: string, p?: object, s?: string) => Promise<any>, s: string) => Promise<void>): Promise<number> {
   const port = 43000 + Math.floor(Math.random() * 2000);
   const profile = mkdtempSync(join(tmpdir(), 'pt-solver-test-')); dirs.push(profile);
   const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
@@ -69,7 +84,8 @@ async function tokenAfter(withSolver: boolean, ms: number): Promise<number> {
     for (let i = 0; i < 100 && !c; i++) { try { c = await cdp(`ws://127.0.0.1:${port}/`); } catch { await Bun.sleep(100); } }
     const { targetId } = await c!.send('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await c!.send('Target.attachToTarget', { targetId, flatten: true });
-    await c!.send('Page.navigate', { url: `http://127.0.0.1:${site.port}/` }, sessionId);
+    await c!.send('Page.navigate', { url: `http://127.0.0.1:${site.port}${path}` }, sessionId);
+    const side = during ? during(c!.send, sessionId) : Promise.resolve();
     for (const end = Date.now() + ms; Date.now() < end;) {
       await Bun.sleep(1000);
       const { root } = await c!.send('DOM.getDocument', { depth: 0 }, sessionId);
@@ -77,8 +93,9 @@ async function tokenAfter(withSolver: boolean, ms: number): Promise<number> {
       if (!q?.nodeId) continue;
       const a: string[] = (await c!.send('DOM.getAttributes', { nodeId: q.nodeId }, sessionId)).attributes ?? [];
       const v = a[a.indexOf('value') + 1];
-      if (a.includes('value') && v) { c!.close(); return v.length; }
+      if (a.includes('value') && v) { await side; c!.close(); return v.length; }
     }
+    await side;
     c!.close();
     return 0;
   } finally { c1.kill(9); c2.kill(9); }
@@ -91,3 +108,24 @@ test.skipIf(!run)('with solve_captchas the browser clicks an interactive Turnsti
 test.skipIf(!run)('without the solver file, nothing clicks: the same widget has no token', async () => {
   expect(await tokenAfter(false, 15_000)).toBe(0);
 }, 40_000);
+
+test.skipIf(!run)('another site\'s frame laid over the widget gets no click: from the start, or shown once the mouse starts moving', async () => {
+  victimClicks = 0;
+  expect(await tokenAfter(true, 25_000, '/overlay')).toBe(0);
+  expect(await tokenAfter(true, 25_000, '/overlay-late')).toBe(0);
+  expect(victimClicks).toBe(0);
+}, 90_000);
+
+test.skipIf(!run)('a client typing into the page keeps every key: the click waits until it stops, and the focus goes back to the field', async () => {
+  const typed = 'the quick brown fox jumps over the lazy dog 0123456789 abcdefghij';
+  let value = '';
+  const tok = await tokenAfter(true, 45_000, '/typing', async (send, s) => {
+    for (let i = 0; i < 50; i++) { const { root } = await send('DOM.getDocument', { depth: 0 }, s); const q = await send('DOM.querySelector', { nodeId: root?.nodeId, selector: '#t' }, s); if (q?.nodeId) { await send('DOM.focus', { nodeId: q.nodeId }, s); break; } await Bun.sleep(100); }
+    // One key every 120 ms for about 8 s: the solver's own wait (3 s) ends while this types.
+    for (const ch of typed) { await send('Input.insertText', { text: ch }, s); await Bun.sleep(120); }
+    await Bun.sleep(12_000);
+    value = (await send('Runtime.evaluate', { expression: 'document.getElementById("t").value', returnByValue: true }, s))?.result?.value ?? '';
+  });
+  expect(value).toBe(typed);
+  expect(tok).toBeGreaterThan(0);
+}, 90_000);
