@@ -8,15 +8,21 @@
 //   view     watch: list and follow the tabs, attach to a page, screencast it, take a still.
 //            No Input, no Runtime (but one fixed read, below), no Network, no navigation.
 //   control  view plus a person's hands: mouse, keys, text, touch, bring a tab to the front,
-//            back and forward, reload, answer a dialog. Still no Runtime, Network, Storage,
-//            DOM or cookie read, so a control link cannot export the browser's session.
+//            reload, answer a dialog. Still no Runtime, Network, Storage, DOM or cookie read,
+//            so a control link cannot export the browser's session. No history navigation:
+//            a full-access browser's first tab starts on chrome://newtab, and a step back
+//            (Page.navigateToHistoryEntry, or the mouse's back button) would land a session
+//            judged a web page at its attach on that page, which runs with powers no site has.
 //
 // The one Runtime call either scope may make is the live view's own probe of a tab's age
 // (apps/web live-session.ts): `performance.timeOrigin`, by value, in exactly that form.
 //
-// While a handoff is active (live.ts), the browser's other CDP connections (the agent's) lose
-// what would race the person: with block "input" every Input method, navigation, tab moves
-// and dialogs; with block "all" everything but what keeps the browser responsive.
+// While a handoff is active (live.ts), the connections through the browser's CDP URL (the
+// agent's) lose what would race the person: with block "input" every Input method, navigation,
+// tab moves and dialogs (script still runs); with block "all" everything but what keeps the
+// browser responsive, and the releases that keeps carry no overrides. Either way the agent's
+// connection stops seeing what the person sends: Network and Fetch events lose bodies, headers
+// and cookies (gateEvent). Live links are never gated: they are the person's (liveRelay.ts).
 
 import type { Socket } from 'node:net';
 
@@ -53,7 +59,7 @@ export const VIEW_METHODS = names(`
 export const CONTROL_METHODS = [...VIEW_METHODS, ...names(`
   Input.dispatchMouseEvent Input.dispatchKeyEvent Input.insertText Input.imeSetComposition Input.dispatchTouchEvent
   Input.dispatchDragEvent
-  Page.bringToFront Page.reload Page.getNavigationHistory Page.navigateToHistoryEntry Page.handleJavaScriptDialog`)];
+  Page.bringToFront Page.reload Page.getNavigationHistory Page.handleJavaScriptDialog`)];
 
 const checks = (extra: [string, (p: any) => boolean][]) => new Map<string, (p: any) => boolean>([
   // Flat sessions only, and drag data without files: the restricted filter's own checks.
@@ -67,8 +73,13 @@ export const POLICIES: Record<LiveMode, Policy> = {
   view: { methods: new Set(VIEW_METHODS), checks: checks([]), refused: 'this live link is view only' },
   control: {
     methods: new Set(CONTROL_METHODS),
-    // A reload may carry a script to run in the page: a control link sends none.
-    checks: checks([['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined]]),
+    checks: checks([
+      // A reload may carry a script to run in the page: a control link sends none.
+      ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined],
+      // The mouse's back and forward buttons step through the tab's history (Chromium 1255
+      // navigates on their release), into chrome://newtab too: no history from a link.
+      ['Input.dispatchMouseEvent', (p) => p.button !== 'back' && p.button !== 'forward'],
+    ]),
     refused: 'a control live link sends input and watches, nothing else',
   },
 };
@@ -78,10 +89,13 @@ export const POLICIES: Record<LiveMode, Policy> = {
 export type HandoffBlock = 'input' | 'all';
 export const HANDOFF_BLOCKS: readonly HandoffBlock[] = ['input', 'all'];
 
-/** block "input": what acts as the user or moves the page under the person's hands. */
+/** block "input": what acts as the user or moves the page under the person's hands, and the two
+ *  ways to send a command this gate would not read: inside a string (sendMessageToTarget, a
+ *  non-flat session's channel) or from the page (exposeDevToolsProtocol gives page script one). */
 const RACES_THE_PERSON = new Set(names(`
   Page.navigate Page.reload Page.navigateToHistoryEntry Page.stopLoading Page.close Page.bringToFront
-  Page.handleJavaScriptDialog Target.createTarget Target.closeTarget Target.activateTarget DOM.setFileInputFiles`));
+  Page.handleJavaScriptDialog Target.createTarget Target.closeTarget Target.activateTarget DOM.setFileInputFiles
+  Target.sendMessageToTarget Target.exposeDevToolsProtocol`));
 /** block "all": what keeps the browser responsive. A target opened during the handoff waits for
  *  every client that holds it (Runtime.runIfWaitingForDebugger), and an agent that intercepts
  *  requests must keep answering them, or the person's page stops loading. */
@@ -98,21 +112,100 @@ export function handoffRefuses(block: HandoffBlock, method: string): boolean {
 
 export type Gate = { id: string; block: HandoffBlock };
 
+/** block "all": a release it lets through releases the request as the browser made it. An
+ *  override would let the agent rewrite what the person's page sends or gets (url, method,
+ *  headers, body, status) or answer an auth challenge with its own credentials. */
+const RELEASE_ONLY: Record<string, (p: any) => object> = {
+  'Fetch.continueRequest': (p) => ({ requestId: p.requestId }),
+  'Fetch.continueResponse': (p) => ({ requestId: p.requestId }),
+  // Default leaves the challenge to the browser (its own prompt, which the person sees, or a cancel).
+  'Fetch.continueWithAuth': (p) => ({
+    requestId: p.requestId, authChallengeResponse: { response: p.authChallengeResponse?.response === 'CancelAuth' ? 'CancelAuth' : 'Default' },
+  }),
+};
+
+const gateError = (id: number, sessionId: unknown, code: number, message: string) => ({
+  reply: JSON.stringify({ id, error: { code, message }, ...(typeof sessionId === 'string' ? { sessionId } : {}) }),
+});
+
 /**
- * One agent message while a handoff is active: forward it (re-serialized, so Chromium reads what
- * was judged), or the CDP error the agent gets instead. A message that is not a CDP command
- * goes on unread: Chromium answers it as it would.
+ * One agent message while a handoff is active: forward it re-serialized, so Chromium reads
+ * exactly what was judged, or the CDP error the agent gets instead. A message this gate cannot
+ * read as a command is refused, never passed on: Chromium's JSON reader accepts text that
+ * JSON.parse refuses (a `\v` escape, a comment, a trailing comma), so "not JSON here" can still
+ * be a command there.
  */
 export function gateCommand(text: string, gate: Gate): { forward: string } | { reply: string } {
+  const held = `a person has control of this browser (handoff ${gate.id}); retry once it ends`;
   let m: any;
-  try { m = JSON.parse(text); } catch { return { forward: text }; }
-  if (!m || typeof m !== 'object' || typeof m.method !== 'string') return { forward: text };
-  if (!handoffRefuses(gate.block, m.method)) return { forward: JSON.stringify(m) };
+  try { m = JSON.parse(text); } catch { return gateError(0, undefined, -32700, `Message is not valid JSON, and ${held}`); }
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return gateError(0, undefined, -32600, `Message must be an object, and ${held}`);
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
-  return {
-    reply: JSON.stringify({
-      id, error: { code: -32000, message: `${m.method} is refused: a person has control of this browser (handoff ${gate.id}); retry once it ends` },
-      ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
-    }),
-  };
+  if (typeof m.method !== 'string') return gateError(id, m.sessionId, -32600, `Message must have a string 'method' property, and ${held}`);
+  if (handoffRefuses(gate.block, m.method)) return gateError(id, m.sessionId, -32000, `${m.method} is refused: ${held}`);
+  const release = gate.block === 'all' ? RELEASE_ONLY[m.method] : undefined;
+  if (release) {
+    const p = m.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};
+    m = { ...m, params: release(p) };
+  }
+  return { forward: JSON.stringify(m) };
+}
+
+// ── handoff: what the agent's connection sees ───────────────────────────────
+
+/** Events that carry what the person sends or receives: requests and responses (Network, Fetch),
+ *  their issues (Audits), and site storage writes (DOMStorage: a login's token). */
+const PRIVATE_EVENTS = /^(?:Network|Fetch|Audits|DOMStorage)\./;
+/** What those events lose, at any depth: bodies, cookies, raw header lines, frame and stream
+ *  payloads, storage values. Each keeps its type (an empty object, list or string), so a client
+ *  that reads the field finds it empty rather than missing. */
+const PRIVATE_KEYS = new Set(['postdata', 'postdataentries', 'cookies', 'associatedcookies', 'blockedcookies',
+  'exemptedcookies', 'rawcookieline', 'cookieline', 'headerstext', 'requestheaderstext', 'payloaddata', 'data',
+  'newvalue', 'oldvalue']);
+const HEADER_KEYS = new Set(['headers', 'requestheaders', 'responseheaders', 'binaryresponseheaders']);
+/** The headers a Fetch event keeps none of. Its other headers stay: the agent must still answer a
+ *  paused request, and a route that continues it with the headers it read must not strip the
+ *  person's request. A Network event only reports, so it loses every header. */
+const CREDENTIAL_HEADERS = new Set(['cookie', 'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']);
+/** Text that names none of these is no message this pass reads (base64 has no dot). */
+const EVENT_NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'DOMStorage.', 'Target.receivedMessageFromTarget'];
+
+const emptied = (x: unknown) => (Array.isArray(x) ? [] : x && typeof x === 'object' ? {} : typeof x === 'string' ? '' : undefined);
+
+function withoutCredentials(h: unknown): unknown {
+  if (Array.isArray(h)) return h.filter((e) => !(e && typeof e === 'object' && typeof e.name === 'string' && CREDENTIAL_HEADERS.has(e.name.toLowerCase())));
+  if (h && typeof h === 'object') return Object.fromEntries(Object.entries(h).filter(([k]) => !CREDENTIAL_HEADERS.has(k.toLowerCase())));
+  return emptied(h);
+}
+
+function blank(v: unknown, keepHeaders: boolean): void {
+  if (Array.isArray(v)) { for (const e of v) blank(e, keepHeaders); return; }
+  if (!v || typeof v !== 'object') return;
+  const o = v as Record<string, unknown>;
+  for (const k of Object.keys(o)) {
+    const lk = k.toLowerCase();
+    const x = PRIVATE_KEYS.has(lk) ? emptied(o[k])
+      : HEADER_KEYS.has(lk) ? (keepHeaders ? withoutCredentials(o[k]) : emptied(o[k]))
+      : (blank(o[k], keepHeaders), o[k]);
+    if (x === undefined) delete o[k]; else o[k] = x;
+  }
+}
+
+/**
+ * One Chromium message on its way to an agent's connection while a handoff is active: the same
+ * text, a blanked one, or null to drop it. An agent with Network or Fetch on would otherwise
+ * read what the person types into a form as it is posted (a password, a one-time code), and the
+ * cookies the site sets. A tunnelled message (a non-flat session's) is dropped: it could carry
+ * any of those. Every other message passes as Chromium sent it: the agent's page state stays
+ * whole for when the handoff ends.
+ */
+export function gateEvent(text: string): string | null {
+  if (!EVENT_NEEDLES.some((n) => text.includes(n))) return text;
+  let m: any;
+  try { m = JSON.parse(text); } catch { return text; }
+  if (!m || typeof m !== 'object' || typeof m.method !== 'string') return text;
+  if (m.method === 'Target.receivedMessageFromTarget') return null;
+  if (!PRIVATE_EVENTS.test(m.method)) return text;
+  blank(m.params, m.method.startsWith('Fetch.'));
+  return JSON.stringify(m);
 }

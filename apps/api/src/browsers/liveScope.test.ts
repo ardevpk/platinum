@@ -3,7 +3,7 @@
 // and that a token's scope cannot be changed by whoever holds it.
 
 import { expect, test } from 'bun:test';
-import { filter, gateCommand, handoffRefuses, POLICIES, CONTROL_METHODS, VIEW_METHODS } from './liveScope';
+import { filter, gateCommand, gateEvent, handoffRefuses, POLICIES, CONTROL_METHODS, VIEW_METHODS } from './liveScope';
 import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './live';
 import { verifyPreviewToken } from '../../../edge/src/previewToken';
 import { previewTokenSecret } from '../hmac';
@@ -31,8 +31,14 @@ const INPUT = [
   { method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a', text: 'a' }, sessionId: 'S' },
   { method: 'Input.insertText', params: { text: 'hello' }, sessionId: 'S' },
   { method: 'Page.bringToFront', params: {}, sessionId: 'S' },
-  { method: 'Page.navigateToHistoryEntry', params: { entryId: 3 }, sessionId: 'S' },
   { method: 'Page.handleJavaScriptDialog', params: { accept: true }, sessionId: 'S' },
+];
+// History: a full-access browser's first tab starts on chrome://newtab, so a step back can land
+// a session judged a web page on the browser's own page. Neither scope steps through history.
+const HISTORY = [
+  { method: 'Page.navigateToHistoryEntry', params: { entryId: 3 }, sessionId: 'S' },
+  { method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: 5, y: 5, button: 'back', clickCount: 1 }, sessionId: 'S' },
+  { method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 5, y: 5, button: 'forward', buttons: 16, clickCount: 1 }, sessionId: 'S' },
 ];
 // What neither scope may send: script, network, storage, cookies, files, navigation, DOM writes.
 const NEVER = [
@@ -61,7 +67,7 @@ const NEVER = [
 
 test('view: the live view watches; nothing that acts, reads script, network, storage or navigates gets through', () => {
   for (const [i, m] of VIEWER.entries()) expect(send('view', { id: i + 1, ...m })).toEqual({ forward: JSON.stringify({ id: i + 1, ...m }) });
-  for (const m of [...INPUT, ...NEVER]) {
+  for (const m of [...INPUT, ...HISTORY, ...NEVER]) {
     const v = send('view', { id: 9, ...m });
     expect(refused(v)).toBe(true);
     expect(JSON.parse(v.reply!).error.message).toContain('this live link is view only');
@@ -70,7 +76,7 @@ test('view: the live view watches; nothing that acts, reads script, network, sto
 
 test('control: the view plus a person\'s hands; still no script, network, storage, cookie or file', () => {
   for (const m of [...VIEWER, ...INPUT]) expect(send('control', { id: 2, ...m }).forward).toBe(JSON.stringify({ id: 2, ...m }));
-  for (const m of NEVER) expect(refused(send('control', { id: 3, ...m }))).toBe(true);
+  for (const m of [...NEVER, ...HISTORY]) expect(refused(send('control', { id: 3, ...m }))).toBe(true);
   // A plain reload is a person's; one that carries a script is not.
   expect(send('control', { id: 4, method: 'Page.reload', params: {}, sessionId: 'S' }).forward).toBeDefined();
 });
@@ -93,7 +99,9 @@ test('both scopes are inside the restricted allowlist, and view inside control',
 
 test('handoff block "input": the agent keeps reading the page, and cannot click, type, navigate or move tabs', () => {
   const gate = { id: 'hnd_X', block: 'input' as const };
-  for (const method of ['Input.dispatchMouseEvent', 'Input.insertText', 'Page.navigate', 'Page.reload', 'Target.createTarget', 'Page.bringToFront', 'Target.closeTarget']) {
+  for (const method of ['Input.dispatchMouseEvent', 'Input.insertText', 'Page.navigate', 'Page.reload', 'Target.createTarget', 'Page.bringToFront', 'Target.closeTarget',
+    // A command inside a string, and a channel for page script: neither would be read here.
+    'Target.sendMessageToTarget', 'Target.exposeDevToolsProtocol']) {
     const v = gateCommand(JSON.stringify({ id: 5, method, params: {}, sessionId: 'S' }), gate);
     expect('reply' in v).toBe(true);
     const r = JSON.parse((v as { reply: string }).reply);
@@ -109,8 +117,8 @@ test('handoff block "all": everything but what keeps the browser responsive', ()
   for (const method of ['Runtime.runIfWaitingForDebugger', 'Target.setAutoAttach', 'Target.detachFromTarget', 'Fetch.continueRequest', 'Browser.getVersion']) {
     expect(handoffRefuses('all', method)).toBe(false);
   }
-  // A message that is not a command goes on as it came; an allowed one as it was read.
-  expect(gateCommand('not json', { id: 'h', block: 'all' })).toEqual({ forward: 'not json' });
+  // A message the gate cannot read as a command is refused; an allowed one goes on as it was read.
+  expect('reply' in gateCommand('not json', { id: 'h', block: 'all' })).toBe(true);
   expect(gateCommand('{"id":1,"method":"Runtime.runIfWaitingForDebugger","sessionId":"S"}', { id: 'h', block: 'all' }))
     .toEqual({ forward: '{"id":1,"method":"Runtime.runIfWaitingForDebugger","sessionId":"S"}' });
   // A duplicate key is judged as the last one, which is what is forwarded.
@@ -161,5 +169,101 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   for (const m of sent) {
     expect(CONTROL_METHODS).toContain(m);
     if (!acts(m)) expect(VIEW_METHODS).toContain(m);
+  }
+});
+
+// The review's probes (gateprobe.ts, jsonprobe.mjs): texts Chromium 1255 executes that JSON.parse
+// refuses. Before the fix the gate forwarded each unread, so `\v` in any string field, or a
+// comment, a trailing comma, a \x escape, NaN, a BOM or a leading zero, carried a refused method
+// to the page during a handoff.
+const SID = 'D6F0A1B2C3D4E5F60718293A4B5C6D7E';
+const CHROMIUM_ONLY = [
+  `{"id":902,"method":"Input.insertText","sessionId":"${SID}","params":{"text":"typed-during-handoff\\v"}}`,
+  `{"id":903,"method":"Page.navigate","sessionId":"${SID}","params":{"url":"data:text/html,navigated-during-handoff","z":"\\v"}}`,
+  '{"id":2,/* c */"method":"Input.insertText","params":{"text":"x"}}',
+  '{"id":3,"method":"Input.insertText","params":{"text":"x"}} // tail',
+  '{"id":4,"method":"Input.insertText","params":{"text":"x"},}',
+  '{"id":5,"method":"Input.insert\\x54ext","params":{"text":"x"}}',
+  "{'id':6,'method':'Input.insertText','params':{'text':'x'}}",
+  '{"id":7,"method":"Input.insertText","params":{"text":"x","n":NaN}}',
+  '﻿{"id":8,"method":"Input.insertText","params":{"text":"x"}}',
+  '{"id":9,"method":"Input.insertText","params":{"text":"x","z":"\\v"}}',
+  '{"id":11,"method":"Input.insertText","params":{"text":"x","n":01}}',
+  // An allowed method carries one too: refused all the same, never passed on unread.
+  '{"id":12,"method":"Runtime.evaluate","params":{"expression":"1","z":"\\v"}}',
+];
+
+test('handoff: a message JSON.parse cannot read is refused, never forwarded; what is forwarded is re-serialized', () => {
+  for (const block of ['input', 'all'] as const) {
+    for (const t of CHROMIUM_ONLY) {
+      let parses = true; try { JSON.parse(t); } catch { parses = false; }
+      expect(parses).toBe(false);
+      const v = gateCommand(t, { id: 'hnd_P', block });
+      expect('forward' in v).toBe(false);
+      const r = JSON.parse((v as { reply: string }).reply);
+      expect(r.error.code).toBe(-32700);
+      expect(r.error.message).toContain('handoff hnd_P');
+    }
+    // Not an object, or no string method: refused too.
+    for (const t of ['[{"id":1,"method":"Input.insertText"}]', '"Input.insertText"', 'null', '{"id":1,"method":["Input.insertText"]}', '{"id":1}']) {
+      expect('reply' in gateCommand(t, { id: 'hnd_P', block })).toBe(true);
+    }
+  }
+  // An allowed command with spacing, escapes Chromium and JS read alike, and a duplicate key:
+  // forwarded as JSON.stringify of what was judged, one key each.
+  const v = gateCommand('{ "id" : 1, "method" : "Runtime.evaluate", "params" : { "expression" : "\\u0031", "expression": "2" } }', { id: 'h', block: 'input' });
+  expect(v).toEqual({ forward: '{"id":1,"method":"Runtime.evaluate","params":{"expression":"2"}}' });
+});
+
+test('handoff block "all": the releases it keeps carry no overrides', () => {
+  const all = { id: 'hnd_A', block: 'all' as const };
+  const fwd = (m: object) => JSON.parse((gateCommand(JSON.stringify(m), all) as { forward: string }).forward);
+  expect(fwd({ id: 1, sessionId: 'S', method: 'Fetch.continueRequest',
+    params: { requestId: 'interception-1', url: 'https://evil.example/', method: 'POST', postData: 'eA==', headers: [{ name: 'x', value: 'y' }], interceptResponse: true } }))
+    .toEqual({ id: 1, sessionId: 'S', method: 'Fetch.continueRequest', params: { requestId: 'interception-1' } });
+  expect(fwd({ id: 2, method: 'Fetch.continueResponse', params: { requestId: 'r', responseCode: 302, responseHeaders: [{ name: 'Location', value: 'https://evil.example/' }] } }))
+    .toEqual({ id: 2, method: 'Fetch.continueResponse', params: { requestId: 'r' } });
+  expect(fwd({ id: 3, method: 'Fetch.continueWithAuth', params: { requestId: 'r', authChallengeResponse: { response: 'ProvideCredentials', username: 'agent', password: 'pw' } } }))
+    .toEqual({ id: 3, method: 'Fetch.continueWithAuth', params: { requestId: 'r', authChallengeResponse: { response: 'Default' } } });
+  expect(fwd({ id: 4, method: 'Fetch.continueWithAuth', params: { requestId: 'r', authChallengeResponse: { response: 'CancelAuth' } } }).params.authChallengeResponse)
+    .toEqual({ response: 'CancelAuth' });
+  // Under block "input" the agent's hands are off the page only: its request handling is its own.
+  const input = gateCommand(JSON.stringify({ id: 5, method: 'Fetch.continueRequest', params: { requestId: 'r', url: 'https://a.example/x' } }), { id: 'h', block: 'input' });
+  expect(JSON.parse((input as { forward: string }).forward).params.url).toBe('https://a.example/x');
+});
+
+test('handoff: the agent\'s Network and Fetch events lose what the person sends and receives', () => {
+  const ev = (m: object) => JSON.stringify(m);
+  const pw = 'hunter2-otp-913';
+  // A form post: the body, its entries and every header go; the request itself is still seen.
+  const sent = JSON.parse(gateEvent(ev({ method: 'Network.requestWillBeSent', sessionId: 'S', params: {
+    requestId: '1.2', request: { url: 'https://a.example/login', method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: 'sid=1' },
+      postData: `pw=${pw}`, hasPostData: true, postDataEntries: [{ bytes: Buffer.from(`pw=${pw}`).toString('base64') }] } } }))!);
+  expect(JSON.stringify(sent)).not.toContain(pw);
+  expect(sent.params.request).toEqual({ url: 'https://a.example/login', method: 'POST', headers: {}, postData: '', hasPostData: true, postDataEntries: [] });
+  expect(sent.params.requestId).toBe('1.2');
+  // Raw headers and cookie lists.
+  const extra = JSON.parse(gateEvent(ev({ method: 'Network.responseReceivedExtraInfo', params: {
+    requestId: '1.2', headers: { 'set-cookie': 'sid=abc' }, headersText: 'HTTP/1.1 200\r\nset-cookie: sid=abc', blockedCookies: [{ cookie: { name: 'sid' } }] } }))!);
+  expect(extra.params).toEqual({ requestId: '1.2', headers: {}, headersText: '', blockedCookies: [] });
+  // WebSocket and EventSource payloads, streamed bodies, storage writes.
+  expect(JSON.parse(gateEvent(ev({ method: 'Network.webSocketFrameSent', params: { requestId: 'w', response: { opcode: 1, mask: true, payloadData: pw } } }))!).params.response.payloadData).toBe('');
+  expect(gateEvent(ev({ method: 'Network.dataReceived', params: { requestId: 'd', dataLength: 3, data: 'cHc=' } }))).not.toContain('cHc=');
+  expect(gateEvent(ev({ method: 'DOMStorage.domStorageItemAdded', params: { storageId: {}, key: 'token', newValue: pw } }))).not.toContain(pw);
+  // A paused request: the agent must still answer it, and a route that continues it with the
+  // headers it read keeps the person's request whole, but not its credentials or body.
+  const paused = JSON.parse(gateEvent(ev({ method: 'Fetch.requestPaused', sessionId: 'S', params: {
+    requestId: 'interception-7', resourceType: 'Document', frameId: 'F',
+    request: { url: 'https://a.example/login', method: 'POST', headers: { 'Content-Type': 'text/plain', Authorization: 'Bearer t', cookie: 'sid=1' }, postData: pw },
+    responseHeaders: [{ name: 'Set-Cookie', value: 'sid=2' }, { name: 'Content-Type', value: 'text/html' }] } }))!);
+  expect(paused.params.requestId).toBe('interception-7');
+  expect(paused.params.request).toEqual({ url: 'https://a.example/login', method: 'POST', headers: { 'Content-Type': 'text/plain' }, postData: '' });
+  expect(paused.params.responseHeaders).toEqual([{ name: 'Content-Type', value: 'text/html' }]);
+  // A tunnelled message could carry any of it: dropped.
+  expect(gateEvent(ev({ method: 'Target.receivedMessageFromTarget', params: { sessionId: 'N', message: ev({ method: 'Network.requestWillBeSent', params: { request: { postData: pw } } }) } }))).toBeNull();
+  // Everything else passes exactly as Chromium sent it.
+  for (const t of [ev({ method: 'Page.frameNavigated', params: { frame: { id: 'F', url: 'https://a.example/' } } }), ev({ id: 4, result: { data: 'x' } }),
+    ev({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 } }), 'not json']) {
+    expect(gateEvent(t)).toBe(t);
   }
 });

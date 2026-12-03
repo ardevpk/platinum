@@ -1290,7 +1290,7 @@ class _Secrets:
 
 class _BrowserHandoff:
     """A person takes the browser for a while (2FA, a CAPTCHA), then hands it back.
-    While a handoff is active, the browser's other CDP connections (the agent's) lose
+    While a handoff is active, connections made with the browser's CDP URL (the agent's) lose
     what would race the person: ``block="input"`` (default) refuses Input, navigation,
     tab and dialog commands; ``block="all"`` refuses everything but what keeps the
     browser responsive. Each refusal is a CDP error naming the handoff."""

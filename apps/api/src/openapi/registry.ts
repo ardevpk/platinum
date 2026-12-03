@@ -130,7 +130,7 @@ export const COMPONENTS: Record<string, JSON> = {
   // name them too, rather than renumbering every other model's.
   BrowserLiveMode: { type: 'string', enum: ['view', 'control'], description: 'view: watch. control: watch and send mouse, keys and text.' },
   BrowserHandoffStatus: { type: 'string', enum: ['active', 'done', 'failed', 'timeout'] },
-  BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What the browser\'s other CDP connections lose while a handoff is active.' },
+  BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose while a handoff is active. Live links are not held.' },
   BrowserLiveUrl: {
     type: 'object',
     description: 'A live link: the browser\'s screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, '
@@ -147,8 +147,9 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   BrowserHandoff: {
     type: 'object',
-    description: 'A person has, or had, the browser. While `active`, the browser\'s other CDP connections lose what would race the person '
-      + '(block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error.',
+    description: 'A person has, or had, the browser. While `active`, connections made with the browser\'s CDP URL (the agent\'s) lose what would race the person '
+      + '(block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, '
+      + 'and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.',
     properties: {
       id: { type: 'string', description: 'hnd_<ulid>' },
       status: ref('BrowserHandoffStatus'),
@@ -1509,7 +1510,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       instructions: { type: 'string', maxLength: 2000, description: 'What the person should do, shown on the live page.' },
       timeout_seconds: { type: 'integer', minimum: 30, maximum: 3600, default: 600, description: 'The handoff ends by itself (timeout) after this.' },
-      block: { type: 'string', enum: ['input', 'all'], default: 'input', description: 'What the browser\'s other CDP connections lose meanwhile.' },
+      block: { type: 'string', enum: ['input', 'all'], default: 'input', description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose meanwhile.' },
     },
   },
   'POST /v1/browsers/{id}/handoff/complete': {

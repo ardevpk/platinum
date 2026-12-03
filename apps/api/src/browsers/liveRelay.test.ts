@@ -140,3 +140,53 @@ test('the guest\'s events reach a link through the filter: tunnelled messages ar
   expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 }, sessionId: 'S' }))).toBeGreaterThan(1);
   expect(s.toClient.map((m) => JSON.parse(m).method)).toEqual(['Page.screencastFrame']);
 });
+
+test('an agent\'s message the gate cannot read is refused while a handoff is active, not forwarded unread', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  _test.gates.set('sbx_A', handoff());
+  // The review's gateprobe.ts texts: Chromium reads `\v`, JSON.parse does not.
+  const typed = '{"id":902,"method":"Input.insertText","sessionId":"S","params":{"text":"typed-during-handoff\\v"}}';
+  const nav = '{"id":903,"method":"Page.navigate","sessionId":"S","params":{"url":"data:text/html,x","z":"\\v"}}';
+  expect(cdpMessage(ws, typed)).toBe(true);
+  expect(cdpMessage(ws, Buffer.from(nav))).toBe(true);
+  expect(s.toGuest).toEqual([]);
+  expect(s.toClient.map((m) => JSON.parse(m).error.code)).toEqual([-32700, -32700]);
+});
+
+test('an agent\'s events while a handoff is active: Network and Fetch lose bodies, headers and cookies; tunnelled messages go', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const post = msg({ method: 'Network.requestWillBeSent', sessionId: 'S', params: { requestId: '9.1',
+    request: { url: 'https://a.example/login', method: 'POST', headers: { Cookie: 'sid=1' }, postData: 'otp=482913', hasPostData: true } } });
+  // No handoff: as Chromium sent it.
+  client.send(post);
+  expect(s.toClient[0]).toBe(post);
+  _test.gates.set('sbx_A', handoff());
+  client.send(post);
+  expect(s.toClient[1]).not.toContain('482913');
+  expect(s.toClient[1]).not.toContain('sid=1');
+  expect(JSON.parse(s.toClient[1]!).params.requestId).toBe('9.1');
+  expect(client.send(msg({ method: 'Target.receivedMessageFromTarget', params: { sessionId: 'N', message: post } }))).toBe(1);
+  expect(s.toClient.length).toBe(2);
+  const frame = msg({ method: 'Page.frameNavigated', params: { frame: { id: 'F', url: 'https://a.example/' } } });
+  client.send(frame);
+  expect(s.toClient[2]).toBe(frame);
+  // Another sandbox's handoff is not this one's.
+  _test.gates.delete('sbx_A');
+  _test.gates.set('sbx_B', handoff({ sandbox_id: 'sbx_B' }));
+  client.send(post);
+  expect(s.toClient[3]).toBe(post);
+});
+
+test('a control link with no handoff binding (the dashboard\'s viewer) is not held either: only the agent\'s CDP URL is', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control', k: 'lvl_dash' }));
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  ws.data.wrapClient(ws).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'operator' }, sessionId: 'S' }));
+  expect(s.toGuest.map((m) => JSON.parse(m).method)).toEqual(['Input.insertText']);
+});

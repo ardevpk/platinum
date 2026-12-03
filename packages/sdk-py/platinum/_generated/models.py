@@ -135,7 +135,7 @@ class BrowserHandoffStatus(Enum):
 
 class BrowserHandoffBlock(Enum):
     """
-    What the browser's other CDP connections lose while a handoff is active.
+    What connections made with the browser's CDP URL (the agent's) lose while a handoff is active. Live links are not held.
     """
     input = 'input'
     all = 'all'
@@ -154,7 +154,7 @@ class BrowserLiveUrl(BaseModel):
 
 class BrowserHandoff(BaseModel):
     """
-    A person has, or had, the browser. While `active`, the browser's other CDP connections lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error.
+    A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.
     """
     id: str = Field(..., description='hnd_<ulid>')
     status: BrowserHandoffStatus

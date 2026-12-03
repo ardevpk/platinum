@@ -16,15 +16,17 @@
 // (token_revocations, by link), and, for a handoff's link, when the handoff ends.
 //
 // The handoff: a person takes the browser for a while. POST /handoff mints a control link bound
-// to it, and until it ends (complete, or its timeout) the browser's other CDP connections lose
-// what would race the person (liveScope.ts handoffRefuses). Its state is one region_state row
-// per browser sandbox, `browser.handoff.<sandbox id>`, which every control-plane process reads
-// (liveRelay.ts polls it each second while it holds a CDP connection to some browser).
+// to it, and until it ends (complete, or its timeout) the connections made with the browser's CDP
+// URL (the agent's) lose what would race the person (liveScope.ts handoffRefuses). Its state is
+// one region_state row per browser sandbox, `browser.handoff.<sandbox id>`, which every
+// control-plane process reads (liveRelay.ts polls it each second while it holds a CDP connection
+// to some browser).
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ulid } from 'ulid';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { tokenRevocations } from '../db/schema';
 import { browsers } from './schema';
 import { orgScope } from '../api/_helpers';
@@ -127,11 +129,16 @@ export async function createLiveUrl(
   return { id: linkId, mode, url: livePageUrl(cdp), cdp_url: cdp, expires_at: new Date(x * 1000).toISOString() };
 }
 
-/** Cuts off one link: new connections are refused, and open ones close (liveRelay.ts). */
+/**
+ * Cuts off one link: new connections are refused, and open ones close (liveRelay.ts): on this
+ * process at once, on the others at their next poll. token_revocations is a GLOBAL table
+ * (db/ownership.ts), read-only on a regional control plane, so the row is written through
+ * dbGlobal and read back from `db`, the region's replicated copy (within replication lag).
+ */
 export async function revokeLiveUrl(auth: AuthCtx, id: string, linkId: string): Promise<{ id: string; revoked: true }> {
   if (!/^lvl_[0-9A-HJKMNP-TV-Z]{26}$/.test(linkId)) throw new BrowserError(400, 'bad_request', 'not a live link id (lvl_…)');
   const row = await getBrowserRow(auth, id);
-  await db.insert(tokenRevocations).values({ token: revocationKey(row.id, linkId), reason: 'live link revoked' }).onConflictDoNothing();
+  await dbGlobal.insert(tokenRevocations).values({ token: revocationKey(row.id, linkId), reason: 'live link revoked' }).onConflictDoNothing();
   onRevoked?.(row.sandboxId!, linkId);
   return { id: linkId, revoked: true };
 }

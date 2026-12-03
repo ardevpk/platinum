@@ -1754,7 +1754,7 @@ export interface components {
         /** @enum {string} */
         BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
         /**
-         * @description What the browser's other CDP connections lose while a handoff is active.
+         * @description What connections made with the browser's CDP URL (the agent's) lose while a handoff is active. Live links are not held.
          * @enum {string}
          */
         BrowserHandoffBlock: "input" | "all";
@@ -1769,7 +1769,7 @@ export interface components {
             cdp_url: string;
             expires_at: string;
         };
-        /** @description A person has, or had, the browser. While `active`, the browser's other CDP connections lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error. */
+        /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
         BrowserHandoff: {
             /** @description hnd_<ulid> */
             id: string;
@@ -6917,7 +6917,7 @@ export interface operations {
                      */
                     timeout_seconds?: number;
                     /**
-                     * @description What the browser's other CDP connections lose meanwhile.
+                     * @description What connections made with the browser's CDP URL (the agent's) lose meanwhile.
                      * @default input
                      * @enum {string}
                      */

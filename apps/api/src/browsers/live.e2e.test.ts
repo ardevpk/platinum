@@ -36,9 +36,10 @@ let guestUrl = '', chromiumPort = 0;
 
 // A page with a button that names its click in the title, and a session cookie.
 const SESSION = 'live-httponly-session-3b7d';
+const FORM = `<title>form</title><form method=post action=/done><input id=pw name=pw autofocus></form><script>onload=()=>pw.focus()</script>`;
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: () => new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
+  fetch: (req) => new URL(req.url).pathname === '/form' ? new Response(FORM, { headers: { 'content-type': 'text/html' } }) : new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
 <button onclick="document.title='clicked'">go</button><script>let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`, {
     headers: { 'content-type': 'text/html', 'set-cookie': `sid=${SESSION}; HttpOnly; Path=/` },
   }),
@@ -115,7 +116,9 @@ async function cdp(as: As) {
   const call = (method: string, params: object = {}, sessionId?: string) => new Promise<Msg>((r) => {
     const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
-  return { call, events, close: () => w.close() };
+  /** A text sent as it is, and its answer (by the id it names). */
+  const raw = (text: string, id: number) => new Promise<Msg>((r) => { pend.set(id, r); w.send(text); });
+  return { call, raw, events, close: () => w.close() };
 }
 const SITE = () => `http://127.0.0.1:${site.port}/`;
 
@@ -254,4 +257,106 @@ test.skipIf(!chrome)('how much of Chromium\'s protocol each connection reaches',
   expect(control.methods).toBe(CONTROL_METHODS.length);
   expect(view.methods).toBeLessThan(control.methods);
   expect(control.methods).toBeLessThan(restricted.methods);
+});
+
+const handoffOf = (over: Partial<HandoffRecord> = {}): HandoffRecord => ({
+  id: 'hnd_E2E3', browser_id: 'brw_E2E', org_id: 'org_e2e', sandbox_id: SBX, status: 'active', block: 'input', instructions: null,
+  link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null, ...over,
+});
+const evalIn = async (c: Awaited<ReturnType<typeof cdp>>, s: string, expression: string) =>
+  (await c.call('Runtime.evaluate', { expression, returnByValue: true }, s)).result?.result?.value;
+
+test.skipIf(!chrome)('the review\'s gate probe: a `\\v` escape no longer carries the agent\'s input or navigation past a handoff', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: `${SITE()}form` });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(500);
+  _test.started(handoffOf());
+  _test.gates.set(SBX, handoffOf());
+  // gateprobe.ts, verbatim but for the ids: Chromium reads each, JSON.parse refuses each.
+  const texts: [number, string][] = [
+    [901, `{"id":901,"method":"Input.insertText","sessionId":"${a}","params":{"text":"typed-during-handoff"}}`],
+    [902, `{"id":902,"method":"Input.insertText","sessionId":"${a}","params":{"text":"typed-during-handoff\\v"}}`],
+    [903, `{"id":903,"method":"Page.navigate","sessionId":"${a}","params":{"url":"data:text/html,navigated-during-handoff","z":"\\v"}}`],
+  ];
+  // A text the gate cannot read is answered with id 0 (it names no id the gate can trust), which
+  // this client files with the events; one Chromium ran is answered with its own id.
+  agent.events.splice(0);
+  const answers = await Promise.all(texts.map(([id, t]) => Promise.race([agent.raw(t, id), Bun.sleep(1000).then(() => ({ id } as Msg))])));
+  await Bun.sleep(500);
+  _test.ended(handoffOf({ status: 'done' }));
+  const state = await evalIn(agent, a, 'location.href + " | input=" + (document.getElementById("pw")?.value ?? "-")');
+  const held = (r: Msg) => !!r.error?.message?.includes('handoff hnd_E2E3');
+  const refused = answers.filter(held).length + agent.events.filter((e) => e.id === 0 && held(e)).length;
+  console.log(`[live e2e] gate probe during a handoff: ${refused}/3 refused; page after: ${state}`);
+  expect(state).toBe(`${SITE()}form | input=`);
+  expect(refused).toBe(3);
+  agent.close();
+});
+
+test.skipIf(!chrome)('a control link cannot step back into chrome://newtab: no history entry, no mouse back button', async () => {
+  const agent = await cdp('agent');
+  // A full-access browser's first tab starts on the new tab page; this one does the same.
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: 'chrome://newtab/' });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(400);
+  await agent.call('Page.navigate', { url: SITE() }, a);
+  await Bun.sleep(500);
+  const ctl = await cdp('control');
+  const s = await attach(ctl, targetId);
+  const history = await ctl.call('Page.getNavigationHistory', {}, s);
+  const ntp = history.result.entries.find((e: any) => /^chrome:/.test(e.url));
+  expect(ntp).toBeDefined();
+  const tries = [
+    await ctl.call('Page.navigateToHistoryEntry', { entryId: ntp.id }, s),
+    await ctl.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'back', buttons: 8, clickCount: 1 }, s),
+    await ctl.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 10, y: 10, button: 'back', buttons: 0, clickCount: 1 }, s),
+  ];
+  await Bun.sleep(800);
+  const url = (await agent.call('Target.getTargetInfo', { targetId })).result.targetInfo.url;
+  console.log(`[live e2e] control link history: ${tries.filter((r) => r.error).length}/3 refused; tab after: ${url}`);
+  expect(url).toBe(SITE());
+  expect(tries.every((r) => r.error?.message?.includes('a control live link sends input and watches'))).toBe(true);
+  // A left click on the same page still goes through.
+  expect((await ctl.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 10, y: 10, button: 'none' }, s)).error).toBeUndefined();
+  ctl.close(); agent.close();
+});
+
+test.skipIf(!chrome)('a handoff hides what the person submits from the agent\'s Network events', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: `${SITE()}form` });
+  const a = await attach(agent, targetId);
+  await agent.call('Network.enable', {}, a);
+  await Bun.sleep(500);
+  for (const block of ['input', 'all'] as const) {
+    const secret = `otp-${block}-582913`;
+    await agent.call('Page.navigate', { url: `${SITE()}form` }, a);
+    await Bun.sleep(500);
+    agent.events.splice(0);
+    _test.started(handoffOf({ id: `hnd_NET_${block}`, block }));
+    _test.gates.set(SBX, handoffOf({ id: `hnd_NET_${block}`, block }));
+    const person = await cdp('control');
+    const s = await attach(person, targetId);
+    await person.call('Page.bringToFront', {}, s);
+    await person.call('Input.insertText', { text: secret }, s);
+    for (const type of ['keyDown', 'keyUp']) await person.call('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}) }, s);
+    await Bun.sleep(800);
+    _test.ended(handoffOf({ id: `hnd_NET_${block}`, block, status: 'done' }));
+    person.close();
+    const seen = agent.events.splice(0);
+    const post = seen.find((e) => e.method === 'Network.requestWillBeSent' && e.params?.request?.method === 'POST');
+    console.log(`[live e2e] handoff ${block}: agent saw ${seen.length} events, the POST ${post ? 'with its body blanked' : 'not at all'}; secret in them: ${JSON.stringify(seen).includes(secret)}`);
+    expect(post?.params.request.url).toBe(`${SITE()}done`);
+    expect(post?.params.request.postData).toBe('');
+    expect(JSON.stringify(seen)).not.toContain(secret);
+  }
+  // With no handoff, the agent's Network events are Chromium's own: the body is there.
+  await agent.call('Page.navigate', { url: `${SITE()}form` }, a);
+  await Bun.sleep(500);
+  agent.events.splice(0);
+  await agent.call('Input.insertText', { text: 'no-handoff-77' }, a);
+  for (const type of ['keyDown', 'keyUp']) await agent.call('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}) }, a);
+  await Bun.sleep(800);
+  expect(JSON.stringify(agent.events.splice(0))).toContain('no-handoff-77');
+  agent.close();
 });

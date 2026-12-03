@@ -1069,8 +1069,8 @@ export interface BrowserLiveUrlOptions {
   ttlSeconds?: number;
 }
 
-/** A person has, or had, the browser. While `active`, the browser's other CDP connections lose
- *  what would race the person, answered with a CDP error. */
+/** A person has, or had, the browser. While `active`, connections made with the browser's CDP URL
+ *  (the agent's) lose what would race the person, answered with a CDP error. Live links are not held. */
 export interface BrowserHandoff {
   id: string;
   status: 'active' | 'done' | 'failed' | 'timeout';
@@ -1088,7 +1088,7 @@ export interface BrowserHandoffOptions {
   instructions?: string;
   /** 30..3600 seconds (server default 600); the handoff then ends as `timeout`. */
   timeoutSeconds?: number;
-  /** What the browser's other CDP connections lose meanwhile (default `input`). */
+  /** What connections made with the browser's CDP URL (the agent's) lose meanwhile (default `input`). */
   block?: 'input' | 'all';
 }
 

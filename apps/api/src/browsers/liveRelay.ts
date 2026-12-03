@@ -11,8 +11,17 @@
 //   cdpMessage      each client message: a live link's goes through its scope's filter
 //                   (liveScope.ts POLICIES); an agent's through the handoff gate while one is
 //                   active on its browser. Everything else is untouched (returns false).
+//                   A live link is never gated, whichever it is: the handoff's own, or any
+//                   other control link (the dashboard's viewer holds one). The gate holds the
+//                   connections that came in with a preview token for the CDP port: the agent's.
 //   wrapClient      what the edge leg delivers the guest's messages to: for a live link, the
-//                   filter's event pass (it records which session is on which page).
+//                   filter's event pass (it records which session is on which page); for an
+//                   agent's, while a handoff is active, liveScope.ts gateEvent (Network and
+//                   Fetch events lose what the person sends and receives).
+//
+// The lock holds only connections that come through a control plane. A host's edge serves its
+// :80 to any peer unless EDGE_PEER_GATE=enforce (apps/edge/src/peerGate.ts), and a preview
+// token for the CDP port sent straight to the host would skip this module.
 //
 // Every process learns of a handoff from region_state: the one that starts or ends it at once,
 // every other one within a second (POLL_MS), from a poll that runs only while this process holds
@@ -30,7 +39,7 @@ import {
   activeHandoffs, endHandoff, expireHandoff, handoffKey, isLiveToken, onHandoffChange, readLiveToken, revocationKey,
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
-import { filter, gateCommand, POLICIES, type LiveMode } from './liveScope';
+import { filter, gateCommand, gateEvent, POLICIES, type LiveMode } from './liveScope';
 
 const POLL_MS = 1000;
 /** A poll older than this is not trusted for a new connection: it reads again first. */
@@ -199,8 +208,29 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   }
   if (data.previewPort !== BROWSER_PORT) return;
   d.cdp = { agent: true };
-  d.wrapClient = (ws) => { track(ws); return ws; };
+  d.wrapClient = (ws) => { track(ws); return agentClient(ws); };
   await ensureFresh();
+}
+
+/** The handoff active on this sandbox now, if any (one past its timeout no longer holds). */
+function activeGate(sbxId: string): HandoffRecord | undefined {
+  const g = gates.get(sbxId);
+  return g && g.expires_at >= new Date().toISOString() ? g : undefined;
+}
+
+/** An agent's client: Chromium's messages as they came, but while a handoff is active, through
+ *  liveScope.ts gateEvent. A dropped message counts as delivered (1 byte), as on a live link. */
+function agentClient(ws: Ws) {
+  return {
+    data: ws.data,
+    send: (m: string | Uint8Array) => {
+      if (typeof m !== 'string' || !activeGate(ws.data.sbxId)) return ws.send(m);
+      const out = gateEvent(m);
+      return out === null ? 1 : ws.send(out);
+    },
+    close: (code?: number, reason?: string) => ws.close(code, reason),
+    getBufferedAmount: () => ws.getBufferedAmount(),
+  };
 }
 
 /** The client the edge leg delivers to: Chromium's messages through the filter's event pass. A
@@ -238,8 +268,8 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
     else try { ws.send(v.reply!); } catch { /* closed */ }
     return true;
   }
-  const gate = gates.get(ws.data.sbxId);
-  if (!gate || gate.expires_at < new Date().toISOString()) return false;
+  const gate = activeGate(ws.data.sbxId);
+  if (!gate) return false;
   const v = gateCommand(text(message), { id: gate.id, block: gate.block });
   if ('reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
   else forwardSandboxProxyMessage(ws, v.forward);

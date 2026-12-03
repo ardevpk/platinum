@@ -3,7 +3,7 @@
 A live link (POST /v1/browsers/:id/live-url) is a CDP WebSocket URL the control plane relays and
 filters to its mode (apps/api/src/browsers/liveRelay.ts): `view` watches, `control` also sends
 input; neither reads cookies. A handoff (POST /v1/browsers/:id/handoff) mints a control link
-and, until it ends, refuses the browser's other CDP connections their input.
+and, until it ends, refuses connections made with the browser's CDP URL (the agent's) their input.
 
 The heavy check makes one browser and drives all of it over the public URLs: a view link gets
 screencast frames and has input and script refused; a control link clicks and still cannot read
