@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-lifecycle-events",
   "pr": 3925,
-  "commit": "7953585f90dea408da2d7456c172c0204595a721",
+  "commit": "4f2fe31edf0aedbb85fddbcf3055f4cccdc6570d",
   "claim": "Browser state changes reach platform customers without polling: 6 browser.* webhook events, signed by the existing org webhooks, and a 7-day events list per browser and per org.",
   "metrics": [
     {
@@ -45,6 +45,42 @@
       "n": 50,
       "where": "local",
       "source": "the same script: 50 listBrowserEvents(browserId, limit 50) reads of that browser's 200 events, p50 0.93 ms"
+    },
+    {
+      "name": "browser.failed events for a create interrupted after browser.created, after one stale-start sweep",
+      "unit": "events",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix bun test src/api/browsers.events.int.test.ts -t 'the sweep marks an interrupted create'; before: the same test with failStaleStarts returning without its UPDATE (marked [] and no event); a second sweep recorded 0 more"
+    },
+    {
+      "name": "browser.failed events after browser.ready when the create cannot hand the browser out",
+      "unit": "events",
+      "before": 0,
+      "after": 1,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix bun test src/api/browsers.events.int.test.ts -t 'cannot hand the browser out after ready'; two creates (sandbox stopping at the final read; CDP exposure revoked); before: the post-ready block of 0ef0179d1 recorded created, ready and no failed"
+    },
+    {
+      "name": "rows one prune run deleted, of 11,234 past the retention (2 x 5,000 + 1,234)",
+      "unit": "rows",
+      "before": 5000,
+      "after": 11234,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix bun test src/api/browsers.events.int.test.ts -t 'the prune drains more than one batch'; before: the same test with the one-batch prune of 0ef0179d1 (the run returned 5000)"
+    },
+    {
+      "name": "events a reader following the org list saw, of 2, when the earlier-stamped one commits second",
+      "unit": "events",
+      "before": 1,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix bun test src/api/browsers.events.int.test.ts -t 'a reader tailing the org list'; stamps 3.0 s and 3.1 s back, the second inserted after the first read; before: without the 5 s settle window the reader saw only the later one"
     }
   ],
   "tests": [
@@ -81,9 +117,41 @@
       "without_change": "The org list was empty: expected more than 0 events, received 0."
     },
     {
+      "id": "apps/api/src/api/browsers.events.int.test.ts::a create that cannot hand the browser out after ready records browser.failed after browser.ready, and cleans up",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix bun test src/api/browsers.events.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the post-ready block of 0ef0179d1 the create still answered 502 and 409, and the events were [created, ready] with no browser.failed: expected 3 rows, received 2."
+    },
+    {
+      "id": "apps/api/src/api/browsers.events.int.test.ts::the sweep marks an interrupted create failed with exactly one browser.failed, cleans its sandbox, and a second sweep records nothing",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix bun test src/api/browsers.events.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the sweep's UPDATE removed the sweep marked [] (expected the stale browser); with the failed_at IS NULL guard removed the second sweep marked both browsers again."
+    },
+    {
+      "id": "apps/api/src/api/browsers.events.int.test.ts::the prune drains more than one batch in one run",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix bun test src/api/browsers.events.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the one-batch prune of 0ef0179d1 the run deleted 5000 rows: expected at least 11234."
+    },
+    {
+      "id": "apps/api/src/api/browsers.events.int.test.ts::a reader tailing the org list does not skip an event stamped earlier that commits later",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix bun test src/api/browsers.events.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the 5 s settle window the reader saw only the later event: the earlier-stamped one committed after its first read and fell behind its since."
+    },
+    {
       "id": "apps/api/src/api/browsers.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/api/browsers.int.test.ts",
+      "command": "cd apps/api && bun test src/api/browsers.int.test.ts src/browsers/orphans.int.test.ts src/api/browsers.regioncreate.test.ts",
       "result": "pass",
       "fails_without_change": false
     },
@@ -120,7 +188,8 @@
       "kind": "unit",
       "command": "cd verify/giga && python3 -m pytest -q test_browser_events.py",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "With checks_browser_events.py of 0ef0179d1 the two settle tests errored: the check read the org list once and raised Fail while its newest event was held back."
     },
     {
       "id": "verify/giga/checks_browser_events.py::browsers.events",
@@ -131,6 +200,13 @@
     }
   ],
   "eval": [
+    {
+      "kind": "ci",
+      "commit": "4f2fe31edf0aedbb85fddbcf3055f4cccdc6570d",
+      "result": "pass",
+      "detail": "Review fixes, gh/main 67773114f merged in: browsers.events.int 12/12 in 4 runs, each new test failing with its fix reverted (5 reverts); browsers.int 26/26, orphans 4/4, regioncreate 4/4, guards 7+19+9, lint-migrations 17/17, giga unit 5/5; api-unit 749 files, 8458 pass, 1 fail (vol/sweepIncremental 600 s timeout, imports none of these files); tsc clean; db:gen no changes; openapi --check, TS and Python gen no drift",
+      "source": "the commands in tests[], bun 1.4.2, run on this commit in a developer worktree against a fresh local Postgres 18 database migrated with both lanes"
+    },
     {
       "kind": "ci",
       "commit": "7953585f90dea408da2d7456c172c0204595a721",
@@ -158,6 +234,10 @@
     {
       "what": "pre-prod gate on this commit",
       "why": "Not run from this worktree; the gate on the release candidate covers it at promotion."
+    },
+    {
+      "what": "the stale-start sweep after a real control-plane restart during a create",
+      "why": "Not run: it needs a deploy landing mid-create on a lane. The int test drives the rows a stopped create leaves: a recorded sandbox after browser.created, and a sandbox known only by its browser_id tag."
     }
   ],
   "rollback": "Revert the merge. The browser.* names leave WEBHOOK_EVENTS; migration 0222 only adds browser_events, which nothing else reads, so it can stay or be dropped by hand.",
@@ -166,6 +246,8 @@
     "apps/api/src/api/browsers.events.int.test.ts",
     "verify/giga/checks_browser_events.py",
     "docs/browsers.md",
-    "docs/webhooks.md"
+    "docs/webhooks.md",
+    "apps/api/src/browsers/service.ts",
+    "apps/api/drizzle/migrations/0222_browser_events.sql"
   ]
 }
