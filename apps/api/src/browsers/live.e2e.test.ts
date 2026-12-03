@@ -42,9 +42,15 @@ let restrictedUrl = '';
 // A page with a button that names its click in the title, and a session cookie.
 const SESSION = 'live-httponly-session-3b7d';
 const FORM = `<title>form</title><form method=post action=/done><input id=pw name=pw autofocus></form><script>onload=()=>pw.focus()</script>`;
+/** The review's liveprobe page: a link that steps the tab back to its first history entry. */
+const BACK = `<title>back</title><a id=b href="#" onclick="history.go(-(history.length-1));return false" style="display:block;width:400px;height:200px;font-size:40px">Back</a>`;
+/** A field whose typing the page logs to the console, on a page that keeps repainting (screencast frames). */
+const TYPED = `<title>typed</title><input id=pw autofocus><script>onload=()=>pw.focus();pw.oninput=()=>console.log('typed:'+pw.value);`
+  + `let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`;
+const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED };
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: (req) => new URL(req.url).pathname === '/form' ? new Response(FORM, { headers: { 'content-type': 'text/html' } }) : new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
+  fetch: (req) => PAGES[new URL(req.url).pathname] ? new Response(PAGES[new URL(req.url).pathname], { headers: { 'content-type': 'text/html' } }) : new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
 <button onclick="document.title='clicked'">go</button><script>let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`, {
     headers: { 'content-type': 'text/html', 'set-cookie': `sid=${SESSION}; HttpOnly; Path=/` },
   }),
@@ -444,3 +450,73 @@ test.skipIf(!chrome)('behind a restricted browser\'s own filter: a view link\'s 
   console.log(`[live e2e] restricted browser: view link ${frames} screencast frames and a still; control link clicked (${clicks.length}/2 accepted)`);
   view.close(); ctl.close(); agent.close();
 }, 30_000);
+
+test.skipIf(!chrome)('the review\'s liveprobe: a control link that never turns on discovery is refused once the page moves its tab to chrome://newtab', async () => {
+  const agent = await cdp('agent');
+  // A tab that starts on the new tab page, as a full-access browser's first tab does.
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: 'chrome://newtab/' });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(400);
+  await agent.call('Page.navigate', { url: `${SITE()}back` }, a);
+  await Bun.sleep(600);
+  const where = async () => (await agent.call('Target.getTargetInfo', { targetId })).result.targetInfo.url as string;
+  // A raw client on the link's CDP URL: no Target.setDiscoverTargets.
+  const ctl = await cdp('control');
+  const c = await attach(ctl, targetId);
+  for (const type of ['mousePressed', 'mouseReleased']) expect((await ctl.call('Input.dispatchMouseEvent', { type, x: 100, y: 60, button: 'left', clickCount: 1 }, c)).error).toBeUndefined();
+  await Bun.sleep(1200);
+  const moved = await where();
+  expect(moved).toBe('chrome://newtab/');
+  const after = [
+    await ctl.call('Page.captureScreenshot', {}, c),
+    await ctl.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 286, button: 'left', clickCount: 1 }, c),
+    await ctl.call('Input.insertText', { text: 'file:///etc/hostname' }, c),
+    await ctl.call('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, c),
+  ];
+  await Bun.sleep(1000);
+  const refused = after.filter((r) => r.error?.message?.includes('which is not a web page')).length;
+  console.log(`[live e2e] liveprobe, no client discovery: tab moved to ${moved}; ${refused}/${after.length} link commands refused after the move; tab after: ${await where()}`);
+  expect(refused).toBe(after.length);
+  expect(await where()).toBe('chrome://newtab/');
+  // The link heard nothing of discovery it did not ask for.
+  expect(ctl.events.some((e) => e.method?.startsWith('Target.target'))).toBe(false);
+  ctl.close(); agent.close();
+});
+
+test.skipIf(!chrome)('block "all": a screencast the agent started before the handoff gets no frame, and no console message, until it ends', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: `${SITE()}typed` });
+  const a = await attach(agent, targetId);
+  await agent.call('Runtime.enable', {}, a);
+  await Bun.sleep(400);
+  expect((await agent.call('Page.startScreencast', { format: 'jpeg', quality: 40, maxWidth: 400, maxHeight: 300 }, a)).error).toBeUndefined();
+  // The agent's client acks every frame it gets, as Playwright's video recorder does.
+  const seen = { frames: 0, logs: [] as string[] };
+  const pump = setInterval(() => {
+    for (const e of agent.events.splice(0)) {
+      if (e.method === 'Page.screencastFrame') { seen.frames++; void agent.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, a); }
+      if (e.method === 'Runtime.consoleAPICalled') seen.logs.push(JSON.stringify(e.params.args));
+    }
+  }, 20);
+  const window = async (ms: number) => { const f0 = seen.frames, l0 = seen.logs.length; await Bun.sleep(ms); return { frames: seen.frames - f0, logs: seen.logs.slice(l0) }; };
+  const before = await window(1000);
+  const h = handoffOf({ id: 'hnd_EYES', block: 'all' });
+  _test.started(h);
+  _test.gates.set(SBX, h);
+  const person = await cdp('control');
+  const s = await attach(person, targetId);
+  await person.call('Page.bringToFront', {}, s);
+  const during = window(1500);
+  await person.call('Input.insertText', { text: 'otp-eyes-660218' }, s);
+  const d = await during;
+  _test.ended({ ...h, status: 'done' });
+  person.close();
+  const after = await window(1500);
+  clearInterval(pump);
+  console.log(`[live e2e] block all, agent's own screencast: frames before ${before.frames}, during ${d.frames}, after ${after.frames}; console messages during ${d.logs.length}`);
+  expect(before.frames).toBeGreaterThan(0);
+  expect(d.frames).toBe(0);
+  expect(d.logs).toEqual([]);
+  expect(after.frames).toBeGreaterThan(0);
+  agent.close();
+});

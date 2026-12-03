@@ -30,6 +30,13 @@ const handoff = (over: Partial<HandoffRecord> = {}): HandoffRecord => ({
   expires_at: new Date(Date.now() + 600_000).toISOString(), ended_at: null, note: null, ...over,
 });
 const msg = (m: object) => JSON.stringify(m);
+/** A live link's client once the relay's own target discovery is answered, as Chromium answers it. */
+function openLive(ws: any, s: Sent) {
+  const client = ws.data.wrapClient(ws);
+  const d = s.toGuest.findIndex((m) => JSON.parse(m).method === 'Target.setDiscoverTargets');
+  if (d >= 0) { const id = JSON.parse(s.toGuest[d]!).id; s.toGuest.splice(d, 1); client.send(msg({ id, result: {} })); }
+  return client;
+}
 
 beforeEach(() => { _test.reset(); _test.setPolling(false); });
 
@@ -37,7 +44,7 @@ test('a view link: the screencast goes on, input and script are answered here an
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link());
   // The guest's attach announcement, through the link's client, records the session.
-  const client = ws.data.wrapClient(ws);
+  const client = openLive(ws, s);
   client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
   expect(cdpMessage(ws, msg({ id: 1, method: 'Page.startScreencast', params: { format: 'jpeg' }, sessionId: 'S' }))).toBe(true);
   expect(cdpMessage(ws, msg({ id: 2, method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 1, y: 1 }, sessionId: 'S' }))).toBe(true);
@@ -53,7 +60,7 @@ test('a view link: the screencast goes on, input and script are answered here an
 test('a control link sends input; a binary frame is read as the text it carries', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link({ m: 'control' }));
-  ws.data.wrapClient(ws).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
+  openLive(ws, s).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
   cdpMessage(ws, Buffer.from(msg({ id: 1, method: 'Input.insertText', params: { text: 'hi' }, sessionId: 'S' })));
   cdpMessage(ws, msg({ id: 2, method: 'Storage.getCookies', params: {} }));
   expect(s.toGuest).toEqual([msg({ id: 1, method: 'Input.insertText', params: { text: 'hi' }, sessionId: 'S' })]);
@@ -86,7 +93,7 @@ test('a live link is never held by the handoff: it is the person', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link({ m: 'control', h: 'hnd_A' }));
   _test.gates.set('sbx_A', handoff());
-  ws.data.wrapClient(ws).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
+  openLive(ws, s).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
   cdpMessage(ws, msg({ id: 1, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
   expect(s.toGuest.length).toBe(1);
 });
@@ -94,6 +101,7 @@ test('a live link is never held by the handoff: it is the person', async () => {
 test('the page asks for its link and handoff; a view link cannot end a handoff', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link());
+  openLive(ws, s);
   _test.gates.set('sbx_A', handoff());
   cdpMessage(ws, msg({ id: 7, method: 'Platinum.getLiveInfo' }));
   const info = JSON.parse(s.toClient[0]!);
@@ -111,8 +119,8 @@ test('a handoff that ends tells every link of the browser, and closes the handof
   const own = socket(), viewer = socket();
   await tagCdpSocket(own.ws.data, link({ m: 'control', k: 'lvl_H', h: 'hnd_A' }));
   await tagCdpSocket(viewer.ws.data, link());
-  own.ws.data.wrapClient(own.ws);
-  viewer.ws.data.wrapClient(viewer.ws);
+  openLive(own.ws, own.s);
+  openLive(viewer.ws, viewer.s);
   _test.started(handoff());
   expect(JSON.parse(viewer.s.toClient[0]!).method).toBe('Platinum.handoffStarted');
   _test.ended(handoff({ status: 'done', ended_at: new Date().toISOString(), note: 'logged in' }));
@@ -126,7 +134,7 @@ test('a revoked link closes at once on this process', async () => {
   const a = socket(), b = socket();
   await tagCdpSocket(a.ws.data, link({ k: 'lvl_1' }));
   await tagCdpSocket(b.ws.data, link({ k: 'lvl_2' }));
-  a.ws.data.wrapClient(a.ws); b.ws.data.wrapClient(b.ws);
+  openLive(a.ws, a.s); openLive(b.ws, b.s);
   _test.revoked('sbx_A', 'lvl_1');
   expect(a.s.closed).toEqual([1008, 'live link revoked']);
   expect(b.s.closed).toBeUndefined();
@@ -135,7 +143,7 @@ test('a revoked link closes at once on this process', async () => {
 test('the guest\'s events reach a link through the filter: tunnelled messages are dropped, counted as sent', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link());
-  const client = ws.data.wrapClient(ws);
+  const client = openLive(ws, s);
   expect(client.send(msg({ method: 'Target.receivedMessageFromTarget', params: { message: '{}' } }))).toBe(1);
   expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 }, sessionId: 'S' }))).toBeGreaterThan(1);
   expect(s.toClient.map((m) => JSON.parse(m).method)).toEqual(['Page.screencastFrame']);
@@ -186,7 +194,7 @@ test('a control link with no handoff binding (the dashboard\'s viewer) is not he
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link({ m: 'control', k: 'lvl_dash' }));
   _test.gates.set('sbx_A', handoff({ block: 'all' }));
-  ws.data.wrapClient(ws).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
+  openLive(ws, s).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
   cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'operator' }, sessionId: 'S' }));
   expect(s.toGuest.map((m) => JSON.parse(m).method)).toEqual(['Input.insertText']);
 });
@@ -194,7 +202,7 @@ test('a control link with no handoff binding (the dashboard\'s viewer) is not he
 test('a live link judges a session as its target is now: a tab that moves to chrome://newtab takes no more input', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link({ m: 'control' }));
-  const client = ws.data.wrapClient(ws);
+  const client = openLive(ws, s);
   client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'http://localhost:3001/' } } }));
   cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'a' }, sessionId: 'S' }));
   // The viewer discovers targets, so Chromium tells it of the move.
@@ -202,4 +210,110 @@ test('a live link judges a session as its target is now: a tab that moves to chr
   cdpMessage(ws, msg({ id: 2, method: 'Input.insertText', params: { text: 'b' }, sessionId: 'S' }));
   expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1]);
   expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('chrome://newtab/, which is not a web page');
+});
+
+test('a live link discovers targets itself: its own setDiscoverTargets goes first, the client waits, and sees discovery only once it asks', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  const client = ws.data.wrapClient(ws);
+  const own = JSON.parse(s.toGuest[0]!);
+  expect(own).toMatchObject({ method: 'Target.setDiscoverTargets', params: { discover: true } });
+  expect(own.id).toBeLessThan(0);
+  // The client's first command waits for that answer.
+  cdpMessage(ws, msg({ id: 1, method: 'Target.attachToTarget', params: { targetId: 'T', flatten: true } }));
+  expect(s.toGuest.length).toBe(1);
+  // What discovery reports is the relay's, not the client's, and so is the answer.
+  const tab = { targetId: 'T', type: 'page', title: 'a', url: 'https://a.example/', attached: false, canAccessOpener: false };
+  expect(client.send(msg({ method: 'Target.targetCreated', params: { targetInfo: tab } }))).toBe(1);
+  expect(client.send(msg({ id: own.id, result: {} }))).toBe(1);
+  expect(s.toClient).toEqual([]);
+  expect(s.toGuest.slice(1).map((m) => JSON.parse(m).id)).toEqual([1]);
+  // The client turns discovery on: answered here, every known target reported first, nothing sent on.
+  cdpMessage(ws, msg({ id: 2, method: 'Target.setDiscoverTargets', params: { discover: true } }));
+  expect(s.toClient.map((m) => JSON.parse(m))).toEqual([{ method: 'Target.targetCreated', params: { targetInfo: tab } }, { id: 2, result: {} }]);
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { ...tab, title: 'b' } } }));
+  expect(JSON.parse(s.toClient.at(-1)!).method).toBe('Target.targetInfoChanged');
+  // And off: the relay's discovery stays on, the client hears no more of it.
+  cdpMessage(ws, msg({ id: 3, method: 'Target.setDiscoverTargets', params: { discover: false } }));
+  expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 3, result: {} });
+  const before = s.toClient.length;
+  expect(client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { ...tab, title: 'c' } } }))).toBe(1);
+  expect(s.toClient.length).toBe(before);
+  expect(s.toGuest.map((m) => JSON.parse(m).method)).toEqual(['Target.setDiscoverTargets', 'Target.attachToTarget']);
+});
+
+test('the review\'s liveprobe, no client discovery: a tab moved to chrome://newtab by the page takes no screenshot and no input', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/back' } } }));
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Input.dispatchMouseEvent', params: { type: 'mouseReleased', x: 9, y: 9, button: 'left', clickCount: 1 }, sessionId: 'S' }))).toBe(true);
+  // The page's own back link: Chromium tells the relay's discovery, the client never asked.
+  expect(client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: 'chrome://newtab/' } } }))).toBe(1);
+  cdpMessage(ws, msg({ id: 2, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 3, method: 'Input.insertText', params: { text: 'file:///etc/hostname' }, sessionId: 'S' }));
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1]);
+  const errors = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.error);
+  expect(errors.map((m) => m.id)).toEqual([2, 3]);
+  expect(errors.every((m) => m.error.message.includes('chrome://newtab/, which is not a web page'))).toBe(true);
+});
+
+test('a live link whose discovery is refused, or never answered, closes', async () => {
+  const refusedLink = socket();
+  await tagCdpSocket(refusedLink.ws.data, link());
+  const c = refusedLink.ws.data.wrapClient(refusedLink.ws);
+  c.send(msg({ id: JSON.parse(refusedLink.s.toGuest[0]!).id, error: { code: -32000, message: 'no' } }));
+  expect(refusedLink.s.closed).toEqual([1011, 'live link: the browser refused target discovery']);
+  _test.setDiscoveryStartMs(30);
+  const silent = socket();
+  await tagCdpSocket(silent.ws.data, link());
+  silent.ws.data.wrapClient(silent.ws);
+  cdpMessage(silent.ws, msg({ id: 1, method: 'Target.getTargets', params: {} }));
+  await Bun.sleep(80);
+  expect(silent.s.closed).toEqual([1011, 'live link: the browser did not start target discovery']);
+  expect(silent.s.toGuest.length).toBe(1);
+});
+
+test('block "all": the agent\'s screencast frames are dropped and acked by the relay; console, bindings and dialogs go; page state stays', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const frame = (n: number) => msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'AAAA', metadata: {}, sessionId: n } });
+  _test.gates.set('sbx_A', handoff({ block: 'input' }));
+  client.send(frame(1));
+  expect(JSON.parse(s.toClient.at(-1)!).method).toBe('Page.screencastFrame');
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  const n = s.toClient.length;
+  expect(client.send(frame(2))).toBe(1);
+  const ack = JSON.parse(s.toGuest.at(-1)!);
+  expect(ack).toMatchObject({ method: 'Page.screencastFrameAck', params: { sessionId: 2 }, sessionId: 'S' });
+  expect(ack.id).toBeLessThan(0);
+  for (const e of [
+    { method: 'Runtime.consoleAPICalled', params: { type: 'log', args: [{ type: 'string', value: 'typed: 482913' }] } },
+    { method: 'Runtime.bindingCalled', params: { name: 'agentHook', payload: '482913' } },
+    { method: 'Runtime.exceptionThrown', params: { exceptionDetails: { text: '482913' } } },
+    { method: 'Log.entryAdded', params: { entry: { text: '482913' } } },
+    { method: 'Page.javascriptDialogOpening', params: { message: 'code 482913?' } },
+    { method: 'DOM.characterDataModified', params: { nodeId: 1, characterData: '482913' } },
+    { method: 'Accessibility.nodesUpdated', params: { nodes: [{ name: { value: '482913' } }] } },
+    { method: 'DOMStorage.domStorageItemAdded', params: { key: 'k', newValue: '482913' } },
+  ]) expect(client.send(msg({ ...e, sessionId: 'S' }))).toBe(1);
+  expect(s.toClient.length).toBe(n);
+  for (const e of [
+    { method: 'Page.frameNavigated', params: { frame: { id: 'F', url: 'https://a.example/' } } },
+    { method: 'Runtime.executionContextCreated', params: { context: { id: 3, origin: 'https://a.example' } } },
+    { method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } },
+  ]) client.send(msg(e));
+  client.send(msg({ method: 'Network.requestWillBeSent', params: { requestId: '1', request: { url: 'https://a.example/', method: 'POST', headers: {}, postData: 'c=482913' } } }));
+  expect(s.toClient.length).toBe(n + 4);
+  expect(s.toClient.slice(n).join('')).not.toContain('482913');
+  // The answer to the relay's ack is the relay's, during the handoff and after it.
+  expect(client.send(msg({ id: ack.id, result: {}, sessionId: 'S' }))).toBe(1);
+  client.send(frame(3));
+  const ack2 = JSON.parse(s.toGuest.at(-1)!);
+  _test.gates.delete('sbx_A');
+  expect(client.send(msg({ id: ack2.id, result: {}, sessionId: 'S' }))).toBe(1);
+  client.send(frame(4));
+  expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(4);
 });

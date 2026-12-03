@@ -324,7 +324,9 @@ The control plane checks every command on the link against its mode. The page's 
 | Mode | The person can | The person cannot |
 |---|---|---|
 | `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
-| `control` | Also click, type, scroll, reload, and answer dialogs. | Run script, read cookies, storage or network traffic, open a new URL, or step back or forward through the tab's history. |
+| `control` | Also click, type, scroll, reload, and answer dialogs. Clicks follow the page's own links, back links included. | Run script, read cookies, storage or network traffic, open a URL or a history entry by itself, or act on a tab that has moved to one of Chromium's own pages, a `file://` page or Chromium's DevTools port. |
+
+A `control` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. Mint control links only for people you would let use the browser.
 
 ### Create a live link
 
@@ -401,8 +403,9 @@ While the handoff is active, connections made with the browser's CDP URL (the ag
 
 - `block: "input"`, the default, keeps the agent's hands off. It refuses `Input` commands, `Page.navigate`, `reload`, history navigation and `stopLoading`, and opening, closing and switching tabs. It refuses dialogs and file inputs too, and the two ways to send a command the lock cannot read: `Target.sendMessageToTarget` and `Target.exposeDevToolsProtocol`. Every other command passes, script included. `Runtime.evaluate` and `Runtime.callFunctionOn` can still click, navigate or change the page, and read what the person types into it.
 - `block: "all"` keeps the agent's hands and eyes off. It refuses every command except what keeps the browser responsive: `Runtime.runIfWaitingForDebugger`, target discovery and attach, `Page.screencastFrameAck`, and `Fetch.continueRequest`, `continueResponse` and `continueWithAuth`. Those three go on without overrides, so a paused request continues as the browser made it, and an auth challenge falls to the browser. Use `all` when the person types a password or a code.
+  The agent's connection receives no page content either. No screencast frames reach it, so a screencast or a video it started before the handoff skips the handoff and resumes after it. The control plane acks the frames for it. Console messages, binding calls, exceptions, log entries, dialog text, and `DOM` and `Accessibility` events do not reach it either. It still receives target, frame, execution-context and load events, and the blanked `Network` and `Fetch` events, so its view of the page is current when the handoff ends.
 
-In both modes the agent's `Network`, `Fetch`, `Audits` and `DOMStorage` events lose request and response bodies, cookies, raw header lines, WebSocket and EventSource payloads, and storage values. `Network` events lose every header. `Fetch` events lose `Cookie`, `Set-Cookie` and `Authorization`, so the agent can still answer a paused request. Messages tunnelled to a non-flat session are dropped. The agent still sees URLs and page events. What it set up before the handoff keeps running, such as an init script or a request handler.
+In both modes the agent's `Network`, `Fetch`, `Audits` and `DOMStorage` events lose request and response bodies, cookies, raw header lines, WebSocket and EventSource payloads, and storage values. `Network` events lose every header. `Fetch` events lose `Cookie`, `Set-Cookie` and `Authorization`, so the agent can still answer a paused request. Messages tunnelled to a non-flat session are dropped. The agent still sees URLs and tab titles, and under `input` every other page event. An answer to a command it sent before the handoff still reaches it. What it set up before the handoff keeps running, such as an init script or a request handler.
 
 Each refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
 
@@ -463,7 +466,7 @@ A `control` link also accepts `Input.dispatchMouseEvent`, `dispatchKeyEvent`, `i
 
 A `control` link never steps through history: it refuses `Page.navigateToHistoryEntry`, and a mouse event whose `button` is `back` or `forward`. A tab that started on the new tab page keeps it in its history, and that page runs with powers no website has.
 
-A session on one of Chromium's own pages (`chrome://`, the new tab page), a `file://` page or Chromium's DevTools port takes no command. A tab is judged by where it is now when your viewer discovers targets, as the live page does. Pages on any host count as web pages, `localhost` included, so a link can show an app the agent runs in its sandbox. On a [restricted browser](#restricted-cdp) the browser's own rules apply underneath, so its tabs on `localhost` or a private address take no command either.
+A session on one of Chromium's own pages (`chrome://`, the new tab page), a `file://` page or Chromium's DevTools port takes no command. A tab is judged by where it is now. The control plane turns on target discovery on every link's connection itself, so it learns of each move, whether by a page script, a redirect or a history step, whether or not your viewer asks. Your viewer receives discovery events only after it calls `Target.setDiscoverTargets`, which the control plane answers itself, without applying its `filter`. Pages on any host count as web pages, `localhost` included, so a link can show an app the agent runs in its sandbox. On a [restricted browser](#restricted-cdp) the browser's own rules apply underneath, so its tabs on `localhost` or a private address take no command either.
 
 Two more methods are answered by Platinum, not Chromium. `Platinum.getLiveInfo` returns the link's mode, expiry and active handoff. `Platinum.completeHandoff` with `{"result": "done"}` ends the handoff from its own link. The link also receives `Platinum.handoffStarted` and `Platinum.handoffEnded` events.
 

@@ -3,7 +3,7 @@
 // and that a token's scope cannot be changed by whoever holds it.
 
 import { expect, test } from 'bun:test';
-import { filter, gateCommand, gateEvent, handoffRefuses, POLICIES, CONTROL_METHODS, VIEW_METHODS } from './liveScope';
+import { filter, gateCommand, gateEvent, handoffRefuses, screencastFrame, POLICIES, CONTROL_METHODS, VIEW_METHODS } from './liveScope';
 import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './live';
 import { verifyPreviewToken } from '../../../edge/src/previewToken';
 import { previewTokenSecret } from '../hmac';
@@ -282,4 +282,24 @@ test('a live link\'s web page is any host\'s: a localhost app shows; the browser
   // The restricted browser's own rule stays the public web only: a loopback page is closed there.
   expect(filter.webTarget({ type: 'page', url: 'http://127.0.0.1:3001/' })).toBe(false);
   expect(refused(filter.command(JSON.stringify(shot), at('http://127.0.0.1:3001/')))).toBe(true);
+});
+
+test('handoff block "all": only page-state events pass to the agent, and a screencast frame is read for its ack', () => {
+  const ev = (method: string, params: object = {}) => JSON.stringify({ method, params, sessionId: 'S' });
+  for (const m of ['Page.screencastFrame', 'Runtime.consoleAPICalled', 'Runtime.bindingCalled', 'Runtime.exceptionThrown', 'Log.entryAdded',
+    'Page.javascriptDialogOpening', 'DOM.setChildNodes', 'Accessibility.nodesUpdated', 'DOMStorage.domStorageItemUpdated', 'Tracing.dataCollected',
+    'HeapProfiler.addHeapSnapshotChunk', 'Target.receivedMessageFromTarget', 'Page.downloadWillBegin']) {
+    expect(gateEvent(ev(m), 'all')).toBeNull();
+  }
+  for (const m of ['Page.frameNavigated', 'Page.lifecycleEvent', 'Runtime.executionContextCreated', 'Target.attachedToTarget', 'Target.targetInfoChanged',
+    'Page.screencastVisibilityChanged', 'Inspector.detached']) {
+    expect(gateEvent(ev(m), 'all')).toBe(ev(m));
+  }
+  // Network, Fetch and Audits still pass blanked; an answer to the agent's own command passes.
+  expect(gateEvent(ev('Network.requestWillBeSent', { request: { postData: 'pw=1', headers: { a: 'b' } } }), 'all')).not.toContain('pw=1');
+  expect(gateEvent('{"id":7,"result":{}}', 'all')).toBe('{"id":7,"result":{}}');
+  // Under block "input" the agent keeps its eyes: a frame and a console message pass as sent.
+  for (const m of ['Page.screencastFrame', 'Runtime.consoleAPICalled']) expect(gateEvent(ev(m), 'input')).toBe(ev(m));
+  expect(screencastFrame(JSON.stringify({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'AA', sessionId: 9 } }))).toEqual({ frame: 9, sessionId: 'S' });
+  expect(screencastFrame(ev('Page.frameNavigated'))).toBeNull();
 });

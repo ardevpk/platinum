@@ -17,7 +17,15 @@
 //   wrapClient      what the edge leg delivers the guest's messages to: for a live link, the
 //                   filter's event pass (it records which session is on which page); for an
 //                   agent's, while a handoff is active, liveScope.ts gateEvent (Network and
-//                   Fetch events lose what the person sends and receives).
+//                   Fetch events lose what the person sends and receives; under block "all"
+//                   everything but the events that keep the agent's page state whole goes, and
+//                   the relay acks the screencast frames it drops).
+//
+// A live link's connection discovers targets itself: the relay sends Target.setDiscoverTargets
+// on it (an id of its own, negative, whose answer it keeps) and holds the client's messages until
+// Chromium has answered, so every move of a tab (a page script, a history step, a typed URL on
+// the new tab page) is reported and re-judged whether or not the client asked for discovery. The
+// client sees discovery events only once it turns discovery on itself, as from Chromium.
 //
 // The lock holds only connections that come through a control plane. A host's edge serves its
 // :80 to any peer unless EDGE_PEER_GATE=enforce (apps/edge/src/peerGate.ts), and a preview
@@ -39,16 +47,34 @@ import {
   activeHandoffs, endHandoff, expireHandoff, handoffKey, isLiveToken, onHandoffChange, readLiveToken, revocationKey,
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
-import { filter, gateCommand, gateEvent, POLICIES, type FilterState, type LiveMode } from './liveScope';
+import { filter, gateCommand, gateEvent, POLICIES, screencastFrame, type FilterState, type LiveMode } from './liveScope';
 
 const POLL_MS = 1000;
+/** How long a live link waits for its own target discovery before it closes. */
+let discoveryStartMs = 10_000;
 /** A poll older than this is not trusted for a new connection: it reads again first. */
 const FRESH_MS = 2500;
 const CONNECT_READ_TIMEOUT_MS = 2000;
 
 type Ws = import('bun').ServerWebSocket<SandboxProxyWSData>;
-type LiveState = { link: LiveClaims; sessions: Map<string, { targetId?: string; type?: string; url?: string }>; st: FilterState };
-type CdpTag = { live?: LiveState; agent?: true };
+type TargetInfo = { targetId: string; type?: string; url?: string; [k: string]: unknown };
+type LiveState = {
+  link: LiveClaims; sessions: Map<string, { targetId?: string; type?: string; url?: string }>; st: FilterState;
+  /** Target discovery is on for this connection (the relay's own Target.setDiscoverTargets answered). */
+  ready: boolean;
+  /** Client messages that came before that answer, in order. */
+  held: string[];
+  /** Every target as discovery last reported it, for a client that turns discovery on later. */
+  infos: Map<string, TargetInfo>;
+  /** The client asked for discovery events (Target.setDiscoverTargets, answered here). */
+  clientDiscovers: boolean;
+  /** The id of the relay's own Target.setDiscoverTargets, and its deadline. */
+  discoverId?: number;
+  discoverTimer?: ReturnType<typeof setTimeout>;
+};
+/** Commands the relay sends on a connection itself: negative ids, whose answers it keeps. */
+type Own = { next: number; pending: Set<number> };
+type CdpTag = { live?: LiveState; agent?: true; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
 
 // ── what this process knows ─────────────────────────────────────────────────
@@ -202,16 +228,50 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
   if (link) {
     const sessions = new Map();
-    const live: LiveState = { link, sessions, st: filter.newState(sessions) };
-    d.cdp = { live };
-    d.wrapClient = (ws) => { track(ws); return liveClient(ws, live); };
+    const live: LiveState = { link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false };
+    const own: Own = { next: -1, pending: new Set() };
+    d.cdp = { live, own };
+    d.wrapClient = (ws) => {
+      track(ws);
+      startDiscovery(ws, live, own);
+      return liveClient(ws, live, own);
+    };
     return;
   }
   if (data.previewPort !== BROWSER_PORT) return;
-  d.cdp = { agent: true };
-  d.wrapClient = (ws) => { track(ws); return agentClient(ws); };
+  const own: Own = { next: -1, pending: new Set() };
+  d.cdp = { agent: true, own };
+  d.wrapClient = (ws) => { track(ws); return agentClient(ws, own); };
   await ensureFresh();
 }
+
+/** Sends a command of the relay's own on the guest leg; its answer never reaches the client. */
+function sendOwn(ws: Ws, own: Own, method: string, params: object, sessionId?: string): number {
+  const id = own.next--;
+  own.pending.add(id);
+  forwardSandboxProxyMessage(ws, JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+  return id;
+}
+/** The answer to one of the relay's own commands, taken off the stream: its id, or null. */
+function ownAnswer(own: Own, m: string): number | null {
+  if (!own.pending.size || !m.startsWith('{"id":-')) return null;
+  const id = Number(/^\{"id":(-\d+)/.exec(m)?.[1]);
+  return own.pending.delete(id) ? id : null;
+}
+
+/** A live link's own discovery session: Target.setDiscoverTargets on its guest connection, once
+ *  the edge leg is attached (it is, by the time a microtask runs). The client's messages wait for
+ *  the answer; no answer within discoveryStartMs (10 s) closes the link. */
+function startDiscovery(ws: Ws, live: LiveState, own: Own) {
+  const start = () => {
+    live.discoverId = sendOwn(ws, own, 'Target.setDiscoverTargets', { discover: true });
+    live.discoverTimer = setTimeout(() => { if (!live.ready) closeWs(ws, 1011, 'live link: the browser did not start target discovery'); }, discoveryStartMs);
+    live.discoverTimer.unref?.();
+  };
+  if (ws.data.upstream?.readyState === WebSocket.OPEN) start(); else queueMicrotask(start);
+}
+
+const DISCOVERY_EVENTS = new Set(['Target.targetCreated', 'Target.targetInfoChanged', 'Target.targetDestroyed', 'Target.targetCrashed']);
 
 /** The handoff active on this sandbox now, if any (one past its timeout no longer holds). */
 function activeGate(sbxId: string): HandoffRecord | undefined {
@@ -220,13 +280,23 @@ function activeGate(sbxId: string): HandoffRecord | undefined {
 }
 
 /** An agent's client: Chromium's messages as they came, but while a handoff is active, through
- *  liveScope.ts gateEvent. A dropped message counts as delivered (1 byte), as on a live link. */
-function agentClient(ws: Ws) {
+ *  liveScope.ts gateEvent. A dropped message counts as delivered (1 byte), as on a live link.
+ *  Under block "all" a screencast frame (one the agent started before the handoff, or Playwright's
+ *  video) is dropped and acked by the relay, so Chromium keeps its stream going for after. The
+ *  answers to the relay's own acks never reach the agent, during the handoff or after it. */
+function agentClient(ws: Ws, own: Own) {
   return {
     data: ws.data,
     send: (m: string | Uint8Array) => {
-      if (typeof m !== 'string' || !activeGate(ws.data.sbxId)) return ws.send(m);
-      const out = gateEvent(m);
+      if (typeof m !== 'string') return ws.send(m);
+      if (ownAnswer(own, m) !== null) return 1;
+      const gate = activeGate(ws.data.sbxId);
+      if (!gate) return ws.send(m);
+      if (gate.block === 'all') {
+        const frame = screencastFrame(m);
+        if (frame) { sendOwn(ws, own, 'Page.screencastFrameAck', { sessionId: frame.frame }, frame.sessionId); return 1; }
+      }
+      const out = gateEvent(m, gate.block);
       return out === null ? 1 : ws.send(out);
     },
     close: (code?: number, reason?: string) => ws.close(code, reason),
@@ -236,17 +306,66 @@ function agentClient(ws: Ws) {
 
 /** The client the edge leg delivers to: Chromium's messages through the filter's event pass. A
  *  message it drops counts as delivered (1 byte), so the leg does not take it for a dead client. */
-function liveClient(ws: Ws, live: LiveState) {
+function liveClient(ws: Ws, live: LiveState, own: Own) {
   return {
     data: ws.data,
     send: (m: string | Uint8Array) => {
       if (typeof m !== 'string') return ws.send(m);
+      const mine = ownAnswer(own, m);
+      if (mine !== null) {
+        if (mine === live.discoverId) discoveryAnswered(ws, live, m);
+        return 1;
+      }
+      // A discovery event updates what is known either way; the client sees it only if it asked.
+      const drop = m.includes('"Target.target') && discoveryEvent(live, m) === false;
       const out = filter.event(m, live.sessions, live.st);
-      return out === null ? 1 : ws.send(out);
+      return drop || out === null ? 1 : ws.send(out);
     },
     close: (code?: number, reason?: string) => ws.close(code, reason),
     getBufferedAmount: () => ws.getBufferedAmount(),
   };
+}
+
+/** The relay's own discovery is on (or failed, which closes the link): the held messages go. */
+function discoveryAnswered(ws: Ws, live: LiveState, m: string) {
+  clearTimeout(live.discoverTimer);
+  let ok = false;
+  try { ok = !JSON.parse(m).error; } catch { /* not JSON: refused */ }
+  if (!ok) { closeWs(ws, 1011, 'live link: the browser refused target discovery'); return; }
+  live.ready = true;
+  for (const h of live.held.splice(0)) cdpMessage(ws, h);
+}
+
+/** One discovery event: the target's state is recorded (the filter judges sessions by it), and
+ *  the event goes on (true) only to a client that asked for discovery itself. */
+function discoveryEvent(live: LiveState, m: string): boolean | undefined {
+  let e: any;
+  try { e = JSON.parse(m); } catch { return undefined; }
+  if (!DISCOVERY_EVENTS.has(e?.method)) return undefined;
+  const t = e.params?.targetInfo as TargetInfo | undefined;
+  if ((e.method === 'Target.targetCreated' || e.method === 'Target.targetInfoChanged') && t && typeof t.targetId === 'string') {
+    live.infos.set(t.targetId, t);
+    live.st.targets.set(t.targetId, { type: t.type, url: t.url });
+  } else if (e.method === 'Target.targetDestroyed' && typeof e.params?.targetId === 'string') {
+    live.infos.delete(e.params.targetId);
+    live.st.targets.delete(e.params.targetId);
+  }
+  return live.clientDiscovers;
+}
+
+/** The client's own Target.setDiscoverTargets (browser level), answered here: the relay's
+ *  discovery stays on whatever the client asks. Turning it on reports every known target as
+ *  Chromium would (Target.targetCreated, then the answer). */
+function clientDiscovery(ws: Ws, live: LiveState, t: string): boolean {
+  if (!t.includes('"Target.setDiscoverTargets"')) return false;
+  let m: any;
+  try { m = JSON.parse(t); } catch { return false; }
+  if (m?.method !== 'Target.setDiscoverTargets' || m.sessionId !== undefined || !Number.isSafeInteger(m.id)) return false;
+  const on = m.params?.discover === true;
+  if (on && !live.clientDiscovers) for (const info of live.infos.values()) send(ws, { method: 'Target.targetCreated', params: { targetInfo: info } });
+  live.clientDiscovers = on;
+  send(ws, { id: m.id, result: {} });
+  return true;
 }
 
 // ── messages ────────────────────────────────────────────────────────────────
@@ -263,7 +382,10 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   if (!tag) return false;
   if (tag.live) {
     const t = text(message);
+    // The page's own calls never reach Chromium: they need no discovery first.
     if (platinumMethod(ws, tag.live, t)) return true;
+    if (!tag.live.ready) { tag.live.held.push(t); return true; }
+    if (clientDiscovery(ws, tag.live, t)) return true;
     const v = filter.command(t, tag.live.sessions, tag.live.st, POLICIES[tag.live.link.m as LiveMode]);
     if (v.forward !== undefined) forwardSandboxProxyMessage(ws, v.forward);
     else try { ws.send(v.reply!); } catch { /* closed */ }
@@ -318,7 +440,8 @@ function platinumMethod(ws: Ws, live: LiveState, t: string): boolean {
 export const _test = {
   gates, sockets, pollOnce, started, ended, revoked,
   markFresh() { lastPoll = Date.now(); },
+  setDiscoveryStartMs(ms: number) { discoveryStartMs = ms; },
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */
   setPolling(on: boolean) { pollingOn = on; },
-  reset() { gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; if (timer) { clearInterval(timer); timer = null; } },
+  reset() { gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; discoveryStartMs = 10_000; if (timer) { clearInterval(timer); timer = null; } },
 };

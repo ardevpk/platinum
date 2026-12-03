@@ -25,7 +25,11 @@
 // tab moves and dialogs (script still runs); with block "all" everything but what keeps the
 // browser responsive, and the releases that keeps carry no overrides. Either way the agent's
 // connection stops seeing what the person sends: Network and Fetch events lose bodies, headers
-// and cookies (gateEvent). Live links are never gated: they are the person's (liveRelay.ts).
+// and cookies (gateEvent). Under block "all" it sees no page content at all: only the events
+// that keep its page state whole pass (targets, frames, contexts, lifecycle, and the blanked
+// requests a paused one needs), and no screencast frame, console message, binding call,
+// exception, log entry, dialog text, DOM or accessibility event. Live links are never gated:
+// they are the person's (liveRelay.ts).
 
 import type { Socket } from 'node:net';
 
@@ -200,6 +204,35 @@ const HEADER_KEYS = new Set(['headers', 'requestheaders', 'responseheaders', 'bi
 const CREDENTIAL_HEADERS = new Set(['cookie', 'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']);
 /** Text that names none of these is no message this pass reads (base64 has no dot). */
 const EVENT_NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'DOMStorage.', 'Target.receivedMessageFromTarget'];
+/** block "all": the only events an agent's connection still gets, besides the blanked Network,
+ *  Fetch and Audits ones. They carry targets, frames, execution contexts and load state, which
+ *  Playwright and Puppeteer need to find the page as it is when the handoff ends; none carries
+ *  what the page shows or what the person types (URLs and titles aside). */
+const ALL_KEEPS = new Set(names(`
+  Target.attachedToTarget Target.detachedFromTarget Target.targetCreated Target.targetInfoChanged Target.targetDestroyed
+  Target.targetCrashed Inspector.detached Inspector.targetCrashed Inspector.targetReloadedAfterCrash
+  Runtime.executionContextCreated Runtime.executionContextDestroyed Runtime.executionContextsCleared
+  Page.frameAttached Page.frameDetached Page.frameNavigated Page.documentOpened Page.frameStartedLoading Page.frameStoppedLoading
+  Page.frameStartedNavigating Page.frameRequestedNavigation Page.frameScheduledNavigation Page.frameClearedScheduledNavigation
+  Page.navigatedWithinDocument Page.lifecycleEvent Page.loadEventFired Page.domContentEventFired Page.frameResized
+  Page.frameSubtreeWillBeDetached Page.screencastVisibilityChanged`));
+const BLANKED = /^(?:Network|Fetch|Audits)\./;
+/** A Chromium event's method, read off the front of the text (Chromium writes it first), else parsed. */
+function methodOf(text: string): string | undefined {
+  const head = /^\{"method":"([A-Za-z]+\.[A-Za-z]+)"/.exec(text);
+  if (head) return head[1];
+  try { const m = JSON.parse(text); return m && typeof m === 'object' && typeof m.method === 'string' ? m.method : undefined; } catch { return undefined; }
+}
+
+/** A screencast frame (Page.screencastFrame): its frame number and CDP session, for the ack the
+ *  relay sends in the agent's place under block "all". Null for any other message. */
+export function screencastFrame(text: string): { frame: number; sessionId?: string } | null {
+  if (methodOf(text) !== 'Page.screencastFrame') return null;
+  try {
+    const m = JSON.parse(text);
+    return Number.isSafeInteger(m.params?.sessionId) ? { frame: m.params.sessionId, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) } : null;
+  } catch { return null; }
+}
 
 const emptied = (x: unknown) => (Array.isArray(x) ? [] : x && typeof x === 'object' ? {} : typeof x === 'string' ? '' : undefined);
 
@@ -227,10 +260,17 @@ function blank(v: unknown, keepHeaders: boolean): void {
  * text, a blanked one, or null to drop it. An agent with Network or Fetch on would otherwise
  * read what the person types into a form as it is posted (a password, a one-time code), and the
  * cookies the site sets. A tunnelled message (a non-flat session's) is dropped: it could carry
- * any of those. Every other message passes as Chromium sent it: the agent's page state stays
- * whole for when the handoff ends.
+ * any of those. Under block "input" every other message passes as Chromium sent it. Under block
+ * "all" only ALL_KEEPS and the blanked Network, Fetch and Audits events pass: no screencast frame,
+ * console message, binding call, exception, log entry or dialog text. The agent's page state
+ * stays whole for when the handoff ends.
  */
-export function gateEvent(text: string): string | null {
+export function gateEvent(text: string, block: HandoffBlock = 'input'): string | null {
+  if (block === 'all') {
+    const method = methodOf(text);
+    // An answer (no method) is to a command the agent sent: under "all" only what keeps it alive.
+    if (method !== undefined && !ALL_KEEPS.has(method) && !BLANKED.test(method)) return null;
+  }
   if (!EVENT_NEEDLES.some((n) => text.includes(n))) return text;
   let m: any;
   try { m = JSON.parse(text); } catch { return text; }
