@@ -170,7 +170,19 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   expect(sent.size).toBeGreaterThan(10);
   const acts = (m: string) => m.startsWith('Input.') || m === 'Page.bringToFront';
   expect(sent.has('Target.setDiscoverTargets')).toBe(true);
+  // The dashboard's address bar (live-session.ts OWNER_METHODS) runs on the owner's own CDP URL, never
+  // on a live link: the live page calls none of its actions, and a link's scope refuses opening or
+  // moving a page, so a link holder cannot navigate.
+  const owner = [...(src.match(/export const OWNER_METHODS = \[([^\]]+)\]/)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1]!);
+  expect(owner).toEqual(['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload']);
+  const livePage = readFileSync(join(web, 'live/live-page.tsx'), 'utf8');
+  for (const call of ['.openTab(', '.navigate(', '.history(', '.reload(']) expect(livePage).not.toContain(call);
+  for (const m of ['Target.createTarget', 'Page.navigate', 'Page.navigateToHistoryEntry']) {
+    expect(CONTROL_METHODS).not.toContain(m);
+    expect(VIEW_METHODS).not.toContain(m);
+  }
   for (const m of sent) {
+    if (owner.includes(m)) continue;
     if (RELAY_ANSWERS.includes(m)) { expect(CONTROL_METHODS).not.toContain(m); continue; }
     expect(CONTROL_METHODS).toContain(m);
     if (!acts(m)) expect(VIEW_METHODS).toContain(m);

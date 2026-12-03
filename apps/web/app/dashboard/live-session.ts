@@ -21,6 +21,11 @@ export const PROBE_MS = 2500;
 /** Chromium reports a tab's URL change at commit but not the title the page sets afterwards. */
 export const REREAD_MS = [1500, 5000];
 
+/** The CDP methods only the dashboard's address bar sends (openTab, navigate, history, reload), over the
+ *  owner's own CDP URL. A live link's viewer never calls them, and its scope (apps/api liveScope.ts)
+ *  refuses the ones that open or move a page, so a link holder cannot navigate the browser. */
+export const OWNER_METHODS = ['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload'] as const;
+
 export type LiveState = 'idle' | 'connecting' | 'live' | 'closed';
 export type Row = Entry & { k: number };
 export type LiveSnapshot = {
