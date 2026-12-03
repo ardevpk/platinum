@@ -221,7 +221,6 @@ func TestPrepareBootEnvReplaysTheJournalBeforeWriting(t *testing.T) {
 	}
 }
 
-
 // The crash state a guest killed mid-writeback leaves: the group descriptor already carries the
 // checksum of the journaled block bitmap, the home bitmap is the older one. Plain debugfs -w
 // refuses to open it and replays nothing; journalReplayArgs (-n) replays it, and the env write
@@ -263,7 +262,13 @@ func TestJournalReplayOpensACrashStateDisk(t *testing.T) {
 	run("", "debugfs", "-w", "-R", "mkdir /etc", img)
 	run("write a.env /etc/a\n", "debugfs", "-w", "-f", "-", img)
 	bbm := num(run("", "dumpe2fs", img), `Block bitmap at (\d+)`)
-	raw := func() []byte { b, err := os.ReadFile(img); if err != nil { t.Fatal(err) }; return b }
+	raw := func() []byte {
+		b, err := os.ReadFile(img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
 	oldBitmap := append([]byte(nil), raw()[bbm*4096:(bbm+1)*4096]...)
 	run("write b.env /etc/b\n", "debugfs", "-w", "-f", "-", img) // allocates blocks: new bitmap and descriptor
 	// The journal holds the new descriptor block (1) and the new bitmap; at home the bitmap goes back.
