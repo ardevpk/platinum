@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  OWNER_CALL_MS, OWNER_METHODS, keyParams, linkFromFragment, modifiers, mouseParams, pressTakesControl, normalizeAddress, openLiveSession, ownerChannel, wheelParams,
+  OWNER_CALL_MS, OWNER_METHODS, heldButton, isPasteKey, keyParams, linkFromFragment, modifiers, mouseParams, pressTakesControl, normalizeAddress, openLiveSession, ownerChannel, toPage, wheelParams,
   type LiveSnapshot, type OwnerChannel, type SocketLike,
 } from '../app/dashboard/live-session';
 
@@ -79,8 +79,11 @@ test('on connect: discovery, the tab list, one probe per web page, then the agen
   assert.equal(h.state.watched, 'A');
   assert.deepEqual(h.state.trail!.map((r) => r.text), ['open: A', 'open: New tab']);
   // Watching: attach flat, screencast, and one still so an idle page is never blank.
-  const tail = h.sent.slice(-3);
-  assert.deepEqual(tail.map((m) => [m.method, m.sessionId]), [['Target.attachToTarget', undefined], ['Page.startScreencast', 's-A'], ['Page.captureScreenshot', 's-A']]);
+  // Attached, screencast, its history read (for back and forward), and one still.
+  const tail = h.sent.slice(-4);
+  assert.deepEqual(tail.map((m) => [m.method, m.sessionId]), [
+    ['Target.attachToTarget', undefined], ['Page.startScreencast', 's-A'], ['Page.getNavigationHistory', 's-A'], ['Page.captureScreenshot', 's-A'],
+  ]);
   assert.equal(tail[0]!.params.flatten, true);
   assert.deepEqual(h.frames, [['STILL', 's-A']]);
   // Not live until the caller has painted the watched tab.
@@ -158,8 +161,11 @@ test('input mapping: canvas pixels to the page\'s CSS viewport, buttons, clicks,
   const v = { w: 1600, h: 1000 };
   const ev = { clientX: 410, clientY: 270, button: 2, buttons: 2, detail: 2, shiftKey: true };
   assert.deepEqual(mouseParams('mousePressed', ev, r, v), { type: 'mousePressed', x: 800, y: 500, button: 'right', buttons: 2, clickCount: 2, modifiers: 8 });
-  assert.deepEqual(mouseParams('mouseMoved', { ...ev, button: 0, detail: 0 }, r, v), { type: 'mouseMoved', x: 800, y: 500, button: 'none', buttons: 2, clickCount: 0, modifiers: 8 });
-  assert.deepEqual(wheelParams({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 120 }, r, v), { type: 'mouseWheel', x: 0, y: 0, deltaX: 0, deltaY: 120, modifiers: 0 });
+  // A move with a button held carries it (a drag); with none held, none.
+  assert.deepEqual(mouseParams('mouseMoved', { ...ev, button: 0, detail: 0 }, r, v), { type: 'mouseMoved', x: 800, y: 500, button: 'right', buttons: 2, clickCount: 0, modifiers: 8 });
+  assert.equal(mouseParams('mouseMoved', { ...ev, buttons: 0, detail: 0 }, r, v).button, 'none');
+  // The wheel's delta is scaled like the point: the canvas shows the page at half size here.
+  assert.deepEqual(wheelParams({ clientX: 10, clientY: 20, deltaX: 0, deltaY: 120 }, r, v), { type: 'mouseWheel', x: 0, y: 0, deltaX: 0, deltaY: 240, modifiers: 0 });
   assert.equal(modifiers({ altKey: true, ctrlKey: true, metaKey: true, shiftKey: true }), 15);
   assert.deepEqual(keyParams('keyDown', { key: 'a', code: 'KeyA', keyCode: 65 }),
     { type: 'keyDown', text: 'a', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: 0 });
@@ -288,9 +294,9 @@ test('a browser whose only page is Chromium\'s own is empty, not connecting; the
   assert.equal(h.state.state, 'empty');
 });
 
-test('with the owner\'s connection, opening a tab, going to an address and history never go on the view\'s socket', async () => {
-  // The dashboard's view is a control live link, whose scope refuses Target.createTarget, Page.navigate and
-  // Page.navigateToHistoryEntry: on it, "Open a tab" answered "a control live link sends input and watches".
+test('a control link refuses opening and moving tabs: the first refusal sends that call and every later one to the owner\'s connection', async () => {
+  // The dashboard's view is a control live link, whose scope (apps/api liveScope.ts) refuses Target.createTarget,
+  // Page.navigate and Page.navigateToHistoryEntry: "a control live link sends input and watches, nothing else".
   const owned: Array<[string | null, string, any]> = [];
   const owner: OwnerChannel = async (targetId, run) => run(async (method, params) => {
     owned.push([targetId, method, params]);
@@ -298,7 +304,13 @@ test('with the owner\'s connection, opening a tab, going to an address and histo
     if (method === 'Page.getNavigationHistory') return { result: { currentIndex: 1, entries: [{ id: 11 }, { id: 12 }] } };
     return { result: {} };
   });
-  const h = harness({ owner, reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [] } } : browser(m)) });
+  const LINK_REFUSES = new Set(['Target.createTarget', 'Page.navigate', 'Page.navigateToHistoryEntry', 'Target.closeTarget', 'Page.stopLoading']);
+  const h = harness({
+    owner,
+    reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [] } }
+      : LINK_REFUSES.has(m.method) ? { error: { code: -32601, message: `${m.method} is refused: a control live link sends input and watches, nothing else` } }
+      : browser(m)),
+  });
   h.sock().onopen?.();
   for (let i = 0; i < 10; i++) await h.settle();
   assert.equal(h.state.state, 'empty');
@@ -308,22 +320,133 @@ test('with the owner\'s connection, opening a tab, going to an address and histo
   assert.equal(await h.session.navigate('b.example'), true);
   h.session.history(-1);
   for (let i = 0; i < 5; i++) await h.settle();
+  assert.equal(await h.session.closeTab('N'), true);
   h.session.reload();
   assert.deepEqual(owned, [
     [null, 'Target.createTarget', { url: 'https://a.example/' }],
     ['N', 'Page.navigate', { url: 'https://b.example/' }],
     ['N', 'Page.getNavigationHistory', {}],
     ['N', 'Page.navigateToHistoryEntry', { entryId: 11 }],
+    [null, 'Target.closeTarget', { targetId: 'N' }],
   ]);
-  // The view's socket carried no method a live link refuses; reload is in a control link's scope.
-  const onView = h.sent.map((m) => m.method).filter((m) => (OWNER_METHODS as readonly string[]).includes(m));
-  assert.deepEqual(onView, ['Page.reload']);
+  // The view's socket was asked once, refused once, and never again; reload is in a control link's scope (and
+  // so is the history read that tells back from forward).
+  const onView = h.sent.map((m) => m.method).filter((m) => LINK_REFUSES.has(m) || m === 'Page.reload');
+  assert.deepEqual(onView, ['Target.createTarget', 'Page.reload']);
   // A refusal on the owner's connection says why.
-  const failing = harness({ owner: async () => { throw new Error('could not connect'); }, reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [] } } : browser(m)) });
+  const failing = harness({ owner: async () => { throw new Error('could not connect'); },
+    reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [] } } : LINK_REFUSES.has(m.method) ? { error: { code: -32601, message: 'refused: a control live link sends input and watches, nothing else' } } : browser(m)) });
   failing.sock().onopen?.();
   for (let i = 0; i < 10; i++) await failing.settle();
   assert.equal(await failing.session.openTab(), null);
   assert.match(String(failing.state.note), /could not open a tab: could not connect/);
+});
+
+test('a link that takes navigation keeps it: the owner\'s connection is never opened, and a browser\'s own refusal is not a link\'s', async () => {
+  let opened = 0;
+  const owner: OwnerChannel = async (_t, run) => { opened++; return run(async () => ({ result: {} })); };
+  const h = harness({
+    owner,
+    reply: (m) => {
+      if (m.method === 'Target.getTargets') return { result: { targetInfos: [] } };
+      if (m.method === 'Target.createTarget') return { result: { targetId: 'N' } };
+      // A restricted browser's own filter refusing a URL: the caller hears it, nothing is retried elsewhere.
+      if (m.method === 'Page.navigate') return { error: { code: -32602, message: 'Page.navigate with these parameters is refused: this browser was created with cdp_access "restricted"' } };
+      return browser(m);
+    },
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(await h.session.openTab(), 'N');
+  await h.settle();
+  assert.equal(await h.session.navigate('c.example'), false);
+  assert.match(String(h.state.note), /restricted/);
+  assert.equal(opened, 0);
+});
+
+test('stop, close a tab, a sharper screencast and a screenshot go to the shown tab; back and forward follow its history', async () => {
+  const h = harness({
+    reply: (m) => {
+      switch (m.method) {
+        case 'Page.getNavigationHistory': return { result: { currentIndex: 0, entries: [{ id: 1, url: 'https://a.example/' }, { id: 2, url: 'https://a.example/2' }] } };
+        case 'Page.captureScreenshot': return { result: { data: m.params.format === 'png' ? 'PNG' : 'STILL' } };
+        case 'Target.closeTarget': return { result: { success: true } };
+        case 'Page.stopLoading': return { result: {} };
+        default: return browser(m);
+      }
+    },
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(h.state.watched, 'A');
+  // Entry 0 of 2: no back, a forward.
+  assert.deepEqual(h.state.nav, { back: false, forward: true });
+  h.session.screencast({ maxWidth: 2880, maxHeight: 1620 });
+  const restart = h.sent.slice(-2);
+  assert.deepEqual(restart.map((m) => [m.method, m.sessionId]), [['Page.stopScreencast', 's-A'], ['Page.startScreencast', 's-A']]);
+  assert.deepEqual([restart[1].params.maxWidth, restart[1].params.maxHeight, restart[1].params.format], [2880, 1620, 'jpeg']);
+  assert.equal(await h.session.screenshot(), 'PNG');
+  h.session.stop();
+  await h.settle();
+  assert.deepEqual(h.sent.filter((m) => m.method === 'Page.stopLoading').map((m) => m.sessionId), ['s-A']);
+  assert.equal(await h.session.closeTab('B'), true);
+  assert.deepEqual(h.sent.find((m) => m.method === 'Target.closeTarget')!.params, { targetId: 'B' });
+  // The next tab shown is attached with the sharper frames.
+  h.session.watch('B');
+  await h.settle();
+  assert.equal(h.sent.filter((m) => m.method === 'Page.startScreencast').at(-1)!.params.maxWidth, 2880);
+});
+
+test('loading: a navigation started here is in flight until the browser answers it', async () => {
+  let answer: (() => void) | null = null;
+  const h = harness({
+    reply: (m) => {
+      if (m.method === 'Page.navigate') { answer = () => h.sock().deliver({ id: m.id, result: { frameId: 'f' } }); return undefined; }
+      return browser(m);
+    },
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  const going = h.session.navigate('slow.example');
+  await h.settle();
+  assert.equal(h.state.loading, true);
+  answer!();
+  assert.equal(await going, true);
+  await h.settle();
+  assert.equal(h.state.loading, false);
+});
+
+test('input for a person on a Mac: ⌘ goes as Ctrl, ⌘V is a paste, Shift+Esc reaches the page, a held key repeats', () => {
+  const mac = { metaAsCtrl: true };
+  assert.equal(keyParams('keyDown', { key: 'a', code: 'KeyA', keyCode: 65, metaKey: true }, mac)!.modifiers, 2);
+  assert.equal(keyParams('keyDown', { key: 'a', code: 'KeyA', keyCode: 65, metaKey: true }, mac)!.text, undefined);
+  assert.deepEqual(keyParams('keyDown', { key: 'Meta', code: 'MetaLeft', keyCode: 91, metaKey: true }, mac),
+    { type: 'rawKeyDown', text: undefined, key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17, nativeVirtualKeyCode: 17, modifiers: 2 });
+  // Off a Mac, ⌘ (the Windows key) stays Meta.
+  assert.equal(keyParams('keyDown', { key: 'a', code: 'KeyA', keyCode: 65, metaKey: true })!.modifiers, 4);
+  assert.equal(mouseParams('mousePressed', { clientX: 0, clientY: 0, button: 0, buttons: 1, detail: 1, metaKey: true }, { left: 0, top: 0, width: 10, height: 10 }, { w: 10, h: 10 }, mac).modifiers, 2);
+  assert.equal(isPasteKey({ key: 'v', metaKey: true }, mac), true);
+  assert.equal(isPasteKey({ key: 'v', ctrlKey: true }), true);
+  assert.equal(isPasteKey({ key: 'v', metaKey: true }), false);
+  assert.equal(isPasteKey({ key: 'v', ctrlKey: true, shiftKey: true }), false);
+  assert.equal(keyParams('keyDown', { key: 'Escape', code: 'Escape', keyCode: 27, shiftKey: true }), null);
+  assert.deepEqual(keyParams('keyDown', { key: 'Escape', code: 'Escape', keyCode: 27, shiftKey: true }, { sendEscape: true }),
+    { type: 'rawKeyDown', text: undefined, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27, modifiers: 0 });
+  assert.equal(keyParams('keyDown', { key: 'x', code: 'KeyX', keyCode: 88, repeat: true })!.autoRepeat, true);
+  assert.equal(keyParams('keyUp', { key: 'x', code: 'KeyX', keyCode: 88, repeat: true })!.autoRepeat, undefined);
+  // Tab and Enter go to the page (focus moves there, a form submits).
+  assert.deepEqual([keyParams('keyDown', { key: 'Tab', code: 'Tab', keyCode: 9 })!.type, keyParams('keyDown', { key: 'Tab', code: 'Tab', keyCode: 9 })!.windowsVirtualKeyCode], ['rawKeyDown', 9]);
+});
+
+test('a drag that leaves the canvas keeps the page\'s edge; line and page wheel steps become pixels', () => {
+  const r = { left: 100, top: 100, width: 640, height: 360 }, v = { w: 1280, h: 720 };
+  assert.deepEqual(toPage({ clientX: 20, clientY: 900 }, r, v), { x: 0, y: 719 });
+  assert.deepEqual(toPage({ clientX: 2000, clientY: 50 }, r, v), { x: 1279, y: 0 });
+  assert.equal(heldButton(1), 'left'); assert.equal(heldButton(4), 'middle'); assert.equal(heldButton(0), 'none');
+  // 3 lines at 40 px, doubled from the half-size canvas.
+  assert.equal(wheelParams({ clientX: 400, clientY: 200, deltaX: 0, deltaY: 3, deltaMode: 1 }, r, v).deltaY, 240);
+  // One page: the canvas's height, doubled.
+  assert.equal(wheelParams({ clientX: 400, clientY: 200, deltaX: 0, deltaY: 1, deltaMode: 2 }, r, v).deltaY, 720);
 });
 
 /** A CDP socket for ownerChannel: answers attach and records what was sent and whether it was closed. */

@@ -1,0 +1,232 @@
+// The full-size browser view's logic (BrowserView.tsx), kept free of React and the DOM so it can be
+// tested: what the screen shows (phaseOf), who drives (controllerOf), how the live frame fits its box
+// on any screen (fitRect, screencastSize), what the address bar shows and opens, which tab is shown
+// after a close, the reconnect backoff, and the facts row (uptime, proxy, identity).
+
+import { normalizeAddress } from './live-session';
+import { hostOf } from './browser-tabs';
+
+// ── what the screen shows ──────────────────────────────────────────────────
+
+/**
+ * loading       the browser has not been read yet
+ * starting, resuming, pausing, deleting
+ *               a transition (the browser's own status, or an action this page started)
+ * unresponsive  Chromium is restarting inside a running sandbox (it comes back by itself)
+ * paused, failed, gone (deleted, or not found)
+ * connecting    running, the live socket is opening or the first frame has not painted
+ * live          running, a tab is on screen
+ * empty         running and connected, and no page is open
+ * lost          running, and the live socket closed: the view reconnects by itself
+ */
+export type Phase =
+  | 'loading' | 'starting' | 'resuming' | 'pausing' | 'deleting' | 'unresponsive'
+  | 'paused' | 'failed' | 'gone' | 'connecting' | 'live' | 'empty' | 'lost';
+
+type LiveLike = { state: string };
+type BrowserLike = { status?: string } | null | undefined;
+
+/** `pending` is an action this page started and is waiting on ('pausing…', 'resuming…', 'deleting…'). */
+export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null, gone = false): Phase {
+  if (gone) return 'gone';
+  if (pending) {
+    const p = pending.replace(/…$/, '');
+    if (p === 'pausing' || p === 'resuming' || p === 'deleting') return p;
+  }
+  if (!b || !b.status) return 'loading';
+  switch (b.status) {
+    case 'starting': case 'resuming': case 'pausing': case 'unresponsive': case 'paused': case 'failed':
+      return b.status;
+    case 'deleted': return 'gone';
+    case 'running':
+      if (live.state === 'live') return 'live';
+      if (live.state === 'empty') return 'empty';
+      if (live.state === 'closed') return 'lost';
+      return 'connecting';
+    default:
+      return 'starting';
+  }
+}
+
+/** The phases in which the page is on screen and can take a person's input. */
+export const isInteractive = (p: Phase) => p === 'live';
+/** The phases that change by themselves: the browser is read again until they settle. */
+export const isTransitional = (p: Phase) => p === 'starting' || p === 'resuming' || p === 'pausing' || p === 'deleting' || p === 'unresponsive';
+
+// ── who drives ─────────────────────────────────────────────────────────────
+
+/**
+ * you    this page sends the mouse and keyboard (with a handoff of its own, the agent's input is held)
+ * other  someone else holds a handoff: a person on a shared live link
+ * agent  nobody is driving here: the agent's CDP connection acts alone
+ */
+export type Controller = 'you' | 'agent' | 'other';
+export type HandoffLike = { id: string; status?: string; expires_at?: string } | null | undefined;
+
+/** An active handoff that has not passed its timeout. */
+export function activeHandoff(h: HandoffLike, now = Date.now()): h is { id: string; status?: string; expires_at?: string } {
+  if (!h || (h.status && h.status !== 'active')) return false;
+  return !h.expires_at || new Date(h.expires_at).getTime() > now;
+}
+
+export function controllerOf(o: { interacting: boolean; handoff: HandoffLike; mine: string | null; now?: number }): Controller {
+  if (activeHandoff(o.handoff, o.now) && o.handoff.id !== o.mine) return 'other';
+  return o.interacting ? 'you' : 'agent';
+}
+
+/** Watching, a press on the live page takes control (#3950); not while someone else holds it. */
+export function pressTakes(o: { type: string; controller: Controller; phase: Phase }): boolean {
+  return o.type === 'mousePressed' && o.controller === 'agent' && o.phase === 'live';
+}
+
+// ── the frame in its box ───────────────────────────────────────────────────
+
+/** The largest rectangle with the page's aspect ratio inside the box, in whole CSS pixels, centred.
+ *  Whole pixels: a fractional size would re-lay out and blur as frames arrive. */
+export function fitRect(boxW: number, boxH: number, pageW: number, pageH: number): { width: number; height: number; left: number; top: number } {
+  if (!(boxW > 0 && boxH > 0)) return { width: 0, height: 0, left: 0, top: 0 };
+  const ar = pageW > 0 && pageH > 0 ? pageW / pageH : 16 / 9;
+  let width = boxW, height = boxW / ar;
+  if (height > boxH) { height = boxH; width = boxH * ar; }
+  width = Math.max(1, Math.floor(width)); height = Math.max(1, Math.floor(height));
+  return { width, height, left: Math.floor((boxW - width) / 2), top: Math.floor((boxH - height) / 2) };
+}
+
+/** Screencast frames as big as the box on this screen (device pixels), capped, so text is sharp on a
+ *  high-DPI display without asking for more than is shown. Chromium never sends frames larger than the
+ *  page itself, so a small page costs no more. */
+export const FRAME_CAP = { w: 2560, h: 1600 };
+export function screencastSize(rect: { width: number; height: number }, dpr: number): { maxWidth: number; maxHeight: number } {
+  const d = Math.min(Math.max(dpr || 1, 1), 3);
+  return {
+    maxWidth: Math.min(FRAME_CAP.w, Math.max(320, Math.round(rect.width * d))),
+    maxHeight: Math.min(FRAME_CAP.h, Math.max(200, Math.round(rect.height * d))),
+  };
+}
+
+/** Whether a new frame size is worth restarting the screencast for: a change of more than 15%,
+ *  so a window being dragged does not restart it on every pixel. */
+export function needsRescreen(prev: { maxWidth: number; maxHeight: number } | null, next: { maxWidth: number; maxHeight: number }): boolean {
+  if (!prev) return true;
+  const d = (a: number, b: number) => Math.abs(a - b) / Math.max(a, b);
+  return d(prev.maxWidth, next.maxWidth) > 0.15 || d(prev.maxHeight, next.maxHeight) > 0.15;
+}
+
+// ── the address bar ────────────────────────────────────────────────────────
+
+export const SEARCH_URL = 'https://duckduckgo.com/?q=';
+
+/** What Enter in the address bar opens: a URL as normalizeAddress reads it, else a web search for the
+ *  words. Nothing for an empty bar. A scheme the address bar never opens (javascript:, file:, chrome:)
+ *  is searched for as text, never opened. */
+export function addressTarget(input: string): { url: string; search: boolean } | null {
+  const s = (input || '').trim();
+  if (!s) return null;
+  const url = normalizeAddress(s);
+  if (url) return { url, search: false };
+  return { url: SEARCH_URL + encodeURIComponent(s), search: true };
+}
+
+/** The address bar's text while it is not being edited: the URL without https:// and a bare trailing
+ *  slash; a blank tab shows nothing (the placeholder asks where to go). */
+export function displayUrl(url: string): string {
+  if (!url || url === 'about:blank') return '';
+  if (!/^https?:\/\//i.test(url)) return url;
+  return url.replace(/^https:\/\//i, '').replace(/^([^/?#]+)\/$/, '$1');
+}
+
+/** Whether the shown page is served over TLS (the lock in the address bar). */
+export const isSecure = (url: string) => /^https:\/\//i.test(url || '');
+
+// ── tabs ───────────────────────────────────────────────────────────────────
+
+/** The tab to show once `closing` closes: itself if another tab was shown, else the tab to its right,
+ *  else to its left (as Chrome does); null when it was the last one. */
+export function nextAfterClose(ids: readonly string[], closing: string, watched: string | null): string | null {
+  if (watched && watched !== closing && ids.includes(watched)) return watched;
+  const i = ids.indexOf(closing);
+  if (i < 0) return watched;
+  return ids[i + 1] ?? ids[i - 1] ?? null;
+}
+
+/** A tab's monogram colour: one of eight hues by its host, so tabs of one site look alike. Favicons
+ *  are not fetched: the viewer's own request to a site would show the site who watches the browser. */
+export function hueOf(url: string): number {
+  const host = /^https?:/i.test(url || '') ? hostOf(url).replace(/^www\./, '') : '';
+  if (!host) return -1;
+  let h = 0;
+  for (let i = 0; i < host.length; i++) h = (h * 31 + host.charCodeAt(i)) >>> 0;
+  return (h % 8) * 45;
+}
+
+// ── connection ─────────────────────────────────────────────────────────────
+
+/** How long to wait before reconnect attempt `n` (0-based): 1 s, 2 s, 4 s, 8 s, then every 10 s. */
+export function reconnectDelay(n: number): number {
+  return Math.min(10_000, 1000 * 2 ** Math.max(0, Math.min(n, 4)));
+}
+
+// ── facts ──────────────────────────────────────────────────────────────────
+
+/** "45 s", "12 m", "3 h 5 m", "2 d 4 h" since `from`. */
+export function uptime(from: string | number | null | undefined, now = Date.now()): string {
+  if (from == null) return '';
+  const t = typeof from === 'number' ? from : new Date(from).getTime();
+  if (!Number.isFinite(t)) return '';
+  const s = Math.max(0, Math.floor((now - t) / 1000));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} m`;
+  const hrs = Math.floor(m / 60);
+  if (hrs < 24) return m % 60 ? `${hrs} h ${m % 60} m` : `${hrs} h`;
+  const d = Math.floor(hrs / 24);
+  return hrs % 24 ? `${d} d ${hrs % 24} h` : `${d} d`;
+}
+
+type Proxy = { type?: string; country?: string | null; exit_ip?: string | null; server?: string | null } | null | undefined;
+
+/** The proxy as one line: "Direct", "Residential · US · 88.216.249.133", "Own proxy · DE". */
+export function proxyLine(p: Proxy): string {
+  if (!p || !p.type || p.type === 'none') return 'Direct';
+  const kind = p.type === 'managed' ? 'Residential' : 'Own proxy';
+  return [kind, p.country || null, p.exit_ip || null].filter(Boolean).join(' · ');
+}
+
+/** The identity a page reads, from the browser's user agent (Browser.getVersion): its OS and Chrome
+ *  version, or null when the agent string says neither. */
+export function uaSummary(ua: string | null | undefined): { os: string; chrome: string | null; headless: boolean } | null {
+  if (!ua) return null;
+  const os = /Windows NT/.test(ua) ? 'Windows' : /Macintosh|Mac OS X/.test(ua) ? 'macOS' : /Android/.test(ua) ? 'Android'
+    : /iPhone|iPad/.test(ua) ? 'iOS' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux|X11/.test(ua) ? 'Linux' : '';
+  const v = /(?:Headless)?Chrome\/(\d+)/.exec(ua);
+  if (!os && !v) return null;
+  return { os: os || 'unknown OS', chrome: v ? v[1] : null, headless: /HeadlessChrome/.test(ua) };
+}
+
+/** The handoff's time left as "9:41", or "" once past. */
+export function timeLeft(until: string | null | undefined, now = Date.now()): string {
+  if (!until) return '';
+  const s = Math.floor((new Date(until).getTime() - now) / 1000);
+  if (!(s > 0)) return '';
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+// ── the view's address in the dashboard ────────────────────────────────────
+
+const VIEW_PARAM = 'browser';
+const BROWSER_ID = /^brw_[0-9A-Za-z]{10,40}$/;
+
+/** `/dashboard?browser=<id>#browsers` opens the full-size view of that browser: a link to it can be
+ *  bookmarked or shared within the org, and Back closes it. Anything that is not a browser id is no view. */
+export function viewIdFromSearch(search: string): string | null {
+  const id = new URLSearchParams(search || '').get(VIEW_PARAM);
+  return id && BROWSER_ID.test(id) ? id : null;
+}
+
+/** The location's search with the view's browser set (or removed, for null), other params kept. */
+export function searchWithView(search: string, id: string | null): string {
+  const q = new URLSearchParams(search || '');
+  if (id) q.set(VIEW_PARAM, id); else q.delete(VIEW_PARAM);
+  const out = q.toString();
+  return out ? `?${out}` : '';
+}

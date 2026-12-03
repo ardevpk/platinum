@@ -21,11 +21,13 @@ export const PROBE_MS = 2500;
 /** Chromium reports a tab's URL change at commit but not the title the page sets afterwards. */
 export const REREAD_MS = [1500, 5000];
 
-/** The CDP methods only the dashboard's address bar sends (openTab, navigate, history, reload), over the
- *  owner's own CDP URL (SessionDeps.owner, ownerChannel). A live link's viewer never calls them, and its
- *  scope (apps/api liveScope.ts) refuses the ones that open or move a page, so a link holder cannot
- *  navigate the browser. Reload is in a control link's scope and stays on the view's own socket. */
-export const OWNER_METHODS = ['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload'] as const;
+/** The CDP methods only the dashboard's tab strip and address bar send (open and close a tab, go to an
+ *  address, back and forward, reload, stop). They go on the view's own link first; a control link refuses
+ *  the ones that open, close or move a page (apps/api liveScope.ts), so a link holder cannot navigate, and
+ *  after its first refusal they go over the owner's own CDP URL (SessionDeps.owner, ownerChannel). Reload
+ *  and the history read are in a control link's scope and stay on the view's socket. A live page (app/live)
+ *  calls none of them. */
+export const OWNER_METHODS = ['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload', 'Target.closeTarget', 'Page.stopLoading'] as const;
 
 /** `empty`: connected, and the browser has no page to show (no tab open, or only Chromium's own pages). */
 export type LiveState = 'idle' | 'connecting' | 'live' | 'empty' | 'closed';
@@ -33,7 +35,14 @@ export type Row = Entry & { k: number };
 export type LiveSnapshot = {
   state: LiveState; note: string; tabs: Tab[]; watched: string | null; switching: boolean;
   agent: string | null; trail: Row[];
+  /** Whether the shown tab can step back or forward (Page.getNavigationHistory, read on each move). */
+  nav: { back: boolean; forward: boolean };
+  /** A navigation this view started (address, reload, back or forward) has not been answered yet. */
+  loading: boolean;
 };
+
+/** A screencast's frame size limits (Page.startScreencast maxWidth and maxHeight). */
+export type Shot = { maxWidth: number; maxHeight: number };
 
 type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
 export type SocketLike = {
@@ -91,6 +100,14 @@ export type LiveSession = {
   history(delta: -1 | 1): void;
   /** Reload the watched tab. */
   reload(): void;
+  /** Stop the watched tab's load. */
+  stop(): void;
+  /** Close a tab. Resolves false when the browser refused. */
+  closeTab(targetId: string): Promise<boolean>;
+  /** Frames up to this size from now on (the screencast restarts on the shown tab). */
+  screencast(shot: Shot): void;
+  /** A full-quality PNG of the shown tab (base64), or null. */
+  screenshot(): Promise<string | null>;
   /** The caller painted a frame of `sessionId`: the view is live once the watched tab has painted. */
   painted(sessionId: string): void;
   /** Whether a frame of `sessionId` would still be shown (a slow decode must not paint the old tab). */
@@ -111,6 +128,11 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   const cbs = new Map<number, (m: Msg) => void>();
   const sess = { sid: null as string | null, viewport: { w: 1920, h: 1080 } };
   let seq = 0, want: string | null = null, discovered = false, ready = false, closed = false;
+  let shot: { format: string; quality: number; maxWidth: number; maxHeight: number; everyNthFrame: number } = { ...SHOT };
+  // Whether the view's own link takes OWNER_METHODS: unknown until one is refused (a control link
+  // without navigation, apps/api liveScope.ts); after a refusal they go to the owner's connection.
+  let linkRefuses = false;
+  let loads = 0;                                      // navigations started here and not yet answered
   let trail: Row[] = [];
 
   const send = (method: string, params?: object, sessionId?: string, cb?: (m: Msg) => void) => {
@@ -146,15 +168,50 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       if (!sid) { if (want === targetId) deps.onChange({ note: 'could not attach to the tab' }); return; }
       if (want !== targetId) { send('Target.detachFromTarget', { sessionId: sid }); return; }
       sess.sid = sid;
-      send('Page.startScreencast', SHOT, sid);
+      send('Page.startScreencast', shot, sid);
+      readHistory();
       // Idle pages emit no screencast frames: grab one still so the canvas is never blank.
       send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, sid, (s) => { if (s.result?.data && sid === sess.sid) deps.onFrame(s.result.data, sid); });
     });
   };
-  // OWNER_METHODS: on the owner's connection when there is one (a live link refuses them), else here.
-  const ownerCall = <T>(targetId: string | null, run: (send: (method: string, params?: object) => Promise<Msg>) => Promise<T>): Promise<T> =>
-    deps.owner ? deps.owner(targetId, run)
-      : run((method, params) => new Promise((resolve) => (ws.readyState === 1 ? send(method, params, targetId ? sess.sid ?? undefined : undefined, resolve) : resolve({ error: { message: 'not connected' } }))));
+  // OWNER_METHODS go on the view's own socket first: a link that may navigate takes them, and a
+  // person's link is never held by a handoff. One the link's scope refuses goes, with the rest of its
+  // run, to the owner's connection when there is one (the dashboard), and so does every later one.
+  const onView = (targetId: string | null) => (method: string, params?: object) => new Promise<Msg>((resolve) => {
+    if (ws.readyState !== 1) return resolve({ error: { message: 'not connected' } });
+    send(method, params, targetId ? sess.sid ?? undefined : undefined, (m) => {
+      if (deps.owner && scopeRefused(m)) { linkRefuses = true; return resolve({ error: { message: REFUSED_BY_LINK, refusedByLink: true } } as Msg); }
+      resolve(m);
+    });
+  });
+  const ownerCall = async <T>(targetId: string | null, run: (send: (method: string, params?: object) => Promise<Msg>) => Promise<T>): Promise<T> => {
+    if (!linkRefuses || !deps.owner) {
+      let refused = false;
+      const out = await run(async (method, params) => {
+        if (refused) return { error: { message: REFUSED_BY_LINK } };
+        const m = await onView(targetId)(method, params);
+        if ((m.error as any)?.refusedByLink) refused = true;
+        return m;
+      });
+      if (!refused) return out;
+    }
+    return deps.owner!(targetId, run);
+  };
+  const busy = <T>(p: Promise<T>): Promise<T> => {
+    loads++; deps.onChange({ loading: true });
+    const done = () => { loads = Math.max(0, loads - 1); if (!loads && !closed) deps.onChange({ loading: false }); };
+    return p.then((v) => { done(); return v; }, (e) => { done(); throw e; });
+  };
+  // Back and forward follow the shown tab: read after each attach and each move of it.
+  const readHistory = () => {
+    const sid = sess.sid;
+    if (!sid) return;
+    send('Page.getNavigationHistory', {}, sid, (r) => {
+      if (sid !== sess.sid) return;
+      const at = r.result?.currentIndex, n = Array.isArray(r.result?.entries) ? r.result.entries.length : 0;
+      deps.onChange({ nav: typeof at === 'number' ? { back: at > 0, forward: at < n - 1 } : { back: false, forward: false } });
+    });
+  };
   const openTab = (url = 'about:blank'): Promise<string | null> => {
     if (ws.readyState !== 1) return Promise.resolve(null);
     return ownerCall(null, (owner) => owner('Target.createTarget', { url })).then((r) => {
@@ -213,6 +270,7 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       }, ms);
     }
     if (method === 'Target.targetDestroyed' && id === want) { own.delete(id); want = null; sess.sid = null; }
+    if (id === want && e?.kind === 'nav') for (const ms of [0, ...REREAD_MS]) later(() => { if (!closed && id === want) readHistory(); }, ms);
     if (ready && (deps.following() || !want)) followAgent();
   };
 
@@ -279,7 +337,7 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       if (!url) return Promise.resolve(false);
       const target = want;
       if (!sess.sid || !target) return openTab(url).then((id) => !!id);
-      return ownerCall(target, (owner) => owner('Page.navigate', { url })).then((r) => {
+      return busy(ownerCall(target, (owner) => owner('Page.navigate', { url }))).then((r) => {
         const why = r.error?.message || r.result?.errorText;
         if (why) deps.onChange({ note: `could not open ${url}: ${why}` });
         return !why;
@@ -288,15 +346,42 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     history(delta) {
       const target = want;
       if (!sess.sid || !target) return;
-      void ownerCall(target, async (owner) => {
+      void busy(ownerCall(target, async (owner) => {
         const r = await owner('Page.getNavigationHistory', {});
         const at = r.result?.currentIndex, entries = r.result?.entries;
         const to = typeof at === 'number' && Array.isArray(entries) ? entries[at + delta] : undefined;
         if (to && target === want) await owner('Page.navigateToHistoryEntry', { entryId: to.id });
-      }).catch(() => {});
+      })).catch(() => {});
     },
     reload() {
-      if (sess.sid) send('Page.reload', {}, sess.sid);
+      const sid = sess.sid;
+      if (!sid) return;
+      void busy(new Promise<Msg>((resolve) => send('Page.reload', {}, sid, resolve)));
+    },
+    stop() {
+      const target = want;
+      if (!sess.sid || !target) return;
+      void ownerCall(target, (owner) => owner('Page.stopLoading', {})).catch(() => {});
+    },
+    closeTab(targetId) {
+      if (ws.readyState !== 1) return Promise.resolve(false);
+      return ownerCall(null, (owner) => owner('Target.closeTarget', { targetId })).then((r) => {
+        const ok = r.result?.success !== false && !r.error;
+        if (!ok) deps.onChange({ note: `could not close the tab: ${r.error?.message ?? 'refused'}` });
+        return ok;
+      }, (e) => { deps.onChange({ note: `could not close the tab: ${e?.message ?? e}` }); return false; });
+    },
+    screenshot() {
+      const sid = sess.sid;
+      if (!sid) return Promise.resolve(null);
+      return new Promise((resolve) => send('Page.captureScreenshot', { format: 'png' }, sid, (r) => resolve(typeof r.result?.data === 'string' ? r.result.data : null)));
+    },
+    screencast(next) {
+      shot = { ...SHOT, maxWidth: Math.round(next.maxWidth), maxHeight: Math.round(next.maxHeight) };
+      const sid = sess.sid;
+      if (!sid) return;
+      send('Page.stopScreencast', {}, sid);
+      send('Page.startScreencast', shot, sid);
     },
     call(method, params) {
       return new Promise((resolve) => {
@@ -317,6 +402,15 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     },
   };
 }
+
+/** What a live link's scope answers a method it does not take (apps/api liveScope.ts POLICIES): a
+ *  control link without navigation refuses OWNER_METHODS this way. A browser's own refusal (a
+ *  restricted browser's filter, a bad URL) is not this, and goes back to the caller as it is. */
+export const scopeRefused = (m: Msg) => {
+  const e = m?.error;
+  return !!e && (e.code === -32601 || e.code === -32602) && /live link/.test(String(e.message || ''));
+};
+const REFUSED_BY_LINK = 'refused by the live link';
 
 // ── the owner's connection: what a live link may not send ─────────────────
 
@@ -411,15 +505,28 @@ type Viewport = { w: number; h: number };
 
 export const modifiers = (e: Mods) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 
-/** A point on the canvas, scaled from its CSS box to the remote page's CSS viewport. */
+/** The remote browser runs on Linux, where the shortcuts are Ctrl's. A person on a Mac presses ⌘:
+ *  with `metaAsCtrl` their ⌘ is sent as Ctrl (⌘A selects all, ⌘C copies, ⌘-click opens a tab). */
+export type InputOpts = { metaAsCtrl?: boolean; sendEscape?: boolean };
+const asSent = (e: Mods, o: InputOpts = {}): Mods => (o.metaAsCtrl && e.metaKey ? { ...e, metaKey: false, ctrlKey: true } : e);
+
+/** A point on the canvas, scaled from its CSS box to the remote page's CSS viewport, and kept inside
+ *  it (a drag that leaves the canvas keeps its edge). */
 export function toPage(e: { clientX: number; clientY: number }, r: Rect, v: Viewport): { x: number; y: number } {
-  return { x: Math.round(((e.clientX - r.left) / r.width) * v.w), y: Math.round(((e.clientY - r.top) / r.height) * v.h) };
+  const clamp = (n: number, max: number) => Math.min(Math.max(n, 0), Math.max(0, max - 1));
+  return {
+    x: clamp(Math.round(((e.clientX - r.left) / r.width) * v.w), v.w),
+    y: clamp(Math.round(((e.clientY - r.top) / r.height) * v.h), v.h),
+  };
 }
 
 const BUTTONS = ['left', 'middle', 'right'] as const;
 export type MouseType = 'mousePressed' | 'mouseReleased' | 'mouseMoved';
 
-/** Input.dispatchMouseEvent's parameters for a press, release or move. */
+/** The button a move carries: the one held (a drag), else none. `buttons` is the DOM's bit field
+ *  (1 left, 2 right, 4 middle). */
+export const heldButton = (buttons: number) => (buttons & 1 ? 'left' : buttons & 2 ? 'right' : buttons & 4 ? 'middle' : 'none');
+
 /**
  * Whether a mouse event on the live view takes control. Watching, a press on the page takes it
  * (and is then delivered: the person clicked the page to use it), so control is never behind a
@@ -429,28 +536,50 @@ export function pressTakesControl(type: MouseType, interacting: boolean, isLive:
   return !interacting && isLive && type === 'mousePressed';
 }
 
-export function mouseParams(type: MouseType, e: Mods & { clientX: number; clientY: number; button: number; buttons: number; detail: number }, r: Rect, v: Viewport) {
+/** Input.dispatchMouseEvent's parameters for a press, release or move. A press carries its click
+ *  count (2 for a double-click); a move carries the held button, so a drag drags. */
+export function mouseParams(type: MouseType, e: Mods & { clientX: number; clientY: number; button: number; buttons: number; detail: number }, r: Rect, v: Viewport, o: InputOpts = {}) {
   return {
-    type, ...toPage(e, r, v), button: type === 'mouseMoved' ? 'none' : BUTTONS[e.button] || 'left',
-    buttons: e.buttons, clickCount: type === 'mouseMoved' ? 0 : Math.max(1, e.detail), modifiers: modifiers(e),
+    type, ...toPage(e, r, v), button: type === 'mouseMoved' ? heldButton(e.buttons) : BUTTONS[e.button] || 'left',
+    buttons: e.buttons, clickCount: type === 'mouseMoved' ? 0 : Math.max(1, e.detail), modifiers: modifiers(asSent(e, o)),
   };
 }
 
-/** Input.dispatchMouseEvent's parameters for a wheel turn. */
-export function wheelParams(e: Mods & { clientX: number; clientY: number; deltaX: number; deltaY: number }, r: Rect, v: Viewport) {
-  return { type: 'mouseWheel', ...toPage(e, r, v), deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifiers(e) };
+/** Line and page wheel steps (Firefox, some mice) in pixels: Chromium's own 40 px per line. */
+const LINE_PX = 40;
+
+/** Input.dispatchMouseEvent's parameters for a wheel turn. The delta is scaled from the canvas to the
+ *  page, so the page moves under the pointer as far as a local page would; lines and pages become
+ *  pixels. */
+export function wheelParams(e: Mods & { clientX: number; clientY: number; deltaX: number; deltaY: number; deltaMode?: number }, r: Rect, v: Viewport, o: InputOpts = {}) {
+  const unit = e.deltaMode === 1 ? LINE_PX : e.deltaMode === 2 ? r.height : 1;
+  const sx = r.width > 0 ? v.w / r.width : 1, sy = r.height > 0 ? v.h / r.height : 1;
+  return {
+    type: 'mouseWheel', ...toPage(e, r, v),
+    deltaX: Math.round(e.deltaX * unit * sx), deltaY: Math.round(e.deltaY * unit * sy), modifiers: modifiers(asSent(e, o)),
+  };
 }
 
-/** Input.dispatchKeyEvent's parameters, or null for a key the viewer keeps (Escape). A printable
- *  key without Ctrl or Meta carries its text; Enter carries a carriage return. */
-export function keyParams(type: 'keyDown' | 'keyUp', e: Mods & { key: string; code: string; keyCode: number }) {
-  if (e.key === 'Escape') return null;
+/** Input.dispatchKeyEvent's parameters, or null for a key the viewer keeps (Escape, unless
+ *  `sendEscape`: the full view sends Shift+Esc as Escape). A printable key without Ctrl or Meta
+ *  carries its text; Enter carries a carriage return. A held key repeats. */
+export function keyParams(type: 'keyDown' | 'keyUp', e0: Mods & { key: string; code: string; keyCode: number; repeat?: boolean }, o: InputOpts = {}) {
+  if (e0.key === 'Escape' && !o.sendEscape) return null;
+  if (e0.key === 'Escape') return { type: type === 'keyDown' ? 'rawKeyDown' : 'keyUp', text: undefined, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27, modifiers: 0 };
+  // ⌘ itself, sent as Ctrl.
+  const e = o.metaAsCtrl && e0.key === 'Meta' ? { ...asSent(e0, o), key: 'Control', code: e0.code.replace('Meta', 'Control'), keyCode: 17 } : { ...e0, ...asSent(e0, o) };
   const text = type === 'keyDown' && e.key.length === 1 && !e.ctrlKey && !e.metaKey ? e.key : (e.key === 'Enter' && type === 'keyDown' ? '\r' : undefined);
   return {
     type: text ? 'keyDown' : type === 'keyDown' ? 'rawKeyDown' : 'keyUp', text, key: e.key, code: e.code,
     windowsVirtualKeyCode: e.keyCode, nativeVirtualKeyCode: e.keyCode, modifiers: modifiers(e),
+    ...(e0.repeat && type === 'keyDown' ? { autoRepeat: true } : {}),
   };
 }
+
+/** A paste shortcut (Ctrl+V, or ⌘V on a Mac): the viewer pastes the local clipboard's text into the
+ *  page (Input.insertText) instead of sending the keys, which would paste the remote clipboard. */
+export const isPasteKey = (e: Mods & { key: string }, o: InputOpts = {}) =>
+  (e.key === 'v' || e.key === 'V') && !e.altKey && !e.shiftKey && !!(o.metaAsCtrl ? e.metaKey || e.ctrlKey : e.ctrlKey);
 
 // ── the embeddable page: which socket a link may open ──────────────────────
 
