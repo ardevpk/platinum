@@ -61,6 +61,15 @@ describe('template.snapshot keepPageCache', () => {
       expect(needsPageCacheRebake(b, inv)).toBe(true);
       expect(needsPageCacheRebake(o, inv)).toBe(false);
     }
+    // Only the current recipes: an earlier recipe's template still sends keepPageCache
+    // when it bakes, but is being replaced and never re-baked for it.
+    const h = statefulCfgFor(row(HEADFUL_TEMPLATE, null));
+    expect(needsPageCacheRebake(h, hostSnapshotsFrom([{ name: h.snapshotName }], 1))).toBe(true);
+    for (const name of [`${BROWSER_TEMPLATE_PREFIXES[0]}3d8e0ae1-00000000`, `${BROWSER_TEMPLATE_PREFIXES[1]}0123abcd`]) {
+      const prev = statefulCfgFor(row(name, null));
+      expect(keepsPageCache(prev)).toBe(true);
+      expect(needsPageCacheRebake(prev, hostSnapshotsFrom([{ name: prev.snapshotName }], 1))).toBe(false);
+    }
     expect(needsPageCacheRebake(b, hostSnapshotsFrom(snaps, null))).toBe(false);
     expect(needsPageCacheRebake(b, hostSnapshotsFrom([{ name: b.snapshotName, pageCacheKept: true }], 1))).toBe(false);
     expect(needsPageCacheRebake(b, hostSnapshotsFrom([], 1))).toBe(false);

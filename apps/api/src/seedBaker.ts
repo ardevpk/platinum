@@ -17,7 +17,7 @@ import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
 import { orgGrantedPools, orgSpecLimits } from "./config";
 import { GENERAL_POOL } from "./hostPools";
-import { BROWSER_TEMPLATE_PREFIXES, HEADFUL_TEMPLATE_PREFIXES } from "./browsers/image";
+import { BROWSER_KINDS, BROWSER_TEMPLATE_PREFIXES, HEADFUL_TEMPLATE_PREFIXES } from "./browsers/image";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -671,12 +671,28 @@ export function templateSnapshotPayload(
 // ships first has its browser snapshots baked by old agents, cache dropped, and
 // presence is by name, so nothing would re-bake them after the hosts roll. A host
 // that advertises templatePageCacheV marks what it bakes with the cache kept
-// (snapshotTemplates[].pageCacheKept), so a browser snapshot it reports without
-// the mark was baked before it rolled. rebakeForPageCache drops that snapshot on
-// that host (template.drop_snapshot, as invalidateStatefulSnapshot does
-// fleet-wide) and the maintain loop bakes it again. Once per snapshot per host:
-// a drop with reason 'page_cache' already in host_commands, or one made by this
-// process, ends it, so a host that never marks cannot turn it into a loop.
+// (snapshotTemplates[].pageCacheKept), so a current browser snapshot it reports
+// without the mark was baked before it rolled. pageCacheRebakeStep re-bakes it:
+//
+//  1. It takes the snapshot out of that host's inventory, so creates stop
+//     restoring it there (they restore on another host, or cold-boot). ONE host
+//     per snapshot at a time in the region: the others keep serving the image
+//     they have until this host's re-bake lands.
+//  2. On a later tick, at least PAGE_CACHE_DROP_GAP_MS on and once no restore of
+//     it is pending or running on that host (or PAGE_CACHE_DROP_MAX_WAIT_MS has
+//     passed), it takes it out of the inventory again (a beat may have put it
+//     back: the host still has it) and sends template.drop_snapshot with reason
+//     'page_cache'; the maintain loop then bakes it. A restore that still races
+//     the drop fails on a missing snapshot file, and that falls back to a cold
+//     boot (restoreColdFallback.ts).
+//
+// Only the current recipes' templates (image.ts BROWSER_KINDS): an earlier
+// recipe's stays warm-eligible for a while (statefulWarmEligible) but is being
+// replaced, and is not worth a bake. Once per snapshot per host: this process
+// does it once, and a 'page_cache' drop already in host_commands (an earlier
+// control plane) means the host dropped it: the loop bakes it once more, sends no
+// second drop and never adopts an unmarked report of it (a beat that predates the
+// drop). A host that never marks costs one bake per control-plane process.
 
 /** One host's snapshot inventory as the maintain loop reads it from hosts.metadata. */
 export type HostSnapshots = { names: Set<string>; kept: Set<string>; pageCacheV: number };
@@ -692,55 +708,122 @@ export function hostSnapshotsFrom(snaps: unknown, pageCacheV: unknown): HostSnap
   };
 }
 
-/** A browser snapshot this host baked with the cache dropped, on a host that now keeps it. */
+/** The global templates the current browser recipes build, one per kind. */
+const CURRENT_BROWSER_TEMPLATES: ReadonlySet<string> = new Set(Object.values(BROWSER_KINDS).map((k) => k.template));
+
+/** A current browser template's snapshot this host baked with the cache dropped, on a host that now keeps it. */
 export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null }, inv?: HostSnapshots): boolean {
-  return !!inv && inv.pageCacheV >= 1 && keepsPageCache(cfg)
+  return !!inv && inv.pageCacheV >= 1 && !cfg.ownerOrgId && CURRENT_BROWSER_TEMPLATES.has(cfg.template)
     && inv.names.has(cfg.snapshotName) && !inv.kept.has(cfg.snapshotName);
 }
 
 const PAGE_CACHE_DROP_REASON = 'page_cache';
-/** host|snapshot this process dropped for its page cache, or found dropped once already. */
-const pageCacheRebaked = new Set<string>();
-/** Dropped and not baked again yet: an unmarked report of it (a beat scanned before the drop) is stale. */
-const pageCacheAwaiting = new Set<string>();
+/** Between taking a snapshot out of a host's inventory and dropping it there: a create
+ *  that read the inventory just before has its restore command enqueued by then. */
+export const PAGE_CACHE_DROP_GAP_MS = 5_000;
+/** How long the drop waits for that host's restores of the snapshot to finish. */
+export const PAGE_CACHE_DROP_MAX_WAIT_MS = 120_000;
+/** host|snapshot whose re-bake this process started (the once-per-process bound). */
+const pageCacheStarted = new Set<string>();
+/** host|snapshot out of the inventory, its drop not sent yet: when it was taken out. */
+const pageCacheRemovedAt = new Map<string, number>();
+/** host|snapshot dropped (here, or by an earlier control plane) and not baked again yet. */
+const pageCacheDropped = new Set<string>();
+/** snapshot → the one host of this region re-baking it. */
+const pageCacheHolder = new Map<string, string>();
 
-/** Drop a browser snapshot baked with the cache dropped so the maintain loop bakes it again.
- *  True when it dropped it; the caller then leaves the host for the next tick. */
-export async function rebakeForPageCache(
+/** What the maintain loop does with one host's copy of a snapshot this tick: 'skip' the
+ *  host, 'bake' it (and never adopt its reported entry), or 'none' (no page-cache business). */
+export type PageCacheStep = 'skip' | 'bake' | 'none';
+
+export async function pageCacheRebakeStep(
   hostId: string,
   cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
-  inv?: HostSnapshots,
-): Promise<boolean> {
-  if (!needsPageCacheRebake(cfg, inv)) return false;
-  const k = `${hostId}|${cfg.snapshotName}`;
-  if (pageCacheRebaked.has(k)) return false;
-  pageCacheRebaked.add(k);
-  const prior = await db.execute(sql`
+  inv: HostSnapshots | undefined,
+  readyHostIds: readonly string[],
+  now: number = Date.now(),
+): Promise<PageCacheStep> {
+  const name = cfg.snapshotName;
+  const k = `${hostId}|${name}`;
+  const removedAt = pageCacheRemovedAt.get(k);
+  if (removedAt !== undefined) {
+    if (now - removedAt < PAGE_CACHE_DROP_GAP_MS) return 'skip';
+    if (now - removedAt < PAGE_CACHE_DROP_MAX_WAIT_MS && await restorePendingOn(hostId, name)) return 'skip';
+    pageCacheRemovedAt.delete(k);
+    await removeFromHostInventory(hostId, name, inv);
+    await enqueueHostCommand({
+      hostId, sandboxId: null,
+      op: 'template.drop_snapshot',
+      payload: { name, reason: PAGE_CACHE_DROP_REASON },
+    });
+    pageCacheDropped.add(k);
+    console.log(`[seed-baker] ${name}@${hostId}: baked with the page cache dropped — dropped, re-baking once`);
+    return 'bake';
+  }
+  if (pageCacheDropped.has(k)) return inv?.kept.has(name) ? 'none' : 'bake';
+  if (!needsPageCacheRebake(cfg, inv) || pageCacheStarted.has(k)) return 'none';
+  const holder = pageCacheHolder.get(name);
+  if (holder !== undefined && holder !== hostId && readyHostIds.includes(holder)) return 'none';
+  // Claimed before the first await, so two hosts of one tick (Promise.all) cannot both start.
+  pageCacheHolder.set(name, hostId);
+  pageCacheStarted.add(k);
+  const drops = await db.execute(sql`
+    SELECT c.host_id,
+           EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(h.metadata->'snapshotTemplates', '[]'::jsonb)) s
+                    WHERE s->>'name' = ${name} AND s->>'pageCacheKept' = 'true') AS rebaked
+      FROM ${hostCommands} c JOIN ${hosts} h ON h.id = c.host_id
+     WHERE c.op = 'template.drop_snapshot'
+       AND c.payload->>'name' = ${name} AND c.payload->>'reason' = ${PAGE_CACHE_DROP_REASON}`) as any[];
+  if (drops.some((d) => d.host_id === hostId)) {
+    forgetBuilt(k);
+    pageCacheDropped.add(k);
+    return 'bake';
+  }
+  // An earlier control plane's re-bake of it on another host, not landed yet.
+  if (drops.some((d) => d.host_id !== hostId && !d.rebaked && readyHostIds.includes(d.host_id))) {
+    pageCacheHolder.delete(name);
+    pageCacheStarted.delete(k);
+    return 'none';
+  }
+  await removeFromHostInventory(hostId, name, inv);
+  forgetBuilt(k);
+  pageCacheRemovedAt.set(k, now);
+  console.log(`[seed-baker] ${name}@${hostId}: baked with the page cache dropped (before the host rolled) — out of the inventory, dropping it once its restores are done`);
+  return 'skip';
+}
+
+/** A bake of this snapshot on this host succeeded: its page-cache re-bake, if any, is done. */
+export function notePageCacheBaked(hostId: string, name: string): void {
+  const k = `${hostId}|${name}`;
+  pageCacheDropped.delete(k);
+  pageCacheRemovedAt.delete(k);
+  if (pageCacheHolder.get(name) === hostId) pageCacheHolder.delete(name);
+}
+
+function forgetBuilt(k: string): void {
+  snapshotsBuiltPerHost.delete(k);
+  lastBuildFailure.delete(k);
+  buildFailCount.delete(k);
+}
+
+async function restorePendingOn(hostId: string, name: string): Promise<boolean> {
+  const rows = await db.execute(sql`
     SELECT 1 FROM ${hostCommands}
-     WHERE host_id = ${hostId} AND op = 'template.drop_snapshot'
-       AND payload->>'name' = ${cfg.snapshotName} AND payload->>'reason' = ${PAGE_CACHE_DROP_REASON}
-     LIMIT 1`);
-  if ((prior as any[]).length) return false;
-  await enqueueHostCommand({
-    hostId, sandboxId: null,
-    op: 'template.drop_snapshot',
-    payload: { name: cfg.snapshotName, reason: PAGE_CACHE_DROP_REASON },
-  });
-  // Out of the host's inventory at once, so a create there cold-boots until the
-  // new image is baked instead of restoring the one being dropped.
+     WHERE host_id = ${hostId} AND op = 'sandbox.restore_clone'
+       AND status IN ('pending', 'in_progress') AND payload->>'templateName' = ${name}
+       AND created_at > now() - interval '10 minutes'
+     LIMIT 1`) as any[];
+  return rows.length > 0;
+}
+
+async function removeFromHostInventory(hostId: string, name: string, inv?: HostSnapshots): Promise<void> {
   await db.execute(sql`
     UPDATE ${hosts}
        SET metadata = jsonb_set(metadata, '{snapshotTemplates}', COALESCE((
              SELECT jsonb_agg(s) FROM jsonb_array_elements(metadata->'snapshotTemplates') s
-              WHERE s->>'name' <> ${cfg.snapshotName}), '[]'::jsonb))
+              WHERE s->>'name' <> ${name}), '[]'::jsonb))
      WHERE id = ${hostId} AND jsonb_typeof(metadata->'snapshotTemplates') = 'array'`);
-  snapshotsBuiltPerHost.delete(k);
-  lastBuildFailure.delete(k);
-  buildFailCount.delete(k);
-  pageCacheAwaiting.add(k);
-  inv!.names.delete(cfg.snapshotName);
-  console.log(`[seed-baker] ${cfg.snapshotName}@${hostId}: baked with the page cache dropped (before the host rolled) — dropped, re-baking once`);
-  return true;
+  inv?.names.delete(name);
 }
 
 // Build a snapshot template by cold-booting a builder VM on a SPECIFIC host,
@@ -1037,7 +1120,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // the periodic scan remains the reconciler for deletions/external changes.
   // With the page-cache mark the host's result reports (keptPageCache), as its
   // scan will: an entry recorded without it would read as a snapshot baked with
-  // the cache dropped (rebakeForPageCache). Replaces an entry of the same name.
+  // the cache dropped (pageCacheRebakeStep). Replaces an entry of the same name.
   const [snapRes] = await db.execute(sql`SELECT result->>'keptPageCache' AS kept FROM ${hostCommands} WHERE id = ${snapCmd} LIMIT 1`)
     .catch(() => []) as any[];
   const entry = snapRes?.kept === 'true' ? { name: cfg.snapshotName, pageCacheKept: true } : { name: cfg.snapshotName };
@@ -1132,15 +1215,15 @@ async function maintainOnce(): Promise<void> {
       // concurrent-clones crawl of 2026-06-11).
       await Promise.all(cfgHostIds.map(async (hostId) => {
         const k = `${hostId}|${cfg.snapshotName}`;
-        // A browser snapshot baked with its page cache dropped is dropped here
-        // and baked again on a later tick (rebakeForPageCache).
-        if (await rebakeForPageCache(hostId, cfg, hostInv.get(hostId))) return;
+        // A current browser snapshot baked with its page cache dropped: taken out
+        // of service on one host at a time, dropped there, baked again
+        // (pageCacheRebakeStep). 'bake' never adopts the host's report of it.
+        const pageCache = await pageCacheRebakeStep(hostId, cfg, hostInv.get(hostId), hostIds);
+        if (pageCache === 'skip') return;
         // Trust the host's reported inventory: if it already carries this
         // snapshot (heartbeat scan or event-driven completion update), don't
-        // re-bake it — adopt into the in-memory cache and move on. Not an
-        // unmarked report of one dropped for its page cache: that beat predates the drop.
-        const staleReport = pageCacheAwaiting.has(k) && !hostInv.get(hostId)?.kept.has(cfg.snapshotName);
-        if (!snapshotsBuiltPerHost.get(k) && !staleReport && hostSnaps.get(hostId)?.has(cfg.snapshotName)) {
+        // re-bake it — adopt into the in-memory cache and move on.
+        if (pageCache !== 'bake' && !snapshotsBuiltPerHost.get(k) && hostSnaps.get(hostId)?.has(cfg.snapshotName)) {
           snapshotsBuiltPerHost.set(k, true);
         }
         if (snapshotsBuiltPerHost.get(k)) return;
@@ -1158,7 +1241,7 @@ async function maintainOnce(): Promise<void> {
           await acquireBuilderSlot();
           try {
             const ok = await buildSnapshotTemplate(cfg, hostId);
-            if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); pageCacheAwaiting.delete(k); }
+            if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); notePageCacheBaked(hostId, cfg.snapshotName); }
             else    { lastBuildFailure.set(k, Date.now()); buildFailCount.set(k, fails + 1); }
           } finally { releaseBuilderSlot(); }
         } finally { releaseOrg(); }

@@ -2,7 +2,7 @@
 // marks each snapshot template it baked with the guest page cache kept
 // (snapshotTemplates[].pageCacheKept). The seed baker reads both from
 // hosts.metadata to re-bake a browser snapshot an older agent baked with the
-// cache dropped (seedBaker.ts rebakeForPageCache). Drive the real route against
+// cache dropped (seedBaker.ts pageCacheRebakeStep). Drive the real route against
 // real Postgres: both must survive the schema, and the capability must go away
 // when a rolled-back agent stops sending it, like volPrewarmV.
 //

@@ -1021,10 +1021,29 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		return "", fmt.Errorf("snap meta: %w", err)
 	}
+	// Every file the restore opens, before it makes a jail. A template dropped
+	// under this restore (template.drop_snapshot for a re-bake, or a bake emptying
+	// the dir) then fails here with nothing to undo, and the control plane boots
+	// the sandbox cold instead (apps/api restoreColdFallback.ts matches this
+	// message, and the meta one above, exactly).
+	if err := checkSnapshotTemplateFiles(snapDir, templateName); err != nil {
+		return "", err
+	}
 	return restoreCloneFrom(sandboxID, cloneImage{
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true,
 	}, cpu, ramMb, envVars, egress)
+}
+
+// checkSnapshotTemplateFiles reports the first file a template restore needs
+// that is missing, as "snapshot-template <name> missing <file>: <stat error>".
+func checkSnapshotTemplateFiles(snapDir, templateName string) error {
+	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs-template.ext4"} {
+		if _, err := os.Stat(filepath.Join(snapDir, f)); err != nil {
+			return fmt.Errorf("snapshot-template %s missing %s: %w", templateName, f, err)
+		}
+	}
+	return nil
 }
 
 // restoreCloneFrom starts sandboxID from img: memory, processes and disk as the
@@ -1542,7 +1561,7 @@ func prepGuestForSnapshot(sandboxID string) {
 // honours keepPageCache and marks the snapshots it baked that way. The control
 // plane re-bakes, once, a browser template snapshot that a host with it reports
 // without the mark: one an older agent baked with the cache dropped
-// (seedBaker.ts rebakeForPageCache).
+// (seedBaker.ts pageCacheRebakeStep).
 const templatePageCacheV = 1
 
 // pageCacheKeptFile, in a snapshot-template dir, marks an image taken with the

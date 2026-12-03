@@ -76,7 +76,7 @@ func TestSnapshotTemplateTakesItsPrepFromThePayload(t *testing.T) {
 }
 
 // The control plane re-bakes, once, a browser snapshot that a host advertising
-// templatePageCacheV reports without the mark (seedBaker.ts rebakeForPageCache):
+// templatePageCacheV reports without the mark (seedBaker.ts pageCacheRebakeStep):
 // one an older agent baked with the cache dropped. So the mark must reach the
 // heartbeat, and so must the capability, on every beat.
 
@@ -138,6 +138,49 @@ func TestEveryBeatAdvertisesTemplatePageCacheV(t *testing.T) {
 		if !strings.Contains(stripComments(srcOf(t, f)), "volBeatFields(body)") {
 			t.Fatalf("%s builds a heartbeat without volBeatFields(body)", f)
 		}
+	}
+}
+
+// A restore that races a drop of its template (template.drop_snapshot for a
+// re-bake) must fail before it makes a jail, with the exact message the control
+// plane's cold-boot fallback matches (apps/api restoreColdFallback.ts).
+func TestRestoreCloneOfAMissingTemplateFailsBeforeAJail(t *testing.T) {
+	old := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = old })
+	snap := filepath.Join(dataRoot, "snapshot-templates", "stateful-tpl_gone")
+	jail := filepath.Join(dataRoot, "vms", "sbx_gone")
+
+	_, err := restoreClone("sbx_gone", "stateful-tpl_gone", 2, 2048, nil, nil)
+	want := "snapshot-template stateful-tpl_gone missing meta: open " + filepath.Join(snap, "meta.json") + ": no such file or directory"
+	if err == nil || err.Error() != want {
+		t.Fatalf("no template: err = %v, want %q", err, want)
+	}
+
+	// Dropped mid-way: meta, config and state still there, memory-ranges gone.
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"meta.json", "config.json", "state.json"} {
+		if err := os.WriteFile(filepath.Join(snap, f), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = restoreClone("sbx_gone", "stateful-tpl_gone", 2, 2048, nil, nil)
+	want = "snapshot-template stateful-tpl_gone missing memory-ranges: stat " + filepath.Join(snap, "memory-ranges") + ": no such file or directory"
+	if err == nil || err.Error() != want {
+		t.Fatalf("memory-ranges gone: err = %v, want %q", err, want)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "memory-ranges"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = restoreClone("sbx_gone", "stateful-tpl_gone", 2, 2048, nil, nil)
+	want = "snapshot-template stateful-tpl_gone missing rootfs-template.ext4: stat " + filepath.Join(snap, "rootfs-template.ext4") + ": no such file or directory"
+	if err == nil || err.Error() != want {
+		t.Fatalf("rootfs gone: err = %v, want %q", err, want)
+	}
+	if _, serr := os.Stat(jail); !os.IsNotExist(serr) {
+		t.Fatalf("a restore of a missing template made a jail (%v): the cold create would trip over it", serr)
 	}
 }
 

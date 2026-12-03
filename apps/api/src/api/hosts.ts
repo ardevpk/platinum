@@ -407,7 +407,7 @@ const HeartbeatBody = z.object({
   snapshotTemplates: z.array(z.object({
     name: z.string(),
     // Baked with the guest page cache kept (template.snapshot keepPageCache).
-    // seedBaker.ts rebakeForPageCache re-bakes a browser snapshot without it.
+    // seedBaker.ts pageCacheRebakeStep re-bakes a browser snapshot without it.
     pageCacheKept: z.boolean().optional(),
   })).optional(),
   // Per-host storage breakdown for the dashboard's macOS-style storage
@@ -2093,7 +2093,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
       // Heartbeat-owned and able to go down, like volPrewarmV: the seed baker
       // re-bakes a browser snapshot lacking the page-cache mark only on a host
-      // that has it (seedBaker.ts rebakeForPageCache).
+      // that has it (seedBaker.ts pageCacheRebakeStep).
       if (body.templatePageCacheV !== undefined) md.templatePageCacheV = body.templatePageCacheV;
       else if (body.volV !== undefined) delete md.templatePageCacheV;
       if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;

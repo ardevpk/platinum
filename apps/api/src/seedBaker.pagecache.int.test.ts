@@ -1,29 +1,37 @@
 // A browser snapshot baked by a host agent that predates keepPageCache has its
 // page cache dropped, and presence is by name, so nothing re-baked it after the
 // hosts rolled. A host that advertises templatePageCacheV marks what it bakes with
-// the cache kept; the seed baker drops a browser snapshot such a host reports
-// without the mark, once, so the maintain loop bakes it again (rebakeForPageCache).
-// Driven against real Postgres: the host row as the heartbeat stores it, the
-// inventory read the maintain loop makes, and the host command it enqueues.
+// the cache kept; the seed baker re-bakes a current browser snapshot such a host
+// reports without the mark (pageCacheRebakeStep): out of that host's inventory
+// first, the drop on a later tick once its restores are done, one host per
+// snapshot at a time, once per snapshot per host. Driven against real Postgres:
+// the host rows as the heartbeat stores them, the inventory read the maintain loop
+// makes, and the host commands it reads and enqueues.
 
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { DB_READY, dbTest, intPg } from './test/integration';
-import { hostSnapshotsFrom, rebakeForPageCache, statefulCfgFor } from './seedBaker';
-import { BROWSER_TEMPLATE, HEADFUL_TEMPLATE } from './browsers/image';
+import {
+  hostSnapshotsFrom, notePageCacheBaked, pageCacheRebakeStep, PAGE_CACHE_DROP_GAP_MS, PAGE_CACHE_DROP_MAX_WAIT_MS, statefulCfgFor,
+} from './seedBaker';
+import { BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, HEADFUL_TEMPLATE } from './browsers/image';
 
 let pg: ReturnType<typeof postgres> | null = null;
-const CAPABLE = 'host_pagecache_capable_int';
-const OLD = 'host_pagecache_old_int';
+const H = (s: string) => `host_pcint_${s}`;
+const HOSTS = ['a', 'b', 'c', 'd', 'e', 'f', 'old'].map(H);
 
 const cfg = (id: string, name: string, orgId: string | null = null) => statefulCfgFor({
   id, name, orgId, defaultCpu: 2, defaultRamMb: 2048, defaultDiskGb: 10,
   captureCondition: { cmd: 'test -f /run/pt-browser/warm', timeoutSec: 300 },
 });
-const browser = cfg('tpl_pcint_browser', BROWSER_TEMPLATE);
+// One template per test: the step keeps its state per snapshot in the module.
+const rolled = cfg('tpl_pcint_rolled', BROWSER_TEMPLATE);
+const earlier = cfg('tpl_pcint_earlier', HEADFUL_TEMPLATE);
+const busy = cfg('tpl_pcint_busy', BROWSER_TEMPLATE);
 const marked = cfg('tpl_pcint_marked', BROWSER_TEMPLATE);
 const other = cfg('tpl_pcint_other', 'pt-base');
-const headful = cfg('tpl_pcint_headful', HEADFUL_TEMPLATE);
+const previous = cfg('tpl_pcint_previous', `${BROWSER_TEMPLATE_PREFIXES[0]}3d8e0ae1-00000000`);
+const older = cfg('tpl_pcint_older', `${BROWSER_TEMPLATE_PREFIXES[1]}0123abcd`);
 
 async function host(id: string, metadata: Record<string, unknown>) {
   await pg!`DELETE FROM host_commands WHERE host_id = ${id}`;
@@ -32,6 +40,7 @@ async function host(id: string, metadata: Record<string, unknown>) {
                                last_heartbeat, created_at, metadata)
             VALUES (${id}, 'test-dc', 'tz', '203.0.113.77', 'ready', 8, 16384, 500, now(), now(), ${pg!.json(metadata as any)})`;
 }
+const capable = (snapshotTemplates: unknown[]) => ({ templatePageCacheV: 1, snapshotTemplates });
 
 /** The inventory exactly as maintainOnce reads it. */
 async function inventory(id: string) {
@@ -40,77 +49,130 @@ async function inventory(id: string) {
                           FROM hosts WHERE id = ${id}`;
   return hostSnapshotsFrom(r.snaps, r.page_cache_v);
 }
+const step = async (id: string, c: ReturnType<typeof cfg>, now: number, ready = HOSTS) =>
+  pageCacheRebakeStep(id, c, await inventory(id), ready, now);
 
 const drops = async (id: string) => (await pg!`
   SELECT payload->>'name' AS name, payload->>'reason' AS reason FROM host_commands
    WHERE host_id = ${id} AND op = 'template.drop_snapshot' ORDER BY created_at`) as any[];
-
-const snapshots = async (id: string) =>
-  ((await pg!`SELECT metadata->'snapshotTemplates' AS s FROM hosts WHERE id = ${id}`)[0].s as any[]);
+const names = async (id: string) =>
+  (((await pg!`SELECT metadata->'snapshotTemplates' AS s FROM hosts WHERE id = ${id}`)[0].s ?? []) as any[]).map((s) => s.name);
+const putBack = (id: string, entry: Record<string, unknown>) => pg!`
+  UPDATE hosts SET metadata = jsonb_set(metadata, '{snapshotTemplates}',
+         metadata->'snapshotTemplates' || ${pg!.json([entry] as any)}::jsonb) WHERE id = ${id}`;
+let seq = 0;
+const restore = (id: string, name: string, status: string) => pg!`
+  INSERT INTO host_commands (id, host_id, op, payload, status, created_at)
+  VALUES (${`cmd_pcint_${Date.now()}_${seq++}`}, ${id}, 'sandbox.restore_clone',
+          ${pg!.json({ sandboxId: 'sbx_pcint', templateName: name })}, ${status}, now())`;
 
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
-  await host(CAPABLE, {
-    templatePageCacheV: 1,
-    cordoned: false,
-    snapshotTemplates: [
-      { name: browser.snapshotName },
-      { name: marked.snapshotName, pageCacheKept: true },
-      { name: other.snapshotName },
-      { name: headful.snapshotName },
-    ],
-  });
-  await host(OLD, { snapshotTemplates: [{ name: browser.snapshotName }] });
+  for (const id of HOSTS) await host(id, {});
 });
 
 afterAll(async () => {
   if (!pg) return;
-  for (const id of [CAPABLE, OLD]) {
+  for (const id of HOSTS) {
     await pg`DELETE FROM host_commands WHERE host_id = ${id}`.catch(() => {});
     await pg`DELETE FROM hosts WHERE id = ${id}`.catch(() => {});
   }
   await pg.end();
 });
 
-describe('rebakeForPageCache', () => {
-  dbTest('a browser snapshot without the mark on a capable host is dropped there, once, and leaves the inventory', async () => {
-    const inv = await inventory(CAPABLE);
-    expect(inv.pageCacheV).toBe(1);
-    expect(await rebakeForPageCache(CAPABLE, browser, inv)).toBe(true);
-    expect(await drops(CAPABLE)).toEqual([{ name: browser.snapshotName, reason: 'page_cache' }]);
-    // Spawns stop restoring it now; the rest of the inventory is untouched.
-    expect((await snapshots(CAPABLE)).map((s) => s.name)).toEqual([marked.snapshotName, other.snapshotName, headful.snapshotName]);
-    expect(inv.names.has(browser.snapshotName)).toBe(false);
+describe('pageCacheRebakeStep', () => {
+  dbTest('one host at a time: out of the inventory first, dropped once its restores are done, then the next host', async () => {
+    const n = rolled.snapshotName;
+    await host(H('a'), capable([{ name: n }, { name: other.snapshotName }]));
+    await host(H('b'), capable([{ name: n }]));
+    const t = 1_000_000;
+    // Both hosts in one tick: exactly one starts, the other keeps serving.
+    const [sa, sb] = await Promise.all([step(H('a'), rolled, t), step(H('b'), rolled, t)]);
+    expect([sa, sb].sort()).toEqual(['none', 'skip']);
+    const [first, second] = sa === 'skip' ? [H('a'), H('b')] : [H('b'), H('a')];
+    expect(await names(first)).not.toContain(n);
+    expect(await names(second)).toContain(n);
+    expect(await drops(first)).toEqual([]); // no drop in the tick that took it out
 
-    // A beat scanned before the drop puts the unmarked entry back: still one drop.
-    await pg!`UPDATE hosts SET metadata = jsonb_set(metadata, '{snapshotTemplates}',
-                metadata->'snapshotTemplates' || ${pg!.json([{ name: browser.snapshotName }] as any)}::jsonb)
-               WHERE id = ${CAPABLE}`;
-    expect(await rebakeForPageCache(CAPABLE, browser, await inventory(CAPABLE))).toBe(false);
-    expect((await drops(CAPABLE)).length).toBe(1);
+    expect(await step(first, rolled, t + 1_000)).toBe('skip'); // inside the gap
+    await restore(first, n, 'in_progress');
+    expect(await step(first, rolled, t + PAGE_CACHE_DROP_GAP_MS + 1)).toBe('skip'); // a restore of it is running there
+    expect(await drops(first)).toEqual([]);
+    await pg!`UPDATE host_commands SET status = 'done' WHERE host_id = ${first} AND op = 'sandbox.restore_clone'`;
+    await putBack(first, { name: n }); // the host still had it, so a beat put it back
+    expect(await step(first, rolled, t + PAGE_CACHE_DROP_GAP_MS + 2)).toBe('bake');
+    expect(await drops(first)).toEqual([{ name: n, reason: 'page_cache' }]);
+    expect(await names(first)).not.toContain(n);
+
+    // A beat scanned before the drop: still 'bake', never adopted; the other host still waits.
+    await putBack(first, { name: n });
+    expect(await step(first, rolled, t + 60_000)).toBe('bake');
+    expect(await step(second, rolled, t + 60_000)).toBe('none');
+    expect((await drops(first)).length).toBe(1);
+
+    // The re-bake lands (marked): the next host's turn.
+    notePageCacheBaked(first, n);
+    await pg!`UPDATE hosts SET metadata = jsonb_set(metadata, '{snapshotTemplates}', ${pg!.json([{ name: n, pageCacheKept: true }] as any)}::jsonb) WHERE id = ${first}`;
+    expect(await step(first, rolled, t + 70_000)).toBe('none');
+    expect(await step(second, rolled, t + 70_000)).toBe('skip');
+    expect(await names(second)).not.toContain(n);
   });
 
-  dbTest('a drop for its page cache already in host_commands (an earlier control plane) ends it', async () => {
+  dbTest('the drop waits for restores at most PAGE_CACHE_DROP_MAX_WAIT_MS', async () => {
+    const n = busy.snapshotName;
+    await host(H('f'), capable([{ name: n }]));
+    const t = 2_000_000;
+    expect(await step(H('f'), busy, t)).toBe('skip');
+    await restore(H('f'), n, 'pending');
+    expect(await step(H('f'), busy, t + PAGE_CACHE_DROP_MAX_WAIT_MS - 1)).toBe('skip');
+    expect(await step(H('f'), busy, t + PAGE_CACHE_DROP_MAX_WAIT_MS)).toBe('bake');
+    expect(await drops(H('f'))).toEqual([{ name: n, reason: 'page_cache' }]);
+  });
+
+  dbTest('an earlier control plane: its drop on this host means bake without a second drop; on another host, wait for it', async () => {
+    const n = earlier.snapshotName;
+    // c was dropped by an earlier control plane, and a stale beat still lists the unmarked image.
+    await host(H('c'), capable([{ name: n }]));
     await pg!`INSERT INTO host_commands (id, host_id, op, payload, status, created_at)
-              VALUES (${`cmd_pcint_${Date.now()}`}, ${CAPABLE}, 'template.drop_snapshot',
-                      ${pg!.json({ name: headful.snapshotName, reason: 'page_cache' })}, 'done', now())`;
-    const before = (await drops(CAPABLE)).length;
-    expect(await rebakeForPageCache(CAPABLE, headful, await inventory(CAPABLE))).toBe(false);
-    expect((await drops(CAPABLE)).length).toBe(before);
-    expect((await snapshots(CAPABLE)).map((s) => s.name)).toContain(headful.snapshotName);
+              VALUES (${`cmd_pcint_prior_${Date.now()}`}, ${H('c')}, 'template.drop_snapshot',
+                      ${pg!.json({ name: n, reason: 'page_cache' })}, 'done', now())`;
+    // d reports the same snapshot unmarked: c's re-bake has not landed, so d waits.
+    await host(H('d'), capable([{ name: n }]));
+    expect(await step(H('c'), earlier, 3_000_000)).toBe('bake');
+    expect((await drops(H('c'))).length).toBe(1);
+    expect(await step(H('d'), earlier, 3_000_000)).toBe('none');
+    expect(await names(H('d'))).toContain(n);
   });
 
-  dbTest('a marked browser snapshot, a non-browser one, an org template and a host without the capability are left alone', async () => {
-    const before = (await drops(CAPABLE)).length;
-    const inv = await inventory(CAPABLE);
-    expect(await rebakeForPageCache(CAPABLE, marked, inv)).toBe(false);
-    expect(await rebakeForPageCache(CAPABLE, other, inv)).toBe(false);
-    const orgOwned = cfg('tpl_pcint_other', BROWSER_TEMPLATE, 'org_tenant'); // same snapshot name as `other`
-    expect(await rebakeForPageCache(CAPABLE, orgOwned, inv)).toBe(false);
-    expect((await drops(CAPABLE)).length).toBe(before);
-    expect(await rebakeForPageCache(OLD, browser, await inventory(OLD))).toBe(false);
-    expect(await drops(OLD)).toEqual([]);
-    expect((await snapshots(OLD)).map((s) => s.name)).toEqual([browser.snapshotName]);
+  dbTest('another host whose earlier-control-plane drop has not re-baked yet holds the snapshot, until it reports the mark', async () => {
+    const n = marked.snapshotName;
+    await host(H('e'), capable([{ name: n }]));
+    // f's drop of n by an earlier process; f reports nothing of n yet.
+    await pg!`INSERT INTO host_commands (id, host_id, op, payload, status, created_at)
+              VALUES (${`cmd_pcint_other_${Date.now()}`}, ${H('f')}, 'template.drop_snapshot',
+                      ${pg!.json({ name: n, reason: 'page_cache' })}, 'done', now())`;
+    expect(await step(H('e'), marked, 4_000_000)).toBe('none');
+    expect(await names(H('e'))).toContain(n);
+    await putBack(H('f'), { name: n, pageCacheKept: true });
+    expect(await step(H('e'), marked, 4_000_001)).toBe('skip');
+    expect(await names(H('e'))).not.toContain(n);
+  });
+
+  dbTest('earlier recipes, a marked image, a non-browser template, an org template and a host without the capability are left alone', async () => {
+    await host(H('old'), { snapshotTemplates: [{ name: 'stateful-tpl_pcint_plain' }] });
+    const plain = cfg('tpl_pcint_plain', BROWSER_TEMPLATE);
+    await host(H('a'), capable([
+      { name: previous.snapshotName }, { name: older.snapshotName }, { name: other.snapshotName },
+      { name: 'stateful-tpl_pcint_kept', pageCacheKept: true }, { name: 'stateful-tpl_pcint_org' },
+    ]));
+    const kept = cfg('tpl_pcint_kept', BROWSER_TEMPLATE);
+    const org = cfg('tpl_pcint_org', BROWSER_TEMPLATE, 'org_tenant');
+    for (const c of [previous, older, other, kept, org]) expect(await step(H('a'), c, 5_000_000)).toBe('none');
+    expect(await step(H('old'), plain, 5_000_000)).toBe('none');
+    expect(await drops(H('a'))).toEqual([]);
+    expect(await drops(H('old'))).toEqual([]);
+    expect((await names(H('a'))).length).toBe(5);
+    expect(await names(H('old'))).toEqual(['stateful-tpl_pcint_plain']);
   });
 });
