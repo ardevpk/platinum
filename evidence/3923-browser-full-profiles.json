@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-full-profiles",
   "pr": 3923,
-  "commit": "2f4a11bc7e4b005dc448b4815d3214b95bef2096",
+  "commit": "b5a9a157e651092f4c96b72da37ec8ee949157c4",
   "claim": "A full browser profile carries 4 of 4 login stores into a fresh Chromium (cookie, localStorage, IndexedDB, saved password); a storage-state profile carries 2 of 4.",
   "metrics": [
     {
@@ -86,12 +86,12 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/browsers.fullprofiles.int.test.ts (10 tests: versions and erase, sealed, capture and load, downgrade, upload checks, formats, no storage, concurrent saves, capture release, per-org cap)",
+      "id": "apps/api/src/api/browsers.fullprofiles.int.test.ts (11 tests: versions, sealed, capture and load, downgrade, upload checks, formats, no storage, concurrency, capture release, per-org cap, load budget)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_fullprof bun test src/api/browsers.fullprofiles.int.test.ts: 10 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_fullprof bun test src/api/browsers.fullprofiles.int.test.ts: 11 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "In a worktree at c0282ed1e with the new pure modules, schema, migration and this test copied in but profiles.ts and the routes as #3912 has them: 0 pass, 8 fail (format create 400, PUT /archive and /versions 404). The 2 review tests and the load-args check failed before the review fix (7 pass, 3 fail): no release exec, no 429, no maxEntries."
+      "without_change": "Against the #3912 profiles.ts and routes: 0 pass, 8 fail (format create 400; /archive and /versions 404). Before the first review fix: 7 pass, 3 fail (no release exec, no 429, no maxEntries). Before the load budget: 10 pass, 1 fail; the create on a 0.9 s guest write under a 1 s budget answered 201, expected 502 browser_profile_load_failed."
     },
     {
       "id": "verify/giga/checks_browsers_full_profile.py::browsers.full_profile_archive",
@@ -157,9 +157,9 @@
     },
     {
       "kind": "ci",
-      "commit": "2f4a11bc7e4b005dc448b4815d3214b95bef2096",
+      "commit": "b5a9a157e651092f4c96b72da37ec8ee949157c4",
       "result": "pass",
-      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api; profileArchive 29, profileArchiveGuest 3, browsers.fullprofiles.int 10, browsers.int 24, tenancy 7, image 18, the Chromium e2e 1 pass. Pairwise merge-tree with every open browser branch and gh/main 67773114f: hand-written files clean.",
+      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api; profileArchive 29, profileArchiveGuest 3, browsers.fullprofiles.int 11, browsers.int 24, tenancy 7, image 18, the Chromium e2e 1 pass. Pairwise merge-tree with every open browser branch and gh/main 67773114f: hand-written files clean.",
       "source": "bun x tsc --noEmit -p .; bun test of each file; git merge-tree --write-tree --name-only HEAD against each open browser branch and gh/main"
     }
   ],
