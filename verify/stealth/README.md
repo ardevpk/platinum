@@ -120,4 +120,5 @@ environment; the workflow header explains why no existing secret fits.
 
 | # | Date (UTC) | Main at | Score | Notes |
 |---|---|---|---|---|
-| 1 | 2026-12-03 | daa7899e2 | see PR | First scorecard run; full table in the PR that added this file |
+| 1 | 2026-12-03 | 70d96e72c (Dev deploy) | 64 | First run on the final v1 rules (run `202612032135-9qmp`); fails: pixelscan, deviceandbrowserinfo, fingerprint.com, iphey |
+| projected | 2026-12-03 | main + #3980 #3968 #3990 #3977 #3966 | 100 | One Dev browser with those PRs' guest code, flags, timezone and #3968's fonts (run `202612032208-utst`, PR #3982); 91 without the fonts |
