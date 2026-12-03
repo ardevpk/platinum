@@ -24,7 +24,7 @@ const asBrowserError = (e: unknown): unknown =>
  * Refused before anything is held: 400 isp_unavailable when the deployment has no ISP provider
  * or the residential channel it rides is off (flags.residential_proxy_enabled), 402
  * isp_requires_payment for an org the residential proxy would refuse, 409 isp_country_mismatch,
- * 503 isp_pool_exhausted.
+ * 429 isp_claim_limit (the org's open claims in the country), 503 isp_pool_exhausted.
  */
 export async function holdIspIp(orgId: string, proxy: IspProxy, profileId: string | null, browserId: string): Promise<void> {
   if (!configuredIspProviders().length || !residentialProxyEnabled()) {
@@ -42,10 +42,12 @@ export async function holdIspIp(orgId: string, proxy: IspProxy, profileId: strin
 }
 
 /**
- * The create did not become a browser (its row lost an idempotency race, or the sandbox create
- * refused it before any sandbox existed): give back what it held. A browser's own claim always;
- * a profile's claim only when this create made it and nothing has used it since, so a second
- * create of the same profile running at once keeps the IP it is already using.
+ * The create did not become a browser (its row lost an idempotency race or failed to insert, or
+ * the sandbox create refused it before any sandbox existed): give back what it held. A browser's
+ * own claim always; a profile's claim only when this create made it and no other create picked
+ * it up nor any host was granted it, so a second create of the same profile running at once
+ * keeps the IP it is already using. A claim given back before any grant leaves the pool row as
+ * it was: no cooldown, no charge (ispPool.ts releaseIspClaim).
  */
 export async function letGoIspIp(proxy: ResolvedProxy | null, profileId: string | null): Promise<void> {
   if (proxy?.type !== 'isp' || !proxy.claim) return;

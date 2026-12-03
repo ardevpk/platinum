@@ -487,8 +487,16 @@ How an IP is held:
 - Without a profile, the browser holds its own IP until you delete it.
 - An IP your organization holds is never given to another organization.
 - A released IP rests for 14 days before another organization can take it. Your organization can take it back at once.
+- A create that fails before its browser ever used the IP gives the IP back with no rest and no charge.
 - A profile holds one IP in one country. A create with another country fails with `isp_country_mismatch`.
+- Your organization holds at most 10 ISP IPs per country, one per profile and one per browser without a profile. Past that, a create fails with `isp_claim_limit`. Release one, or ask support to raise the limit.
 - With no free IP in the country, the create fails with `isp_pool_exhausted`. Nothing is created. Retry later, or pick another country.
+
+What it costs ([billing](billing.md)):
+
+- The IP: $5 per IP-month, charged per started hour while it is held, whether or not a browser runs.
+- When you release it, or delete the profile or the browser that holds it, at least 14 days from when it was taken are charged. That is how long it then rests.
+- Its traffic: $8 per GiB in both directions, plus egress.
 
 Reads show the IP. It is not a secret.
 
@@ -566,6 +574,7 @@ Errors use the standard `{ error, code }` shape.
 | `isp_unavailable` | 400 | Static ISP IPs are not available on this deployment. |
 | `isp_requires_payment` | 402 | Static ISP IPs need an organization that has bought credits. |
 | `isp_country_mismatch` | 409 | The profile holds an ISP IP in another country. Use that country, or release the IP first. |
+| `isp_claim_limit` | 429 | Your organization holds its limit of ISP IPs in that country. Release one first. Nothing was created. |
 | `isp_pool_exhausted` | 503 | No ISP IP is free in that country. Nothing was created. Retry after `Retry-After` seconds, or pick another country. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).

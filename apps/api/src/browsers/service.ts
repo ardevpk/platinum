@@ -362,13 +362,20 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const wba = input.web_bot_auth ? mintToken(id) : null;
   // A static ISP IP is held before anything exists: an empty pool is a 503 here (isp.ts).
   if (proxy?.type === 'isp') await holdIspIp(auth.orgId, proxy, input.profileId ?? null, id);
-  const inserted = await db.insert(browsers).values({
-    id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
-    idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    ...(proxy ? { proxy: proxyView(proxy) } : {}),
-    ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
-    idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
-  }).onConflictDoNothing().returning({ id: browsers.id });
+  let inserted: Array<{ id: string }>;
+  try {
+    inserted = await db.insert(browsers).values({
+      id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
+      idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
+      ...(proxy ? { proxy: proxyView(proxy) } : {}),
+      ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
+      idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
+    }).onConflictDoNothing().returning({ id: browsers.id });
+  } catch (e) {
+    // No row, so nothing would ever release what holdIspIp took: give it back now.
+    await letGoIspIp(proxy, input.profileId ?? null);
+    throw e;
+  }
   if (!inserted.length) {
     await letGoIspIp(proxy, input.profileId ?? null);
     // A concurrent create with the same key won the insert.

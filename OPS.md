@@ -845,16 +845,49 @@ its kill switch and prerequisite too, and the same payment gate applies.
 
 | Env key | Default | Meaning |
 |---|---|---|
-| `BRIGHTDATA_ISP_ZONE`, `BRIGHTDATA_ISP_ZONE_PASSWORD` (+ `BRIGHTDATA_CUSTOMER_ID`) | unset | The ISP zone. Unset: `proxy.type: "isp"` answers 400 `isp_unavailable`. |
+| `BRIGHTDATA_ISP_ZONE`, `BRIGHTDATA_ISP_ZONE_PASSWORD` (+ `BRIGHTDATA_CUSTOMER_ID`) | unset | The ISP zone. Unset, or refused for this environment (below): `proxy.type: "isp"` answers 400 `isp_unavailable`. |
+| `BRIGHTDATA_ISP_ZONE_ENV_TAG` | `PT_ENV`, else `PT_SENTRY_ENV` | The word the zone name must carry. |
 | `BRIGHTDATA_API_TOKEN` | unset | Lets the leader list the zone's IPs every 15 minutes (`GET /zone/ips`). Unset: fill the pool by hand. |
-| `ISP_IDLE_RELEASE_DAYS` | 30 | An open claim no browser used this long is released. |
-| `ISP_REUSE_COOLDOWN_DAYS` | 14 | A released IP rests this long before another org may claim it. Its last org may take it back at once. |
-| `ISP_AUTO_TOPUP` | off | `1`: a country with no IP free for a new org buys `ISP_TOPUP_BATCH` (5) more (`POST /zone/ips`, billed by Bright Data). |
-| `ISP_POOL_MAX_PER_COUNTRY` | 50 | The top-up never grows one country past this. |
+| `ISP_IDLE_RELEASE_DAYS` | 30 | An open claim no browser used this long is released. Only a grant counts as use, not a create. |
+| `ISP_REUSE_COOLDOWN_DAYS` | 14 (min 1) | A released IP rests this long before another org may claim it. Its last org may take it back at once. |
+| `ISP_AUTO_TOPUP` | off | `1`: a country with no IP available at all buys `ISP_TOPUP_BATCH` (5) more (`POST /zone/ips`, billed by Bright Data). An IP resting in its cooldown counts as available. |
+| `ISP_POOL_MAX_PER_COUNTRY` | 50 | The top-up never grows one country past this, counted by the provider (`GET /zone/ips?ip_per_country=true`) when it answers, else by the pool rows. |
+
+Live config (`PUT /internal/admin/config/<key>`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `isp.max_claims_per_org_country` | 10 | Open claims one org may hold per country. Past it a create answers 429 `isp_claim_limit`. Per org: `limits.org_overrides[orgId].ispMaxClaims`; a reservation raises it to its count. |
+| `isp.monthly_purchase_max_ips` | 10 | IPs the top-up may ask for in a UTC month, every country, zone and region together (`isp_purchases`). Each purchase is recorded before the provider is called and counts as asked. `0` = never buy. |
+| `pricing.isp_gib_micros` | 8000000 | $ per GiB through an ISP IP, on top of egress (`sandbox.isp_proxy` events, `sandbox_egress_hourly.isp_bytes`). |
+
+**One zone per environment.** The pool, the claims and the purchase ledger are per
+database, so Dev, Staging and Prod sharing one zone would put two orgs on one IP
+and let Dev buy into Prod's zone. The zone name must carry the environment as a
+word (`isp_dev`, `isp_staging`, `isp_prod`; `prod`/`production`,
+`staging`/`stage`, `dev`/`development` are accepted for each). A zone that does
+not is refused: ISP mode is off on that deployment, and startup pages
+`isp.zone_env_mismatch`.
+
+**Spend limits.**
+
+- A refused create gives its claim back with the pool row as it was: no cooldown, no charge.
+- A claim its owner ends (the owner's release, the profile or the browser deleted) is charged for at least `ISP_REUSE_COOLDOWN_DAYS` from its start, since its IP then rests away from every other org.
+- Purchases take one transaction-scoped advisory lock (`isp-topup`), so the leader's sync and an admin `POST /internal/admin/isp/sync` cannot both buy. Bought IPs keep the country they were bought for: a sync never rewrites an IP's country from Bright Data's `maxmind`, and never retires an IP pooled less than 24 hours ago or listed without a country.
 
 Price: `pricing.isp_ip_month_micros` (default 5000000 = $5 per IP-month), charged
 per started claimed hour at 1/730 of it (`browser.isp_ip` events, `ispSweep.ts`).
-ISP traffic is billed as egress only.
+Traffic: `pricing.isp_gib_micros` (default 8000000 = $8 per GiB) on every ISP
+byte, plus egress. Bright Data's per-IP plan includes about 100 GB per IP per
+month, pooled, then bills bandwidth at its pay-as-you-go rate ($8/GB). Platinum
+does not track the pooled allowance, so it charges every GiB at no less than
+that rate. Lower it only to the overage rate of the account's actual contract,
+never below it.
+
+```bash
+# IPs bought this UTC month, against isp.monthly_purchase_max_ips:
+psql "$DATABASE_URL" -c "SELECT status, sum(requested) AS asked, sum(bought) AS bought FROM isp_purchases WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' GROUP BY 1"
+```
 
 Reservations: `PATCH /internal/admin/org-overrides/<orgId> {"set":{"ispReserved":{"us":2}}}`
 keeps two US IPs for that org alone, held or not, within 5 minutes. Unbilled
@@ -862,7 +895,8 @@ while unheld.
 
 Pages (`alertKey`): `isp.pool_exhausted.<country>` (a create got 503
 `isp_pool_exhausted`; at most hourly per node), `isp.pool_capped.<country>`,
-`isp.topup_failed.<country>`, `isp.sync_failed`.
+`isp.topup_failed.<country>`, `isp.purchase_budget_reached`,
+`isp.zone_env_mismatch`, `isp.sync_failed`.
 
 ```bash
 # The pool, per country and state, and who holds each IP (admin key):
@@ -873,9 +907,9 @@ curl -s -X POST -H "Authorization: Bearer $PT_ADMIN_TOKEN" https://api.platinum.
 psql "$DATABASE_URL" -c "INSERT INTO isp_pool_ips (id, provider, ip, country, zone) VALUES ('isp_' || gen_random_uuid(), 'brightdata', '203.0.113.9', 'us', '<zone>')"
 ```
 
-After the migration has run in every region, publish both tables
+After the migration has run in every region, publish the three tables
 (`docs/multi-region-db.md`, "Adding a global table later"):
-`ALTER PUBLICATION pt_global ADD TABLE isp_pool_ips, isp_claims;`, then refresh
+`ALTER PUBLICATION pt_global ADD TABLE isp_pool_ips, isp_claims, isp_purchases;`, then refresh
 each regional subscription and re-run `scripts/regional-grants.ts`. Until then a
 region reads them through `dbGlobal`, which is what claims and grants use anyway.
 

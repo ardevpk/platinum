@@ -48,6 +48,8 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // database. Every write goes through dbGlobal, and so does every read a claim or a grant
   // decides on.
   'isp_pool_ips', 'isp_claims',
+  // ISP IP purchases (ispSweep.ts topUp): one monthly budget for every region and zone.
+  'isp_purchases',
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',

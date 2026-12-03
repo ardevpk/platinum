@@ -15,6 +15,8 @@ process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 const ENV = {
   BRIGHTDATA_CUSTOMER_ID: 'hl_fake', BRIGHTDATA_ZONE: 'resi_fake', BRIGHTDATA_ZONE_PASSWORD: 'resi-pass',
   BRIGHTDATA_ISP_ZONE: `isp_route_${process.pid}`, BRIGHTDATA_ISP_ZONE_PASSWORD: 'isp-pass', RESIDENTIAL_PROXY_PROVIDERS: 'brightdata',
+  // The zone carries this run's environment word (residentialProxy.ts ispZoneEnvProblem).
+  BRIGHTDATA_ISP_ZONE_ENV_TAG: 'route',
 } as const;
 const savedEnv: Record<string, string | undefined> = {};
 const ZONE = ENV.BRIGHTDATA_ISP_ZONE;
@@ -223,4 +225,27 @@ dbTest('a create the sandbox layer refuses gives back the IP it took; an unpaid 
   } finally { process.env.BRIGHTDATA_ISP_ZONE_PASSWORD = ENV.BRIGHTDATA_ISP_ZONE_PASSWORD; }
   // Without a country there is nothing to buy from: a 400 before anything.
   expect((await call(org, 'POST', '/v1/browsers', { proxy: { type: 'isp' } })).status).toBe(400);
+}, 30_000);
+
+dbTest('a browser row that fails to insert after its IP was held gives the IP back, with no cooldown', async () => {
+  const [ip] = await seed('ee', 1);
+  const org = await paidOrg();
+  // The browsers INSERT itself fails (a database error after holdIspIp): a trigger of this test only.
+  await pg.unsafe(`CREATE OR REPLACE FUNCTION pt_test_refuse_browser_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$
+                   BEGIN RAISE EXCEPTION 'refused by test'; END $$`);
+  await pg.unsafe(`CREATE TRIGGER pt_test_refuse_browser_${process.pid} BEFORE INSERT ON browsers FOR EACH ROW
+                   WHEN (NEW.name = 'boom-${process.pid}') EXECUTE FUNCTION pt_test_refuse_browser_${process.pid}()`);
+  try {
+    // The test app has no error handler: the failed create surfaces as a thrown error or a 500.
+    const status = await call(org, 'POST', '/v1/browsers', { name: `boom-${process.pid}`, proxy: { type: 'isp', country: 'ee' } })
+      .then((r) => r.status, () => 500);
+    expect(status).toBe(500);
+  } finally {
+    await pg.unsafe(`DROP TRIGGER IF EXISTS pt_test_refuse_browser_${process.pid} ON browsers`);
+    await pg.unsafe(`DROP FUNCTION IF EXISTS pt_test_refuse_browser_${process.pid}()`);
+  }
+  expect((await claimsOf(org)).map((c: any) => [c.ip, c.release_reason])).toEqual([[ip, 'create_refused']]);
+  // Never granted: the pool row is as it was, so another org may take it at once.
+  const [row] = await pg`SELECT state, released_at, last_org_id FROM isp_pool_ips WHERE ip = ${ip} AND zone = ${ZONE}`;
+  expect(row).toEqual({ state: 'available', released_at: null, last_org_id: null });
 }, 30_000);

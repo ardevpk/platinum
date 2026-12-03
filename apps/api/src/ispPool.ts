@@ -15,8 +15,20 @@
 //
 // NEVER TWO ORGS AT ONCE. isp_claims_open_ip_uniq lets an IP have one open claim, whoever
 // races: the claim is that index, not a check made before it. A released IP rests for
-// ISP_REUSE_COOLDOWN_DAYS (default 14) before another org may claim it, so traffic one org sent
-// is not answered to the next; the org that held it may claim it again at once.
+// ISP_REUSE_COOLDOWN_DAYS (default 14, at least 1: hosts cache a grant for 5 minutes) before
+// another org may claim it, so traffic one org sent is not answered to the next; the org that
+// held it may claim it again at once.
+//
+// WHAT KEEPS ONE ORG FROM LOCKING A COUNTRY. A release shuts other orgs out of the IP for the
+// cooldown, so a cheap claim-and-release loop could rest a whole country's pool for two weeks
+// and, with the top-up on, buy IPs forever. So:
+//   - an org holds at most isp.max_claims_per_org_country open claims per country (per-org
+//     limits.org_overrides[orgId].ispMaxClaims; a reservation raises it to its count);
+//   - a claim given back before it ever carried traffic (a refused create) puts the pool row's
+//     released_at and last_org_id back as they were: no cooldown, no charge;
+//   - a claim its owner ends is charged for at least the cooldown from its start (ispSweep.ts
+//     billIspClaims), so resting an IP costs what holding it does;
+//   - an IP resting in its cooldown never makes the top-up buy (ispSweep.ts).
 //
 // RELEASE. The profile deleted, the owner's DELETE /v1/browsers/profiles/:id/isp-ip, the claim
 // unused for ISP_IDLE_RELEASE_DAYS (default 30), the provider no longer listing the IP, or (for
@@ -43,6 +55,7 @@ import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { isUniqueViolation } from './db/pgErrors';
 import { captureMessage } from './observability';
+import { cfgJson, cfgNumber, K } from './config';
 import { configuredIspProviders, ispProxyUrl } from './residentialProxy';
 
 /** The sandbox metadata key naming the claim a browser's sandbox leaves through. Reserved:
@@ -60,7 +73,7 @@ function envInt(key: string, dflt: number, min: number, max: number): number {
 /** ISP_IDLE_RELEASE_DAYS: an open claim no browser used for this long is released. */
 export const ispIdleReleaseDays = (): number => envInt('ISP_IDLE_RELEASE_DAYS', 30, 1, 3650);
 /** ISP_REUSE_COOLDOWN_DAYS: a released IP rests this long before another org may claim it. */
-export const ispReuseCooldownDays = (): number => envInt('ISP_REUSE_COOLDOWN_DAYS', 14, 0, 3650);
+export const ispReuseCooldownDays = (): number => envInt('ISP_REUSE_COOLDOWN_DAYS', 14, 1, 3650);
 
 /** A refusal the caller answers with its own status and code (browsers/isp.ts maps it). */
 export class IspRefusal extends Error {
@@ -84,6 +97,22 @@ export interface IspHold {
 }
 
 export type IspReleaseReason = 'profile_deleted' | 'browser_deleted' | 'browser_failed' | 'owner' | 'idle' | 'retired' | 'create_refused';
+
+/** The releases the org itself decides on: charged for at least the cooldown from the claim's start. */
+export const OWNER_RELEASES: readonly IspReleaseReason[] = ['owner', 'profile_deleted', 'browser_deleted'];
+
+/** isp.max_claims_per_org_country, or the org's ispMaxClaims; never below what an operator reserved for it. */
+export function ispMaxClaims(orgId: string, country: string): number {
+  let n = 10;
+  try { n = cfgNumber(K.ISP_MAX_CLAIMS); } catch { /* the default */ }
+  try {
+    const o = (cfgJson<Record<string, { ispMaxClaims?: unknown; ispReserved?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId];
+    if (Number.isSafeInteger(o?.ispMaxClaims)) n = o!.ispMaxClaims as number;
+    const reserved = (o?.ispReserved as Record<string, unknown> | undefined)?.[country];
+    if (Number.isSafeInteger(reserved)) n = Math.max(n, reserved as number);
+  } catch { /* no overrides */ }
+  return Math.max(0, n);
+}
 
 type Exec = { execute: (q: any) => Promise<any> };
 type Tx = Exec & { transaction: <T>(fn: (tx: Exec) => Promise<T>) => Promise<T> };
@@ -128,6 +157,14 @@ function pageExhausted(country: string, orgId: string): void {
  * that holds an IP of another country is refused (409 isp_country_mismatch): a profile is one
  * machine in one place. No free IP: 503 isp_pool_exhausted, and the operator is paged.
  *
+ * A new claim is refused past the org's open claims in the country (ispMaxClaims): 429
+ * isp_claim_limit. The count and the claim run under one transaction-scoped advisory lock per
+ * org and country, so creates at once cannot all pass it.
+ *
+ * A profile's existing claim is NOT stamped as used here: a create that is refused afterwards
+ * (an org at $0) must not postpone the idle release. Only a grant stamps it (ispGrantUrls).
+ * picked_at marks the pick-up, which is what a racing create's give-back reads.
+ *
  * Which IP: one reserved for this org first, then one this org held last (it may come back at
  * once, and the profile may get its old address back), then the IP that has rested longest.
  * Another org's IP is free only once it is released and ISP_REUSE_COOLDOWN_DAYS have passed.
@@ -145,11 +182,11 @@ export async function claimIspIp(
   const profileId = input.profileId ?? null;
   for (let attempt = 0; attempt < 4; attempt++) {
     if (profileId) {
-      // The profile's IP, stamped as used in the same statement that proves it is still held:
-      // a release between the read and the stamp makes this look again instead of handing
-      // out a released IP.
+      // The profile's IP, marked picked up in the same statement that proves it is still held:
+      // a release between the read and the mark makes this look again instead of handing out
+      // a released IP. last_used_at is left alone (see above).
       const rows = await ex.execute(sql`
-        UPDATE isp_claims c SET last_used_at = now()
+        UPDATE isp_claims c SET picked_at = now()
           FROM isp_pool_ips p
          WHERE p.id = c.ip_id AND c.released_at IS NULL AND c.org_id = ${input.orgId} AND c.profile_id = ${profileId}
         RETURNING ${HOLD_COLS}`) as any[];
@@ -165,8 +202,19 @@ export async function claimIspIp(
     }
     try {
       const made = await ex.transaction(async (tx) => {
+        // One org and country at a time: the open-claim count below and the claim are one step.
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`isp-claim:${input.orgId}:${country}`}, 0))`);
+        const [{ open }] = await tx.execute(sql`
+          SELECT count(*)::int AS open FROM isp_claims c JOIN isp_pool_ips p ON p.id = c.ip_id
+           WHERE c.released_at IS NULL AND c.org_id = ${input.orgId} AND p.country = ${country}`) as any[];
+        const max = ispMaxClaims(input.orgId, country);
+        if (Number(open) >= max) {
+          throw new IspRefusal(429, 'isp_claim_limit',
+            `this organization holds ${open} static ISP IPs in ${country.toUpperCase()}, its limit; release one `
+            + '(DELETE /v1/browsers/profiles/{id}/isp-ip, or delete a browser that holds its own), or ask support to raise it');
+        }
         const [ip] = await tx.execute(sql`
-          SELECT id, ip, provider, country FROM isp_pool_ips
+          SELECT id, ip, provider, country, released_at, last_org_id FROM isp_pool_ips
            WHERE country = ${country} AND state = 'available' AND provider IN ${ids(providers)}
              AND (reserved_org_id IS NULL OR reserved_org_id = ${input.orgId})
              AND (last_org_id = ${input.orgId} OR released_at IS NULL
@@ -178,9 +226,10 @@ export async function claimIspIp(
            FOR UPDATE SKIP LOCKED`) as any[];
         if (!ip) return null;
         const [c] = await tx.execute(sql`
-          INSERT INTO isp_claims (id, ip_id, org_id, profile_id, browser_id, claimed_at, last_used_at, billed_through)
+          INSERT INTO isp_claims (id, ip_id, org_id, profile_id, browser_id, claimed_at, last_used_at, billed_through,
+                                  prev_released_at, prev_last_org_id)
           VALUES (${`ispc_${ulid()}`}, ${ip.id}, ${input.orgId}, ${profileId}, ${profileId ? null : input.browserId},
-                  now(), now(), date_trunc('hour', now()))
+                  now(), now(), date_trunc('hour', now()), ${ip.released_at ?? null}::timestamptz, ${ip.last_org_id ?? null})
           RETURNING id, org_id, profile_id, browser_id, claimed_at, last_used_at`) as any[];
         await tx.execute(sql`
           UPDATE isp_pool_ips SET state = 'claimed', last_org_id = ${input.orgId}, updated_at = now() WHERE id = ${ip.id}`);
@@ -202,9 +251,14 @@ export async function claimIspIp(
 /**
  * Release one open claim: the IP becomes available, resting from now (released_at), and its
  * last org is recorded so that org may claim it again at once. `onlyIfUnused`: release only a
- * claim nothing has used since it was made (last_used_at = claimed_at), which is how a create
- * refused before its sandbox existed gives back a claim it made without taking one another
- * create of the same profile has started using meanwhile.
+ * claim no other create picked up and no host was granted (picked_at and granted_at null),
+ * which is how a create refused before its sandbox existed gives back a claim it made without
+ * taking one another create of the same profile has started using meanwhile.
+ *
+ * A GIVE-BACK ('create_refused') of a claim that never got a grant leaves no trace on the pool:
+ * the row's released_at and last_org_id go back to what they were before the claim, so no
+ * cooldown starts and the org is not recorded as its last holder, and its hours are marked
+ * charged without a charge. Otherwise any refused create would rest an IP for two weeks.
  */
 export async function releaseIspClaim(
   claimId: string, reason: IspReleaseReason, opts: { onlyIfUnused?: boolean } = {}, ex: Tx = dbGlobal as unknown as Tx,
@@ -212,10 +266,24 @@ export async function releaseIspClaim(
   return ex.transaction(async (tx) => {
     const [c] = await tx.execute(sql`
       UPDATE isp_claims SET released_at = now(), release_reason = ${reason}
-       WHERE id = ${claimId} AND released_at IS NULL ${opts.onlyIfUnused ? sql`AND last_used_at = claimed_at` : sql``}
-      RETURNING ip_id, org_id`) as any[];
+       WHERE id = ${claimId} AND released_at IS NULL
+             ${opts.onlyIfUnused ? sql`AND picked_at IS NULL AND granted_at IS NULL` : sql``}
+      RETURNING ip_id, org_id, granted_at, prev_released_at, prev_last_org_id`) as any[];
     if (!c) return null;
-    const [p] = await tx.execute(sql`
+    const untouched = reason === 'create_refused' && c.granted_at == null;
+    if (untouched) {
+      await tx.execute(sql`
+        UPDATE isp_claims SET billed_through = GREATEST(billed_through, date_trunc('hour', now()) + interval '1 hour')
+         WHERE id = ${claimId}`);
+    }
+    const [p] = await tx.execute(untouched
+      ? sql`
+      UPDATE isp_pool_ips
+         SET state = CASE WHEN state = 'retired' THEN 'retired' ELSE 'available' END,
+             released_at = ${c.prev_released_at ?? null}::timestamptz, last_org_id = ${c.prev_last_org_id ?? null}, updated_at = now()
+       WHERE id = ${c.ip_id}
+      RETURNING ip, country`
+      : sql`
       UPDATE isp_pool_ips
          SET state = CASE WHEN state = 'retired' THEN 'retired' ELSE 'available' END,
              released_at = now(), last_org_id = ${c.org_id}, updated_at = now()
@@ -261,7 +329,8 @@ export function ispClaimOf(r: { metadata: unknown }): string | null {
  * deployment no longer configures. Read through dbGlobal, so a release is seen at once; if the
  * home database cannot be reached, the local copy answers, which can only be behind by
  * replication lag, far inside the reuse cooldown.
- * Each claim granted is stamped as used, at most once an hour.
+ * Each claim granted is stamped as used, at most once an hour, and its first grant is recorded
+ * (granted_at): a claim that has carried traffic is never given back without a cooldown.
  */
 export async function ispGrantUrls(rows: ReadonlyArray<{ id: string; orgId: string; claimId: string }>): Promise<Map<string, string>> {
   const out = new Map<string, string>();
@@ -286,8 +355,11 @@ export async function ispGrantUrls(rows: ReadonlyArray<{ id: string; orgId: stri
   }
   if (used.length) {
     await dbGlobal.execute(sql`
-      UPDATE isp_claims SET last_used_at = now()
-       WHERE id IN ${ids([...new Set(used)])} AND released_at IS NULL AND last_used_at < now() - interval '1 hour'`)
+      UPDATE isp_claims
+         SET granted_at = COALESCE(granted_at, now()),
+             last_used_at = CASE WHEN last_used_at < now() - interval '1 hour' THEN now() ELSE last_used_at END
+       WHERE id IN ${ids([...new Set(used)])} AND released_at IS NULL
+         AND (granted_at IS NULL OR last_used_at < now() - interval '1 hour')`)
       .catch((e: unknown) => console.warn(`[isp] could not stamp claims as used: ${(e as Error)?.message ?? e}`));
   }
   return out;

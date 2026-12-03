@@ -71,8 +71,10 @@ export interface ResidentialProvider {
 /** One static ISP IP allocated to Platinum: an IPv4 address and its country. */
 export interface IspIp {
   ip: string;
-  /** ISO 3166-1 alpha-2, lowercase, as the provider geolocates the IP. */
-  country: string;
+  /** ISO 3166-1 alpha-2, lowercase, as the provider geolocates the IP; null when it has no
+   *  geolocation yet (a fresh purchase can list before it is geolocated). Still listed: the
+   *  sync must not retire it. */
+  country: string | null;
 }
 
 /** What a provider that sells static ISP IPs can do. No method's error carries a credential. */
@@ -88,6 +90,9 @@ export interface IspCapability {
   apiConfigured: () => boolean;
   /** Every IP the zone holds now. */
   listIps: (f?: typeof fetch) => Promise<IspIp[]>;
+  /** How many IPs the zone holds per country, as the provider counts them; null when the
+   *  provider gives no such count. The top-up's per-country cap is read from this first. */
+  countIps: (f?: typeof fetch) => Promise<Record<string, number> | null>;
   /** Buy `count` more IPs in `country`; returns the new addresses. Spends money. */
   addIps: (country: string, count: number, f?: typeof fetch) => Promise<string[]>;
 }
@@ -148,6 +153,34 @@ const enc = encodeURIComponent;
 const BRIGHTDATA_API = 'https://api.brightdata.com';
 const COUNTRY = /^[a-z]{2}$/;
 
+// ONE ISP ZONE PER ENVIRONMENT. The pool rows, the claims and the top-up are per database, so
+// Dev, Staging and Prod sharing one zone would hand one IP to two orgs (each database thinks it
+// is free) and let Dev buy IPs into Prod's zone. The zone name must therefore carry the
+// environment: BRIGHTDATA_ISP_ZONE_ENV_TAG when set, else PT_ENV or PT_SENTRY_ENV, must be one
+// of its `_`/`-` separated words (isp_prod, isp-staging). A zone that does not is refused: ISP
+// is unavailable on that deployment, and startIspSweeps pages isp.zone_env_mismatch.
+const ENV_ALIASES: Record<string, string[]> = {
+  prod: ['prod', 'production'], production: ['prod', 'production'],
+  staging: ['staging', 'stage', 'stg'], stage: ['staging', 'stage', 'stg'],
+  dev: ['dev', 'development'], development: ['dev', 'development'],
+};
+
+/** The words a zone name may carry for this environment; empty when the environment is unknown. */
+export function ispZoneEnvTags(): string[] {
+  const explicit = env('BRIGHTDATA_ISP_ZONE_ENV_TAG').trim().toLowerCase();
+  if (explicit) return [explicit];
+  const e = (env('PT_ENV').trim() || env('PT_SENTRY_ENV').trim()).toLowerCase();
+  return e ? ENV_ALIASES[e] ?? [e] : [];
+}
+
+/** Why BRIGHTDATA_ISP_ZONE is refused for this environment, or null when it carries the tag. */
+export function ispZoneEnvProblem(zone = env('BRIGHTDATA_ISP_ZONE')): string | null {
+  const tags = ispZoneEnvTags();
+  if (!tags.length) return 'no environment is known (set PT_ENV, or BRIGHTDATA_ISP_ZONE_ENV_TAG)';
+  const words = zone.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return tags.some((t) => words.includes(t)) ? null : `the zone name carries none of ${tags.join(', ')}`;
+}
+
 /** One Bright Data account API call. Its error names the call and the status, never the token. */
 async function brightDataApi<T>(f: typeof fetch, method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
   const res = await f(`${BRIGHTDATA_API}${path}`, {
@@ -161,7 +194,7 @@ async function brightDataApi<T>(f: typeof fetch, method: 'GET' | 'POST', path: s
 }
 
 export const brightDataIsp: IspCapability = {
-  configured: () => allSet('BRIGHTDATA_CUSTOMER_ID', 'BRIGHTDATA_ISP_ZONE', 'BRIGHTDATA_ISP_ZONE_PASSWORD'),
+  configured: () => allSet('BRIGHTDATA_CUSTOMER_ID', 'BRIGHTDATA_ISP_ZONE', 'BRIGHTDATA_ISP_ZONE_PASSWORD') && ispZoneEnvProblem() === null,
   zone: () => env('BRIGHTDATA_ISP_ZONE'),
   proxyUrl: (ip) => {
     // The address goes into a username: only a plain dotted quad, never anything a row could smuggle in.
@@ -177,9 +210,22 @@ export const brightDataIsp: IspCapability = {
     for (const e of Array.isArray(r?.ips) ? r.ips : []) {
       const ip = typeof e?.ip === 'string' ? e.ip : '';
       const country = typeof e?.maxmind === 'string' ? e.maxmind.toLowerCase() : '';
-      if (isIPv4(ip) && COUNTRY.test(country)) out.push({ ip, country });
+      // An IP without a usable country is still the zone's: listed with null, never dropped.
+      if (isIPv4(ip)) out.push({ ip, country: COUNTRY.test(country) ? country : null });
     }
     return out;
+  },
+  // GET /zone/ips?zone=<zone>&ip_per_country=true answers {"gb":198,"de":282,...}
+  // (the page above, "get the total amount of IPs per country").
+  countIps: async (f = fetch) => {
+    const r = await brightDataApi<unknown>(f, 'GET', `/zone/ips?zone=${enc(env('BRIGHTDATA_ISP_ZONE'))}&ip_per_country=true`);
+    if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
+      const c = k.toLowerCase();
+      if (COUNTRY.test(c) && Number.isSafeInteger(v) && (v as number) >= 0) out[c] = v as number;
+    }
+    return Object.keys(out).length ? out : null;
   },
   addIps: async (country, count, f = fetch) => {
     if (!COUNTRY.test(country)) throw new Error('an ISP top-up needs a lowercase ISO 3166-1 alpha-2 country');

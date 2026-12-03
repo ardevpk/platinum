@@ -14,12 +14,12 @@ import { ulid } from 'ulid';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
-import { billingSinks, cfgJson, configLoaded, K } from './config';
+import { billingSinks, cfgJson, cfgNumber, configLoaded, K } from './config';
 import { shipKeys } from './billingSettlementShip';
 import { debitScope, meterPrice, recordCharge } from './meterCharge';
 import { captureMessage } from './observability';
-import { configuredIspProviders, ispCapability, type IspIp } from './residentialProxy';
-import { ispIdleReleaseDays, ispReuseCooldownDays, releaseIspClaim, type IspReleaseReason } from './ispPool';
+import { configuredIspProviders, ispCapability, ispZoneEnvProblem, type IspIp } from './residentialProxy';
+import { ispIdleReleaseDays, ispReuseCooldownDays, OWNER_RELEASES, releaseIspClaim, type IspReleaseReason } from './ispPool';
 
 type Exec = { execute: (q: any) => Promise<any> };
 const ids = (xs: readonly string[]) => sql`(SELECT jsonb_array_elements_text(${JSON.stringify(xs)}::jsonb))`;
@@ -35,6 +35,12 @@ const ISO_HOUR = `'YYYY-MM-DD"T"HH24:MI:SS"Z"'`;
  * every hour of the claim is billed. A released claim is charged up to its last hour and then
  * never read again.
  *
+ * A claim its owner ended (OWNER_RELEASES: the owner's release, the profile or the browser
+ * deleted) is charged through at least ISP_REUSE_COOLDOWN_DAYS from the hour it began, at once:
+ * its release rests the IP away from every other org for that long, so resting one costs what
+ * holding it does. A claim given back before any grant has its cursor moved past its last hour
+ * by the give-back (ispPool.ts releaseIspClaim) and is never charged.
+ *
  * Exactly once: the settlement key is the claim and the hours it covers, billing_events ignores
  * a key it has, and the cursor (billed_through) moves in the same transaction as the charge.
  * With billing.mode disabled the cursor moves and nothing is charged, as egress does: hours
@@ -45,9 +51,10 @@ export async function billIspClaims(opts: { limit?: number } = {}): Promise<{ ch
   if (!configLoaded()) return out;
   const sinks = billingSinks();
   const limit = Math.max(1, Math.min(10_000, Math.trunc(opts.limit ?? 2000)));
+  const end = billEnd();
   const due = await dbGlobal.execute(sql`
     SELECT c.id, c.org_id FROM isp_claims c
-     WHERE c.billed_through < date_trunc('hour', COALESCE(c.released_at, now())) + interval '1 hour'
+     WHERE c.billed_through < ${end}
      ORDER BY c.billed_through
      LIMIT ${limit}`) as Array<{ id: string; org_id: string }>;
   if (!due.length) return out;
@@ -59,8 +66,8 @@ export async function billIspClaims(opts: { limit?: number } = {}): Promise<{ ch
         const [c] = await tx.execute(sql`
           SELECT c.id, c.org_id, c.profile_id, c.browser_id, p.ip, p.country,
                  to_char(c.billed_through AT TIME ZONE 'UTC', ${sql.raw(ISO_HOUR)}) AS from_iso,
-                 to_char((date_trunc('hour', COALESCE(c.released_at, now())) + interval '1 hour') AT TIME ZONE 'UTC', ${sql.raw(ISO_HOUR)}) AS to_iso,
-                 (EXTRACT(EPOCH FROM (date_trunc('hour', COALESCE(c.released_at, now())) + interval '1 hour' - c.billed_through)) / 3600)::int AS hours
+                 to_char((${end}) AT TIME ZONE 'UTC', ${sql.raw(ISO_HOUR)}) AS to_iso,
+                 (EXTRACT(EPOCH FROM (${end}) - c.billed_through) / 3600)::int AS hours
             FROM isp_claims c JOIN isp_pool_ips p ON p.id = c.ip_id
            WHERE c.id = ${d.id}
            FOR UPDATE OF c`) as any[];
@@ -84,6 +91,17 @@ export async function billIspClaims(opts: { limit?: number } = {}): Promise<{ ch
     }
   }
   return out;
+}
+
+/** The hour a claim (alias c) is charged up to, exclusive: the end of its last held hour, and for
+ *  an owner's release at least ISP_REUSE_COOLDOWN_DAYS past the hour it began. */
+function billEnd() {
+  const owner = sql.raw(OWNER_RELEASES.map((r) => `'${r}'`).join(','));
+  return sql`(CASE
+    WHEN c.released_at IS NULL THEN date_trunc('hour', now()) + interval '1 hour'
+    WHEN c.release_reason IN (${owner}) THEN GREATEST(date_trunc('hour', c.released_at) + interval '1 hour',
+                                                       date_trunc('hour', c.claimed_at) + make_interval(days => ${ispReuseCooldownDays()}))
+    ELSE date_trunc('hour', c.released_at) + interval '1 hour' END)`;
 }
 
 // ── release ─────────────────────────────────────────────────────────────────
@@ -216,28 +234,38 @@ export const ispTopUpBatch = (): number => {
   return Number.isSafeInteger(v) && v > 0 ? v : 5;
 };
 
+/** Insert the IPs the pool does not have yet. An IP it has keeps its country: the country it was
+ *  bought for, or the one first listed for it. A provider re-geolocating an IP (Bright Data's
+ *  `maxmind`) never moves it between countries, which would move a claim's country under a
+ *  profile and change the count the top-up reads. An IP with no country yet is not inserted
+ *  (it is still listed, so nothing retires it). A retired IP listed again is available again. */
 async function upsertIps(ex: Exec, provider: string, zone: string, ips: IspIp[]): Promise<number> {
-  if (!ips.length) return 0;
-  const rows = ips.map((i) => ({ id: `isp_${ulid()}`, provider, ip: i.ip, country: i.country, zone }));
+  const rows = ips.filter((i) => i.country).map((i) => ({ id: `isp_${ulid()}`, provider, ip: i.ip, country: i.country, zone }));
+  if (!rows.length) return 0;
   const ins = await ex.execute(sql`
     INSERT INTO isp_pool_ips (id, provider, ip, country, zone, state)
     SELECT id, provider, ip, country, zone, 'available'
       FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS r(id text, provider text, ip text, country text, zone text)
     ON CONFLICT (provider, ip) DO UPDATE
-      SET country = EXCLUDED.country, zone = EXCLUDED.zone,
+      SET zone = EXCLUDED.zone,
           state = CASE WHEN isp_pool_ips.state = 'retired' THEN 'available' ELSE isp_pool_ips.state END,
           updated_at = now()
     RETURNING (xmax = 0) AS inserted`) as Array<{ inserted: boolean }>;
   return ins.filter((r) => r.inserted).length;
 }
 
+/** An IP younger than this is never retired for being missing from the zone's list: a fresh
+ *  purchase can take a while to list (and to get a geolocation). */
+const RETIRE_MIN_AGE_HOURS = 24;
+
 /**
  * One provider's zone against its pool rows: new IPs are added available, IPs the zone no
  * longer lists are retired and any claim on them released (the next create of that profile
  * claims another). A provider that lists no IPs at all while rows exist retires nothing: an
- * empty answer is likelier a fault than a zone emptied.
- * With ISP_AUTO_TOPUP=1, a country the pool has with no IP free for a new org (available,
- * unreserved, rested) buys ISP_TOPUP_BATCH more, never past ISP_POOL_MAX_PER_COUNTRY.
+ * empty answer is likelier a fault than a zone emptied. An IP pooled less than
+ * RETIRE_MIN_AGE_HOURS ago is never retired.
+ * With ISP_AUTO_TOPUP=1, a country with no IP available at all (resting IPs count as available:
+ * they come back without a purchase) may buy (topUp).
  */
 export async function syncIspPool(f: typeof fetch = fetch): Promise<{ provider: string; listed: number; added: number; retired: number; bought: number }[]> {
   const out: { provider: string; listed: number; added: number; retired: number; bought: number }[] = [];
@@ -249,9 +277,10 @@ export async function syncIspPool(f: typeof fetch = fetch): Promise<{ provider: 
     const r = { provider, listed: listed.length, added: 0, retired: 0, bought: 0 };
     r.added = await upsertIps(dbGlobal, provider, zone, listed);
     const known = await dbGlobal.execute(sql`
-      SELECT id, ip FROM isp_pool_ips WHERE provider = ${provider} AND zone = ${zone} AND state <> 'retired'`) as Array<{ id: string; ip: string }>;
+      SELECT id, ip, created_at < now() - make_interval(hours => ${RETIRE_MIN_AGE_HOURS}) AS old
+        FROM isp_pool_ips WHERE provider = ${provider} AND zone = ${zone} AND state <> 'retired'`) as Array<{ id: string; ip: string; old: boolean }>;
     const keep = new Set(listed.map((i) => i.ip));
-    const gone = known.filter((k) => !keep.has(k.ip));
+    const gone = known.filter((k) => !keep.has(k.ip) && k.old === true);
     if (gone.length && listed.length === 0) {
       console.warn(`[isp-sync] ${provider} zone ${zone} listed no IPs while ${known.length} are pooled; retiring nothing`);
     } else if (gone.length) {
@@ -267,34 +296,103 @@ export async function syncIspPool(f: typeof fetch = fetch): Promise<{ provider: 
   return out;
 }
 
+/** isp.monthly_purchase_max_ips. */
+export const ispMonthlyPurchaseMax = (): number => {
+  try { return Math.max(0, Math.trunc(cfgNumber(K.ISP_MONTHLY_PURCHASE_MAX))); } catch { return 10; }
+};
+
+/** IPs asked of any provider this UTC month (isp_purchases), whatever they answered. */
+async function askedThisMonth(): Promise<number> {
+  const [r] = await dbGlobal.execute(sql`
+    SELECT COALESCE(SUM(requested), 0)::int AS n FROM isp_purchases
+     WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`) as Array<{ n: number }>;
+  return Number(r?.n ?? 0);
+}
+
+/**
+ * Buy IPs for the countries of this zone that have none available, under four limits:
+ *   - ONE AT A TIME. A transaction-scoped advisory lock (held across the provider call) makes
+ *     the leader's sync and an admin's POST /internal/admin/isp/sync, or two nodes, take turns;
+ *     each reads the pool after the other's purchase landed, so they buy once, not twice.
+ *     POST /zone/ips has no idempotency key, so nothing else would stop a double purchase.
+ *   - A COUNTRY WITH ANY IP AVAILABLE BUYS NOTHING. Available counts IPs resting in their
+ *     cooldown: one org claiming and releasing in a loop must not drive purchases.
+ *   - ISP_POOL_MAX_PER_COUNTRY against the PROVIDER's count (countIps), when it gives one, not
+ *     only the pool rows: rows can be missing, or sit under another country.
+ *   - isp.monthly_purchase_max_ips over every purchase this month (isp_purchases). Each purchase
+ *     is recorded before the provider is called and counts as asked even if no answer comes
+ *     back, so a lost answer cannot hide a purchase from the budget. At the budget it pages.
+ * Bought IPs are pooled under the country asked for.
+ */
 async function topUp(provider: string, zone: string, f: typeof fetch): Promise<number> {
-  const cap = ispCapability(provider)!;
-  const max = ispPoolMaxPerCountry();
-  const per = await dbGlobal.execute(sql`
-    SELECT country, count(*)::int AS total,
-           count(*) FILTER (WHERE state = 'available' AND reserved_org_id IS NULL
-             AND (released_at IS NULL OR released_at <= now() - make_interval(days => ${ispReuseCooldownDays()})))::int AS free
-      FROM isp_pool_ips WHERE provider = ${provider} AND zone = ${zone} AND state <> 'retired'
-     GROUP BY country`) as Array<{ country: string; total: number; free: number }>;
-  let bought = 0;
-  for (const c of per) {
-    if (c.free > 0) continue;
-    const n = Math.min(ispTopUpBatch(), max - c.total);
-    if (n <= 0) {
-      captureMessage(`isp: the ${c.country.toUpperCase()} ISP pool is full (${c.total} of ISP_POOL_MAX_PER_COUNTRY=${max}) and has no IP free; raise the cap or buy by hand`,
-        'error', { alertKey: `isp.pool_capped.${c.country}` });
-      continue;
+  return dbGlobal.transaction(async (lock) => {
+    await lock.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('isp-topup', 0))`);
+    const cap = ispCapability(provider)!;
+    const max = ispPoolMaxPerCountry();
+    const per = await dbGlobal.execute(sql`
+      SELECT country, count(*)::int AS total,
+             count(*) FILTER (WHERE state = 'available' AND reserved_org_id IS NULL)::int AS available
+        FROM isp_pool_ips WHERE provider = ${provider} AND zone = ${zone} AND state <> 'retired'
+       GROUP BY country`) as Array<{ country: string; total: number; available: number }>;
+    const short = per.filter((c) => c.available === 0);
+    if (!short.length) return 0;
+    let counted: Record<string, number> | null = null;
+    try { counted = await cap.countIps(f); } catch (e) {
+      console.warn(`[isp-sync] ${provider} per-country count failed, using the pool rows: ${(e as Error)?.message ?? e}`);
     }
-    try {
-      const fresh = await cap.addIps(c.country, n, f);
-      bought += await upsertIps(dbGlobal, provider, zone, fresh.map((ip) => ({ ip, country: c.country })));
-      console.log(`[isp-sync] bought ${fresh.length} ${c.country} ISP IPs from ${provider}`);
-    } catch (e) {
-      captureMessage(`isp: buying ${n} ${c.country.toUpperCase()} ISP IPs from ${provider} failed: ${(e as Error)?.message ?? e}`,
-        'error', { alertKey: `isp.topup_failed.${c.country}` });
+    let bought = 0;
+    for (const c of short) {
+      const total = Math.max(c.total, counted?.[c.country] ?? 0);
+      const want = Math.min(ispTopUpBatch(), max - total);
+      if (want <= 0) {
+        captureMessage(`isp: the ${c.country.toUpperCase()} ISP pool is full (${total} of ISP_POOL_MAX_PER_COUNTRY=${max}) and has no IP available; raise the cap or buy by hand`,
+          'error', { alertKey: `isp.pool_capped.${c.country}` });
+        continue;
+      }
+      const budget = ispMonthlyPurchaseMax();
+      const asked = await askedThisMonth();
+      const n = Math.min(want, budget - asked);
+      if (n <= 0) {
+        captureMessage(`isp: ${asked} ISP IPs were bought this month, at isp.monthly_purchase_max_ips (${budget}); ${c.country.toUpperCase()} has none available and nothing more is bought`,
+          'error', { alertKey: 'isp.purchase_budget_reached' });
+        break;
+      }
+      const id = `ispbuy_${ulid()}`;
+      await dbGlobal.execute(sql`
+        INSERT INTO isp_purchases (id, provider, zone, country, requested) VALUES (${id}, ${provider}, ${zone}, ${c.country}, ${n})`);
+      try {
+        const fresh = await cap.addIps(c.country, n, f);
+        await dbGlobal.execute(sql`
+          UPDATE isp_purchases SET status = 'bought', bought = ${fresh.length}, ips = ${JSON.stringify(fresh)}::jsonb, answered_at = now()
+           WHERE id = ${id}`);
+        bought += await upsertIps(dbGlobal, provider, zone, fresh.map((ip) => ({ ip, country: c.country })));
+        console.log(`[isp-sync] bought ${fresh.length} ${c.country} ISP IPs from ${provider} (purchase ${id})`);
+      } catch (e) {
+        const why = (e as Error)?.message ?? String(e);
+        await dbGlobal.execute(sql`UPDATE isp_purchases SET status = 'failed', error = ${why.slice(0, 500)}, answered_at = now() WHERE id = ${id}`)
+          .catch(() => {});
+        captureMessage(`isp: buying ${n} ${c.country.toUpperCase()} ISP IPs from ${provider} failed: ${why}`,
+          'error', { alertKey: `isp.topup_failed.${c.country}` });
+      }
     }
+    return bought;
+  });
+}
+
+/** Page once per process when BRIGHTDATA_ISP_ZONE is set but refused for this environment
+ *  (residentialProxy.ts ispZoneEnvProblem): ISP mode is then off here. */
+let zoneChecked = false;
+export function checkIspZoneEnv(page: (msg: string) => void = (m) => captureMessage(m, 'error', { alertKey: 'isp.zone_env_mismatch' })): string | null {
+  const zone = (process.env.BRIGHTDATA_ISP_ZONE ?? '').trim();
+  if (!zone) return null;
+  const problem = ispZoneEnvProblem(zone);
+  if (problem && !zoneChecked) {
+    zoneChecked = true;
+    const msg = `isp: BRIGHTDATA_ISP_ZONE=${zone} is refused here: ${problem}. One ISP zone per environment (OPS.md 6c); ISP mode is off until it is fixed`;
+    console.error(`[isp] ${msg}`);
+    page(msg);
   }
-  return bought;
+  return problem;
 }
 
 // ── the loops ───────────────────────────────────────────────────────────────
@@ -313,6 +411,7 @@ let started = false;
 export function startIspSweeps(isGlobalLeader: () => boolean, isRegionLeader: () => boolean): void {
   if (started) return;
   started = true;
+  checkIspZoneEnv();
   const pass = async () => {
     if (isGlobalLeader()) {
       await billIspClaims().catch((e) => console.warn(`[isp-billing] pass failed: ${(e as Error)?.message ?? e}`));
