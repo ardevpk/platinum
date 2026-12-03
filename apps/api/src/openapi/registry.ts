@@ -143,6 +143,42 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'A new sandbox key with its token. The token is returned once, here, and never again.',
     allOf: [ref('SandboxKey'), { type: 'object', properties: { token: { type: 'string' } }, required: ['token'] }],
   },
+  // Live links and the handoff (browsers/live.ts). The enums are named so the generated models
+  // name them too, rather than renumbering every other model's.
+  BrowserLiveMode: { type: 'string', enum: ['view', 'control'], description: 'view: watch. control: watch and send mouse, keys and text.' },
+  BrowserHandoffStatus: { type: 'string', enum: ['active', 'done', 'failed', 'timeout'] },
+  BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose while a handoff is active. Live links are not held.' },
+  BrowserLiveUrl: {
+    type: 'object',
+    description: 'A live link: the browser\'s screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, '
+      + 'not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or '
+      + 'network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.',
+    properties: {
+      id: { type: 'string', description: 'lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.' },
+      mode: ref('BrowserLiveMode'),
+      url: { type: 'string', description: 'The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.' },
+      cdp_url: { type: 'string', description: 'wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.' },
+      expires_at: { type: 'string' },
+    },
+    required: ['id', 'mode', 'url', 'cdp_url', 'expires_at'],
+  },
+  BrowserHandoff: {
+    type: 'object',
+    description: 'A person has, or had, the browser. While `active`, connections made with the browser\'s CDP URL (the agent\'s) lose what would race the person '
+      + '(block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, '
+      + 'and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.',
+    properties: {
+      id: { type: 'string', description: 'hnd_<ulid>' },
+      status: ref('BrowserHandoffStatus'),
+      block: ref('BrowserHandoffBlock'),
+      instructions: { type: ['string', 'null'] },
+      started_at: { type: 'string' },
+      expires_at: { type: 'string', description: 'When an active handoff ends by itself, as timeout.' },
+      ended_at: { type: ['string', 'null'] },
+      note: { type: ['string', 'null'], description: 'What the person or the API said when it ended.' },
+    },
+    required: ['id', 'status', 'block', 'instructions', 'started_at', 'expires_at', 'ended_at', 'note'],
+  },
   // ── Platinum Browsers (/v1/browsers) ──
   Browser: {
     type: 'object',
@@ -1688,6 +1724,28 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { profile_id: { type: 'string', description: 'The profile to load (bpf_…).' } },
     required: ['profile_id'],
   },
+  'POST /v1/browsers/{id}/live-url': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      mode: { type: 'string', enum: ['view', 'control'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text.' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      instructions: { type: 'string', maxLength: 2000, description: 'What the person should do, shown on the live page.' },
+      timeout_seconds: { type: 'integer', minimum: 30, maximum: 3600, default: 600, description: 'The handoff ends by itself (timeout) after this.' },
+      block: { type: 'string', enum: ['input', 'all'], default: 'input', description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose meanwhile.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
+      note: { type: 'string', maxLength: 500 },
+    },
+  },
   'POST /v1/browsers/{id}/cdp-url': {
     type: 'object',
     properties: {
@@ -2083,14 +2141,48 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers': {
     '200': {
       type: 'object',
-      properties: { rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      properties: {
+        rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
+        regions: {
+          type: 'object',
+          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
+            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
+          properties: {
+            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+            unavailable: {
+              type: 'array',
+              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+            },
+          },
+          required: ['asked', 'unavailable'],
+        },
+      },
       required: ['rows', 'total', 'has_more'],
     },
   },
-  'GET /v1/browsers/{id}': { '200': ref('Browser') },
+  'GET /v1/browsers/{id}': {
+    '200': {
+      allOf: [ref('Browser'), {
+        type: 'object',
+        properties: { handoff: { oneOf: [ref('BrowserHandoff'), { type: 'null' }], description: 'The active handoff, or the last one to end; null when none.' } },
+        required: ['handoff'],
+      }],
+    },
+  },
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'POST /v1/browsers/{id}/live-url': { '200': ref('BrowserLiveUrl') },
+  'DELETE /v1/browsers/{id}/live-url/{link}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, revoked: { type: 'boolean', enum: [true] } }, required: ['id', 'revoked'] },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    '200': { allOf: [ref('BrowserLiveUrl'), { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] }] },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
+  },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/{id}/load-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
@@ -2644,7 +2736,10 @@ const putFileMode = q('mode', 'string', false, {
 });
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
-  'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
+  ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
