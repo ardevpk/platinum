@@ -136,11 +136,14 @@ curl -s -X PUT https://api.example.com/internal/admin/config/placement.regions \
                  "lab":{"label":"Lab","datacenters":["lab"],"egress_country":"DE"}}}'
 ```
 
-A [browser](../browsers.md#where-the-browser-appears-to-be) with no proxy presents the country its
-region's hosts are in, read from each ready host's zone, else its datacenter: `fr-par` is `FR`,
-`nl-ams` is `NL`, `pl-waw` is `PL` and `us-east` is `US`, zones such as `nl-ams-2` included. Hosts in
-more than one country, or in a zone outside that list, give a US desktop. `egress_country` is
-optional: an ISO 3166-1 alpha-2 country that names the region's country yourself, for hosts whose
-zone is a name of your own.
+A [browser](../browsers.md#where-the-browser-appears-to-be) with no proxy takes the main timezone
+of the country its region's hosts are in; its languages stay US English. Each ready host of the
+general pool is placed by its zone, then, when the zone names no country, by its datacenter tag:
+`fr-par` is `FR`, `nl-ams` is `NL`, `pl-waw` is `PL` and `us-east` is `US`, zones such as `nl-ams-2`
+included. When the hosts agree on one country, the browser takes its timezone. Hosts in more than
+one country, or one that neither its zone nor its datacenter tag places, leave it a US desktop.
+`egress_country` is optional: a country the browser fingerprint supports (ISO 3166-1 alpha-2; a
+write naming another, such as `UK`, is refused) that names the region's country yourself, for
+hosts whose zone is a name of your own.
 
 A fresh install with no `STRIPE_SECRET_KEY` starts with billing off.

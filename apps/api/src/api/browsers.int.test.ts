@@ -525,21 +525,90 @@ dbTest('a proxy with a country: the identity takes the exit\'s timezone inside t
       proxyAnswer = JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.21', country: 'US', timezone: zone } });
       const r = await call(orgA, 'POST', '/v1/browsers', { proxy });
       expect(r.status).toBe(201);
+      // The answer's zone is the page's.
       expect(r.body.proxy).toMatchObject({ country: 'US', timezone: zone, locale: 'en-US' });
-      // Drawn in the proxy's country at create, then drawn again at the exit before it is handed out.
-      expect(fpOf(createEnv().PT_BROWSER_FP)).toEqual(fingerprintFor(r.body.id, { country: 'US' }));
-      const followed = fpOf(launched('/pt-browser-launch/fp')!.body!);
-      expect(followed.timezone).toBe(zone);
-      expect(followed).toEqual(fingerprintFor(r.body.id, { country: 'US', timezone: zone }));
-      // Chromium's own env and switches say the same as the CDP proxy's fingerprint.
-      expect(launched('/env')!.body!.trim()).toBe(`TZ=${zone} LANG=en_US.UTF-8`);
-      expect(launched('/flags')!.body!.trim()).toEndWith('--disable-quic --lang=en-US --accept-lang=en-US,en');
+      const drawn = fpOf(createEnv().PT_BROWSER_FP);
+      expect(drawn).toEqual(fingerprintFor(r.body.id, { country: 'US' }));
+      const want = fingerprintFor(r.body.id, { country: 'US', timezone: zone });
+      if (drawn.timezone === zone) {
+        // Drawn in the exit's zone already: nothing is redrawn and Chromium keeps its identity.
+        expect(drawn).toEqual(want);
+        expect(launched('/pt-browser-launch/fp')).toBeUndefined();
+      } else {
+        // Drawn again at the exit before it is handed out; Chromium's env and switches agree.
+        expect(fpOf(launched('/pt-browser-launch/fp')!.body!)).toEqual(want);
+        expect(launched('/env')!.body!.trim()).toBe(`TZ=${zone} LANG=en_US.UTF-8`);
+        expect(launched('/flags')!.body!.trim()).toEndWith('--disable-quic --lang=en-US --accept-lang=en-US,en');
+      }
       await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
     }
+    // A country of one zone settles the identity at create: there is nothing to follow.
+    guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = DE_LOOKUP;
+    const de = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'de' } });
+    expect(de.status).toBe(201);
+    expect(fpOf(createEnv().PT_BROWSER_FP)).toEqual(fingerprintFor(de.body.id, { country: 'DE' }));
+    expect(launched('/pt-browser-launch/fp')).toBeUndefined();
+    expect(de.body.proxy.timezone).toBe('Europe/Berlin');
+    await call(orgA, 'DELETE', `/v1/browsers/${de.body.id}`);
   } finally {
     proxyAnswer = DE_LOOKUP;
   }
 }, 40_000);
+
+// The same exit IP and cookies with another timezone is a strong bot signal, on the login setup the
+// docs recommend (a profile and the managed proxy, whose exit is kept per profile). A lookup that
+// fails (ipinfo.io rate limits) used to give the US main zone; the profile now keeps its exit's.
+dbTest('a profile\'s timezone stays with its exit: a failed lookup keeps the zone the exit last had, a new exit IP takes its own', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-zone' });
+  const seeded = fingerprintFor(pid, { country: 'US' }).timezone;
+  // Two exit zones the profile is not drawn in, neither the US main zone a failed lookup used to give.
+  const [z1, z2] = ['America/Chicago', 'America/Denver', 'America/Los_Angeles'].filter((z) => z !== seeded);
+  const ok = (ip: string, tz: string, country = 'US') => JSON.stringify({ ok: true, status: 200, body: { ip, country, timezone: tz } });
+  const RATE_LIMITED = '{"ok":true,"status":429,"body":null}';
+  /** One create of the profile behind the managed US proxy: the zone its page runs, and the answer's. */
+  const create = async (lookup: string) => {
+    guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = lookup;
+    const r = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(r.status).toBe(201);
+    const relaunch = launched('/pt-browser-launch/fp');
+    const page = relaunch ? fpOf(relaunch.body!) : fpOf(createEnv().PT_BROWSER_FP);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    return { zone: page.timezone as string, shown: r.body.proxy.timezone as string, page };
+  };
+  try {
+    const first = await create(ok('198.51.100.30', z1));
+    expect(first).toMatchObject({ zone: z1, shown: z1 });
+    expect(first.page).toEqual(fingerprintFor(pid, { country: 'US', timezone: z1 }));
+    const [row] = await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`;
+    expect(row.exit_zones).toEqual({ US: { ip: '198.51.100.30', tz: z1 } });
+    // Rate limited: the same exit keeps its zone, not New York.
+    expect(await create(RATE_LIMITED)).toMatchObject({ zone: z1, shown: z1 });
+    // The same IP placed outside the proxy's country: still the zone this exit had.
+    expect(await create(ok('198.51.100.30', 'America/Toronto', 'CA'))).toMatchObject({ zone: z1, shown: z1 });
+    expect(await create(ok('198.51.100.30', z1))).toMatchObject({ zone: z1, shown: z1 });
+    // The provider replaced the exit: the new IP's zone, kept from then on.
+    expect(await create(ok('198.51.100.31', z2))).toMatchObject({ zone: z2, shown: z2 });
+    expect(await create(RATE_LIMITED)).toMatchObject({ zone: z2, shown: z2 });
+    // A new IP the lookup places in no zone of the country: not another exit's zone, the profile's own.
+    expect(await create(ok('198.51.100.32', 'America/Toronto', 'CA'))).toMatchObject({ zone: seeded, shown: seeded });
+    // A browser without a profile keeps the zone it was drawn with, and says so.
+    guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = RATE_LIMITED;
+    const loose = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US' } });
+    expect(loose.status).toBe(201);
+    expect(launched('/pt-browser-launch/fp')).toBeUndefined();
+    expect(loose.body.proxy.timezone).toBe(fpOf(createEnv().PT_BROWSER_FP).timezone);
+    await call(orgA, 'DELETE', `/v1/browsers/${loose.body.id}`);
+  } finally {
+    proxyAnswer = DE_LOOKUP;
+    // The saved-profile tests below count this org's profiles.
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+  }
+}, 60_000);
 
 dbTest('a caller who names a country or a timezone keeps it behind a proxy with a country, and in any region', async () => {
   await setFlag(true);
@@ -551,9 +620,9 @@ dbTest('a caller who names a country or a timezone keeps it behind a proxy with 
       expect(r.status).toBe(201);
       expect(fpOf(createEnv().PT_BROWSER_FP)).toEqual(fingerprintFor(r.body.id, fingerprint));
       if (tz) expect(createEnv().PT_BROWSER_TZ).toBe(tz);
-      // Nothing redrawn at the exit: the launch carries the proxy's switches only.
+      // Nothing redrawn at the exit. A launch, when there is one, carries the proxy's switches only.
       expect(launched('/pt-browser-launch/fp')).toBeUndefined();
-      expect(launched('/env')!.body!.trim()).toBe('');
+      expect(launched('/env')?.body?.trim() ?? '').toBe('');
       await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
     }
     // No proxy: the caller's country wins over the region's.
@@ -569,8 +638,9 @@ dbTest('a caller who names a country or a timezone keeps it behind a proxy with 
 }, 40_000);
 
 // With no proxy a browser leaves from its host's address. A US desktop on a Scaleway Paris address
-// read as spoofed to the same three sites. The country comes from where the region's hosts are,
-// by zone: the same eu-west is Scaleway Paris on Development and Amsterdam on Production.
+// read as spoofed to the same three sites. The zone comes from where the region's hosts are, by
+// zone: the same eu-west is Scaleway Paris on Development and Amsterdam on Production. Only the
+// timezone moves: the languages stay US English, which agents want.
 const egressHosts: string[] = [];
 /** Replaces the hosts this file placed: [datacenter tag, zone, pool?], each ready. */
 async function placeHosts(...rows: (readonly [string, string, string?])[]) {
@@ -594,9 +664,11 @@ async function createdEnv(body: Record<string, unknown>) {
   return { id: r.body.id as string, env, fp: fpOf(env.PT_BROWSER_FP), sandboxCalls };
 }
 
-dbTest('with no proxy, a browser presents the country its region\'s hosts are in: FR on a Development-like eu-west, NL on a Production-like one', async () => {
+dbTest('with no proxy, a browser takes the timezone of its region\'s hosts, in US English: Paris on a Development-like eu-west, Amsterdam on a Production-like one', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true;
+  // An override this database already had is put back as it was.
+  const [prior] = await pg`SELECT value FROM app_config WHERE key = ${K.REGIONS}`;
   try {
     // Development registers its hosts in Scaleway Paris (fr-par / fr-par-2). The region asked for,
     // and with none the template's, as the sandbox create resolves it (nl-ams is a datacenter of eu-west).
@@ -605,9 +677,9 @@ dbTest('with no proxy, a browser presents the country its region\'s hosts are in
       await pg`UPDATE templates SET region = ${templateRegion} WHERE id = ${templateId}`;
       const { id, env, fp, sandboxCalls } = await createdEnv(body);
       expect(env.PT_BROWSER_TZ).toBe('Europe/Paris');
-      expect(env.PT_BROWSER_LANG).toBe('fr-FR');
-      expect(env.PT_BROWSER_ACCEPT_LANG).toBe('fr-FR,fr,en-US,en');
-      expect(fp).toEqual(fingerprintFor(id, { country: 'FR' }));
+      expect(env.PT_BROWSER_LANG).toBe('en-US');
+      expect(env.PT_BROWSER_ACCEPT_LANG).toBe('en-US,en');
+      expect(fp).toEqual(fingerprintFor(id, { timezone: 'Europe/Paris' }));
       // Set at create, in the env: no other sandbox call is made for it.
       expect(sandboxCalls).toEqual(['POST /']);
     }
@@ -618,8 +690,8 @@ dbTest('with no proxy, a browser presents the country its region\'s hosts are in
     await placeHosts(['eu-west', 'nl-ams-2'], ['eu-west', 'nl-ams-2'], ['eu-west', 'eu-west-1', 'fast']);
     const prod = await createdEnv({ region: 'eu-west' });
     expect(prod.env.PT_BROWSER_TZ).toBe('Europe/Amsterdam');
-    expect(prod.env.PT_BROWSER_LANG).toBe('nl-NL');
-    expect(prod.fp).toEqual(fingerprintFor(prod.id, { country: 'NL' }));
+    expect(prod.env.PT_BROWSER_LANG).toBe('en-US');
+    expect(prod.fp).toEqual(fingerprintFor(prod.id, { timezone: 'Europe/Amsterdam' }));
 
     // Hosts in two countries, a general host whose zone names none, or no hosts at all (eu-west's
     // own datacenter list spans countries): the US default.
@@ -629,18 +701,22 @@ dbTest('with no proxy, a browser presents the country its region\'s hosts are in
       expect(fp).toEqual(fingerprintFor(id));
     }
 
-    // The live map's egress_country wins over the hosts.
-    await placeHosts(['eu-west', 'nl-ams-2']);
-    await setConfig(K.REGIONS, {
-      'eu-west': { label: 'EU West', datacenters: ['eu-west', 'fr-par', 'nl-ams'], egress_country: 'DE' },
+    // The live map's egress_country wins over the hosts, and only a country the fingerprint knows is taken.
+    const regions = (egress: string) => ({
+      'eu-west': { label: 'EU West', datacenters: ['eu-west', 'fr-par', 'nl-ams'], egress_country: egress },
       'us-east': { label: 'US East', datacenters: ['us-east'] },
-    }, 'browsers.int.test');
+    });
+    await expect(setConfig(K.REGIONS, regions('UK'), 'browsers.int.test')).rejects.toThrow(/egress_country: "UK"/);
+    await placeHosts(['eu-west', 'nl-ams-2']);
+    await setConfig(K.REGIONS, regions('DE'), 'browsers.int.test');
     await loadConfig();
     const over = await createdEnv({ region: 'eu-west' });
     expect(over.env.PT_BROWSER_TZ).toBe('Europe/Berlin');
-    expect(over.fp).toEqual(fingerprintFor(over.id, { country: 'DE' }));
+    expect(over.env.PT_BROWSER_LANG).toBe('en-US');
+    expect(over.fp).toEqual(fingerprintFor(over.id, { timezone: 'Europe/Berlin' }));
   } finally {
-    await resetConfig(K.REGIONS, 'browsers.int.test');
+    if (prior) await setConfig(K.REGIONS, prior.value, 'browsers.int.test');
+    else await resetConfig(K.REGIONS, 'browsers.int.test');
     await loadConfig();
     await pg`UPDATE templates SET region = NULL WHERE id = ${templateId}`;
     await placeHosts();
@@ -652,7 +728,7 @@ dbTest('a profile\'s browser is the same machine in every region: with no proxy 
   bootState = 'running'; cdpUp = true;
   const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'region-stable' });
   try {
-    // Hosts that put any other browser in eu-west in France.
+    // Hosts that put any other browser in eu-west in Paris's timezone.
     await placeHosts(['fr-par', 'fr-par-2']);
     expect((await createdEnv({ region: 'eu-west' })).env.PT_BROWSER_TZ).toBe('Europe/Paris');
     const seen: any[] = [];
@@ -735,7 +811,9 @@ dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit 
     const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
     expect(r.status).toBe(201);
     expect(r.body.status).toBe('running');
-    expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US', timezone: 'America/New_York', locale: 'en-US' });
+    // No zone from the lookup: the page keeps the zone it was drawn with, and the answer says it.
+    const drawnZone = fpOf(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_FP).timezone;
+    expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US', timezone: drawnZone, locale: 'en-US' });
     const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
     expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
     expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);

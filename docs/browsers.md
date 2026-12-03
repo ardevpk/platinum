@@ -676,11 +676,14 @@ name a `country`, `timezone` or `locale`, the fingerprint is placed where the ad
 - Behind a [proxy](#use-a-proxy), in the proxy's `country` when you give one, else in the
   country a lookup through the proxy finds. The timezone is the exit's: the zone the lookup
   finds, when it is in that country. A `US` proxy whose exit is in New York presents
-  `America/New_York`. When the lookup does not answer, the timezone is the country's main zone.
-  The create answer's `proxy.timezone` is the zone the page runs in.
-- With no proxy, in the country of the datacenter its region's hosts are in, since the browser
-  reaches the internet from their address. For `us-east` that is the United States. When a
-  region's hosts are in more than one country, the browser is a US desktop.
+  `America/New_York`. Without such a zone (the lookup fails, or places the exit outside the
+  country), the timezone does not move: a browser from a saved profile keeps the zone its exit
+  last had, and any other browser keeps the zone it was drawn in. The create answer's
+  `proxy.timezone` is the zone the page runs in.
+- With no proxy, only the timezone moves. The browser takes the main timezone of the country
+  its region's hosts are in, since it reaches the internet from their address, and keeps US
+  English languages. For `us-east` that is `America/New_York`. When a region's hosts are in more
+  than one country, the browser is a plain US desktop.
 - A browser started from a saved profile with no proxy is a US desktop, in every region. So a
   profile is the same machine wherever its browser runs. Name a `country` to place it.
 
@@ -769,7 +772,7 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
-With the managed proxy, a failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, its languages follow the `country` you pass, and its timezone is that country's main zone. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
+With the managed proxy, a failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, its languages follow the `country` you pass, and its timezone does not move: a profile's browser keeps the zone its exit last had, any other the zone it was drawn in. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
 
 Notes:
 
@@ -784,7 +787,10 @@ Notes:
 With the managed proxy, browsers started from one [saved profile](#saved-profiles) share one residential exit IP. Sites then see the same machine arrive from the same address on every run.
 
 - The browsers keep that exit while the provider keeps it.
-- The provider can replace it, on average after days.
+- The provider can replace it. Bright Data gives a new peer after about 5 minutes idle, Massive
+  keeps an exit at most 24 hours, and IPRoyal at most 7 days or until the device drops.
+- The profile's timezone follows its exit, so it changes when the provider replaces the exit.
+  A browser whose exit lookup fails keeps the zone the exit last had.
 - Two browsers from one profile running at once share the IP.
 - Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
 - A browser without a profile gets its own exit IP.

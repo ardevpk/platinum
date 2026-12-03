@@ -7530,7 +7530,7 @@
                             "type": "string",
                             "minLength": 2,
                             "maxLength": 2,
-                            "description": "ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit's timezone in it; with no proxy, the country the browser's region reaches the internet from (us-east: US), except a browser from a saved profile, which stays US; else US."
+                            "description": "ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit's timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser's region reaches the internet from (us-east: America/New_York)."
                           },
                           "timezone": {
                             "type": "string",

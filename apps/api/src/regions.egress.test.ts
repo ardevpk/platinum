@@ -79,3 +79,18 @@ test('the live map: its own datacenters count, and an explicit egress_country wi
   expect(egressCountryForRegion('us-east', [{ region: 'us-east', zone: 'us-east' }])).toBe('US');
   expect(egressCountryForRegion('other', [{ region: 'other', zone: 'nl-ams-1' }])).toBe('NL');
 });
+
+test('a placement.regions write refuses an egress_country the browser fingerprint does not support', () => {
+  const { validatePlacementRegions } = realConfig;
+  const map = (egress: unknown) => ({ 'eu-west': { label: 'EU West', datacenters: ['eu-west'], egress_country: egress } });
+  // The United Kingdom is GB: UK would have given every browser there the US default, silently.
+  expect(validatePlacementRegions(map('UK'))).toMatch(/^eu-west\.egress_country: "UK" is not a country/);
+  expect(validatePlacementRegions(map('USA'))).not.toBeNull();
+  expect(validatePlacementRegions(map(33))).not.toBeNull();
+  expect(validatePlacementRegions(map('nl'))).toBeNull();
+  expect(validatePlacementRegions(map('GB'))).toBeNull();
+  expect(validatePlacementRegions(map(null))).toBeNull();
+  // A region without one, and the code default, are fine.
+  expect(validatePlacementRegions({ lab: { label: 'Lab', datacenters: ['lab'] } })).toBeNull();
+  expect(validatePlacementRegions(DEFAULT_REGIONS)).toBeNull();
+});

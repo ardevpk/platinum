@@ -12,7 +12,8 @@ import { ulid } from 'ulid';
 import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, sandboxes, templates } from '../db/schema';
-import { browsers } from './schema';
+import { browserProfiles, browsers } from './schema';
+import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
@@ -32,9 +33,11 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
-import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
-import type { Geo } from './geo';
-import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import {
+  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES,
+  type Fingerprint, type FingerprintInput,
+} from './fingerprint';
+import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type Follow, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -414,13 +417,53 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // that named no place is drawn again for the exit's country and timezone (`follow`), so the whole
 // identity says where the exit is: the proxy's country when it gives one, the lookup's zone in it.
 async function setUpProxy(
-  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null,
+  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fp: Fingerprint | null,
+  follow?: Follow, ownPlace = false,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: fp === null, follow }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
-  await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
+  // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
+  // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
+  // zone the lookup did not name.
+  const pageZone = fp && !ownPlace ? (applied.fingerprint ?? fp).timezone : null;
+  const shown = pageZone ? { ...applied, geo: { ...applied.geo, timezone: pageZone } } : applied;
+  await db.update(browsers).set({ proxy: proxyView(proxy, shown), updatedAt: new Date() }).where(eq(browsers.id, id));
+}
+
+type ExitZone = { ip: string; tz: string };
+const validZone = (tz: unknown): tz is string => {
+  if (typeof tz !== 'string') return false;
+  try { checkFingerprintInput({ timezone: tz }); return true; } catch { return false; }
+};
+
+/** The zone each proxy country's exit last had for a profile's browsers (browser_profiles
+ *  exit_zones), entries that are not a zone left out. Null when there are none or the read fails. */
+async function profileExitZones(auth: AuthCtx, profileId: string): Promise<Record<string, ExitZone> | null> {
+  try {
+    const [r] = await dbGlobal.select({ zones: browserProfiles.exitZones }).from(browserProfiles)
+      .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId))).limit(1);
+    const out: Record<string, ExitZone> = {};
+    for (const [cc, z] of Object.entries(r?.zones ?? {})) {
+      if (z && typeof z.ip === 'string' && validZone(z.tz)) out[cc] = { ip: z.ip, tz: z.tz };
+    }
+    return Object.keys(out).length ? out : null;
+  } catch (e) {
+    console.warn('[browsers] reading a profile\'s exit zones:', (e as Error).message);
+    return null;
+  }
+}
+
+/** Remembers the zone a profile's exit had, for its next browser whose lookup fails. A failed
+ *  write costs only that memory, never the create. */
+async function rememberExitZone(auth: AuthCtx, profileId: string, country: string, exit: ExitZone): Promise<void> {
+  try {
+    await dbGlobal.update(browserProfiles)
+      .set({ exitZones: sql`coalesce(${browserProfiles.exitZones}, '{}'::jsonb) || ${JSON.stringify({ [country]: exit })}::jsonb` })
+      .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId)));
+  } catch (e) {
+    console.warn('[browsers] remembering a profile\'s exit zone:', (e as Error).message);
+  }
 }
 
 /** The country a browser with no proxy appears to be in: its region's (regions.ts
@@ -453,22 +496,26 @@ async function initialize(
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
     // A fingerprint that names no place (no country, timezone or locale) is put where the page
-    // will see its address: behind a proxy, in the proxy's country, then redrawn for the exit's
-    // country and timezone once the check finds them (`follow`, below); with no proxy, in the
-    // country its region's hosts are in (regionEgressCountry).
-    // A profile's browser with no proxy keeps the US default: a profile stores no country, and the
-    // machine it signed in as must not change with the region a browser of it lands in.
+    // will see its address. Behind a proxy: in the proxy's country, then redrawn at the exit's zone
+    // once the check finds it (`follow`, below). With no proxy, only the timezone moves, to the
+    // zone of the country its region's hosts are in (regionEgressCountry); the languages stay US
+    // English, which agents want and which is common with a European zone. A profile's browser
+    // with no proxy keeps the US default: a profile stores no country, and the machine it signed
+    // in as must not change with the region a browser of it lands in.
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
     const placeNamed = !!(fpIn.country || fpIn.timezone || fpIn.locale);
-    const supported = (cc: string | null | undefined) => (cc && SUPPORTED_COUNTRIES.includes(cc) ? cc : undefined);
+    const proxyCountry = proxy?.country?.toUpperCase() ?? null;
     if (!placeNamed && input.fingerprint !== false) {
-      // The region the sandbox create lands in: the one asked for, else the template's, else this
-      // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
-      const country = proxy ? supported(proxy.country?.toUpperCase())
-        : input.profileId ? undefined
-          : supported(await regionEgressCountry(landingRegionFor(
-            normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION)));
-      if (country) fpIn.country = country;
+      if (proxy) {
+        if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry)) fpIn.country = proxyCountry;
+      } else if (!input.profileId) {
+        // The region the sandbox create lands in: the one asked for, else the template's, else this
+        // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
+        const egress = await regionEgressCountry(landingRegionFor(
+          normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION));
+        const zone = egress ? countryPlace(egress)?.timezone : undefined;
+        if (zone) fpIn.timezone = zone;
+      }
     }
     // Headful: the screen is the virtual display's and the window is maximized on it, so the
     // fingerprint says what the page will read (image.ts HEADFUL_SCREEN) rather than a drawn size.
@@ -485,10 +532,25 @@ async function initialize(
     // No place named by the caller: the exit's, once the check finds it. A proxy's country picks
     // the country (geo.ts launchGeo keeps it over the lookup's), and the lookup the zone inside it,
     // so a US proxy whose exit is in New York presents America/New_York, not a zone drawn for the US.
-    const follow = fp && !placeNamed
-      ? (geo: Geo) => geo.country && SUPPORTED_COUNTRIES.includes(geo.country)
-        ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
-        : null
+    // The zone moves only on the lookup's word: with none (a failed lookup, or a zone outside the
+    // country), a profile keeps the zone its exit last had (exit_zones; the same IP when the lookup
+    // gave one), anyone else the zone it was drawn with. Same IP, cookies and a new zone is a strong
+    // bot signal. No follow where nothing can move: a proxy country of one zone (or one the
+    // fingerprint does not know) settles the identity at create.
+    const canMove = !proxyCountry || countryZones(proxyCountry).length > 1;
+    const exitZones = fp && proxy && !placeNamed && canMove && input.profileId ? await profileExitZones(auth, input.profileId) : null;
+    const seen: { exit?: ExitZone & { country: string } } = {};
+    const follow: Follow | undefined = fp && !placeNamed && canMove
+      ? (geo, lookup) => {
+        if (!geo.country || !SUPPORTED_COUNTRIES.includes(geo.country)) return null;
+        const found = lookup?.country === geo.country && geo.timezone && lookup.timezone === geo.timezone ? geo.timezone : null;
+        if (found && lookup?.ip) seen.exit = { country: geo.country, ip: lookup.ip, tz: found };
+        const kept = exitZones?.[geo.country];
+        const zone = found ?? (kept && (!lookup?.ip || lookup.ip === kept.ip) ? kept.tz : null);
+        const next = draw({ ...fpIn, country: geo.country, ...(zone ? { timezone: zone } : {}) });
+        // Nothing changes: no redraw, and Chromium keeps the identity it started with.
+        return JSON.stringify(next) === JSON.stringify(fp) ? null : next;
+      }
       : undefined;
     const restricted = input.cdp_access === 'restricted';
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
@@ -547,7 +609,14 @@ async function initialize(
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow);
+        if (proxy) {
+          await setUpProxy(auth, id, sid, proxy, fp, follow, placeNamed);
+          const exit = seen.exit;
+          const kept = exit && exitZones?.[exit.country];
+          if (exit && input.profileId && !(kept && kept.ip === exit.ip && kept.tz === exit.tz)) {
+            await rememberExitZone(auth, input.profileId, exit.country, { ip: exit.ip, tz: exit.tz });
+          }
+        }
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

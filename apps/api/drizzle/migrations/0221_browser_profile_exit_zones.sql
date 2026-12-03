@@ -1,0 +1,13 @@
+-- browser_profiles.exit_zones: the zone each proxy country's exit last had for a profile's
+-- browsers, as the exit-IP lookup through the proxy found it ({"US":{"ip":"…","tz":"America/Chicago"}}).
+-- A browser of the profile whose lookup fails keeps that zone, so a signed-in profile does not
+-- change timezone with the lookup (browsers/service.ts). Never shown on reads.
+--
+-- Expand-only: a nullable column with no default is a catalog-only ADD COLUMN, null for every
+-- existing profile. browser_profiles is a GLOBAL table on the pt_global publication: a subscriber
+-- must have the column before the home database publishes a row carrying it, or that subscription
+-- stops with "missing replicated column". infra/deploy-bundle.sh migrates subscriber regions before
+-- the home node.
+--
+-- Numbered 0221 behind the open 0220s (#3922, #3923, #3925, #3959): merge after them, or renumber.
+ALTER TABLE "browser_profiles" ADD COLUMN IF NOT EXISTS "exit_zones" jsonb;

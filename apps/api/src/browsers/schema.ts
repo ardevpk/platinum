@@ -81,6 +81,11 @@ export const browserProfiles = pgTable('browser_profiles', {
   exportable: boolean('exportable').notNull().default(true),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // The zone each proxy country's exit last had for this profile's browsers, as the exit-IP lookup
+  // through the proxy found it: {"US":{"ip":"198.51.100.21","tz":"America/Chicago"}}. A browser
+  // whose lookup fails keeps that zone, so the profile does not change timezone with the lookup
+  // (browsers/service.ts). Not on reads. Null until a browser of it first follows an exit.
+  exitZones: jsonb('exit_zones').$type<Record<string, { ip: string; tz: string }>>(),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

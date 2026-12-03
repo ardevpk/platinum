@@ -1471,6 +1471,13 @@
       "when": 1796236357689,
       "tag": "0219_browser_signing_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 221,
+      "version": "7",
+      "when": 1796327483508,
+      "tag": "0221_browser_profile_exit_zones",
+      "breakpoints": true
     }
   ]
 }

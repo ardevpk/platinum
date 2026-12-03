@@ -293,14 +293,22 @@ const probeCmd = (conf: string, url = GEO_LOOKUP_URL) => ['sh', '-c',
 /** The probe got an HTTP answer from the far end, whatever its status or body. */
 const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'number' && a.status > 0;
 
+/** What the exit-IP lookup through the proxy answered (geo.ts parseLookup); null when it did not
+ *  answer with a 2xx. */
+export type ExitLookup = ReturnType<typeof parseLookup>;
+/** A fingerprint that named no place, drawn again for the exit: `geo` is where the browser is
+ *  placed (launchGeo), `lookup` what the lookup said, so the caller can tell a zone the lookup
+ *  found from a country's main zone. Null keeps the create's fingerprint. */
+export type Follow = (geo: Geo, lookup: ExitLookup | null) => Fingerprint | null;
+
 /**
  * Put the proxy in place in a running browser's guest, check it, and restart Chromium on it.
  * opts.geo false: something else (the fingerprint) owns the timezone and languages. opts.follow:
- * a fingerprint that named no place is drawn again for the exit's geo (null when it cannot be),
- * and the browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
+ * a fingerprint that named no place is drawn again for the exit (null when it is not), and the
+ * browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
  */
 export async function applyProxy(
-  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null } = {},
+  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: Follow } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -339,7 +347,7 @@ export async function applyProxy(
   }
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);
-  const followed = opts.follow?.(geo) ?? null;
+  const followed = opts.follow?.(geo, lookup) ?? null;
   if (followed) {
     const id = fingerprintLaunch(followed);
     await applyLaunch(sandboxId, { flags: [...launchFlags(null, p.type), ...id.flags], env: id.env, fp: id.fp });
