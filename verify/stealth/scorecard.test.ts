@@ -140,6 +140,9 @@ describe('iphey', () => {
     expect(r.signals).toEqual(['Unreliable', 'Detected masked or inconsistent location data (light)', 'Detected an automated browser environment signal (jungle)', 'bot:hasCDP']);
   });
   test('Trustworthy passes', () => expect(parseIphey({ text: 'Your Digital Identity Looks \nTrustworthy\n' })).toEqual({ verdict: 'PASS', signals: [] }));
+  test('a test still running is no verdict, not the word "See"', () => {
+    expect(parseIphey({ text: 'Your Digital Identity Looks \n\nSee what your browser reveals about you.' }).verdict).toBeNull();
+  });
 });
 
 describe('Cloudflare', () => {

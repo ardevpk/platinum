@@ -215,7 +215,8 @@ export function parseFpdemo(c: Capture): Parsed {
  */
 export function parseIphey(c: Capture): Parsed {
   const t = c.text ?? '';
-  const v = /Your Digital Identity Looks\s*\n?\s*(Trustworthy|Suspicious|Unreliable|[A-Z][a-z]+)/.exec(t)?.[1];
+  // Only the three verdict words: while the test runs, the next line is "See what your browser reveals".
+  const v = /Your Digital Identity Looks\s*\n?\s*(Trustworthy|Suspicious|Unreliable)\b/.exec(t)?.[1];
   if (!v) return { verdict: null, signals: [] };
   const detected = lines(t).filter((l) => /^Detected /.test(l) && l.length < 120);
   const botSection = /\nBOT\n([\s\S]*?)(?:\n©|$)/.exec(t)?.[1] ?? '';
