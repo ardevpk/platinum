@@ -204,6 +204,7 @@ import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
 import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
+import { runnerIoClass } from '../runners/ioClass';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
   transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
@@ -6052,6 +6053,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         } : {}),
       };
       if (body.max_cost_usd != null) noteOrgCap(auth.orgId);
+      // Read only when the metadata names a runner (runners/ioClass.ts).
+      const ioClass = await runnerIoClass(tx, auth.orgId, body.metadata);
       const sandboxInsertBase = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
@@ -6598,7 +6601,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // The size comes from the row (enqueueHostCommand); `from` only on
               // this first boot: the host copies that sandbox's file when it
               // holds it, and starts empty otherwise.
-              ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
+              ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}),
+              // A runner VM's disks get a larger share of the host's disk
+              // (runners/ioClass.ts, host-agent vm_ratelimit.go). An agent
+              // that predates the field ignores it.
+              ...(ioClass ? { ioClass } : {}) },
         createBootSnapshot: tm.bootSnapshot,
         ...(terminalMountPlan ? { terminalMountPlan } : {}),
         replayKnown: { metadata: sbxMetadata, hasLiveSecrets: attachSet.length > 0,
