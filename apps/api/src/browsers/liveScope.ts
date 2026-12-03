@@ -64,9 +64,14 @@ const PROBE = (p: any) => {
     && p.expression === 'performance.timeOrigin' && p.returnByValue === true;
 };
 
+/** What the relay answers a live link itself (liveRelay.ts), never Chromium: target discovery,
+ *  which the relay keeps on for the link's whole life, and the page's own Platinum.* calls. Not in
+ *  either scope, so no spelling of these reaches Chromium from a link. */
+export const RELAY_ANSWERS = ['Target.setDiscoverTargets', 'Platinum.getLiveInfo', 'Platinum.completeHandoff'];
+
 export const VIEW_METHODS = names(`
   Browser.getVersion
-  Target.setDiscoverTargets Target.getTargets Target.getTargetInfo Target.attachToTarget Target.detachFromTarget
+  Target.getTargets Target.getTargetInfo Target.attachToTarget Target.detachFromTarget
   Page.startScreencast Page.stopScreencast Page.screencastFrameAck Page.captureScreenshot Page.getLayoutMetrics
   Runtime.evaluate`);
 
@@ -202,12 +207,11 @@ const HEADER_KEYS = new Set(['headers', 'requestheaders', 'responseheaders', 'bi
  *  paused request, and a route that continues it with the headers it read must not strip the
  *  person's request. A Network event only reports, so it loses every header. */
 const CREDENTIAL_HEADERS = new Set(['cookie', 'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']);
-/** Text that names none of these is no message this pass reads (base64 has no dot). */
-const EVENT_NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'DOMStorage.', 'Target.receivedMessageFromTarget'];
 /** block "all": the only events an agent's connection still gets, besides the blanked Network,
  *  Fetch and Audits ones. They carry targets, frames, execution contexts and load state, which
- *  Playwright and Puppeteer need to find the page as it is when the handoff ends; none carries
- *  what the page shows or what the person types (URLs and titles aside). */
+ *  Playwright and Puppeteer need to find the page as it is when the handoff ends. Under "all"
+ *  their URLs lose query and fragment and titles are blanked (stripPage), so none carries what
+ *  the page shows or what the person types. */
 const ALL_KEEPS = new Set(names(`
   Target.attachedToTarget Target.detachedFromTarget Target.targetCreated Target.targetInfoChanged Target.targetDestroyed
   Target.targetCrashed Inspector.detached Inspector.targetCrashed Inspector.targetReloadedAfterCrash
@@ -217,21 +221,41 @@ const ALL_KEEPS = new Set(names(`
   Page.navigatedWithinDocument Page.lifecycleEvent Page.loadEventFired Page.domContentEventFired Page.frameResized
   Page.frameSubtreeWillBeDetached Page.screencastVisibilityChanged`));
 const BLANKED = /^(?:Network|Fetch|Audits)\./;
-/** A Chromium event's method, read off the front of the text (Chromium writes it first), else parsed. */
-function methodOf(text: string): string | undefined {
-  const head = /^\{"method":"([A-Za-z]+\.[A-Za-z]+)"/.exec(text);
-  if (head) return head[1];
-  try { const m = JSON.parse(text); return m && typeof m === 'object' && typeof m.method === 'string' ? m.method : undefined; } catch { return undefined; }
+
+/** A message as JSON.parse reads it, or undefined. Every decision below is made on this object,
+ *  never on the text: a JSON escape (\u0073 for s) cannot change what is decided. */
+export function parseMessage(text: string): any {
+  try { const m = JSON.parse(text); return m && typeof m === 'object' && !Array.isArray(m) ? m : undefined; } catch { return undefined; }
 }
 
-/** A screencast frame (Page.screencastFrame): its frame number and CDP session, for the ack the
- *  relay sends in the agent's place under block "all". Null for any other message. */
-export function screencastFrame(text: string): { frame: number; sessionId?: string } | null {
-  if (methodOf(text) !== 'Page.screencastFrame') return null;
-  try {
-    const m = JSON.parse(text);
-    return Number.isSafeInteger(m.params?.sessionId) ? { frame: m.params.sessionId, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) } : null;
-  } catch { return null; }
+/** A screencast frame (Page.screencastFrame), parsed: its frame number and CDP session, for the
+ *  ack the relay sends in the agent's place under block "all". Null for any other message. */
+export function screencastFrame(m: any): { frame: number; sessionId?: string } | null {
+  if (m?.method !== 'Page.screencastFrame' || !Number.isSafeInteger(m.params?.sessionId)) return null;
+  return { frame: m.params.sessionId, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) };
+}
+
+/** A URL without its query and fragment (a code or token often rides there). */
+function bareUrl(u: string): string {
+  try { const x = new URL(u); x.search = ''; x.hash = ''; return x.toString(); } catch { return u.replace(/[?#][\s\S]*$/, ''); }
+}
+/** block "all": every URL loses query and fragment, and every title is blanked, at any depth. */
+function stripPage(v: unknown): void {
+  if (Array.isArray(v)) { for (const e of v) stripPage(e); return; }
+  if (!v || typeof v !== 'object') return;
+  const o = v as Record<string, unknown>;
+  for (const k of Object.keys(o)) {
+    const x = o[k];
+    if (typeof x === 'string' && /url$/i.test(k)) o[k] = bareUrl(x);
+    else if (typeof x === 'string' && (k === 'title' || k === 'urlFragment')) o[k] = '';
+    else stripPage(x);
+  }
+}
+/** block "all": an answer to a command the agent sent during the handoff (one KEEPS_ALIVE let
+ *  through), stripped as events are: Target.getTargets names every tab's URL and title. */
+export function stripAnswer(m: any): string {
+  stripPage(m.result);
+  return JSON.stringify(m);
 }
 
 const emptied = (x: unknown) => (Array.isArray(x) ? [] : x && typeof x === 'object' ? {} : typeof x === 'string' ? '' : undefined);
@@ -256,27 +280,30 @@ function blank(v: unknown, keepHeaders: boolean): void {
 }
 
 /**
- * One Chromium message on its way to an agent's connection while a handoff is active: the same
- * text, a blanked one, or null to drop it. An agent with Network or Fetch on would otherwise
- * read what the person types into a form as it is posted (a password, a one-time code), and the
- * cookies the site sets. A tunnelled message (a non-flat session's) is dropped: it could carry
- * any of those. Under block "input" every other message passes as Chromium sent it. Under block
- * "all" only ALL_KEEPS and the blanked Network, Fetch and Audits events pass: no screencast frame,
- * console message, binding call, exception, log entry or dialog text. The agent's page state
- * stays whole for when the handoff ends.
+ * One Chromium message on its way to an agent's connection while a handoff is active, parsed
+ * (parseMessage; undefined when it is not a JSON object): the same text, a changed one, or null
+ * to drop it. An agent with Network or Fetch on would otherwise read what the person types into a
+ * form as it is posted (a password, a one-time code), and the cookies the site sets. A tunnelled
+ * message (a non-flat session's) is dropped: it could carry any of those. Under block "input"
+ * every other message passes as Chromium sent it. Under block "all" only ALL_KEEPS and the
+ * blanked Network, Fetch and Audits events pass, their URLs without query or fragment and their
+ * titles blank: no screencast frame, console message, binding call, exception, log entry or
+ * dialog text, and nothing Chromium sent that does not parse. Answers are the relay's to judge
+ * (it knows which commands were sent during the handoff): they pass here.
  */
-export function gateEvent(text: string, block: HandoffBlock = 'input'): string | null {
-  if (block === 'all') {
-    const method = methodOf(text);
-    // An answer (no method) is to a command the agent sent: under "all" only what keeps it alive.
-    if (method !== undefined && !ALL_KEEPS.has(method) && !BLANKED.test(method)) return null;
-  }
-  if (!EVENT_NEEDLES.some((n) => text.includes(n))) return text;
-  let m: any;
-  try { m = JSON.parse(text); } catch { return text; }
-  if (!m || typeof m !== 'object' || typeof m.method !== 'string') return text;
+export function judgeEvent(m: any, text: string, block: HandoffBlock = 'input'): string | null {
+  if (m === undefined) return block === 'all' ? null : text;
+  if (typeof m.method !== 'string') return text;
   if (m.method === 'Target.receivedMessageFromTarget') return null;
-  if (!PRIVATE_EVENTS.test(m.method)) return text;
-  blank(m.params, m.method.startsWith('Fetch.'));
+  if (block === 'all' && !ALL_KEEPS.has(m.method) && !BLANKED.test(m.method)) return null;
+  const private_ = PRIVATE_EVENTS.test(m.method);
+  if (!private_ && block !== 'all') return text;
+  if (private_) blank(m.params, m.method.startsWith('Fetch.'));
+  if (block === 'all') stripPage(m.params);
   return JSON.stringify(m);
+}
+
+/** judgeEvent on a message's text. */
+export function gateEvent(text: string, block: HandoffBlock = 'input'): string | null {
+  return judgeEvent(parseMessage(text), text, block);
 }

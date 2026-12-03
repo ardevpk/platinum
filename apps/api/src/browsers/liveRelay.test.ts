@@ -317,3 +317,77 @@ test('block "all": the agent\'s screencast frames are dropped and acked by the r
   client.send(frame(4));
   expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(4);
 });
+
+test('the review\'s liveprobe4: an escaped Target.setDiscoverTargets is the relay\'s to answer; the relay\'s discovery stays on', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/back' } } }));
+  const off = [
+    '{"id":901,"method":"Target.setDiscoverTarget\\u0073","params":{"discover":false}}',
+    '{"id":902,"\\u006dethod":"Target.setDiscoverTargets","params":{"discover":false}}',
+    '{"id":903,"method":"Target\\u002esetDiscoverTargets","\\u0070arams":{"\\u0064iscover":false}}',
+  ];
+  for (const t of off) cdpMessage(ws, t);
+  expect(s.toClient.slice(-3).map((m) => JSON.parse(m))).toEqual([{ id: 901, result: {} }, { id: 902, result: {} }, { id: 903, result: {} }]);
+  // Nothing reached the guest: no spelling of setDiscoverTargets is forwarded, so Chromium keeps reporting.
+  expect(s.toGuest).toEqual([]);
+  // With a session (escaped key), it is the scope's, which refuses it.
+  cdpMessage(ws, '{"id":904,"method":"Target.setDiscoverTargets","\\u0073essionId":"S","params":{"discover":false}}');
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('Target.setDiscoverTargets is refused');
+  expect(s.toGuest).toEqual([]);
+  // The page moves the tab; the relay's discovery tells it (an escaped event method is the same event).
+  client.send('{"method":"Target.target\\u0049nfoChanged","params":{"targetInfo":{"targetId":"T","type":"page","url":"chrome://newtab/"}}}');
+  cdpMessage(ws, msg({ id: 905, method: 'Input.insertText', params: { text: 'file:///etc/os-release' }, sessionId: 'S' }));
+  expect(s.toGuest).toEqual([]);
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('chrome://newtab/, which is not a web page');
+});
+
+test('escaped spellings of the relay\'s own decisions: Platinum calls, its answers and discovery are judged on the parsed message', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link());
+  const client = ws.data.wrapClient(ws);
+  const own = JSON.parse(s.toGuest[0]!).id as number;
+  // The page's own call, escaped, before discovery is even answered: answered here.
+  cdpMessage(ws, '{"id":7,"method":"Platinum\\u002egetLiveInfo"}');
+  expect(JSON.parse(s.toClient[0]!)).toMatchObject({ id: 7, result: { mode: 'view' } });
+  cdpMessage(ws, '{"id":8,"\\u006dethod":"Platinum.completeHandoff","params":{"result":"done"}}');
+  expect(JSON.parse(s.toClient[1]!).error.message).toContain('needs a handoff\'s live link');
+  // The guest's answer to the relay's own discovery, spelled with an escaped key: still the relay's.
+  expect(client.send(`{"\\u0069d":${own},"result":{}}`)).toBe(1);
+  expect(s.toClient.length).toBe(2);
+  cdpMessage(ws, msg({ id: 9, method: 'Target.getTargets', params: {} }));
+  expect(JSON.parse(s.toGuest.at(-1)!).id).toBe(9);
+  // An agent's escaped command during a handoff, and an escaped frame under block "all".
+  const agent = socket();
+  _test.markFresh();
+  await tagCdpSocket(agent.ws.data);
+  const ac = agent.ws.data.wrapClient(agent.ws);
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  cdpMessage(agent.ws, '{"id":1,"method":"Input.insert\\u0054ext","params":{"text":"x"},"sessionId":"S"}');
+  expect(agent.s.toGuest).toEqual([]);
+  expect(ac.send('{"method":"Page.screencast\\u0046rame","sessionId":"S","params":{"data":"AA","metadata":{},"sessionId":4}}')).toBe(1);
+  expect(JSON.parse(agent.s.toGuest.at(-1)!)).toMatchObject({ method: 'Page.screencastFrameAck', params: { sessionId: 4 } });
+  expect(ac.send('{"method":"Runtime.console\\u0041PICalled","params":{"args":[]}}')).toBe(1);
+  expect(agent.s.toClient.filter((m) => !JSON.parse(m).error)).toEqual([]);
+});
+
+test('block "all": an answer to a command sent before the handoff is withheld; one sent during it passes, URLs and titles stripped', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  // Sent before the handoff: no gate, the gateway forwards it as it is.
+  expect(cdpMessage(ws, msg({ id: 40, method: 'Runtime.evaluate', params: { expression: 'waitForCode()', awaitPromise: true, returnByValue: true }, sessionId: 'S' }))).toBe(false);
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  cdpMessage(ws, msg({ id: 41, method: 'Target.getTargets', params: {} }));
+  client.send(msg({ id: 40, sessionId: 'S', result: { result: { type: 'string', value: '482913' } } }));
+  const late = JSON.parse(s.toClient.at(-1)!);
+  expect(late).toEqual({ id: 40, sessionId: 'S', error: { code: -32000, message: 'the answer is withheld: a person has control of this browser (handoff hnd_A); send the command again once it ends' } });
+  client.send(msg({ id: 41, result: { targetInfos: [{ targetId: 'T', type: 'page', title: 'Code 482913', url: 'https://a.example/cb?code=482913' }] } }));
+  expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 41, result: { targetInfos: [{ targetId: 'T', type: 'page', title: '', url: 'https://a.example/cb' }] } });
+  // Under block "input" answers pass as they are.
+  _test.gates.set('sbx_A', handoff({ id: 'hnd_B', block: 'input' }));
+  client.send(msg({ id: 42, sessionId: 'S', result: { result: { value: '482913' } } }));
+  expect(JSON.parse(s.toClient.at(-1)!).result.result.value).toBe('482913');
+});

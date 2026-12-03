@@ -355,7 +355,8 @@ const SCRUBBED = /^(?:Network|Fetch|Audits)\./;
 const HEADERS = new Set(['cookie', 'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']);
 const KEYS = new Set([...HEADERS, 'cookies', 'associatedcookies', 'blockedcookies', 'exemptedcookies', 'rawcookieline', 'cookieline',
   'headerstext', 'requestheaderstext', 'postdata', 'postdataentries']);
-/** Text that names none of these is no message this filter reads (base64 has no dot). */
+/** Methods whose events this filter changes or records (event); the relay reads every message,
+ *  these name the ones that matter. */
 const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument'];
 /** The main frame's navigation events, as the client's own session reports them. */
 const NAV_START = new Set(['Page.frameStartedNavigating', 'Page.frameRequestedNavigation']);
@@ -687,14 +688,15 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
     else toClient(frame(TEXT, Buffer.from(r.reply), false));
   }), (opcode, raw) => inOrder(() => send(upstream, client, [raw])));
 
+  // Every Chromium message is read as JSON and judged on the parsed object (event, historyAnswer),
+  // text or binary frame alike: no decision rests on a search of the frame's bytes, so no JSON
+  // escape changes one. A message that comes back as it went on goes as Chromium framed it.
   const fromServer = reader(false, (kind, payload, single) => {
-    if (kind === TEXT && st.asked.size && payload.includes('"entries"')) historyAnswer(payload.toString('utf8'), st);
-    if (kind === TEXT && NEEDLES.some((n) => payload.includes(n))) {
-      const text = payload.toString('utf8');
-      const out = event(text, st.sessions, st);
-      if (out === null) return;
-      if (out !== text) return toClient(frame(TEXT, Buffer.from(out), false));
-    }
+    const text = payload.toString('utf8');
+    if (st.asked.size) historyAnswer(text, st);
+    const out = event(text, st.sessions, st);
+    if (out === null) return;
+    if (out !== text) return toClient(frame(TEXT, Buffer.from(out), false));
     toClient(single ? [single] : frame(kind, payload, false));
   }, (opcode, raw) => toClient([raw]));
 

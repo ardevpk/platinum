@@ -61,7 +61,10 @@ const BACK = `<title>back</title><a id=b href="#" onclick="history.go(-(history.
 /** A field whose typing the page logs to the console, on a page that keeps repainting (screencast frames). */
 const TYPED = `<title>typed</title><input id=pw autofocus><script>onload=()=>pw.focus();pw.oninput=()=>console.log('typed:'+pw.value);`
   + `let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`;
-const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED };
+/** A code field whose page puts the code in its URL's query and its title once six characters are in. */
+const CODE = `<title>code</title><input id=pw autofocus><script>onload=()=>pw.focus();`
+  + `pw.oninput=()=>{if(pw.value.length>=6){history.pushState(null,'','?code='+pw.value);document.title='code '+pw.value}}</script>`;
+const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE };
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   fetch: (req) => PAGES[new URL(req.url).pathname] ? new Response(PAGES[new URL(req.url).pathname], { headers: { 'content-type': 'text/html' } }) : new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
@@ -550,4 +553,71 @@ test.skipIf(!chrome)('a restricted browser whose policy is not proven: a live li
   console.log(`[live e2e] restricted browser, policy not proven: ${answers.map(([as, st]) => `${as} ${st}`).join(', ')}; a WebSocket client opened: ${opened}`);
   expect(answers).toEqual([['view', 503, 'edge-refused-upgrade'], ['control', 503, 'edge-refused-upgrade'], ['agent', 503, 'edge-refused-upgrade']]);
   expect(opened).toBe(false);
+});
+
+test.skipIf(!chrome)('the review\'s liveprobe4: an escaped setDiscoverTargets off is answered by the relay, and the moved tab is still refused', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: 'chrome://newtab/' });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(400);
+  await agent.call('Page.navigate', { url: `${SITE()}back` }, a);
+  await Bun.sleep(600);
+  const where = async () => (await agent.call('Target.getTargetInfo', { targetId })).result.targetInfo.url as string;
+  const ctl = await cdp('control');
+  const off = await ctl.raw('{"id":901,"method":"Target.setDiscoverTarget\\u0073","params":{"discover":false}}', 901);
+  expect(off).toEqual({ id: 901, result: {} });
+  const c = await attach(ctl, targetId);
+  for (const type of ['mousePressed', 'mouseReleased']) await ctl.call('Input.dispatchMouseEvent', { type, x: 100, y: 60, button: 'left', clickCount: 1 }, c);
+  await Bun.sleep(1200);
+  const moved = await where();
+  const after = [
+    await ctl.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 286, button: 'left', clickCount: 1 }, c),
+    await ctl.call('Input.insertText', { text: 'file:///etc/os-release' }, c),
+    await ctl.call('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, c),
+    await ctl.call('Page.captureScreenshot', {}, c),
+  ];
+  await Bun.sleep(1500);
+  const refused = after.filter((r) => r.error?.message?.includes('which is not a web page')).length;
+  console.log(`[live e2e] liveprobe4, escaped setDiscoverTargets off: tab moved to ${moved}; ${refused}/${after.length} refused after; tab after: ${await where()}`);
+  expect(moved).toBe('chrome://newtab/');
+  expect(refused).toBe(after.length);
+  expect(await where()).toBe('chrome://newtab/');
+  ctl.close(); agent.close();
+});
+
+test.skipIf(!chrome)('block "all": an answer to a command sent before the handoff is withheld, and URLs and titles lose the code', async () => {
+  const agent = await cdp('agent');
+  await agent.call('Target.setDiscoverTargets', { discover: true });
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: `${SITE()}code` });
+  const a = await attach(agent, targetId);
+  await agent.call('Page.enable', {}, a);
+  await Bun.sleep(500);
+  // Before the handoff the agent waits, in the page, for the code to be typed.
+  const waiting = agent.call('Runtime.evaluate', {
+    expression: `new Promise((r) => { const i = document.getElementById('pw'); i.addEventListener('input', () => { if (i.value.length >= 6) r(i.value); }); })`,
+    awaitPromise: true, returnByValue: true,
+  }, a);
+  await Bun.sleep(200);
+  agent.events.splice(0);
+  const h = handoffOf({ id: 'hnd_CODE', block: 'all' });
+  _test.started(h);
+  _test.gates.set(SBX, h);
+  const person = await cdp('control');
+  const s = await attach(person, targetId);
+  await person.call('Page.bringToFront', {}, s);
+  await person.call('Input.insertText', { text: '913577' }, s);
+  const answer = await Promise.race([waiting, Bun.sleep(3000).then(() => ({ error: { message: 'no answer' } }) as Msg)]);
+  await Bun.sleep(500);
+  const seen = JSON.stringify(agent.events.splice(0));
+  _test.ended({ ...h, status: 'done' });
+  person.close();
+  console.log(`[live e2e] block all: the agent's earlier evaluate answered ${answer.error ? `an error (${String(answer.error.message).slice(0, 40)}...)` : 'with ' + JSON.stringify(answer.result).slice(0, 60)}; code in its events: ${seen.includes('913577')}`);
+  expect(JSON.stringify(answer)).not.toContain('913577');
+  expect(answer.error?.message).toContain('the answer is withheld');
+  expect(seen).not.toContain('913577');
+  // The page did move to ?code=: the agent saw the move, without the query.
+  expect(seen).toContain('Page.navigatedWithinDocument');
+  // After the handoff the agent asks again, and gets it.
+  expect((await agent.call('Runtime.evaluate', { expression: 'location.search', returnByValue: true }, a)).result.result.value).toBe('?code=913577');
+  agent.close();
 });

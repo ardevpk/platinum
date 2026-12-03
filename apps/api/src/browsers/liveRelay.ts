@@ -27,6 +27,10 @@
 // the new tab page) is reported and re-judged whether or not the client asked for discovery. The
 // client sees discovery events only once it turns discovery on itself, as from Chromium.
 //
+// Every decision on a message, either way, is made on the object JSON.parse reads from it
+// (liveScope.ts parseMessage), never on its text: a JSON escape (\u0073 for s, \u002e for a dot)
+// spells the same method or key, and must never change what is decided.
+//
 // The lock holds only connections that come through a control plane. A host's edge serves its
 // :80 to any peer unless EDGE_PEER_GATE=enforce (apps/edge/src/peerGate.ts), and a preview
 // token for the CDP port sent straight to the host would skip this module.
@@ -47,7 +51,9 @@ import {
   activeHandoffs, endHandoff, expireHandoff, handoffKey, isLiveToken, onHandoffChange, readLiveToken, revocationKey,
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
-import { filter, gateCommand, gateEvent, POLICIES, screencastFrame, type FilterState, type LiveMode } from './liveScope';
+import {
+  filter, gateCommand, judgeEvent, parseMessage, POLICIES, screencastFrame, stripAnswer, type FilterState, type LiveMode,
+} from './liveScope';
 
 const POLL_MS = 1000;
 /** How long a live link waits for its own target discovery before it closes. */
@@ -72,8 +78,9 @@ type LiveState = {
   discoverId?: number;
   discoverTimer?: ReturnType<typeof setTimeout>;
 };
-/** Commands the relay sends on a connection itself: negative ids, whose answers it keeps. */
-type Own = { next: number; pending: Set<number> };
+/** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
+ *  on an agent's, the commands it sent during the current handoff (by session and id). */
+type Own = { next: number; pending: Set<number>; during?: { gate: string; keys: Set<string> } };
 type CdpTag = { live?: LiveState; agent?: true; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
 
@@ -252,12 +259,27 @@ function sendOwn(ws: Ws, own: Own, method: string, params: object, sessionId?: s
   forwardSandboxProxyMessage(ws, JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
   return id;
 }
-/** The answer to one of the relay's own commands, taken off the stream: its id, or null. */
-function ownAnswer(own: Own, m: string): number | null {
-  if (!own.pending.size || !m.startsWith('{"id":-')) return null;
-  const id = Number(/^\{"id":(-\d+)/.exec(m)?.[1]);
-  return own.pending.delete(id) ? id : null;
+/** The answer (parsed) to one of the relay's own commands, taken off the stream: its id, or null. */
+function ownAnswer(own: Own, m: any): number | null {
+  if (!own.pending.size || m === undefined || m.method !== undefined || !Number.isSafeInteger(m.id)) return null;
+  return own.pending.delete(m.id) ? m.id : null;
 }
+const answerKey = (m: any) => `${typeof m.sessionId === 'string' ? m.sessionId : ''} ${m.id}`;
+/** An agent command the gate let through during this handoff: its answer may come back. */
+function noteSent(own: Own, gateId: string, forwarded: string) {
+  const m = parseMessage(forwarded);
+  if (!m) return;
+  if (own.during?.gate !== gateId) own.during = { gate: gateId, keys: new Set() };
+  if (own.during.keys.size >= 4096) own.during.keys.delete(own.during.keys.values().next().value!);
+  own.during.keys.add(answerKey(m));
+}
+/** block "all": an answer to a command the agent sent before the handoff (a Runtime.evaluate
+ *  awaiting a promise, say) resolves with what the page holds now: it is withheld, with an error
+ *  the agent's client can retry on, so nothing waits for it forever. */
+const withheld = (m: any, gateId: string) => JSON.stringify({
+  id: m.id, error: { code: -32000, message: `the answer is withheld: a person has control of this browser (handoff ${gateId}); send the command again once it ends` },
+  ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
+});
 
 /** A live link's own discovery session: Target.setDiscoverTargets on its guest connection, once
  *  the edge leg is attached (it is, by the time a microtask runs). The client's messages wait for
@@ -289,14 +311,19 @@ function agentClient(ws: Ws, own: Own) {
     data: ws.data,
     send: (m: string | Uint8Array) => {
       if (typeof m !== 'string') return ws.send(m);
-      if (ownAnswer(own, m) !== null) return 1;
       const gate = activeGate(ws.data.sbxId);
+      if (!gate && !own.pending.size) return ws.send(m);
+      const o = parseMessage(m);
+      if (ownAnswer(own, o) !== null) return 1;
       if (!gate) return ws.send(m);
       if (gate.block === 'all') {
-        const frame = screencastFrame(m);
+        const frame = screencastFrame(o);
         if (frame) { sendOwn(ws, own, 'Page.screencastFrameAck', { sessionId: frame.frame }, frame.sessionId); return 1; }
+        if (o !== undefined && o.method === undefined && o.id !== undefined) {
+          return ws.send(own.during?.gate === gate.id && own.during.keys.has(answerKey(o)) ? stripAnswer(o) : withheld(o, gate.id));
+        }
       }
-      const out = gateEvent(m, gate.block);
+      const out = judgeEvent(o, m, gate.block);
       return out === null ? 1 : ws.send(out);
     },
     close: (code?: number, reason?: string) => ws.close(code, reason),
@@ -311,13 +338,14 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
     data: ws.data,
     send: (m: string | Uint8Array) => {
       if (typeof m !== 'string') return ws.send(m);
-      const mine = ownAnswer(own, m);
+      const o = parseMessage(m);
+      const mine = ownAnswer(own, o);
       if (mine !== null) {
-        if (mine === live.discoverId) discoveryAnswered(ws, live, m);
+        if (mine === live.discoverId) discoveryAnswered(ws, live, o);
         return 1;
       }
       // A discovery event updates what is known either way; the client sees it only if it asked.
-      const drop = m.includes('"Target.target') && discoveryEvent(live, m) === false;
+      const drop = discoveryEvent(live, o) === false;
       const out = filter.event(m, live.sessions, live.st);
       return drop || out === null ? 1 : ws.send(out);
     },
@@ -327,20 +355,16 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
 }
 
 /** The relay's own discovery is on (or failed, which closes the link): the held messages go. */
-function discoveryAnswered(ws: Ws, live: LiveState, m: string) {
+function discoveryAnswered(ws: Ws, live: LiveState, m: any) {
   clearTimeout(live.discoverTimer);
-  let ok = false;
-  try { ok = !JSON.parse(m).error; } catch { /* not JSON: refused */ }
-  if (!ok) { closeWs(ws, 1011, 'live link: the browser refused target discovery'); return; }
+  if (m.error !== undefined) { closeWs(ws, 1011, 'live link: the browser refused target discovery'); return; }
   live.ready = true;
   for (const h of live.held.splice(0)) cdpMessage(ws, h);
 }
 
 /** One discovery event: the target's state is recorded (the filter judges sessions by it), and
  *  the event goes on (true) only to a client that asked for discovery itself. */
-function discoveryEvent(live: LiveState, m: string): boolean | undefined {
-  let e: any;
-  try { e = JSON.parse(m); } catch { return undefined; }
+function discoveryEvent(live: LiveState, e: any): boolean | undefined {
   if (!DISCOVERY_EVENTS.has(e?.method)) return undefined;
   const t = e.params?.targetInfo as TargetInfo | undefined;
   if ((e.method === 'Target.targetCreated' || e.method === 'Target.targetInfoChanged') && t && typeof t.targetId === 'string') {
@@ -353,13 +377,12 @@ function discoveryEvent(live: LiveState, m: string): boolean | undefined {
   return live.clientDiscovers;
 }
 
-/** The client's own Target.setDiscoverTargets (browser level), answered here: the relay's
- *  discovery stays on whatever the client asks. Turning it on reports every known target as
- *  Chromium would (Target.targetCreated, then the answer). */
-function clientDiscovery(ws: Ws, live: LiveState, t: string): boolean {
-  if (!t.includes('"Target.setDiscoverTargets"')) return false;
-  let m: any;
-  try { m = JSON.parse(t); } catch { return false; }
+/** The client's own Target.setDiscoverTargets (browser level, parsed), answered here: the relay's
+ *  discovery stays on whatever the client asks, and the method is in neither scope, so no
+ *  spelling of it reaches Chromium. Turning it on reports every known target as Chromium would
+ *  (Target.targetCreated, then the answer). One with a session, or no integer id, is the scope's
+ *  to refuse. */
+function clientDiscovery(ws: Ws, live: LiveState, m: any): boolean {
   if (m?.method !== 'Target.setDiscoverTargets' || m.sessionId !== undefined || !Number.isSafeInteger(m.id)) return false;
   const on = m.params?.discover === true;
   if (on && !live.clientDiscovers) for (const info of live.infos.values()) send(ws, { method: 'Target.targetCreated', params: { targetInfo: info } });
@@ -382,10 +405,12 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   if (!tag) return false;
   if (tag.live) {
     const t = text(message);
+    // Decided on the parsed message, never on its text (parseMessage).
+    const m = parseMessage(t);
     // The page's own calls never reach Chromium: they need no discovery first.
-    if (platinumMethod(ws, tag.live, t)) return true;
+    if (platinumMethod(ws, tag.live, m)) return true;
     if (!tag.live.ready) { tag.live.held.push(t); return true; }
-    if (clientDiscovery(ws, tag.live, t)) return true;
+    if (clientDiscovery(ws, tag.live, m)) return true;
     const v = filter.command(t, tag.live.sessions, tag.live.st, POLICIES[tag.live.link.m as LiveMode]);
     if (v.forward !== undefined) forwardSandboxProxyMessage(ws, v.forward);
     else try { ws.send(v.reply!); } catch { /* closed */ }
@@ -395,7 +420,7 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   if (!gate) return false;
   const v = gateCommand(text(message), { id: gate.id, block: gate.block });
   if ('reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
-  else forwardSandboxProxyMessage(ws, v.forward);
+  else { noteSent(tag.own, gate.id, v.forward); forwardSandboxProxyMessage(ws, v.forward); }
   return true;
 }
 
@@ -404,10 +429,7 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
  *   Platinum.getLiveInfo      the link's mode and expiry, and the handoff, if any
  *   Platinum.completeHandoff  {result: "done"|"failed", note?}, on a handoff's link only
  */
-function platinumMethod(ws: Ws, live: LiveState, t: string): boolean {
-  if (!t.includes('"Platinum.')) return false;
-  let m: any;
-  try { m = JSON.parse(t); } catch { return false; }
+function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
   if (typeof m?.method !== 'string' || !m.method.startsWith('Platinum.')) return false;
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
   const reply = (body: object) => send(ws, { id, ...body });
