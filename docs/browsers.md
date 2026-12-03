@@ -448,6 +448,17 @@ Notes:
 - The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. As for sandboxes, it carries ports 80 and 443. Hosts in the residential proxy's default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
 - The proxy is set at create and cannot be changed. Create a new browser to use a different one.
 
+### One exit IP per profile
+
+With the managed proxy, browsers started from one [saved profile](#saved-profiles) share one residential exit IP. Sites then see the same machine arrive from the same address on every run.
+
+- The browsers keep that exit while the provider keeps it.
+- The provider can replace it, on average after days.
+- Two browsers from one profile running at once share the IP.
+- Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
+- A browser without a profile gets its own exit IP.
+- Your own proxy chooses its exit IP itself; this changes nothing for it.
+
 ## Security
 
 A CDP URL gives full control of the browser, including its cookies and signed-in sessions. Treat it like a password and keep it out of logs and source control.
