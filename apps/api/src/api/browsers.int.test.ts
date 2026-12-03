@@ -630,7 +630,7 @@ dbTest('a managed exit that reaches neither DNS-over-HTTPS resolver fails the cr
   dohAnswer = '{"ok":true,"status":0,"body":null}';
   try {
     const r = await call(orgA, 'POST', '/v1/browsers', { name: 'no-doh', proxy: { type: 'managed', country: 'us' } });
-    expect([r.status, r.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect([r.status, r.body.code]).toEqual([500, 'proxy_exit_unreachable']);
     expect(r.body.error).toContain('reaches neither DNS-over-HTTPS resolver');
     expect(guestCalls.filter((g) => isDoh(g.path)).length).toBe(6);
     expect(guestCalls.some((g) => g.op === 'doh-policy' || (g.op === 'write' && g.path?.endsWith('/flags')))).toBe(false);
@@ -653,7 +653,7 @@ dbTest('a managed proxy whose exit answers nothing fails the create with proxy_e
   dohAnswer = '{"ok":true,"status":0,"body":null}';
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit', proxy: { type: 'managed', country: 'us' } });
   dohAnswer = '{"ok":true,"status":200,"body":null}';
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('proxy_exit_unreachable');
   expect(r.body.error).toContain('residential exit carries no connection');
   expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, EXIT_CHECK_URL]);

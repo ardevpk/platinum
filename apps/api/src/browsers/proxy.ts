@@ -31,7 +31,7 @@
 // refuses the credentials fails the create with 400 proxy_auth_failed, one that
 // cannot be reached with 502 proxy_unreachable. A managed one whose lookup and
 // resolvers get no answer is asked once more through the same exit
-// (EXIT_CHECK_URL): no answer there either is a dead exit, 502
+// (EXIT_CHECK_URL): no answer there either is a dead exit, 500
 // proxy_exit_unreachable; so is an exit that reaches neither resolver. The browser
 // is cleaned up in every case.
 //
@@ -387,16 +387,18 @@ export async function applyProxy(
       }
     });
     answer = (await Promise.all([tries(GEO_LOOKUP_URL), dohSettled]))[0];
+    // 500, never 502: the edge in front of the API (Cloudflare) swaps a 502's body for its own
+    // page, and the client would lose the code and the reason.
     if (!answered(answer) && !dohOk) {
       const second = await run(EXIT_CHECK_URL);
       if (!answered(second)) {
         const why = second.ok ? '' : ` (${String(second.error ?? 'no answer').slice(0, 300)})`;
-        throw new BrowserError(502, 'proxy_exit_unreachable',
+        throw new BrowserError(500, 'proxy_exit_unreachable',
           `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. Create the browser again for a new exit`);
       }
     }
     if (!dohOk) {
-      throw new BrowserError(502, 'proxy_exit_unreachable',
+      throw new BrowserError(500, 'proxy_exit_unreachable',
         `proxy: the residential exit reaches neither DNS-over-HTTPS resolver (${DOH_PROBE_URLS.map((u) => new URL(u).host).join(', ')}), and the browser resolves names only through them. Create the browser again for a new exit`);
     }
   }

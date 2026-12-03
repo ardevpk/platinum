@@ -228,12 +228,12 @@ test('one DoH resolver blocked through the exit is not fatal: the other answers,
   }
 });
 
-test('an exit that reaches neither DoH resolver fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
+test('an exit that reaches neither DoH resolver fails with 500 proxy_exit_unreachable, before Chromium restarts', async () => {
   // The lookup answers (the exit carries traffic), and the exit check is not needed for that.
   answers({ lookup: () => say(LOOKUP), doh: () => say(NO_ANSWER) });
   let e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x) as BrowserError;
   expect(e).toBeInstanceOf(BrowserError);
-  expect([e.status, e.code]).toEqual([502, 'proxy_exit_unreachable']);
+  expect([e.status, e.code]).toEqual([500, 'proxy_exit_unreachable']);
   expect(e.message).toContain('reaches neither DNS-over-HTTPS resolver (chrome.cloudflare-dns.com, dns.google)');
   expect(DOH_PROBE_URLS.map(asked)).toEqual([3, 3]);
   expect(asked(EXIT_CHECK_URL)).toBe(0);
@@ -242,12 +242,12 @@ test('an exit that reaches neither DoH resolver fails with 502 proxy_exit_unreac
   // The lookup fails too and the exit check answers: the exit works, the resolvers do not.
   answers({ lookup: () => say(NO_ANSWER), doh: () => say(NO_ANSWER), check: say(OK_200) });
   e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x) as BrowserError;
-  expect([e.status, e.code]).toEqual([502, 'proxy_exit_unreachable']);
+  expect([e.status, e.code]).toEqual([500, 'proxy_exit_unreachable']);
   expect(e.message).toContain('reaches neither DNS-over-HTTPS resolver');
   expect(asked(EXIT_CHECK_URL)).toBe(1);
 });
 
-test('a managed exit that answers nothing fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
+test('a managed exit that answers nothing fails with 500 proxy_exit_unreachable, before Chromium restarts', async () => {
   const cases: [Answer, Answer, string][] = [
     [say(NO_ANSWER), say(NO_ANSWER), 'answered through it.'],
     [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), '(cannot connect (ENOTFOUND))'],
@@ -258,7 +258,7 @@ test('a managed exit that answers nothing fails with 502 proxy_exit_unreachable,
     const e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x);
     expect(e).toBeInstanceOf(BrowserError);
     const b = e as BrowserError;
-    expect([b.status, b.code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect([b.status, b.code]).toEqual([500, 'proxy_exit_unreachable']);
     expect(b.message).toContain('neither ipinfo.io nor www.cloudflare.com answered through it');
     expect(b.message).toContain(why);
     expect([asked(GEO_LOOKUP_URL), ...DOH_PROBE_URLS.map(asked), asked(EXIT_CHECK_URL)]).toEqual([3, 3, 3, 1]);

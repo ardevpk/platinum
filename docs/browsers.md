@@ -984,7 +984,7 @@ Errors use the standard `{ error, code }` shape.
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
 | `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
-| `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request, or reaches neither of the browser's DNS over HTTPS resolvers. The create leaves nothing behind. Create the browser again to get a new exit. |
+| `proxy_exit_unreachable` | 500 | The managed proxy's exit answers no request, or reaches neither of the browser's DNS over HTTPS resolvers. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
