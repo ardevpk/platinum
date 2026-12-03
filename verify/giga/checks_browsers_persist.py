@@ -1,5 +1,9 @@
 """Persist profiles and load-profile: a saved profile as a browser's identity that it keeps up to date.
 
+`browsers.profile_persist_contract` makes no browser: `persist` without `profile_id` is a 400 that says
+so, `persist` with an unknown profile a 404, load-profile into an unknown browser a 404 and without
+`profile_id` a 400, and browser reads carry `persist`, `profile_id` and `last_persist_error`.
+
 `browsers.profile_persist` makes a storage-state profile and a browser that persists into it. The
 browser is the profile's one writer: a second persist create is refused with profile_in_use naming
 it, and `persist` without `profile_id` is a 400. A page stores a cookie and localStorage in it
@@ -15,6 +19,39 @@ import os
 from checks_browsers import _create_running, browsers_on, failure_metric
 from checks_browsers_full_profile import ORIGIN, _drive
 from core import Fail, check
+
+
+@check("browsers.profile_persist_contract", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_profile_persist_contract(ctx):
+    """persist and load-profile refuse what they must before any browser is made or touched."""
+    with browsers_on(ctx, template=False), failure_metric(ctx):
+        _profile_persist_contract(ctx)
+
+
+def _profile_persist_contract(ctx):
+    tag = os.urandom(4).hex()
+    code, p, _ = ctx.req("POST", "/v1/browsers/profiles", {"name": f"giga-{tag}-contract"})
+    if code != 201:
+        raise Fail(f"create a profile -> {code}: {str(p)[:200]}")
+    try:
+        code, r, _ = ctx.req("POST", "/v1/browsers", {"persist": True}, retry_503=False)
+        if code != 400 or not isinstance(r, dict) or "persist: needs profile_id" not in str(r.get("error")):
+            raise Fail(f"persist without profile_id -> {code}: {str(r)[:160]}")
+        code, r, _ = ctx.req("POST", "/v1/browsers", {"persist": True, "profile_id": f"bpf_giga{tag}missing"}, retry_503=False)
+        if code != 404 or not isinstance(r, dict) or r.get("code") != "not_found":
+            raise Fail(f"persist with an unknown profile -> {code}: {str(r)[:160]}")
+        code, r, _ = ctx.req("POST", f"/v1/browsers/brw_giga{tag}missing/load-profile", {"profile_id": p["id"]}, retry_503=False)
+        if code != 404 or not isinstance(r, dict) or r.get("code") != "not_found":
+            raise Fail(f"load-profile into an unknown browser -> {code}: {str(r)[:160]}")
+        code, r, _ = ctx.req("POST", f"/v1/browsers/brw_giga{tag}missing/load-profile", {"profile": p["id"]}, retry_503=False)
+        if code != 400 or not isinstance(r, dict) or r.get("code") != "bad_request":
+            raise Fail(f"load-profile without profile_id -> {code}: {str(r)[:160]}")
+        code, page, _ = ctx.req("GET", "/v1/browsers?limit=5")
+        for row in (page or {}).get("rows", []) if code == 200 and isinstance(page, dict) else []:
+            if "persist" not in row or "profile_id" not in row or "last_persist_error" not in row:
+                raise Fail(f"a browser read lacks persist, profile_id or last_persist_error: {sorted(row)[:20]}")
+    finally:
+        ctx.req("DELETE", f"/v1/browsers/profiles/{p['id']}")
 
 
 @check("browsers.profile_persist", "browsers", kind="correctness", cost="heavy", serial=True)
