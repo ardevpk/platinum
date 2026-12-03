@@ -684,7 +684,7 @@ curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/lease" -H "Authoriz
 
 The SDKs call it `profiles.releaseLease` and `profiles.release_lease`, and the CLI `pt browser profile release`.
 
-A browser saves once per stop. A second `pause` or `delete` while a save runs waits for it, then stops the browser without saving again. A `pause` or `delete` gives the save 45 s, and the idle timeout and `max_duration_minutes` give it 240 s.
+A browser saves once per stop. A second `pause` or `delete` while a save runs waits for it, then stops the browser without saving again; if it is still running after 45 s, the stop goes on and `last_persist_error` says `save_in_progress`. A `pause` or `delete` gives the save 45 s, and the idle timeout and `max_duration_minutes` give it 240 s.
 
 The stop always happens. A save that fails or runs out of time leaves the profile as it was. Reads show why in `last_persist_error` (`code`, `message`, `at`), and `last_persist_at` is the last save that succeeded. A crash, a lost host, or a stop the browsers API did not make (through the sandbox API, or at a spending limit) saves nothing: the profile keeps its last good save.
 

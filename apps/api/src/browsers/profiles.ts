@@ -412,6 +412,8 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
 
 /** The running browser's cookies and localStorage into a state profile (or an empty full one). */
 async function captureState(row: Row, browserId: string, sid: string): Promise<ProfileView> {
+  // Into a sealed profile: the browser holds that profile's state from now on.
+  if (!row.exportable) await markSealed(browserId);
   let answer: ReturnType<typeof guestAnswer>;
   try {
     answer = guestAnswer(await execInvm(sid, captureCmd(PROFILE_DIR), GUEST_STEP_TIMEOUT_MS));
@@ -421,6 +423,8 @@ async function captureState(row: Row, browserId: string, sid: string): Promise<P
   }
   if (!answer.ok) throw new BrowserError(502, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
+  // Asked again: a sealed profile may have reached the browser while it was being read.
+  await refuseSealedInto(row, browserId);
   return store(row, state, json, browserId);
 }
 
@@ -747,6 +751,8 @@ async function saveFullProfile(auth: AuthCtx, row: Row, browserId: string, opts:
 
 /** `stopping`: the browser stops right after (persist.ts), so Chromium is let go but not waited for. */
 async function captureInto(row: Row, browserId: string, sid: string, opts: SaveOptions & { savedBy: string | null; stopping?: boolean }): Promise<ProfileView & { chromium_restarted: boolean }> {
+  // Into a sealed profile: the browser holds that profile's state from now on.
+  if (!row.exportable) await markSealed(browserId);
   const limits = archiveLimits();
   const out = `${STAGE_DIR}/save-${ulid()}.tar.zst`;
   let answer: ReturnType<typeof guestAnswer>;
@@ -774,6 +780,8 @@ async function captureInto(row: Row, browserId: string, sid: string, opts: SaveO
     }
     const size = Number(answer.bytes);
     if (!Number.isSafeInteger(size) || size <= 0) throw new BrowserError(502, 'browser_profile_save_failed', 'the browser did not say how large its profile archive is');
+    // Asked again: a sealed profile may have reached the browser while it was being copied.
+    await refuseSealedInto(row, browserId);
     let saved: Row;
     try { saved = await ingest(row, guestFile(sid, out, size), { source: 'capture', browserId, savedBy: opts.savedBy }); }
     catch (e) {

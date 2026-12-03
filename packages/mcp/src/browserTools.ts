@@ -636,7 +636,8 @@ export function registerBrowserTools(
         + 'verify signed agents recognise it as an automated agent. It says the browser is automated: leave it off unless the user asks.'),
       cdp_access: z.enum(['full', 'restricted']).optional().describe('restricted: every CDP client of the browser, these tools '
         + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
-      profile_id: profileId.optional().describe('A saved profile (bpf_…) to start from, signed in: its cookies and localStorage, or its whole profile directory.'),
+      profile_id: profileId.optional().describe('A saved profile (bpf_…) to start from, signed in: its cookies and localStorage, or its whole profile directory. '
+        + 'Sealed profiles are refused here: these tools read cookies over CDP.'),
       persist: z.boolean().optional().describe('With profile_id: every pause, delete, idle pause and maximum-run-time stop saves the browser into '
         + 'the profile first, so the next browser from it starts where this one left off. One browser per profile may persist at a time '
         + '(a second gets profile_in_use naming the first); omit it to only read the profile.'),
@@ -645,6 +646,11 @@ export function registerBrowserTools(
     annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, profile_id, persist }, extra) => {
     try {
+      // A sealed profile's state never reaches a client that reads cookies over CDP, as these tools do.
+      if (profile_id && (await client.browsers.profiles.get(profile_id)).exportable === false) {
+        return fail(new BrowserToolError(`Profile ${profile_id} is sealed (exportable: false): these browser tools read cookies over CDP, `
+          + 'so they do not start or load sealed profiles. Start the browser through the API or SDK, ideally with cdp_access "restricted".'));
+      }
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
@@ -800,8 +806,8 @@ export function registerBrowserTools(
     try {
       // A sealed profile's state never reaches a client that reads cookies over CDP, as these tools do.
       if ((await client.browsers.profiles.get(profile_id)).exportable === false) {
-        return fail(new BrowserToolError(`Profile ${profile_id} is sealed (exportable: false): browser_load_profile does not load sealed profiles. `
-          + 'Create the browser from it instead (browser_create with profile_id), or load it through the API.'));
+        return fail(new BrowserToolError(`Profile ${profile_id} is sealed (exportable: false): these browser tools read cookies over CDP, `
+          + 'so they do not start or load sealed profiles. Load it through the API or SDK instead.'));
       }
       const p = await client.browsers.loadProfile(browser_id, profile_id);
       // Chromium restarted: the pooled CDP link is dead; the next page tool reconnects.

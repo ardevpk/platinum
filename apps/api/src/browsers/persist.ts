@@ -46,7 +46,8 @@ export const REQUEST_SAVE_BUDGET_MS = 45_000;
 const CLAIM_STALE_MS = PERSIST_SAVE_BUDGET_MS + 60_000;
 /** Test seams: the budgets in force, and a wait for every save-then-stop a sweep started. */
 export const __persistTest = {
-  sweepBudgetMs: PERSIST_SAVE_BUDGET_MS, requestBudgetMs: REQUEST_SAVE_BUDGET_MS, heartbeatMs: 25_000,
+  // invmAgent.ts EXEC_HEARTBEAT_MS: an exec running this long refreshes last_activity_at itself.
+  sweepBudgetMs: PERSIST_SAVE_BUDGET_MS, requestBudgetMs: REQUEST_SAVE_BUDGET_MS, heartbeatMs: 30_000,
   settle: () => Promise.all([...running.values()].map((r) => r.done)),
 };
 
@@ -101,8 +102,11 @@ const noop = async () => {};
 export async function saveBeforeStop(b: Persisting, budgetMs = __persistTest.requestBudgetMs): Promise<() => Promise<void>> {
   if (!b.persist || !b.profileId || !b.sandboxId) return noop;
   const token = await claim(b.id, budgetMs).catch(() => null);
-  // Still held after the wait: stop without saving (the holder's save is cut short by the stop).
-  if (!token) return noop;
+  // Still held after the wait: stop without saving (the holder's save is cut short by the stop), and say so.
+  if (!token) {
+    await record(b, { code: 'save_in_progress', message: 'another save of this browser was still running; it stopped without saving again' });
+    return noop;
+  }
   const release = () => releaseClaim(b.id, token);
   const [live] = await db.select({ state: sandboxes.state }).from(browsers)
     .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
@@ -117,9 +121,12 @@ export async function saveBeforeStop(b: Persisting, budgetMs = __persistTest.req
   const first = await Promise.race([save.then(() => 'done' as const), late]);
   clearTimeout(timer);
   // Out of time: recorded now, and the browser stops. A save that still finishes records its own
-  // outcome over this one (its guest reads fail once the browser has stopped, so it rarely does).
+  // outcome over this one (its guest reads fail once the browser has stopped, so it rarely does). The
+  // claim is held until that save settles, not just until the stop: a resume and a second stop meanwhile
+  // wait for it, so two captures never run at once and an older one never lands after a newer one.
   if (first === 'late') {
     await record(b, { code: 'browser_profile_save_failed', message: `the save did not finish within ${Math.round(budgetMs / 1000)} s; the browser stopped without it` });
+    return async () => { void save.finally(release); };
   }
   return release;
 }
@@ -129,7 +136,10 @@ export async function saveBeforeStop(b: Persisting, budgetMs = __persistTest.req
 /** Save-then-stop runs a sweep started, by browser id: never two for one browser, at most
  *  SWEEP_CONCURRENCY at once in this process and PER_ORG of one organization, so one org's many
  *  stopping browsers never hold up another's. A sweep never waits on one; the next pass takes
- *  whatever did not fit. Each is bounded by PERSIST_SAVE_BUDGET_MS, then stops without the save. */
+ *  whatever did not fit. Each is bounded by PERSIST_SAVE_BUDGET_MS, then stops without the save.
+ *  The price of fairness: an org whose many persist browsers reach max_duration at once stops them
+ *  PER_ORG at a time, so the last can run a few minutes past its expiry (n / PER_ORG saves of a few
+ *  seconds each, at most PERSIST_SAVE_BUDGET_MS each). */
 const running = new Map<string, { orgId: string; done: Promise<void> }>();
 const SWEEP_CONCURRENCY = 16;
 const PER_ORG = 2;
@@ -152,7 +162,7 @@ const IDLE_BATCH = 100;
 /**
  * The idle timeout of persist browsers: the reconciler's predicate on exactly the sandboxes its own
  * sweep leaves out. Each is saved, then stopped only if it is still running on the start the sweep
- * saw, and nothing used it during the save (last_activity_at unchanged). A save over 25 s may
+ * saw, and nothing used it during the save (last_activity_at unchanged). A save of 30 s or more may
  * refresh last_activity_at itself, so after one only the start is checked. Region leader, from the
  * expiry sweep's pass. Returns the browsers it started on.
  */

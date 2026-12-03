@@ -58,13 +58,20 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
-  it('browser_create with profile_id and persist passes both through and says where the browser saves', async () => {
+  it('browser_create with profile_id and persist passes both through and says where the browser saves; a sealed profile is refused', async () => {
     const { m, c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/profiles/bpf_1', respond: () => ({ status: 200, json: { id: 'bpf_1', exportable: true } }) },
+      { method: 'GET', path: '/v1/browsers/profiles/bpf_sealed', respond: () => ({ status: 200, json: { id: 'bpf_sealed', exportable: false } }) },
       { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), profile_id: 'bpf_1', persist: true, cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
     ]);
     const r = await call('browser_create', { profile_id: 'bpf_1', persist: true });
     expect(r.isError).toBeFalsy();
-    expect(m.calls[0].body).toEqual({ idle_timeout_minutes: 15, profile_id: 'bpf_1', persist: true });
+    expect(m.calls.map((x: any) => `${x.method} ${x.path}`)).toEqual(['GET /v1/browsers/profiles/bpf_1', 'POST /v1/browsers']);
+    expect(m.calls[1].body).toEqual({ idle_timeout_minutes: 15, profile_id: 'bpf_1', persist: true });
+    const sealed = await call('browser_create', { profile_id: 'bpf_sealed' });
+    expect(sealed.isError).toBe(true);
+    expect(sealed.text).toContain('is sealed');
+    expect(m.calls.filter((x: any) => x.method === 'POST').length).toBe(1);
     expect(r.structuredContent).toMatchObject({ profile_id: 'bpf_1', persist: true });
     expect((await call('browser_create', { profile_id: '../x' })).isError).toBe(true);
     await c.close();

@@ -72,6 +72,9 @@ let captured: any = { cookies: [COOKIE('sid')], origins: [{ origin: 'https://app
 let captureFails: string | null = null;
 let captureDelayMs = 0;
 let captureBumpsActivity = false;
+// Runs inside a capture, before it answers; and the most captures that ran at once.
+let duringCapture: ((sandboxId: string) => Promise<void>) | null = null;
+let capturesNow = 0, capturesMax = 0;
 let captureArchive: Uint8Array = profileArchive();
 let loadAnswer: Record<string, unknown> = { ok: true, chromium_version: '155.0.8059.84' };
 const answer = (o: unknown, ok = true) => ({ ok: true, exit_code: ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
@@ -80,6 +83,8 @@ mock.module('../invmAgent', () => ({
   execInvm: async (sandboxId: string, cmd: string[]) => {
     if (cmd[0] === 'node' && cmd[3] === 'capture') {
       log.push(`capture ${sandboxId}`);
+      capturesMax = Math.max(capturesMax, ++capturesNow);
+      try { if (duringCapture) await duringCapture(sandboxId); } finally { capturesNow--; }
       // Someone uses the browser during the save (or, for a capture over 30 s, the exec's own heartbeat does).
       if (captureBumpsActivity) await pg`UPDATE sandboxes SET last_activity_at = now() WHERE id = ${sandboxId}`;
       if (captureDelayMs) await Bun.sleep(captureDelayMs);
@@ -168,6 +173,8 @@ beforeEach(() => {
   captured = { cookies: [COOKIE('sid')], origins: [{ origin: 'https://app.example', localStorage: [{ name: 'k', value: 'v' }] }] };
   captureBumpsActivity = false;
   refuseCreate = false;
+  duringCapture = null;
+  capturesNow = 0; capturesMax = 0;
   __persistTest.requestBudgetMs = 45_000;
   __persistTest.sweepBudgetMs = 240_000;
   __persistTest.heartbeatMs = 25_000;
@@ -637,4 +644,50 @@ dbTest('the owner takes a lease back; a refused create gives its lease back befo
   expect((await pg`SELECT id FROM browsers WHERE org_id = ${org} AND name = 'refused-create'`).length).toBe(0);
   await flushAudit();
   expect((await pg`SELECT status FROM audit_events WHERE action = 'browser.profile_lease_release' AND resource_id = ${pid}`).length).toBeGreaterThanOrEqual(1);
+});
+
+// ── the re-review's cases ───────────────────────────────────────────────────
+
+dbTest('a save that runs out of time keeps its claim until it settles: pause, resume, pause never runs two captures at once', async () => {
+  const pid = await newProfile(org, 'late-claim');
+  const b = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  __persistTest.requestBudgetMs = 300;
+  duringCapture = () => Bun.sleep(1_500);
+  log.length = 0;
+  const first = await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  expect(first.body).toMatchObject({ status: 'paused', last_persist_error: { code: 'browser_profile_save_failed' } });
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/resume`)).status).toBe(200);
+  // The first save still runs: the second pause waits for its claim instead of starting another capture.
+  const second = await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  expect(second.body.status).toBe('paused');
+  await Bun.sleep(1_600);
+  expect(capturesMax).toBe(1);
+  // Skipped because the claim was held past its wait: recorded as such.
+  expect(['save_in_progress', 'browser_profile_save_failed']).toContain(second.body.last_persist_error?.code);
+  expect((await browserRow(b.id)).persist_claim).toBeNull();
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+dbTest('a stop that finds the claim held past its wait stops without saving, and says save_in_progress', async () => {
+  const pid = await newProfile(org, 'held-claim');
+  const b = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  await pg`UPDATE browsers SET persist_claim = 'someone-else', persist_claim_at = now() WHERE id = ${b.id}`;
+  __persistTest.requestBudgetMs = 300;
+  log.length = 0;
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  expect(r.body).toMatchObject({ status: 'paused', last_persist_error: { code: 'save_in_progress' } });
+  expect(ops(b.sandbox_id)).toEqual(['pause']);
+  await pg`UPDATE browsers SET persist_claim = NULL, persist_claim_at = NULL WHERE id = ${b.id}`;
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+dbTest('the seal is asked again right before the store: a browser marked during its capture does not save into an exportable profile', async () => {
+  const open = await newProfile(org, 'recheck-open');
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  duringCapture = async () => { await pg`UPDATE browsers SET sealed_at = now() WHERE id = ${b.id}`; };
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/save-profile`, { profile_id: open });
+  expect([r.status, r.body.code]).toEqual([409, 'profile_sealed']);
+  expect(ops(b.sandbox_id)).toContain('capture');
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${open}`)).body).toMatchObject({ cookie_count: 0, saved_at: null });
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
 });
