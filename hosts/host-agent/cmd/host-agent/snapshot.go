@@ -1126,6 +1126,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 			return "", fmt.Errorf("symlink %s: %w", f, err)
 		}
 	}
+	// A template's wake-up list for CH to replay, or a request to record it
+	// (template_hot.go). Never fails the restore.
+	templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)
 
 	// Spawn CH with --restore. Bare flags only: memory/cpu/disk/net all come from the
 	// patched config.json that CH loads via source_url=file://...
