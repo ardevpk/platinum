@@ -350,7 +350,7 @@ type CreateInput = {
   /** Runs before the browser is handed out (a saved profile's load): once Chromium answers, or,
    *  marked `early`, at once on a restored create (it waits for Chromium itself).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
-  prepare?: ((sandboxId: string) => Promise<void>) & { early?: boolean };
+  prepare?: ((sandboxId: string, opts?: { chromiumUp?: boolean }) => Promise<void>) & { early?: boolean };
 };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
@@ -514,7 +514,8 @@ async function initialize(
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
     if (input.prepare) {
-      try { await input.prepare(sandboxId); }
+      // chromiumUp: off the restored path the wait above saw Chromium answer, so the step need not wait for it.
+      try { await input.prepare(sandboxId, { chromiumUp: !restored }); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
     }
     if (wbaToken) {

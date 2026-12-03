@@ -879,6 +879,8 @@ dbTest('save-profile captures a running browser; a create with the profile loads
     expect(slow.status).toBe(201);
     expect(probes).toBeGreaterThanOrEqual(1);
     expect(guestCalls.map((g) => g.op)).toEqual(['write', 'load']);
+    // Chromium already answered: the load waits for nothing and keeps the load's own time.
+    expect(guestCalls[1].argv![5]).toBe('0');
     await call(orgA, 'DELETE', `/v1/browsers/${slow.body.id}`);
   } finally { via = 'cold-boot'; cdpUp = true; listening = true; loadExit = undefined; loadAnswer = '{"ok":true,"cookies":0,"origins":0}'; }
 

@@ -255,7 +255,7 @@ export async function profileLoader(auth: AuthCtx, profileId: string): Promise<P
   const row = await load(auth, profileId);
   if (!row.stateEnc) return undefined;
   const json = openState(row);
-  const step = async (sandboxId: string) => {
+  const step = async (sandboxId: string, opts: { chromiumUp?: boolean } = {}) => {
     // The guest exec takes argv only, so the state goes in as a file the
     // script reads and deletes first; deleted here too if the script never ran.
     const path = `/tmp/pt-profile-${ulid()}.json`;
@@ -263,8 +263,10 @@ export async function profileLoader(auth: AuthCtx, profileId: string): Promise<P
     let exitCode: number | undefined;
     try {
       await writeFile(sandboxId, path, Buffer.from(json), 0o600, 30_000);
-      // The script waits for Chromium itself, as long as a create waits for it, then loads.
-      const r = await execInvm(sandboxId, loadCmd(path, CDP_READY_TIMEOUT_MS), CDP_READY_TIMEOUT_MS + GUEST_STEP_TIMEOUT_MS);
+      // Started early, the script waits for Chromium itself, as long as a create waits for it, then
+      // loads; started once Chromium answered, it waits for nothing and gets the load's own time.
+      const waitMs = opts.chromiumUp ? 0 : CDP_READY_TIMEOUT_MS;
+      const r = await execInvm(sandboxId, loadCmd(path, waitMs), waitMs + GUEST_STEP_TIMEOUT_MS);
       exitCode = r?.exit_code;
       answer = guestAnswer(r);
     } catch (e) {
@@ -282,4 +284,4 @@ export async function profileLoader(auth: AuthCtx, profileId: string): Promise<P
 
 /** A create's profile step (service.ts CreateInput.prepare). `early`: it may start before Chromium
  *  answers (its guest script waits for Chromium), so a restored create runs it at once. */
-export type ProfileStep = ((sandboxId: string) => Promise<void>) & { early?: boolean };
+export type ProfileStep = ((sandboxId: string, opts?: { chromiumUp?: boolean }) => Promise<void>) & { early?: boolean };
