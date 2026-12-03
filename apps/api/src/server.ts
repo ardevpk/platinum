@@ -89,6 +89,9 @@ import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, liveUpgrade, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
+import { runnerCachesRoute } from './api/runnerCaches';
+import { startCacheSweep as startRunnerCacheSweep } from './runners/apiCaches';
+import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { startBrowserOrphanReaper, startBrowserTemplateKeeper } from './browsers/service';
@@ -2247,6 +2250,8 @@ app.route('/v1/browsers', browserLiveRoute);
 // Runners: GitHub Actions jobs on sandboxes. runners.enabled off: every route
 // 404s. On: all but the label catalog answer 503 until the runner GitHub App
 // is configured.
+// Named runner caches (runners/apiCaches.ts): ahead of /v1/runners, whose routes need the GitHub App.
+app.route('/v1/runners/caches', runnerCachesRoute);
 app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
@@ -3605,6 +3610,11 @@ startAdminRollups(() => regionLeader.isLeader());
 // Browsers past their max_duration_minutes are paused, or deleted when they asked
 // (browsers/expiry.ts). Region leader: browsers and sandboxes are regional.
 startBrowserExpirySweep(() => regionLeader.isLeader());
+// Sandboxes past their ttl_seconds are deleted (sandboxTtl.ts), and the named
+// caches of runner VMs that are gone are promoted or discarded
+// (runners/apiCaches.ts). Region leader: sandboxes and runner tables are regional.
+startSandboxExpirySweep(() => regionLeader.isLeader());
+startRunnerCacheSweep(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the
