@@ -217,6 +217,17 @@ describe('prepare', () => {
     expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)[0]!.headers.authorization).toBe('Bearer pt_minted');
   });
 
+  test('OIDC: a minted key about to expire is renewed with the job token', async () => {
+    setup({ oidc: { token: 'jwt-abc', key: 'pt_minted', ttlMs: 60_000 } });
+    const { PLATINUM_API_KEY: _, ...noKey } = env();
+    const e = { ...noKey, CUSTOM_ENV_PLATINUM_ID_TOKEN: 'jwt-abc' };
+    await prepareStage(ctx(e));
+    expect(api.exchanges).toBe(1);
+    await runStage(ctx(e), script('s', 'true'), 'step_script');
+    expect(api.exchanges).toBe(2);
+    await cleanupStage(ctx(e));
+  });
+
   test('OIDC: a refused exchange falls back to the key, or fails without one', async () => {
     setup({ oidc: { token: 'other', key: 'pt_minted' } });
     await prepareStage(ctx(env({ CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt-abc' })));

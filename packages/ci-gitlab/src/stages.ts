@@ -113,6 +113,27 @@ function apiFor(ctx: Ctx, s: Settings, st: JobState): PlatinumApi {
   return st.api_url ? api.withBase(st.api_url) : api;
 }
 
+/**
+ * apiFor, but a minted key about to expire (a job longer than the trust's
+ * ttl_seconds) is first exchanged again with the job's token, which GitLab
+ * keeps valid for the whole job. A refused re-exchange keeps the old key:
+ * the call then fails on its own terms, with a clear 401.
+ */
+async function jobApi(ctx: Ctx, s: Settings, st: JobState): Promise<PlatinumApi> {
+  const exp = st.minted_key_expires_at ? Date.parse(st.minted_key_expires_at) : NaN;
+  if (st.minted_key && s.idToken && Number.isFinite(exp) && exp - Date.now() < 120_000) {
+    try {
+      const r = await baseApi(ctx, s).oidcExchange(s.idToken);
+      if (r?.api_key) {
+        st.minted_key = r.api_key;
+        st.minted_key_expires_at = r.expires_at ?? null;
+        updateState(s.stateDir, s.jobKey, { minted_key: st.minted_key, minted_key_expires_at: st.minted_key_expires_at });
+      }
+    } catch (e) { log(ctx, `warning: renewing the job's key failed: ${(e as Error).message}`); }
+  }
+  return apiFor(ctx, s, st);
+}
+
 async function authenticate(ctx: Ctx, s: Settings, deadline: number): Promise<{ token: string; minted: boolean; expiresAt: string | null }> {
   if (s.idToken) {
     try {
@@ -380,7 +401,7 @@ export async function runStage(ctx: Ctx, scriptPath: string, stage: string): Pro
   catch (e) { throw new SystemFailure(`cannot read GitLab's ${stage} script at ${scriptPath}: ${(e as Error).message}`); }
 
   let code: number;
-  try { code = await runInVm(ctx, apiFor(ctx, s, st), st.sandbox_id, script, stage); }
+  try { code = await runInVm(ctx, await jobApi(ctx, s, st), st.sandbox_id, script, stage); }
   catch (e) {
     if (stage !== 'after_script') updateState(s.stateDir, s.jobKey, { failed: true });
     throw e;
@@ -409,7 +430,7 @@ export async function cleanupStage(ctx: Ctx): Promise<number> {
   if (!st) return 0;
   try {
     if (!st.sandbox_id) return 0;
-    const api = apiFor(ctx, s, st);
+    const api = await jobApi(ctx, s, st);
     const deadline = Date.now() + 300_000;
     const success = shouldPromote(s, st);
     if (st.caches.length) {

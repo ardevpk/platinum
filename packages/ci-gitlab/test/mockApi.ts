@@ -31,7 +31,7 @@ export type MockOptions = {
   cutStreamAfterBytes?: number;
   /** Emit an `end` frame (the 30-minute cap) before the first exit. */
   endBeforeExit?: boolean;
-  oidc?: { token: string; key: string } | null;
+  oidc?: { token: string; key: string; ttlMs?: number } | null;
   apiKey?: string;
   finishStatus?: number;
   apiUrlInResponse?: string;
@@ -39,6 +39,7 @@ export type MockOptions = {
 
 export class MockApi {
   calls: Call[] = [];
+  exchanges = 0;
   files = new Map<string, Buffer>();
   procs = new Map<string, Proc>();
   sandboxes = new Map<string, { id: string; state: string; body: any; gets: number; deleted: boolean; finished?: boolean }>();
@@ -80,7 +81,8 @@ export class MockApi {
 
     if (req.method === 'POST' && p === '/v1/auth/oidc/exchange') {
       if (!this.opts.oidc || body?.token !== this.opts.oidc.token) return json({ error: 'no trust matches this token', code: 'oidc_no_trust' }, 403);
-      return json({ api_key: this.opts.oidc.key, expires_at: new Date(Date.now() + 3600e3).toISOString(), org_id: 'org_test', scopes: ['sandboxes:*'] });
+      this.exchanges++;
+      return json({ api_key: this.opts.oidc.key, expires_at: new Date(Date.now() + (this.opts.oidc.ttlMs ?? 3600e3)).toISOString(), org_id: 'org_test', scopes: ['sandboxes:*'] });
     }
     if (!this.authOk(req)) return json({ error: 'unauthorized' }, 401);
 
