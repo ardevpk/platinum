@@ -347,9 +347,10 @@ type CreateInput = {
   web_bot_auth?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
-  /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
+  /** Runs before the browser is handed out (a saved profile's load): once Chromium answers, or,
+   *  marked `early`, at once on a restored create (it waits for Chromium itself).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
-  prepare?: (sandboxId: string) => Promise<void>;
+  prepare?: ((sandboxId: string) => Promise<void>) & { early?: boolean };
 };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
@@ -491,12 +492,13 @@ async function initialize(
     // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
-    // A profile loads below on the restored path too: its script waits for Chromium inside the
-    // guest (profileGuest.ts connect), so writing the state and starting the script overlap
-    // Chromium's start instead of following it, and the create still answers only once loaded.
+    // A profile step marked early (the state loader: its script waits for Chromium inside the guest,
+    // profileGuest.ts connect) runs below on the restored path too, so writing the state and starting
+    // the script overlap Chromium's start; the create still answers only once loaded. Any other step
+    // still waits for Chromium first.
     const sid = sandboxId;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && !proxy && !restricted && await proxyListening(sid);
+      && (!input.prepare || input.prepare.early === true) && !proxy && !restricted && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
     } else {

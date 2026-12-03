@@ -33,7 +33,7 @@ import type { AuthCtx } from '../auth';
 import { browserProfiles } from './schema';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { BrowserError, getBrowser } from './service';
-import { PROFILE_DIR } from './image';
+import { CDP_READY_TIMEOUT_MS, PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
@@ -247,27 +247,39 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
 
 /**
  * For a create with a profile: checks the profile now (404 before any sandbox
- * exists) and returns the step that loads it into the new browser once
+ * exists) and returns the step that loads it into the new browser. The step is
+ * `early`: its script waits for Chromium in the guest, so it may start before
  * Chromium answers. A profile with nothing saved yet has no step.
  */
-export async function profileLoader(auth: AuthCtx, profileId: string): Promise<((sandboxId: string) => Promise<void>) | undefined> {
+export async function profileLoader(auth: AuthCtx, profileId: string): Promise<ProfileStep | undefined> {
   const row = await load(auth, profileId);
   if (!row.stateEnc) return undefined;
   const json = openState(row);
-  return async (sandboxId) => {
+  const step = async (sandboxId: string) => {
     // The guest exec takes argv only, so the state goes in as a file the
     // script reads and deletes first; deleted here too if the script never ran.
     const path = `/tmp/pt-profile-${ulid()}.json`;
     let answer: ReturnType<typeof guestAnswer>;
+    let exitCode: number | undefined;
     try {
       await writeFile(sandboxId, path, Buffer.from(json), 0o600, 30_000);
-      answer = guestAnswer(await execInvm(sandboxId, loadCmd(path), GUEST_STEP_TIMEOUT_MS));
+      // The script waits for Chromium itself, as long as a create waits for it, then loads.
+      const r = await execInvm(sandboxId, loadCmd(path, CDP_READY_TIMEOUT_MS), CDP_READY_TIMEOUT_MS + GUEST_STEP_TIMEOUT_MS);
+      exitCode = r?.exit_code;
+      answer = guestAnswer(r);
     } catch (e) {
       answer = { ok: false, error: (e as Error).message };
     }
     if (!answer.ok) {
       await deletePath(sandboxId, path).catch(() => {});
+      // Chromium never answered: the browser failed to start, not the profile to load.
+      if (exitCode === 3) throw new BrowserError(502, 'browser_init_failed', `browser failed to start: ${answer.error}`);
       throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
     }
   };
+  return Object.assign(step, { early: true as const });
 }
+
+/** A create's profile step (service.ts CreateInput.prepare). `early`: it may start before Chromium
+ *  answers (its guest script waits for Chromium), so a restored create runs it at once. */
+export type ProfileStep = ((sandboxId: string) => Promise<void>) & { early?: boolean };
