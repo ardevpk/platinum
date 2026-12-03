@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-isp-ip-per-profile",
   "pr": 3922,
-  "commit": "e6c682f299d59c62ce7b6cdcacc46b825e18d64a",
+  "commit": "1faa2446be336956e16df932172caa7a3e2dbaed",
   "claim": "Browsers with proxy {type: isp} and one profile leave from that profile's one static ISP IP; one org cannot rest a pool cheaply, purchases are budgeted and serialized, and ISP traffic is billed.",
   "metrics": [
     {
@@ -59,10 +59,10 @@
       "name": "ISP traffic price on top of egress, per GiB",
       "unit": "µ$",
       "before": 0,
-      "after": 8000000,
+      "after": 8600000,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && bun test src/residentialIsp.int.test.ts: 7 MiB through the ISP IP settle as one sandbox.isp_proxy event at 8000000 µ$/GiB beside sandbox.egress at 40000; before (the review's 2a78990a8) they were egress only. Reverting the isp_bytes counter fails that test"
+      "source": "cd apps/api && bun test src/residentialIsp.int.test.ts: 7 MiB through the ISP IP settle as one sandbox.isp_proxy event at 8600000 µ$/GiB ($8.60, above Bright Data's $8/GB = $8.59/GiB) beside sandbox.egress at 40000; before (the review's 2a78990a8) they were egress only. Reverting the isp_bytes counter fails that test"
     },
     {
       "name": "pool rows left resting after a never-granted claim was given back",
@@ -83,13 +83,13 @@
       "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'max_claims_per_org_country' ([metric] claim_cap); before = the limit check removed, 2a78990a8 had no limit"
     },
     {
-      "name": "IP-hours charged for a claim its owner released at once",
+      "name": "IP-hours charged for 5 browsers that each claimed and released one IP within an hour, 3 hours later",
       "unit": "IP-hours",
-      "before": 1,
-      "after": 336,
-      "n": 1,
+      "before": 1680,
+      "after": 3,
+      "n": 5,
       "where": "local",
-      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'owner ends' ([metric] owner_release_min_billing): 14 days (ISP_REUSE_COOLDOWN_DAYS) from the hour it began; an idle release stays 1"
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'create-use-delete' ([metric] create_use_delete_loop): the hour held and 2 completed hours of rest, each once; before = the 14-day minimum of 325501a86 (5 x 336 h, 4 overlapping charges)"
     },
     {
       "name": "purchases over 11 syncs when bought IPs list under another country or with none",
@@ -117,6 +117,15 @@
       "n": 1,
       "where": "local",
       "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'only resting': before = resting IPs counted as not free, as in 2a78990a8"
+    },
+    {
+      "name": "hours charged twice when an org released an IP and took it back",
+      "unit": "hours",
+      "before": 1,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'owner\\'s release charges each hour' ([metric] owner_release_rest): 1 held + 5 resting hours, then a reclaim in a later hour and one in the same hour; before = the reclaim's cursor at its own hour, as in 325501a86"
     }
   ],
   "tests": [
@@ -139,10 +148,10 @@
     {
       "id": "apps/api/src/ispPool.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum_isp bun test src/ispPool.int.test.ts, 20/20, 3 runs",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum_isp bun test src/ispPool.int.test.ts, 23/23, 3 runs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "each review fix reverted alone fails its own test: give-back restore, claim limit, owner minimum, resting-IP top-up, purchase budget, provider count, requested country, unmapped IPs kept, young IPs kept (sync test), advisory lock, no stamp on a create; at 79ad1dd2c the file does not load"
+      "without_change": "each review fix reverted alone fails its own test: give-back restore, claim limit, hourly rest (rest stop, reclaim cursor, 14-day minimum), resting-IP top-up, budget, provider count, requested country, young IPs, lock, browser_failed sweep, no stamp on a create; at 79ad1dd2c the file does not load"
     },
     {
       "id": "apps/api/src/browsers/isp.test.ts",
@@ -169,7 +178,7 @@
     {
       "id": "apps/api destructivePaths.guard, noDestructionWithoutProof (unit and int), audit-coverage, db/ownership, config.validate, config.policy, lint-migrations, browsers.int, egressMetering int, residential suites, sandboxes.reserved-metadata, copy-markers, admin.billing.int, openapi",
       "kind": "integration",
-      "command": "cd apps/api && bun test (those files, plus config.validate's ispMaxClaims case and lint-migrations, assert-journal-applied, request-meter-journal), all pass; db:gen reports no schema changes; bun scripts/emit-openapi.ts --check up to date",
+      "command": "cd apps/api && bun test (those files, plus config.validate's ispMaxClaims case, config.policy against the $8.60 docs and lint-migrations, assert-journal-applied, request-meter-journal), all pass; db:gen reports no schema changes; bun scripts/emit-openapi.ts --check up to date",
       "result": "pass",
       "fails_without_change": false
     }
@@ -177,9 +186,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "e6c682f299d59c62ce7b6cdcacc46b825e18d64a",
+      "commit": "1faa2446be336956e16df932172caa7a3e2dbaed",
       "result": "pass",
-      "detail": "tsc --noEmit -p apps/api clean; db:gen: no schema changes; emit-openapi --check up to date, sdk-ts/sdk-py regenerated; 749 of 750 apps/api unit files pass (vol/sweepIncremental.test.ts times out at 600 s on the unchanged #3915 base too); ISP, residential, egress, config and billing int files pass",
+      "detail": "tsc --noEmit -p apps/api clean; emit-openapi --check up to date, sdk-ts/sdk-py regenerated; 749 of 750 apps/api unit files pass (vol/sweepIncremental.test.ts times out at 600 s on the unchanged #3915 base too); ISP, residential, egress, config and billing int files pass",
       "source": "the commands in tests[] on this commit, Linux, bun 1.4.2 and 1.3.14, a private Postgres 18 at 127.0.0.1:55493 (database platinum_isp, migrated through the edited 0220)"
     }
   ],
