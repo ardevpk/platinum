@@ -1687,7 +1687,7 @@ export interface components {
             id: string;
             name: string | null;
             /**
-             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `failed` and `deleted` are ended: `end_reason` says how. A list shows only the others unless asked with `status`.
              * @enum {string}
              */
             status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
@@ -1702,12 +1702,22 @@ export interface components {
             last_error: string | null;
             /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
             proxy?: components["schemas"]["BrowserProxyView"] | null;
+            /** @description RFC 3339, milliseconds. A list is ordered by it, newest first, then by id. */
             created_at: string;
             updated_at: string;
             /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none. */
             metadata: {
                 [key: string]: string;
             };
+            /** @description The saved profile the browser started from; null without one, and for browsers made before it was recorded. */
+            profile_id: string | null;
+            /** @description When the browser ended; null while it lives, and for an end no path has recorded yet. An ended browser is kept 30 days after it ends, then a get is 404. */
+            ended_at: string | null;
+            /**
+             * @description How it ended, set when `status` is `failed` or `deleted`: `deleted` (DELETE /v1/browsers/{id}), `failed` (its create failed or was interrupted), `orphaned` (its sandbox was deleted outside the browsers API). Treat a value you do not know as opaque.
+             * @enum {string|null}
+             */
+            end_reason: "deleted" | "failed" | "orphaned" | null;
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -4488,6 +4498,12 @@ export interface operations {
                     [key: string]: string;
                 };
                 limit?: number;
+                cursor?: string;
+                status?: string;
+                profile_id?: string;
+                created_after?: string;
+                created_before?: string;
+                include?: "total";
                 offset?: number;
                 regions?: string;
             };
@@ -4505,8 +4521,12 @@ export interface operations {
                 content: {
                     "application/json": {
                         rows: components["schemas"]["Browser"][];
-                        total: number;
+                        /** @description Another page follows; fetch it with `cursor` set to `next_cursor`. */
                         has_more: boolean;
+                        /** @description Opaque. Pass it as `cursor`, with the same filters, for the next page; null on the last page. Valid for 3 days. */
+                        next_cursor: string | null;
+                        /** @description Every browser the filters match, across the pages. Present when the list shows only live browsers (the default), with `include=total`, and on the legacy `offset` path. */
+                        total?: number;
                         /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
                         regions?: {
                             /** @description The other regions asked, besides the one that served the request. */

@@ -152,7 +152,8 @@ export const COMPONENTS: Record<string, JSON> = {
       status: {
         type: 'string', enum: ['starting', 'running', 'unresponsive', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
         description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. '
-          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.',
+          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. '
+          + '`failed` and `deleted` are ended: `end_reason` says how. A list shows only the others unless asked with `status`.',
       },
       sandbox_id: { type: ['string', 'null'] },
       headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
@@ -164,11 +165,18 @@ export const COMPONENTS: Record<string, JSON> = {
         oneOf: [ref('BrowserProxyView'), { type: 'null' }],
         description: 'The proxy the browser runs behind, or null. Never carries its username or password.',
       },
-      created_at: { type: 'string' },
+      created_at: { type: 'string', description: 'RFC 3339, milliseconds. A list is ordered by it, newest first, then by id.' },
       updated_at: { type: 'string' },
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
+      profile_id: { type: ['string', 'null'], description: 'The saved profile the browser started from; null without one, and for browsers made before it was recorded.' },
+      ended_at: { type: ['string', 'null'], description: 'When the browser ended; null while it lives, and for an end no path has recorded yet. An ended browser is kept 30 days after it ends, then a get is 404.' },
+      end_reason: {
+        type: ['string', 'null'], enum: ['deleted', 'failed', 'orphaned', null],
+        description: 'How it ended, set when `status` is `failed` or `deleted`: `deleted` (DELETE /v1/browsers/{id}), `failed` (its create failed or '
+          + 'was interrupted), `orphaned` (its sandbox was deleted outside the browsers API). Treat a value you do not know as opaque.',
+      },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata', 'profile_id', 'ended_at', 'end_reason'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -1848,7 +1856,14 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '200': {
       type: 'object',
       properties: {
-        rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
+        rows: { type: 'array', items: ref('Browser') },
+        has_more: { type: 'boolean', description: 'Another page follows; fetch it with `cursor` set to `next_cursor`.' },
+        next_cursor: { type: ['string', 'null'], description: 'Opaque. Pass it as `cursor`, with the same filters, for the next page; null on the last page. Valid for 3 days.' },
+        total: {
+          type: 'integer',
+          description: 'Every browser the filters match, across the pages. Present when the list shows only live browsers (the default), '
+            + 'with `include=total`, and on the legacy `offset` path.',
+        },
         regions: {
           type: 'object',
           description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
@@ -1864,7 +1879,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
           required: ['asked', 'unavailable'],
         },
       },
-      required: ['rows', 'total', 'has_more'],
+      required: ['rows', 'has_more', 'next_cursor'],
     },
   },
   'GET /v1/browsers/{id}': { '200': ref('Browser') },
@@ -2393,7 +2408,17 @@ const putFileMode = q('mode', 'string', false, {
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/browsers': [
-    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('limit', 'integer', false, { minimum: 1, maximum: 100, description: 'Rows per page. Default 50; a larger value is served at 100.' }),
+    q('cursor', 'string', false, { description: 'The `next_cursor` of the previous page. Send the same filters with it; `limit` may change.' }),
+    q('status', 'string', false, {
+      description: 'Comma separated or repeated: `starting`, `running`, `pausing`, `paused`, `resuming`, `failed`, `deleted`, or the groups '
+        + '`active` (every live status, the default), `ended` (`failed` and `deleted`) and `all`.',
+    }),
+    q('profile_id', 'string', false, { description: 'Only browsers started from this saved profile.' }),
+    q('created_after', 'string', false, { format: 'date-time', description: 'RFC 3339; browsers created at or after it.' }),
+    q('created_before', 'string', false, { format: 'date-time', description: 'RFC 3339; browsers created before it.' }),
+    q('include', 'string', false, { enum: ['total'], description: '`total` counts every match for a list that reaches into ended browsers.' }),
+    q('offset', 'integer', false, { minimum: 0, deprecated: true, description: 'Legacy: rows to skip. Use `cursor`; the two together are a 400.' }),
     q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
   ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],

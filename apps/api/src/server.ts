@@ -89,7 +89,7 @@ import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
-import { startBrowserOrphanReaper } from './browsers/service';
+import { startBrowserOrphanReaper, startBrowserRetentionPurge } from './browsers/service';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -3531,6 +3531,7 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
+startBrowserRetentionPurge(() => regionLeader.isLeader());
 // Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.
