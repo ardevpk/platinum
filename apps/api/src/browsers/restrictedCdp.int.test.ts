@@ -33,12 +33,20 @@ mock.module('../compat/core/dispatch', () => ({
     if (method === 'POST' && path === '/') {
       creates.push(body);
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
-      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb,
-                 metadata = ${pg.json({ ...(service ?? {}), exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
+      // The port is exposed by the create only when it asked (body.expose), as the sandbox layer does.
+      const asked = Array.isArray(body.expose) && body.expose.some((x: any) => x.port === 3000);
+      await pg`UPDATE sandboxes SET exposed_ports = ${asked ? pg.json([3000]) : pg.json([])},
+                 metadata = ${pg.json({ ...(service ?? {}), ...(asked ? { exposures: { 3000: { public: false, has_token: true, generation: 0 } } } : {}) })}
                WHERE id = ${id}`;
-      return { status: 201, body: { id, state: 'running', via, exposed: [{ port: 3000, public: false }] } };
+      return { status: 201, body: { id, state: 'running', via, exposed: asked ? [{ port: 3000, public: false }] : [] } };
     }
-    if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
+    if (method === 'POST' && path.endsWith('/expose')) {
+      steps.push({ op: 'expose' });
+      await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([3000])},
+                 metadata = metadata || ${pg.json({ exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
+               WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: {} };
+    }
     if (method === 'DELETE' && !path.includes('/expose/')) {
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
@@ -131,7 +139,9 @@ dbTest('restricted: the filter goes in before Chromium is first asked, and is pr
   expect(r.body.cdp_access).toBe('restricted');
   expect(r.body.cdp_url).toMatch(/^wss?:\/\//);
   expect(creates[0].envVars[CDP_ACCESS_ENV]).toBe('restricted');
-  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'state-write', 'profile-load']);
+  // The CDP port is not exposed by the sandbox create; only once the filter is in and proven.
+  expect(creates[0].expose).toBeUndefined();
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'state-write', 'profile-load', 'expose']);
   const policy = steps.find((s) => s.op === 'policy')!;
   expect([policy.path, JSON.parse(policy.body!)]).toEqual([RESTRICTED_POLICY_FILE, restrictedPolicy(9222)]);
   const write = steps.find((s) => s.op === 'write')!;
@@ -149,7 +159,9 @@ dbTest('full access, the default: nothing is written, no env, and the answer say
     expect(r.status).toBe(201);
     expect(r.body.cdp_access).toBe('full');
     expect(creates[0].envVars[CDP_ACCESS_ENV]).toBeUndefined();
-    expect(steps.some((s) => ['write', 'move', 'proof'].includes(s.op))).toBe(false);
+    // Full access keeps its fast path: the sandbox create exposes the port itself.
+    expect(creates[0].expose).toEqual([{ port: 3000, public: false }]);
+    expect(steps.some((s) => ['write', 'move', 'proof', 'expose'].includes(s.op))).toBe(false);
   }
   expect((await call('POST', '/v1/browsers', { cdp_access: 'open' })).status).toBe(400);
 });
@@ -166,6 +178,8 @@ dbTest('restricted: a proof that gets the cookies, or a write that fails, fails 
     expect(row.failed_at).not.toBeNull();
     expect(row.state).toBe('deleted');
     expect(steps.some((s) => s.op === 'profile-load')).toBe(false);
+    // Never exposed: no URL could ever reach it.
+    expect(steps.some((s) => s.op === 'expose')).toBe(false);
   }
 });
 
@@ -177,7 +191,7 @@ dbTest('restricted: a guest restored without the create\'s env ends with the pol
   proofExits = [4, 0];
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
   expect(r.status).toBe(201);
-  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'restart', 'proof']);
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'restart', 'proof', 'expose']);
 });
 
 dbTest('restricted: a policy still not in force after the restart fails the create, never hands it out filter-only', async () => {
@@ -189,6 +203,7 @@ dbTest('restricted: a policy still not in force after the restart fails the crea
   expect(r.body.code).toBe('browser_cdp_restrict_failed');
   expect(steps.filter((s) => s.op === 'restart')).toHaveLength(1);
   expect(steps.filter((s) => s.op === 'proof')).toHaveLength(2);
+  expect(steps.some((s) => s.op === 'expose')).toBe(false);
   const [row] = await pg`SELECT b.failed_at, s.state FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
                          WHERE b.org_id = ${org} ORDER BY b.created_at DESC LIMIT 1`;
   expect([row.failed_at !== null, row.state]).toEqual([true, 'deleted']);
