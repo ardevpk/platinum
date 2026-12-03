@@ -4,15 +4,23 @@
 
 import { afterEach, expect, test } from 'bun:test';
 import { createServer, connect, type Socket } from 'node:net';
+import { hostname, networkInterfaces } from 'node:os';
 
 type Verdict = { forward?: string; reply?: string };
-type Sessions = Map<string, { type?: string; url?: string }>;
+type Target = { targetId?: string; type?: string; url?: string };
+type Sessions = Map<string, Target>;
+type State = { sessions: Sessions; targets: Map<string, Target>; history: Map<string, Map<number, string>>; asked: Map<string, number>; paused: Map<string, string> };
+type Watch = (port: number, onReady: () => void, onLost: (why: string) => void) => { targets: Map<string, Target>; close(): void };
 const filter = require('./cdp-filter.cjs') as {
-  command(text: string, sessions: Sessions): Verdict;
-  event(text: string, sessions: Sessions): string | null;
-  relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void): void;
+  command(text: string, sessions: Sessions, st?: State): Verdict;
+  event(text: string, sessions: Sessions, st?: State): string | null;
+  historyAnswer(text: string, st: State): void;
+  newState(sessions?: Sessions): State;
+  relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void, opts?: { watch?: Watch }): void;
+  webUrl(u: unknown): boolean;
   METHODS: Set<string>;
   MAX_CLIENT_MESSAGE: number;
+  DOWNLOAD_DIR: string;
 };
 
 // Sessions on web pages, as their attach announced them.
@@ -70,25 +78,29 @@ test('every method that exports credentials is answered with a CDP error and nev
 });
 
 test('what Playwright, Puppeteer, the live view and CAPTCHA tooling send is forwarded unchanged', () => {
+  // The history step names an entry the session was shown, as goBack does after getNavigationHistory.
+  const st = filter.newState(web);
+  st.history.set('S', new Map([[3, 'https://example.com/before']]));
   for (const method of [...CLIENT_METHODS, ...LIVE_VIEW]) {
     const params = method === 'Page.navigate' ? { url: 'https://example.com/' }
       : method === 'Target.attachToTarget' ? { targetId: 'T', flatten: true }
       : method === 'Target.setAutoAttach' ? { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }
+      : method === 'Page.navigateToHistoryEntry' ? { entryId: 3 }
       : method === 'DOM.getDocument' ? { depth: -1, pierce: true } : {};
     const m = { id: 1, method, params, sessionId: 'S' };
-    expect(cmd(m)).toEqual({ forward: JSON.stringify(m) });
+    expect(filter.command(JSON.stringify(m), web, st)).toEqual({ forward: JSON.stringify(m) });
   }
 });
 
 test('navigation goes to the web, data: or a blank page only', () => {
-  for (const url of ['https://a.example/x', 'http://127.0.0.1:8080/', 'HTTPS://A.EXAMPLE', 'data:text/html,<p>x', 'about:blank', 'about:blank#top']) {
+  for (const url of ['https://a.example/x', 'http://93.184.215.14:8080/', 'HTTPS://A.EXAMPLE', 'data:text/html,<p>x', 'about:blank', 'about:blank#top', 'http://[2606:4700::1]/']) {
     expect(cmd({ id: 1, method: 'Page.navigate', params: { url } }).forward).toBeDefined();
     expect(cmd({ id: 1, method: 'Target.createTarget', params: { url } }).forward).toBeDefined();
   }
   expect(cmd({ id: 1, method: 'Target.createTarget', params: {} }).forward).toBeDefined();
   for (const url of ['file:///var/lib/platinum-browser/profile/Default/Cookies', ' file:///etc/passwd', 'FILE:///etc/passwd',
     'chrome://settings', 'about:settings', 'about:version', 'devtools://devtools/bundled/inspector.html', 'view-source:https://a.example',
-    'chrome-extension://x/y', 'javascript:alert(1)', 'blob:https://a.example/1', 'filesystem:https://a.example/x', 7, null]) {
+    'chrome-extension://x/y', 'javascript:alert(1)', 'blob:https://a.example/1', 'filesystem:https://a.example/x', 7, null, 'http://127.0.0.1:8080/', 'https://']) {
     for (const method of ['Page.navigate', 'Target.createTarget']) {
       const r = refusal(cmd({ id: 2, method, params: { url } }));
       expect(r.error.code).toBe(-32602);
@@ -133,7 +145,10 @@ test('a session on one of Chromium\'s own pages takes no command but its release
   for (const [sid, type, url] of [['ntp', 'page', 'chrome://newtab/'], ['popup', 'browser_ui', 'chrome://omnibox-popup.top-chrome/'],
     ['ext', 'service_worker', 'chrome-extension://abc/background.js'], ['dt', 'page', 'devtools://devtools/bundled/inspector.html'],
     ['untrusted', 'iframe', 'chrome-untrusted://new-tab-page/one-google-bar'], ['file', 'page', 'file:///etc/passwd'],
-    ['wv', 'webview', 'https://a.example/'], ['blobui', 'worker', 'blob:chrome://newtab/1']] as const) {
+    ['wv', 'webview', 'https://a.example/'], ['blobui', 'worker', 'blob:chrome://newtab/1'],
+    // The guest itself: Chromium's DevTools origin, loopback, a private network.
+    ['devtools-origin', 'page', 'http://127.0.0.1:9222/json/version'], ['loop', 'iframe', 'http://127.0.0.1:8080/x'],
+    ['lan', 'page', 'http://10.0.0.5/'], ['blobloop', 'worker', 'blob:http://localhost:9222/1']] as const) {
     attach(sid, type, url);
     for (const method of ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Page.navigate', 'Page.reload', 'Input.dispatchMouseEvent', 'DOM.getDocument', 'Page.addScriptToEvaluateOnNewDocument']) {
       const r = refusal(cmd({ id: 1, method, params: { url: 'https://a.example/' }, sessionId: sid }, sessions));
@@ -142,7 +157,7 @@ test('a session on one of Chromium\'s own pages takes no command but its release
     expect(cmd({ id: 2, method: 'Runtime.runIfWaitingForDebugger', sessionId: sid }, sessions).forward).toBeDefined();
   }
   for (const [sid, type, url] of [['page', 'page', 'https://a.example/'], ['blank', 'page', 'about:blank'], ['new', 'page', ''],
-    ['frame', 'iframe', 'http://127.0.0.1:8080/x'], ['data', 'page', 'data:text/html,x'], ['w', 'worker', 'blob:https://a.example/1'],
+    ['frame', 'iframe', 'http://93.184.215.14:8080/x'], ['data', 'page', 'data:text/html,x'], ['w', 'worker', 'blob:https://a.example/1'],
     ['sw', 'service_worker', 'https://a.example/sw.js'], ['br', 'browser', ''], ['srcdoc', 'iframe', 'about:srcdoc']] as const) {
     attach(sid, type, url);
     expect(cmd({ id: 3, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: sid }, sessions).forward).toBeDefined();
@@ -152,6 +167,104 @@ test('a session on one of Chromium\'s own pages takes no command but its release
   expect(refusal(cmd({ id: 4, method: 'Runtime.evaluate', sessionId: 5 }, sessions)).error.code).toBe(-32001);
   ev({ method: 'Target.detachedFromTarget', params: { sessionId: 'page' } }, sessions);
   expect(refusal(cmd({ id: 5, method: 'Runtime.evaluate', sessionId: 'page' }, sessions)).error.code).toBe(-32001);
+});
+
+// ── review fixes (#3914): the guest as a destination, targets as they are now, history,
+// rewritten requests, downloads ──────────────────────────────────────────────
+
+// The guest itself, in the spellings Chromium accepts: loopback in its IPv4 forms, IPv6 and
+// IPv4-mapped IPv6, localhost and its subdomains, private and link-local networks (the cloud
+// metadata address), the guest's own name and addresses, and the DevTools port on any host.
+const guestAddress = Object.values(networkInterfaces()).flat().find((a) => a && !a.internal && a.family === 'IPv4')?.address;
+const TO_THE_GUEST = ['http://127.0.0.1:9222/json/version', 'http://127.1:9222/json/new', 'http://2130706433/', 'http://0x7f000001/',
+  'http://0177.0.0.1/', 'http://%31%32%37.0.0.1/', 'http://127.0.0.1./', 'http://127.255.255.254/', 'http://[::1]:9222/',
+  'http://[::ffff:127.0.0.1]:9222/', 'http://[::ffff:7f00:1]/', 'http://[::]/', 'http://localhost:3000/', 'http://LOCALHOST./',
+  'http://a.localhost:9222/', 'http://0.0.0.0:9222/', 'http://0/', 'http://10.1.2.3/', 'http://172.16.0.1/', 'http://192.168.1.1/',
+  'http://169.254.169.254/latest/meta-data/', 'http://100.64.0.1/', 'http://[fe80::1]/', 'http://[fd00::1]/', 'http://[2002:7f00:1::]/',
+  'https://example.com:9222/', 'http://93.184.215.14:9222/', `http://${hostname()}/`, ...(guestAddress ? [`http://${guestAddress}:8080/`] : [])];
+
+test('navigation, a new tab or a rewritten request never goes to the guest or the DevTools port', () => {
+  for (const url of TO_THE_GUEST) {
+    for (const [method, params] of [['Page.navigate', { url }], ['Target.createTarget', { url }], ['Fetch.continueRequest', { requestId: 'r', url }]] as const) {
+      const r = refusal(cmd({ id: 9, method, params, sessionId: 'S' }));
+      expect([url, method, r?.error?.code]).toEqual([url, method, -32602]);
+    }
+  }
+  for (const url of ['https://example.com/', 'http://93.184.215.14:8080/', 'https://[2606:4700::1111]/', 'https://a.example:9223/']) {
+    expect([url, cmd({ id: 9, method: 'Page.navigate', params: { url }, sessionId: 'S' }).forward !== undefined]).toEqual([url, true]);
+  }
+});
+
+test('a session is judged by its target as it is now: one that moved to file:// or the DevTools origin takes nothing', () => {
+  const st = filter.newState(new Map());
+  ev({ method: 'Target.attachedToTarget', params: { sessionId: 'A', targetInfo: { targetId: 'T1', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } }, st.sessions);
+  const evaluate = () => filter.command(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'A' }), st.sessions, st);
+  expect(evaluate().forward).toBeDefined();
+  // The connection's own discovery session (watchTargets) sees the page send itself elsewhere.
+  for (const url of ['http://127.0.0.1:9222/json/version', 'file:///tmp/x.html', 'chrome://version/', 'http://localhost:9222/']) {
+    st.targets.set('T1', { type: 'page', url });
+    expect(refusal(evaluate())?.error.message).toContain(`refused on ${url}, which is not a web page`);
+    expect(filter.command(JSON.stringify({ id: 2, method: 'Runtime.runIfWaitingForDebugger', sessionId: 'A' }), st.sessions, st).forward).toBeDefined();
+  }
+  st.targets.set('T1', { type: 'page', url: 'https://b.example/' });
+  expect(evaluate().forward).toBeDefined();
+  // The same when the client discovers targets itself and Chromium tells this connection.
+  ev({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T1', type: 'page', url: 'file:///etc/passwd' } } }, st.sessions);
+  expect(refusal(evaluate())?.error.code).toBe(-32601);
+});
+
+test('a history step must name an entry this session was shown, on a page it may load', () => {
+  const st = filter.newState(new Map([['S', { targetId: 'T', type: 'page', url: 'https://a.example/' }], ['O', { targetId: 'U', type: 'page', url: 'https://b.example/' }]]));
+  const step = (entryId: number, sessionId = 'S') => filter.command(JSON.stringify({ id: 5, method: 'Page.navigateToHistoryEntry', params: { entryId }, sessionId }), st.sessions, st);
+  // Never shown: refused, whatever it is.
+  expect(refusal(step(1))?.error.code).toBe(-32602);
+  // The client asks for the history; Chromium's answer names the entries.
+  expect(filter.command(JSON.stringify({ id: 40, method: 'Page.getNavigationHistory', sessionId: 'S' }), st.sessions, st).forward).toBeDefined();
+  // An answer to something else, or for another session, records nothing.
+  filter.historyAnswer(JSON.stringify({ id: 40, sessionId: 'O', result: { currentIndex: 0, entries: [{ id: 9, url: 'https://x.example/' }] } }), st);
+  filter.historyAnswer(JSON.stringify({ id: 41, sessionId: 'S', result: { currentIndex: 0, entries: [{ id: 9, url: 'https://x.example/' }] } }), st);
+  expect(refusal(step(9))?.error.code).toBe(-32602);
+  filter.historyAnswer(JSON.stringify({ id: 40, sessionId: 'S', result: { currentIndex: 2, entries: [
+    { id: 1, url: 'file:///var/lib/platinum-browser/downloads/x.html' }, { id: 2, url: 'http://127.0.0.1:9222/json/version' },
+    { id: 3, url: 'https://a.example/landing' }, { id: 4, url: 'about:blank' }, { id: 5, url: 'chrome://settings/' }] } }), st);
+  for (const id of [1, 2, 5]) expect(refusal(step(id))?.error.code).toBe(-32602);
+  for (const id of [3, 4]) expect(step(id).forward).toBeDefined();
+  // Another session's history does not count for this one.
+  expect(refusal(step(3, 'O'))?.error.code).toBe(-32602);
+});
+
+test('Fetch.continueRequest cannot send a paused request to the guest, nor turn one bound there into another', () => {
+  const st = filter.newState(web);
+  const pause = (requestId: string, url: string) => filter.event(JSON.stringify({ method: 'Fetch.requestPaused', sessionId: 'S',
+    params: { requestId, request: { url, method: 'GET', headers: {} }, frameId: 'F', resourceType: 'Image' } }), st.sessions, st);
+  const go = (params: object) => filter.command(JSON.stringify({ id: 6, method: 'Fetch.continueRequest', params, sessionId: 'S' }), st.sessions, st);
+  pause('loop', 'http://127.0.0.1:9222/json/new?file:///etc/passwd');
+  for (const p of [{ method: 'PUT' }, { postData: 'eA==' }, { headers: [{ name: 'X', value: '1' }] }, { url: 'http://127.0.0.1:9222/json/new?about:blank' }]) {
+    expect(refusal(go({ requestId: 'loop', ...p }))?.error.code).toBe(-32602);
+  }
+  // A plain continue changes nothing the page did not ask for.
+  expect(go({ requestId: 'loop' }).forward).toBeDefined();
+  // A request to the web may be rewritten (Playwright's route.continue with overrides), but not into the guest.
+  pause('web', 'https://a.example/api');
+  expect(go({ requestId: 'web', method: 'POST', postData: 'eA==', headers: [{ name: 'X', value: '1' }] }).forward).toBeDefined();
+  pause('web2', 'https://a.example/api');
+  expect(refusal(go({ requestId: 'web2', url: 'http://[::1]:9222/json/new', method: 'PUT' }))?.error.code).toBe(-32602);
+  // A request this connection never saw paused may not be changed.
+  expect(refusal(go({ requestId: 'unseen', method: 'PUT' }))?.error.code).toBe(-32602);
+});
+
+test('downloads land in one directory, whatever path the client names', () => {
+  for (const downloadPath of ['/var/lib/platinum-browser/profile/Default', '/tmp/playwright-artifacts-x', '../../etc']) {
+    for (const behavior of ['allow', 'allowAndName']) {
+      const v = cmd({ id: 7, method: 'Browser.setDownloadBehavior', params: { behavior, downloadPath, eventsEnabled: true } });
+      expect(JSON.parse(v.forward!)).toEqual({ id: 7, method: 'Browser.setDownloadBehavior', params: { behavior, downloadPath: filter.DOWNLOAD_DIR, eventsEnabled: true } });
+    }
+    const deny = cmd({ id: 8, method: 'Browser.setDownloadBehavior', params: { behavior: 'deny', downloadPath } });
+    expect(JSON.parse(deny.forward!).params).toEqual({ behavior: 'deny' });
+  }
+  expect(filter.DOWNLOAD_DIR.startsWith('/var/lib/platinum-browser/profile')).toBe(false);
+  // Page.setDownloadBehavior, the old per-page form, stays refused.
+  expect(refusal(cmd({ id: 9, method: 'Page.setDownloadBehavior', params: { behavior: 'allow', downloadPath: '/x' }, sessionId: 'S' }))?.error.code).toBe(-32601);
 });
 
 test('malformed messages are answered, never forwarded', () => {
@@ -276,16 +389,28 @@ const sink = (s: Socket) => { const got: Buffer[] = []; s.on('data', (d) => got.
 const until = async (f: () => boolean, ms = 3000) => { for (const end = Date.now() + ms; !f() && Date.now() < end;) await Bun.sleep(5); return f(); };
 const ANSWER = 'HTTP/1.1 101 WebSocket Protocol Handshake\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n';
 
+/** A stand-in for the connection's discovery session (watchTargets): ready at once unless told
+ *  otherwise, its target map open to the test, and a way to end it. */
+function fakeWatch(readyNow = true) {
+  const w = { targets: new Map<string, Target>(), ready: () => {}, lose: (_why: string) => {}, closed: false };
+  const watch: Watch = (_port, onReady, onLost) => {
+    w.ready = onReady; w.lose = onLost;
+    if (readyNow) queueMicrotask(onReady);
+    return { targets: w.targets, close: () => { w.closed = true; } };
+  };
+  return { w, watch };
+}
+
 /** A client, the proxy's two ends with the relay between them, and a fake Chromium. */
-async function rig(head: Buffer = Buffer.alloc(0), answer = ANSWER) {
+async function rig(head: Buffer = Buffer.alloc(0), answer = ANSWER, fake = fakeWatch()) {
   const [client, proxyClient] = await pair();
   const [proxyUp, chromium] = await pair();
   const logs: string[] = [];
-  filter.relay(proxyClient, proxyUp, head, (...a) => logs.push(a.join(' ')));
+  filter.relay(proxyClient, proxyUp, head, (...a) => logs.push(a.join(' ')), { watch: fake.watch });
   const atClient = sink(client), atChromium = sink(chromium);
   chromium.write(answer);
   await until(() => atClient.all().length >= answer.length);
-  return { client, chromium, atClient, atChromium, logs, framesAtClient: () => readFrames(atClient.all().subarray(answer.length)), framesAtChromium: () => readFrames(atChromium.all()) };
+  return { client, chromium, atClient, atChromium, logs, watch: fake.w, framesAtClient: () => readFrames(atClient.all().subarray(answer.length)), framesAtChromium: () => readFrames(atChromium.all()) };
 }
 
 test('relay: an allowed command reaches Chromium masked, a refused one is answered to the client only', async () => {
@@ -393,9 +518,62 @@ for (const [name, bytes, chromiumSide] of [
 test('relay: a handshake answer that agrees to an extension closes both sockets', async () => {
   const [client, proxyClient] = await pair();
   const [proxyUp, chromium] = await pair();
-  filter.relay(proxyClient, proxyUp, Buffer.alloc(0));
+  filter.relay(proxyClient, proxyUp, Buffer.alloc(0), () => {}, { watch: fakeWatch().watch });
   const atClient = sink(client), atChromium = sink(chromium);
   chromium.write(ANSWER.replace('\r\n\r\n', '\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n'));
   expect(await Promise.race([Promise.all([atClient.closed, atChromium.closed]).then(() => true), Bun.sleep(3000).then(() => false)])).toBe(true);
   expect(atClient.all().length).toBe(0);
+});
+
+test('relay: no client message goes on before the target watch knows every target, and they go in order', async () => {
+  const fake = fakeWatch(false);
+  const r = await rig(Buffer.alloc(0), ANSWER, fake);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 1, method: 'Browser.getVersion' }), { mask: true }));
+  r.client.write(wsFrame(1, JSON.stringify({ id: 2, method: 'Storage.getCookies' }), { mask: true }));
+  r.client.write(wsFrame(1, JSON.stringify({ id: 3, method: 'Target.getTargets' }), { mask: true }));
+  await Bun.sleep(150);
+  expect(r.framesAtChromium()).toHaveLength(0);
+  expect(r.framesAtClient()).toHaveLength(0);
+  fake.w.ready();
+  await until(() => r.framesAtChromium().length >= 2 && r.framesAtClient().length >= 1);
+  expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([1, 3]);
+  expect(JSON.parse(r.framesAtClient()[0].payload.toString())).toMatchObject({ id: 2, error: { code: -32601 } });
+});
+
+test('relay: when the target watch ends, both sockets close', async () => {
+  const r = await rig();
+  r.watch.lose('the target watch closed');
+  expect(await Promise.race([Promise.all([r.atClient.closed, r.atChromium.closed]).then(() => true), Bun.sleep(3000).then(() => false)])).toBe(true);
+  expect(r.logs.join('\n')).toContain('the target watch failed');
+});
+
+test('relay: a session whose target the watch sees move to the DevTools origin is refused from then on', async () => {
+  const r = await rig();
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'W', targetInfo: { targetId: 'TW', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } })));
+  await until(() => r.framesAtClient().length >= 1);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'W' }), { mask: true }));
+  await until(() => r.framesAtChromium().length >= 1);
+  // A page script sends the tab to Chromium's own port.
+  r.watch.targets.set('TW', { type: 'page', url: 'http://127.0.0.1:9222/json/version' });
+  r.client.write(wsFrame(1, JSON.stringify({ id: 2, method: 'Runtime.evaluate', params: { expression: "fetch('/json/new?file:///etc/passwd', {method: 'PUT'})" }, sessionId: 'W' }), { mask: true }));
+  await until(() => r.framesAtClient().length >= 2);
+  await Bun.sleep(50);
+  expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([1]);
+  expect(JSON.parse(r.framesAtClient()[1].payload.toString()).error.message).toContain('refused on http://127.0.0.1:9222/json/version');
+});
+
+test('relay: a history answer the client asked for is read, so its entries can be stepped to', async () => {
+  const r = await rig();
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'H', targetInfo: { targetId: 'TH', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } })));
+  await until(() => r.framesAtClient().length >= 1);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 1, method: 'Page.getNavigationHistory', sessionId: 'H' }), { mask: true }));
+  await until(() => r.framesAtChromium().length >= 1);
+  r.chromium.write(wsFrame(1, JSON.stringify({ id: 1, sessionId: 'H', result: { currentIndex: 1, entries: [{ id: 7, url: 'file:///tmp/x.html' }, { id: 8, url: 'https://a.example/' }] } })));
+  await until(() => r.framesAtClient().length >= 2);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 2, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'H' }), { mask: true }));
+  r.client.write(wsFrame(1, JSON.stringify({ id: 3, method: 'Page.navigateToHistoryEntry', params: { entryId: 8 }, sessionId: 'H' }), { mask: true }));
+  await until(() => r.framesAtClient().length >= 3 && r.framesAtChromium().length >= 2);
+  await Bun.sleep(50);
+  expect(JSON.parse(r.framesAtClient()[2].payload.toString())).toMatchObject({ id: 2, error: { code: -32602 } });
+  expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([1, 3]);
 });

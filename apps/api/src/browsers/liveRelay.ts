@@ -39,7 +39,7 @@ import {
   activeHandoffs, endHandoff, expireHandoff, handoffKey, isLiveToken, onHandoffChange, readLiveToken, revocationKey,
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
-import { filter, gateCommand, gateEvent, POLICIES, type LiveMode } from './liveScope';
+import { filter, gateCommand, gateEvent, POLICIES, type FilterState, type LiveMode } from './liveScope';
 
 const POLL_MS = 1000;
 /** A poll older than this is not trusted for a new connection: it reads again first. */
@@ -47,7 +47,7 @@ const FRESH_MS = 2500;
 const CONNECT_READ_TIMEOUT_MS = 2000;
 
 type Ws = import('bun').ServerWebSocket<SandboxProxyWSData>;
-type LiveState = { link: LiveClaims; sessions: Map<string, { type?: string; url?: string }> };
+type LiveState = { link: LiveClaims; sessions: Map<string, { targetId?: string; type?: string; url?: string }>; st: FilterState };
 type CdpTag = { live?: LiveState; agent?: true };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
 
@@ -201,7 +201,8 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
 export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims): Promise<void> {
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
   if (link) {
-    const live: LiveState = { link, sessions: new Map() };
+    const sessions = new Map();
+    const live: LiveState = { link, sessions, st: filter.newState(sessions) };
     d.cdp = { live };
     d.wrapClient = (ws) => { track(ws); return liveClient(ws, live); };
     return;
@@ -240,7 +241,7 @@ function liveClient(ws: Ws, live: LiveState) {
     data: ws.data,
     send: (m: string | Uint8Array) => {
       if (typeof m !== 'string') return ws.send(m);
-      const out = filter.event(m, live.sessions);
+      const out = filter.event(m, live.sessions, live.st);
       return out === null ? 1 : ws.send(out);
     },
     close: (code?: number, reason?: string) => ws.close(code, reason),
@@ -263,7 +264,7 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   if (tag.live) {
     const t = text(message);
     if (platinumMethod(ws, tag.live, t)) return true;
-    const v = filter.command(t, tag.live.sessions, POLICIES[tag.live.link.m as LiveMode]);
+    const v = filter.command(t, tag.live.sessions, tag.live.st, POLICIES[tag.live.link.m as LiveMode]);
     if (v.forward !== undefined) forwardSandboxProxyMessage(ws, v.forward);
     else try { ws.send(v.reply!); } catch { /* closed */ }
     return true;

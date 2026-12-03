@@ -8,9 +8,9 @@ import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './li
 import { verifyPreviewToken } from '../../../edge/src/previewToken';
 import { previewTokenSecret } from '../hmac';
 
-type Sessions = Map<string, { type?: string; url?: string }>;
+type Sessions = Map<string, { targetId?: string; type?: string; url?: string }>;
 const web: Sessions = new Map([['S', { type: 'page', url: 'https://a.example/' }]]);
-const send = (mode: 'view' | 'control', m: object, sessions: Sessions = web) => filter.command(JSON.stringify(m), sessions, POLICIES[mode]);
+const send = (mode: 'view' | 'control', m: object, sessions: Sessions = web) => filter.command(JSON.stringify(m), sessions, undefined, POLICIES[mode]);
 const refused = (v: { forward?: string; reply?: string }) => v.forward === undefined && !!v.reply && !!JSON.parse(v.reply).error;
 
 // What the live view sends (apps/web app/dashboard/live-session.ts), in the forms it sends them.
@@ -266,4 +266,20 @@ test('handoff: the agent\'s Network and Fetch events lose what the person sends 
     ev({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 } }), 'not json']) {
     expect(gateEvent(t)).toBe(t);
   }
+});
+
+test('a live link\'s web page is any host\'s: a localhost app shows; the browser\'s own pages, file:// and the DevTools port do not', () => {
+  const at = (url: string): Sessions => new Map([['S', { targetId: 'T', type: 'page', url }]]);
+  const shot = { id: 1, method: 'Page.startScreencast', params: { format: 'jpeg' }, sessionId: 'S' };
+  for (const url of ['http://127.0.0.1:3001/', 'http://localhost:5173/app', 'http://10.0.0.7/', 'https://a.example/', 'about:blank', 'data:text/html,x']) {
+    expect(send('view', shot, at(url)).forward).toBeDefined();
+    expect(send('control', { id: 2, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S' }, at(url)).forward).toBeDefined();
+  }
+  for (const url of ['chrome://newtab/', 'chrome://settings/passwords', 'file:///etc/passwd', 'devtools://devtools/bundled/inspector.html',
+    `http://127.0.0.1:${filter.DEVTOOLS_PORT}/json/new?file:///`, `http://localhost:${filter.DEVTOOLS_PORT}/json`]) {
+    expect(refused(send('view', shot, at(url)))).toBe(true);
+  }
+  // The restricted browser's own rule stays the public web only: a loopback page is closed there.
+  expect(filter.webTarget({ type: 'page', url: 'http://127.0.0.1:3001/' })).toBe(false);
+  expect(refused(filter.command(JSON.stringify(shot), at('http://127.0.0.1:3001/')))).toBe(true);
 });

@@ -3,7 +3,10 @@
 // A live link (browsers/live.ts) is a CDP connection the control plane relays and filters
 // (browsers/liveRelay.ts). Its scope is one of two allowlists, built from the restricted
 // browser's filter (guest/cdp-filter.cjs): the same parser, the same session rule (a session on
-// a page that is not a web page takes no command), the same answer for a refused method.
+// a page that is not a web page takes no command, judged again when the target moves), the same
+// answer for a refused method. Its idea of a web page is its own (liveTarget): a page on any host
+// is one, since a full-access browser's agent may be working on an app on localhost or an
+// intranet, which the restricted browser's rule (the public web only) would hide from the view.
 //
 //   view     watch: list and follow the tabs, attach to a page, screencast it, take a still.
 //            No Input, no Runtime (but one fixed read, below), no Network, no navigation.
@@ -26,14 +29,21 @@
 
 import type { Socket } from 'node:net';
 
-type Sessions = Map<string, { type?: string; url?: string }>;
-export type Policy = { methods: Set<string>; checks: Map<string, (p: any) => boolean>; refused: string };
+type Target = { targetId?: string; type?: string; url?: string };
+type Sessions = Map<string, Target>;
+/** What one connection has seen (cdp-filter.cjs newState). */
+export type FilterState = { sessions: Sessions; targets: Map<string, Target>; [k: string]: unknown };
+type Check = (p: any, m?: any, st?: FilterState) => boolean;
+export type Policy = { methods: Set<string>; checks: Map<string, Check>; refused: string; webTarget?: (t: Target) => boolean };
 type Filter = {
-  command(text: string, sessions: Sessions, policy?: Policy): { forward?: string; reply?: string };
-  event(text: string, sessions: Sessions): string | null;
+  command(text: string, sessions: Sessions, st?: FilterState, policy?: Policy): { forward?: string; reply?: string };
+  event(text: string, sessions: Sessions, st?: FilterState): string | null;
+  newState(sessions?: Sessions): FilterState;
   relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void): void;
-  CHECKS: Map<string, (p: any) => boolean>;
+  webTarget(t: Target): boolean;
+  CHECKS: Map<string, Check>;
   RESTRICTED: Policy;
+  DEVTOOLS_PORT: number;
 };
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 export const filter = require('./guest/cdp-filter.cjs') as Filter;
@@ -61,7 +71,27 @@ export const CONTROL_METHODS = [...VIEW_METHODS, ...names(`
   Input.dispatchDragEvent
   Page.bringToFront Page.reload Page.getNavigationHistory Page.handleJavaScriptDialog`)];
 
-const checks = (extra: [string, (p: any) => boolean][]) => new Map<string, (p: any) => boolean>([
+/** A target a live link may watch or act in: the browser, or a page, frame or worker on the web,
+ *  any host (localhost and private addresses included), blank, inline data, a srcdoc frame, or a
+ *  blob of a web page. Not the browser's own pages (chrome://, the new tab page, devtools://),
+ *  not file:// pages, and not Chromium's DevTools port on any host. */
+const ACTIVE_TYPES = new Set(['browser', 'tab', 'page', 'iframe', 'worker', 'shared_worker', 'service_worker']);
+const parseUrl = (s: string) => { try { return new URL(s); } catch { return null; } };
+const webPage = (u: URL) => (u.protocol === 'http:' || u.protocol === 'https:')
+  && Number(u.port || (u.protocol === 'https:' ? 443 : 80)) !== filter.DEVTOOLS_PORT;
+export function liveTarget(t: Target | undefined): boolean {
+  if (!t || typeof t.type !== 'string' || !ACTIVE_TYPES.has(t.type)) return false;
+  if (t.type === 'browser' || t.url === '') return true;
+  if (typeof t.url !== 'string') return false;
+  if (/^about:(?:blank|srcdoc)(?:[?#]|$)/i.test(t.url)) return true;
+  const u = parseUrl(t.url);
+  if (!u) return false;
+  if (u.protocol === 'data:') return true;
+  if (u.protocol === 'blob:') { const inner = parseUrl(u.pathname); return !!inner && webPage(inner); }
+  return webPage(u);
+}
+
+const checks = (extra: [string, Check][]) => new Map<string, Check>([
   // Flat sessions only, and drag data without files: the restricted filter's own checks.
   ['Target.attachToTarget', filter.CHECKS.get('Target.attachToTarget')!],
   ['Input.dispatchDragEvent', filter.CHECKS.get('Input.dispatchDragEvent')!],
@@ -70,9 +100,10 @@ const checks = (extra: [string, (p: any) => boolean][]) => new Map<string, (p: a
 ]);
 
 export const POLICIES: Record<LiveMode, Policy> = {
-  view: { methods: new Set(VIEW_METHODS), checks: checks([]), refused: 'this live link is view only' },
+  view: { methods: new Set(VIEW_METHODS), checks: checks([]), refused: 'this live link is view only', webTarget: liveTarget },
   control: {
     methods: new Set(CONTROL_METHODS),
+    webTarget: liveTarget,
     checks: checks([
       // A reload may carry a script to run in the page: a control link sends none.
       ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined],
