@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-live-links",
   "pr": 3924,
-  "commit": "e592cb2a5bc3d85630582dc6bbd76bce72e3d1a1",
-  "claim": "A browser's screen can be shared through a live link that reaches 12 (view) or 23 (control) of Chromium's 677 CDP methods instead of all 677, and a handoff refuses 2 of 2 agent actions.",
+  "commit": "3b10e1a523361972a1111d350c9bd315e45cec91",
+  "claim": "A live link reaches 12 (view) or 22 (control) of Chromium's 677 CDP methods instead of all 677, and a handoff refuses 5 of 5 agent actions, escaped texts included.",
   "metrics": [
     {
       "name": "CDP methods the credential handed to a viewer can send (Chromium 1255 protocol)",
@@ -12,16 +12,16 @@
       "after": 12,
       "n": 677,
       "where": "local",
-      "source": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/live.e2e.test.ts (bun 1.4.2) prints 'CDP methods (domains) reachable: full 677 (59), restricted 313 (23), control 23 (5), view 12 (4)' from the browser's /json/protocol at e592cb2a5bc3, the same in 3 runs; before = the full CDP URL, the only credential the dashboard's viewer had; after = a view link"
+      "source": "cd apps/api && bun test src/browsers/live.e2e.test.ts (bun 1.4.2, Chromium 1255 from /opt/pt/ms-playwright) prints 'CDP methods (domains) reachable: full 677 (59), restricted 313 (23), control 22 (5), view 12 (4)' from the browser's /json/protocol at 3b10e1a52, the same in 3 runs; before = the full CDP URL, the only credential the dashboard's viewer had; after = a view link"
     },
     {
       "name": "CDP methods a control live link can send (Chromium 1255 protocol)",
       "unit": "methods",
       "before": 677,
-      "after": 23,
+      "after": 22,
       "n": 677,
       "where": "local",
-      "source": "the same e2e run and line as the row above: 'control 23 (5)'; a control link adds Input, bring to front, history, reload and dialogs to the view set, and no Runtime, Network, Storage, DOM or navigation"
+      "source": "the same e2e run and line as the row above: 'control 22 (5)'; a control link adds Input, bring to front, reload, getNavigationHistory and dialogs to the view set, and no Runtime, Network, Storage, DOM, navigation or history navigation (Page.navigateToHistoryEntry left the scope in review, 23 before)"
     },
     {
       "name": "acting or reading attempts (input, script, cookies, network, navigation) accepted through a viewer's credential",
@@ -30,7 +30,7 @@
       "after": 0,
       "n": 8,
       "where": "local",
-      "source": "bun test src/browsers/live.e2e.test.ts at e592cb2a5bc3 prints 'view link: 3 screencast frames, 8/8 acting or reading attempts refused; through the full CDP URL 8/8 accepted', the same in 3 runs (real Chromium behind guest/cdp-proxy.cjs, through the control plane's relay functions)"
+      "source": "bun test src/browsers/live.e2e.test.ts at 3b10e1a52 prints 'view link: 3 screencast frames, 8/8 acting or reading attempts refused; through the full CDP URL 8/8 accepted', the same in 3 runs (real Chromium behind guest/cdp-proxy.cjs, through the control plane's relay functions)"
     },
     {
       "name": "agent acting commands (Input.dispatchMouseEvent, Page.navigate) accepted on the browser's full CDP URL",
@@ -40,7 +40,35 @@
       "n": 2,
       "where_before": "local",
       "where_after": "local",
-      "source": "bun test src/browsers/live.e2e.test.ts at e592cb2a5bc3 prints 'agent acting commands accepted: no handoff 2/2, during a handoff 0/2', the same in 3 runs; before = no handoff (the only state before this change), after = during a handoff with block input"
+      "source": "bun test src/browsers/live.e2e.test.ts at 3b10e1a52 prints 'agent acting commands accepted: no handoff 2/2, during a handoff 0/2', the same in 3 runs; before = no handoff (the only state before this change), after = during a handoff with block input"
+    },
+    {
+      "name": "agent texts from the review's gateprobe.ts that Chromium executed during a block-input handoff",
+      "unit": "texts",
+      "before": 2,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 3b10e1a52 prints 'gate probe during a handoff: 3/3 refused; page after: the test site's /form | input=' (3 runs); with the gate's parse-and-refuse lines reverted to c59b4bb7's forward-unread it prints '1/3 refused; page after: data:text/html,navigated-during-handoff': the two \\v texts ran"
+    },
+    {
+      "name": "control link attempts that put a web tab back on chrome://newtab (history entry, mouse back press and release)",
+      "unit": "attempts",
+      "before": 3,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 3b10e1a52 prints 'control link history: 3/3 refused; tab after: the test site's /' (3 runs); with Page.navigateToHistoryEntry back in the control scope and the mouse-button check removed: '0/3 refused; tab after: chrome://newtab/'"
+    },
+    {
+      "name": "handoffs in which the agent's Network events carried the code the person submitted",
+      "unit": "handoffs",
+      "before": 1,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 2,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 3b10e1a52 prints 'handoff input: ... the POST with its body blanked; secret in them: false' and the same for block all (3 runs); with the agent's client unwrapped (no gateEvent) it prints 'handoff input: agent saw 14 events, the POST with its body; secret in them: true' and stops there"
     },
     {
       "name": "headless browser template entrypoint length (cap TEMPLATE_CMD_MAX 16384); the change adds nothing to the guest",
@@ -54,28 +82,36 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/browsers/live.e2e.test.ts (4 tests: view link frames and refusals beside the full CDP URL, control link click without the cookie jar, the handoff gate on the agent, protocol reach per scope)",
+      "id": "apps/api/src/browsers/live.e2e.test.ts (7 tests: view link beside the full CDP URL, control link without the cookie jar, the agent gate, protocol reach per scope, the review's gate probe, no history from a control link, Network events hidden during a handoff)",
       "kind": "e2e",
-      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/live.e2e.test.ts: 4 pass, 0 fail, 3 runs",
+      "command": "cd apps/api && bun test src/browsers/live.e2e.test.ts (bun 1.4.2, Chromium 1255): 7 pass, 0 fail, 3 runs at 3b10e1a52",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with liveScope.ts's view scope replaced by the restricted allowlist (the only filter before this change), the view test fails: Input.dispatchMouseEvent reaches the page instead of answering 'this live link is view only'; with every source file reverted to #3914 the file fails to load (Cannot find module './liveRelay')"
+      "without_change": "each review fix reverted alone, tests kept: the forward-unread gate fails the gate probe (2 of 3 texts ran), the old control scope fails the history test (tab on chrome://newtab), the unwrapped agent client fails the Network test (the code in the agent's events); 6 pass 1 fail each"
     },
     {
-      "id": "apps/api/src/browsers/liveScope.test.ts (9 tests: view and control allowlists, chrome:// sessions, handoff gates, token scope cannot be raised, a live token never verifies as a preview token, every command the shared viewer sends is in scope)",
+      "id": "apps/api/src/browsers/liveScope.test.ts (12 tests: scopes, chrome:// sessions, history refused, handoff gates and tunnels, the review's 12 Chromium-only texts refused, block-all releases without overrides, agent events blanked, token scope, viewer methods in scope)",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/liveScope.test.ts: 9 pass, 0 fail",
+      "command": "cd apps/api && bun test src/browsers/liveScope.test.ts: 12 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the view scope replaced by the restricted allowlist, 'view: the live view watches; nothing that acts ... gets through' fails (Expected true, Received false on the first Input method)"
+      "without_change": "reverted alone: forward-unread gate fails 2 tests; dropping sendMessageToTarget and exposeDevToolsProtocol from block input fails 1; overrides kept under block all fails 1; gateEvent as identity fails 1; the old control scope fails 1"
     },
     {
-      "id": "apps/api/src/browsers/liveRelay.test.ts (8 tests: the relay's filtering, the agent gate, Platinum.* calls, handoff events, revoke, the event pass)",
+      "id": "apps/api/src/browsers/liveRelay.test.ts (11 tests: relay filtering, the agent gate, an unreadable agent text refused, agent events blanked during a handoff, live links not held, Platinum.* calls, handoff events, revoke, the event pass)",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/liveRelay.test.ts: 8 pass, 0 fail",
+      "command": "cd apps/api && bun test src/browsers/liveRelay.test.ts: 11 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the view scope replaced by the restricted allowlist, 'a view link: the screencast goes on, input and script are answered here' fails: Input.dispatchMouseEvent is forwarded to the guest"
+      "without_change": "with the forward-unread gate restored, 'an agent's message the gate cannot read is refused' fails (both \\v texts reach the guest); with the agent's client unwrapped, the agent-events test fails (the posted code reaches the agent)"
+    },
+    {
+      "id": "apps/api/src/browsers/live.revoke.test.ts (1 test: a revoke on a regional control plane writes token_revocations through dbGlobal and closes this process's sockets)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/live.revoke.test.ts: 1 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the insert back on db (c59b4bb7), the regional handle throws 'permission denied for table token_revocations', as the replica does: 0 pass 1 fail"
     },
     {
       "id": "apps/api/src/api/browserLive.int.test.ts (7 tests: TTL and bounds, org scoping, the upgrade's token checks, revoke by id and by rotate, the handoff's life, timeout and audit, cross-process propagation by the poll)",
@@ -110,14 +146,21 @@
       "without_change": "the same run against an API at #3914's head with only the check copied in (run 20261202T203304-976269): FAIL, live-url mode -> 404 no such route"
     },
     {
-      "id": "regressions: apps/api src/browsers and src/api/browsers* unit, int and e2e tests, sandboxProxy tests, openapi generate.test.ts; full packages/cli (297) and packages/sdk-ts (244) suites; apps/web browser-tabs, security-headers and docs tests",
+      "id": "regressions at 3b10e1a52: apps/api src/browsers, src/browsers/guest, src/api/browser* int, sandboxProxy*, db/ownership and openapi tests, one bun process per file; sdk-ts and sdk-py live tests; apps/web docs-links, app-docs-links, live-session and live-embed",
       "kind": "unit",
-      "command": "bun test per file in apps/api (all pass), bun test in packages/cli and packages/sdk-ts (0 fail), bun test test/docs-*.test.* in apps/web (50 pass)",
+      "command": "bun test per file in apps/api against a throwaway Postgres 18 with both migration lanes (47 files, 0 fail); bun test test/browser-live.test.ts in packages/sdk-ts; pytest tests/test_browser_live.py; bun test of 4 apps/web files (13 pass)",
       "result": "pass",
       "fails_without_change": false
     }
   ],
   "eval": [
+    {
+      "kind": "ci",
+      "commit": "3b10e1a523361972a1111d350c9bd315e45cec91",
+      "result": "pass",
+      "detail": "Local run at this commit: apps/api and packages/sdk-ts tsc clean; emit-openapi --check up to date; sdk-ts (openapi-typescript 7.13.0) and sdk-py (datamodel-code-generator 0.68.1) regenerated, only the 3 changed descriptions differ; each review fix reverted alone fails its tests (8 runs).",
+      "source": "bun x tsc --noEmit -p tsconfig.json in apps/api and packages/sdk-ts; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; a script that reverts one fix at a time, runs its test files and restores the file"
+    },
     {
       "kind": "giga",
       "commit": "d542a46606c78a2b2f2dfc8e49ca8dd464b32141",
@@ -134,6 +177,14 @@
     }
   ],
   "not_measured": [
+    {
+      "what": "a CDP connection sent straight to a host's port 80, past the control plane, during a handoff",
+      "why": "The lock lives in the control plane; a host's edge serves port 80 to any peer unless EDGE_PEER_GATE=enforce. Production rolls refuse a host without it; the Dev and Staging profiles set no EDGE_TRUSTED_PEERS. Host config was not changed here."
+    },
+    {
+      "what": "agent events other than Network, Fetch, Audits and DOMStorage during a handoff",
+      "why": "A screencast or console subscription the agent opened before the handoff keeps delivering; under block input script still reads the page. docs/browsers.md says so; nothing here gates them."
+    },
     {
       "what": "dynamic test giga browsers.live_links (heavy) on the lane",
       "why": "It creates a real browser and drives a view link, a control link, a handoff, a revoke and a rotate over the public preview host; no browser host runs locally. The bench lane runs it on the PR head once ready-for-test is on."
@@ -164,6 +215,7 @@
     "apps/api/src/browsers/live.e2e.test.ts",
     "apps/web/app/dashboard/live-session.ts",
     "verify/giga/checks_browsers_live.py",
-    "docs/browsers.md"
+    "docs/browsers.md",
+    "apps/api/src/browsers/live.revoke.test.ts"
   ]
 }
