@@ -8,6 +8,8 @@
 //            --parallel 1..3                  (browsers at once, default 3)
 //            --country US                     (managed residential exit country)
 //            --key-env NAME                   (read the key from an environment variable instead)
+//            --browser-id brw_... [--client playwright|raw]
+//                                             score one existing browser (never created or deleted here)
 //            --out <dir>  --summary <file>    (default $GITHUB_STEP_SUMMARY when set)
 //
 // For each config it creates a browser through the public API, visits every check's page (one
@@ -35,6 +37,12 @@ export const CONFIGS: Config[] = (['playwright', 'raw'] as const).flatMap((clien
     client, residential, headful,
   }))));
 export const HEADLINE = 'pw-resi-headless';
+
+/** The config an existing browser is: its proxy and mode as the API reports them, the client as asked. */
+export function configFor(client: ClientKind, b: Pick<BrowserRow, 'proxy' | 'headful'>): Config {
+  const net = b.proxy?.type === 'managed' ? 'resi' : b.proxy ? 'custom' : 'direct';
+  return { id: `${client === 'playwright' ? 'pw' : 'raw'}-${net}-${b.headful ? 'headful' : 'headless'}`, client, residential: net === 'resi', headful: !!b.headful };
+}
 
 export function selectConfigs(spec: string): Config[] {
   if (spec === 'all') return CONFIGS;
@@ -103,7 +111,7 @@ export async function visit(driver: Driver, check: Check, base: string): Promise
 
 // ---------- one config ----------
 
-export async function runConfig(api: Api, cfg: Config, o: { runId: string; checks: Check[]; tries: number; country: string; out: string }): Promise<ConfigResult> {
+export async function runConfig(api: Api, cfg: Config, o: { runId: string; checks: Check[]; tries: number; country: string; out: string; existing?: BrowserRow }): Promise<ConfigResult> {
   const t0 = Date.now();
   const res: ConfigResult = { config: cfg, checks: [], score: null, passed: 0, pageLoads: 0, ms: 0 };
   const dir = join(o.out, cfg.id); mkdirSync(dir, { recursive: true });
@@ -130,6 +138,7 @@ export async function runConfig(api: Api, cfg: Config, o: { runId: string; check
     // Two creates at most, each with its own Idempotency-Key: a create that failed on the server
     // ("Chromium did not answer", proxy_exit_unreachable) is answered "create it again". A
     // refusal (4xx: no credits, no flag, bad key) is not retried.
+    if (o.existing) { row = o.existing; log(`${cfg.id}: scoring existing ${row.id} (not created, not deleted); connecting (${cfg.client})`); }
     for (let n = 1; n <= 2 && !row; n++) {
       log(`${cfg.id}: creating${n > 1 ? ` (again, ${n})` : ''}`);
       const c = await api.createBrowser(body, `camo-score-${o.runId}-${cfg.id}-${n}`);
@@ -162,7 +171,7 @@ export async function runConfig(api: Api, cfg: Config, o: { runId: string; check
     log(`${cfg.id}: ERROR ${res.error}`);
   } finally {
     if (driver) await withTimeout(driver.disconnect(), 15_000, 'disconnect').catch(() => {});
-    if (row) {
+    if (row && !o.existing) {
       const ok = await api.deleteBrowser(row.id);
       log(`${cfg.id}: delete ${row.id} ${ok ? 'ok' : 'FAILED (the run sweep retries)'}`);
     }
@@ -182,13 +191,14 @@ export function cell(c: CheckResult | undefined): string {
   return c.attempts.every((a) => a.noVerdict) ? 'FAIL (no verdict)' : 'FAIL';
 }
 
-export function markdown(run: { runId: string; api: string; at: string; results: ConfigResult[]; checks: Check[]; tries: number }): string {
+export function markdown(run: { runId: string; api: string; at: string; results: ConfigResult[]; checks: Check[]; tries: number; existing?: string }): string {
   const rs = run.results;
   const esc = (s: string) => s.replace(/\|/g, '\\|').replace(/\n/g, ' ');
   const head = rs.find((r) => r.config.id === HEADLINE);
   const out: string[] = [];
   out.push(`## Camouflage scorecard: ${head ? `headline ${head.score ?? 'n/a'} / 100 (${head.passed}/${run.checks.length}, ${HEADLINE})` : 'no headline config in this run'}`, '');
   out.push(`Run \`${run.runId}\` against ${run.api} at ${run.at}. ${run.checks.length} checks, ${run.tries} tr${run.tries === 1 ? 'y' : 'ies'} each; PASS (2nd) passed on the second try.`, '');
+  if (run.existing) out.push(`Scored the existing browser \`${run.existing}\` (made elsewhere, for example with hand-swapped guest files); this run neither created nor deleted it.`, '');
   out.push(`| Check | ${rs.map((r) => (r.config.id === HEADLINE ? `**${short(r.config.id)}** ★` : short(r.config.id))).join(' | ')} |`);
   out.push(`|---|${rs.map(() => '---').join('|')}|`);
   for (const ch of run.checks) out.push(`| ${ch.label} | ${rs.map((r) => (r.error ? 'ERR' : cell(r.checks.find((c) => c.id === ch.id)))).join(' | ')} |`);
@@ -228,9 +238,21 @@ function args(argv: string[]) {
 
 async function main() {
   const a = args(process.argv.slice(2));
-  if (!a.api) throw new Error('usage: bun verify/stealth/scorecard.ts --api <https://api...> (--key-file <path> | --key-env <NAME>) [--configs all|headline|ids] [--checks ids] [--tries 2] [--parallel 3] [--country US] [--out dir] [--summary file]');
+  if (!a.api) throw new Error('usage: bun verify/stealth/scorecard.ts --api <https://api...> (--key-file <path> | --key-env <NAME>) [--configs all|headline|ids | --browser-id brw_... --client playwright|raw] [--checks ids] [--tries 2] [--parallel 3] [--country US] [--out dir] [--summary file]');
   const api = new Api(a.api, readKey({ keyFile: a['key-file'], keyEnv: a['key-env'] }));
-  const configs = selectConfigs(a.configs ?? 'all');
+  // --browser-id: score one existing browser (a fix agent's, guest files swapped by hand) with the
+  // same checks. Its config is read from the browser itself; the client comes from --client.
+  let existing: BrowserRow | undefined;
+  let configs: Config[];
+  if (a['browser-id']) {
+    if (a.configs) throw new Error('--browser-id and --configs do not go together');
+    const client = (a.client ?? 'playwright') as ClientKind;
+    if (client !== 'playwright' && client !== 'raw') throw new Error('--client is playwright or raw');
+    existing = await api.existingBrowser(a['browser-id']);
+    configs = [configFor(client, existing)];
+  } else {
+    configs = selectConfigs(a.configs ?? 'all');
+  }
   const checkIds = a.checks?.split(',').map((s) => s.trim()).filter(Boolean);
   const unknown = (checkIds ?? []).filter((i) => !CHECKS.some((c) => c.id === i));
   if (unknown.length) throw new Error(`unknown check(s) ${unknown.join(', ')}; known: ${CHECKS.map((c) => c.id).join(', ')}`);
@@ -265,7 +287,7 @@ async function main() {
     await Promise.all(Array.from({ length: Math.min(parallel, configs.length) }, async () => {
       while (next < configs.length) {
         const i = next++;
-        results[i] = await runConfig(api, configs[i], { runId, checks, tries, country, out });
+        results[i] = await runConfig(api, configs[i], { runId, checks, tries, country, out, existing });
       }
     }));
   } finally {
@@ -273,9 +295,9 @@ async function main() {
   }
 
   const at = now.toISOString();
-  const md = markdown({ runId, api: api.base, at, results, checks, tries });
+  const md = markdown({ runId, api: api.base, at, results, checks, tries, existing: existing?.id });
   const json = {
-    run_id: runId, api: api.base, at, tries, headline: HEADLINE,
+    run_id: runId, api: api.base, at, tries, headline: HEADLINE, existing_browser: existing?.id ?? null,
     headline_score: results.find((r) => r.config.id === HEADLINE)?.score ?? null,
     checks: checks.map((c) => ({ id: c.id, label: c.label, url: c.url })),
     configs: results.map((r) => ({ ...r.config, browser_id: r.browser?.id, proxy: r.browser?.proxy ?? null, error: r.error, create_errors: r.createErrors ?? [], score: r.score, passed: r.passed, page_loads: r.pageLoads, ms: r.ms, checks: r.checks })),

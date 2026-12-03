@@ -37,6 +37,23 @@ under bun 1.3, but the tests and the raw client work under bun.
 | `--country <CC>` | `US` | The managed residential exit country |
 | `--out <dir>` | `verify/stealth/out/score-<run>` | `score.json`, `score.md`, and per visit `<config>/<check>-t<n>.{txt,json,png}` |
 | `--summary <file>` | `$GITHUB_STEP_SUMMARY` | Appends the markdown table |
+| `--browser-id <brw_...>` | | Score one existing browser instead of creating any (see below) |
+| `--client playwright\|raw` | `playwright` | With `--browser-id`: the client to score it with |
+
+**Score your own browser (unmerged guest changes).** Create a browser, swap its guest files
+(`stealth.cjs`, `cdp-proxy.cjs`, ...) and restart Chromium or the proxy, then score it with the same
+checks:
+
+```sh
+node verify/stealth/scorecard.ts --api https://api-dev.platinum.dev --key-file ~/.config/pt-climb/dev.key \
+  --browser-id brw_... --client playwright
+```
+
+The runner mints a CDP URL for it (no rotation, so the owner's URL keeps working) and reads the
+config from the browser: `pw-resi-headless` for a headless browser on the managed proxy, so
+the number compares directly with the headline. It never creates or deletes anything in this
+mode. Score the same browser with `--client raw` afterwards, not at the same time: Playwright
+attaches to every new page, so a raw run beside it would no longer be Runtime-free.
 
 Exit status: 0 when every config ran and cleanup proved every browser gone, whatever the score.
 1 when a config could not run (for example, create returned 402) or cleanup failed. 2 on a usage error.

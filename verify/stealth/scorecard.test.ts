@@ -11,7 +11,7 @@ import {
 import { Api, readKey, scrub } from './api.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { CONFIGS, HEADLINE, cell, markdown, selectConfigs, type ConfigResult } from './scorecard.ts';
+import { CONFIGS, HEADLINE, cell, configFor, markdown, selectConfigs, type ConfigResult } from './scorecard.ts';
 
 const fx = (name: string): Capture => JSON.parse(readFileSync(join(import.meta.dir, 'fixtures', `${name}.json`), 'utf8'));
 
@@ -186,6 +186,11 @@ describe('configs and report', () => {
     ]);
     expect(selectConfigs('headline')).toEqual([{ id: HEADLINE, client: 'playwright', residential: true, headful: false }]);
     expect(() => selectConfigs('pw-nope')).toThrow(/unknown config/);
+  });
+  test('an existing browser is scored as the config it is (--browser-id)', () => {
+    expect(configFor('playwright', { proxy: { type: 'managed', country: 'US' }, headful: false })).toEqual({ id: HEADLINE, client: 'playwright', residential: true, headful: false });
+    expect(configFor('raw', { proxy: null, headful: true }).id).toBe('raw-direct-headful');
+    expect(configFor('playwright', { proxy: { type: 'custom' }, headful: false }).id).toBe('pw-custom-headless');
   });
   test('the table marks a second-try pass, a config error and the headline score', () => {
     const checks = CHECKS.slice(0, 2);

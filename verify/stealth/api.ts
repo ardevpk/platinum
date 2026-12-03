@@ -73,6 +73,20 @@ export class Api {
     return last!;
   }
 
+  /**
+   * An existing browser, with a freshly minted cdp_url (POST /:id/cdp-url, no rotation: the
+   * owner's own URL keeps working). For --browser-id: score a browser someone else made.
+   */
+  async existingBrowser(id: string): Promise<BrowserRow> {
+    if (!/^brw_[0-9A-Za-z]{10,40}$/.test(id)) throw new Error('--browser-id must look like brw_...');
+    const g = await this.req<BrowserRow>('GET', `/v1/browsers/${id}`);
+    if (g.status !== 200) throw new Error(`get ${id} -> ${g.status} ${scrub(JSON.stringify(g.body)).slice(0, 160)}`);
+    if (g.body.status && g.body.status !== 'running') throw new Error(`${id} is ${g.body.status}, not running`);
+    const c = await this.req<{ cdp_url?: string }>('POST', `/v1/browsers/${id}/cdp-url`, { ttl_seconds: 3600 });
+    if (c.status !== 200 || !c.body?.cdp_url) throw new Error(`cdp-url ${id} -> ${c.status}`);
+    return { ...g.body, cdp_url: c.body.cdp_url };
+  }
+
   /** Every live browser with these metadata tags (the run's sweep). */
   async listTagged(match: Record<string, string>): Promise<BrowserRow[]> {
     const q = Object.entries(match).map(([k, v]) => `metadata[${encodeURIComponent(k)}]=${encodeURIComponent(v)}`).join('&');
