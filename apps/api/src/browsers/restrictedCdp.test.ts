@@ -4,7 +4,7 @@
 
 import { expect, test } from 'bun:test';
 import {
-  BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, HEADFUL_SUPERVISOR,
+  BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, CHROMIUM_START_URL, HEADFUL_SUPERVISOR,
   HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, RESTRICTED_POLICY_FILE, guestFiles, restrictedCdpProbeCmd, restrictedPolicy,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
@@ -23,11 +23,12 @@ test('the proxy in the template reads the filter where the create writes it, and
   expect(CDP_ACCESS_ENV.startsWith('PT_BROWSER_')).toBe(true);
 });
 
-test('a restricted browser\'s Chromium starts on about:blank, never its New Tab page', () => {
+test('a restricted browser\'s Chromium starts on about:blank, never its New Tab page (as every browser\'s does)', () => {
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
     const start = sup.split('\n').filter((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile'));
     expect(start).toHaveLength(1);
-    expect(start[0]).toContain(`\${${CDP_ACCESS_ENV}:+about:blank}`);
+    expect(start[0]).toContain(`$(cat $R/chromium.flags) ${CHROMIUM_START_URL} `);
+    expect(CHROMIUM_START_URL).toBe('about:blank');
   }
 });
 

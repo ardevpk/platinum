@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import {
-  BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
+  BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
@@ -47,6 +47,16 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
   expect(throughTheBuild(BROWSER_TEMPLATE_BUILD.entrypoint, 'pt-app')).toBe(BROWSER_SUPERVISOR);
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_SUPERVISOR]).exitCode).toBe(0);
   expect(BROWSER_TEMPLATE).toMatch(/^browser-3d8e0ae1-[0-9a-f]{8}$/);
+});
+
+test('every Chromium starts on about:blank, never its New Tab page, whatever the browser\'s CDP access', () => {
+  // The New Tab page loaded start.duckduckgo.com (the image's policy); a first load cancelled left a
+  // page on its empty document (URL ''), which Playwright's connectOverCDP waited on forever.
+  expect(CHROMIUM_START_URL).toBe('about:blank');
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_EXPANDED]) {
+    expect(sup).toContain(' /usr/bin/chromium $(cat $R/chromium.flags) about:blank ');
+    expect(sup).not.toContain(':+about:blank}');
+  }
 });
 
 test('the guest starts Chromium as the unprivileged user and nothing of the image entrypoint', () => {
@@ -192,6 +202,8 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
       head += d;
       if (!head.includes('\r\n\r\n')) return;
       if (head.startsWith('GET /json/version ')) return void s.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${version.length}\r\nConnection: close\r\n\r\n${version}`);
+      // The proxy's own session (its page keeper, node's WebSocket) is not a client's upgrade.
+      if (/^user-agent: node\r$/im.test(head)) return void s.destroy();
       seen.push(head);
       s.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
     });

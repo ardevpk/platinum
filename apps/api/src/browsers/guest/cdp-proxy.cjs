@@ -36,6 +36,16 @@
 //    Named by the env but no filter loaded yet (the create writes it once the guest runs), or
 //    a filter that does not load: every upgrade answers 503, so no client gets through unfiltered.
 //
+// 4. A page, always. A browser with no page has nothing to show or drive: a client that closed the
+//    last tab, or a Chromium that started with none, left the dashboard's live view on "no open
+//    page". The proxy watches the targets (one discovery session of its own, which attaches to
+//    nothing) and, once there has been no page for KEEP_PAGE_MS, opens about:blank, which commits
+//    at once. A client that closes its last page and opens another within that second is never
+//    fought. And a page left on its initial empty document (URL '', no opener, for STUCK_MS: a tab
+//    whose first load was cancelled, which Playwright's connectOverCDP waits on forever) is
+//    replaced before a client's upgrade goes on: about:blank first when it is the only page, then
+//    the stuck page closed, within MEND_MS at most.
+//
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
 // Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
@@ -49,6 +59,9 @@ const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 const INJECTOR_WAIT_MS = 5000;
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
+const KEEP_PAGE_MS = 1000;
+const STUCK_MS = 1500;
+const MEND_MS = 2000;
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
 
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
@@ -202,6 +215,63 @@ function startInjector() {
   }
 }
 
+// ── a page, always ──────────────────────────────────────────────────────────
+
+// Every page target as discovery reports it, with when it was first seen. `call` is null while the
+// session is down.
+const keeper = { pages: new Map(), call: null, timer: 0 };
+const blank = (call) => call('Target.createTarget', { url: 'about:blank' });
+
+function startKeeper() {
+  const pages = keeper.pages;
+  const retry = (ms) => { keeper.call = null; pages.clear(); clearTimeout(keeper.timer); setTimeout(startKeeper, ms || 1000); };
+  (async () => {
+    const path = await browserPath();
+    if (!path) return retry(CHROMIUM_POLL_MS);
+    const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${path}`);
+    let id = 0;
+    const pending = new Map();
+    const call = (method, params) => new Promise((resolve) => {
+      pending.set(++id, resolve);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    // No page: wait KEEP_PAGE_MS (a client may be opening one), then open about:blank. Discovery
+    // replays the targets that exist in one burst, so a page among them clears the wait at once.
+    const check = () => {
+      clearTimeout(keeper.timer);
+      keeper.timer = !pages.size && setTimeout(() => { if (!pages.size) { blank(call); log('no page: opened one'); } }, KEEP_PAGE_MS);
+    };
+    ws.onerror = () => {};
+    ws.onclose = () => { for (const r of pending.values()) r(); pending.clear(); retry(); };
+    ws.onmessage = (m) => {
+      const msg = JSON.parse(m.data), p = msg.params || {}, t = p.targetInfo || {};
+      if (msg.id) return pending.get(msg.id)?.(msg.result);
+      if (t.type === 'page') pages.has(t.targetId) || pages.set(t.targetId, Date.now());
+      else if (/^Target\.target/.test(msg.method)) pages.delete(t.targetId || p.targetId);
+      else return;
+      check();
+    };
+    ws.onopen = async () => {
+      await call('Target.setDiscoverTargets', { discover: true });
+      keeper.call = call;
+      check();
+    };
+  })().catch(() => retry());
+}
+
+/** Before a client goes on: a page stuck on its initial empty document is replaced (part 4). Its
+ *  URL is read from Chromium now: a cancelled first load sends no target event. */
+async function mendStuckPages() {
+  const call = keeper.call, now = Date.now();
+  const all = call && (await call('Target.getTargets'))?.targetInfos.filter((t) => t.type === 'page');
+  const stuck = all ? all.filter((t) => t.url === '' && !t.openerId && now - (keeper.pages.get(t.targetId) || now) >= STUCK_MS) : [];
+  if (!stuck.length) return;
+  // A page of its own first when the stuck ones are all there is, so the browser is never left without one.
+  if (stuck.length === all.length) await blank(call);
+  for (const { targetId } of stuck) await call('Target.closeTarget', { targetId });
+  log('replaced a stuck page');
+}
+
 // ── clients ─────────────────────────────────────────────────────────────────
 
 const FILTER_FILE = process.env.PT_CDP_FILTER_FILE || '/var/lib/pt-browser-launch/cdp-filter.cjs';
@@ -232,6 +302,7 @@ srv.on('upgrade', async (q, c, head) => {
     path = await browserPath();
   }
   if (!path) return refuse(c, '503 Service Unavailable');
+  await Promise.race([mendStuckPages().catch(() => {}), sleep(MEND_MS)]);
   // Asked last, so a filter the create wrote while this upgrade waited is the one it gets.
   const f = cdpFilter();
   if (f === false) return refuse(c, '503 Service Unavailable');
@@ -253,3 +324,4 @@ srv.on('upgrade', async (q, c, head) => {
 });
 srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0');
 startInjector();
+startKeeper();
