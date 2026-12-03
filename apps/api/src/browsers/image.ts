@@ -240,6 +240,27 @@ fi`;
 const POLICY_FILE = '/etc/chromium/policies/managed/policy.json';
 const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' ${POLICY_FILE}`;
 
+/** Restricted CDP's backstop inside Chromium: a managed policy the supervisor writes before
+ *  Chromium starts, for a browser whose env names the mode (CDP_ACCESS_ENV). Its URLBlocklist
+ *  keeps every tab, frame and page script off file://, Chromium's own pages and its DevTools port
+ *  on any host (127.0.0.1, 127.1, localhost, *.localhost, [::ffff:7f00:1] all reach it). A page on
+ *  that port's origin could ask its /json/new for a tab on file:// and read the profile; the CDP
+ *  filter refuses a client's navigation there, and this stops a page that sends itself. The
+ *  DevTools HTTP and WebSocket endpoints are not navigations, so the proxy, profile capture and
+ *  the request signer still reach them. Chrome for Testing reads /etc/opt/chrome_for_testing/
+ *  policies, which the image links to /etc/chromium/policies (beside POLICY_FILE). A write that
+ *  fails ends the supervisor before Chromium starts, so the create's wait for CDP fails. */
+export const RESTRICTED_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-restricted-cdp.json';
+export const restrictedPolicy = (devtoolsPort: number) => ({
+  URLBlocklist: ['file://*', 'chrome://*', 'chrome-untrusted://*', 'devtools://*', `*:${devtoolsPort}`],
+  // Chromium's own UI (the omnibox popup and other *.top-chrome bubbles) stays. Blocked, it turns
+  // into a "page" target that Playwright adopts, and its exposeFunction fails on it (measured,
+  // Chrome for Testing 159). No page or client can open one; the CDP filter refuses its session.
+  URLAllowlist: ['chrome://top-chrome'],
+});
+const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
+`;
+
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
 const X_SOCKETS = '/tmp/.X11-unix';
@@ -393,7 +414,9 @@ fi
  *
  * A restricted browser (CDP_ACCESS_ENV in its env) starts Chromium on about:blank rather than
  * its New Tab page, which is one of Chromium's own pages: its CDP filter takes no command on
- * those (guest/cdp-filter.cjs), so a first tab that is one would be of no use to a client.
+ * those (guest/cdp-filter.cjs), so a first tab that is one would be of no use to a client. Its
+ * managed policy (RESTRICTED_POLICY_FILE) is written before Chromium first starts, once the
+ * env is known (after CAPTURE_HOLD for a guest restored from the template's image).
  *
  * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
  * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
@@ -419,7 +442,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${capture ? CAPTURE_HOLD : ''}${display ? HEADFUL_DISPLAY : ''}(while :; do
+${capture ? CAPTURE_HOLD : ''}${WRITE_RESTRICTED_POLICY}${display ? HEADFUL_DISPLAY : ''}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
