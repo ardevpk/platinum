@@ -393,9 +393,12 @@ test("the stand-in: its calls are made once; a reference the page kept forwards 
   for (const p of held('secret')) a.g.report(p);           // the proxy's FLUSH
   held('after load');
   expect(a.delivered).toEqual(['early', 'after load']);
-  // Not one string: the binding's own TypeError, nothing kept.
-  expect(() => held(1)).toThrow('Invalid arguments: should be exactly one string.');
-  expect(() => held('a', 'b')).toThrow('Invalid arguments: should be exactly one string.');
+  // Not one string: the binding's own error, a plain Error (not a TypeError), nothing kept.
+  for (const args of [[1], ['a', 'b'], []]) {
+    let thrown: any = null;
+    try { held(...args); } catch (e) { thrown = e; }
+    expect([thrown?.constructor?.name, thrown?.name, thrown?.message]).toEqual(['Error', 'Error', 'Invalid arguments: should be exactly one string.']);
+  }
   // The page leaves with the binding in place but before the flush: the kept calls are made then.
   const b = page();
   b.g.report('before leaving');

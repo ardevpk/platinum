@@ -322,12 +322,13 @@ function frames(masked, on, max) {
  *  kept to it (Playwright before 1.53 keeps one from the document's start) goes straight to the
  *  binding, through the apply it took then. Calls kept when the page leaves, with the binding in
  *  place but not yet flushed, are made through it then (pagehide). It answers a call that is not
- *  one string as the binding does. It is not there when the page already has the name. */
+ *  one string with the binding's own error (a plain Error, its message). It is not there when the
+ *  page already has the name. */
 const stubFor = (name, secret) => `(() => { const g = globalThis, n = ${JSON.stringify(name)}, k = ${JSON.stringify(secret)}, q = [], apply = Reflect.apply;
   if (Object.getOwnPropertyDescriptor(g, n)) return;
   let drained = false;
   const s = { [n](p) {
-    if (arguments.length !== 1 || typeof p !== 'string') throw new TypeError('Invalid arguments: should be exactly one string.');
+    if (arguments.length !== 1 || typeof p !== 'string') throw new Error('Invalid arguments: should be exactly one string.');
     if (p === k) { drained = true; return q.splice(0); }
     if (drained && g[n] !== s) return apply(g[n], g, [p]);
     if (q.length < 10000) q.push(p);
