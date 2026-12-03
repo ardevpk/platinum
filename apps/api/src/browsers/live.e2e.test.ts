@@ -64,10 +64,13 @@ const TYPED = `<title>typed</title><input id=pw autofocus><script>onload=()=>pw.
 /** A code field whose page puts the code in its URL's query and its title once six characters are in. */
 const CODE = `<title>code</title><input id=pw autofocus><script>onload=()=>pw.focus();`
   + `pw.oninput=()=>{if(pw.value.length>=6){history.pushState(null,'','?code='+pw.value);document.title='code '+pw.value}}</script>`;
-const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE };
+/** A form posted from a page whose own URL carries a code, to a redirect that carries another. */
+const OTP = `<title>otp</title><form method=post action=/redirect><input id=x name=x autofocus></form><script>onload=()=>x.focus()</script>`;
+const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE, '/otp': OTP };
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: (req) => PAGES[new URL(req.url).pathname] ? new Response(PAGES[new URL(req.url).pathname], { headers: { 'content-type': 'text/html' } }) : new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
+  fetch: (req) => new URL(req.url).pathname === '/redirect' ? new Response(null, { status: 302, headers: { location: '/landing?code=OAUTH-CODE-77' } })
+    : PAGES[new URL(req.url).pathname] ? new Response(PAGES[new URL(req.url).pathname], { headers: { 'content-type': 'text/html' } }) : new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
 <button onclick="document.title='clicked'">go</button><script>let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`, {
     headers: { 'content-type': 'text/html', 'set-cookie': `sid=${SESSION}; HttpOnly; Path=/` },
   }),
@@ -165,13 +168,15 @@ async function cdp(as: As, guest: Guest = 'full') {
   let id = 0;
   const pend = new Map<number, (m: Msg) => void>();
   const events: Msg[] = [];
-  w.onmessage = (m) => { const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); else events.push(x); };
+  /** Every message received, as text. */
+  const received: string[] = [];
+  w.onmessage = (m) => { received.push(String(m.data)); const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); else events.push(x); };
   const call = (method: string, params: object = {}, sessionId?: string) => new Promise<Msg>((r) => {
     const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
   /** A text sent as it is, and its answer (by the id it names). */
   const raw = (text: string, id: number) => new Promise<Msg>((r) => { pend.set(id, r); w.send(text); });
-  return { call, raw, events, close: () => w.close() };
+  return { call, raw, events, received, close: () => w.close() };
 }
 const SITE = () => `http://127.0.0.1:${site.port}/`;
 
@@ -621,5 +626,78 @@ test.skipIf(!chrome)('block "all": an answer to a command sent before the handof
   expect(seen).toContain('Page.navigatedWithinDocument');
   // After the handoff the agent asks again, and gets it.
   expect((await agent.call('Runtime.evaluate', { expression: 'location.search', returnByValue: true }, a)).result.result.value).toBe('?code=913577');
+  agent.close();
+}, 20_000);
+
+test.skipIf(!chrome)('block "all": an id the agent reuses during the handoff does not carry the earlier command\'s answer through', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: `${SITE()}typed` });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(400);
+  // id 9001: waits, in the page, for six characters (before the handoff).
+  void agent.raw(JSON.stringify({ id: 9001, method: 'Runtime.evaluate', sessionId: a, params: {
+    expression: `new Promise((r) => { const i = document.getElementById('pw'); i.addEventListener('input', () => { if (i.value.length >= 6) r(i.value); }); })`,
+    awaitPromise: true, returnByValue: true } }), 9001);
+  await Bun.sleep(200);
+  const h = handoffOf({ id: 'hnd_REUSE', block: 'all' });
+  _test.started(h);
+  _test.gates.set(SBX, h);
+  // During it: an allowed command under the same id, on the same session.
+  void agent.raw(JSON.stringify({ id: 9001, method: 'Runtime.runIfWaitingForDebugger', sessionId: a }), 9001);
+  await Bun.sleep(200);
+  const person = await cdp('control');
+  const s = await attach(person, targetId);
+  await person.call('Page.bringToFront', {}, s);
+  await person.call('Input.insertText', { text: '604412' }, s);
+  await Bun.sleep(1000);
+  _test.ended({ ...h, status: 'done' });
+  person.close();
+  const answers = agent.received.filter((m) => JSON.parse(m).id === 9001).map((m) => JSON.parse(m));
+  console.log(`[live e2e] block all, id 9001 reused: ${answers.length} answers (${answers.map((x) => x.error ? 'error' : 'result').join(', ')}); code in them: ${JSON.stringify(answers).includes('604412')}`);
+  expect(JSON.stringify(answers)).not.toContain('604412');
+  expect(answers.some((x) => x.error?.message?.includes('the answer is withheld'))).toBe(true);
+  expect(answers.some((x) => x.result && !x.error)).toBe(true);
+  agent.close();
+}, 20_000);
+
+test.skipIf(!chrome)('block "all": a paused request\'s Referer and a redirect\'s Location reach the agent without their query', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: `${SITE()}otp?otp=123456` });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(400);
+  // The agent intercepts every request, at both stages, and lets each go on.
+  expect((await agent.call('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }, { urlPattern: '*', requestStage: 'Response' }] }, a)).error).toBeUndefined();
+  const paused: Msg[] = [];
+  const pump = setInterval(() => {
+    for (const e of agent.events.splice(0)) {
+      if (e.method !== 'Fetch.requestPaused') continue;
+      paused.push(e);
+      void agent.call(e.params.responseStatusCode ? 'Fetch.continueResponse' : 'Fetch.continueRequest', { requestId: e.params.requestId }, a);
+    }
+  }, 20);
+  const h = handoffOf({ id: 'hnd_FETCH', block: 'all' });
+  _test.started(h);
+  _test.gates.set(SBX, h);
+  const person = await cdp('control');
+  const s = await attach(person, targetId);
+  await person.call('Page.bringToFront', {}, s);
+  await person.call('Input.insertText', { text: 'a' }, s);
+  for (const type of ['keyDown', 'keyUp']) await person.call('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}) }, s);
+  await Bun.sleep(2000);
+  _test.ended({ ...h, status: 'done' });
+  person.close();
+  clearInterval(pump);
+  const seen = JSON.stringify(paused);
+  const post = paused.find((e) => e.params.request?.method === 'POST' && !e.params.responseStatusCode);
+  const redirect = paused.find((e) => e.params.responseStatusCode === 302);
+  const header = (hs: any, n: string) => Object.entries(hs ?? {}).find(([k]) => k.toLowerCase() === n)?.[1];
+  console.log(`[live e2e] block all, agent's Fetch: ${paused.length} paused; POST Referer ${header(post?.params.request.headers, 'referer')}; `
+    + `302 Location ${redirect?.params.responseHeaders?.find((x: any) => x.name.toLowerCase() === 'location')?.value}; codes in them: ${seen.includes('123456') || seen.includes('OAUTH-CODE-77')}`);
+  expect(post).toBeDefined();
+  expect(redirect).toBeDefined();
+  expect(seen).not.toContain('123456');
+  expect(seen).not.toContain('OAUTH-CODE-77');
+  // The page still got where it was going: the agent's releases went on.
+  expect((await agent.call('Target.getTargetInfo', { targetId })).result.targetInfo.url).toBe(`${SITE()}landing?code=OAUTH-CODE-77`);
   agent.close();
 }, 20_000);

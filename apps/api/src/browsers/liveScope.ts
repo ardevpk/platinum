@@ -237,9 +237,28 @@ export function screencastFrame(m: any): { frame: number; sessionId?: string } |
 
 /** A URL without its query and fragment (a code or token often rides there). */
 function bareUrl(u: string): string {
+  if (!/[?#]/.test(u)) return u;
   try { const x = new URL(u); x.search = ''; x.hash = ''; return x.toString(); } catch { return u.replace(/[?#][\s\S]*$/, ''); }
 }
-/** block "all": every URL loses query and fragment, and every title is blanked, at any depth. */
+/** Headers whose value is a URL (a Referer from /login?otp=…, a redirect's Location ?code=…). */
+const URL_HEADERS = new Set(['referer', 'location', 'origin', 'content-location']);
+/** A header's value without the queries and fragments of the URLs in it: the whole value for a
+ *  URL header (relative ones too), and every absolute URL inside any other (Link, Refresh). */
+function cutHeader(name: string, value: string): string {
+  if (URL_HEADERS.has(name.toLowerCase())) return bareUrl(value.trim());
+  return value.replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>,;]*)[?#][^\s"'<>,;]*/gi, '$1');
+}
+function cutHeaders(h: unknown): unknown {
+  if (Array.isArray(h)) {
+    return h.map((e) => (e && typeof e === 'object' && typeof e.name === 'string' && typeof e.value === 'string' ? { ...e, value: cutHeader(e.name, e.value) } : e));
+  }
+  if (h && typeof h === 'object') {
+    return Object.fromEntries(Object.entries(h).map(([k, x]) => [k, typeof x === 'string' ? cutHeader(k, x) : x]));
+  }
+  return h;
+}
+/** block "all": every URL loses query and fragment, in URL fields and in the headers that carry
+ *  URLs, and every title is blanked, at any depth. */
 function stripPage(v: unknown): void {
   if (Array.isArray(v)) { for (const e of v) stripPage(e); return; }
   if (!v || typeof v !== 'object') return;
@@ -248,6 +267,7 @@ function stripPage(v: unknown): void {
     const x = o[k];
     if (typeof x === 'string' && /url$/i.test(k)) o[k] = bareUrl(x);
     else if (typeof x === 'string' && (k === 'title' || k === 'urlFragment')) o[k] = '';
+    else if (HEADER_KEYS.has(k.toLowerCase())) o[k] = cutHeaders(x);
     else stripPage(x);
   }
 }

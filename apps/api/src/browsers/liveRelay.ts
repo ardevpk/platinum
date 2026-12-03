@@ -79,8 +79,9 @@ type LiveState = {
   discoverTimer?: ReturnType<typeof setTimeout>;
 };
 /** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
- *  on an agent's, the commands it sent during the current handoff (by session and id). */
-type Own = { next: number; pending: Set<number>; during?: { gate: string; keys: Set<string> } };
+ *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
+ *  the relay's own (negative, from the same counter) and mapped back to the agent's on answer. */
+type Own = { next: number; pending: Set<number>; remap: Map<number, unknown> };
 type CdpTag = { live?: LiveState; agent?: true; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
 
@@ -236,7 +237,7 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   if (link) {
     const sessions = new Map();
     const live: LiveState = { link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false };
-    const own: Own = { next: -1, pending: new Set() };
+    const own: Own = { next: -1, pending: new Set(), remap: new Map() };
     d.cdp = { live, own };
     d.wrapClient = (ws) => {
       track(ws);
@@ -246,7 +247,7 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
     return;
   }
   if (data.previewPort !== BROWSER_PORT) return;
-  const own: Own = { next: -1, pending: new Set() };
+  const own: Own = { next: -1, pending: new Set(), remap: new Map() };
   d.cdp = { agent: true, own };
   d.wrapClient = (ws) => { track(ws); return agentClient(ws, own); };
   await ensureFresh();
@@ -264,14 +265,23 @@ function ownAnswer(own: Own, m: any): number | null {
   if (!own.pending.size || m === undefined || m.method !== undefined || !Number.isSafeInteger(m.id)) return null;
   return own.pending.delete(m.id) ? m.id : null;
 }
-const answerKey = (m: any) => `${typeof m.sessionId === 'string' ? m.sessionId : ''} ${m.id}`;
-/** An agent command the gate let through during this handoff: its answer may come back. */
-function noteSent(own: Own, gateId: string, forwarded: string) {
+/** block "all": an agent command the gate let through goes on under a fresh id of the relay's,
+ *  so its answer cannot be mistaken for one to a command sent before the handoff that reused the
+ *  agent's id; the answer gets the agent's id back (remapped). */
+function remapped(own: Own, forwarded: string): string {
   const m = parseMessage(forwarded);
-  if (!m) return;
-  if (own.during?.gate !== gateId) own.during = { gate: gateId, keys: new Set() };
-  if (own.during.keys.size >= 4096) own.during.keys.delete(own.during.keys.values().next().value!);
-  own.during.keys.add(answerKey(m));
+  if (!m) return forwarded;
+  const id = own.next--;
+  if (own.remap.size >= 4096) own.remap.delete(own.remap.keys().next().value!);
+  own.remap.set(id, m.id);
+  return JSON.stringify({ ...m, id });
+}
+/** The answer (parsed) to a command sent on under a relay id: the agent's id restored, or null. */
+function remappedAnswer(own: Own, m: any): any {
+  if (!own.remap.size || m === undefined || m.method !== undefined || !Number.isSafeInteger(m.id) || !own.remap.has(m.id)) return null;
+  const id = own.remap.get(m.id);
+  own.remap.delete(m.id);
+  return { ...m, id };
 }
 /** block "all": an answer to a command the agent sent before the handoff (a Runtime.evaluate
  *  awaiting a promise, say) resolves with what the page holds now: it is withheld, with an error
@@ -312,17 +322,19 @@ function agentClient(ws: Ws, own: Own) {
     send: (m: string | Uint8Array) => {
       if (typeof m !== 'string') return ws.send(m);
       const gate = activeGate(ws.data.sbxId);
-      if (!gate && !own.pending.size) return ws.send(m);
+      if (!gate && !own.pending.size && !own.remap.size) return ws.send(m);
       const o = parseMessage(m);
       if (ownAnswer(own, o) !== null) return 1;
-      if (!gate) return ws.send(m);
+      const back = remappedAnswer(own, o);
+      if (!gate) return ws.send(back ? JSON.stringify(back) : m);
       if (gate.block === 'all') {
         const frame = screencastFrame(o);
         if (frame) { sendOwn(ws, own, 'Page.screencastFrameAck', { sessionId: frame.frame }, frame.sessionId); return 1; }
-        if (o !== undefined && o.method === undefined && o.id !== undefined) {
-          return ws.send(own.during?.gate === gate.id && own.during.keys.has(answerKey(o)) ? stripAnswer(o) : withheld(o, gate.id));
-        }
-      }
+        // Only an answer to a command sent on during the handoff (a relay id) passes; any other
+        // answer is to one sent before it, whatever id it reuses.
+        if (back) return ws.send(stripAnswer(back));
+        if (o !== undefined && o.method === undefined && o.id !== undefined) return ws.send(withheld(o, gate.id));
+      } else if (back) return ws.send(JSON.stringify(back));
       const out = judgeEvent(o, m, gate.block);
       return out === null ? 1 : ws.send(out);
     },
@@ -420,7 +432,7 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   if (!gate) return false;
   const v = gateCommand(text(message), { id: gate.id, block: gate.block });
   if ('reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
-  else { noteSent(tag.own, gate.id, v.forward); forwardSandboxProxyMessage(ws, v.forward); }
+  else forwardSandboxProxyMessage(ws, gate.block === 'all' ? remapped(tag.own, v.forward) : v.forward);
   return true;
 }
 

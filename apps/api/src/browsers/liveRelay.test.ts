@@ -381,13 +381,45 @@ test('block "all": an answer to a command sent before the handoff is withheld; o
   expect(cdpMessage(ws, msg({ id: 40, method: 'Runtime.evaluate', params: { expression: 'waitForCode()', awaitPromise: true, returnByValue: true }, sessionId: 'S' }))).toBe(false);
   _test.gates.set('sbx_A', handoff({ block: 'all' }));
   cdpMessage(ws, msg({ id: 41, method: 'Target.getTargets', params: {} }));
+  // Sent on under an id of the relay's own, so its answer is told from any earlier one.
+  const relayId = JSON.parse(s.toGuest.at(-1)!).id;
+  expect(relayId).toBeLessThan(0);
   client.send(msg({ id: 40, sessionId: 'S', result: { result: { type: 'string', value: '482913' } } }));
   const late = JSON.parse(s.toClient.at(-1)!);
   expect(late).toEqual({ id: 40, sessionId: 'S', error: { code: -32000, message: 'the answer is withheld: a person has control of this browser (handoff hnd_A); send the command again once it ends' } });
-  client.send(msg({ id: 41, result: { targetInfos: [{ targetId: 'T', type: 'page', title: 'Code 482913', url: 'https://a.example/cb?code=482913' }] } }));
+  client.send(msg({ id: relayId, result: { targetInfos: [{ targetId: 'T', type: 'page', title: 'Code 482913', url: 'https://a.example/cb?code=482913' }] } }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 41, result: { targetInfos: [{ targetId: 'T', type: 'page', title: '', url: 'https://a.example/cb' }] } });
   // Under block "input" answers pass as they are.
   _test.gates.set('sbx_A', handoff({ id: 'hnd_B', block: 'input' }));
   client.send(msg({ id: 42, sessionId: 'S', result: { result: { value: '482913' } } }));
   expect(JSON.parse(s.toClient.at(-1)!).result.result.value).toBe('482913');
+});
+
+
+test('block "all": an id reused during the handoff does not let the earlier command\'s answer through', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  // Before the handoff: id 7 on session S waits for the code to be typed.
+  expect(cdpMessage(ws, msg({ id: 7, method: 'Runtime.evaluate', params: { expression: 'waitForCode()', awaitPromise: true }, sessionId: 'S' }))).toBe(false);
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  // During it, an allowed command with the same id on the same session.
+  cdpMessage(ws, msg({ id: 7, method: 'Runtime.runIfWaitingForDebugger', sessionId: 'S' }));
+  const sent = JSON.parse(s.toGuest.at(-1)!);
+  expect(sent).toMatchObject({ method: 'Runtime.runIfWaitingForDebugger', sessionId: 'S' });
+  expect(sent.id).toBeLessThan(0);
+  // Chromium answers the evaluate (id 7) with what the person typed: withheld.
+  client.send(msg({ id: 7, sessionId: 'S', result: { result: { type: 'string', value: '482913' } } }));
+  expect(s.toClient.join('')).not.toContain('482913');
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('the answer is withheld');
+  // And the release's answer comes back under the agent's id 7.
+  client.send(msg({ id: sent.id, sessionId: 'S', result: {} }));
+  expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 7, sessionId: 'S', result: {} });
+  // A relay id answered after the handoff ends is mapped back too.
+  cdpMessage(ws, msg({ id: 8, method: 'Runtime.runIfWaitingForDebugger', sessionId: 'S' }));
+  const late = JSON.parse(s.toGuest.at(-1)!).id;
+  _test.gates.delete('sbx_A');
+  client.send(msg({ id: late, sessionId: 'S', result: {} }));
+  expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 8, sessionId: 'S', result: {} });
 });

@@ -400,3 +400,19 @@ test('a JSON escape never changes a decision: every escaped spelling of each mes
   }
   expect(n).toBeGreaterThan(200);
 });
+
+
+test('handoff block "all": headers that carry URLs lose query and fragment in Fetch events (Referer, Location, Origin, Link)', () => {
+  const paused = (h: object, rh?: object[]) => JSON.stringify({ method: 'Fetch.requestPaused', sessionId: 'S', params: {
+    requestId: 'i-1', request: { url: 'https://a.example/done?x=1', method: 'POST', headers: h }, ...(rh ? { responseStatusCode: 302, responseHeaders: rh } : {}) } });
+  const req = JSON.parse(gateEvent(paused({ Referer: 'https://a.example/login?otp=123456#f', Origin: 'https://a.example', 'Content-Type': 'text/plain',
+    Link: '<https://cdn.example/x.css?sig=abc123>; rel=preload' }), 'all')!).params.request;
+  expect(req).toEqual({ url: 'https://a.example/done', method: 'POST',
+    headers: { Referer: 'https://a.example/login', Origin: 'https://a.example', 'Content-Type': 'text/plain', Link: '<https://cdn.example/x.css>; rel=preload' } });
+  const res = JSON.parse(gateEvent(paused({}, [{ name: 'Location', value: '/landing?code=OAUTHCODE' }, { name: 'location', value: 'https://a.example/cb?code=OAUTHCODE#s' },
+    { name: 'Refresh', value: '0; url=https://a.example/next?code=OAUTHCODE' }, { name: 'Content-Type', value: 'text/html' }]), 'all')!).params.responseHeaders;
+  expect(res).toEqual([{ name: 'Location', value: '/landing' }, { name: 'location', value: 'https://a.example/cb' },
+    { name: 'Refresh', value: '0; url=https://a.example/next' }, { name: 'Content-Type', value: 'text/html' }]);
+  // Under block "input" the agent keeps its eyes: the headers pass but for credentials.
+  expect(gateEvent(paused({ Referer: 'https://a.example/login?otp=123456' }), 'input')).toContain('otp=123456');
+});
