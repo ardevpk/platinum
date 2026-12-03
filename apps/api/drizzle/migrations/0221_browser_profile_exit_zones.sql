@@ -1,8 +1,9 @@
 -- browser_profiles.exit_zones: the zone each proxy session's exit last had for a profile's
 -- browsers, as the exit-IP lookup through the proxy found it, keyed by the session
--- ({"managed:US":{"ip":"…","tz":"America/Chicago"}}; browsers/service.ts exitSessionKey). A browser
--- of the profile whose lookup fails keeps that zone, so a signed-in profile does not change
--- timezone with the lookup. Never shown on reads.
+-- ({"managed:US":{"ip":"…","tz":"America/Chicago","at":<epoch s>}}; browsers/service.ts
+-- exitSessionKey). A browser of the profile whose lookup fails keeps that zone, so a signed-in
+-- profile does not change timezone with the lookup. At most 16 sessions, trimmed on every write.
+-- Never shown on reads.
 --
 -- Expand-only: a nullable column with no default is a catalog-only ADD COLUMN, null for every
 -- existing profile. browser_profiles is a GLOBAL table on the pt_global publication: a subscriber

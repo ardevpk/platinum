@@ -584,7 +584,7 @@ dbTest('a profile\'s timezone stays with its exit: a failed lookup keeps the zon
     expect(first).toMatchObject({ zone: z1, shown: z1 });
     expect(first.page).toEqual(fingerprintFor(pid, { country: 'US', timezone: z1 }));
     const [row] = await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`;
-    expect(row.exit_zones).toEqual({ 'managed:US': { ip: '198.51.100.30', tz: z1 } });
+    expect(row.exit_zones).toEqual({ 'managed:US': { ip: '198.51.100.30', tz: z1, at: expect.any(Number) } });
     // The memory is the managed US session's. A managed run that names no country, exiting in the
     // US elsewhere, has no session to remember; a custom proxy exiting in the US has its own.
     // Neither touches the managed US session's zone (the reviewer's sequence: ip1 Chicago, then a
@@ -599,7 +599,7 @@ dbTest('a profile\'s timezone stays with its exit: a failed lookup keeps the zon
     }
     const [sessions] = await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`;
     expect(Object.keys(sessions.exit_zones).sort()).toEqual([expect.stringMatching(/^custom:[0-9a-f]{16}:US$/), 'managed:US']);
-    expect(sessions.exit_zones['managed:US']).toEqual({ ip: '198.51.100.30', tz: z1 });
+    expect(sessions.exit_zones['managed:US']).toMatchObject({ ip: '198.51.100.30', tz: z1 });
     // Rate limited: the same exit keeps its zone, not New York, nor the other runs' zone.
     expect(await create(RATE_LIMITED)).toMatchObject({ zone: z1, shown: z1 });
     // The same IP placed outside the proxy's country: still the zone this exit had.
@@ -624,6 +624,69 @@ dbTest('a profile\'s timezone stays with its exit: a failed lookup keeps the zon
     await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
   }
 }, 60_000);
+
+// One profile behind a rotating list of custom proxies is one session per host:port. The map is
+// capped at 16 sessions on write, custom ones evicted before managed ones and the oldest first, and
+// a create reads only its own session, so an oversized map (none can be written now) costs one entry.
+dbTest('a profile keeps at most 16 exit sessions: custom ones go first, oldest first; an oversized map reads one entry and is trimmed on the next write', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-cap' });
+  const seededZone = fingerprintFor(pid, { country: 'US' }).timezone;
+  // The managed session's remembered zone, and a new one: neither the zone the profile is drawn in.
+  const [zm, zn] = ['America/Denver', 'America/Los_Angeles', 'America/Chicago'].filter((z) => z !== seededZone);
+  const ok = (ip: string, tz: string) => JSON.stringify({ ok: true, status: 200, body: { ip, country: 'US', timezone: tz } });
+  type Zones = Record<string, { ip: string; tz: string; at?: number }>;
+  const zones = async (): Promise<Zones> => (await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`)[0].exit_zones;
+  const customKey = (i: number) => `custom:${String(i).padStart(16, '0')}:US`;
+  const create = async (proxy: object, lookup: string) => {
+    guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = lookup;
+    const r = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy });
+    expect(r.status).toBe(201);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    return r.body.proxy.timezone as string;
+  };
+  try {
+    // 15 custom sessions and the managed US one, the managed one the oldest of all.
+    const full: Zones = { 'managed:US': { ip: '198.51.100.50', tz: zm, at: 1 } };
+    for (let i = 0; i < 15; i++) full[customKey(i)] = { ip: `198.51.100.${60 + i}`, tz: 'America/Chicago', at: 100 + i };
+    await pg`UPDATE browser_profiles SET exit_zones = ${pg.json(full)} WHERE id = ${pid}`;
+    // A 17th session: the oldest custom one goes; the managed one, older still, stays.
+    await create({ server: 'http://p.example:4001', country: 'US' }, ok('198.51.100.90', 'America/Chicago'));
+    let z = await zones();
+    expect(Object.keys(z)).toHaveLength(16);
+    expect(z[customKey(0)]).toBeUndefined();
+    expect(z[customKey(1)]).toBeDefined();
+    expect(z['managed:US']).toMatchObject({ ip: '198.51.100.50', tz: zm });
+    expect(Object.values(z).find((v) => v.ip === '198.51.100.90')!.at).toBeGreaterThan(1_700_000_000);
+    // More custom churn: each new endpoint evicts the oldest custom session, never the managed one.
+    for (let i = 2; i <= 6; i++) await create({ server: `http://p.example:${4000 + i}`, country: 'US' }, ok(`198.51.100.${90 + i}`, 'America/Chicago'));
+    z = await zones();
+    expect(Object.keys(z)).toHaveLength(16);
+    for (let i = 0; i <= 5; i++) expect(z[customKey(i)]).toBeUndefined();
+    expect(z['managed:US']).toMatchObject({ ip: '198.51.100.50', tz: zm });
+
+    // A map of 1,001 sessions written by hand: a create reads its own entry only (a rate-limited
+    // lookup keeps the managed session's zone) and writes nothing; its next write trims it to 16.
+    const big: Zones = { 'managed:US': { ip: '198.51.100.50', tz: zm, at: 1 } };
+    for (let i = 0; i < 1000; i++) big[customKey(i)] = { ip: '203.0.113.1', tz: 'America/Chicago', at: 1000 + i };
+    await pg`UPDATE browser_profiles SET exit_zones = ${pg.json(big)} WHERE id = ${pid}`;
+    expect(await create({ type: 'managed', country: 'US' }, '{"ok":true,"status":429,"body":null}')).toBe(zm);
+    expect(Object.keys(await zones())).toHaveLength(1001);
+    expect(await create({ type: 'managed', country: 'US' }, ok('198.51.100.51', zn))).toBe(zn);
+    z = await zones();
+    expect(Object.keys(z)).toHaveLength(16);
+    expect(z['managed:US']).toMatchObject({ ip: '198.51.100.51', tz: zn });
+    // The 15 newest custom sessions are the ones kept.
+    expect(Object.keys(z).filter((k) => k.startsWith('custom:')).sort())
+      .toEqual(Array.from({ length: 15 }, (_, i) => customKey(985 + i)).sort());
+  } finally {
+    proxyAnswer = DE_LOOKUP;
+    // The saved-profile tests below count this org's profiles.
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+  }
+}, 90_000);
 
 dbTest('a caller who names a country or a timezone keeps it behind a proxy with a country, and in any region', async () => {
   await setFlag(true);

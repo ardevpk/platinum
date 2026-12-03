@@ -432,7 +432,15 @@ async function setUpProxy(
   await db.update(browsers).set({ proxy: proxyView(proxy, shown), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
-type ExitZone = { ip: string; tz: string };
+/** One proxy session's remembered exit: its IP, its zone, and when it was last written (epoch seconds). */
+type ExitZone = { ip: string; tz: string; at?: number };
+/** Sessions a profile remembers at most. Each custom host:port is its own session, so without a cap
+ *  a profile rotating through a proxy list would grow the row (and its replication, and every read
+ *  of it) without end. */
+const EXIT_ZONES_MAX = 16;
+/** A session whose zone is unchanged is written again only this often, to keep its `at` fresh for
+ *  eviction without a global write on every create. */
+const EXIT_ZONE_REFRESH_S = 24 * 3600;
 const validZone = (tz: unknown): tz is string => {
   if (typeof tz !== 'string') return false;
   try { checkFingerprintInput({ timezone: tz }); return true; } catch { return false; }
@@ -449,30 +457,41 @@ function exitSessionKey(proxy: ResolvedProxy, country: string): string {
   return `custom:${where}:${country}`;
 }
 
-/** The zone each proxy session's exit last had for a profile's browsers (browser_profiles
- *  exit_zones, keyed by exitSessionKey), entries that are not a zone left out. Null when there are
- *  none or the read fails. */
-async function profileExitZones(auth: AuthCtx, profileId: string): Promise<Record<string, ExitZone> | null> {
+/** The zone one proxy session's exit last had for a profile's browsers (browser_profiles
+ *  exit_zones, keyed by exitSessionKey). Only that entry is read (`exit_zones -> key`), so a map of
+ *  any size costs one entry. Null when there is none, it is not a zone, or the read fails. */
+async function profileExitZone(auth: AuthCtx, profileId: string, session: string): Promise<ExitZone | null> {
   try {
-    const [r] = await dbGlobal.select({ zones: browserProfiles.exitZones }).from(browserProfiles)
+    const [r] = await dbGlobal.select({ z: sql<unknown>`${browserProfiles.exitZones} -> ${session}::text` }).from(browserProfiles)
       .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId))).limit(1);
-    const out: Record<string, ExitZone> = {};
-    for (const [key, z] of Object.entries(r?.zones ?? {})) {
-      if (z && typeof z.ip === 'string' && validZone(z.tz)) out[key] = { ip: z.ip, tz: z.tz };
-    }
-    return Object.keys(out).length ? out : null;
+    const z = r?.z as { ip?: unknown; tz?: unknown; at?: unknown } | null | undefined;
+    if (!z || typeof z !== 'object' || typeof z.ip !== 'string' || !validZone(z.tz)) return null;
+    return { ip: z.ip, tz: z.tz, ...(typeof z.at === 'number' && Number.isFinite(z.at) ? { at: z.at } : {}) };
   } catch (e) {
-    console.warn('[browsers] reading a profile\'s exit zones:', (e as Error).message);
+    console.warn('[browsers] reading a profile\'s exit zone:', (e as Error).message);
     return null;
   }
 }
 
-/** Remembers the zone a profile's exit had, for its next browser whose lookup fails. A failed
- *  write costs only that memory, never the create. */
+/** Remembers the zone a profile's exit had, for its next browser whose lookup fails, and keeps the
+ *  map at EXIT_ZONES_MAX sessions in the same statement: this session, then the managed ones, then
+ *  the custom ones, each newest first by `at`. So a custom session is evicted before a managed one,
+ *  and the oldest first. A map already over the cap is trimmed by its next write. A failed write
+ *  costs only that memory, never the create. */
 async function rememberExitZone(auth: AuthCtx, profileId: string, session: string, exit: ExitZone): Promise<void> {
+  const entry = JSON.stringify({ [session]: { ip: exit.ip, tz: exit.tz, at: Math.floor(Date.now() / 1000) } });
   try {
     await dbGlobal.update(browserProfiles)
-      .set({ exitZones: sql`coalesce(${browserProfiles.exitZones}, '{}'::jsonb) || ${JSON.stringify({ [session]: exit })}::jsonb` })
+      .set({
+        exitZones: sql`(
+          SELECT coalesce(jsonb_object_agg(kept.k, kept.v), '{}'::jsonb) FROM (
+            SELECT e.k, e.v FROM jsonb_each(coalesce(${browserProfiles.exitZones}, '{}'::jsonb) || ${entry}::jsonb) AS e(k, v)
+            ORDER BY (e.k = ${session}::text) DESC, (e.k LIKE 'managed:%') DESC,
+              (CASE WHEN e.v->>'at' ~ '^[0-9]{1,12}$' THEN (e.v->>'at')::bigint ELSE 0 END) DESC, e.k
+            LIMIT ${EXIT_ZONES_MAX}
+          ) AS kept
+        )`,
+      })
       .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId)));
   } catch (e) {
     console.warn('[browsers] remembering a profile\'s exit zone:', (e as Error).message);
@@ -553,15 +572,14 @@ async function initialize(
     // fingerprint does not know) settles the identity at create.
     const canMove = !proxyCountry || countryZones(proxyCountry).length > 1;
     const exitKey = proxy && proxyCountry ? exitSessionKey(proxy, proxyCountry) : null;
-    const exitZones = fp && !placeNamed && canMove && input.profileId && exitKey ? await profileExitZones(auth, input.profileId) : null;
+    const keptExit = fp && !placeNamed && canMove && input.profileId && exitKey ? await profileExitZone(auth, input.profileId, exitKey) : null;
     const seen: { exit?: ExitZone } = {};
     const follow: Follow | undefined = fp && !placeNamed && canMove
       ? (geo, lookup) => {
         if (!geo.country || !SUPPORTED_COUNTRIES.includes(geo.country)) return null;
         const found = lookup?.country === geo.country && geo.timezone && lookup.timezone === geo.timezone ? geo.timezone : null;
         if (found && lookup?.ip && exitKey) seen.exit = { ip: lookup.ip, tz: found };
-        const kept = exitKey ? exitZones?.[exitKey] : undefined;
-        const zone = found ?? (kept && (!lookup?.ip || lookup.ip === kept.ip) ? kept.tz : null);
+        const zone = found ?? (keptExit && (!lookup?.ip || lookup.ip === keptExit.ip) ? keptExit.tz : null);
         const next = draw({ ...fpIn, country: geo.country, ...(zone ? { timezone: zone } : {}) });
         // Nothing changes: no redraw, and Chromium keeps the identity it started with.
         return JSON.stringify(next) === JSON.stringify(fp) ? null : next;
@@ -627,10 +645,9 @@ async function initialize(
         if (proxy) {
           await setUpProxy(auth, id, sid, proxy, fp, follow, placeNamed);
           const exit = seen.exit;
-          const kept = exitKey ? exitZones?.[exitKey] : undefined;
-          if (exit && exitKey && input.profileId && !(kept && kept.ip === exit.ip && kept.tz === exit.tz)) {
-            await rememberExitZone(auth, input.profileId, exitKey, exit);
-          }
+          const same = keptExit && exit && keptExit.ip === exit.ip && keptExit.tz === exit.tz
+            && (keptExit.at ?? 0) > Date.now() / 1000 - EXIT_ZONE_REFRESH_S;
+          if (exit && exitKey && input.profileId && !same) await rememberExitZone(auth, input.profileId, exitKey, exit);
         }
       });
     }
