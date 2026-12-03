@@ -16,6 +16,14 @@
 //            a full-access browser's first tab starts on chrome://newtab, and a step back
 //            (Page.navigateToHistoryEntry, or the mouse's back button) would land a session
 //            judged a web page at its attach on that page, which runs with powers no site has.
+//   drive    control plus a browser window's own buttons: open a tab, close one, go to an
+//            address, step back or forward, stop a load. Only to the public web, inline data
+//            or a blank page (the restricted filter's webUrl: never chrome://, file://, the
+//            DevTools port or a private address), a history step only to an entry this
+//            connection was shown by Page.getNavigationHistory on such a page (as the restricted
+//            filter judges it), and only page tabs close. Still no Runtime, Network, Storage, DOM
+//            or cookie read. The dashboard's own viewer holds one, so its tab strip and address
+//            bar work while its person holds a handoff (the browser's CDP URL is held then).
 //
 // The one Runtime call either scope may make is the live view's own probe of a tab's age
 // (apps/web live-session.ts): `performance.timeOrigin`, by value, in exactly that form.
@@ -41,6 +49,8 @@ type Check = (p: any, m?: any, st?: FilterState) => boolean;
 export type Policy = { methods: Set<string>; checks: Map<string, Check>; refused: string; webTarget?: (t: Target) => boolean };
 type Filter = {
   command(text: string, sessions: Sessions, st?: FilterState, policy?: Policy): { forward?: string; reply?: string };
+  historyAnswer(text: string, st: FilterState): void;
+  webUrl(s: unknown): boolean;
   event(text: string, sessions: Sessions, st?: FilterState): string | null;
   newState(sessions?: Sessions): FilterState;
   relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void): void;
@@ -52,8 +62,8 @@ type Filter = {
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 export const filter = require('./guest/cdp-filter.cjs') as Filter;
 
-export type LiveMode = 'view' | 'control';
-export const LIVE_MODES: readonly LiveMode[] = ['view', 'control'];
+export type LiveMode = 'view' | 'control' | 'drive';
+export const LIVE_MODES: readonly LiveMode[] = ['view', 'control', 'drive'];
 
 const names = (s: string) => s.trim().split(/\s+/);
 
@@ -100,6 +110,10 @@ export function liveTarget(t: Target | undefined): boolean {
   return webPage(u);
 }
 
+/** What a drive link adds to control: a browser window's own buttons (see the top of this file). */
+export const DRIVE_METHODS = [...CONTROL_METHODS, ...names(`
+  Target.createTarget Target.closeTarget Page.navigate Page.navigateToHistoryEntry Page.stopLoading`)];
+
 const checks = (extra: [string, Check][]) => new Map<string, Check>([
   // Flat sessions only, and drag data without files: the restricted filter's own checks.
   ['Target.attachToTarget', filter.CHECKS.get('Target.attachToTarget')!],
@@ -108,19 +122,35 @@ const checks = (extra: [string, Check][]) => new Map<string, Check>([
   ...extra,
 ]);
 
+// A reload may carry a script to run in the page: a person's link sends none.
+const noScriptReload: [string, Check] = ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined];
+// The mouse's back and forward buttons step through the tab's history (Chromium 1255 navigates on
+// their release), into chrome://newtab too: never from a link, whatever it may do with Page.*.
+const noHistoryButtons: [string, Check] = ['Input.dispatchMouseEvent', (p) => p.button !== 'back' && p.button !== 'forward'];
+
 export const POLICIES: Record<LiveMode, Policy> = {
   view: { methods: new Set(VIEW_METHODS), checks: checks([]), refused: 'this live link is view only', webTarget: liveTarget },
   control: {
     methods: new Set(CONTROL_METHODS),
     webTarget: liveTarget,
-    checks: checks([
-      // A reload may carry a script to run in the page: a control link sends none.
-      ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined],
-      // The mouse's back and forward buttons step through the tab's history (Chromium 1255
-      // navigates on their release), into chrome://newtab too: no history from a link.
-      ['Input.dispatchMouseEvent', (p) => p.button !== 'back' && p.button !== 'forward'],
-    ]),
+    checks: checks([noScriptReload, noHistoryButtons]),
     refused: 'a control live link sends input and watches, nothing else',
+  },
+  drive: {
+    methods: new Set(DRIVE_METHODS),
+    webTarget: liveTarget,
+    checks: checks([
+      noScriptReload, noHistoryButtons,
+      // Where a page may go: the restricted filter's webUrl (public web, data:, about:blank).
+      ['Page.navigate', (p) => filter.webUrl(p.url)],
+      ['Target.createTarget', (p) => filter.webUrl(p.url) && p.browserContextId === undefined],
+      // A step only to an entry this connection was shown, on a page Page.navigate could go to.
+      ['Page.navigateToHistoryEntry', filter.CHECKS.get('Page.navigateToHistoryEntry')!],
+      // Only a page tab closes (not the browser, a worker or Chromium's own pages), and only one
+      // this connection's discovery has seen.
+      ['Target.closeTarget', (p, _m, st) => { const t = st?.targets.get(p.targetId); return !!t && t.type === 'page' && liveTarget(t); }],
+    ]),
+    refused: 'a drive live link watches, sends input and opens or moves web pages, nothing else',
   },
 };
 

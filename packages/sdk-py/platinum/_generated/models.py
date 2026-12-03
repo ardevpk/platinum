@@ -120,10 +120,11 @@ class SandboxKeyMinted(SandboxKey):
 
 class BrowserLiveMode(Enum):
     """
-    view: watch. control: watch and send mouse, keys and text.
+    view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
     """
     view = 'view'
     control = 'control'
+    drive = 'drive'
 
 
 class BrowserHandoffStatus(Enum):

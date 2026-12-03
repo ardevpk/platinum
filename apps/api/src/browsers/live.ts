@@ -35,7 +35,7 @@ import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
 import { BrowserError, cdpUrl } from './service';
-import type { HandoffBlock, LiveMode } from './liveScope';
+import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
 export const LIVE_TTL_MIN_S = 60;
@@ -78,7 +78,7 @@ export function readLiveToken(token: string, nowSec = Math.floor(Date.now() / 10
   let c: any;
   try { c = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')); } catch { return null; }
   const str = (v: unknown) => typeof v === 'string' && v.length > 0 && v.length < 128;
-  if (!c || !str(c.s) || !str(c.b) || !str(c.o) || !str(c.k) || (c.m !== 'view' && c.m !== 'control')) return null;
+  if (!c || !str(c.s) || !str(c.b) || !str(c.o) || !str(c.k) || !(LIVE_MODES as readonly unknown[]).includes(c.m)) return null;
   if (!Number.isInteger(c.g) || !Number.isInteger(c.x) || c.x < nowSec) return null;
   if (c.h !== undefined && !str(c.h)) return null;
   return c as LiveClaims;

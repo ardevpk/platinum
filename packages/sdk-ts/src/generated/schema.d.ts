@@ -1795,10 +1795,10 @@ export interface components {
             token: string;
         };
         /**
-         * @description view: watch. control: watch and send mouse, keys and text.
+         * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
          * @enum {string}
          */
-        BrowserLiveMode: "view" | "control";
+        BrowserLiveMode: "view" | "control" | "drive";
         /** @enum {string} */
         BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
         /**
@@ -7433,11 +7433,11 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description view: watch. control: watch and send mouse, keys and text.
+                     * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
                      * @default view
                      * @enum {string}
                      */
-                    mode?: "view" | "control";
+                    mode?: "view" | "control" | "drive";
                     /**
                      * @description How long the link opens new connections. An open one stays until closed, revoked or rotated.
                      * @default 3600

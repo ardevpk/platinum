@@ -3,14 +3,14 @@
 // and that a token's scope cannot be changed by whoever holds it.
 
 import { expect, test } from 'bun:test';
-import { filter, gateCommand, gateEvent, handoffRefuses, parseMessage, screencastFrame, POLICIES, CONTROL_METHODS, RELAY_ANSWERS, VIEW_METHODS } from './liveScope';
+import { filter, gateCommand, gateEvent, handoffRefuses, parseMessage, screencastFrame, POLICIES, CONTROL_METHODS, DRIVE_METHODS, RELAY_ANSWERS, VIEW_METHODS, type FilterState } from './liveScope';
 import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './live';
 import { verifyPreviewToken } from '../../../edge/src/previewToken';
 import { previewTokenSecret } from '../hmac';
 
 type Sessions = Map<string, { targetId?: string; type?: string; url?: string }>;
 const web: Sessions = new Map([['S', { type: 'page', url: 'https://a.example/' }]]);
-const send = (mode: 'view' | 'control', m: object, sessions: Sessions = web) => filter.command(JSON.stringify(m), sessions, undefined, POLICIES[mode]);
+const send = (mode: 'view' | 'control' | 'drive', m: object, sessions: Sessions = web, st?: FilterState) => filter.command(JSON.stringify(m), sessions, st, POLICIES[mode]);
 const refused = (v: { forward?: string; reply?: string }) => v.forward === undefined && !!v.reply && !!JSON.parse(v.reply).error;
 
 // What the live view sends (apps/web app/dashboard/live-session.ts), in the forms it sends them,
@@ -94,9 +94,12 @@ test('the browser\'s own pages: a session on chrome://newtab takes no command fr
   expect(refused(send('control', { id: 1, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'other' }))).toBe(true);
 });
 
-test('both scopes are inside the restricted allowlist, and view inside control', () => {
-  for (const m of CONTROL_METHODS) expect(filter.RESTRICTED.methods.has(m)).toBe(true);
+test('every scope is inside the restricted allowlist, view inside control, control inside drive', () => {
+  for (const m of DRIVE_METHODS) expect(filter.RESTRICTED.methods.has(m)).toBe(true);
+  for (const m of CONTROL_METHODS) expect(DRIVE_METHODS).toContain(m);
   for (const m of VIEW_METHODS) expect(CONTROL_METHODS).toContain(m);
+  expect(DRIVE_METHODS.filter((m) => !CONTROL_METHODS.includes(m)).sort())
+    .toEqual(['Page.navigate', 'Page.navigateToHistoryEntry', 'Page.stopLoading', 'Target.closeTarget', 'Target.createTarget']);
   expect(VIEW_METHODS.filter((m) => m.startsWith('Input.'))).toEqual([]);
 });
 
@@ -427,4 +430,76 @@ test('handoff block "all": headers that carry URLs lose query and fragment in Fe
     { name: 'Refresh', value: '0; url=https://a.example/next' }, { name: 'Content-Type', value: 'text/html' }]);
   // Under block "input" the agent keeps its eyes: the headers pass but for credentials.
   expect(gateEvent(paused({ Referer: 'https://a.example/login?otp=123456' }), 'input')).toContain('otp=123456');
+});
+
+test('drive: a browser window\'s buttons, on the public web only; still no script, cookies, network, storage or files', () => {
+  const ok = (m: object, st?: FilterState) => { const v = send('drive', m, web, st); expect(v.reply).toBeUndefined(); expect(v.forward).toBeDefined(); };
+  const no = (m: object, st?: FilterState) => expect(refused(send('drive', m, web, st))).toBe(true);
+  // What a control link may send, a drive link may.
+  for (const m of [...VIEWER, ...INPUT]) ok({ id: 1, ...m });
+  // Go to an address, open a tab (blank or on an address), stop a load.
+  ok({ id: 2, method: 'Page.navigate', params: { url: 'https://b.example/path?q=1' }, sessionId: 'S' });
+  ok({ id: 3, method: 'Target.createTarget', params: { url: 'about:blank' } });
+  ok({ id: 4, method: 'Target.createTarget', params: { url: 'https://duckduckgo.com/?q=platinum' } });
+  ok({ id: 5, method: 'Target.createTarget', params: {} });
+  ok({ id: 6, method: 'Page.stopLoading', params: {}, sessionId: 'S' });
+  // Never to Chromium's own pages, a file, script, the DevTools port, the guest or a private network.
+  for (const url of ['chrome://settings/passwords', 'chrome://newtab/', 'file:///etc/passwd', 'javascript:alert(document.cookie)', 'devtools://devtools/bundled/inspector.html',
+    'view-source:https://a.example/', 'http://localhost:9222/json/new?file:///etc/passwd', 'http://127.0.0.1:3000/', 'http://[::1]/', 'http://10.0.0.5/', 'http://169.254.169.254/latest/meta-data/',
+    'https://a.example:9222/', 'http://0x7f000001/', 42]) {
+    no({ id: 7, method: 'Page.navigate', params: { url }, sessionId: 'S' });
+    no({ id: 8, method: 'Target.createTarget', params: { url } });
+  }
+  // Not into another browser context.
+  no({ id: 9, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: 'CTX' } });
+  // Still no history buttons on the mouse, no scripted reload, and none of what neither scope may send.
+  for (const m of HISTORY.slice(1)) no({ id: 10, ...m });
+  no({ id: 11, method: 'Page.reload', params: { scriptToEvaluateOnLoad: '1' }, sessionId: 'S' });
+  // (Going to a public address and opening a tab on one are what a drive link adds; closing an unknown target is not.)
+  for (const m of NEVER.filter((x) => x.method !== 'Page.navigate' && x.method !== 'Target.createTarget')) no({ id: 12, ...m });
+  // A session on Chromium's own page takes nothing, an address included.
+  const ntp: Sessions = new Map([['N', { type: 'page', url: 'chrome://newtab/' }]]);
+  expect(refused(send('drive', { id: 13, method: 'Page.navigate', params: { url: 'https://a.example/' }, sessionId: 'N' }, ntp))).toBe(true);
+  expect(JSON.parse(send('drive', { id: 14, method: 'Runtime.callFunctionOn', params: {}, sessionId: 'S' }).reply!).error.message)
+    .toContain('a drive live link watches, sends input and opens or moves web pages, nothing else');
+});
+
+test('drive: a history step only to an entry this connection was shown, on the web; only page tabs close', () => {
+  const st = filter.newState(web);
+  const step = (entryId: number) => send('drive', { id: 20, method: 'Page.navigateToHistoryEntry', params: { entryId }, sessionId: 'S' }, web, st);
+  // Not shown yet: refused.
+  expect(refused(step(3))).toBe(true);
+  // The tab's history, asked and answered on this connection (the relay reads the answer: liveRelay.ts).
+  expect(send('drive', { id: 21, method: 'Page.getNavigationHistory', params: {}, sessionId: 'S' }, web, st).forward).toBeDefined();
+  filter.historyAnswer(JSON.stringify({ id: 21, sessionId: 'S', result: { currentIndex: 1, entries: [
+    { id: 1, url: 'chrome://newtab/' }, { id: 2, url: 'https://a.example/' }, { id: 3, url: 'https://b.example/' }] } }), st);
+  expect(step(3).forward).toBeDefined();
+  expect(step(2).forward).toBeDefined();
+  // Back onto the new tab page, or to an entry it was never shown: refused.
+  expect(refused(step(1))).toBe(true);
+  expect(refused(step(99))).toBe(true);
+  // An answer to a history read nobody asked for shows nothing.
+  filter.historyAnswer(JSON.stringify({ id: 999, sessionId: 'S', result: { currentIndex: 0, entries: [{ id: 50, url: 'https://c.example/' }] } }), st);
+  expect(refused(step(50))).toBe(true);
+  // Close: a page tab this connection's discovery has seen, on the web or blank; nothing else.
+  st.targets.set('P', { type: 'page', url: 'https://a.example/' });
+  st.targets.set('B', { type: 'page', url: 'about:blank' });
+  st.targets.set('N', { type: 'page', url: 'chrome://newtab/' });
+  st.targets.set('W', { type: 'service_worker', url: 'https://a.example/sw.js' });
+  st.targets.set('X', { type: 'browser', url: '' });
+  const close = (targetId: string) => send('drive', { id: 22, method: 'Target.closeTarget', params: { targetId } }, web, st);
+  expect(close('P').forward).toBeDefined();
+  expect(close('B').forward).toBeDefined();
+  for (const t of ['N', 'W', 'X', 'unknown']) expect(refused(close(t))).toBe(true);
+  // A control link still takes none of it.
+  for (const m of [{ method: 'Page.navigate', params: { url: 'https://a.example/' }, sessionId: 'S' }, { method: 'Target.createTarget', params: {} },
+    { method: 'Target.closeTarget', params: { targetId: 'P' } }, { method: 'Page.stopLoading', params: {}, sessionId: 'S' }]) {
+    expect(refused(send('control', { id: 23, ...m }, web, st))).toBe(true);
+  }
+});
+
+test('a drive token is read as drive; a mode that is not one is no token', () => {
+  const c: LiveClaims = { s: 'sbx_A', b: 'brw_A', o: 'org_a', m: 'drive', k: 'lvl_A', g: 1, x: Math.floor(Date.now() / 1000) + 60 };
+  expect(readLiveToken(mintLiveToken(c))?.m).toBe('drive');
+  expect(readLiveToken(mintLiveToken({ ...c, m: 'owner' as never }))).toBeNull();
 });

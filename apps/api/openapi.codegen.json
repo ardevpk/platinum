@@ -318,9 +318,10 @@
         "type": "string",
         "enum": [
           "view",
-          "control"
+          "control",
+          "drive"
         ],
-        "description": "view: watch. control: watch and send mouse, keys and text."
+        "description": "view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop)."
       },
       "BrowserHandoffStatus": {
         "type": "string",
@@ -12084,10 +12085,11 @@
                     "type": "string",
                     "enum": [
                       "view",
-                      "control"
+                      "control",
+                      "drive"
                     ],
                     "default": "view",
-                    "description": "view: watch. control: watch and send mouse, keys and text."
+                    "description": "view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop)."
                   },
                   "ttl_seconds": {
                     "type": "integer",

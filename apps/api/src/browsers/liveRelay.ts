@@ -356,6 +356,9 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
         if (mine === live.discoverId) discoveryAnswered(ws, live, o);
         return 1;
       }
+      // A drive link may step to a history entry it was shown: the answer that showed it is read here,
+      // as the restricted filter's relay reads it (cdp-filter.cjs historyAnswer).
+      if (live.link.m === 'drive' && o?.result?.entries !== undefined) filter.historyAnswer(m, live.st);
       // A discovery event updates what is known either way; the client sees it only if it asked.
       const drop = discoveryEvent(live, o) === false;
       const out = filter.event(m, live.sessions, live.st);

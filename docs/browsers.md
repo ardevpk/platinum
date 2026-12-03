@@ -437,8 +437,11 @@ The control plane checks every command on the link against its mode. The page's 
 |---|---|---|
 | `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
 | `control` | Also click, type, scroll, reload, and answer dialogs. Clicks follow the page's own links, back links included. | Run script, read cookies, storage or network traffic, open a URL or a history entry by itself, or act on a tab that has moved to one of Chromium's own pages, a `file://` page or Chromium's DevTools port. |
+| `drive` | Also open and close tabs, go to an address, step back or forward, and stop a load. | Run script, or read cookies, storage or network traffic. Go to anything but the public web, `data:` or `about:blank`. Step to a history entry it was not shown, or close anything but a tab. |
 
-A `control` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. Mint control links only for people you would let use the browser.
+The dashboard's own viewer uses a `drive` link, so its tab strip and address bar work while you hold a handoff.
+
+A `control` or `drive` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. Mint control links only for people you would let use the browser.
 
 ### Create a live link
 
@@ -466,7 +469,7 @@ The answer has four fields you use:
 - `expires_at` ends new connections. A connection already open stays open.
 - `id` names the link, so you can revoke it.
 
-`mode` defaults to `view`. `ttl_seconds` accepts 60 to 86400, and the default is 3600. Mint one link per viewer.
+`mode` defaults to `view`; it also accepts `control` and `drive`. `ttl_seconds` accepts 60 to 86400, and the default is 3600. Mint one link per viewer.
 
 ### Embed the live page
 

@@ -423,3 +423,32 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   client.send(msg({ id: late, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 8, sessionId: 'S', result: {} });
 });
+
+test('a drive link opens and moves web pages, steps only to history it was shown, and is never held by a handoff', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  _test.gates.set('sbx_A', handoff());
+  cdpMessage(ws, msg({ id: 1, method: 'Page.navigate', params: { url: 'https://b.example/' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 2, method: 'Target.createTarget', params: { url: 'about:blank' } }));
+  cdpMessage(ws, msg({ id: 3, method: 'Page.navigate', params: { url: 'file:///etc/passwd' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 4, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  // The history the guest answers, read on its way back: entry 7 may be stepped to after it.
+  cdpMessage(ws, msg({ id: 5, method: 'Page.getNavigationHistory', params: {}, sessionId: 'S' }));
+  client.send(msg({ id: 5, sessionId: 'S', result: { currentIndex: 1, entries: [{ id: 6, url: 'chrome://newtab/' }, { id: 7, url: 'https://a.example/' }] } }));
+  cdpMessage(ws, msg({ id: 6, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 7, method: 'Page.navigateToHistoryEntry', params: { entryId: 6 }, sessionId: 'S' }));
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1, 2, 5, 6]);
+  const refusedIds = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.error).map((m) => m.id);
+  expect(refusedIds).toEqual([3, 4, 7]);
+  // A control link's answers are not read for history: it steps nowhere, whatever it was shown.
+  const c = socket();
+  await tagCdpSocket(c.ws.data, link({ m: 'control', k: 'lvl_C' }));
+  const cc = openLive(c.ws, c.s);
+  cc.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  cdpMessage(c.ws, msg({ id: 1, method: 'Page.getNavigationHistory', params: {}, sessionId: 'S' }));
+  cc.send(msg({ id: 1, sessionId: 'S', result: { currentIndex: 0, entries: [{ id: 7, url: 'https://a.example/' }] } }));
+  cdpMessage(c.ws, msg({ id: 2, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  expect(c.s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1]);
+});
