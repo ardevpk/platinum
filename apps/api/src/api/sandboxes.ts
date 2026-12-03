@@ -158,6 +158,7 @@ import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
+import { apiRunnerAdmission, apiRunnerMayUsePool, isApiRunnerMetadata } from '../runners/apiRunners';
 import { err } from '../apiError';
 import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestSharesFromCaps, sharedfsServed } from '../vol/sharedfs';
 import { drainBeforeRefusal } from '../drainBody';
@@ -5020,6 +5021,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         code: 'spec_over_tier_cap', field: over.field, requested: over.value, cap: over.cap,
       }, 400);
     }
+    // An API runner VM (runners/apiRunners.ts): the org's runner caps on top of the sandbox caps.
+    const apiRunnerCreate = isApiRunnerMetadata(body.metadata) || (raw as { runner?: unknown }).runner != null;
+    if (apiRunnerCreate) {
+      const refusal = await apiRunnerAdmission(auth.orgId, body.cpu, auth.role === 'admin');
+      if (refusal) return c.json({ error: refusal.error, code: refusal.code, cap: refusal.cap }, refusal.status);
+    }
 
     // GPU feature flag. gpus>0 requires the org's `gpu_enabled` to be set.
     // Toggled by an admin (POST /internal/admin/orgs/:id/gpu-enabled). Admin
@@ -5094,7 +5101,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: 'pool_fallback is only meaningful with a pool', code: 'bad_request' }, 400);
     }
     const reqPoolFallback = reqPool ? (body.pool_fallback ?? 'any') : null;
-    if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool)) {
+    // A runner create may name the runner pool without a grant (apiRunnerMayUsePool: every paying org).
+    if (reqPool && !isCrossOrgActor(auth) && !(apiRunnerCreate ? apiRunnerMayUsePool : orgMayUsePool)(auth?.orgId, reqPool)) {
       return c.json({
         error: `host pool '${reqPool}' is not enabled for this organization`,
         code: 'pool_not_enabled',
