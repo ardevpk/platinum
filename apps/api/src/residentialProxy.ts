@@ -177,38 +177,93 @@ export function configuredResidentialProviders(): string[] {
 export interface ResidentialProviderChoice {
   /** The configured providers, in order (configuredResidentialProviders). */
   order: readonly string[];
-  /** The provider the sandbox's grants came from last (residentialGrants.ts), if any. */
+  /** The provider the SESSION's grants come from (its record, residentialGrants.ts), if any. */
   current?: string | null;
-  /** The operator's per-org choice (limits.org_overrides[orgId].residentialProvider), if any. */
+  /** When the session last moved from one provider to another (epoch ms), if it ever did. */
+  movedAt?: number | null;
+  /** The operator's per-org choice (limits.org_overrides[orgId].residentialProvider).
+   *  Read for a session's FIRST grant only. */
   preferred?: string | null;
-  /** Not inside an unhealthy cooldown (residentialHealth.ts). */
+  /** Not inside an unhealthy cooldown (residentialHealth.ts): where a new session may go. */
   healthy: (name: string) => boolean;
+  /** Failing long enough to move a session off it (residentialHealth.ts down).
+   *  Absent: not healthy. */
+  down?: (name: string) => boolean;
+  /** Out of traffic, which is a spend limit and not an outage (residentialHealth.ts
+   *  exhausted: IPRoyal's sub-user empty because its refill is capped or the
+   *  pool is empty). Absent: never. */
+  exhausted?: (name: string) => boolean;
+  /** residential.failover_past_cap: an exhausted provider is skipped like a down one. */
+  failoverPastCap?: boolean;
+  /** Epoch ms, for the move hold. */
+  now?: number;
 }
 
+/** A session that moved stays where it went at least this long, whatever one
+ *  node's view says: two nodes that disagree must not bounce it between two
+ *  providers, which is two exit IPs. As long as an unhealthy cooldown. */
+export const RESIDENTIAL_MOVE_HOLD_MS = 10 * 60_000;
+
+/** The refusal codes a residential grant can carry (OPS.md 6c). The host is told
+ *  nothing but "no grant"; the code is in the control plane's log and page, and
+ *  the API answers it to a new request where it applies. */
+export type ResidentialRefusalCode = 'residential_proxy_budget_exhausted' | 'residential_provider_exhausted';
+
+export type ResidentialProviderDecision =
+  | { provider: string; moved: boolean }
+  | { refused: 'residential_provider_exhausted'; provider: string };
+
 /**
- * Which configured provider serves one sandbox, or null when none is configured.
+ * Which configured provider serves one residential SESSION (a profile's, or one
+ * sandbox's: residentialSessionKey), or null when none is configured.
  *
- *   1. The operator's per-org provider, while it is configured and healthy.
- *   2. The provider the sandbox already has, while it is configured and healthy.
- *      A sticky session is an exit IP, and moving it to another provider is a
- *      new IP: a grant refresh (every 5 minutes, upstream.go upstreamCredTTL)
- *      must not move it while the provider it has keeps working, and a provider
- *      that recovers does not pull back the sandboxes that left it.
- *   3. The first healthy provider in the deployment's order.
- *   4. Nothing healthy: the same order with health ignored (per-org, current,
- *      first). Health only ever reorders; it never refuses. A probe that cannot
- *      reach any provider says more about the probe than about every provider,
- *      and the host already fails each connection closed on its own.
+ * A session that has a provider keeps it. A sticky session is an exit IP, and
+ * another provider is another IP, so:
+ *   - a grant refresh (every 5 minutes, upstream.go upstreamCredTTL) never moves it;
+ *   - a provider that recovers, or the org's preferred one, never pulls it back;
+ *   - it moves only when its provider is DOWN (failing for longer than one probe
+ *     interval on this node, residentialHealth.ts), not merely in a cooldown,
+ *     and not within RESIDENTIAL_MOVE_HOLD_MS of its last move;
+ *   - it moves to the first provider in order that is healthy and not exhausted;
+ *     with none, it stays: health only ever reorders.
+ *
+ * A session's FIRST grant takes the org's preferred provider, then the order:
+ * the first healthy one, or with nothing healthy the first one.
+ *
+ * EXHAUSTED IS A REFUSAL, NOT A FAILOVER. A provider out of traffic has hit a
+ * spend limit (IPRoyal: residential.monthly_cap_gb reached, or its auto top-up
+ * failing). Moving its sessions to the next provider, which may be pay as you
+ * go with no cap, would turn the limit into a switch. So a session on it, or a
+ * new session whose turn lands on it, is refused (residential_provider_exhausted)
+ * and the host fails its connections closed, unless the operator set
+ * residential.failover_past_cap, which treats it like a down provider.
  */
-export function chooseResidentialProvider(c: ResidentialProviderChoice): string | null {
+export function chooseResidentialProvider(c: ResidentialProviderChoice): ResidentialProviderDecision | null {
   const usable = (n: string | null | undefined): n is string => !!n && c.order.includes(n);
-  if (usable(c.preferred) && c.healthy(c.preferred)) return c.preferred;
-  if (usable(c.current) && c.healthy(c.current)) return c.current;
-  const first = c.order.find((n) => c.healthy(n));
-  if (first) return first;
-  if (usable(c.preferred)) return c.preferred;
-  if (usable(c.current)) return c.current;
-  return c.order[0] ?? null;
+  const exhausted = c.exhausted ?? (() => false);
+  const down = c.down ?? ((n: string) => !c.healthy(n));
+  const pastCap = c.failoverPastCap === true;
+  const now = c.now ?? Date.now();
+
+  if (usable(c.current)) {
+    const cur = c.current;
+    if (exhausted(cur) && !pastCap) return { refused: 'residential_provider_exhausted', provider: cur };
+    const held = c.movedAt != null && now - c.movedAt < RESIDENTIAL_MOVE_HOLD_MS;
+    const mustMove = exhausted(cur) || (down(cur) && !held);
+    if (!mustMove) return { provider: cur, moved: false };
+    const to = c.order.find((n) => n !== cur && c.healthy(n) && !exhausted(n));
+    if (to) return { provider: to, moved: true };
+    if (exhausted(cur)) return { refused: 'residential_provider_exhausted', provider: cur };
+    return { provider: cur, moved: false };
+  }
+
+  // First grant (or its provider is no longer configured here).
+  const candidates = [...new Set([...(usable(c.preferred) ? [c.preferred] : []), ...c.order])];
+  const eligible = pastCap ? candidates.filter((n) => !exhausted(n)) : candidates;
+  const pick = eligible.find((n) => c.healthy(n)) ?? eligible[0];
+  if (!pick) return candidates.length ? { refused: 'residential_provider_exhausted', provider: candidates[0]! } : null;
+  if (exhausted(pick)) return { refused: 'residential_provider_exhausted', provider: pick };
+  return { provider: pick, moved: false };
 }
 
 export class ResidentialProxyUnavailable extends Error {
@@ -221,6 +276,16 @@ export class ResidentialProxyRequiresPayment extends Error {
   readonly code = 'residential_proxy_requires_payment';
   constructor() {
     super('the residential proxy is available once your organization has bought credits; trial and promotional credit do not count. Buy credits on the billing page, then try again');
+  }
+}
+
+/** This deployment moved residential.monthly_cap_gb this UTC month, every provider
+ *  together (residentialBudget.ts). Answered 503: it is the deployment's limit, not
+ *  the caller's. */
+export class ResidentialProxyBudgetExhausted extends Error {
+  readonly code = 'residential_proxy_budget_exhausted';
+  constructor() {
+    super('residential proxy traffic on this deployment has reached its monthly limit; try again next month or contact support');
   }
 }
 

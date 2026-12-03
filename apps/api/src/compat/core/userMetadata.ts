@@ -38,6 +38,7 @@ const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'forkedFrom',
   'clonedFrom',
   'residentialProvider', // the residential provider a grant came from (residentialGrants.ts)
+  'residentialProviderMovedAt',
 ]);
 
 /** The caller's metadata as Dict[str, str]: platform keys dropped, any
