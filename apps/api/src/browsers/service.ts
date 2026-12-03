@@ -30,6 +30,7 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -84,6 +85,7 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
@@ -331,6 +333,8 @@ type CreateInput = {
   headful?: boolean;
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** The caller's owner tags (metadata.ts), checked by the route. */
+  metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -361,6 +365,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
+    metadata: input.metadata ?? null,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -399,6 +404,7 @@ async function initialize(
   const t0 = Date.now();
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
+    // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
     // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
@@ -436,7 +442,7 @@ async function initialize(
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id });
+    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
@@ -543,8 +549,10 @@ async function loadView(auth: AuthCtx, id: string): Promise<BrowserView> {
   return view(row, sbx);
 }
 
-export async function listBrowsers(auth: AuthCtx, limit: number, offset: number) {
-  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt));
+/** One page of this region's browsers, newest first. `match`: only browsers whose metadata
+ *  has every pair (metadata.ts). */
+export async function listBrowsers(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}) {
+  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt), metadataWhere(browsers.metadata, match));
   const [rows, [{ n }]] = await Promise.all([
     db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
       .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))

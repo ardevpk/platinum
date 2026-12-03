@@ -16,9 +16,26 @@
 // A future refinement could source request bodies from a zod-only schema module.
 
 import { API_SANDBOX_STATES } from '../sandboxState';
+import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
+
+// A browser's or a saved profile's owner tags (browsers/metadata.ts).
+const OwnerMetadata = (extra = ''): JSON => ({
+  type: 'object',
+  additionalProperties: { type: 'string', minLength: 1, maxLength: METADATA_VALUE_MAX },
+  maxProperties: METADATA_MAX_KEYS,
+  description: `String tags, such as the id of the end user a platform runs this for. At most ${METADATA_MAX_KEYS} keys of `
+    + `1-${METADATA_KEY_MAX} characters from A-Z a-z 0-9 _ . : -, values of 1-${METADATA_VALUE_MAX} characters, 16 KiB in all.${extra}`,
+});
+// metadata[key]=value on a list: exact match on each pair, all of them.
+const metadataFilterParam = (what: string): JSON => ({
+  name: 'metadata', in: 'query', required: false, style: 'deepObject', explode: true,
+  schema: { type: 'object', additionalProperties: { type: 'string', minLength: 1 }, maxProperties: METADATA_FILTER_MAX_KEYS },
+  description: `metadata[key]=value: only ${what} whose metadata has every pair given, each value exactly. `
+    + `At most ${METADATA_FILTER_MAX_KEYS} keys; any other metadata parameter is a 400.`,
+});
 
 // Inline image spec (mirror of ImageSpecZ input).
 const ImageSpec: JSON = {
@@ -149,8 +166,9 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      metadata: OwnerMetadata(' `{}` when the create gave none.'),
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -174,7 +192,7 @@ export const COMPONENTS: Record<string, JSON> = {
           server: { type: 'string', maxLength: 1024, description: 'http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.' },
           username: { type: 'string', maxLength: 255 },
           password: { type: 'string', maxLength: 255, description: 'Sealed at rest; never returned, logged or echoed in an error.' },
-          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country. Omitted: the country an exit-IP lookup through the proxy reports.' },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.' },
         },
         required: ['server'],
       },
@@ -221,8 +239,14 @@ export const COMPONENTS: Record<string, JSON> = {
       saved_at: { type: ['string', 'null'], description: 'Last save or upload; null until the first.' },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      exportable: {
+        type: 'boolean',
+        description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
+      },
+      metadata: OwnerMetadata(' `{}` when none was given.'),
     },
-    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -1430,7 +1454,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           {
             type: 'object', additionalProperties: false,
             properties: {
-              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy\'s exit country. Default: the proxy\'s country when it names one, else US.' },
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: the proxy\'s country, else the exit country a lookup through the proxy finds; else US.' },
               timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
               locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
               platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },
@@ -1441,12 +1465,25 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       proxy: ref('BrowserProxy'),
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
     },
   },
   'POST /v1/browsers/profiles': {
     type: 'object',
-    properties: { name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' } },
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' },
+      exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
+    },
     required: ['name'],
+  },
+  'PATCH /v1/browsers/profiles/{id}': {
+    type: 'object',
+    description: 'Give at least one field.',
+    properties: {
+      exportable: { type: 'boolean', description: 'false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed.' },
+      metadata: OwnerMetadata(' Replaces the profile\'s metadata whole.'),
+    },
   },
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
   'POST /v1/browsers/{id}/save-profile': {
@@ -1828,6 +1865,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'PATCH /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
   'DELETE /v1/browsers/profiles/{id}': {
     '200': {
       type: 'object',
@@ -2401,6 +2439,9 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };
+// Both browser lists take the metadata filter, ahead of their paging parameters.
+QUERY_PARAMS['GET /v1/browsers'].unshift(metadataFilterParam('browsers'));
+QUERY_PARAMS['GET /v1/browsers/profiles'].unshift(metadataFilterParam('profiles'));
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
   'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],

@@ -1,5 +1,5 @@
 {
-  "id": "af90274f-0c41-4b2d-863c-ad0900e93aa6",
+  "id": "53ad2659-253c-4d40-bd7c-b6bd22c42a22",
   "prevId": "55816bbb-184a-44f8-af0b-69e3cf0bbe17",
   "version": "7",
   "dialect": "postgresql",
@@ -4244,6 +4244,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "exportable": {
+          "name": "exportable",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "metadata": {
+          "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -4420,6 +4433,12 @@
         },
         "proxy_enc": {
           "name": "proxy_enc",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "metadata": {
+          "name": "metadata",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
@@ -6643,169 +6662,6 @@
       },
       "foreignKeys": {},
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.host_util_samples": {
-      "name": "host_util_samples",
-      "schema": "",
-      "columns": {
-        "ts": {
-          "name": "ts",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "host_id": {
-          "name": "host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "region": {
-          "name": "region",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "pool": {
-          "name": "pool",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "cpu_total": {
-          "name": "cpu_total",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "cpu_allocated": {
-          "name": "cpu_allocated",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "cpu_used_pct": {
-          "name": "cpu_used_pct",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ram_total_mb": {
-          "name": "ram_total_mb",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "ram_allocated_mb": {
-          "name": "ram_allocated_mb",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "mem_used_pct": {
-          "name": "mem_used_pct",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "vm_slice_mem_pct": {
-          "name": "vm_slice_mem_pct",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "running": {
-          "name": "running",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "stopped": {
-          "name": "stopped",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "vm_sampled": {
-          "name": "vm_sampled",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "vm_declared_mb": {
-          "name": "vm_declared_mb",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "vm_used_mb": {
-          "name": "vm_used_mb",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "residency_p50": {
-          "name": "residency_p50",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "residency_p90": {
-          "name": "residency_p90",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "residency_max": {
-          "name": "residency_max",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "vm_cpu_cores": {
-          "name": "vm_cpu_cores",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "host_util_samples_region_ts_idx": {
-          "name": "host_util_samples_region_ts_idx",
-          "columns": [
-            {
-              "expression": "region",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "ts",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {
-        "host_util_samples_ts_host_id_pk": {
-          "name": "host_util_samples_ts_host_id_pk",
-          "columns": [
-            "ts",
-            "host_id"
-          ]
-        }
-      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

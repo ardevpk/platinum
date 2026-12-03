@@ -28,7 +28,7 @@
       "after": 31.4,
       "n": 7,
       "where": "local",
-      "source": "bun scratch time-sampler.ts against Postgres 15 with all migrations to 0217 and synthetic rows; median of 7, max 37.1 ms; the sandboxes scan reads 186 shared buffers (EXPLAIN ANALYZE, BUFFERS)"
+      "source": "bun scratch time-sampler.ts against Postgres 15 with all migrations to 0219 and synthetic rows; median of 7, max 37.1 ms; the sandboxes scan reads 186 shared buffers (EXPLAIN ANALYZE, BUFFERS)"
     },
     {
       "name": "loadHostUsage wall time for a 90-day window over 4,034 host-hour samples",

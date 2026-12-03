@@ -388,6 +388,16 @@
           },
           "updated_at": {
             "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "maxProperties": 50,
+            "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none."
           }
         },
         "required": [
@@ -401,7 +411,8 @@
           "web_bot_auth",
           "last_error",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "metadata"
         ]
       },
       "BrowserProxyView": {
@@ -495,7 +506,7 @@
               "country": {
                 "type": "string",
                 "pattern": "^[A-Za-z]{2}$",
-                "description": "Exit country. Omitted: the country an exit-IP lookup through the proxy reports."
+                "description": "ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports."
               }
             },
             "required": [
@@ -601,6 +612,20 @@
           },
           "updated_at": {
             "type": "string"
+          },
+          "exportable": {
+            "type": "boolean",
+            "description": "false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed."
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "maxProperties": 50,
+            "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given."
           }
         },
         "required": [
@@ -611,7 +636,9 @@
           "state_bytes",
           "saved_at",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "exportable",
+          "metadata"
         ]
       },
       "BrowserStorageState": {
@@ -4749,6 +4776,65 @@
             "description": "Unauthorized"
           }
         }
+      },
+      "patch": {
+        "operationId": "patchV1BrowsersProfilesId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Give at least one field.",
+                "properties": {
+                  "exportable": {
+                    "type": "boolean",
+                    "description": "false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed."
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "maxProperties": 50,
+                    "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Replaces the profile's metadata whole."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
       }
     },
     "/v1/browsers/{id}": {
@@ -6852,6 +6938,22 @@
         "operationId": "getV1Browsers",
         "parameters": [
           {
+            "name": "metadata",
+            "in": "query",
+            "required": false,
+            "style": "deepObject",
+            "explode": true,
+            "schema": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxProperties": 5
+            },
+            "description": "metadata[key]=value: only browsers whose metadata has every pair given, each value exactly. At most 5 keys; any other metadata parameter is a 400."
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -6970,7 +7072,7 @@
                             "type": "string",
                             "minLength": 2,
                             "maxLength": 2,
-                            "description": "ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's country when it names one, else US."
+                            "description": "ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US."
                           },
                           "timezone": {
                             "type": "string",
@@ -7005,6 +7107,16 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key."
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "maxProperties": 50,
+                    "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it."
                   }
                 }
               }
@@ -7047,6 +7159,22 @@
       "get": {
         "operationId": "getV1BrowsersProfiles",
         "parameters": [
+          {
+            "name": "metadata",
+            "in": "query",
+            "required": false,
+            "style": "deepObject",
+            "explode": true,
+            "schema": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxProperties": 5
+            },
+            "description": "metadata[key]=value: only profiles whose metadata has every pair given, each value exactly. At most 5 keys; any other metadata parameter is a 400."
+          },
           {
             "name": "limit",
             "in": "query",
@@ -7121,6 +7249,21 @@
                     "minLength": 1,
                     "maxLength": 64,
                     "description": "Unique in the org."
+                  },
+                  "exportable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "false makes a sealed profile: it loads and saves, and its state is never downloaded."
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "maxProperties": 50,
+                    "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it."
                   }
                 },
                 "required": [
