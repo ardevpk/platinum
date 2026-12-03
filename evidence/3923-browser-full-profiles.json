@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-full-profiles",
   "pr": 3923,
-  "commit": "a6edb1a6463e5b22ad0bb038c49707a82daaacba",
+  "commit": "2f4a11bc7e4b005dc448b4815d3214b95bef2096",
   "claim": "A full browser profile carries 4 of 4 login stores into a fresh Chromium (cookie, localStorage, IndexedDB, saved password); a storage-state profile carries 2 of 4.",
   "metrics": [
     {
@@ -15,13 +15,13 @@
       "source": "cd apps/api && bun test src/browsers/guest/fullProfile.e2e.test.ts: real Chromium 159.0.8154.6 under a supervisor-like loop with the guest's CHROMIUM_FLAGS and scripts. Stores: a persistent httpOnly cookie (/me signs in), localStorage, an IndexedDB record, a saved password (a Login Data row opening with the v10 key). Before: storage-state capture and load (profileGuest.ts) keep cookie and localStorage. After: archive-capture, ArchiveInspector, seal, archive-load into a fresh browser keep all 4. 6 runs, same result."
     },
     {
-      "name": "crafted archives the checker accepted (the reviewer's 5 tar-differential cases and 2 zstd bombs)",
-      "unit": "archives of 7",
-      "before": 7,
+      "name": "crafted archives the checker accepted (the reviewer's tar, pax, dot-path and zstd cases)",
+      "unit": "archives of 13",
+      "before": 13,
       "after": 0,
-      "n": 7,
+      "n": 13,
       "where": "local",
-      "source": "bun insp.ts over review-b/out/{dirsize,symsize,paxthenL,global,sparse,bomb27,bomb3}.tar.zst: inspectArchive at the reviewed head accepted all 7; at this commit each is refused as archive_invalid (directory with a size, symbolic link, both a pax path and a GNU long name, global pax header, pax key GNU.sparse.name, window over 8 MiB)."
+      "source": "bun insp.ts over review-b/out: dirsize, symsize, paxthenL, global, sparse, bomb27, bomb3, trail3, trail27, v3-malformed, v4-hexsize, v6-dotend, infile3. Accepted at the reviewed heads (the first 7 at 0990aa470, v3/v4/v6 and infile3 at b38825633, the 2 trail files refused there already but by the window or padding rule); all 13 refused at this commit. v8 (an xattr pax record, ignored by tar without --xattrs) is accepted."
     },
     {
       "name": "memory held by 4 open uploads of a 27 KB zstd --long=27 archive (tar plus 900 MB of zeros)",
@@ -31,6 +31,15 @@
       "n": 1,
       "where": "local",
       "source": "bun rss.ts bomb27.tar.zst 4: RSS growth with 4 ArchiveInspectors fed all but the last 16 bytes and held 8 s. Before: 536 MiB and 2363 ms CPU each (cpu.ts). After: the first write is refused (window over 8 MiB) after 4 ms of CPU, so nothing is held."
+    },
+    {
+      "name": "CPU to refuse a 28 KB archive holding 900 MB of zeros in one regular file",
+      "unit": "ms",
+      "before": 1799,
+      "after": 159,
+      "n": 1,
+      "where": "local",
+      "source": "bun cpu.ts review-b/out/infile3.tar.zst: inspectArchive at b38825633 decoded all 900 MB (1799 ms user CPU, wall 2731 ms); at this commit the ratio cap (200x past 64 MiB) refuses it after 159 ms. infile19 (zstd -19): 1716 ms to 149 ms."
     },
     {
       "name": "IndexedDB record read back in a fresh sandbox of the pinned browser image after a round trip",
@@ -87,7 +96,7 @@
     {
       "id": "verify/giga/checks_browsers_full_profile.py::browsers.full_profile_archive",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.full_profile_archive against bun src/server.ts at 1d53b823a with a moto S3 endpoint: PASS, runs 20261202T204050-7b6e51, 20261203T004033-91d6f7 and 20261203T014141-49eedf (after the review fix)",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.full_profile_archive against bun src/server.ts at 1d53b823a with a moto S3 endpoint: PASS, runs 20261202T204050-7b6e51, 20261203T004033-91d6f7, 20261203T014141-49eedf (after the first review fix) and 20261203T015931-53a71c (after the second)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "The same run against an API at c0282ed1e with only the check copied in (run 20261202T204253-7f6c95): FAIL, create a full profile -> 400 body: Unrecognized key \"format\"."
@@ -101,19 +110,20 @@
       "without_change": "With verifyTree(fresh) commented out of the guest load, an archive holding a symbolic link Default/evil staged past the checker loaded: expect(refusedLink.ok).toBe(false) received true."
     },
     {
-      "id": "apps/api/src/browsers/profileArchive.test.ts (traversal, links, devices, caps, pruning, downgrade, seal and AAD, the giga archives, the 5 tar differentials, window and padding bombs)",
+      "id": "apps/api/src/browsers/profileArchive.test.ts (traversal, links, devices, caps, pruning, downgrade, seal and AAD, giga archives, tar differentials, bombs, strict pax, dot parts, ratio)",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/profileArchive.test.ts: 25 pass, 0 fail",
+      "command": "cd apps/api && bun test src/browsers/profileArchive.test.ts: 29 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Before the review fix: 16 pass, 9 fail; the five GNU tar differential cases (a)-(e), the trailing-slash file and second long name, the window over 8 MiB, the padding cap, and the Singleton link were accepted."
+      "without_change": "Before the first review fix: 16 pass, 9 fail (the five GNU tar differentials, trailing-slash file, second long name, window over 8 MiB, padding, Singleton link accepted). Before the second: 26 pass, 3 fail (a pax record without =, size=0x0400, a length mismatch and a repeated key, Default/d/., and the 200x ratio accepted)."
     },
     {
       "id": "apps/api/src/browsers/profileArchiveGuest.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/profileArchiveGuest.test.ts: 1 pass (real processes named like a stopped supervisor and a running capture: the release continues one and ends the other)",
+      "command": "cd apps/api && bun test src/browsers/profileArchiveGuest.test.ts: 3 pass (stand-in processes: release continues a stopped supervisor and ends a capture; a stale watchdog is a no-op; release ends a watchdog)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "With the b38825633 watchdog (sleep; kill -CONT, no hold file) and release (no watchdog kill): 1 pass, 2 fail. The stale watchdog continued the supervisor (expected T, received S), and the release left the watchdog sleeping."
     },
     {
       "id": "apps/api/src/api/browsers.int.test.ts, browsers.tenancy.int.test.ts, browsers/image.test.ts, browsers/metadataFanout.test.ts, openapi tests",
@@ -140,16 +150,16 @@
     },
     {
       "kind": "giga",
-      "commit": "a6edb1a6463e5b22ad0bb038c49707a82daaacba",
+      "commit": "2f4a11bc7e4b005dc448b4815d3214b95bef2096",
       "result": "pass",
-      "detail": "browsers.full_profile_archive PASS on a local API (run 20261203T014141-49eedf, after the review fix). Versions 1 and 2 kept and downloaded byte for byte, rollback, traversal and gzip refused with no version added, state refused on a full profile, and a sealed full profile refused its archive to the run's key and the operator credential. Objects went through Bun's S3 client to a moto endpoint and were gone after delete.",
+      "detail": "browsers.full_profile_archive PASS on a local API (run 20261203T015931-53a71c, after both review fixes). Versions 1 and 2 kept and downloaded byte for byte, rollback, traversal and gzip refused with no version added, state refused on a full profile, and a sealed full profile refused its archive to the run's key and the operator credential. Objects went through Bun's S3 client to a moto endpoint and were gone after delete.",
       "source": "verify/giga/giga.py run --target local --check browsers.full_profile_archive, API from bun src/server.ts on Postgres 18 with every migration and PT_S3_* pointed at moto_server"
     },
     {
       "kind": "ci",
-      "commit": "a6edb1a6463e5b22ad0bb038c49707a82daaacba",
+      "commit": "2f4a11bc7e4b005dc448b4815d3214b95bef2096",
       "result": "pass",
-      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api; browsers.int 24, tenancy 7, image 18, metadataFanout 1 pass. Pairwise merge-tree with every open browser branch and gh/main 67773114f: hand-written files clean; only _journal.json and generated files conflict, with #3914, #3921, #3922 and #3924.",
+      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api; profileArchive 29, profileArchiveGuest 3, browsers.fullprofiles.int 10, browsers.int 24, tenancy 7, image 18, the Chromium e2e 1 pass. Pairwise merge-tree with every open browser branch and gh/main 67773114f: hand-written files clean.",
       "source": "bun x tsc --noEmit -p .; bun test of each file; git merge-tree --write-tree --name-only HEAD against each open browser branch and gh/main"
     }
   ],
