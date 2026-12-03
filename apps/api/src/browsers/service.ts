@@ -29,6 +29,7 @@ import {
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  DOH_ENV,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -453,7 +454,12 @@ async function initialize(
       : undefined;
     const restricted = input.cdp_access === 'restricted';
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
-    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}) };
+    // A managed proxy's DNS-over-HTTPS policy is written by the supervisor before Chromium first
+    // starts when the env names it (image.ts DOH_ENV), and by the proxy step before its restart.
+    const envVars = {
+      ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
+      ...(proxy?.type === 'managed' ? { [DOH_ENV]: '1' } : {}),
+    };
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,

@@ -21,7 +21,7 @@ import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
-  blockedView, BLOCKED_CAPACITY,
+  blockedView, BLOCKED_CAPACITY, browserResidential,
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
@@ -4368,6 +4368,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // source's (asCaller's inheritedNetwork). It is checked below exactly
       // like a policy the caller sent.
       netPolicy = normalizeNetwork(raw) ?? c.get('inheritedNetwork') ?? null;
+      // A managed-proxy browser's sandbox (only the browsers service's create carries the
+      // service channel): its residential proxy carries the browser's web traffic and nothing
+      // else, with no bypass (network.ts browserResidential).
+      if (serviceMeta && netPolicy?.residential) netPolicy = browserResidential(netPolicy);
     } catch (e: any) {
       return c.json({ error: String(e?.message ?? e), code: e instanceof ResidentialProxyUnavailable ? e.code : 'network_policy_invalid' }, 400);
     }

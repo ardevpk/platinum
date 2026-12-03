@@ -253,8 +253,9 @@ export interface NetworkPolicy {
   proxy: boolean;
   /** Residential proxy (residentialProxy.ts). Absent = off. `bypass` is the
    *  complete list of hosts dialed directly: defaults plus the caller's. Holds
-   *  no credential: the host fetches the proxy URL separately. */
-  residential?: { country: string | null; bypass: string[] };
+   *  no credential: the host fetches the proxy URL separately. `webOnly`: a
+   *  browser's sandbox (browserResidential), never a caller's. */
+  residential?: { country: string | null; bypass: string[]; webOnly?: true };
 }
 
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
@@ -430,6 +431,33 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
   return { country, bypass };
 }
 
+/**
+ * The residential proxy of a managed-proxy browser's sandbox: the browsers service's create
+ * (sandboxes.ts serviceMetadataOf; browsers/proxy.ts sandboxNetwork), never a caller's, so a
+ * plain sandbox's residential proxy keeps its documented shape. Measured on Dev 2026-12-03, a
+ * managed browser with the plain shape loaded http://portquiz.net:8080 from the datacenter
+ * address while :443 left residential, held Google's GCM connection on :5228 from it in 4 of 4
+ * browsers, resolved over 1.1.1.1/8.8.8.8 from it, and dialed github.com directly. So:
+ *
+ * - `webOnly` (host egresspolicy.Wire.WebOnly, netPolicyV 5): the guest sends nothing past the
+ *   egress proxy (TCP :80/:443, through the exit) but DNS to the image's own resolvers. An
+ *   older host ignores the field and enforces the rest; placement does not wait for it.
+ * - those resolvers in `allowDns`, which webOnly leaves open. Chromium resolves over HTTPS
+ *   through the exit (image.ts DOH_POLICY); the guest's plain DNS stays because the exit check
+ *   (browsers/proxy.ts), the request signer and Chromium's one lookup of its DoH server use it.
+ * - no bypass: every name a page loads goes through the exit, also the package hosts and
+ *   *.platinum.dev (any tenant serves pages from a preview URL there) a plain sandbox dials
+ *   directly.
+ */
+export function browserResidential(p: NetworkPolicy): NetworkPolicy {
+  if (!p.residential) return p;
+  return {
+    ...p,
+    allowDns: uniq([...p.allowDns, ...GUEST_RESOLVERS]),
+    residential: { country: p.residential.country, bypass: [], webOnly: true },
+  };
+}
+
 /** The legacy {mode, cidrs} surface, expressed in the canonical model. */
 export function policyFromLegacy(mode: 'allow' | 'deny', cidrs: string[]): NetworkPolicy {
   return {
@@ -459,9 +487,13 @@ export function legacyView(p: NetworkPolicy): { mode: 'allow' | 'deny'; cidrs: s
 
 /** Host-agent wire payload for `sandbox.egress_policy`. A host that predates
  *  `upstream` rejects proxy=true with no domains or rules, so it fails the
- *  apply closed instead of running the sandbox from its datacenter address. */
+ *  apply closed instead of running the sandbox from its datacenter address.
+ *  `webOnly` only when set, so every other payload is byte-identical to before. */
 export function toHostPayload(sandboxId: string, p: NetworkPolicy) {
-  return { sandboxId, ...legacyView(p), ...p, upstream: !!p.residential, bypass: p.residential?.bypass ?? [] };
+  return {
+    sandboxId, ...legacyView(p), ...p, upstream: !!p.residential, bypass: p.residential?.bypass ?? [],
+    ...(p.residential?.webOnly ? { webOnly: true as const } : {}),
+  };
 }
 
 /**

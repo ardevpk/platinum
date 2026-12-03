@@ -268,6 +268,33 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
 `;
 
+/**
+ * A managed-proxy browser resolves names over HTTPS, in Chromium's secure mode (no fallback to
+ * the system resolver), so its lookups leave through the residential exit with its pages. With
+ * the system resolver Chromium asked 1.1.1.1 and 8.8.8.8 from the host's address, and DNS-leak
+ * pages (bash.ws, browserleaks, ip-api's edns) showed Paris resolvers beside a US exit (Dev,
+ * 2026-12-03). Measured on a Dev browser with this policy and the guest's resolver set to Google
+ * alone: bash.ws saw Cloudflare's resolvers only, against 28 Google lookups without it; Chromium
+ * still asks the system resolver once, for the DoH server's own name (with no system resolver
+ * at all no name resolved). Cloudflare's template is the one Chrome's own settings offer.
+ *
+ * Chromium reads managed policy only when it starts (RESTART_CHROMIUM_CMD), so it is written
+ * twice, like the restricted policy: by the supervisor before the first start, when the create's
+ * env names it (DOH_ENV; a guest file, so the entrypoint stays under its cap), and by the create
+ * before the Chromium restart that puts the proxy's switches in (proxy.ts applyProxy), for a
+ * guest restored before the host wrote that env.
+ */
+export const DOH_ENV = 'PT_BROWSER_DOH';
+export const DOH_TEMPLATE = 'https://chrome.cloudflare-dns.com/dns-query';
+export const DOH_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-doh.json';
+export const DOH_POLICY = { DnsOverHttpsMode: 'secure', DnsOverHttpsTemplates: DOH_TEMPLATE } as const;
+const dohPolicySh = () => {
+  const dir = DOH_POLICY_FILE.replace(/\/[^/]+$/, '');
+  return `mkdir -p ${dir} && printf %s '${JSON.stringify(DOH_POLICY)}' >${DOH_POLICY_FILE}.new && mv -f ${DOH_POLICY_FILE}.new ${DOH_POLICY_FILE}`;
+};
+const WRITE_DOH_POLICY = `[ -z "$${DOH_ENV}" ] || sh $R/doh.sh || exit 1
+`;
+
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
 const X_SOCKETS = '/tmp/.X11-unix';
@@ -316,6 +343,8 @@ const guestBundle = (flags: readonly string[]) => brotliCompressSync(JSON.string
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
   'watch.sh': WATCH_SH,
   'wba-signer.js': shrinker.transformSync(WBA_SIGNER_SCRIPT),
+  // A managed-proxy browser's DNS-over-HTTPS policy (DOH_POLICY), run when the env names it.
+  'doh.sh': dohPolicySh(),
 }), { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }).toString('base64');
 /** The files a supervisor writes into the run directory, by name, as the guest unpacks them. */
 export function guestFiles(supervisor: string): Record<string, string> {
@@ -423,7 +452,8 @@ fi
  * its New Tab page, which is one of Chromium's own pages: its CDP filter takes no command on
  * those (guest/cdp-filter.cjs), so a first tab that is one would be of no use to a client. Its
  * managed policy (RESTRICTED_POLICY_FILE) is written before Chromium first starts, once the
- * env is known (after CAPTURE_HOLD for a guest restored from the template's image).
+ * env is known (after CAPTURE_HOLD for a guest restored from the template's image). So is a
+ * managed-proxy browser's DNS-over-HTTPS policy (DOH_ENV, DOH_POLICY).
  *
  * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
  * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
@@ -449,7 +479,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${capture ? CAPTURE_HOLD : ''}${WRITE_RESTRICTED_POLICY}${display ? HEADFUL_DISPLAY : ''}(while :; do
+${capture ? CAPTURE_HOLD : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${display ? HEADFUL_DISPLAY : ''}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -624,8 +654,19 @@ export function wbaReadyCmd(waitS: number): string[] {
  *  its supervisor wrote none. One argv, no shell parsing of the policy: a temporary file moved into
  *  place, root's and 0644. */
 export function writeRestrictedPolicyCmd(): string[] {
+  return writePolicyCmd('restricted-policy', RESTRICTED_POLICY_FILE, restrictedPolicy(CHROMIUM_CDP_PORT));
+}
+
+/** For a create with a managed proxy: its DNS-over-HTTPS policy (DOH_POLICY), written by the
+ *  create as root before Chromium restarts on the proxy (proxy.ts applyProxy), as well as by the
+ *  supervisor when the create's env names it. The same one-argv write as the restricted policy. */
+export function writeDohPolicyCmd(): string[] {
+  return writePolicyCmd('doh-policy', DOH_POLICY_FILE, DOH_POLICY);
+}
+
+function writePolicyCmd(label: string, file: string, policy: unknown): string[] {
   return ['sh', '-c', 'mkdir -p "$1" && printf %s "$2" >"$3.new" && chown root:root "$3.new" && chmod 644 "$3.new" && mv -f "$3.new" "$3"',
-    'restricted-policy', RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, ''), JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT)), RESTRICTED_POLICY_FILE];
+    label, file.replace(/\/[^/]+$/, ''), JSON.stringify(policy), file];
 }
 
 /** Chromium reads its managed policy only when it starts (measured, Chrome for Testing 159: a

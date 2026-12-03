@@ -752,14 +752,15 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
-With the managed proxy, a failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, and its timezone and languages follow the `country` you pass. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
+With the managed proxy, the lookup is tried up to three times, each cut off after 4 seconds. A failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, and its timezone and languages follow the `country` you pass. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
 
 Notes:
 
 - Reads show `proxy` without the username or password. Platinum stores them encrypted and never logs or returns them. Inside the browser's VM, they sit unencrypted in a file only the proxy's forwarding process can read.
 - Your own proxy is reached from inside the browser's VM, so it must be reachable from the internet. Chromium resolves no hostnames itself; the proxy does.
 - Chromium's own background requests also go through the proxy.
-- The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. As for sandboxes, it carries ports 80 and 443. Hosts in the residential proxy's default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
+- The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. It carries ports 80 and 443, and the browser's VM sends nothing else apart from DNS queries to `1.1.1.1` and `8.8.8.8`: a page on another port, such as `http://example.com:8080`, does not load. Unlike a sandbox's residential proxy, it has no bypass list: `github.com` and `*.platinum.dev` go through the exit too.
+- With the managed proxy, Chromium resolves the hostnames pages use over DNS over HTTPS with Cloudflare's resolver, through the exit, not with the VM's DNS. A DNS leak test then sees Cloudflare's resolvers, reached from the exit's address.
 - The proxy is set at create and cannot be changed. Create a new browser to use a different one.
 
 ### One exit IP per profile

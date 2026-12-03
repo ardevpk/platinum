@@ -14,6 +14,7 @@ import {
   BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
+  DOH_ENV, DOH_POLICY, DOH_POLICY_FILE,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
@@ -337,6 +338,36 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(HEADFUL_SUPERVISOR).not.toContain('PT_BROWSER_CAPTURE');
   // Both still fit the template entrypoint cap.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
+});
+
+// A managed-proxy browser's DNS-over-HTTPS policy (DOH_POLICY): the supervisor writes it when the
+// create's env names it (DOH_ENV), after the hold has exported that env and before the CDP proxy
+// and Chromium start, in both supervisors. Without the env nothing is written, so every other
+// browser keeps the system resolver.
+test('the supervisor writes the DNS-over-HTTPS policy before Chromium starts, only when the env names it', () => {
+  const line = `[ -z "$${DOH_ENV}" ] || sh $R/doh.sh || exit 1`;
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const at = sup.indexOf(line);
+    expect(at).toBeGreaterThan(sup.indexOf('[ -z "$PT_BROWSER_CDP_ACCESS" ]'));
+    expect(at).toBeLessThan(sup.indexOf('node $R/cdp-proxy.js'));
+    expect(at).toBeLessThan(sup.indexOf('while :; do\n  for d in /proc'));
+  }
+  expect(BROWSER_SUPERVISOR.indexOf(line)).toBeGreaterThan(BROWSER_SUPERVISOR.indexOf('export "$l"'));
+  const sh = guestFiles(BROWSER_SUPERVISOR)['doh.sh'];
+  expect(sh).toBe(guestFiles(HEADFUL_SUPERVISOR)['doh.sh']);
+  // Run for real, the policy's path pointed into a scratch directory.
+  const d = mkdtempSync(join(tmpdir(), 'browser-doh-'));
+  const f = join(d, 'managed', 'pt-doh.json');
+  const run = (env: Record<string, string>) => Bun.spawnSync(['sh', '-c', `R=${d}; ${line}`], { env: { PATH: process.env.PATH ?? '', ...env } });
+  writeFileSync(join(d, 'doh.sh'), sh.replaceAll(DOH_POLICY_FILE, f).replaceAll(DOH_POLICY_FILE.replace(/\/[^/]+$/, ''), join(d, 'managed')));
+  expect(run({}).exitCode).toBe(0);
+  expect(() => readFileSync(f, 'utf8')).toThrow();
+  expect(run({ [DOH_ENV]: '1' }).exitCode).toBe(0);
+  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual(DOH_POLICY);
+  expect(DOH_POLICY_FILE).toBe('/etc/opt/chrome_for_testing/policies/managed/pt-doh.json');
+  // A write that fails ends the supervisor before Chromium starts (the create's wait then fails).
+  writeFileSync(join(d, 'doh.sh'), 'exit 3');
+  expect(run({ [DOH_ENV]: '1' }).exitCode).toBe(1);
 });
 
 test('a released guest takes its fingerprint from the create env, each value literal', () => {

@@ -211,6 +211,32 @@ def _proxy(ctx):
             if (p.get("type"), p.get("country"), p.get("server")) != ("managed", "US", None):
                 raise Fail(f"managed proxy reads {p}")
             ctx.metric("managed_proxy", {k: p.get(k) for k in ("exit_ip", "timezone", "locale")})
+            # Chromium resolves over HTTPS through the exit (image.ts DOH_POLICY): the managed policy
+            # is in place, and the running Chromium started after it was written (it reads policy at
+            # start only). A port other than 80/443 leaves nothing from a host that enforces webOnly
+            # (host-agent netPolicyV 5); an older host still lets it out, so that is a metric.
+            sid = b.get("sandbox_id")
+            out, _, _ = ctx.exec(sid, "f=/etc/opt/chrome_for_testing/policies/managed/pt-doh.json; cat $f; echo; "
+                                      "p=$(for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = chromium ] && "
+                                      "! tr '\\0' ' ' <$d/cmdline | grep -q -- --type= && echo ${d#/proc/} && break; done); "
+                                      "echo policy_mtime=$(stat -c %Y $f) chromium_start=$(( $(date +%s) - $(ps -o etimes= -p $p) ))",
+                                 timeout_ms=30000, check_rc=False)
+            lines = out.strip().splitlines()
+            try:
+                pol = json.loads(lines[0])
+            except (ValueError, IndexError):
+                raise Fail(f"no DNS-over-HTTPS policy in the managed browser's guest: {out[:200]!r}")
+            if pol != {"DnsOverHttpsMode": "secure", "DnsOverHttpsTemplates": "https://chrome.cloudflare-dns.com/dns-query"}:
+                raise Fail(f"DNS-over-HTTPS policy reads {pol}")
+            marks = dict(kv.split("=", 1) for kv in (lines[-1].split() if lines else []) if "=" in kv)
+            try:
+                if int(marks["chromium_start"]) + 1 < int(marks["policy_mtime"]):
+                    raise Fail(f"Chromium started before its DNS-over-HTTPS policy was written: {marks}")
+            except (KeyError, ValueError):
+                raise Fail(f"could not read Chromium's start against the policy: {out[-200:]!r}")
+            port, _, _ = ctx.exec(sid, "curl -s -m 8 -o /dev/null -w '%{http_code}' http://portquiz.net:8080/ || true",
+                                  timeout_ms=30000, check_rc=False)
+            ctx.metric("managed_proxy_port_8080", "blocked" if port.strip() in ("", "000") else f"open ({port.strip()})")
         finally:
             ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
     elif (code, b.get("code")) in ((400, "residential_proxy_unavailable"), (402, "residential_proxy_requires_payment")):

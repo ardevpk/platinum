@@ -6,14 +6,15 @@
 // Installs a module mock (../invmAgent): run in its own process (scripts/test-files.sh does).
 
 import { afterAll, beforeAll, expect, mock, test } from 'bun:test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { BROWSER_SUPERVISOR, guestFiles } from './image';
+import { BROWSER_SUPERVISOR, DOH_POLICY, DOH_POLICY_FILE, guestFiles, writeDohPolicyCmd, writeRestrictedPolicyCmd } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, LOOKUP_TRIES, LOOKUP_TRY_S, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { browserResidential } from '../api/network';
 import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
@@ -28,18 +29,27 @@ type Answer = { exit_code?: number; stdout?: string } | Error;
 let guestProbe: (url: string) => Answer = () => ({ exit_code: 0, stdout: '' });
 const probed: [string, string][] = [];
 const wroteFlags: string[] = [];
+// Every guest step in order: each probe's shell text, `doh` (the DoH policy write, image.ts
+// writeDohPolicyCmd), `flags` (the launch file), `restart` (Chromium killed for the supervisor).
+const steps: string[] = [];
+let dohExit = 0;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async (_sid: string, cmd: string[]) => {
+    if (cmd[3] === 'doh-policy') { steps.push('doh'); return { ok: true, exit_code: dohExit, stdout: '' }; }
+    if ((cmd[2] ?? '').includes('chromium*')) steps.push('restart');
     const m = /fwd\.js probe (\S+) '([^']+)'$/.exec(cmd[2] ?? '');
     if (!m) return { ok: true, exit_code: 0, stdout: '' };
     probed.push([m[1], m[2]]);
+    steps.push(cmd[2]);
     const a = guestProbe(m[2]);
     if (a instanceof Error) throw a;
     return { ok: true, ...a };
   },
-  writeFile: async (_sid: string, path: string, body: Uint8Array) => { if (path.endsWith('/flags')) wroteFlags.push(new TextDecoder().decode(body).trim()); },
+  writeFile: async (_sid: string, path: string, body: Uint8Array) => {
+    if (path.endsWith('/flags')) { wroteFlags.push(new TextDecoder().decode(body).trim()); steps.push('flags'); }
+  },
   deletePath: async () => ({ ok: true }),
 }));
 
@@ -125,9 +135,10 @@ const LOOKUP = { ok: true, status: 200, body: { ip: '198.51.100.20', country: 'U
 const NO_ANSWER = { ok: true, status: 0, body: null };
 const GUEST_DNS_FAILED = { ok: false, code: 'proxy_unreachable', error: 'cannot connect (ENOTFOUND)' };
 const managed = () => resolveProxy(ProxyInput.parse({ type: 'managed', country: 'US' }));
-const guest = (f: (url: string) => Answer) => { guestProbe = f; probed.length = 0; wroteFlags.length = 0; };
+const guest = (f: (url: string) => Answer) => { guestProbe = f; probed.length = 0; wroteFlags.length = 0; steps.length = 0; };
+const LOOKUPS = Array.from({ length: LOOKUP_TRIES }, (): [string, string] => ['direct', GEO_LOOKUP_URL]);
 
-test('the exit check leaves through the residential exit: another host than the lookup, on no bypass entry', () => {
+test('the exit check leaves through the residential exit: another host than the lookup, and a browser bypasses nothing', () => {
   const check = new URL(EXIT_CHECK_URL), lookup = new URL(GEO_LOOKUP_URL);
   expect(check.protocol).toBe('https:');
   expect(check.hostname).not.toBe(lookup.hostname);
@@ -136,6 +147,11 @@ test('the exit check leaves through the residential exit: another host than the 
   expect(bypassed('api.platinum.dev')).toBe(true);
   expect(bypassed(check.hostname)).toBe(false);
   expect(bypassed(lookup.hostname)).toBe(false);
+  // A browser's sandbox has no bypass at all (api/network.ts browserResidential): github.com and
+  // *.platinum.dev, which a plain residential sandbox dials directly, go through the exit too.
+  const plain = { v: 2 as const, allow: [], deny: [], domains: [], allowDns: [], rules: [], proxy: true,
+    residential: { country: 'us', bypass: [...RESIDENTIAL_DEFAULT_BYPASS] } };
+  expect(browserResidential(plain).residential).toEqual({ country: 'us', bypass: [], webOnly: true });
 });
 
 test('a managed lookup that answers sets the exit, and nothing else is asked', async () => {
@@ -146,15 +162,35 @@ test('a managed lookup that answers sets the exit, and nothing else is asked', a
   expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
 });
 
+test('a managed lookup is tried in short tries: a stalled first try is cut off and the next one answers', async () => {
+  let n = 0;
+  guest(() => (++n === 1 ? { exit_code: 124, stdout: '' } : say(LOOKUP)));
+  const r = await applyProxy('sbx_t', managed());
+  expect(r.exitIp).toBe('198.51.100.20');
+  expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_LOOKUP_URL]]);
+  // Each lookup is cut off in the guest after LOOKUP_TRY_S, so at most LOOKUP_TRIES * LOOKUP_TRY_S
+  // (12 s) of lookups against the forwarder's own 15 s before.
+  expect(steps.filter((s) => s.includes('fwd.js probe'))).toEqual(Array(2).fill(
+    `exec timeout -k 1 ${LOOKUP_TRY_S} setpriv --reuid=nobody --regid=nogroup --clear-groups -- node /run/pt-browser/fwd.js probe direct '${GEO_LOOKUP_URL}'`));
+  expect([LOOKUP_TRIES, LOOKUP_TRY_S]).toEqual([3, 4]);
+  // The command runs as written: coreutils timeout kills a probe that outlives its try.
+  const t0 = Date.now();
+  const cut = Bun.spawnSync(['sh', '-c', 'exec timeout -k 1 1 sleep 5']);
+  expect(cut.exitCode).toBe(124);
+  expect(Date.now() - t0).toBeLessThan(3_000);
+});
+
 test('a managed lookup that fails, through an exit that answers elsewhere, starts with no exit IP', async () => {
-  // No answer from the lookup (down, slow, dropped), a guest that cannot resolve it, a failed exec:
-  // the exit check answers, so the browser starts on the caller's country.
-  for (const lookup of [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), new Error('exec timed out'), { exit_code: 137, stdout: '' }]) {
+  // No answer from the lookup (down, slow, dropped), a guest that cannot resolve it, a failed exec,
+  // a try cut off: each try fails, the exit check answers, so the browser starts on the caller's country.
+  for (const lookup of [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), new Error('exec timed out'), { exit_code: 137, stdout: '' }, { exit_code: 124, stdout: '' }]) {
     guest((url) => (url === GEO_LOOKUP_URL ? lookup : say({ ok: true, status: 200, body: null })));
     const r = await applyProxy('sbx_t', managed());
     expect(r.exitIp).toBeNull();
     expect(r.geo).toEqual(launchGeo('US'));
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+    expect(probed).toEqual([...LOOKUPS, ['direct', EXIT_CHECK_URL]]);
+    // The exit check gets one full try, as before.
+    expect(steps.find((s) => s.includes(EXIT_CHECK_URL))).toStartWith('exec setpriv ');
     expect(wroteFlags).toHaveLength(1);
   }
   // Any HTTP answer from the lookup proves the exit, whatever its status or body: no second request.
@@ -180,9 +216,45 @@ test('a managed exit that answers neither request fails with 502 proxy_exit_unre
     expect([b.status, b.code]).toEqual([502, 'proxy_exit_unreachable']);
     expect(b.message).toContain('neither ipinfo.io nor www.cloudflare.com answered through it');
     expect(b.message).toContain(why);
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+    expect(probed).toEqual([...LOOKUPS, ['direct', EXIT_CHECK_URL]]);
     expect(wroteFlags).toEqual([]);
+    expect(steps.filter((s) => s === 'doh' || s === 'restart')).toEqual([]);
   }
+});
+
+// A managed proxy's Chromium resolves over HTTPS through the exit (image.ts DOH_POLICY). Chromium
+// reads managed policy only when it starts, so the policy goes in before the restart that puts
+// the proxy's switches in: on both paths, with the exit's own geo and with a followed identity.
+test('a managed proxy writes the DNS-over-HTTPS policy before Chromium restarts; a custom one does not', async () => {
+  for (const opts of [{}, { geo: false }, { follow: () => fingerprintFor('br_doh', { country: 'US', timezone: 'America/Chicago' }) }]) {
+    guest(() => say(LOOKUP));
+    await applyProxy('sbx_t', managed(), opts);
+    expect(steps.filter((s) => !s.includes('fwd.js probe'))).toEqual(['doh', 'flags', 'restart']);
+  }
+  guest(() => say(LOOKUP));
+  await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ server: 'http://p.example:3128' })));
+  expect(steps).not.toContain('doh');
+  expect(steps.slice(-2)).toEqual(['flags', 'restart']);
+  // A policy that cannot be written fails the step before Chromium restarts without it.
+  guest(() => say(LOOKUP));
+  dohExit = 1;
+  try {
+    await expect(applyProxy('sbx_t', managed())).rejects.toThrow('the DNS-over-HTTPS policy could not be written');
+    expect(steps.filter((s) => !s.includes('fwd.js probe'))).toEqual(['doh']);
+  } finally { dohExit = 0; }
+});
+
+test('the DNS-over-HTTPS policy: secure mode on Cloudflare\'s template, root\'s, beside the restricted policy, one argv', () => {
+  expect(DOH_POLICY).toEqual({ DnsOverHttpsMode: 'secure', DnsOverHttpsTemplates: 'https://chrome.cloudflare-dns.com/dns-query' });
+  const cmd = writeDohPolicyCmd();
+  expect(cmd.slice(3)).toEqual(['doh-policy', '/etc/opt/chrome_for_testing/policies/managed', JSON.stringify(DOH_POLICY), DOH_POLICY_FILE]);
+  expect(cmd[2]).toBe(writeRestrictedPolicyCmd()[2]);
+  // Run for real into a scratch directory: valid JSON, in place by a rename.
+  const d = mkdtempSync(join(tmpdir(), 'doh-policy-'));
+  const f = join(d, 'managed', 'pt-doh.json');
+  const run = Bun.spawnSync(['sh', '-c', cmd[2].replace(' && chown root:root "$3.new"', ''), 'doh-policy', join(d, 'managed'), cmd[5], f]);
+  expect(run.exitCode).toBe(0);
+  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual(DOH_POLICY);
 });
 
 test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer passes, with no second request', async () => {

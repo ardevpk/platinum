@@ -23,19 +23,24 @@
 // first asked: for a custom proxy it writes the forwarder's config and checks the
 // proxy with one HTTPS lookup through it (the exit IP, and its country and
 // timezone); a managed one is looked up the same way, straight out (the host
-// re-originates it). Then Chromium restarts with the proxy, a WebRTC policy that
-// never sends UDP around it, no QUIC, and a timezone and languages that match the
-// exit (geo.ts). A custom proxy that refuses the credentials fails the create with
-// 400 proxy_auth_failed, one that cannot be reached with 502 proxy_unreachable. A
-// managed one whose lookup gets no answer is asked once more through the same exit
-// (EXIT_CHECK_URL): no answer there either is a dead exit, 502
-// proxy_exit_unreachable. The browser is cleaned up in every case.
+// re-originates it), in up to LOOKUP_TRIES short tries. Then Chromium restarts with
+// the proxy, a WebRTC policy that never sends UDP around it, no QUIC, and a timezone
+// and languages that match the exit (geo.ts); a managed one also with its
+// DNS-over-HTTPS policy (image.ts DOH_POLICY). A custom proxy that refuses the
+// credentials fails the create with 400 proxy_auth_failed, one that cannot be
+// reached with 502 proxy_unreachable. A managed one whose lookup gets no answer is
+// asked once more through the same exit (EXIT_CHECK_URL): no answer there either is
+// a dead exit, 502 proxy_exit_unreachable. The browser is cleaned up in every case.
+//
+// A managed proxy's sandbox carries web traffic alone (api/network.ts
+// browserResidential): its host drops every other port and DNS to any resolver
+// but the image's own, and dials no host directly.
 
 import { z } from 'zod';
 import { decryptWithAad, encryptWithAad } from '../secrets';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
-import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
+import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT, writeDohPolicyCmd } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
@@ -188,14 +193,28 @@ export const GEO_LOOKUP_URL = 'https://ipinfo.io/json';
  * exit only shows as a TLS session that never completes: the probe's ok with status 0. That alone
  * cannot tell a dead exit from ipinfo.io being down, slow, or dropping residential addresses.
  *
- * This request decides. It goes to another operator than the lookup, and its name is not on the
- * residential bypass list (residentialProxy.ts RESIDENTIAL_DEFAULT_BYPASS, the only bypass a
- * browser's sandbox gets), so policy.go ViaUpstream sends it through the same exit. Any HTTP
- * status proves the exit carries traffic, since TLS to the real origin completed through it. No
- * answer from either fails the create: every page load would fail the same way.
+ * This request decides. It goes to another operator than the lookup, and a browser's sandbox
+ * dials no host directly (api/network.ts browserResidential: an empty bypass list), so
+ * policy.go ViaUpstream sends it through the same exit. Any HTTP status proves the exit carries
+ * traffic, since TLS to the real origin completed through it. No answer from either fails the
+ * create: every page load would fail the same way.
  */
 export const EXIT_CHECK_URL = 'https://www.cloudflare.com/cdn-cgi/trace';
+/**
+ * A managed proxy's lookup is tried up to LOOKUP_TRIES times, each cut off in the guest after
+ * LOOKUP_TRY_S, before the exit check. One try used to wait out the forwarder's own 15 s: 6 of
+ * 46 managed creates on Dev (2026-12-03) came back with no exit IP after 18 to 85 s, while the
+ * same lookup run by hand in those guests afterwards answered in 1.2 s, 3 of 3. From the restore
+ * to the launch files written (the lookup and the steps around it) took 1.3 to 5.7 s, 11 of 12
+ * under 3 s (Dev, 12 managed creates timed in the guest). So a stalled connection
+ * through a new exit is cut off and a new one made instead; a slow one that is cut off costs
+ * one more try. At most 12 s of lookups, against 15 s before, then the exit check as before.
+ */
+export const LOOKUP_TRIES = 3;
+export const LOOKUP_TRY_S = 4;
 const STEP_TIMEOUT_MS = 45_000;
+/** Added to a try's guest cut-off for its exec timeout: the exec round trip itself. */
+const TRY_EXEC_SLACK_MS = 5_000;
 const UPSTREAM_FILE = `${LAUNCH_DIR}/upstream.json`;
 const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
 
@@ -286,9 +305,11 @@ export async function applyLaunch(sandboxId: string, launch: { flags: string[]; 
   await sh(sandboxId, RESTART_CHROMIUM);
 }
 
-/** The forwarder's check, run as `nobody`: one HTTPS GET of `url` through `conf` (or straight out). */
-const probeCmd = (conf: string, url = GEO_LOOKUP_URL) => ['sh', '-c',
-  `exec setpriv --reuid=nobody --regid=nogroup --clear-groups -- node ${PROXY_FORWARDER_JS_PATH} probe ${conf} '${url}'`];
+/** The forwarder's check, run as `nobody`: one HTTPS GET of `url` through `conf` (or straight out).
+ *  `tryS`: killed after that many seconds (coreutils timeout, as the supervisor's watch uses),
+ *  printing nothing, which reads as no answer. */
+const probeCmd = (conf: string, url = GEO_LOOKUP_URL, tryS?: number) => ['sh', '-c',
+  `exec ${tryS ? `timeout -k 1 ${tryS} ` : ''}setpriv --reuid=nobody --regid=nogroup --clear-groups -- node ${PROXY_FORWARDER_JS_PATH} probe ${conf} '${url}'`];
 
 /** The probe got an HTTP answer from the far end, whatever its status or body. */
 const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'number' && a.status > 0;
@@ -324,10 +345,12 @@ export async function applyProxy(
   } else {
     // The host re-originates both requests through the residential exit (EXIT_CHECK_URL says
     // why there are two). A lookup that fails only leaves the geo to the caller's country; an
-    // exit that answers neither request is dead, and fails the create.
-    const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), STEP_TIMEOUT_MS).then(answerOf)
+    // exit that answers neither request is dead, and fails the create. The lookup gets
+    // LOOKUP_TRIES short tries (LOOKUP_TRY_S says why), the exit check one full one.
+    const run = (url: string, tryS?: number): Promise<any> => execInvm(sandboxId, probeCmd('direct', url, tryS),
+      tryS ? tryS * 1000 + TRY_EXEC_SLACK_MS : STEP_TIMEOUT_MS).then(answerOf)
       .catch((e) => ({ ok: false, error: `the check could not run (${(e as Error).message})` }));
-    answer = await run(GEO_LOOKUP_URL);
+    for (let i = 0; i < LOOKUP_TRIES && !answered(answer); i++) answer = await run(GEO_LOOKUP_URL, LOOKUP_TRY_S);
     if (!answered(answer)) {
       const second = await run(EXIT_CHECK_URL);
       if (!answered(second)) {
@@ -336,6 +359,12 @@ export async function applyProxy(
           `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. Create the browser again for a new exit`);
       }
     }
+  }
+  // A managed proxy's Chromium resolves over HTTPS through the exit. The policy is in place
+  // before the restart below, which is when Chromium reads it (image.ts DOH_POLICY).
+  if (p.type === 'managed') {
+    const w = await execInvm(sandboxId, writeDohPolicyCmd(), 15_000);
+    if ((w?.exit_code ?? 1) !== 0) throw new Error('the DNS-over-HTTPS policy could not be written into the browser');
   }
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);

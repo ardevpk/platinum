@@ -2,7 +2,7 @@
 // host payload. The DB half (grants, metering, the charge feed) is in
 // residentialProxy.int.test.ts.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { normalizeNetwork, storedPolicy, toHostPayload, toPublicView } from './api/network';
+import { browserResidential, GUEST_RESOLVERS, normalizeNetwork, storedPolicy, toHostPayload, toPublicView } from './api/network';
 import { createHash } from 'node:crypto';
 import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyUrl, residentialSessionId } from './residentialProxy';
 
@@ -130,6 +130,32 @@ describe('policy', () => {
     expect(again.residential).toEqual(p.residential);
     // Off: the key is absent, so existing clients see no new field.
     expect('residential_proxy' in (toPublicView(normalizeNetwork({ network: {} })!) as any)).toBe(false);
+  });
+
+  // A managed-proxy browser's sandbox (the browsers service's create): web traffic only, through
+  // the exit, with no bypass, and DNS to the image's resolvers. A plain sandbox's is untouched.
+  test('a browser\'s residential proxy: webOnly, no bypass, the image\'s resolvers; the payload says so', () => {
+    const plain = normalizeNetwork({ network: { residential_proxy: { country: 'us' } } })!;
+    const b = browserResidential(plain);
+    expect(b.residential).toEqual({ country: 'us', bypass: [], webOnly: true });
+    expect(b.allowDns).toEqual(GUEST_RESOLVERS);
+    expect([b.proxy, b.deny, b.allow, b.domains]).toEqual([true, [], [], []]);
+    expect(plain.residential).toEqual({ country: 'us', bypass: [...RESIDENTIAL_DEFAULT_BYPASS] });
+    const wire = toHostPayload('sbx_a', b);
+    expect([wire.upstream, wire.bypass, wire.webOnly, wire.allowDns]).toEqual([true, [], true, GUEST_RESOLVERS]);
+    // Every other payload is the one it was: no webOnly key at all.
+    expect('webOnly' in toHostPayload('sbx_a', plain)).toBe(false);
+    expect('webOnly' in toHostPayload('sbx_a', normalizeNetwork({ network: {} })!)).toBe(false);
+    // No residential proxy: nothing to narrow.
+    const open = normalizeNetwork({ network: {} })!;
+    expect(browserResidential(open)).toBe(open);
+    // Stored and replayed as it was applied (start, resume, migration).
+    expect(storedPolicy({ metadata: { network: b } })).toEqual(b);
+    // The read-back shows the empty bypass, and its round trip is a plain residential proxy:
+    // webOnly is the browsers service's, never a field a caller writes.
+    const view = toPublicView(b) as any;
+    expect(view.residential_proxy).toEqual({ country: 'us', bypass: [] });
+    expect(normalizeNetwork({ network: view.owned })!.residential).toEqual(plain.residential);
   });
 
   test('a stored residential policy keeps proxy=true through the read-side repair', () => {
