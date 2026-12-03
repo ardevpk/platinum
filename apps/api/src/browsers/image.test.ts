@@ -391,6 +391,9 @@ test('the supervisor writes the DNS-over-HTTPS policy before Chromium starts, on
     expect(at).toBeLessThan(sup.indexOf('while :; do\n  for d in /proc'));
   }
   expect(BROWSER_SUPERVISOR.indexOf(line)).toBeGreaterThan(BROWSER_SUPERVISOR.indexOf('export "$l"'));
+  // The headful hold is a guest file, sourced, so its exports reach this line the same way.
+  expect(HEADFUL_SUPERVISOR.indexOf(line)).toBeGreaterThan(HEADFUL_SUPERVISOR.indexOf('. $R/hold.sh'));
+  expect(guestFiles(HEADFUL_SUPERVISOR)['hold.sh']).toContain('export "$l"');
   const sh = guestFiles(BROWSER_SUPERVISOR)['doh.sh'];
   expect(sh).toBe(guestFiles(HEADFUL_SUPERVISOR)['doh.sh']);
   // Run for real, the policy's path pointed into a scratch directory.
