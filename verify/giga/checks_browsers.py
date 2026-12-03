@@ -571,6 +571,53 @@ def _survive(ctx):
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
 
 
+@check("browsers.resume_twice", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_resume_twice(ctx):
+    """A browser comes back from every pause, not only the first, with what it wrote kept.
+
+    A restored browser's pause keeps only its disk (the guest is torn down with / mounted), so each
+    resume is a cold boot of it. On Dev 2026-12-03 every one died on its SECOND resume, 15 of 15
+    (failed-start, "guest not ready post-resume (disk-only boot)"): the host wrote the boot env into
+    a disk whose journal still had to be replayed, and the kernel's replay at mount undid it. The
+    first cold boot's session writes nothing after boot, as an agent that only reads a page does: the
+    boot's own transaction is then still the journal's to replay, and any later write moves the
+    journal's start past it and hides the bug (the same sequence with one `echo > file` passed, 2 of 2).
+    So the disk write that proves a pause keeps data comes in the second session."""
+    with browsers_on(ctx), failure_metric(ctx):
+        bid, sid, _ = _create_running(ctx)
+        try:
+            for n in (1, 2, 3):
+                code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+                if code != 200 or (b or {}).get("status") != "paused":
+                    raise Fail(f"pause {n} -> {code}: {str(b)[:160]}")
+                t0 = clock()
+                code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=180)
+                ctx.time(f"browser_resume_{n}", (clock() - t0) * 1000)
+                if code != 200 or (b or {}).get("status") != "running":
+                    _, row, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+                    raise Fail(f"resume {n} -> {code} {str((b or {}).get('code') or b)[:100]}; "
+                               f"the browser reads {(row or {}).get('status')} {str((row or {}).get('last_error') or '')[:120]}")
+                code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300})
+                url = isinstance(c, dict) and c.get("cdp_url") or ""
+                if code != 200 or not url:
+                    raise Fail(f"cdp-url after resume {n} -> {code}: {str(c)[:160]}")
+                if _resolves(url) and "Chrome" not in _cdp_version(url):
+                    raise Fail(f"CDP does not answer after resume {n}")
+                if n == 2:
+                    # Written on a cold-booted disk and NOT synced: the pause must keep it.
+                    ctx.exec(sid, "echo kept > /var/tmp/giga-resume-mark", check_rc=False)
+                if n == 3:
+                    kept, _, _ = ctx.exec(sid, "cat /var/tmp/giga-resume-mark 2>&1", check_rc=False)
+                    if "kept" not in kept:
+                        raise Fail(f"after resume 3 the disk lost what was written before pause 3: {kept[:120]!r}")
+            ctx.metric("resumes", 3)
+        except Fail:
+            _record_browser_log(ctx, sid)
+            raise
+        finally:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+
+
 # A state in Playwright's storageState shape. Nothing here is fetched: loading and
 # capture answer every request inside the guest, so the sites need not exist.
 _PROFILE_STATE = {
