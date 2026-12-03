@@ -63,9 +63,13 @@ test('the headless template is the pinned image with the headful image\'s fonts 
   const [step] = BROWSER_TEMPLATE_BUILD.steps;
   expect(step.op).toBe('run');
   expect(step.cmd).not.toContain('\n');
-  expect(step.cmd).toContain(`apt-get install -y --no-install-recommends ${DESKTOP_FONT_PACKAGES.join(' ')} && `);
-  // The fetched packages and lists go (the image's apt keeps every package it fetches), then fc-cache.
-  expect(step.cmd).toEndWith(' && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f');
+  expect(Bun.spawnSync(['sh', '-n', '-c', step.cmd]).exitCode).toBe(0);
+  // From one dated Ubuntu snapshot and no other source, failing on any fetch that fails.
+  expect(step.cmd).toMatch(/^export DEBIAN_FRONTEND=noninteractive S=https:\/\/snapshot\.ubuntu\.com\/ubuntu\/\d{8}T\d{6}Z && /);
+  expect(step.cmd).toContain("A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=5'");
+  expect(step.cmd).toContain(`apt-get $A update --error-on=any && apt-get $A install -y --no-install-recommends ${DESKTOP_FONT_PACKAGES.join(' ')} && `);
+  // The sources list, the fetched packages and the lists go (the image's apt keeps every package it fetches), then fc-cache.
+  expect(step.cmd).toEndWith(' && rm -r /tmp/pt-fonts && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f');
   // Nothing is fetched at boot, and the entrypoint holds no font package.
   expect(BROWSER_TEMPLATE_BUILD.entrypoint).not.toMatch(/apt-get|fonts-/);
 });

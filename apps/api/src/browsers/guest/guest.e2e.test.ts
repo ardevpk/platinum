@@ -137,13 +137,15 @@ const NESTED = `const n=new Worker(URL.createObjectURL(new Blob([${JSON.stringif
 const PLATFORM_PROBE = `(async () => {
   ${PLATFORM_OF}
   const src = (reply) => URL.createObjectURL(new Blob([${JSON.stringify(PLATFORM_OF)} + reply], { type: 'text/javascript' }));
-  const dedicated = await new Promise((res) => { const w = new Worker(src('postMessage(ptPlatform())')); w.onmessage = (e) => res(e.data); });
-  const nested = await new Promise((res) => { const w = new Worker(src(${JSON.stringify(NESTED)})); w.onmessage = (e) => res(e.data); });
-  const shared = await new Promise((res) => { const w = new SharedWorker(src('onconnect=(e)=>e.ports[0].postMessage(ptPlatform())')); w.port.onmessage = (e) => res(e.data); });
+  // Each answer within 20 s, else the step that did not answer is what the test reads.
+  const within = (step, f) => new Promise((res) => { setTimeout(() => res('no answer: ' + step), 20000); f(res); });
+  const dedicated = await within('dedicated', (res) => { const w = new Worker(src('postMessage(ptPlatform())')); w.onmessage = (e) => res(e.data); });
+  const nested = await within('nested', (res) => { const w = new Worker(src(${JSON.stringify(NESTED)})); w.onmessage = (e) => res(e.data); });
+  const shared = await within('shared', (res) => { const w = new SharedWorker(src('onconnect=(e)=>e.ports[0].postMessage(ptPlatform())')); w.port.onmessage = (e) => res(e.data); });
   const reg = await navigator.serviceWorker.register('/sw.js');
-  const service = await new Promise((res) => { navigator.serviceWorker.onmessage = (e) => res(e.data); (reg.installing || reg.waiting || reg.active).postMessage(0); });
+  const service = await within('service', (res) => { navigator.serviceWorker.onmessage = (e) => res(e.data); (reg.installing || reg.waiting || reg.active).postMessage(0); });
   // A sandboxed srcdoc frame whose inline script reads at once.
-  const framed = await new Promise((res) => {
+  const framed = await within('framed', (res) => {
     const f = document.createElement('iframe');
     f.sandbox = 'allow-scripts';
     f.srcdoc = '<script>' + ${JSON.stringify(PLATFORM_OF)} + 'parent.postMessage(ptPlatform(), "*")</' + 'script>';
@@ -201,4 +203,4 @@ test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-sit
     host: 'localhost', page: native, dedicated: native, nested: native, shared: native, service: native, framed: native,
     intercepted: { p: 'Win32', dm: fp.deviceMemory, t: native.t, own: '() => 1', hits: 0 }, sameStacks: true, stacks: r.stacks,
   });
-}, 30_000);
+}, 60_000);

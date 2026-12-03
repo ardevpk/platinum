@@ -32,17 +32,30 @@ export const DESKTOP_FONT_PACKAGES = [
   'fonts-lato', 'fonts-font-awesome',
 ] as const;
 
-/** The headless template's one build step: those fonts from Ubuntu's archive (the image is Ubuntu
- *  22.04), then fc-cache as the headful image runs it. The image keeps every package apt fetches
- *  (its apt config), so they and the lists are removed: the template grows by the fonts alone
- *  (163 MB unpacked) and the build by about 80 s (a dev box). With it, the pinned headless image's fonts
- *  (files and families, as fc-list names them) are the headful image's, and its Chromium finds
- *  the same 51 of 60 (2026-12-03). In the build, not the entrypoint: nothing is fetched at boot,
- *  and the entrypoint's cap (TEMPLATE_CMD_MAX) is not touched. */
+/** Ubuntu's archive as it stood when the headful image installed those fonts (its history at the
+ *  pin: that layer was made 2026-11-17T19:38:03Z), from Ubuntu's snapshot service. The headless
+ *  template installs them from there and nowhere else, so it gets the very versions the headful
+ *  image has (all 135 font and fontconfig packages dpkg lists, 2026-12-03), and they never drift:
+ *  a different archive is a different recipe, so a different template name. */
+const UBUNTU_SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu/20261117T193803Z';
+
+/** The headless template's one build step: those fonts, then fc-cache as the headful image runs it.
+ *  apt reads only the snapshot (a sources list of its own; the image's lists, an Envoy repository
+ *  among them, are not read), fails on any fetch that fails and retries each five times, as the
+ *  runner images do (runners/images/recipe.ts). The image keeps every package apt fetches (its apt
+ *  config), so they, the lists and the sources list are removed: the template grows by the fonts
+ *  alone (163 MB unpacked). The snapshot serves about 0.9 MB/s here, so the build takes about 7
+ *  minutes more (a dev box). With it, the pinned headless image's fonts (files and families, as
+ *  fc-list names them) are the headful image's, and its Chromium finds the same 51 of 60
+ *  (2026-12-03). In the build, not the entrypoint: nothing is fetched at boot, and the
+ *  entrypoint's cap (TEMPLATE_CMD_MAX) is not touched. */
 const DESKTOP_FONTS_STEP = {
   op: 'run',
-  cmd: `export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y --no-install-recommends ${
-    DESKTOP_FONT_PACKAGES.join(' ')} && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f`,
+  cmd: `export DEBIAN_FRONTEND=noninteractive S=${UBUNTU_SNAPSHOT} && mkdir -p /tmp/pt-fonts && printf 'deb %s jammy main universe\\n`
+    + `deb %s jammy-updates main universe\\ndeb %s jammy-security main universe\\n' $S $S $S >/tmp/pt-fonts/fonts.list && `
+    + `A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=5' && `
+    + `apt-get $A update --error-on=any && apt-get $A install -y --no-install-recommends ${DESKTOP_FONT_PACKAGES.join(' ')} && `
+    + 'rm -r /tmp/pt-fonts && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f',
 } as const;
 
 /** A browser is headless (the default) or headful: a real Chromium window on a virtual display. */
