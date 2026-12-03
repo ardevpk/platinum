@@ -664,6 +664,11 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         h(Checkbox, { label: 'Sign requests (Web Bot Auth)', checked: form.webBotAuth, disabled: busy,
           onChange: (e) => set({ webBotAuth: !!e.target.checked }),
           help: 'Signs every http(s) request the browser sends with Platinum’s key (RFC 9421), so sites that verify signed agents can recognise it.' })),
+
+      h(PanelSection, { title: 'CAPTCHAs' },
+        h(Checkbox, { label: 'Solve CAPTCHAs automatically', checked: form.solveCaptchas, disabled: busy,
+          onChange: (e) => set({ solveCaptchas: !!e.target.checked }),
+          help: 'The browser clicks Cloudflare Turnstile and challenge checkboxes itself. Not with request signing. Some sites’ terms forbid automated solving.' })),
     ),
   );
 }

@@ -204,15 +204,18 @@ function startInjector() {
 }
 
 // solve_captchas (guest/captcha-solver.cjs): the create writes the solver beside the launch
-// settings, and every out-of-process frame is offered to it. Without the file, nothing.
+// settings, and every out-of-process frame is offered to it. Without the file, nothing. The
+// create has it loaded at once (SIGUSR2) and proves it from the log line (image.ts
+// captchaSolverInstallCmd); one that does not load says so there, and the create fails.
 const SOLVER_FILE = process.env.PT_CAPTCHA_SOLVER_FILE || '/var/lib/pt-browser-launch/captcha-solver.cjs';
 let solver;
 function captchaSolver() {
   if (!solver && require('fs').existsSync(SOLVER_FILE)) {
-    try { solver = require(SOLVER_FILE); } catch (e) { log('the CAPTCHA solver does not load:', e.message); solver = { watch: async () => {} }; }
+    try { solver = require(SOLVER_FILE); log('the CAPTCHA solver is loaded'); } catch (e) { log('the CAPTCHA solver does not load:', e.message); solver = { watch: async () => {} }; }
   }
   return solver;
 }
+process.on('SIGUSR2', captchaSolver);
 
 // ── clients ─────────────────────────────────────────────────────────────────
 

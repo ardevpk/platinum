@@ -80,6 +80,8 @@ let exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string; mode?: number }[] = [];
 // Whether the in-guest request signer says it intercepts (web_bot_auth creates wait for it).
 let wbaReady = true;
+// Whether the guest's CDP proxy says it loaded the CAPTCHA solver (solve_captchas creates prove it).
+let solverLoads = true;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
@@ -98,6 +100,11 @@ mock.module('../invmAgent', () => ({
       guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd, path: url });
       const answer = url === GEO_LOOKUP_URL ? proxyAnswer : exitCheckAnswer;
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
+    }
+    // The solver put in place and proven loaded by the CDP proxy (image.ts captchaSolverInstallCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('the CAPTCHA solver is loaded')) {
+      guestCalls.push({ op: 'solver-prove', sandboxId, argv: cmd });
+      return { ok: true, exit_code: solverLoads ? 0 : 4, stdout: '' };
     }
     // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
     if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
@@ -884,8 +891,26 @@ dbTest('solve_captchas: the create writes the solver into the guest, root\'s, an
   expect(write.sandboxId).toBe(made.body.sandbox_id);
   expect(write.body).toBe(CAPTCHA_SOLVER_JS);
   expect(write.mode).toBe(0o644);
-  const moved = guestCalls.slice(guestCalls.indexOf(write)).find((g) => g.op === 'sh' && g.argv![2].includes(`mv -f ${CAPTCHA_SOLVER_FILE}.new ${CAPTCHA_SOLVER_FILE}`));
-  expect(moved?.argv![2]).toContain(`chown root:root ${CAPTCHA_SOLVER_FILE}.new`);
+  // Then moved into place, root's, and proven: the proxy is asked to load it and must log that it did.
+  const proved = guestCalls.slice(guestCalls.indexOf(write)).find((g) => g.op === 'solver-prove')!;
+  expect(proved.argv![2]).toContain(`chown root:root ${CAPTCHA_SOLVER_FILE}.new`);
+  expect(proved.argv![2]).toContain(`mv -f ${CAPTCHA_SOLVER_FILE}.new ${CAPTCHA_SOLVER_FILE}`);
+  expect(proved.argv![2]).toContain('pkill -USR2');
+  // Two guest calls on the create's path: no wait for the launch directory, which the supervisor made before the proxy.
+  expect(guestCalls.filter((g) => g.sandboxId === made.body.sandbox_id && (g.op === 'write' || g.op === 'solver-prove' || (g.op === 'sh' && g.argv![2].includes('until [ -d'))))
+    .map((g) => g.op)).toEqual(['write', 'solver-prove']);
+
+  // A proxy that never says it loaded the solver fails the create: no browser answers solve_captchas: true without it.
+  solverLoads = false;
+  calls.length = 0;
+  try {
+    const failed = await call(orgA, 'POST', '/v1/browsers', { solve_captchas: true });
+    expect(failed.status).toBe(502);
+    expect(failed.body.code).toBe('browser_init_failed');
+    expect(failed.body.error ?? failed.body.message).toContain('CAPTCHA solver');
+    const sid = lastSandbox;
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
+  } finally { solverLoads = true; }
 
   for (const body of [{ solve_captchas: true, web_bot_auth: true }, { solve_captchas: true, fingerprint: false }]) {
     calls.length = 0;

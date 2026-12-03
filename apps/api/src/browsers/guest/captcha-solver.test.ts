@@ -4,7 +4,9 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CAPTCHA_SOLVER_FILE, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, guestFiles } from '../image';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_LOADED, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, captchaSolverInstallCmd, guestFiles } from '../image';
 
 const { watch, path, readWidget } = require('./captcha-solver.cjs');
 
@@ -174,4 +176,38 @@ test('readWidget: the checkbox through the closed shadow root, and only the visi
 test('the solver is not in the template (the create writes it), and the proxy loads it from where the create writes it', () => {
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(Object.keys(guestFiles(b.entrypoint))).not.toContain('captcha-solver.cjs');
   expect(readFileSync(join(import.meta.dir, 'cdp-proxy.cjs'), 'utf8')).toContain(`'${CAPTCHA_SOLVER_FILE}'`);
+});
+
+// The create proves the solver runs (service.ts installSolver): it signals the proxy, which loads the file
+// and logs the line the create waits for; a file that does not load is logged as such, never as loaded.
+test('the CDP proxy loads the solver when signalled, and logs the line the create waits for only when it loaded', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-solver-proxy-'));
+  const broken = join(dir, 'broken.cjs');
+  writeFileSync(broken, 'module.exports = {');
+  try {
+    for (const [file, want, never] of [[join(import.meta.dir, 'captcha-solver.cjs'), CAPTCHA_SOLVER_LOADED, 'does not load'], [broken, 'the CAPTCHA solver does not load', CAPTCHA_SOLVER_LOADED]]) {
+      const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+        env: { ...process.env, PT_PROXY_PORT: String(45000 + Math.floor(Math.random() * 2000)), PT_CHROMIUM_PORT: '1', PT_PROXY_HOST: '127.0.0.1',
+          PT_CAPTCHA_SOLVER_FILE: file, PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: join(dir, 'no-fp') },
+        stdout: 'pipe', stderr: 'ignore',
+      });
+      let out = '';
+      (async () => { for await (const c of p.stdout) out += new TextDecoder().decode(c); })();
+      await Bun.sleep(400);
+      expect(out).not.toContain('CAPTCHA solver');
+      p.kill('SIGUSR2');
+      for (let i = 0; i < 30 && !out.includes(want); i++) await Bun.sleep(100);
+      p.kill(9);
+      expect(out).toContain(want);
+      expect(out).not.toContain(never);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the create\'s proof waits for the loaded line and the proxy\'s attached session, and signals the proxy until then', () => {
+  const cmd = captchaSolverInstallCmd(10)[2];
+  expect(cmd).toContain(`grep -aq '${CAPTCHA_SOLVER_LOADED}'`);
+  expect(cmd).toContain("grep -aq 'injector attached'");
+  expect(cmd).toContain("pkill -USR2 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'");
+  expect(cmd).toContain('[ $i -gt 100 ] && exit 4');
 });

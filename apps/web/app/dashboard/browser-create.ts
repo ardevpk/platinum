@@ -84,6 +84,8 @@ export type CreateForm = {
   /** Minutes, used when idle is 'custom'. */
   idleCustom: string;
   webBotAuth: boolean;
+  /** The browser clicks Cloudflare Turnstile checkboxes itself (solve_captchas). */
+  solveCaptchas: boolean;
 };
 
 export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
@@ -105,6 +107,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   idle: 'never',
   idleCustom: '',
   webBotAuth: false,
+  solveCaptchas: false,
 });
 
 export type FingerprintBody = false | { country?: string; timezone?: string; locale?: string; platform?: Platform };
@@ -122,6 +125,7 @@ export type CreateBody = {
   proxy?: ProxyBody;
   headful?: boolean;
   web_bot_auth?: boolean;
+  solve_captchas?: boolean;
 };
 
 /** A body, or the first problem: a sentence for the user and the form field it is about. */
@@ -230,6 +234,11 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   }
 
   if (f.webBotAuth) body.web_bot_auth = true;
+
+  // The API refuses both pairs (a signed agent does not solve; the solver needs the fingerprint's session).
+  if (f.solveCaptchas && f.webBotAuth) return fail('solveCaptchas', 'Solve CAPTCHAs: not with request signing, which tells sites the browser is an agent.');
+  if (f.solveCaptchas && body.fingerprint === false) return fail('solveCaptchas', 'Solve CAPTCHAs: needs the identity on.');
+  if (f.solveCaptchas) body.solve_captchas = true;
 
   return { body };
 }

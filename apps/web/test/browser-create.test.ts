@@ -58,6 +58,7 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ idle: '5' }), { idle_timeout_minutes: 5 });
   assert.deepEqual(body({ idle: '15' }), { idle_timeout_minutes: 15 });
   assert.deepEqual(body({ idle: '60' }), { idle_timeout_minutes: 60 });
+  assert.deepEqual(body({ solveCaptchas: true }), { solve_captchas: true });
   assert.deepEqual(body({ idle: 'custom', idleCustom: '120' }), { idle_timeout_minutes: 120 });
   assert.deepEqual(body({ idle: 'custom', idleCustom: String(IDLE_MAX) }), { idle_timeout_minutes: IDLE_MAX });
   assert.deepEqual(body({ webBotAuth: true }), { web_bot_auth: true });
@@ -108,6 +109,8 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
 
 test('the checks refuse what the API would, and name the field', () => {
   refused({ name: 'x'.repeat(65) }, 'name', /at most 64/);
+  refused({ solveCaptchas: true, webBotAuth: true }, 'solveCaptchas', /request signing/);
+  refused({ solveCaptchas: true, identity: 'off' }, 'solveCaptchas', /identity on/);
   refused({ network: 'managed', managedCountry: 'USA' }, 'managedCountry', /2-letter/);
   refused({ network: 'managed', managedCountry: 'U1' }, 'managedCountry', /2-letter/);
   refused({ network: 'managed', managedCountry: 'uk' }, 'managedCountry', new RegExp(`UK is not one of the ${PROXY_COUNTRIES.length} countries`));
@@ -190,7 +193,8 @@ test('the panel follows the API contract on main', () => {
     extKeys = [...inner.matchAll(/(\w+)\s*:/g)].map((m) => m[1]);
   }
   const createKeys = [...new Set([...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).concat(extKeys))].sort();
-  const panelKeys = Object.keys(body(FULL)).sort();
+  // solve_captchas is refused beside web_bot_auth (which FULL sets), so it is read from a form of its own.
+  const panelKeys = [...new Set([...Object.keys(body(FULL)), ...Object.keys(body({ solveCaptchas: true }))])].sort();
   assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
   assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k)), [],
     'every CreateBody field is settable from the panel or named in NOT_IN_PANEL_YET');

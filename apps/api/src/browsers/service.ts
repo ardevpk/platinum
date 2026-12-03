@@ -30,7 +30,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -634,6 +634,9 @@ async function initialize(
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
+    // The solver goes in beside the steps below (two guest calls), and is proven before the browser
+    // is handed out. Settled to its error, so a step below that fails first leaves nothing unhandled.
+    const solver = input.solve_captchas ? installSolver(sid).then(() => null, (e: Error) => e) : null;
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
@@ -642,7 +645,12 @@ async function initialize(
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
     }
-    if (input.solve_captchas) await installSolver(auth, id, sandboxId);
+    const solverError = solver && await solver;
+    if (solverError) {
+      const why = `the CAPTCHA solver could not be set up in the browser: ${solverError.message}`;
+      await failAndClean(auth, id, why);
+      throw initFailed(why);
+    }
     // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
@@ -663,24 +671,20 @@ async function initialize(
   return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', solve_captchas: !!input.solve_captchas };
 }
 
+/** How long the create waits for the guest's CDP proxy to say it loaded the solver. */
+const SOLVER_PROVE_WAIT_S = 10;
+
 // solve_captchas: the solver goes into the guest as a temporary file moved into place (root's, in
-// the launch directory only root writes to), so the CDP proxy never loads half of one; the proxy
-// offers it each frame from then on (guest/cdp-proxy.cjs). On the root disk, so a browser that
-// resumes cold keeps it. A create that asked for it fails rather than hand out a browser without it.
-async function installSolver(auth: AuthCtx, id: string, sandboxId: string): Promise<void> {
-  const tmp = `${CAPTCHA_SOLVER_FILE}.new`;
-  let ok = false;
-  try {
-    const r0 = await execInvm(sandboxId, ['sh', '-c', `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`], 15_000);
-    if ((r0?.exit_code ?? 1) !== 0) throw new Error('no launch directory');
-    await writeFile(sandboxId, tmp, Buffer.from(CAPTCHA_SOLVER_JS), 0o644, 15_000);
-    const r = await execInvm(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CAPTCHA_SOLVER_FILE}`], 15_000);
-    ok = (r?.exit_code ?? 1) === 0;
-  } catch { /* reported below */ }
-  if (ok) return;
-  const why = 'the CAPTCHA solver could not be written into the browser';
-  await failAndClean(auth, id, why);
-  throw initFailed(why);
+// the launch directory only root writes to), so the CDP proxy never loads half of one; then the
+// proxy is made to load it and must say so (image.ts captchaSolverInstallCmd), as a restricted
+// browser's filter is proven before it is handed out. On the root disk, so a browser that resumes
+// cold keeps it. Throws what failed; the create fails rather than hand out a browser without it.
+async function installSolver(sandboxId: string): Promise<void> {
+  await writeFile(sandboxId, `${CAPTCHA_SOLVER_FILE}.new`, Buffer.from(CAPTCHA_SOLVER_JS), 0o644, 15_000);
+  const r = await execInvm(sandboxId, captchaSolverInstallCmd(SOLVER_PROVE_WAIT_S), SOLVER_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+  const code = r?.exit_code ?? 1;
+  if (code === 3) throw new Error('the file was not moved into place');
+  if (code !== 0) throw new Error('the CDP proxy did not load it');
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */
