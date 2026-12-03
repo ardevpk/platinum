@@ -11,7 +11,7 @@ import { Alert as UiAlert } from '@/components/ui/feedback';
 import { ToneBadge } from '@/components/tone-badge';
 import { AddIcon } from '@/components/add-icon';
 import { reportPageError } from '@/lib/page-error';
-import { keyParams, mouseParams, pressTakesControl, wheelParams } from './live-session';
+import { keyParams, mouseParams, normalizeAddress, pressTakesControl, wheelParams } from './live-session';
 import { useLiveView } from './use-live';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
@@ -91,10 +91,16 @@ function Fav({ url }) {
   return h('span', { className: 'brw-fav' }, letter);
 }
 
+// Opening a tab, going to an address and history go over the owner's own CDP URL, minted for those
+// calls only (live-session.ts ownerChannel): the control link refuses them.
 function useLive(api, browser) {
   return useLiveView({
     key: browser.id,
     active: browser.status === 'running',
+    ownerMint: async () => {
+      const r = await api.post(`/v1/browsers/${browser.id}/cdp-url`, { ttl_seconds: 300 }, { quiet: true });
+      return { url: r.cdp_url, exp: r.expires_at };
+    },
     mint: async () => {
       const r = await api.post(`/v1/browsers/${browser.id}/live-url`, { mode: 'control', ttl_seconds: 900 }, { quiet: true });
       return { url: r.cdp_url, exp: r.expires_at };
@@ -115,7 +121,43 @@ function LiveCanvas({ live, innerRef, ...props }) {
   return h('canvas', { ref, ...props });
 }
 
-const dotClass = (live, status) => 'brw-dot ' + (status !== 'running' ? 'off' : live.state === 'live' ? 'on' : live.state === 'closed' ? 'off' : 'wait');
+const dotClass = (live, status) => 'brw-dot ' + (status !== 'running' ? 'off' : live.state === 'live' || live.state === 'empty' ? 'on' : live.state === 'closed' ? 'off' : 'wait');
+
+/** Running and connected, but no page to show: no tab is open, or only Chromium's own pages. */
+const noPage = (live, browser) => browser.status === 'running' && live.state === 'empty';
+/** The shown tab is blank: a white page that says nothing, so the view asks where to go. */
+const blankTab = (live, browser) => browser.status === 'running' && live.state === 'live' && !live.switching
+  && live.tabs.find((t) => t.id === live.watched)?.url === 'about:blank';
+
+// No page to show, or a blank one: an address field that opens the page here. An address goes to the
+// blank tab, or a new tab when none is open; nothing typed opens a blank tab. It goes over the
+// owner's own connection (useLive), so it works on the view's control link.
+const FAILED = 'The page did not open.';
+function OpenPage({ live, blank, autoFocus, onOpened }) {
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const go = async (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const t = text.trim();
+    if (t && !normalizeAddress(t)) { setErr('Type a web address, such as example.com.'); return; }
+    if (!t && blank) { setErr('Type a web address to go to.'); return; }
+    setBusy(true); setErr('');
+    const ok = t ? await live.navigate(t) : !!(await live.openTab());
+    setBusy(false);
+    if (ok) { setText(''); onOpened?.(); } else setErr(FAILED);
+  };
+  return h('form', { className: 'brw-open', onSubmit: go, onClick: (e) => e.stopPropagation(), onMouseDown: (e) => e.stopPropagation(), onKeyDown: (e) => e.stopPropagation() },
+    h('div', { className: 'brw-open-title' }, blank ? 'Blank page' : 'No page is open'),
+    h('div', { className: 'brw-open-sub' }, blank ? 'Go to an address to start.' : 'Open one to watch it and use it here.'),
+    h('div', { className: 'brw-open-row' },
+      h('input', { className: 'brw-open-input', value: text, autoFocus, disabled: busy, spellCheck: false, autoComplete: 'off',
+        'aria-label': 'Address to open', placeholder: blank ? 'example.com' : 'example.com, or leave empty for a blank tab',
+        onChange: (e) => { setText(e.target.value); setErr(''); } }),
+      h(Button, { type: 'submit', variant: 'accent', size: 'sm', disabled: busy }, busy ? 'Opening…' : blank ? 'Go' : 'Open page')),
+    // A refusal's own words (the live session's note) when the browser said why.
+    err && h('div', { className: 'brw-open-err', role: 'alert' }, err === FAILED && live.note ? live.note : err));
+}
 
 // The screen in the panel: a slim bar naming the watched tab above the whole
 // page, scaled to fit; a click enlarges it.
@@ -123,8 +165,10 @@ function LiveScreen({ live, browser, onOpen }) {
   const running = browser.status === 'running';
   const cur = live.tabs.find((t) => t.id === live.watched);
   const isLive = running && live.state === 'live';
+  const empty = noPage(live, browser), blank = blankTab(live, browser);
   const msg = !running ? (browser.status === 'paused' ? 'paused · resume to watch' : browser.status + '…')
-    : live.state === 'closed' ? (live.note || 'disconnected') : live.state === 'live' ? (live.switching ? 'loading tab…' : '') : live.note || 'connecting…';
+    : live.state === 'closed' ? (live.note || 'disconnected') : live.state === 'live' ? (live.switching ? 'loading tab…' : '')
+    : empty ? '' : live.note || 'connecting…';
   return h('div', { className: 'brw-view' },
     h('div', { className: 'brw-bar' },
       cur ? h(Fav, { url: cur.url }) : null,
@@ -134,17 +178,14 @@ function LiveScreen({ live, browser, onOpen }) {
       'aria-label': isLive ? 'enlarge live view' : undefined,
       onClick: () => isLive && onOpen(), onKeyDown: (e) => { if (isLive && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } } },
       h(LiveCanvas, { live, className: 'brw-canvas' }),
-      isLive && !live.switching && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'enlarge'),
+      isLive && !live.switching && !blank && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'enlarge'),
+      (empty || blank) && h('div', { className: 'brw-msg' }, h(OpenPage, { live, blank, onOpened: onOpen })),
       msg && h('div', { className: 'brw-msg' },
         running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
         !running && browser.status === 'paused' && h(Svg, { n: 'pause', s: 13 }),
         h('span', null, msg),
-        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'),
-        noPage(live, browser) && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.openTab().then(() => onOpen()); } }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))));
+        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'))));
 }
-
-/** Running and connected, but no page to show: the browser has no tab open yet. */
-const noPage = (live, browser) => browser.status === 'running' && !live.watched && live.note === 'no open page';
 
 const KIND_ICON = { open: 'plus', close: 'x', nav: 'arrow', title: 'globe' };
 function Activity({ trail }) {
@@ -190,6 +231,8 @@ function AddressBar({ live, enabled, inputRef }) {
   const cur = live.tabs.find((t) => t.id === live.watched);
   const shown = cur ? (cur.url === 'about:blank' ? '' : cur.url) : '';
   const [text, setText] = useState(shown);
+  // Typed into, not only focused: a focused bar nobody typed in still follows the tab (it is focused on a
+  // blank tab, and the page the person opened from the card commits a moment later).
   const [editing, setEditing] = useState(false);
   useEffect(() => { if (!editing) setText(shown); }, [shown, editing]);
   const go = async (e) => {
@@ -204,10 +247,10 @@ function AddressBar({ live, enabled, inputRef }) {
     nav('Reload', 'reload', () => live.reload(), !enabled || !cur),
     h('input', { ref: inputRef, className: 'brw-addr-input', value: text, disabled: !enabled, spellCheck: false, autoComplete: 'off',
       'aria-label': 'Address', placeholder: cur ? 'Type a URL and press Enter' : 'Open a page: type a URL and press Enter',
-      onFocus: (e) => { setEditing(true); e.target.select(); },
+      onFocus: (e) => e.target.select(),
       onBlur: () => setEditing(false),
-      onChange: (e) => setText(e.target.value),
-      onKeyDown: (e) => { e.stopPropagation(); if (e.key === 'Escape') { setText(shown); e.currentTarget.blur(); } } }),
+      onChange: (e) => { setEditing(true); setText(e.target.value); },
+      onKeyDown: (e) => { e.stopPropagation(); if (e.key === 'Escape') { setEditing(false); setText(shown); e.currentTarget.blur(); } } }),
     nav('New tab', 'plus', () => live.openTab().then(() => inputRef.current?.focus()), !enabled));
 }
 
@@ -223,6 +266,11 @@ function LiveWindow({ live, browser, onClose }) {
   const isLive = live.state === 'live' && browser.status === 'running';
   const isLiveRef = useRef(false);
   isLiveRef.current = isLive;
+  const empty = noPage(live, browser), blank = blankTab(live, browser);
+  // A blank tab: the address bar takes the keyboard, ready for where to go.
+  useEffect(() => { if (blank) addrRef.current?.focus(); }, [blank, live.watched]);
+  // No page left: nothing to drive.
+  useEffect(() => { if (empty) setInteract(false); }, [empty]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -295,22 +343,21 @@ function LiveWindow({ live, browser, onClose }) {
           h('div', { className: 'brw-seg' },
             h('button', { className: live.follow ? 'on' : '', title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), 'Follow agent'),
             h('button', { className: interact ? 'on' : '', disabled: !isLive, title: 'Send your mouse and keyboard to the page', onClick: () => setInteract(!interact) }, h(Svg, { n: 'pointer', s: 13 }), 'Take control'))),
-        h('div', { className: 'relative' },
+        h('div', { className: 'relative', style: empty ? { aspectRatio: '16 / 9' } : undefined },
           h(LiveCanvas, { live, innerRef: cvRef, tabIndex: 0, className: 'brw-canvas block w-full',
-            style: { cursor: interact ? 'crosshair' : isLive ? 'pointer' : 'default', outline: 'none', opacity: isLive ? 1 : 0.4 },
+            style: { display: empty ? 'none' : undefined, cursor: interact ? 'crosshair' : isLive ? 'pointer' : 'default', outline: 'none', opacity: isLive ? 1 : 0.4 },
             onMouseDown: mouse('mousePressed'), onMouseUp: mouse('mouseReleased'), onMouseMove: mouse('mouseMoved'),
             onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
             onKeyDown: key('keyDown'), onKeyUp: key('keyUp') }),
           interact && h('div', { className: 'brw-driving' }),
-          !interact && isLive && !noPage(live, browser) && h('div', { className: 'brw-takeover' }, h(Svg, { n: 'pointer', s: 13 }), 'Click to take control'),
-          noPage(live, browser) && h('div', { className: 'brw-msg' },
-            h('span', null, 'No tab is open.'),
-            h(Button, { variant: 'ghost', size: 'sm', onClick: () => live.openTab().then(() => addrRef.current?.focus()) }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))),
+          !interact && isLive && h('div', { className: 'brw-takeover' }, h(Svg, { n: 'pointer', s: 13 }), 'Click to take control'),
+          empty && h('div', { className: 'brw-msg' }, h(OpenPage, { live, autoFocus: true }))),
         h('div', { className: 'brw-win-foot' },
           h('span', { className: dotClass(live, browser.status) }),
           h('span', { className: 'text-zinc-300' }, label(browser)),
           h('span', { className: 'brw-trunc flex-1' }, latest ? latest.text : ''),
-          h('span', null, interact ? 'you are driving · Esc to stop' : isLive ? 'watching · click the page to take control · Esc to close' : 'Esc to close')))),
+          h('span', null, interact ? 'you are driving · Esc to stop' : isLive ? 'watching · click the page to take control · Esc to close'
+            : empty ? 'no page open · Esc to close' : 'Esc to close')))),
     document.body);
 }
 

@@ -4,13 +4,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  keyParams, linkFromFragment, modifiers, mouseParams, pressTakesControl, normalizeAddress, openLiveSession, wheelParams, type LiveSnapshot, type SocketLike,
+  OWNER_CALL_MS, OWNER_METHODS, keyParams, linkFromFragment, modifiers, mouseParams, pressTakesControl, normalizeAddress, openLiveSession, ownerChannel, wheelParams,
+  type LiveSnapshot, type OwnerChannel, type SocketLike,
 } from '../app/dashboard/live-session';
 
 type Sent = { id: number; method: string; params: any; sessionId?: string };
 
 /** A CDP browser socket that answers from `reply` and records what the session sent. */
-function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: number } = {}) {
+function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: number; owner?: OwnerChannel } = {}) {
   const sent: Sent[] = [];
   const timers: Array<() => void> = [];
   const frames: Array<[string, string]> = [];
@@ -37,6 +38,7 @@ function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: numbe
     onFrame: (b64, sid) => frames.push([b64, sid]),
     onPlatinum: (m, p) => platinum.push([m, p]),
     following: () => follow,
+    owner: opts.owner,
     now: () => opts.now ?? 10_000,
     setTimeout: (fn) => { timers.push(fn); return 0; },
     random: () => 0.5,
@@ -247,7 +249,7 @@ test('with no tab shown, an address opens a new tab on it; a refused tab says wh
   });
   h.sock().onopen?.();
   for (let i = 0; i < 10; i++) await h.settle();
-  assert.equal(h.state.note, 'no open page');
+  assert.equal(h.state.state, 'empty');
   assert.equal(await h.session.navigate('ok.example'), true);
   assert.deepEqual(h.sent.find((m) => m.method === 'Target.createTarget')!.params, { url: 'https://ok.example/' });
   assert.equal(h.state.watched, 'T');
@@ -262,3 +264,112 @@ test('watching, a press on the live page takes control; nothing else does', () =
   assert.equal(pressTakesControl('mouseMoved', false, true), false);    // hovering only watches
   assert.equal(pressTakesControl('mouseReleased', false, true), false);
 });
+
+test('a browser whose only page is Chromium\'s own is empty, not connecting; the first web page leaves that state', async () => {
+  // A fresh full-access browser before #3993 had one tab, chrome://newtab/: the panel showed "no open page" with a
+  // waiting dot, forever, and nothing to do.
+  const h = harness({
+    reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [page('NTP', 'chrome://newtab/', 'New Tab')] } } : browser(m)),
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(h.state.state, 'empty');
+  assert.equal(h.state.watched, null);
+  assert.deepEqual(h.state.tabs, []);
+  // A page opens (the guest's keeper, the agent, or this view): it is watched, then live once painted.
+  h.sock().deliver({ method: 'Target.targetCreated', params: { targetInfo: page('P', 'about:blank') } });
+  for (let i = 0; i < 5; i++) await h.settle();
+  assert.equal(h.state.watched, 'P');
+  assert.equal(h.state.state, 'connecting');
+  h.session.painted('s-P');
+  assert.equal(h.state.state, 'live');
+  // And the last page closing makes it empty again.
+  h.sock().deliver({ method: 'Target.targetDestroyed', params: { targetId: 'P' } });
+  assert.equal(h.state.state, 'empty');
+});
+
+test('with the owner\'s connection, opening a tab, going to an address and history never go on the view\'s socket', async () => {
+  // The dashboard's view is a control live link, whose scope refuses Target.createTarget, Page.navigate and
+  // Page.navigateToHistoryEntry: on it, "Open a tab" answered "a control live link sends input and watches".
+  const owned: Array<[string | null, string, any]> = [];
+  const owner: OwnerChannel = async (targetId, run) => run(async (method, params) => {
+    owned.push([targetId, method, params]);
+    if (method === 'Target.createTarget') return { result: { targetId: 'N' } };
+    if (method === 'Page.getNavigationHistory') return { result: { currentIndex: 1, entries: [{ id: 11 }, { id: 12 }] } };
+    return { result: {} };
+  });
+  const h = harness({ owner, reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [] } } : browser(m)) });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(h.state.state, 'empty');
+  assert.equal(await h.session.openTab('https://a.example/'), 'N');
+  await h.settle();
+  assert.equal(h.state.watched, 'N');
+  assert.equal(await h.session.navigate('b.example'), true);
+  h.session.history(-1);
+  for (let i = 0; i < 5; i++) await h.settle();
+  h.session.reload();
+  assert.deepEqual(owned, [
+    [null, 'Target.createTarget', { url: 'https://a.example/' }],
+    ['N', 'Page.navigate', { url: 'https://b.example/' }],
+    ['N', 'Page.getNavigationHistory', {}],
+    ['N', 'Page.navigateToHistoryEntry', { entryId: 11 }],
+  ]);
+  // The view's socket carried no method a live link refuses; reload is in a control link's scope.
+  const onView = h.sent.map((m) => m.method).filter((m) => (OWNER_METHODS as readonly string[]).includes(m));
+  assert.deepEqual(onView, ['Page.reload']);
+  // A refusal on the owner's connection says why.
+  const failing = harness({ owner: async () => { throw new Error('could not connect'); }, reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [] } } : browser(m)) });
+  failing.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await failing.settle();
+  assert.equal(await failing.session.openTab(), null);
+  assert.match(String(failing.state.note), /could not open a tab: could not connect/);
+});
+
+/** A CDP socket for ownerChannel: answers attach and records what was sent and whether it was closed. */
+function ownerSocket(reply: (m: Sent) => any) {
+  const sent: Sent[] = [];
+  let closed = false;
+  const sock: SocketLike = {
+    readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null,
+    send(data: string) {
+      const m = JSON.parse(data) as Sent; sent.push(m);
+      const r = reply(m);
+      if (r !== undefined) queueMicrotask(() => sock.onmessage?.({ data: JSON.stringify({ id: m.id, ...r }) }));
+    },
+    close() { closed = true; this.readyState = 3; },
+  };
+  queueMicrotask(() => { sock.readyState = 1; sock.onopen?.(); });
+  return { sock, sent, closed: () => closed };
+}
+
+test('the owner\'s connection: one socket per call, attached flat to the page, closed after; its URL minted once while fresh', async () => {
+  let mints = 0, clock = 0;
+  const opened: string[] = [], socks: ReturnType<typeof ownerSocket>[] = [];
+  const chan = ownerChannel(async () => ({ url: `wss://3000-x.sbx.platinum.dev/?t=owner${++mints}`, exp: new Date(clock + 60_000).toISOString() }), (u) => {
+    opened.push(u);
+    const s = ownerSocket((m) => (m.method === 'Target.attachToTarget' ? { result: { sessionId: 'S1' } } : { result: { ok: m.method } }));
+    socks.push(s);
+    return s.sock;
+  }, { now: () => clock, setTimeout: () => 0 });
+  const r = await chan('T1', (send) => send('Page.navigate', { url: 'https://a.example/' }));
+  assert.deepEqual(r.result, { ok: 'Page.navigate' });
+  assert.deepEqual(socks[0]!.sent.map((m) => [m.method, m.params, m.sessionId]), [
+    ['Target.attachToTarget', { targetId: 'T1', flatten: true }, undefined],
+    ['Page.navigate', { url: 'https://a.example/' }, 'S1'],
+  ]);
+  assert.equal(socks[0]!.closed(), true);
+  // A browser-level call: no attach. The URL is reused while it has 30 s or more left, then minted again.
+  await chan(null, (send) => send('Target.createTarget', { url: 'about:blank' }));
+  assert.deepEqual(socks[1]!.sent.map((m) => [m.method, m.sessionId]), [['Target.createTarget', undefined]]);
+  assert.equal(mints, 1);
+  clock = 40_000;
+  await chan(null, (send) => send('Target.createTarget', { url: 'about:blank' }));
+  assert.equal(mints, 2);
+  assert.deepEqual(opened.map((u) => u.slice(-6)), ['owner1', 'owner1', 'owner2']);
+  // A tab it cannot attach to fails the call, and the socket is closed still.
+  const bad = ownerChannel(async () => ({ url: 'wss://x/?t=o' }), () => ownerSocket((m) => (m.method === 'Target.attachToTarget' ? { error: { message: 'No target with given id' } } : { result: {} })).sock);
+  await assert.rejects(bad('gone', (send) => send('Page.navigate', { url: 'https://a.example/' })), /No target with given id/);
+  assert.ok(OWNER_CALL_MS >= 5000);
+});
+
