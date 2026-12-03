@@ -91,23 +91,24 @@ func replayJournalBeforeOfflineWrite(sandboxID, path string) error {
 	if err != nil || !need {
 		return nil
 	}
-	before, err := os.Stat(path)
-	if err != nil {
-		return nil
-	}
+	before, berr := os.Stat(path)
 	t0 := time.Now()
 	out, rerr := replayJournalRun(path)
-	if after, serr := os.Stat(path); serr == nil && after.Size() > before.Size() {
+	if after, serr := os.Stat(path); berr == nil && serr == nil && after.Size() > before.Size() {
 		if terr := os.Truncate(path, before.Size()); terr != nil {
 			return fmt.Errorf("the rootfs journal replay grew %s from %d to %d bytes and it could not be cut back: %w", path, before.Size(), after.Size(), terr)
 		}
 		log.Printf("[host-agent] %s: the rootfs journal named blocks past the end of the disk; the replay grew it from %d to %d bytes, cut back", sandboxID, before.Size(), after.Size())
 	}
 	sb, serr := readExt4Superblock(path)
-	if rerr != nil || serr != nil || sb.needsRecovery() || !sb.clean() {
+	// Only the valid bit: a recovery that hit a bad journal block clears it. The error bit is not
+	// asked about: it records that the guest's kernel once logged an ext4 error, which the kernel
+	// mounts with a warning and only e2fsck clears, so refusing on it would leave a disk that
+	// booted before unbootable for good (third review of #3947).
+	if rerr != nil || serr != nil || sb.needsRecovery() || !ext4StateValid(sb) {
 		state := "unreadable"
 		if serr == nil {
-			state = fmt.Sprintf("needs_recovery=%v clean=%v", sb.needsRecovery(), sb.clean())
+			state = fmt.Sprintf("needs_recovery=%v valid=%v", sb.needsRecovery(), ext4StateValid(sb))
 		}
 		err := fmt.Errorf("the rootfs journal could not be replayed before the boot env write (%s; replay error %v; debugfs: %s); not booting a disk the write would corrupt", state, rerr, strings.TrimSpace(out))
 		log.Printf("[host-agent] %s: %v", sandboxID, err)
@@ -116,4 +117,9 @@ func replayJournalBeforeOfflineWrite(sandboxID, path string) error {
 	}
 	log.Printf("[host-agent] %s: replayed the rootfs journal before writing its env (%dms)", sandboxID, time.Since(t0).Milliseconds())
 	return nil
+}
+
+// ext4StateValid: s_state has VALID_FS (0x1), whatever its ERROR_FS bit says.
+func ext4StateValid(sb ext4Superblock) bool {
+	return binary.LittleEndian.Uint16(sb[0x3A:])&0x1 != 0
 }

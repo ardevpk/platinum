@@ -65,7 +65,15 @@ func TestReplayRunsOnlyWhenTheJournalNeedsItAndAFailedReplayStopsTheBoot(t *test
 	if err == nil || !strings.Contains(err.Error(), "Filesystem not open") {
 		t.Fatalf("a replay that did not clear needs_recovery: err=%v", err)
 	}
-	// A recovery that hit a bad journal block clears the flag but marks the state not clean: stop.
+	// A disk whose guest kernel once logged an ext4 error (state VALID|ERROR) replays fine and the
+	// kernel mounts it with a warning: it boots, as it did before this check existed.
+	replayJournalRun = func(path string) (string, error) {
+		return edit(path, func(b []byte) []byte { b = clearFlag(b); binary.LittleEndian.PutUint16(b[1024+0x3A:], 3); return b })
+	}
+	if err := replayJournalBeforeOfflineWrite("sbx_test", writeSuperblock(t, 0xEF53, 0x2c2|ext4IncompatRecover)); err != nil {
+		t.Fatalf("a disk with the error bit set was refused: %v", err)
+	}
+	// A recovery that hit a bad journal block clears the flag but marks the state not valid: stop.
 	replayJournalRun = func(path string) (string, error) {
 		return edit(path, func(b []byte) []byte { b = clearFlag(b); binary.LittleEndian.PutUint16(b[1024+0x3A:], 0); return b })
 	}
