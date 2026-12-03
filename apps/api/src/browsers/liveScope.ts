@@ -17,13 +17,19 @@
 //            (Page.navigateToHistoryEntry, or the mouse's back button) would land a session
 //            judged a web page at its attach on that page, which runs with powers no site has.
 //   drive    control plus a browser window's own buttons: open a tab, close one, go to an
-//            address, step back or forward, stop a load. Only to the public web, inline data
-//            or a blank page (the restricted filter's webUrl: never chrome://, file://, the
-//            DevTools port or a private address), a history step only to an entry this
-//            connection was shown by Page.getNavigationHistory on such a page (as the restricted
-//            filter judges it), and only page tabs close. Still no Runtime, Network, Storage, DOM
-//            or cookie read. The dashboard's own viewer holds one, so its tab strip and address
-//            bar work while its person holds a handoff (the browser's CDP URL is held then).
+//            address, step back or forward, stop a load. A destination is judged by name and
+//            address as written (the restricted filter's webUrl: the public web, inline data or a
+//            blank page; never chrome://, file://, the DevTools port, a loopback or private
+//            address), a history step only by an entry this connection was shown by
+//            Page.getNavigationHistory, and only page tabs close. That check is by name: a public
+//            page that redirects, or a public name that resolves to a loopback address, still
+//            takes the tab there. So a drive link watches and acts only in a tab on the public web
+//            (driveTarget): a tab that lands on a loopback or private address or the DevTools port
+//            takes no command, and its screencast frames are dropped by the relay (liveRelay.ts).
+//            Still no Runtime, Network, Storage, DOM or cookie read: it cannot run script in the
+//            browser's existing pages, though a data: page it opens runs its own. The dashboard's
+//            own viewer holds one, so its tab strip and address bar work while its person holds a
+//            handoff (the browser's CDP URL is held then).
 //
 // The one Runtime call either scope may make is the live view's own probe of a tab's age
 // (apps/web live-session.ts): `performance.timeOrigin`, by value, in exactly that form.
@@ -51,6 +57,7 @@ type Filter = {
   command(text: string, sessions: Sessions, st?: FilterState, policy?: Policy): { forward?: string; reply?: string };
   historyAnswer(text: string, st: FilterState): void;
   webUrl(s: unknown): boolean;
+  publicHttp(u: URL): boolean;
   event(text: string, sessions: Sessions, st?: FilterState): string | null;
   newState(sessions?: Sessions): FilterState;
   relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void): void;
@@ -114,6 +121,35 @@ export function liveTarget(t: Target | undefined): boolean {
 export const DRIVE_METHODS = [...CONTROL_METHODS, ...names(`
   Target.createTarget Target.closeTarget Page.navigate Page.navigateToHistoryEntry Page.stopLoading`)];
 
+/** A target a drive link may watch or act in: liveTarget's, but a page served over http(s) only on
+ *  the public web (the restricted filter's publicHttp). A drive link can send a tab wherever a public
+ *  page redirects, so it never shows or drives the guest's loopback services, a private network or
+ *  the DevTools port, whatever name took the tab there. */
+export function driveTarget(t: Target | undefined): boolean {
+  if (!liveTarget(t)) return false;
+  if (t!.type === 'browser' || t!.url === '' || /^about:/i.test(t!.url!)) return true;
+  const u = parseUrl(t!.url!);
+  if (!u) return false;
+  if (u.protocol === 'data:') return true;
+  if (u.protocol === 'blob:') { const inner = parseUrl(u.pathname); return !!inner && filter.publicHttp(inner); }
+  return filter.publicHttp(u);
+}
+
+/** Whether a link still shows a session's page: the session's target as attached, where its main
+ *  frame is going, and the target as discovery sees it now must all be ones the link's policy
+ *  watches (as filter.command judges a session for a command). */
+export function sessionShows(policy: Policy, sessions: Sessions, st: FilterState, sessionId: string): boolean {
+  const isWeb = policy.webTarget ?? filter.webTarget;
+  const t = sessions.get(sessionId) as (Target & { pending?: string }) | undefined;
+  if (!t) return false;
+  const now = t.targetId !== undefined ? st.targets.get(t.targetId) : undefined;
+  if (!isWeb(t) || (now && !isWeb(now))) return false;
+  return t.pending === undefined || isWeb({ type: t.type, url: t.pending });
+}
+
+/** Target.createTarget on a drive link: a tab on an address, in this browser's own context, shown. */
+const CREATE_KEYS = new Set(['url', 'newWindow', 'background']);
+
 const checks = (extra: [string, Check][]) => new Map<string, Check>([
   // Flat sessions only, and drag data without files: the restricted filter's own checks.
   ['Target.attachToTarget', filter.CHECKS.get('Target.attachToTarget')!],
@@ -138,17 +174,18 @@ export const POLICIES: Record<LiveMode, Policy> = {
   },
   drive: {
     methods: new Set(DRIVE_METHODS),
-    webTarget: liveTarget,
+    webTarget: driveTarget,
     checks: checks([
       noScriptReload, noHistoryButtons,
       // Where a page may go: the restricted filter's webUrl (public web, data:, about:blank).
       ['Page.navigate', (p) => filter.webUrl(p.url)],
-      ['Target.createTarget', (p) => filter.webUrl(p.url) && p.browserContextId === undefined],
+      // Only url, newWindow and background: no other context, no hidden or begin-frame-controlled tab.
+      ['Target.createTarget', (p) => filter.webUrl(p.url) && Object.keys(p).every((k) => CREATE_KEYS.has(k))],
       // A step only to an entry this connection was shown, on a page Page.navigate could go to.
       ['Page.navigateToHistoryEntry', filter.CHECKS.get('Page.navigateToHistoryEntry')!],
       // Only a page tab closes (not the browser, a worker or Chromium's own pages), and only one
       // this connection's discovery has seen.
-      ['Target.closeTarget', (p, _m, st) => { const t = st?.targets.get(p.targetId); return !!t && t.type === 'page' && liveTarget(t); }],
+      ['Target.closeTarget', (p, _m, st) => { const t = st?.targets.get(p.targetId); return !!t && t.type === 'page' && driveTarget(t); }],
     ]),
     refused: 'a drive live link watches, sends input and opens or moves web pages, nothing else',
   },

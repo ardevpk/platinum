@@ -1688,6 +1688,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
       note: { type: 'string', maxLength: 500 },
+      handoff_id: { type: 'string', pattern: '^hnd_[0-9A-HJKMNP-TV-Z]{26}$', description: 'End only this handoff: 409 no_active_handoff when another one, or none, is active.' },
     },
   },
   'POST /v1/browsers/{id}/cdp-url': {

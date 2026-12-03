@@ -52,7 +52,7 @@ import {
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
-  filter, gateCommand, judgeEvent, parseMessage, POLICIES, screencastFrame, stripAnswer, type FilterState, type LiveMode,
+  filter, gateCommand, judgeEvent, parseMessage, POLICIES, screencastFrame, sessionShows, stripAnswer, type FilterState, type LiveMode,
 } from './liveScope';
 
 const POLL_MS = 1000;
@@ -356,6 +356,15 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
         if (mine === live.discoverId) discoveryAnswered(ws, live, o);
         return 1;
       }
+      // A frame of a page the link does not watch (a tab that moved to Chromium's own page, the DevTools
+      // port, or, for a drive link, a loopback or private address) is dropped and acked by the relay, so
+      // the stream goes on once the tab is back on a page the link watches.
+      const frame = screencastFrame(o);
+      const policy = POLICIES[live.link.m as LiveMode];
+      if (frame?.sessionId !== undefined && policy && !sessionShows(policy, live.sessions, live.st, frame.sessionId)) {
+        sendOwn(ws, own, 'Page.screencastFrameAck', { sessionId: frame.frame }, frame.sessionId);
+        return 1;
+      }
       // A drive link may step to a history entry it was shown: the answer that showed it is read here,
       // as the restricted filter's relay reads it (cdp-filter.cjs historyAnswer).
       if (live.link.m === 'drive' && o?.result?.entries !== undefined) filter.historyAnswer(m, live.st);
@@ -426,7 +435,14 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
     if (platinumMethod(ws, tag.live, m)) return true;
     if (!tag.live.ready) { tag.live.held.push(t); return true; }
     if (clientDiscovery(ws, tag.live, m)) return true;
-    const v = filter.command(t, tag.live.sessions, tag.live.st, POLICIES[tag.live.link.m as LiveMode]);
+    // A mode this process has no policy for takes nothing (never the restricted filter's own default).
+    const policy = POLICIES[tag.live.link.m as LiveMode];
+    if (!policy) {
+      const m0 = parseMessage(t);
+      send(ws, { id: Number.isSafeInteger(m0?.id) ? m0.id : 0, error: { code: -32601, message: `this live link's mode (${String(tag.live.link.m)}) takes no command here` } });
+      return true;
+    }
+    const v = filter.command(t, tag.live.sessions, tag.live.st, policy);
     if (v.forward !== undefined) forwardSandboxProxyMessage(ws, v.forward);
     else try { ws.send(v.reply!); } catch { /* closed */ }
     return true;

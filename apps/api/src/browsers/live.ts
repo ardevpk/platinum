@@ -267,10 +267,13 @@ export async function endHandoff(
   return ended;
 }
 
-export async function completeHandoff(auth: AuthCtx, id: string, result: HandoffResult, note?: string): Promise<{ handoff: HandoffView }> {
+/** Ends the browser's active handoff, or only `handoffId` when given: a caller that took one (the
+ *  dashboard) never ends the next person's after it missed the end of its own. */
+export async function completeHandoff(auth: AuthCtx, id: string, result: HandoffResult, note?: string, handoffId?: string): Promise<{ handoff: HandoffView }> {
   const row = await getBrowserRow(auth, id);
   await expireHandoff(row.sandboxId!);
-  const ended = await endHandoff(row.sandboxId!, null, result, note, { auth, via: 'api' });
+  const ended = await endHandoff(row.sandboxId!, handoffId ?? null, result, note, { auth, via: 'api' });
+  if (!ended && handoffId) throw new BrowserError(409, 'no_active_handoff', `handoff ${handoffId} is not this browser's active handoff`);
   if (!ended) throw new BrowserError(409, 'no_active_handoff', 'this browser has no active handoff');
   return { handoff: handoffView(ended) };
 }

@@ -692,7 +692,8 @@ class _AsyncBrowsers:
         """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
         for a viewer of your own. ``mode="view"`` (default) watches; ``"control"`` also sends
         mouse, keys and text; ``"drive"`` also opens, closes and moves tabs on the public web.
-        None runs script or reads cookies: the control plane enforces it.
+        None can run script in the browser's existing pages or read cookies: the control
+        plane enforces it.
         ``cdp_url(rotate=True)`` revokes every link."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",

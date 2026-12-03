@@ -145,8 +145,11 @@ test('the guest\'s events reach a link through the filter: tunnelled messages ar
   await tagCdpSocket(ws.data, link());
   const client = openLive(ws, s);
   expect(client.send(msg({ method: 'Target.receivedMessageFromTarget', params: { message: '{}' } }))).toBe(1);
-  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 }, sessionId: 'S' }))).toBeGreaterThan(1);
-  expect(s.toClient.map((m) => JSON.parse(m).method)).toEqual(['Page.screencastFrame']);
+  // A frame of a session this link never attached is not its to see.
+  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 }, sessionId: 'S' }))).toBe(1);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 2 }, sessionId: 'S' }))).toBeGreaterThan(1);
+  expect(s.toClient.map((m) => JSON.parse(m).method)).toEqual(['Target.attachedToTarget', 'Page.screencastFrame']);
 });
 
 test('an agent\'s message the gate cannot read is refused while a handoff is active, not forwarded unread', async () => {
@@ -451,4 +454,41 @@ test('a drive link opens and moves web pages, steps only to history it was shown
   cc.send(msg({ id: 1, sessionId: 'S', result: { currentIndex: 0, entries: [{ id: 7, url: 'https://a.example/' }] } }));
   cdpMessage(c.ws, msg({ id: 2, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
   expect(c.s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1]);
+});
+
+test('frames of a page a link does not watch are dropped and acked by the relay; the stream goes on when the tab is back', async () => {
+  const port = (await import('./liveScope')).filter.DEVTOOLS_PORT;
+  const run = async (mode: 'control' | 'drive', url: string) => {
+    const { ws, s } = socket();
+    await tagCdpSocket(ws.data, link({ m: mode, k: `lvl_${mode}` }));
+    const client = openLive(ws, s);
+    client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+    const frame = (n: number) => client.send(msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: `F${n}`, sessionId: n, metadata: {} } }));
+    frame(1);
+    // A public page redirects the tab (discovery reports the move); its next frames show where it landed.
+    client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url } } }));
+    frame(2);
+    client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/back' } } }));
+    frame(3);
+    const shown = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.method === 'Page.screencastFrame').map((m) => m.params.data);
+    const acked = s.toGuest.map((m) => JSON.parse(m)).filter((m) => m.method === 'Page.screencastFrameAck').map((m) => m.params.sessionId);
+    return { shown, acked };
+  };
+  // The DevTools port: no link shows it.
+  expect(await run('control', `http://127.0.0.1:${port}/json/version`)).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  expect(await run('drive', `http://127.0.0.1:${port}/json/version`)).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  // A loopback app: a control link watches it (an agent may work there); a drive link, which could send the tab there, does not.
+  expect(await run('control', 'http://127.0.0.1:3000/')).toEqual({ shown: ['F1', 'F2', 'F3'], acked: [] });
+  expect(await run('drive', 'http://127.0.0.1:3000/')).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  expect(await run('drive', 'http://192.168.1.10/')).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+});
+
+test('a link whose mode this process has no policy for takes nothing, not the restricted default', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'owner' as never }));
+  openLive(ws, s);
+  cdpMessage(ws, msg({ id: 4, method: 'Page.navigate', params: { url: 'https://a.example/' } }));
+  cdpMessage(ws, msg({ id: 5, method: 'Runtime.evaluate', params: { expression: '1' } }));
+  expect(s.toGuest).toEqual([]);
+  expect(s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id).map((m) => [m.id, m.error?.code])).toEqual([[4, -32601], [5, -32601]]);
 });

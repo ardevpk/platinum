@@ -7396,6 +7396,8 @@ export interface operations {
                      */
                     result?: "done" | "failed";
                     note?: string;
+                    /** @description End only this handoff: 409 no_active_handoff when another one, or none, is active. */
+                    handoff_id?: string;
                 };
             };
         };

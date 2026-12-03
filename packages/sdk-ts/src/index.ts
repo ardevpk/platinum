@@ -1097,7 +1097,7 @@ export interface BrowserProxyView {
 /** A live link: the browser's screen for someone who must not hold its CDP URL. The control
  *  plane enforces the scope: `view` watches; `control` also sends mouse, keys and text; `drive`
  *  also opens, closes and moves tabs on the public web (an address, back, forward, stop). None
- *  runs script or reads cookies, storage or network traffic. */
+ *  can run script in the browser's existing pages or read cookies, storage or network traffic. */
 export interface BrowserLiveUrl {
   /** lvl_<ulid>: `browsers.revokeLiveUrl(id, link)` cuts it off. */
   id: string;

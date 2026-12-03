@@ -79,7 +79,7 @@ const site = Bun.serve({
 // The control plane, as far as these sockets go: the upgrade is tagged, then the edge leg to the
 // guest's proxy is prepared before the 101 (prepareGuestWebSocket, as sandboxProxy.ts does), so a
 // guest that refuses the upgrade is answered as itself; then messages go through cdpMessage first.
-type As = 'view' | 'control' | 'agent';
+type As = 'view' | 'control' | 'drive' | 'agent';
 const cp = Bun.serve<any>({
   port: 0, hostname: '127.0.0.1',
   async fetch(req, srv) {
@@ -701,3 +701,71 @@ test.skipIf(!chrome)('block "all": a paused request\'s Referer and a redirect\'s
   expect((await agent.call('Target.getTargetInfo', { targetId })).result.targetInfo.url).toBe(`${SITE()}landing?code=OAUTH-CODE-77`);
   agent.close();
 }, 20_000);
+
+test.skipIf(!chrome)('a drive link opens, moves and closes tabs on the web only; a tab a page redirects to loopback shows no frames and takes no input', async () => {
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  const page = (title: string, extra = '') => 'data:text/html,' + encodeURIComponent(`<title>${title}</title><script>let n=0;`
+    + `setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100);${extra}</script>`);
+  // A new tab on an inline page, and only in this browser's own context, shown.
+  const created = await drv.call('Target.createTarget', { url: page('drive-a') });
+  expect(created.error).toBeUndefined();
+  const t = created.result.targetId as string;
+  expect((await drv.call('Target.createTarget', { url: 'about:blank', hidden: true })).error?.code).toBe(-32602);
+  const s = await attach(drv, t);
+  expect((await drv.call('Page.startScreencast', { format: 'jpeg', quality: 40, maxWidth: 640, maxHeight: 400 }, s)).error).toBeUndefined();
+  const pump = async (ms: number) => {
+    let n = 0;
+    for (let i = 0; i < ms / 50; i++) {
+      await Bun.sleep(50);
+      for (const e of drv.events.splice(0)) {
+        if (e.method === 'Page.screencastFrame' && e.sessionId === s) { n++; await drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s); }
+      }
+    }
+    return n;
+  };
+  expect(await pump(1200)).toBeGreaterThanOrEqual(2);
+  // Go to an address: an inline page goes; the loopback site, a file, Chromium's own page and its DevTools port do not.
+  expect((await drv.call('Page.navigate', { url: page('drive-b') }, s)).error).toBeUndefined();
+  for (const url of [SITE(), 'file:///etc/passwd', 'chrome://settings/', `http://127.0.0.1:${chromiumPort}/json/version`]) {
+    expect((await drv.call('Page.navigate', { url }, s)).error?.code).toBe(-32602);
+  }
+  const titleOf = async () => (await drv.call('Target.getTargetInfo', { targetId: t })).result?.targetInfo;
+  await Bun.sleep(300);
+  expect((await titleOf()).title).toBe('drive-b');
+  expect(await pump(800)).toBeGreaterThanOrEqual(1);
+  // The page sends itself to the loopback site (a public page's redirect would do the same): the
+  // name check never saw it, so the relay judges the tab where it is now.
+  expect((await drv.call('Page.navigate', { url: page('drive-c', `setTimeout(()=>{location.href=${JSON.stringify(SITE())}},400)`) }, s)).error).toBeUndefined();
+  // In stream order: every frame after discovery reports the tab on the loopback site counts.
+  let moved = false, after = 0;
+  for (let i = 0; i < 80; i++) {
+    await Bun.sleep(50);
+    for (const e of drv.events.splice(0)) {
+      if (e.method === 'Target.targetInfoChanged' && e.params.targetInfo.targetId === t && e.params.targetInfo.url.startsWith(SITE())) moved = true;
+      if (e.method === 'Page.screencastFrame' && e.sessionId === s) {
+        if (moved) after++;
+        await drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s);
+      }
+    }
+  }
+  expect(moved).toBe(true);
+  expect((await titleOf()).url.startsWith(SITE())).toBe(true);
+  const input = await drv.call('Input.insertText', { text: 'x' }, s);
+  const shot = await drv.call('Page.captureScreenshot', { format: 'jpeg' }, s);
+  console.log(`[live e2e] drive: tab on ${SITE()} after a redirect: ${after} frames reached the link; input ${input.error ? 'refused' : 'sent'}; still ${shot.error ? 'refused' : 'taken'}`);
+  expect(after).toBe(0);
+  expect(input.error?.message).toContain('which is not a web page');
+  expect(shot.error).toBeDefined();
+  // Close: a tab on the web or blank closes; the one on the loopback site does not.
+  expect((await drv.call('Target.closeTarget', { targetId: t })).error?.code).toBe(-32602);
+  const b = (await drv.call('Target.createTarget', { url: 'about:blank' })).result.targetId as string;
+  await Bun.sleep(200);
+  expect((await drv.call('Target.closeTarget', { targetId: b })).error).toBeUndefined();
+  // A control link still takes none of the window's buttons.
+  const ctl = await cdp('control');
+  expect((await ctl.call('Target.createTarget', { url: 'about:blank' })).error?.message).toContain('a control live link sends input and watches, nothing else');
+  const agent = await cdp('agent');
+  await agent.call('Target.closeTarget', { targetId: t });
+  agent.close(); ctl.close(); drv.close();
+}, 30_000);

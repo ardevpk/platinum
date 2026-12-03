@@ -3,7 +3,10 @@
 // and that a token's scope cannot be changed by whoever holds it.
 
 import { expect, test } from 'bun:test';
-import { filter, gateCommand, gateEvent, handoffRefuses, parseMessage, screencastFrame, POLICIES, CONTROL_METHODS, DRIVE_METHODS, RELAY_ANSWERS, VIEW_METHODS, type FilterState } from './liveScope';
+import {
+  driveTarget, filter, gateCommand, gateEvent, handoffRefuses, parseMessage, screencastFrame, sessionShows, POLICIES, CONTROL_METHODS, DRIVE_METHODS, RELAY_ANSWERS, VIEW_METHODS,
+  type FilterState,
+} from './liveScope';
 import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './live';
 import { verifyPreviewToken } from '../../../edge/src/previewToken';
 import { previewTokenSecret } from '../hmac';
@@ -502,4 +505,39 @@ test('a drive token is read as drive; a mode that is not one is no token', () =>
   const c: LiveClaims = { s: 'sbx_A', b: 'brw_A', o: 'org_a', m: 'drive', k: 'lvl_A', g: 1, x: Math.floor(Date.now() / 1000) + 60 };
   expect(readLiveToken(mintLiveToken(c))?.m).toBe('drive');
   expect(readLiveToken(mintLiveToken({ ...c, m: 'owner' as never }))).toBeNull();
+});
+
+test('drive: a tab on a loopback or private address or the DevTools port is not shown or driven; view and control keep watching localhost', () => {
+  const port = filter.DEVTOOLS_PORT;
+  for (const url of ['http://127.0.0.1:3000/', 'http://localhost:8080/', 'http://10.1.2.3/', 'http://[::1]/', `http://127.0.0.1:${port}/json/version`, `https://a.example:${port}/`, 'chrome://newtab/']) {
+    expect(driveTarget({ type: 'page', url })).toBe(false);
+  }
+  for (const url of ['https://a.example/', 'about:blank', '', 'data:text/html,hi', 'about:srcdoc']) expect(driveTarget({ type: 'page', url })).toBe(true);
+  expect(driveTarget({ type: 'browser' })).toBe(true);
+  // A session on a local app: view and control watch it and act there (an agent may work on one); drive does not.
+  const local: Sessions = new Map([['L', { targetId: 'L', type: 'page', url: 'http://127.0.0.1:3000/' }]]);
+  expect(send('control', { id: 1, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'L' }, local).forward).toBeDefined();
+  expect(refused(send('drive', { id: 1, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'L' }, local))).toBe(true);
+  expect(refused(send('drive', { id: 2, method: 'Page.startScreencast', params: {}, sessionId: 'L' }, local))).toBe(true);
+  // Which sessions a link still shows, as its target is now (a public page that redirected to loopback).
+  const st = filter.newState(new Map([['S', { targetId: 'T', type: 'page', url: 'https://a.example/' }]]));
+  const sessions = st.sessions as Sessions;
+  expect(sessionShows(POLICIES.drive, sessions, st, 'S')).toBe(true);
+  st.targets.set('T', { type: 'page', url: `http://127.0.0.1:${port}/json/version` });
+  expect(sessionShows(POLICIES.drive, sessions, st, 'S')).toBe(false);
+  expect(sessionShows(POLICIES.control, sessions, st, 'S')).toBe(false);   // the DevTools port: no link shows it
+  st.targets.set('T', { type: 'page', url: 'http://127.0.0.1:3000/' });
+  expect(sessionShows(POLICIES.drive, sessions, st, 'S')).toBe(false);
+  expect(sessionShows(POLICIES.control, sessions, st, 'S')).toBe(true);
+  expect(sessionShows(POLICIES.drive, sessions, st, 'unknown')).toBe(false);
+  // Closing: not a tab on a local address.
+  st.targets.set('LOC', { type: 'page', url: 'http://127.0.0.1:3000/' });
+  expect(refused(send('drive', { id: 3, method: 'Target.closeTarget', params: { targetId: 'LOC' } }, web, st))).toBe(true);
+});
+
+test('drive: a new tab takes only url, newWindow and background', () => {
+  const ok = (params: object) => expect(send('drive', { id: 1, method: 'Target.createTarget', params }).forward).toBeDefined();
+  const no = (params: object) => expect(refused(send('drive', { id: 1, method: 'Target.createTarget', params }))).toBe(true);
+  ok({ url: 'https://a.example/' }); ok({ url: 'about:blank', newWindow: true }); ok({ url: 'about:blank', background: true });
+  for (const extra of [{ hidden: true }, { forTab: true }, { enableBeginFrameControl: true }, { browserContextId: 'C' }, { width: 1, height: 1 }]) no({ url: 'about:blank', ...extra });
 });

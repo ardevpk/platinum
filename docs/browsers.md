@@ -437,11 +437,13 @@ The control plane checks every command on the link against its mode. The page's 
 |---|---|---|
 | `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
 | `control` | Also click, type, scroll, reload, and answer dialogs. Clicks follow the page's own links, back links included. | Run script, read cookies, storage or network traffic, open a URL or a history entry by itself, or act on a tab that has moved to one of Chromium's own pages, a `file://` page or Chromium's DevTools port. |
-| `drive` | Also open and close tabs, go to an address, step back or forward, and stop a load. | Run script, or read cookies, storage or network traffic. Go to anything but the public web, `data:` or `about:blank`. Step to a history entry it was not shown, or close anything but a tab. |
+| `drive` | Also open and close tabs, go to an address, step back or forward, and stop a load. | Run script in the browser's existing pages, or read cookies, storage or network traffic. Name anything but the public web, `data:` or `about:blank` as an address. Step to a history entry it was not shown, or close anything but a tab. Watch or act in a tab on a loopback or private address or Chromium's DevTools port. |
+
+A `drive` link checks an address by its name. A public page that redirects, or a public name that resolves to a private address, still takes the tab there. The link then shows that tab no frames and sends it no input. A `data:` page that a `drive` link opens runs its own script.
 
 The dashboard's own viewer uses a `drive` link, so its tab strip and address bar work while you hold a handoff.
 
-A `control` or `drive` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. Mint control links only for people you would let use the browser.
+A `control` or `drive` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. A `drive` link browses as the browser's profile: it opens any public page signed in, an OAuth consent screen included. Mint `control` and `drive` links only for people you would let use the browser.
 
 ### Create a live link
 
@@ -548,7 +550,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/handoff/complete" \
 curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The `handoff` field of `GET /v1/browsers/{id}` holds the active handoff, or the last one to end. Its `status` is `active`, `done`, `failed` or `timeout`. Poll it to learn when the agent may go on. Completing a handoff that is not active answers 409 `no_active_handoff`.
+The `handoff` field of `GET /v1/browsers/{id}` holds the active handoff, or the last one to end. Its `status` is `active`, `done`, `failed` or `timeout`. Poll it to learn when the agent may go on. Completing a handoff that is not active answers 409 `no_active_handoff`. To end only the handoff you started, pass its id as `handoff_id`. Another person's handoff then stays active, and the call answers 409.
 
 ### Revoke a live link
 
