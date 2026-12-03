@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  OWNER_CALL_MS, OWNER_METHODS, heldButton, isPasteKey, keyParams, linkFromFragment, modifiers, mouseParams, pressTakesControl, normalizeAddress, openLiveSession, ownerChannel, toPage, wheelParams,
+  OWNER_CALL_MS, OWNER_METHODS, heldButton, isPasteKey, keyParams, refusal, linkFromFragment, modifiers, mouseParams, pressTakesControl, normalizeAddress, openLiveSession, ownerChannel, toPage, wheelParams,
   type LiveSnapshot, type OwnerChannel, type SocketLike,
 } from '../app/dashboard/live-session';
 
@@ -260,7 +260,9 @@ test('with no tab shown, an address opens a new tab on it; a refused tab says wh
   assert.deepEqual(h.sent.find((m) => m.method === 'Target.createTarget')!.params, { url: 'https://ok.example/' });
   assert.equal(h.state.watched, 'T');
   assert.equal(await h.session.openTab('https://no.example/'), null);
-  assert.match(String(h.state.note), /could not open a tab: refused by the filter/);
+  // The address it was for, and the browser's own reason; the address bar shows the same words.
+  assert.match(String(h.state.note), /could not open https:\/\/no\.example\/: refused by the filter/);
+  assert.equal(h.state.navError, h.state.note);
 });
 
 test('watching, a press on the live page takes control; nothing else does', () => {
@@ -496,3 +498,64 @@ test('the owner\'s connection: one socket per call, attached flat to the page, c
   assert.ok(OWNER_CALL_MS >= 5000);
 });
 
+
+test('a drive link refusing an address keeps the tab strip on the link: the next address still goes there, never to the owner\'s connection', async () => {
+  // The review: one refused address (localhost:3000) used to send every later call over the owner's CDP URL,
+  // which the person's own handoff holds, so the address bar died while they drove.
+  let opened = 0;
+  const owner: OwnerChannel = async (_t, run) => { opened++; return run(async () => ({ result: { frameId: 'f' } })); };
+  const drive = (m: Sent) => {
+    if (m.method === 'Platinum.getLiveInfo') return { result: { mode: 'drive' } };
+    if (m.method === 'Page.navigate') {
+      return /^https:\/\/[a-z.]+\.example\//.test(m.params.url) ? { result: { frameId: 'f' } }
+        : { error: { code: -32602, message: 'Page.navigate with these parameters is refused: a drive live link watches, sends input and opens or moves web pages, nothing else' } };
+    }
+    return browser(m);
+  };
+  const h = harness({ owner, reply: drive });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(h.state.watched, 'A');
+  assert.equal(await h.session.navigate('localhost:3000'), false);
+  assert.match(String(h.state.navError), /https:\/\/localhost:3000\/ is not on the public web: this view opens only public web pages/);
+  assert.equal(await h.session.navigate('b.example'), true);
+  assert.equal(h.state.navError, '');
+  assert.deepEqual(h.sent.filter((m) => m.method === 'Page.navigate').map((m) => [m.params.url, m.sessionId]),
+    [['https://localhost:3000/', 's-A'], ['https://b.example/', 's-A']]);
+  assert.equal(opened, 0);
+});
+
+test('only a refused method sends calls to the owner\'s connection: not refused parameters, not a tab the link does not act in, never on a drive link', () => {
+  const err = (code: number, message: string) => ({ error: { code, message } });
+  const method = err(-32601, 'Target.createTarget is refused: a control live link sends input and watches, nothing else');
+  const params = err(-32602, 'Page.navigate with these parameters is refused: a drive live link watches, sends input and opens or moves web pages, nothing else');
+  const tab = err(-32601, 'Page.navigate is refused on chrome://newtab/, which is not a web page: a control live link sends input and watches, nothing else');
+  assert.equal(refusal(method, 'control'), 'method');
+  assert.equal(refusal(method, null), 'method');
+  assert.equal(refusal(method, 'drive'), 'params');
+  assert.equal(refusal(params, 'control'), 'params');
+  assert.equal(refusal(tab, 'control'), 'tab');
+  assert.equal(refusal(tab, 'drive'), 'tab');
+  // A browser's own refusal (a restricted browser's filter) is not the link's.
+  assert.equal(refusal(err(-32602, 'Page.navigate with these parameters is refused: this browser was created with cdp_access "restricted"'), 'control'), null);
+  assert.equal(refusal({ result: {} } as any, 'control'), null);
+});
+
+test('a control link refusing a tab it does not act in keeps later calls on the link', async () => {
+  let opened = 0;
+  const owner: OwnerChannel = async (_t, run) => { opened++; return run(async () => ({ result: {} })); };
+  let n = 0;
+  const h = harness({
+    owner,
+    reply: (m) => (m.method === 'Page.navigate'
+      ? (n++ === 0 ? { error: { code: -32601, message: 'Page.navigate is refused on chrome://newtab/, which is not a web page: a control live link sends input and watches, nothing else' } } : { result: { frameId: 'f' } })
+      : browser(m)),
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(await h.session.navigate('a.example'), false);
+  assert.match(String(h.state.navError), /this tab is on a page the live view does not act in; open a new tab/);
+  assert.equal(await h.session.navigate('a.example'), true);
+  assert.equal(opened, 0);
+  assert.equal(h.sent.filter((m) => m.method === 'Page.navigate').length, 2);
+});

@@ -74,6 +74,41 @@ export function controllerOf(o: { interacting: boolean; handoff: HandoffLike; mi
   return o.interacting ? 'you' : 'agent';
 }
 
+/** Whether `h` is the active handoff this page started (`mine`): only then may it end one. */
+export function ownsHandoff(h: HandoffLike, mine: string | null, now = Date.now()): boolean {
+  return !!mine && activeHandoff(h, now) && h.id === mine;
+}
+
+type Api = {
+  post: (path: string, body: object, opts?: object) => Promise<any>;
+  get: (path: string, opts?: object) => Promise<any>;
+};
+
+/**
+ * Ends the handoff this page started, and never another. POST /handoff/complete ends whichever
+ * handoff is active, so a page that missed its own handoff's end (a dropped socket) would end the
+ * next person's: it names its own (`handoff_id`, apps/api #4005), which the API ends only if it is
+ * still the active one. An API without that field refuses it (400): the page reads the browser first
+ * and completes only when the active handoff is its own.
+ *   ended     it was ours, and it ended
+ *   gone      ours had already ended (anyone else's stays)
+ *   theirs    the active handoff is someone else's: left alone
+ */
+export async function endOwnHandoff(api: Api, browserId: string, mine: string, result: 'done' | 'failed' = 'done', now = Date.now): Promise<'ended' | 'gone' | 'theirs'> {
+  const path = `/v1/browsers/${browserId}/handoff/complete`;
+  try {
+    await api.post(path, { result, handoff_id: mine }, { quiet: true });
+    return 'ended';
+  } catch (e: any) {
+    if (e?.status === 409) return 'gone';
+    if (e?.status !== 400) throw e;
+  }
+  const b = await api.get(`/v1/browsers/${browserId}`, { quiet: true });
+  if (!ownsHandoff(b?.handoff, mine, now())) return activeHandoff(b?.handoff, now()) ? 'theirs' : 'gone';
+  await api.post(path, { result }, { quiet: true });
+  return 'ended';
+}
+
 /** Watching, a press on the live page takes control (#3950); not while someone else holds it. */
 export function pressTakes(o: { type: string; controller: Controller; phase: Phase }): boolean {
   return o.type === 'mousePressed' && o.controller === 'agent' && o.phase === 'live';

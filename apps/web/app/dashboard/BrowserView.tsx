@@ -24,7 +24,7 @@ import {
 import { isPasteKey, keyParams, mouseParams, wheelParams } from './live-session';
 import { tabName } from './browser-tabs';
 import {
-  activeHandoff, addressTarget, controllerOf, displayUrl, fitRect, isSecure, isTransitional, needsRescreen, nextAfterClose,
+  activeHandoff, addressTarget, controllerOf, displayUrl, endOwnHandoff, fitRect, isSecure, isTransitional, needsRescreen, nextAfterClose,
   phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, timeLeft, uaSummary, uptime,
 } from './browser-view';
 
@@ -172,7 +172,8 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     try {
       const r = await api.post(`/v1/browsers/${id}/handoff`, { block: 'input', timeout_seconds: HANDOFF_S, instructions: 'Taken from the dashboard' }, { quiet: true });
       if (!interactRef.current) {   // released while the handoff started
-        api.post(`/v1/browsers/${id}/handoff/complete`, { result: 'done' }, { quiet: true }).catch(() => {});
+        endedRef.current.add(r.handoff.id);
+        endOwnHandoff(api, id, r.handoff.id).catch(() => {});
         return;
       }
       mineRef.current = r.handoff.id; setMine(r.handoff.id); setHandoff({ ...r.handoff, status: 'active' });
@@ -192,7 +193,8 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     if (!hid) return;
     endedRef.current.add(hid);
     setHandoff((cur) => (cur && cur.id === hid ? { ...cur, status: 'done' } : cur));
-    try { await api.post(`/v1/browsers/${id}/handoff/complete`, { result: 'done' }, { quiet: true }); } catch { /* it times out by itself */ }
+    // Only our own: after a missed "handoff ended", the active one may be the next person's.
+    try { await endOwnHandoff(api, id, hid); } catch { /* it times out by itself */ }
   }, [api, id]);
 
   const endTheirs = async () => {
@@ -203,9 +205,11 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     })) return;
     const theirs = handoff?.id;
     try {
-      await api.post(`/v1/browsers/${id}/handoff/complete`, { result: 'done', note: 'ended from the dashboard' }, { quiet: true });
+      // The one this page showed, not whichever is active by the time the click lands.
+      const out = theirs ? await endOwnHandoff(api, id, theirs) : 'gone';
       if (theirs) endedRef.current.add(theirs);
       setHandoff(null);
+      if (out === 'theirs') setNotice('Another handoff started in the meantime; it was left alone.');
     }
     catch (e) { toast.error(errText(e)); }
     setTick((x) => x + 1);
@@ -215,12 +219,13 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   useEffect(() => {
     const onHide = () => {
       if (!mineRef.current) return;
-      try { navigator.sendBeacon?.(`/v1/browsers/${id}/handoff/complete`, new Blob([JSON.stringify({ result: 'done' })], { type: 'application/json' })); } catch { /* times out */ }
+      // Names our handoff: an API without handoff_id refuses it, and the handoff then times out by itself.
+      try { navigator.sendBeacon?.(`/v1/browsers/${id}/handoff/complete`, new Blob([JSON.stringify({ result: 'done', handoff_id: mineRef.current })], { type: 'application/json' })); } catch { /* times out */ }
     };
     window.addEventListener('pagehide', onHide);
     return () => {
       window.removeEventListener('pagehide', onHide);
-      if (mineRef.current) api.post(`/v1/browsers/${id}/handoff/complete`, { result: 'done' }, { quiet: true }).catch(() => {});
+      if (mineRef.current) endOwnHandoff(api, id, mineRef.current).catch(() => {});
     };
   }, [api, id]);
   // Not live any more (paused, lost, no page): nothing to drive.
@@ -389,7 +394,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             h('button', { type: 'button', className: 'bv-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow, disabled: !canDrive,
               title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), h('span', { className: 'bv-wide' }, 'Follow agent')),
             h(ControlPill, { controller, handoff, enabled: canDrive && phase === 'live', now, onTake: take, onRelease: release, onEndTheirs: endTheirs })),
-          (notice || (live.note && canDrive)) && h('div', { className: 'bv-note', role: 'status' }, h(Svg, { n: 'info', s: 13 }), h('span', { className: 'brw-trunc' }, notice || live.note))),
+          (notice || (live.note && canDrive && live.note !== live.navError)) && h('div', { className: 'bv-note', role: 'status' }, h(Svg, { n: 'info', s: 13 }), h('span', { className: 'brw-trunc' }, notice || live.note))),
 
         // ── the page ──
         h('div', { ref: stageRef, className: 'bv-stage' },
@@ -524,7 +529,16 @@ function Omnibox({ live, cur, enabled, inputRef, onDone }) {
     const ok = await live.navigate(to.url);
     if (ok) onDone?.();
   };
-  return h('form', { className: 'bv-omni' + (focused ? ' focus' : ''), onSubmit: go },
+  // A refused address says why, under the bar, for a few seconds or until the next one is typed or opens.
+  const [said, setSaid] = useState('');
+  useEffect(() => {
+    setSaid(live.navError || '');
+    if (!live.navError) return undefined;
+    const t = setTimeout(() => setSaid(''), 8000);
+    return () => clearTimeout(t);
+  }, [live.navError]);
+  const why = said && !editing ? said : '';
+  return h('form', { className: 'bv-omni' + (focused ? ' focus' : '') + (why ? ' refused' : ''), onSubmit: go },
     h('span', { className: 'bv-omni-ic', 'aria-hidden': true },
       h(Svg, { n: cur && isSecure(url) ? 'padlock' : cur && url && url !== 'about:blank' ? 'info' : 'globe', s: 13 })),
     h('input', { ref: inputRef, className: 'bv-omni-input', value: text, disabled: !enabled, spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
@@ -535,7 +549,8 @@ function Omnibox({ live, cur, enabled, inputRef, onDone }) {
       onKeyDown: (e) => {
         e.stopPropagation();
         if (e.key === 'Escape') { e.preventDefault(); setEditing(false); setText(url === 'about:blank' ? '' : url); e.currentTarget.blur(); onDone?.(); }
-      } }));
+      } }),
+    why && h('div', { className: 'bv-omni-err', role: 'alert' }, h(Svg, { n: 'warn', s: 13 }), h('span', null, why)));
 }
 
 function ControlPill({ controller, handoff, enabled, now, onTake, onRelease, onEndTheirs }) {

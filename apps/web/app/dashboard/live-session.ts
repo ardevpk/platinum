@@ -39,6 +39,8 @@ export type LiveSnapshot = {
   nav: { back: boolean; forward: boolean };
   /** A navigation this view started (address, reload, back or forward) has not been answered yet. */
   loading: boolean;
+  /** Why the last address or new tab did not open, in words for the address bar; '' once one opens. */
+  navError: string;
 };
 
 /** A screencast's frame size limits (Page.startScreencast maxWidth and maxHeight). */
@@ -129,9 +131,13 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   const sess = { sid: null as string | null, viewport: { w: 1920, h: 1080 } };
   let seq = 0, want: string | null = null, discovered = false, ready = false, closed = false;
   let shot: { format: string; quality: number; maxWidth: number; maxHeight: number; everyNthFrame: number } = { ...SHOT };
-  // Whether the view's own link takes OWNER_METHODS: unknown until one is refused (a control link
-  // without navigation, apps/api liveScope.ts); after a refusal they go to the owner's connection.
+  // Whether the view's own link takes OWNER_METHODS. A control link refuses the METHOD (-32601, its
+  // scope has no navigation): from then on they go to the owner's connection. A drive link takes them;
+  // when it refuses one it refuses the PARAMETERS (-32602: an address off the public web) or the tab
+  // (a session on a page it does not act in), and those go back to the caller, never elsewhere: the
+  // owner's CDP URL is held by the person's own handoff. The link's mode comes from Platinum.getLiveInfo.
   let linkRefuses = false;
+  let linkMode: string | null = null;
   let loads = 0;                                      // navigations started here and not yet answered
   let trail: Row[] = [];
 
@@ -175,12 +181,13 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     });
   };
   // OWNER_METHODS go on the view's own socket first: a link that may navigate takes them, and a
-  // person's link is never held by a handoff. One the link's scope refuses goes, with the rest of its
-  // run, to the owner's connection when there is one (the dashboard), and so does every later one.
+  // person's link is never held by a handoff. One whose METHOD a control link's scope refuses goes,
+  // with the rest of its run, to the owner's connection when there is one (the dashboard), and so
+  // does every later one. Any other refusal is the caller's answer (refusal, below).
   const onView = (targetId: string | null) => (method: string, params?: object) => new Promise<Msg>((resolve) => {
     if (ws.readyState !== 1) return resolve({ error: { message: 'not connected' } });
     send(method, params, targetId ? sess.sid ?? undefined : undefined, (m) => {
-      if (deps.owner && scopeRefused(m)) { linkRefuses = true; return resolve({ error: { message: REFUSED_BY_LINK, refusedByLink: true } } as Msg); }
+      if (deps.owner && refusal(m, linkMode) === 'method') { linkRefuses = true; return resolve({ error: { message: REFUSED_BY_LINK, refusedByLink: true } } as Msg); }
       resolve(m);
     });
   });
@@ -196,6 +203,15 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       if (!refused) return out;
     }
     return deps.owner!(targetId, run);
+  };
+  // Why an address or a new tab did not open, for the person: the link's refusal in words, else the
+  // browser's own reason.
+  const failed = (what: string, m: Msg | null, err?: unknown) => {
+    const kind = m ? refusal(m, linkMode) : null;
+    const why = kind === 'params' ? `${what} is not on the public web: this view opens only public web pages`
+      : kind === 'tab' ? `${what}: this tab is on a page the live view does not act in; open a new tab`
+      : `could not open ${what}: ${m?.error?.message || m?.result?.errorText || (err as Error)?.message || err || 'refused'}`;
+    deps.onChange({ note: why, navError: why });
   };
   const busy = <T>(p: Promise<T>): Promise<T> => {
     loads++; deps.onChange({ loading: true });
@@ -214,12 +230,14 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   };
   const openTab = (url = 'about:blank'): Promise<string | null> => {
     if (ws.readyState !== 1) return Promise.resolve(null);
+    deps.onChange({ navError: '' });
+    const what = url === 'about:blank' ? 'a tab' : url;
     return ownerCall(null, (owner) => owner('Target.createTarget', { url })).then((r) => {
       const id = r.result?.targetId as string | undefined;
-      if (!id) { deps.onChange({ note: `could not open a tab: ${r.error?.message ?? 'refused'}` }); return null; }
+      if (!id) { failed(what, r); return null; }
       if (!closed) watch(id);
       return id;
-    }, (e) => { deps.onChange({ note: `could not open a tab: ${e?.message ?? e}` }); return null; });
+    }, (e) => { failed(what, null, e); return null; });
   };
   const followAgent = () => {
     if (!ready) return;
@@ -286,6 +304,8 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
         probe(() => {
           if (closed || ready) return;
           ready = true; sync();
+          // What this link may do (a drive link takes the tab strip's calls itself); answered by the relay.
+          send('Platinum.getLiveInfo', {}, undefined, (r) => { if (typeof r.result?.mode === 'string') linkMode = r.result.mode; });
           trail = [...early, ...seedEntries(map.values())].map(row).slice(0, TRAIL_MAX);
           deps.onChange({ trail });
           followAgent();
@@ -337,11 +357,12 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       if (!url) return Promise.resolve(false);
       const target = want;
       if (!sess.sid || !target) return openTab(url).then((id) => !!id);
+      deps.onChange({ navError: '' });
       return busy(ownerCall(target, (owner) => owner('Page.navigate', { url }))).then((r) => {
         const why = r.error?.message || r.result?.errorText;
-        if (why) deps.onChange({ note: `could not open ${url}: ${why}` });
+        if (why) failed(url, r);
         return !why;
-      }, (e) => { deps.onChange({ note: `could not open ${url}: ${e?.message ?? e}` }); return false; });
+      }, (e) => { failed(url, null, e); return false; });
     },
     history(delta) {
       const target = want;
@@ -410,6 +431,19 @@ export const scopeRefused = (m: Msg) => {
   const e = m?.error;
   return !!e && (e.code === -32601 || e.code === -32602) && /live link/.test(String(e.message || ''));
 };
+
+/** Which refusal a live link's answer is, if any (null: not the link's).
+ *    method  the link's scope does not take the method (-32601): a control link and OWNER_METHODS.
+ *            Never on a drive link, which takes them all.
+ *    params  the scope takes the method, not these parameters (-32602): an address off the public web.
+ *    tab     the session is on a page the link does not act in (Chromium's own page, a private address).
+ *  Only `method` may send the call, and later ones, to the owner's connection. */
+export function refusal(m: Msg, mode: string | null): 'method' | 'params' | 'tab' | null {
+  if (!scopeRefused(m)) return null;
+  if (m.error.code === -32602) return 'params';
+  if (/which is not a web page/.test(String(m.error.message))) return 'tab';
+  return mode === 'drive' ? 'params' : 'method';
+}
 const REFUSED_BY_LINK = 'refused by the live link';
 
 // ── the owner's connection: what a live link may not send ─────────────────
