@@ -24,7 +24,7 @@ const asBrowserError = (e: unknown): unknown =>
  * Refused before anything is held: 400 isp_unavailable when the deployment has no ISP provider
  * or the residential channel it rides is off (flags.residential_proxy_enabled), 402
  * isp_requires_payment for an org the residential proxy would refuse, 409 isp_country_mismatch,
- * 429 isp_claim_limit (the org's open claims in the country), 503 isp_pool_exhausted.
+ * 409 isp_claim_limit (the org's open claims in the country), 503 isp_pool_exhausted.
  */
 export async function holdIspIp(orgId: string, proxy: IspProxy, profileId: string | null, browserId: string): Promise<void> {
   if (!configuredIspProviders().length || !residentialProxyEnabled()) {

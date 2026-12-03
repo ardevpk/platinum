@@ -6,8 +6,9 @@ claimed IP. Then, with browsers on, it creates a profile and two browsers from i
 proxy {type: "isp", country}. Where the target has an ISP pool, both browsers must show the same
 static IP in proxy.ip, the profile must show it in isp, the exit lookup must have seen it, and the
 owner's release must give it back once (released true, then false). Where the target refuses ISP
-with one of its documented codes (400 isp_unavailable, 402 isp_requires_payment, 503
-isp_pool_exhausted), the refusal must leave no browser and no IP on the profile behind.
+with one of its documented codes (400 isp_unavailable, 402 isp_requires_payment, 409
+isp_claim_limit, 503 isp_pool_exhausted), the refusal must leave no browser and no IP on the
+profile behind.
 
 GIGA_ISP_COUNTRY picks the country (default US).
 """
@@ -18,7 +19,7 @@ from core import Fail, check
 from checks_browsers import browsers_on
 
 COUNTRY = (os.environ.get("GIGA_ISP_COUNTRY") or "US").upper()
-REFUSED = {(400, "isp_unavailable"), (402, "isp_requires_payment"), (503, "isp_pool_exhausted")}
+REFUSED = {(400, "isp_unavailable"), (402, "isp_requires_payment"), (409, "isp_claim_limit"), (503, "isp_pool_exhausted")}
 FORGED = "ispc_01KZ0000000000000000000GIG"
 
 

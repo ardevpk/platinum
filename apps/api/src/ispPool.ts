@@ -157,7 +157,7 @@ function pageExhausted(country: string, orgId: string): void {
  * that holds an IP of another country is refused (409 isp_country_mismatch): a profile is one
  * machine in one place. No free IP: 503 isp_pool_exhausted, and the operator is paged.
  *
- * A new claim is refused past the org's open claims in the country (ispMaxClaims): 429
+ * A new claim is refused past the org's open claims in the country (ispMaxClaims): 409
  * isp_claim_limit. The count and the claim run under one transaction-scoped advisory lock per
  * org and country, so creates at once cannot all pass it.
  *
@@ -209,7 +209,7 @@ export async function claimIspIp(
            WHERE c.released_at IS NULL AND c.org_id = ${input.orgId} AND p.country = ${country}`) as any[];
         const max = ispMaxClaims(input.orgId, country);
         if (Number(open) >= max) {
-          throw new IspRefusal(429, 'isp_claim_limit',
+          throw new IspRefusal(409, 'isp_claim_limit',
             `this organization holds ${open} static ISP IPs in ${country.toUpperCase()}, its limit; release one `
             + '(DELETE /v1/browsers/profiles/{id}/isp-ip, or delete a browser that holds its own), or ask support to raise it');
         }

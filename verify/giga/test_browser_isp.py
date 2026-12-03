@@ -111,7 +111,7 @@ class IspIpPerProfile(unittest.TestCase):
             run(Target(strips=False))
 
     def test_a_documented_refusal_leaves_nothing_behind(self):
-        for code, name in [(400, "isp_unavailable"), (402, "isp_requires_payment"), (503, "isp_pool_exhausted")]:
+        for code, name in [(400, "isp_unavailable"), (402, "isp_requires_payment"), (409, "isp_claim_limit"), (503, "isp_pool_exhausted")]:
             t = Target(refusal=(code, {"error": "x", "code": name}, 1))
             run(t)
             self.assertEqual(t.metrics, {"isp": name})

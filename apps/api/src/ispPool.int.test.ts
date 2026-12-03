@@ -467,8 +467,8 @@ dbTest('one org holds at most isp.max_claims_per_org_country open claims per cou
     const [p1, p2, p3] = [await newProfile(org), await newProfile(org), await newProfile(org)];
     await claimIspIp({ orgId: org, country: 'to', profileId: p1, browserId: brw(1300) });
     await claimIspIp({ orgId: org, country: 'to', profileId: p2, browserId: brw(1301) });
-    expect(await refusal(claimIspIp({ orgId: org, country: 'to', profileId: p3, browserId: brw(1302) }))).toEqual({ status: 429, code: 'isp_claim_limit' });
-    expect(await refusal(claimIspIp({ orgId: org, country: 'to', browserId: brw(1303) }))).toEqual({ status: 429, code: 'isp_claim_limit' });
+    expect(await refusal(claimIspIp({ orgId: org, country: 'to', profileId: p3, browserId: brw(1302) }))).toEqual({ status: 409, code: 'isp_claim_limit' });
+    expect(await refusal(claimIspIp({ orgId: org, country: 'to', browserId: brw(1303) }))).toEqual({ status: 409, code: 'isp_claim_limit' });
     // A profile that holds one gets it back at the limit; another country is counted apart.
     expect((await claimIspIp({ orgId: org, country: 'to', profileId: p1, browserId: brw(1304) })).fresh).toBe(false);
     await seed('tk', 1);

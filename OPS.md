@@ -857,7 +857,7 @@ Live config (`PUT /internal/admin/config/<key>`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `isp.max_claims_per_org_country` | 10 | Open claims one org may hold per country. Past it a create answers 429 `isp_claim_limit`. Per org: `limits.org_overrides[orgId].ispMaxClaims`; a reservation raises it to its count. |
+| `isp.max_claims_per_org_country` | 10 | Open claims one org may hold per country. Past it a create answers 409 `isp_claim_limit`. Per org: `limits.org_overrides[orgId].ispMaxClaims`; a reservation raises it to its count. |
 | `isp.monthly_purchase_max_ips` | 10 | IPs the top-up may ask for in a UTC month, every country, zone and region together (`isp_purchases`). Each purchase is recorded before the provider is called and counts as asked. `0` = never buy. |
 | `pricing.isp_gib_micros` | 8000000 | $ per GiB through an ISP IP, on top of egress (`sandbox.isp_proxy` events, `sandbox_egress_hourly.isp_bytes`). |
 

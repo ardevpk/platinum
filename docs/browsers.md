@@ -574,7 +574,7 @@ Errors use the standard `{ error, code }` shape.
 | `isp_unavailable` | 400 | Static ISP IPs are not available on this deployment. |
 | `isp_requires_payment` | 402 | Static ISP IPs need an organization that has bought credits. |
 | `isp_country_mismatch` | 409 | The profile holds an ISP IP in another country. Use that country, or release the IP first. |
-| `isp_claim_limit` | 429 | Your organization holds its limit of ISP IPs in that country. Release one first. Nothing was created. |
+| `isp_claim_limit` | 409 | Your organization holds its limit of ISP IPs in that country. Release one first. Nothing was created. |
 | `isp_pool_exhausted` | 503 | No ISP IP is free in that country. Nothing was created. Retry after `Retry-After` seconds, or pick another country. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
