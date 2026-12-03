@@ -150,6 +150,12 @@ const fromBuild = (extra: Record<string, unknown>) => send('POST', '/from-build'
 const fromSpec = (extra: Record<string, unknown>) => send('POST', '/from-spec', { name: 'spec-g', base_image: 'node:20', ...extra });
 // The longest run of one plain character whose line is exactly SPEC_LINE_MAX_BYTES.
 const LINE_FULL = SPEC_LINE_MAX_BYTES - specCmdLineBytes('');
+const tooManyBytes = async (r: Response) => {
+  expect(r.status).toBe(400);
+  const b = await r.json() as any;
+  expect(b).toMatchObject({ code: 'bad_request', error: `entrypoint: at most ${TEMPLATE_ENTRYPOINT_MAX_GLOBAL} bytes of UTF-8` });
+  expect(b.issues).toHaveLength(1);
+};
 const tooLongLine = async (r: Response) => {
   expect(r.status).toBe(400);
   const b = await r.json() as any;
@@ -189,12 +195,20 @@ test('a global template takes an entrypoint of 60000, and one whose line is exac
       for (const route of [fromImage, fromSpec, fromBuild]) expect((await route({ global: true, entrypoint: ep(n) })).status).toBe(202);
     });
   }
+  // Multi-byte characters count their bytes: 20000 euro signs are 60000 bytes, a 60020-byte line.
+  expect(Buffer.byteLength('€'.repeat(20_000), 'utf8')).toBe(60_000);
+  expect(specCmdLineBytes('€'.repeat(20_000))).toBe(60_020);
+  await asAdmin(async () => {
+    for (const route of [fromImage, fromSpec, fromBuild]) expect((await route({ global: true, entrypoint: '€'.repeat(20_000) })).status).toBe(202);
+  });
 });
 
-test('a global entrypoint over 65536 characters, or whose line is over 65535 bytes, is a 400', async () => {
+test('a global entrypoint over 65536 bytes, or whose line is over 65535 bytes, is a 400', async () => {
   await asAdmin(async () => {
     for (const route of [fromImage, fromSpec, fromBuild]) {
-      await tooBig(await route({ global: true, entrypoint: ep(TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1) }), TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+      await tooManyBytes(await route({ global: true, entrypoint: ep(TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1) }));
+      // Bytes, not characters: 65536 euro signs are 196608 bytes of UTF-8, over one exec argument.
+      await tooManyBytes(await route({ global: true, entrypoint: '€'.repeat(TEMPLATE_ENTRYPOINT_MAX_GLOBAL) }));
       // One byte over the builder's line: podman would drop the line and build on with exit 0.
       await tooLongLine(await route({ global: true, entrypoint: ep(LINE_FULL + 1) }));
       // Short enough in characters, too long as JSON: each < takes 6 bytes on the line.
@@ -221,7 +235,7 @@ test('PATCH: an admin edits a global template up to the global bound, a tenant t
     expect((await patch(null, 60_000)).status).toBe(200);
     expect((await patch(null, LINE_FULL)).status).toBe(200);
     await tooLongLine(await patch(null, LINE_FULL + 1));
-    await tooBig(await patch(null, TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1), TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+    await tooManyBytes(await patch(null, TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1));
     for (const n of [TEMPLATE_CMD_MAX + 1, 60_000, TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1]) await tooBig(await patch('org_other', n), TEMPLATE_CMD_MAX);
     expect((await patch('org_other', TEMPLATE_CMD_MAX)).status).toBe(200);
   });

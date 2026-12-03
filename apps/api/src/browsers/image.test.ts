@@ -377,7 +377,7 @@ test('the template is captured held before Chromium, with the builder env, never
   // from-image build takes it and as a from-spec build's Dockerfile line.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) {
     expect(b.global).toBe(true);
-    expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+    expect(Buffer.byteLength(b.entrypoint, 'utf8')).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
     expect(specCmdLineBytes(b.entrypoint)).toBeLessThanOrEqual(SPEC_LINE_MAX_BYTES);
   }
 });
