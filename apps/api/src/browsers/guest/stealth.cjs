@@ -13,6 +13,15 @@
 function ptStealth(fp, inWorker) {
   'use strict';
   const g = globalThis;
+  // What this script calls once the page runs, taken now, before any script of the page's: a page
+  // that replaces Function.prototype.call, Reflect.apply, a WeakMap or Object method (or reads
+  // the stack of an error thrown inside one of ours) is handed none of our functions, nor the
+  // native ones they wrap.
+  const { apply } = Reflect, { getPrototypeOf, getOwnPropertyDescriptor: gopd, defineProperty } = Object;
+  const wget = WeakMap.prototype.get, endsWith = String.prototype.endsWith, slice = Array.prototype.slice;
+  const capture = Error.captureStackTrace, str = String;
+  /** Throw e (a wrong receiver's TypeError) with the stack of the call into f, as a native accessor's. */
+  const rethrow = (e, f) => { try { capture(e, f); } catch { /* not an object */ } throw e; };
   // Function.prototype.toString answers for each function replaced here with the native
   // function's own text. It is a plain method, not a Proxy: a Proxy is what a prototype-cycle test
   // finds (setPrototypeOf through it does not see the cycle, so the lookup recurses until a
@@ -29,51 +38,54 @@ function ptStealth(fp, inWorker) {
   const native = new WeakMap();
   const fnToString = Function.prototype.toString;
   const toString = { toString() {
-    if (native.has(this)) return native.get(this);
-    const text = Reflect.apply(fnToString, this, []);
-    if (text.endsWith('[native code] }')) return text;
-    const p = Object.getPrototypeOf(this);
-    const d = p && Object.getOwnPropertyDescriptor(p, 'toString');
-    const theirs = d && d.value;
-    if (typeof theirs === 'function' && theirs !== toString && Reflect.apply(fnToString, theirs, []) === OWN_TEXT) return Reflect.apply(theirs, this, []);
-    return text;
+    try {
+      const t = apply(wget, native, [this]);
+      if (t !== undefined) return t;
+      const text = apply(fnToString, this, []);
+      if (apply(endsWith, text, ['[native code] }'])) return text;
+      const p = getPrototypeOf(this);
+      const d = p && gopd(p, 'toString');
+      const theirs = d && d.value;
+      if (typeof theirs === 'function' && theirs !== toString && apply(fnToString, theirs, []) === OWN_TEXT) return apply(theirs, this, []);
+      return text;
+    } catch (e) { rethrow(e, toString); }
   } }.toString;
-  const OWN_TEXT = Reflect.apply(fnToString, toString, []);
-  native.set(toString, Reflect.apply(fnToString, fnToString, []));
-  Object.defineProperty(Function.prototype, 'toString', { value: toString, writable: true, configurable: true, enumerable: false });
+  const OWN_TEXT = apply(fnToString, toString, []);
+  native.set(toString, apply(fnToString, fnToString, []));
+  defineProperty(Function.prototype, 'toString', { value: toString, writable: true, configurable: true, enumerable: false });
 
   /** Replace a getter on proto, keeping its name, length and toString. */
   const getter = (proto, prop, make) => {
-    const d = proto && Object.getOwnPropertyDescriptor(proto, prop);
+    const d = proto && gopd(proto, prop);
     if (!d || !d.get) return;
     const orig = d.get;
     const get = make(orig);
     // A method, not a function literal: no prototype, like a native accessor.
-    const fn = { get [prop]() { return get.call(this); } };
-    const nf = Object.getOwnPropertyDescriptor(fn, prop).get;
-    native.set(nf, Reflect.apply(fnToString, orig, []));
-    Object.defineProperty(proto, prop, { ...d, get: nf });
+    const fn = { get [prop]() { try { return apply(get, this, []); } catch (e) { rethrow(e, nf); } } };
+    const nf = gopd(fn, prop).get;
+    native.set(nf, apply(fnToString, orig, []));
+    defineProperty(proto, prop, { ...d, get: nf });
   };
   /** Replace a method on proto, keeping its name, length and toString. */
   const method = (proto, prop, make) => {
-    const d = proto && Object.getOwnPropertyDescriptor(proto, prop);
+    const d = proto && gopd(proto, prop);
     if (!d || typeof d.value !== 'function') return;
     const orig = d.value;
     const impl = make(orig);
-    const fn = { [prop](...a) { return impl.apply(this, a); } }[prop];
-    Object.defineProperty(fn, 'length', { value: orig.length });
-    native.set(fn, Reflect.apply(fnToString, orig, []));
-    Object.defineProperty(proto, prop, { ...d, value: fn });
+    const fn = { [prop](...a) { return apply(impl, this, a); } }[prop];
+    defineProperty(fn, 'length', { value: orig.length });
+    native.set(fn, apply(fnToString, orig, []));
+    defineProperty(proto, prop, { ...d, value: fn });
   };
 
   // navigator.deviceMemory: the native getter first, so a wrong receiver throws its own TypeError.
   const nav = inWorker ? g.WorkerNavigator : g.Navigator;
-  if (fp.deviceMemory) getter(nav && nav.prototype, 'deviceMemory', (orig) => function () { orig.call(this); return fp.deviceMemory; });
+  if (fp.deviceMemory) getter(nav && nav.prototype, 'deviceMemory', (orig) => function () { apply(orig, this, []); return fp.deviceMemory; });
   // navigator.platform the same way. Emulation.setUserAgentOverride's platform reaches only the
   // page's first renderer: after a cross-site navigation (a new renderer) and in every worker,
   // Chromium answers its own build's "Linux x86_64" under a Windows or macOS user agent. Given
   // only for those (scriptFor): a Linux fingerprint's is Chromium's own everywhere.
-  if (fp.platform) getter(nav && nav.prototype, 'platform', (orig) => function () { orig.call(this); return fp.platform; });
+  if (fp.platform) getter(nav && nav.prototype, 'platform', (orig) => function () { apply(orig, this, []); return fp.platform; });
 
   // WebGL: only the two unmasked strings (WEBGL_debug_renderer_info). The guest renders with
   // SwiftShader, whose name every detector knows; its limits and pixels are left as they are.
@@ -81,7 +93,7 @@ function ptStealth(fp, inWorker) {
     const UNMASKED_VENDOR = 0x9245, UNMASKED_RENDERER = 0x9246;
     for (const C of [g.WebGLRenderingContext, g.WebGL2RenderingContext]) {
       method(C && C.prototype, 'getParameter', (orig) => function (p) {
-        const v = orig.call(this, p);
+        const v = apply(orig, this, [p]);
         if (p === UNMASKED_VENDOR && typeof v === 'string') return fp.webgl.vendor;
         if (p === UNMASKED_RENDERER && typeof v === 'string') return fp.webgl.renderer;
         return v;
@@ -93,8 +105,8 @@ function ptStealth(fp, inWorker) {
   // override of it does not outlive a renderer swap, so it is set here, in pages and workers.
   if (fp.network && g.NetworkInformation) {
     const NP = g.NetworkInformation.prototype;
-    getter(NP, 'rtt', (orig) => function () { orig.call(this); return fp.network.rtt; });
-    getter(NP, 'downlink', (orig) => function () { orig.call(this); return fp.network.downlink; });
+    getter(NP, 'rtt', (orig) => function () { apply(orig, this, []); return fp.network.rtt; });
+    getter(NP, 'downlink', (orig) => function () { apply(orig, this, []); return fp.network.downlink; });
   }
 
   // Speech voices: the guest has no speech service, so Chromium lists none; a desktop Chrome
@@ -104,11 +116,11 @@ function ptStealth(fp, inWorker) {
     const ours = new WeakMap();
     const P = g.SpeechSynthesisVoice.prototype;
     const fields = { voiceURI: (v) => v.name, name: (v) => v.name, lang: (v) => v.lang, localService: (v) => !!v.local, default: (v) => !!v.default };
-    for (const k of Object.keys(fields)) getter(P, k, (orig) => function () { return ours.has(this) ? fields[k](ours.get(this)) : orig.call(this); });
+    for (const k of Object.keys(fields)) getter(P, k, (orig) => function () { const v = apply(wget, ours, [this]); return v ? fields[k](v) : apply(orig, this, []); });
     const list = fp.voices.map((v) => { const o = Object.create(P); ours.set(o, v); return o; });
     method(g.SpeechSynthesis.prototype, 'getVoices', (orig) => function () {
-      const real = orig.call(this);
-      return real.length ? real : list.slice();
+      const real = apply(orig, this, []);
+      return real.length ? real : apply(slice, list, []);
     });
   }
   // The console guard. A CDP client with the Runtime domain on (every Playwright and Puppeteer
@@ -127,12 +139,12 @@ function ptStealth(fp, inWorker) {
   // The realm's own Error: V8 reads prepareStackTrace off it, not off whatever window.Error is now.
   // Its descriptor is read, never the property, so a getter the page put there does not run.
   const E = g.Error;
-  const customFormatter = () => { const d = Object.getOwnPropertyDescriptor(E, 'prepareStackTrace'); return !!d && (!!d.get || typeof d.value === 'function'); };
+  const customFormatter = () => { const d = gopd(E, 'prepareStackTrace'); return !!d && (!!d.get || typeof d.value === 'function'); };
   const isError = typeof E.isError === 'function' ? E.isError : (x) => x instanceof E;
-  const own = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d && 'value' in d ? String(d.value) : ''; };
+  const own = (o, k) => { const d = gopd(o, k); return d && 'value' in d ? str(d.value) : ''; };
   const asText = (e) => {
     let name = 'Error';
-    for (let p = e; p; p = Object.getPrototypeOf(p)) { const d = Object.getOwnPropertyDescriptor(p, 'name'); if (d) { if ('value' in d) name = String(d.value); break; } }
+    for (let p = e; p; p = getPrototypeOf(p)) { const d = gopd(p, 'name'); if (d) { if ('value' in d) name = str(d.value); break; } }
     const m = own(e, 'message');
     return m ? `${name}: ${m}` : name;
   };
@@ -147,17 +159,17 @@ function ptStealth(fp, inWorker) {
     for (const k of ['log', 'debug', 'info', 'warn', 'error', 'trace', 'dir', 'dirxml', 'table', 'group', 'groupCollapsed', 'assert', 'timeLog', 'count', 'countReset', 'timeEnd']) {
       method(con, k, (native) => function (...a) {
         const orig = k === 'table' ? log : native;
-        if (!customFormatter()) return orig.apply(this, a);
+        if (!customFormatter()) return apply(orig, this, a);
         let nested = false;
         for (let i = 0; i < a.length; i++) {
           const x = a[i];
           if (x === null || (typeof x !== 'object' && typeof x !== 'function')) continue;
           if (isError(x)) a[i] = asText(x); else nested = true;
         }
-        const d = nested && Object.getOwnPropertyDescriptor(E, 'prepareStackTrace');
-        if (!d || !d.configurable) return orig.apply(this, a);
-        Object.defineProperty(E, 'prepareStackTrace', { value: undefined, writable: true, configurable: true, enumerable: d.enumerable });
-        try { return orig.apply(this, a); } finally { Object.defineProperty(E, 'prepareStackTrace', d); }
+        const d = nested && gopd(E, 'prepareStackTrace');
+        if (!d || !d.configurable) return apply(orig, this, a);
+        defineProperty(E, 'prepareStackTrace', { value: undefined, writable: true, configurable: true, enumerable: d.enumerable });
+        try { return apply(orig, this, a); } finally { defineProperty(E, 'prepareStackTrace', d); }
       });
     }
   }

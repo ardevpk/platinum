@@ -190,6 +190,8 @@ function startInjector() {
         q('Network.setUserAgentOverride', ua),
         q('Emulation.setHardwareConcurrencyOverride', { hardwareConcurrency: f.hardwareConcurrency }),
         q('Runtime.evaluate', { expression: workerScript, silent: true }),
+        // A worker's own workers (a dedicated worker may start more): held for this session too.
+        q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
     }
     if (waitingForDebugger) all.push(q('Runtime.runIfWaitingForDebugger'));

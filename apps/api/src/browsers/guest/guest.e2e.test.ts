@@ -127,20 +127,46 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
 }, 30_000);
 
 // What a global reports: navigator.platform and its getter's source text (a worker's own
-// WorkerNavigator's). What follows it sends the result back.
+// WorkerNavigator's), its cores and memory. What follows it sends the result back.
 const PLATFORM_OF = 'const ptPlatform=()=>({p:navigator.platform,t:Function.prototype.toString.call('
-  + 'Object.getOwnPropertyDescriptor(self.WorkerNavigator?WorkerNavigator.prototype:Navigator.prototype,"platform").get)});';
+  + 'Object.getOwnPropertyDescriptor(self.WorkerNavigator?WorkerNavigator.prototype:Navigator.prototype,"platform").get),'
+  + 'hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory});';
+// A dedicated worker that starts one of its own and passes on what that one reports.
+const NESTED = `const n=new Worker(URL.createObjectURL(new Blob([${JSON.stringify(`${PLATFORM_OF}postMessage(ptPlatform())`)}])));`
+  + 'n.onmessage=(e)=>postMessage(e.data);';
 const PLATFORM_PROBE = `(async () => {
   ${PLATFORM_OF}
-  const src =(reply) => URL.createObjectURL(new Blob([${JSON.stringify(PLATFORM_OF)} + reply], { type: 'text/javascript' }));
+  const src = (reply) => URL.createObjectURL(new Blob([${JSON.stringify(PLATFORM_OF)} + reply], { type: 'text/javascript' }));
   const dedicated = await new Promise((res) => { const w = new Worker(src('postMessage(ptPlatform())')); w.onmessage = (e) => res(e.data); });
+  const nested = await new Promise((res) => { const w = new Worker(src(${JSON.stringify(NESTED)})); w.onmessage = (e) => res(e.data); });
   const shared = await new Promise((res) => { const w = new SharedWorker(src('onconnect=(e)=>e.ports[0].postMessage(ptPlatform())')); w.port.onmessage = (e) => res(e.data); });
   const reg = await navigator.serviceWorker.register('/sw.js');
   const service = await new Promise((res) => { navigator.serviceWorker.onmessage = (e) => res(e.data); (reg.installing || reg.waiting || reg.active).postMessage(0); });
-  return { host: location.hostname, page: ptPlatform(), dedicated, shared, service };
+  // A sandboxed srcdoc frame whose inline script reads at once.
+  const framed = await new Promise((res) => {
+    const f = document.createElement('iframe');
+    f.sandbox = 'allow-scripts';
+    f.srcdoc = '<script>' + ${JSON.stringify(PLATFORM_OF)} + 'parent.postMessage(ptPlatform(), "*")</' + 'script>';
+    addEventListener('message', (e) => { if (e.source === f.contentWindow) res(e.data); });
+    document.body.append(f);
+  });
+  // A page that replaces what a script calls through, then reads: none of it is handed anything.
+  const RA = Reflect.apply, FTS = Function.prototype.toString, OD = Object.getOwnPropertyDescriptor;
+  const spied = [[Function.prototype, 'call'], [Function.prototype, 'apply'], [Reflect, 'apply'], [WeakMap.prototype, 'get'],
+    [WeakMap.prototype, 'has'], [Object, 'getPrototypeOf'], [Object, 'getOwnPropertyDescriptor'], [String.prototype, 'endsWith']];
+  let hits = 0;
+  const saved = spied.map(([o, k]) => o[k]);
+  spied.forEach(([o, k], i) => { o[k] = function (...a) { hits++; return RA(saved[i], this, a); }; });
+  const read = { p: navigator.platform, dm: navigator.deviceMemory, t: RA(FTS, OD(Navigator.prototype, 'platform').get, []), own: RA(FTS, () => 1, []) };
+  spied.forEach(([o, k], i) => { o[k] = saved[i]; });
+  // A wrong receiver: the error's stack is the call into the getter, as for one of Chromium's own.
+  const stackOf = (f) => { try { RA(f, {}, []); return 'no error'; } catch (e) { return e.stack.split('\\n').slice(1).join('\\n'); } };
+  const stacks = [OD(Navigator.prototype, 'platform').get, FTS, OD(Navigator.prototype, 'userAgent').get].map(stackOf);
+  return { host: location.hostname, page: ptPlatform(), dedicated, nested, shared, service, framed, intercepted: { ...read, hits },
+    sameStacks: stacks[0] === stacks[2] && stacks[1] === stacks[2], stacks };
 })()`;
 
-test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-site navigation, in the page and every kind of worker', async () => {
+test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-site navigation, in the page, every kind of worker and a sandboxed frame, and no replaced builtin sees it', async () => {
   const fp = fingerprintFor('e2e-windows', { country: 'US', platform: 'windows' }, chromeVersion());
   expect(fp.navigatorPlatform).toBe('Win32');
   const c = await launch(fp, PORT + 2);
@@ -169,6 +195,10 @@ test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-sit
   c.close();
 
   expect(first).toBe('Win32');
-  const native = { p: 'Win32', t: 'function get platform() { [native code] }' };
-  expect(r).toEqual({ host: 'localhost', page: native, dedicated: native, shared: native, service: native });
+  const native = { p: 'Win32', t: 'function get platform() { [native code] }', hc: fp.hardwareConcurrency, dm: fp.deviceMemory };
+  expect(r.stacks[2]).not.toBe('no error');
+  expect(r).toEqual({
+    host: 'localhost', page: native, dedicated: native, nested: native, shared: native, service: native, framed: native,
+    intercepted: { p: 'Win32', dm: fp.deviceMemory, t: native.t, own: '() => 1', hits: 0 }, sameStacks: true, stacks: r.stacks,
+  });
 }, 30_000);

@@ -50,6 +50,34 @@ for (const platform of ['windows', 'mac'] satisfies Platform[]) {
   });
 }
 
+test('a page that replaces call, apply and the other builtins the script uses is handed nothing, and still reads the fingerprint', () => {
+  const fp = fingerprintFor('stealth-spy', { country: 'US', platform: 'windows' });
+  const r = runInNewContext(`
+    const get = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+    globalThis.Navigator = class Navigator extends Map {};
+    Object.defineProperty(Navigator.prototype, 'platform', { get, configurable: true, enumerable: true });
+    Object.defineProperty(Navigator.prototype, 'deviceMemory', { get, configurable: true, enumerable: true });
+    const navigator = new Navigator();
+    ${scriptFor(fp, false)}
+    // The page's own script, from here on.
+    const RA = Reflect.apply, FTS = Function.prototype.toString, OD = Object.getOwnPropertyDescriptor;
+    const spied = [[Function.prototype, 'call'], [Function.prototype, 'apply'], [Reflect, 'apply'], [WeakMap.prototype, 'get'],
+      [WeakMap.prototype, 'has'], [Object, 'getPrototypeOf'], [Object, 'getOwnPropertyDescriptor'], [String.prototype, 'endsWith'],
+      [Array.prototype, 'slice']];
+    const seen = [];
+    const saved = spied.map(([o, k]) => o[k]);
+    spied.forEach(([o, k], i) => { o[k] = function (...a) { seen.push(k); return RA(saved[i], this, a); }; });
+    const read = [navigator.platform, navigator.deviceMemory, RA(FTS, OD(Navigator.prototype, 'platform').get, []) === RA(FTS, get, []),
+      RA(FTS, () => 1, [])];
+    let wrong; try { RA(OD(Navigator.prototype, 'platform').get, {}, []); } catch (e) { wrong = e.constructor.name; }
+    spied.forEach(([o, k], i) => { o[k] = saved[i]; });
+    ({ read, wrong, seen });
+  `, {});
+  expect(r.read).toEqual([fp.navigatorPlatform, fp.deviceMemory, true, '() => 1']);
+  expect(r.wrong).toBe('TypeError');
+  expect(r.seen).toEqual([]);
+});
+
 test('a Linux fingerprint, or one without a platform, leaves the native getter in place', () => {
   // Linux is the guest's own: Chromium answers "Linux x86_64" itself, in every renderer and worker.
   const linux = fingerprintFor('stealth-linux', { country: 'US', platform: 'linux' });

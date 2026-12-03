@@ -106,7 +106,9 @@ const APP_LOG = '/var/log/pt-app.log';
  * autoplay with sound (as before), and fake capture devices, so enumerateDevices lists the
  * microphone, camera and speaker any desktop has (unlabelled until a page is granted them, which
  * a headless browser never is). The window, screen, languages and UA come from the fingerprint
- * (FINGERPRINT_FLAGS).
+ * (FINGERPRINT_FLAGS). IsolateSandboxedIframes is off, so a sandboxed srcdoc iframe stays in its
+ * page's renderer and gets the page's init script (guest/stealth.cjs) before its own inline
+ * script; in a renderer of its own, that script ran first and read Chromium's real values.
  *
  * --no-sandbox stays: the browser runs as the image's unprivileged user, and Chromium's own
  * sandbox needs unprivileged user namespaces, which this change has not proven in our guest
@@ -125,7 +127,7 @@ export const CHROMIUM_FLAGS = [
   '--disable-features=AcceptCHFrame,AutoExpandDetailsElement,AvoidUnnecessaryBeforeUnloadCheckSync,'
     + 'CertificateTransparencyComponentUpdater,DeferRendererTasksAfterInput,DestroyProfileOnBrowserClose,'
     + 'DialMediaRouteProvider,ExtensionManifestV2Disabled,GlobalMediaControls,HttpsUpgrades,ImprovedCookieControls,'
-    + 'LazyFrameLoading,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,Translate',
+    + 'IsolateSandboxedIframes,LazyFrameLoading,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,Translate',
   '--disable-field-trial-config', '--disable-gcm-registration', '--disable-gpu', '--disable-gpu-compositing',
   '--disable-hang-monitor', '--disable-ipc-flooding-protection', '--disable-popup-blocking',
   '--disable-prompt-on-repost', '--disable-renderer-backgrounding', '--disable-search-engine-choice-screen',
