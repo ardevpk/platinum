@@ -1,0 +1,150 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-profile-persist",
+  "pr": 3994,
+  "commit": "22b607b3b64637cbc92d683f4d979caf2cb159e0",
+  "claim": "A persist browser saves itself into its profile at 5 of 5 API stop paths (0 before), as its one writer; load-profile leaves 0 of a running browser's own items (5 with a plain load).",
+  "metrics": [
+    {
+      "name": "API stop paths that save a persist browser first (pause, delete, idle, max_duration pause and delete)",
+      "unit": "paths of 5",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/browsers.persist.int.test.ts against real Postgres: the ordered log of guest and sandbox calls shows capture before pause, before delete, before the idle stop claim and before both expiry stops. Before: at the base (ad5aa1f86) persist is refused as an unknown key and no stop path runs a capture."
+    },
+    {
+      "name": "the browser's own cookies and localStorage items left after a profile is loaded into a running signed-in browser",
+      "unit": "items",
+      "before": 5,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/browsers/guest/profileLoad.e2e.test.ts on Chromium 1255 (PT_TEST_CHROME): a browser signed in as bob on two hosts gets alice's state. Before: the create's load mode (merge) left 5 of bob's items; after: the replace mode left 0, same Chromium process, CDP client still open."
+    },
+    {
+      "name": "writers among 6 concurrent persist creates on one profile",
+      "unit": "browsers",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "browsers.persist.int.test.ts: 6 creates at once, 1 answered 201 and holds browser_profiles.persist_browser_id, 5 answered 409 profile_in_use naming it; 1 sandbox made."
+    },
+    {
+      "name": "state save before a stop: guest capture of 32 cookies over 5 origins (22.8 KB), managed proxy browser",
+      "unit": "ms",
+      "after": 1703,
+      "n": 5,
+      "where": "dev",
+      "source": "api-dev.platinum.dev, browser created with proxy {type: managed, country: US}, signed into 5 real sites through it: this branch's captureCmd through POST /v1/sandboxes/:id/exec, median of 1890, 1614, 1708, 1595, 1703 ms. The pause it precedes took a median 491 ms (480-516, n=5) on the same browsers."
+    },
+    {
+      "name": "full save before a stop: graceful close, tar and zstd of the profile (297 KB archive), managed proxy browser",
+      "unit": "ms",
+      "after": 543,
+      "n": 5,
+      "where": "dev",
+      "source": "Same Dev browser: archiveCaptureCmd through the exec API, median of 506, 543, 601, 647, 505 ms; reading the archive out of the guest (GET /files, the control plane's transfer) a further median 159 ms (n=5). The seal and object-storage put run in the API and were not timed on Dev."
+    },
+    {
+      "name": "load-profile, state, into a running managed proxy browser (replace)",
+      "unit": "ms",
+      "after": 867,
+      "n": 5,
+      "where": "dev",
+      "source": "Second Dev browser (managed proxy, US), signed into 2 other sites: this branch's replaceCmd with the first browser's state, median of 898, 867, 933, 811, 814 ms. Afterwards 32 of 32 of the source's cookies and 5 of 5 origins were in it, 0 of its own 4 cookies, no restart."
+    },
+    {
+      "name": "load-profile, full, into a running managed proxy browser: stage, unpack and swap, Chromium answering again",
+      "unit": "ms",
+      "after": 2055,
+      "n": 3,
+      "where": "dev",
+      "source": "Same Dev browsers: archive staged through PUT /files (88 ms), archiveLoadCmd (354 ms), CDP back (1664 ms) on the first run; totals 2106, 2055, 2046 ms. Chromium restarted, the open CDP client was closed with code 1011, 25 of 25 persistent cookies and 5 of 5 origins came over, 0 of the target's own cookies were left."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_browsers_persist.py::browsers.profile_persist_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.profile_persist_contract against this branch's /v1/browsers routes on a local port with Postgres 18 and every migration: PASS, run 20261203T214422-800a4a",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same run against the base routes (ad5aa1f86), run 20261203T214454-752cde: FAIL, persist without profile_id -> 400 body: Unrecognized key: \"persist\"."
+    },
+    {
+      "id": "apps/api/src/api/browsers.persist.int.test.ts (12 tests: lease, concurrent creates, paused holder, release on delete and failed create, gone holder, save on each stop path, full stop, failure keeps the stop, load-profile state, full and refusals)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<private Postgres 18, every migration> bun test src/api/browsers.persist.int.test.ts: 12 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "No save in pauseBrowser: 9 pass, 3 fail. Idle claim re-checking the idle predicate (the save's exec heartbeat defeats it): 1 fail. Reconciler not leaving persist browsers out: 1 fail. Unconditional lease: 9 pass, 3 fail."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/profileLoad.e2e.test.ts: 2 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With Storage.clearDataForOrigin sent on the browser session (no page target), the replace answered Storage.clearDataForOrigin: Internal error on Dev; with the create's load mode, 5 of bob's items stayed."
+    },
+    {
+      "id": "apps/api browsers.fullprofiles.int, browsers.int, browsers.tenancy.int, restrictedCdp.int, limits.int, orphans.int, reconciler.idlestop.int, reconciler.hostlifecycle.int, sandbox-lifecycle-drift, fullProfile.e2e, guest.e2e",
+      "kind": "integration",
+      "command": "cd apps/api && bun test of each file in its own process on the same Postgres: 11, 28, 7, 6, 13, 4, 6, 15, 8, 1, 1 pass, 0 fail; tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts, packages/sdk-py/tests, packages/cli/test, packages/mcp/test",
+      "kind": "unit",
+      "command": "sdk-ts 110 pass; sdk-py 265 pass, 5 skipped; cli 316 pass; mcp 259 pass; verify/sdk-parity.sh: TS and Python expose the same surface",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "c0d3c10a861afb21b3591b4f12221bd58749a949",
+      "result": "pass",
+      "detail": "This branch's guest scripts on two Dev browsers made with the managed proxy (US, exits assigned): state capture, full capture, state replace and full load into a running browser, with the outcomes in the metrics. Not run through /v1/browsers: Development serves main. Both browsers deleted; no persist-* browser left.",
+      "source": "a probe script against api-dev.platinum.dev with the Dev key read from its file: POST /v1/browsers with proxy managed US, CDP over the returned URL to sign into sites, POST /v1/sandboxes/:id/exec with captureCmd, archiveCaptureCmd, replaceCmd and archiveLoadCmd argv, GET and PUT /files"
+    },
+    {
+      "kind": "ci",
+      "commit": "22b607b3b64637cbc92d683f4d979caf2cb159e0",
+      "result": "pass",
+      "detail": "Local runs: tsc --noEmit clean in apps/api, emit-openapi --check clean, the tests listed, and the giga contract check PASS on this branch and FAIL on the base.",
+      "source": "pinned bun 1.4.2; bun test per file; python3 -I giga.py run --target local"
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert. Migration 0222 is expand-only and stays: an older build never reads the new columns, and a leftover persist_browser_id is ignored by it.",
+  "not_measured": [
+    {
+      "what": "giga browsers.profile_persist (heavy) on the lane",
+      "why": "It needs a browser host and the template, and Development serves main; the lane runs it on this head once ready-for-test is on. No pass is claimed here."
+    },
+    {
+      "what": "end-to-end pause and delete of a persist browser through /v1/browsers on Dev, including the seal and object-storage put of a full save",
+      "why": "This API code is not deployed anywhere until it merges; the guest side was timed on Dev instead and the control-plane side in the int tests."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs when the lane takes the PR. A browser without persist runs the same stop paths as before; the reconciler's idle query gains one NOT EXISTS on the unique browsers.sandbox_id index."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3994",
+    "https://github.com/kortix-ai/platinum/pull/3923",
+    "apps/api/src/browsers/persist.ts",
+    "apps/api/src/browsers/persistSql.ts",
+    "apps/api/src/browsers/profiles.ts",
+    "apps/api/src/browsers/profileGuest.ts",
+    "apps/api/drizzle/migrations/0222_browser_profile_persist.sql",
+    "apps/api/src/api/browsers.persist.int.test.ts",
+    "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
+    "verify/giga/checks_browsers_persist.py"
+  ]
+}
