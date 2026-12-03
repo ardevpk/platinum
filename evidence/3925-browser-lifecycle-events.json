@@ -387,6 +387,6 @@
     "docs/browsers.md",
     "docs/webhooks.md",
     "apps/api/src/browsers/service.ts",
-    "apps/api/drizzle/migrations/0222_browser_events.sql"
+    "apps/api/drizzle/migrations/0220_browser_events.sql"
   ]
 }

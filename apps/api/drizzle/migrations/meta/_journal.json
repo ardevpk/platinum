@@ -1459,10 +1459,24 @@
       "breakpoints": true
     },
     {
-      "idx": 222,
+      "idx": 218,
       "version": "7",
-      "when": 1796241549291,
-      "tag": "0222_browser_events",
+      "when": 1796231194784,
+      "tag": "0218_browser_tenancy",
+      "breakpoints": true
+    },
+    {
+      "idx": 219,
+      "version": "7",
+      "when": 1796236357689,
+      "tag": "0219_browser_signing_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 220,
+      "version": "7",
+      "when": 1796324273998,
+      "tag": "0220_browser_events",
       "breakpoints": true
     }
   ]
