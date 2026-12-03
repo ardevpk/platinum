@@ -23,8 +23,8 @@
 // after one stamped later. A reader that tails the list from the last row it saw (since or a
 // cursor) would step past the late one for good. An insert commits within moments of its stamp,
 // so once a row is older than the window every row stamped before it has committed too, and the
-// list never shows a later row before an earlier one. A browser's own list shows rows at once:
-// seq orders them, and a gap says one is missing.
+// list never shows a later row before an earlier one. A browser's own list shows rows at once,
+// in seq order (see "reads" below), and a gap in seq says one is missing.
 
 import { and, asc, eq, gte, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -106,17 +106,25 @@ export const EVENTS_LIMIT_MAX = 200;
 /** How far behind now the org-wide list stops (see the head of this file). */
 export const EVENTS_SETTLE_MS = 5000;
 
-/** An opaque position: the last event a page returned, as (occurred_at, id). */
-export type EventCursor = { at: Date; id: string };
+// Both lists are ordered by (occurred_at, seq, id). occurred_at is stamped to the millisecond,
+// so two events of one browser can share it, and the id (a ULID) is not ordered within a
+// millisecond: seq breaks that tie, so a browser's events always come in seq order. That holds
+// because a browser's insert with the next seq only succeeds after the one before it committed
+// (the (browser_id, seq) key), so its stamp is never earlier. The id breaks the remaining ties,
+// between browsers, so the order is total and a cursor names one position exactly.
+
+/** An opaque position: the last event a page returned, as (occurred_at, seq, id). */
+export type EventCursor = { at: Date; seq: number; id: string };
 export function encodeCursor(c: EventCursor): string {
-  return Buffer.from(`${c.at.toISOString()}|${c.id}`).toString('base64url');
+  return Buffer.from(`${c.at.toISOString()}|${c.seq}|${c.id}`).toString('base64url');
 }
 /** Null for anything this module did not hand out. */
 export function decodeCursor(s: string): EventCursor | null {
-  const [at, id, extra] = Buffer.from(s, 'base64url').toString().split('|');
+  const [at, seq, id, extra] = Buffer.from(s, 'base64url').toString().split('|');
   if (extra !== undefined || !id || !/^bev_[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) return null;
+  if (!seq || !/^[1-9][0-9]{0,9}$/.test(seq) || Number(seq) > 2_147_483_647) return null;
   const d = new Date(at ?? '');
-  return Number.isNaN(d.getTime()) ? null : { at: d, id };
+  return Number.isNaN(d.getTime()) ? null : { at: d, seq: Number(seq), id };
 }
 
 /**
@@ -138,17 +146,17 @@ export async function listBrowserEvents(auth: AuthCtx, opts: {
     // The database's clock, which stamped the rows.
     opts.browserId ? undefined : sql`${browserEvents.occurredAt} < now() - make_interval(secs => ${EVENTS_SETTLE_MS / 1000})`,
     opts.cursor
-      ? sql`(${browserEvents.occurredAt}, ${browserEvents.id}) > (${opts.cursor.at.toISOString()}::timestamptz, ${opts.cursor.id})`
+      ? sql`(${browserEvents.occurredAt}, ${browserEvents.seq}, ${browserEvents.id}) > (${opts.cursor.at.toISOString()}::timestamptz, ${opts.cursor.seq}::int, ${opts.cursor.id})`
       : undefined,
   );
   const rows = await db.select().from(browserEvents).where(where)
-    .orderBy(asc(browserEvents.occurredAt), asc(browserEvents.id)).limit(opts.limit + 1);
+    .orderBy(asc(browserEvents.occurredAt), asc(browserEvents.seq), asc(browserEvents.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
   const last = page[page.length - 1];
   const hasMore = rows.length > opts.limit;
   return {
     rows: page.map(item), has_more: hasMore,
-    next_cursor: hasMore && last ? encodeCursor({ at: last.occurredAt, id: last.id }) : null,
+    next_cursor: hasMore && last ? encodeCursor({ at: last.occurredAt, seq: last.seq, id: last.id }) : null,
   };
 }
 

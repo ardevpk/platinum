@@ -11,6 +11,7 @@
 
 import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import crypto from 'node:crypto';
+import { ulid } from 'ulid';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
@@ -141,6 +142,7 @@ let orgA = '';
 let orgB = '';
 let orgW = '';
 let orgC = '';
+let orgD = '';
 const hookBrowser = `wh_brwev_${process.pid}_${Date.now().toString(36)}`;
 const hookSandbox = `${hookBrowser}_sbx`;
 beforeAll(async () => {
@@ -149,6 +151,7 @@ beforeAll(async () => {
   orgB = await makeOrg(pg);
   orgW = await makeOrg(pg);
   orgC = await makeOrg(pg);
+  orgD = await makeOrg(pg);
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
   await setConfig(K.BROWSERS_ENABLED, true, 'browsers.events.int.test');
@@ -165,7 +168,7 @@ afterAll(async () => {
   if (!DB_READY) return;
   await setConfig(K.BROWSERS_ENABLED, false, 'browsers.events.int.test');
   await pg`DELETE FROM webhooks WHERE id IN (${hookBrowser}, ${hookSandbox})`;
-  for (const org of [orgA, orgB, orgW, orgC]) {
+  for (const org of [orgA, orgB, orgW, orgC, orgD]) {
     await pg`DELETE FROM browsers WHERE org_id = ${org}`;   // its browser_events go with it (FK cascade)
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
     await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
@@ -306,8 +309,8 @@ dbTest('the org list pages by cursor without repeats, even across equal timestam
   } while (cursor);
   expect(pages).toBe(4);
   expect(paged.map((e) => e.id)).toEqual(all.rows.map((e: any) => e.id));
-  // Oldest first by (occurred_at, id).
-  const keys = paged.map((e) => `${e.occurred_at}|${e.id}`);
+  // Oldest first by (occurred_at, seq, id).
+  const keys = paged.map((e) => `${e.occurred_at}|${String(e.seq).padStart(10, '0')}|${e.id}`);
   expect([...keys].sort()).toEqual(keys);
 
   // since: from that instant on.
@@ -618,6 +621,41 @@ dbTest('a browser the orphan reaper marks deleted records browser.deleted, once'
   expect((await eventsOf(orgA, id)).map((e) => [e.seq, e.type, e.status])).toEqual([
     [1, 'browser.created', 'starting'], [2, 'browser.ready', 'running'], [3, 'browser.deleted', 'deleted'],
   ]);
+}, 30_000);
+
+dbTest('events of one browser that share a millisecond come in seq order in both lists, and a cursor crosses the tie', async () => {
+  // The org list's own org, so it holds only these rows.
+  const id = `brw_tie_${process.pid}_${Date.now().toString(36)}`;
+  await pg`INSERT INTO browsers (id, org_id, name) VALUES (${id}, ${orgD}, ${id})`;
+  for (const [type, status] of [['browser.created', 'starting'], ['browser.ready', 'running'], ['browser.paused', 'paused']] as const) {
+    await events.recordBrowserEvent(id, type, status);
+  }
+  // All three in one millisecond (past the org list's settle window), with ids that sort against
+  // seq, as two ULIDs minted in one millisecond can.
+  const base = ulid();
+  await pg`UPDATE browser_events
+              SET occurred_at = date_trunc('milliseconds', now()) - interval '1 minute',
+                  id = 'bev_' || substr(${base}, 1, 25) || CASE seq WHEN 1 THEN 'Z' WHEN 2 THEN 'M' ELSE '0' END
+            WHERE browser_id = ${id}`;
+  const want = [[1, 'browser.created'], [2, 'browser.ready'], [3, 'browser.paused']];
+  for (const path of [`/v1/browsers/${id}/events`, '/v1/browsers/events']) {
+    const all = (await call(orgD, 'GET', `${path}?limit=200`)).body;
+    expect(all.rows.map((e: any) => [e.seq, e.type])).toEqual(want);
+    expect(new Set(all.rows.map((e: any) => e.occurred_at)).size).toBe(1);
+    // One row a page: each cursor sits inside the tie, and the next page neither repeats nor skips.
+    const paged: any[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const r = await call(orgD, 'GET', `${path}?limit=1${cursor ? `&cursor=${cursor}` : ''}`);
+      expect(r.status).toBe(200);
+      paged.push(...r.body.rows);
+      cursor = r.body.next_cursor;
+      pages++;
+    } while (cursor && pages < 10);
+    expect(pages).toBe(3);
+    expect(paged.map((e) => [e.seq, e.id])).toEqual(all.rows.map((e: any) => [e.seq, e.id]));
+  }
 }, 30_000);
 
 dbTest('the prune drains more than one batch in one run', async () => {

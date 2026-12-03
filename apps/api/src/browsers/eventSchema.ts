@@ -28,8 +28,8 @@ export const browserEvents = pgTable('browser_events', {
   occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(),
 }, (t) => ({
   browserSeq: uniqueIndex('browser_events_browser_seq_uniq').on(t.browserId, t.seq),
-  orgTime: index('browser_events_org_time_idx').on(t.orgId, t.occurredAt, t.id),
-  // One browser's list (GET /v1/browsers/:id/events) pages by (occurred_at, id) too.
-  browserTime: index('browser_events_browser_time_idx').on(t.browserId, t.occurredAt, t.id),
+  // Both lists page by (occurred_at, seq, id) (browsers/events.ts): the org's, and one browser's.
+  orgTime: index('browser_events_org_time_idx').on(t.orgId, t.occurredAt, t.seq, t.id),
+  browserTime: index('browser_events_browser_time_idx').on(t.browserId, t.occurredAt, t.seq, t.id),
   occurred: index('browser_events_occurred_idx').on(t.occurredAt),
 }));
