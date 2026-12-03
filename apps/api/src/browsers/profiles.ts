@@ -13,7 +13,10 @@
 //     the guest against Chromium's own DevTools endpoint;
 //   - export: a profile made or marked non-exportable (`exportable: false`, a
 //     "sealed profile" to the API) still loads, saves and uploads, but its
-//     state never leaves through a download, whoever asks. The mark is one way;
+//     state never leaves through a download, whoever asks. The mark is one way.
+//     A browser created from a sealed profile is marked too (browsers.sealed_at,
+//     never cleared) and saves only into sealed profiles, so its state cannot be
+//     copied into an exportable profile and downloaded from there;
 //   - full profiles (`format: "full"`): the whole Chromium user-data-dir instead
 //     of a storageState, kept as sealed tar.zst versions in object storage
 //     (profileArchive.ts, profileArchiveStore.ts), captured and loaded by
@@ -226,6 +229,17 @@ export async function takePersistLease(orgId: string, profileId: string, browser
   throw new BrowserError(409, PROFILE_IN_USE, 'the profile\'s writer lease kept changing hands while this create took it; retry');
 }
 
+const sealedBrowser = () => new BrowserError(409, PROFILE_SEALED,
+  'this browser was created from a sealed profile (exportable: false): it saves only into sealed profiles, so that state is never downloaded');
+
+/** A browser created from a sealed profile saves only into a sealed profile. Read by browser id alone
+ *  (ids are unique): an admin key reaches every org's browsers and must not slip past. */
+async function refuseSealedInto(row: Row, browserId: string): Promise<void> {
+  if (!row.exportable) return;
+  const [mark] = await db.select({ sealedAt: browsers.sealedAt }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
+  if (mark?.sealedAt) throw sealedBrowser();
+}
+
 /** Give the lease up, only if `browserId` still holds it. */
 export async function releasePersistLease(profileId: string, browserId: string): Promise<void> {
   await dbGlobal.update(browserProfiles).set({ persistBrowserId: null })
@@ -341,6 +355,7 @@ export type SaveOptions = {
  *  writer lease of (persist) is refused before the browser is touched. */
 export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string, opts: SaveOptions = {}): Promise<ProfileView & { chromium_restarted?: boolean }> {
   const row = await load(auth, profileId);
+  await refuseSealedInto(row, browserId);
   if (row.persistBrowserId && row.persistBrowserId !== browserId) throw inUse(row.persistBrowserId);
   if ((opts.format ?? row.format) === 'full') return saveFullProfile(auth, row, browserId, opts);
   if (row.format === 'full' && !isEmpty(row)) throw formatMismatch('full');
@@ -379,6 +394,7 @@ export async function persistSave(orgId: string, profileId: string, browserId: s
     throw row.persistBrowserId ? inUse(row.persistBrowserId)
       : new BrowserError(409, PROFILE_IN_USE, 'this browser no longer holds the profile\'s writer lease');
   }
+  await refuseSealedInto(row, browserId);
   if (row.format !== 'full') return captureState(row, browserId, sid);
   storeFor();
   return withArchiveSlot(orgId, () => captureInto(row, browserId, sid, { savedBy: null, stopping: true }), deadline);
@@ -386,15 +402,17 @@ export async function persistSave(orgId: string, profileId: string, browserId: s
 
 /**
  * For a create with a profile: checks the profile now (404 before any sandbox
- * exists) and returns the step that loads it into the new browser once
- * Chromium answers. A profile with nothing saved yet has no step.
+ * exists) and returns whether it is sealed (the browser is marked: it saves
+ * only into sealed profiles) and the step that loads it into the new browser
+ * once Chromium answers. A profile with nothing saved yet has no step.
  */
-export async function profileLoader(auth: AuthCtx, profileId: string): Promise<((sandboxId: string) => Promise<void>) | undefined> {
+export async function profileLoader(auth: AuthCtx, profileId: string): Promise<{ sealed: boolean; prepare?: (sandboxId: string) => Promise<void> }> {
   const row = await load(auth, profileId);
-  if (row.format === 'full') return fullLoader(row);
-  if (!row.stateEnc) return undefined;
+  const sealed = !row.exportable;
+  if (row.format === 'full') return { sealed, prepare: fullLoader(row) };
+  if (!row.stateEnc) return { sealed };
   const json = openState(row);
-  return (sandboxId) => loadState(sandboxId, json, false);
+  return { sealed, prepare: (sandboxId) => loadState(sandboxId, json, false) };
 }
 
 /** A storage state into the browser's Chromium. `replace`: its cookies and localStorage cleared first. */

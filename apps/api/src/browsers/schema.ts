@@ -60,6 +60,9 @@ export const browsers = pgTable('browsers', {
   persist: boolean('persist').notNull().default(false),
   lastPersistAt: timestamp('last_persist_at', { withTimezone: true }),
   lastPersistError: jsonb('last_persist_error').$type<{ code: string; message: string; at: string }>(),
+  // Set when the browser was created from a sealed profile (exportable: false), and never cleared:
+  // it holds that profile's state, so it saves only into sealed profiles (browsers/profiles.ts).
+  sealedAt: timestamp('sealed_at', { withTimezone: true }),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)

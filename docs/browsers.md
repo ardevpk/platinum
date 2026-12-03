@@ -769,14 +769,15 @@ Reads show a sealed profile with `exportable: false`.
 
 | Call | On a sealed profile |
 |---|---|
-| `create` with `profile_id` | Loads the state, as for any profile. |
+| `create` with `profile_id` | Loads the state, as for any profile. The browser is marked as holding a sealed profile's state, for good. |
 | `save-profile`, `upload` | Replace the state, as for any profile. |
 | `create` with `persist: true`, `load-profile` | Save at every stop, and load into a running browser, as for any profile. |
+| `save-profile` from a browser created from a sealed profile | Saves only into a sealed profile. Into an exportable one it fails with `409 profile_sealed`, and the audit log records the refusal. |
 | `download` | Fails with `403 profile_sealed` for every API key. The audit log records each refusal. |
 | `update` with `exportable: true` | Fails with `409 profile_sealed`. A sealed profile stays sealed. |
 | `delete` | Deletes the profile and its state. |
 
-Sealing stops downloads through the API. Code that drives a browser started from the profile can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
+Sealing stops downloads through the API, directly or through another profile: a browser started from a sealed profile never saves into an exportable one. Code that drives such a browser can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
 
 ### Full profiles
 
@@ -1290,7 +1291,7 @@ Errors use the standard `{ error, code }` shape.
 | `archive_invalid` | 400 | The archive is not a usable profile archive. The message says why. |
 | `profile_storage_unavailable` | 503 | Full profiles need object storage, which cannot be reached. Storage-state profiles still work. |
 | `profile_archive_busy` | 429 | Your organization already runs 2 archive uploads or full saves on this API node. Retry after `Retry-After` seconds. |
-| `profile_sealed` | 409 | You cannot make a sealed profile exportable again. |
+| `profile_sealed` | 409 | You cannot make a sealed profile exportable again, or save a browser that holds a sealed profile's state into an exportable one. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB, or a full profile's archive is over its limit. |
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |

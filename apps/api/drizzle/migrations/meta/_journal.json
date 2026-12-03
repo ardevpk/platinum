@@ -1485,6 +1485,13 @@
       "when": 1796330952450,
       "tag": "0222_browser_profile_persist",
       "breakpoints": true
+    },
+    {
+      "idx": 223,
+      "version": "7",
+      "when": 1796336276237,
+      "tag": "0223_browser_sealed_taint",
+      "breakpoints": true
     }
   ]
 }
