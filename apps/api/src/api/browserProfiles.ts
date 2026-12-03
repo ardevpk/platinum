@@ -127,6 +127,8 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const parsed = SaveBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
     const res = await answer(c, () => profiles.saveProfile(c.get('auth'), id, parsed.data.profile_id));
-    await audit(c, 'browser.save_profile', { ...on(parsed.data.profile_id, res.status < 400), metadata: { browser_id: id } });
+    // A refusal by its code: profile_sealed is a sealed browser's state headed for an exportable profile.
+    const code = res.status >= 400 ? (await res.clone().json().catch(() => null))?.code ?? null : undefined;
+    await audit(c, 'browser.save_profile', { ...on(parsed.data.profile_id, res.status < 400), metadata: { browser_id: id, ...(code !== undefined ? { code } : {}) } });
     return res;
   });

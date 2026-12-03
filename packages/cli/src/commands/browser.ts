@@ -62,7 +62,7 @@ const create = defineCommand({
     name: { type: 'string', description: 'Browser name' },
     'idle-timeout': { type: 'string', description: 'Minutes idle before auto-pause (0 = never)' },
     region: { type: 'string', description: 'Region' },
-    'cdp-access': { type: 'string', description: 'restricted: CDP clients drive pages but cannot read cookies (default full)' },
+    'cdp-access': { type: 'string', description: 'restricted: CDP clients drive pages but cannot read cookies (default full; restricted, and only restricted, with a sealed --browser-profile)' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
@@ -145,7 +145,7 @@ const profileCreate = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Profile name' },
-    sealed: { type: 'boolean', description: 'Never downloadable: it loads into browsers and takes saves, and `download` is refused for every key. Permanent' },
+    sealed: { type: 'boolean', description: 'Never downloadable: it loads into browsers and takes saves, and `download` is refused for every key. Its browsers get restricted CDP and save only into sealed profiles. Permanent' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {

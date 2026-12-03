@@ -1059,7 +1059,8 @@ export interface BrowserCdpUrl {
 export interface BrowserWithCdp extends Browser {
   cdp_url: string;
   cdp_url_expires_at: string;
-  /** On the create's answer: what a holder of a CDP URL may do. Never changes. */
+  /** On the create's answer: what a holder of a CDP URL may do. Never changes. Always
+   *  `restricted` for a browser started from a sealed profile. */
   cdp_access?: 'full' | 'restricted';
 }
 
@@ -1072,7 +1073,8 @@ export interface BrowserCreateOptions {
   idle_timeout_minutes?: number;
   region?: string;
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
-   *  loaded before the browser is returned. */
+   *  loaded before the browser is returned. A sealed profile makes `cdp_access`
+   *  `restricted`, and the browser then saves only into sealed profiles. */
   profile_id?: string;
   /** The desktop the browser presents, drawn from the profile (else the browser): the same
    *  machine every time for one profile. `country` picks languages and timezone (give your
@@ -1090,7 +1092,8 @@ export interface BrowserCreateOptions {
    *  platform's key, so sites that verify signed agents recognise it. Off by default. */
   web_bot_auth?: boolean;
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
-   *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
+   *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`,
+   *  or `restricted` with a sealed `profile_id`, where `full` is refused (403 `profile_sealed`). */
   cdp_access?: 'full' | 'restricted';
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
@@ -1106,7 +1109,8 @@ export interface BrowserListOptions {
 
 export interface BrowserProfileCreateOptions {
   /** `false` makes a sealed profile: it loads into browsers and takes saves and uploads, but
-   *  `download` is refused (403 `profile_sealed`) for every key. A sealed profile stays sealed. */
+   *  `download` is refused (403 `profile_sealed`) for every key. A sealed profile stays sealed.
+   *  A browser started from it has restricted CDP and saves only into sealed profiles. */
   exportable?: boolean;
   /** String tags returned on reads; `profiles.list({ metadata })` finds the profiles that carry them. */
   metadata?: Record<string, string>;
@@ -1639,7 +1643,9 @@ export class Platinum {
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
     },
     /** POST /v1/browsers/:id/save-profile — overwrite the profile with this
-     *  running browser's cookies and localStorage. Answers with counts, not values. */
+     *  running browser's cookies and localStorage. Answers with counts, not values.
+     *  A browser started from a sealed profile saves only into a sealed profile:
+     *  an exportable one is refused (403 `profile_sealed`). */
     saveProfile: async (id: string, profileId: string): Promise<BrowserProfile> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */

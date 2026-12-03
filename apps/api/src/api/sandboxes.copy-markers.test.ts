@@ -21,6 +21,11 @@ test("a copy does not inherit the source browser's profile, so not its residenti
   expect(carriedMetadata({ purpose: 'agent-run', browser_id: 'brw_SRC', browser_profile_id: 'bpf_SRC' })).toEqual({ purpose: 'agent-run' });
 });
 
+// The seal is read only through a browser (browsers/profiles.ts saveProfile); a copy is none.
+test("a copy does not carry the source browser's seal", () => {
+  expect(carriedMetadata({ purpose: 'agent-run', browser_id: 'brw_SRC', browser_profile_id: 'bpf_SRC', browser_profile_sealed: true })).toEqual({ purpose: 'agent-run' });
+});
+
 test("the caller's own keys are still carried", () => {
   expect(carriedMetadata({ team: 'a', nested: { k: 1 } })).toEqual({ team: 'a', nested: { k: 1 } });
 });

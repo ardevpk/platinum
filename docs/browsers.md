@@ -93,7 +93,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `idle_timeout_minutes` | Pause after this many idle minutes. `0` (the default) never pauses. At most 43200. |
 | `region` | Optional [region](regions.md) to run in. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
-| `cdp_access` | `restricted` lets CDP clients drive pages but not read cookies. See [Restricted CDP](#restricted-cdp). Default `full`. CLI: `--cdp-access`. |
+| `cdp_access` | `restricted` lets CDP clients drive pages but not read cookies. See [Restricted CDP](#restricted-cdp). Default `full`, or `restricted` with a [sealed profile](#sealed-profiles). CLI: `--cdp-access`. |
 | `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
@@ -155,7 +155,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"profile_id": "bpf_01...", "cdp_access": "restricted"}'
 ```
 
-The create's answer says `"cdp_access": "restricted"`. The mode is fixed at create and applies to every CDP URL of the browser, the dashboard's live view included. A browser's mode cannot be changed later.
+The create's answer says `"cdp_access": "restricted"`. The mode is fixed at create and applies to every CDP URL of the browser, the dashboard's live view included. A browser's mode cannot be changed later. A browser started from a [sealed profile](#sealed-profiles) is always restricted.
 
 What a restricted browser refuses:
 
@@ -361,7 +361,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorizatio
   -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
 ```
 
-Saving needs a `running` browser and replaces what the profile held. The response shows the cookie count and origins, never the values.
+Saving needs a `running` browser and replaces what the profile held. The response shows the cookie count and origins, never the values. A browser started from a [sealed profile](#sealed-profiles) saves only into a sealed profile.
 
 ### Start a browser from a profile
 
@@ -448,13 +448,25 @@ Reads show a sealed profile with `exportable: false`.
 
 | Call | On a sealed profile |
 |---|---|
-| `create` with `profile_id` | Loads the state, as for any profile. |
+| `create` with `profile_id` | Loads the state. The browser gets [restricted CDP](#restricted-cdp). `cdp_access: "full"` fails with `403 profile_sealed` before any browser is made. |
 | `save-profile`, `upload` | Replace the state, as for any profile. |
 | `download` | Fails with `403 profile_sealed` for every API key. The audit log records each refusal. |
 | `update` with `exportable: true` | Fails with `409 profile_sealed`. A sealed profile stays sealed. |
-| `delete` | Deletes the profile and its state. |
+| `delete` | Deletes the profile and its state. Browsers started from it stay sealed. |
 
-Sealing stops downloads through the API. Code that drives a browser started from the profile can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
+A browser started from a sealed profile stays sealed for its whole life:
+
+- Its CDP is restricted, so a holder of its CDP URL cannot read its cookies or stored site data. CDP URLs minted later, after a rotate or a resume, are restricted too.
+- `save-profile` writes it only into a sealed profile. Saving it into an exportable profile fails with `403 profile_sealed`, so its state never reaches a download. This still holds after the sealed profile is deleted. The audit log records each refusal.
+
+So the API never hands out a sealed profile's state: not as a download, not over CDP, and not through another profile.
+
+What sealing does not stop:
+
+- A page script reads what the page itself can, such as cookies that are not httpOnly and `localStorage`. An agent that drives the browser acts as the signed-in user. See [Restricted CDP](#restricted-cdp).
+- A key that can read files or run commands in the browser's sandbox can read the profile directory on its disk. That is any key with `sandboxes:read` (file reads), `sandboxes:write` (commands, files and the terminal), a `sandbox:<id>` scope naming that sandbox, or `*`. The browser's `sandbox_id` names its sandbox.
+
+If you run browsers for your own users, give the agents that drive them [API keys](api-keys.md#scope-a-key) scoped to `browsers` only. Keep sandbox access for your own back end.
 
 ## Tag browsers and profiles
 
@@ -631,7 +643,8 @@ A saved profile is a credential too. Its session cookies can sign in without a p
 - Profiles are stored encrypted.
 - Every save, upload, and download is recorded in the [audit log](audit.md).
 - A `browsers:read` key sees profile metadata only. Downloading the state needs `browsers:write`.
-- No key can download a [sealed profile](#sealed-profiles), an admin key included.
+- No key can download a [sealed profile](#sealed-profiles), an admin key included. Its browsers have restricted CDP and save only into sealed profiles.
+- A key with sandbox access can read a browser's files, profile included. Give agents keys scoped to `browsers` only.
 - Keep downloaded state files out of source control.
 
 ## Errors
@@ -643,7 +656,7 @@ Errors use the standard `{ error, code }` shape.
 | `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
 | `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
-| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state. Also: a create from a sealed profile asked for `cdp_access: "full"`, or a browser started from a sealed profile was saved into an exportable profile. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
 | `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |

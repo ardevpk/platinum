@@ -14,8 +14,11 @@
 //   - export: a profile made or marked non-exportable (`exportable: false`, a
 //     "sealed profile" to the API) still loads, saves and uploads, but its
 //     state never leaves through a download, whoever asks. The mark is one way.
+//     Nor does it leave another way through the API: a browser started from it
+//     has restricted CDP (service.ts createBrowser) and saves only into a
+//     sealed profile (saveProfile), whatever became of the profile since.
 // browsers/service.ts knows only that a create may carry a step to run before
-// the browser is handed out (prepare).
+// the browser is handed out (prepare), and whether its profile is sealed.
 //
 // Profiles are org-owned and any region's browser may load one, so the table
 // is global (db/ownership.ts) and every read and write goes through dbGlobal:
@@ -32,7 +35,7 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import type { AuthCtx } from '../auth';
 import { browserProfiles } from './schema';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
-import { BrowserError, getBrowser } from './service';
+import { BrowserError, getBrowser, startedFromSealedProfile } from './service';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
 
@@ -52,6 +55,9 @@ const notExportable = () => new BrowserError(403, PROFILE_SEALED,
   'this profile is sealed (exportable: false): it loads into browsers and takes saves and uploads, but its state is never downloaded');
 const sealedForGood = () => new BrowserError(409, PROFILE_SEALED,
   'a sealed profile stays sealed: exportable cannot be set back to true');
+const sealedSource = () => new BrowserError(403, PROFILE_SEALED,
+  'this browser was started from a sealed profile (exportable: false): it saves only into a sealed profile, '
+  + 'so its state never reaches one that can be downloaded');
 
 // ── format ──────────────────────────────────────────────────────────────────
 
@@ -229,6 +235,10 @@ function guestAnswer(r: { ok?: boolean; exit_code?: number; stdout?: string; err
 /** Capture the running browser's cookies and localStorage into the profile. */
 export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string): Promise<ProfileView> {
   const row = await load(auth, profileId);
+  // First, before any way of saving is chosen: a browser started from a sealed profile never saves
+  // into an exportable one, which would hand the sealed state to the next download. Decided by the
+  // tag its create put on its sandbox, so deleting the sealed profile first changes nothing.
+  if (row.exportable && await startedFromSealedProfile(auth, browserId)) throw sealedSource();
   const b = await getBrowser(auth, browserId);
   if (b.status !== 'running' || !b.sandbox_id) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);
@@ -247,11 +257,16 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
 
 /**
  * For a create with a profile: checks the profile now (404 before any sandbox
- * exists) and returns the step that loads it into the new browser once
- * Chromium answers. A profile with nothing saved yet has no step.
+ * exists), says whether it is sealed, and returns the step that loads it into
+ * the new browser once Chromium answers. A profile with nothing saved yet has
+ * no step, and is still sealed or not.
  */
-export async function profileLoader(auth: AuthCtx, profileId: string): Promise<((sandboxId: string) => Promise<void>) | undefined> {
+export async function profileLoader(auth: AuthCtx, profileId: string): Promise<{ sealed: boolean; prepare?: (sandboxId: string) => Promise<void> }> {
   const row = await load(auth, profileId);
+  return { sealed: !row.exportable, prepare: loadStep(row) };
+}
+
+function loadStep(row: Row): ((sandboxId: string) => Promise<void>) | undefined {
   if (!row.stateEnc) return undefined;
   const json = openState(row);
   return async (sandboxId) => {

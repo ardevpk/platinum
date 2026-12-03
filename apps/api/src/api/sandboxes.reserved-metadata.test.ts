@@ -66,6 +66,28 @@ test('the service channel carries the browser\'s profile only beside its browser
   }
 });
 
+// browser_profile_sealed says the profile a browser started from was sealed, and save-profile
+// reads it to keep that browser's state out of every exportable profile (browsers/profiles.ts
+// saveProfile). A caller who stripped it would launder a sealed profile; neither set nor strip.
+test('a caller cannot set or strip a browser\'s seal: browser_profile_sealed is reserved', () => {
+  for (const v of [true, false, 'true', null]) {
+    expect(stripReservedMetadata({ browser_profile_sealed: v, team: 'growth' })).toEqual({ team: 'growth' });
+  }
+});
+
+test('the service channel carries the seal beside its browser_id, only as true, whatever became of the profile id', () => {
+  const of = (sandboxes as Record<string, any>).serviceMetadataOf as (c: unknown) => unknown;
+  const id = 'brw_01KZ00000000000000000000AA', profile = 'bpf_01KZ00000000000000000000AA';
+  expect(of({ env: { __serviceMetadata: { browser_id: id, browser_profile_id: profile, browser_profile_sealed: true } } }))
+    .toEqual({ browser_id: id, browser_profile_id: profile, browser_profile_sealed: true });
+  expect(of({ env: { __serviceMetadata: { browser_id: id, browser_profile_id: 'bpf_x', browser_profile_sealed: true } } }))
+    .toEqual({ browser_id: id, browser_profile_sealed: true });
+  expect(of({ env: { __serviceMetadata: { browser_profile_sealed: true } } })).toBeNull();
+  for (const bad of ['true', 1, false, null, {}]) {
+    expect(of({ env: { __serviceMetadata: { browser_id: id, browser_profile_sealed: bad } } })).toEqual({ browser_id: id });
+  }
+});
+
 test('wiring: the create applies the marker right after the caller\'s metadata is stripped, and the dispatcher carries it', () => {
   const src = readFileSync(new URL('./sandboxes.ts', import.meta.url), 'utf8');
   expect(src).toMatch(/const raw = CreateBody\.parse\(createJson\);\s*(\/\/[^\n]*\n\s*)*const serviceMeta = serviceMetadataOf\(c\);\s*if \(serviceMeta\) raw\.metadata = \{ \.\.\.raw\.metadata, \.\.\.serviceMeta \};/);

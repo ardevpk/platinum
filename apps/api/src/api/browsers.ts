@@ -113,11 +113,14 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
+      // A sealed one makes the browser's CDP restricted and tags its sandbox (service.ts).
       const { profile_id, ...input } = parsed.data;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
-      const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, profileId: profile_id, prepare }, idemKey));
+      const profile = profile_id ? await profileLoader(auth, profile_id) : undefined;
+      const out = await held(c, () => createBrowser(auth, {
+        ...input, profileId: profile_id, prepare: profile?.prepare, sealedProfile: profile?.sealed,
+      }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

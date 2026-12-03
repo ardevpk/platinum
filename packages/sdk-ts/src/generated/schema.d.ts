@@ -1754,7 +1754,7 @@ export interface components {
             cdp_url: string;
             cdp_url_expires_at: string;
             /**
-             * @description On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
+             * @description On the create's answer: what a holder of a CDP URL may do, as created. It never changes. Always restricted for a browser started from a sealed profile.
              * @enum {string}
              */
             cdp_access?: "full" | "restricted";
@@ -1773,7 +1773,7 @@ export interface components {
             saved_at: string | null;
             created_at: string;
             updated_at: string;
-            /** @description false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. */
+            /** @description false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. A browser started from it has cdp_access restricted, and saves only into sealed profiles, even after this profile is deleted. A key that can read files or run commands in that browser's sandbox (sandboxes:read or sandboxes:write, sandbox:<id>, or *) can still read its profile directory. */
             exportable: boolean;
             /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given. */
             metadata: {
@@ -4544,11 +4544,10 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. A sealed profile (exportable: false) makes cdp_access restricted, and the browser saves only into sealed profiles. */
                     profile_id?: string;
                     /**
-                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
-                     * @default full
+                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated. Default full; with a sealed profile_id (exportable: false) the default is restricted, and full is refused with 403 profile_sealed before any browser is made.
                      * @enum {string}
                      */
                     cdp_access?: "full" | "restricted";
@@ -6900,7 +6899,7 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description The profile to overwrite with this running browser's cookies and localStorage. */
+                    /** @description The profile to overwrite with this running browser's cookies and localStorage. A browser started from a sealed profile saves only into a sealed profile (exportable: false): an exportable one is refused with 403 profile_sealed, even after the sealed profile was deleted. */
                     profile_id: string;
                 };
             };

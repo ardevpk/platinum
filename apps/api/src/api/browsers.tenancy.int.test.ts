@@ -26,7 +26,10 @@ process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
 const pg = intPg();
 const calls: { method: string; path: string }[] = [];
-const guestCalls: { op: string; sandboxId: string; body?: string }[] = [];
+const guestCalls: { op: string; sandboxId: string; path?: string; body?: string }[] = [];
+// The profile's state on its way into a browser (profiles.ts profileLoader), not the restricted-CDP
+// filter a sealed profile's browser gets first (service.ts restrictCdp).
+const stateWrite = () => guestCalls.find((g) => g.op === 'write' && g.path?.startsWith('/tmp/pt-profile-'))!;
 // What the capture script reads from the guest's Chromium.
 let guestState: unknown = { cookies: [], origins: [] };
 let templateId = '';
@@ -65,8 +68,8 @@ mock.module('../invmAgent', () => ({
     // Every other exec is the CDP probe (or a restored guest's listening check): Chromium answers.
     return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
   },
-  writeFile: async (sandboxId: string, _path: string, body: Uint8Array) => {
-    guestCalls.push({ op: 'write', sandboxId, body: new TextDecoder().decode(body) });
+  writeFile: async (sandboxId: string, path: string, body: Uint8Array) => {
+    guestCalls.push({ op: 'write', sandboxId, path, body: new TextDecoder().decode(body) });
   },
   deletePath: async () => ({ ok: true }),
 }));
@@ -200,7 +203,9 @@ dbTest('a sealed profile still loads into a create and takes save-profile', asyn
   const started = await call(orgA, 'POST', '/v1/browsers', { name: 'from-sealed', profile_id: pid });
   expect(started.status).toBe(201);
   expect(started.body.status).toBe('running');
-  const write = guestCalls.find((g) => g.op === 'write')!;
+  // A sealed profile's browser has restricted CDP (browsers.sealedCompose.int.test.ts).
+  expect(started.body.cdp_access).toBe('restricted');
+  const write = stateWrite();
   expect(write.sandboxId).toBe(started.body.sandbox_id);
   expect(JSON.parse(write.body!)).toEqual(PW_STATE);
   expect(guestCalls.some((g) => g.op === 'load' && g.sandboxId === started.body.sandbox_id)).toBe(true);
@@ -216,7 +221,7 @@ dbTest('a sealed profile still loads into a create and takes save-profile', asyn
   guestCalls.length = 0;
   const next = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid });
   expect(next.status).toBe(201);
-  expect(JSON.parse(guestCalls.find((g) => g.op === 'write')!.body!).cookies).toHaveLength(3);
+  expect(JSON.parse(stateWrite().body!).cookies).toHaveLength(3);
   for (const b of [started, next]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
 }, 30_000);
 

@@ -225,7 +225,7 @@ export const COMPONENTS: Record<string, JSON> = {
       type: 'object',
       properties: {
         cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
-        cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
+        cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes. Always restricted for a browser started from a sealed profile.' },
       },
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
@@ -245,7 +245,9 @@ export const COMPONENTS: Record<string, JSON> = {
       exportable: {
         type: 'boolean',
         description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
-          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. A browser started from it has '
+          + 'cdp_access restricted, and saves only into sealed profiles, even after this profile is deleted. A key that can read files or run '
+          + 'commands in that browser\'s sandbox (sandboxes:read or sandboxes:write, sandbox:<id>, or *) can still read its profile directory.',
       },
       metadata: OwnerMetadata(' `{}` when none was given.'),
     },
@@ -1449,13 +1451,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 64 },
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
-      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. '
+        + 'A sealed profile (exportable: false) makes cdp_access restricted, and the browser saves only into sealed profiles.' },
       cdp_access: {
-        type: 'string', enum: ['full', 'restricted'], default: 'full',
+        // No schema default: it depends on profile_id (full, or restricted for a sealed profile).
+        type: 'string', enum: ['full', 'restricted'],
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
           + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
           + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
-          + '502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
+          + '502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated. '
+          + 'Default full; with a sealed profile_id (exportable: false) the default is restricted, and full is refused with 403 profile_sealed '
+          + 'before any browser is made.',
       },
       fingerprint: {
         description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
@@ -1498,7 +1504,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
   'POST /v1/browsers/{id}/save-profile': {
     type: 'object',
-    properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
+    properties: {
+      profile_id: {
+        type: 'string',
+        description: 'The profile to overwrite with this running browser\'s cookies and localStorage. A browser started from a sealed profile '
+          + 'saves only into a sealed profile (exportable: false): an exportable one is refused with 403 profile_sealed, even after the '
+          + 'sealed profile was deleted.',
+      },
+    },
     required: ['profile_id'],
   },
   'POST /v1/browsers/{id}/cdp-url': {

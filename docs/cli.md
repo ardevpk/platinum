@@ -188,7 +188,7 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser create --cdp-access restricted` | Create a browser whose CDP clients can drive pages but cannot read its cookies. See [Restricted CDP](browsers.md#restricted-cdp). |
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |
 | `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
-| `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manage saved profiles. `--sealed` makes a profile that no key can download. |
+| `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manage saved profiles. `--sealed` makes a profile that no key can download; its browsers get restricted CDP and save only into sealed profiles. |
 | `pt browser profile seal <id>` | Seal a saved profile. Browsers still load it and save to it, and no key can download it again. Permanent. |
 | `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |
 | `pt browser profile download <id> [file]` | Write the profile's `storageState` JSON to a file (mode 0600), or stdout. It holds live session cookies, so treat it as a credential. |

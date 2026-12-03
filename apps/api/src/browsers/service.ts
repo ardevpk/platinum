@@ -324,12 +324,23 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 export type CdpAccess = 'full' | 'restricted';
 
+/** The code a sealed profile's refusals answer with (profiles.ts PROFILE_SEALED is the same). */
+const PROFILE_SEALED = 'profile_sealed';
+const sealedFullCdp = () => new BrowserError(403, PROFILE_SEALED,
+  'this profile is sealed (exportable: false): a browser started from it has cdp_access "restricted", '
+  + 'because a full CDP URL reads every cookie; leave cdp_access out or ask for "restricted"');
+/** Reserved sandbox metadata (sandboxes.ts stripReservedMetadata): the browser started from a sealed profile. */
+export const BROWSER_PROFILE_SEALED = 'browser_profile_sealed';
+
 type CreateInput = {
   name?: string; idle_timeout_minutes?: number; region?: string;
   /** Omitted: the default fingerprint (fingerprint.ts); false: none. */
   fingerprint?: FingerprintInput | false;
   /** The saved profile the browser starts from: its fingerprint's seed. */
   profileId?: string;
+  /** That profile is sealed (exportable: false, profiles.ts): its browser's CDP is restricted, and
+   *  its sandbox carries browser_profile_sealed, so a save never puts its state in an exportable profile. */
+  sealedProfile?: boolean;
   /** Checked by the route (proxy.ts checkProxy); resolved here once the browser has its id. */
   proxy?: ProxyRequest;
   /** "restricted": every CDP client goes through the guest's filter (guest/cdp-filter.cjs). */
@@ -360,6 +371,13 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   }
   if (input.web_bot_auth && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
+  }
+  // A sealed profile's state never leaves through the API, and a full CDP URL reads every cookie:
+  // its browser is restricted unless asked otherwise, and asking for full is refused here, before
+  // anything exists.
+  if (input.sealedProfile) {
+    if (input.cdp_access === 'full') throw sealedFullCdp();
+    input = { ...input, cdp_access: 'restricted' };
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
   // A proxy, request signing and restricted CDP all need the current recipe's guest.
@@ -409,7 +427,8 @@ async function initialize(
   const t0 = Date.now();
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
-    // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
+    // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts), and the
+    // profile's seal, which save-profile reads off the sandbox (startedFromSealedProfile).
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
     // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
@@ -449,7 +468,11 @@ async function initialize(
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
+    }, undefined, {
+      browser_id: id,
+      ...(input.profileId ? { browser_profile_id: input.profileId } : {}),
+      ...(input.sealedProfile ? { [BROWSER_PROFILE_SEALED]: true as const } : {}),
+    });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
@@ -576,6 +599,20 @@ async function replay(auth: AuthCtx, b: Row) {
   }
   if (v.status === 'deleted' || v.status === 'failed' || v.status === 'unresponsive' || !row.sandboxId) return v;
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
+}
+
+/**
+ * Whether a browser was started from a sealed profile: the tag its create put on its sandbox
+ * (BROWSER_PROFILE_SEALED, on the service channel; no caller can set or strip it, sandboxes.ts
+ * stripReservedMetadata). Read off the sandbox rather than the profile, so a profile deleted or
+ * renamed since changes nothing. A browser not in the caller's organization is a 404.
+ */
+export async function startedFromSealedProfile(auth: AuthCtx, id: string): Promise<boolean> {
+  const [r] = await db.select({ metadata: sandboxes.metadata }).from(browsers)
+    .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
+  if (!r) throw notFound();
+  return (r.metadata as Record<string, unknown> | null)?.[BROWSER_PROFILE_SEALED] === true;
 }
 
 export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {

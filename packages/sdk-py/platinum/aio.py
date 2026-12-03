@@ -590,7 +590,9 @@ class _AsyncBrowsers:
         Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
         create with ``proxy_auth_failed``.
         ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
-        (httpOnly included), request bodies or the browser's files. Default ``"full"``.
+        (httpOnly included), request bodies or the browser's files. Default ``"full"``, or
+        ``"restricted"`` with a sealed ``profile_id``, where ``"full"`` is refused (403
+        ``profile_sealed``). A browser from a sealed profile saves only into sealed profiles.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
         ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421).
@@ -636,7 +638,9 @@ class _AsyncBrowsers:
 
     async def save_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
         """Overwrite the profile with this running browser's cookies and
-        localStorage. Answers with counts, not values."""
+        localStorage. Answers with counts, not values. A browser started from a sealed
+        profile saves only into a sealed profile: an exportable one is refused (403
+        ``profile_sealed``)."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
             json={"profile_id": profile_id}))
@@ -651,7 +655,8 @@ class _AsyncBrowserProfiles:
                metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
         """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
         ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
-        (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
+        (403 ``profile_sealed``) for every key. A browser started from it has restricted CDP and
+        saves only into sealed profiles. ``metadata`` tags it."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers/profiles", json=_compact({"name": name, "exportable": exportable, "metadata": metadata})))
 
