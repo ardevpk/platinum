@@ -158,7 +158,7 @@ class BrowserProfileIsp(BaseModel):
 
 class BrowserIspProxy(BaseModel):
     """
-    A static ISP IP from Platinum's pool that stays the same for months. With profile_id, the profile holds one IP and every browser from it uses it; without, the browser holds one until it is deleted. Billed per IP-month, prorated hourly, and for at least 14 days from the start once released; its traffic is billed per GiB on top of egress. 503 isp_pool_exhausted when no IP of the country is free, 409 isp_country_mismatch when the profile holds an IP of another country, 409 isp_claim_limit at the organization's ISP IPs in that country, 400 isp_unavailable, 402 isp_requires_payment.
+    A static ISP IP from Platinum's pool that stays the same for months. With profile_id, the profile holds one IP and every browser from it uses it; without, the browser holds one until it is deleted. Billed per IP-month, prorated hourly, and per hour it rests (up to 14 days) once released; its traffic is billed per GiB on top of egress. 503 isp_pool_exhausted when no IP of the country is free, 409 isp_country_mismatch when the profile holds an IP of another country, 409 isp_claim_limit at the organization's ISP IPs in that country, 400 isp_unavailable, 402 isp_requires_payment.
     """
     model_config = ConfigDict(
         extra='forbid',

@@ -26,8 +26,9 @@
 //     limits.org_overrides[orgId].ispMaxClaims; a reservation raises it to its count);
 //   - a claim given back before it ever carried traffic (a refused create) puts the pool row's
 //     released_at and last_org_id back as they were: no cooldown, no charge;
-//   - a claim its owner ends is charged for at least the cooldown from its start (ispSweep.ts
-//     billIspClaims), so resting an IP costs what holding it does;
+//   - a claim its owner ends goes on being charged, hour by hour, while its IP actually rests
+//     away from other orgs, and stops the hour the org takes it back (ispSweep.ts billIspClaims),
+//     so resting an IP costs what holding it does, and no hour is charged twice;
 //   - an IP resting in its cooldown never makes the top-up buy (ispSweep.ts).
 //
 // RELEASE. The profile deleted, the owner's DELETE /v1/browsers/profiles/:id/isp-ip, the claim
@@ -42,9 +43,9 @@
 // service: sandboxes.ts serviceMetadataOf). residentialGrants.ts hands such a sandbox the URL
 // that leaves from the claimed IP (ispGrantUrls) instead of a residential session.
 //
-// BILLING. Per claimed hour, at pricing.isp_ip_month_micros over 730 hours (ispSweep.ts). The
-// bytes through the IP are ordinary egress: egressMetering.ts drops the residential surcharge
-// for a sandbox with an ISP claim.
+// BILLING. Per claimed hour, at pricing.isp_ip_month_micros over 730 hours, and after an owner's
+// release per hour the IP rests (ispSweep.ts). The bytes through the IP are egress plus
+// pricing.isp_gib_micros per GiB (egressMetering.ts isp_bytes), never the residential charge.
 //
 // Global tables (db/ownership.ts): every write, and every read a claim or a grant decides on,
 // goes through dbGlobal, so a region never decides on a replica that has not caught up.
@@ -98,7 +99,7 @@ export interface IspHold {
 
 export type IspReleaseReason = 'profile_deleted' | 'browser_deleted' | 'browser_failed' | 'owner' | 'idle' | 'retired' | 'create_refused';
 
-/** The releases the org itself decides on: charged for at least the cooldown from the claim's start. */
+/** The releases the org itself decides on: each hour the IP then rests is charged (ispSweep.ts billIspClaims). */
 export const OWNER_RELEASES: readonly IspReleaseReason[] = ['owner', 'profile_deleted', 'browser_deleted'];
 
 /** isp.max_claims_per_org_country, or the org's ispMaxClaims; never below what an operator reserved for it. */
@@ -225,11 +226,17 @@ export async function claimIspIp(
            LIMIT 1
            FOR UPDATE SKIP LOCKED`) as any[];
         if (!ip) return null;
+        // The first hour this claim is charged for. An IP this org released, taken back, already
+        // had its release hour charged on the claim that ended (and its rest stops where this claim
+        // begins, ispSweep.ts billIspClaims): start after it, so no hour is charged twice.
+        const firstHour = ip.last_org_id === input.orgId && ip.released_at
+          ? sql`GREATEST(date_trunc('hour', now()), date_trunc('hour', ${ip.released_at}::timestamptz) + interval '1 hour')`
+          : sql`date_trunc('hour', now())`;
         const [c] = await tx.execute(sql`
           INSERT INTO isp_claims (id, ip_id, org_id, profile_id, browser_id, claimed_at, last_used_at, billed_through,
                                   prev_released_at, prev_last_org_id)
           VALUES (${`ispc_${ulid()}`}, ${ip.id}, ${input.orgId}, ${profileId}, ${profileId ? null : input.browserId},
-                  now(), now(), date_trunc('hour', now()), ${ip.released_at ?? null}::timestamptz, ${ip.last_org_id ?? null})
+                  now(), now(), ${firstHour}, ${ip.released_at ?? null}::timestamptz, ${ip.last_org_id ?? null})
           RETURNING id, org_id, profile_id, browser_id, claimed_at, last_used_at`) as any[];
         await tx.execute(sql`
           UPDATE isp_pool_ips SET state = 'claimed', last_org_id = ${input.orgId}, updated_at = now() WHERE id = ${ip.id}`);

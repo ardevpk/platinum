@@ -859,7 +859,7 @@ Live config (`PUT /internal/admin/config/<key>`):
 |---|---|---|
 | `isp.max_claims_per_org_country` | 10 | Open claims one org may hold per country. Past it a create answers 409 `isp_claim_limit`. Per org: `limits.org_overrides[orgId].ispMaxClaims`; a reservation raises it to its count. |
 | `isp.monthly_purchase_max_ips` | 10 | IPs the top-up may ask for in a UTC month, every country, zone and region together (`isp_purchases`). Each purchase is recorded before the provider is called and counts as asked. `0` = never buy. |
-| `pricing.isp_gib_micros` | 8000000 | $ per GiB through an ISP IP, on top of egress (`sandbox.isp_proxy` events, `sandbox_egress_hourly.isp_bytes`). |
+| `pricing.isp_gib_micros` | 8600000 | µ$ per GiB through an ISP IP, on top of egress (`sandbox.isp_proxy` events, `sandbox_egress_hourly.isp_bytes`). |
 
 **One zone per environment.** The pool, the claims and the purchase ledger are per
 database, so Dev, Staging and Prod sharing one zone would put two orgs on one IP
@@ -872,16 +872,16 @@ not is refused: ISP mode is off on that deployment, and startup pages
 **Spend limits.**
 
 - A refused create gives its claim back with the pool row as it was: no cooldown, no charge.
-- A claim its owner ends (the owner's release, the profile or the browser deleted) is charged for at least `ISP_REUSE_COOLDOWN_DAYS` from its start, since its IP then rests away from every other org.
+- A claim its owner ends (the owner's release, the profile or the browser deleted) goes on being charged, hour by hour, while its IP rests away from every other org: one completed hour at a time, for up to `ISP_REUSE_COOLDOWN_DAYS`. It stops the hour any later claim of the IP begins, so when the org takes the IP back, the new claim is billed instead (its cursor starts after the hours already charged on the IP) and no hour is charged twice. A retired IP, or one reserved for that org, rests away from no one and is not charged. A browser that failed to start (`browser_failed`, also from the dead-browser sweep), an idle release and a retirement rest without a charge.
 - Purchases take one transaction-scoped advisory lock (`isp-topup`), so the leader's sync and an admin `POST /internal/admin/isp/sync` cannot both buy. Bought IPs keep the country they were bought for: a sync never rewrites an IP's country from Bright Data's `maxmind`, and never retires an IP pooled less than 24 hours ago or listed without a country.
 
 Price: `pricing.isp_ip_month_micros` (default 5000000 = $5 per IP-month), charged
 per started claimed hour at 1/730 of it (`browser.isp_ip` events, `ispSweep.ts`).
-Traffic: `pricing.isp_gib_micros` (default 8000000 = $8 per GiB) on every ISP
-byte, plus egress. Bright Data's per-IP plan includes about 100 GB per IP per
-month, pooled, then bills bandwidth at its pay-as-you-go rate ($8/GB). Platinum
-does not track the pooled allowance, so it charges every GiB at no less than
-that rate. Lower it only to the overage rate of the account's actual contract,
+Traffic: `pricing.isp_gib_micros` (default 8600000 = $8.60 per GiB) on every
+ISP byte, plus egress. Bright Data's per-IP plan includes about 100 GB per IP
+per month, pooled, then bills bandwidth at its pay-as-you-go rate ($8/GB, which
+is $8.59/GiB). Platinum does not track the pooled allowance, so it charges every
+GiB at no less than that rate. Lower it only to the overage rate of the account's actual contract,
 never below it.
 
 ```bash

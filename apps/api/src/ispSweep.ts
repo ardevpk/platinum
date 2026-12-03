@@ -35,10 +35,16 @@ const ISO_HOUR = `'YYYY-MM-DD"T"HH24:MI:SS"Z"'`;
  * every hour of the claim is billed. A released claim is charged up to its last hour and then
  * never read again.
  *
- * A claim its owner ended (OWNER_RELEASES: the owner's release, the profile or the browser
- * deleted) is charged through at least ISP_REUSE_COOLDOWN_DAYS from the hour it began, at once:
- * its release rests the IP away from every other org for that long, so resting one costs what
- * holding it does. A claim given back before any grant has its cursor moved past its last hour
+ * THE REST. A claim its owner ended (OWNER_RELEASES: the owner's release, the profile or the
+ * browser deleted) goes on being charged, hour by hour, while its IP actually rests away from
+ * every other org: one completed hour at a time, until the cooldown ends, the hour any later
+ * claim of the IP begins, or the IP is retired (no one can take it) or reserved for that org (it
+ * rests away from no one). So resting an IP costs what holding it does, and nothing more: the
+ * org that takes its IP straight back pays for that new claim's hours only, never twice
+ * (claimIspIp starts the new claim's cursor after the hours already charged on the IP), and a
+ * create-use-delete loop on one IP pays one charge per hour the IP was held or resting. A
+ * release the org did not decide (idle, retired, a browser that failed to start) rests the IP
+ * without a charge. A claim given back before any grant has its cursor moved past its last hour
  * by the give-back (ispPool.ts releaseIspClaim) and is never charged.
  *
  * Exactly once: the settlement key is the claim and the hours it covers, billing_events ignores
@@ -52,9 +58,14 @@ export async function billIspClaims(opts: { limit?: number } = {}): Promise<{ ch
   const sinks = billingSinks();
   const limit = Math.max(1, Math.min(10_000, Math.trunc(opts.limit ?? 2000)));
   const end = billEnd();
+  // Only claims that can still owe: open, released recently enough to be resting, or with held
+  // hours not yet charged. The rest of the history is never read again.
   const due = await dbGlobal.execute(sql`
-    SELECT c.id, c.org_id FROM isp_claims c
-     WHERE c.billed_through < ${end}
+    SELECT c.id, c.org_id FROM isp_claims c JOIN isp_pool_ips p ON p.id = c.ip_id
+     WHERE (c.released_at IS NULL
+            OR c.released_at > now() - make_interval(days => ${ispReuseCooldownDays() + 1})
+            OR c.billed_through < date_trunc('hour', c.released_at) + interval '1 hour')
+       AND c.billed_through < ${end}
      ORDER BY c.billed_through
      LIMIT ${limit}`) as Array<{ id: string; org_id: string }>;
   if (!due.length) return out;
@@ -93,15 +104,23 @@ export async function billIspClaims(opts: { limit?: number } = {}): Promise<{ ch
   return out;
 }
 
-/** The hour a claim (alias c) is charged up to, exclusive: the end of its last held hour, and for
- *  an owner's release at least ISP_REUSE_COOLDOWN_DAYS past the hour it began. */
+/** The hour a claim (alias c, its pool row alias p) is charged up to, exclusive: the end of its
+ *  last held hour (an open claim: the end of the current hour), and for an owner's release the
+ *  rest after it, through the last COMPLETED hour that the IP rests (see billIspClaims). */
 function billEnd() {
   const owner = sql.raw(OWNER_RELEASES.map((r) => `'${r}'`).join(','));
+  const heldEnd = sql`(date_trunc('hour', c.released_at) + interval '1 hour')`;
   return sql`(CASE
     WHEN c.released_at IS NULL THEN date_trunc('hour', now()) + interval '1 hour'
-    WHEN c.release_reason IN (${owner}) THEN GREATEST(date_trunc('hour', c.released_at) + interval '1 hour',
-                                                       date_trunc('hour', c.claimed_at) + make_interval(days => ${ispReuseCooldownDays()}))
-    ELSE date_trunc('hour', c.released_at) + interval '1 hour' END)`;
+    WHEN c.release_reason IN (${owner}) AND p.state <> 'retired' AND p.reserved_org_id IS DISTINCT FROM c.org_id
+      THEN GREATEST(${heldEnd}, LEAST(
+        date_trunc('hour', now()),
+        date_trunc('hour', c.released_at + make_interval(days => ${ispReuseCooldownDays()})),
+        COALESCE((SELECT date_trunc('hour', min(n.claimed_at)) FROM isp_claims n
+                   WHERE n.ip_id = c.ip_id AND n.id <> c.id AND n.claimed_at >= c.released_at
+                     AND NOT (n.release_reason = 'create_refused' AND n.granted_at IS NULL)),
+                 'infinity'::timestamptz)))
+    ELSE ${heldEnd} END)`;
 }
 
 // ── release ─────────────────────────────────────────────────────────────────
@@ -132,6 +151,8 @@ export async function releaseIdleIspClaims(): Promise<{ idle: number; orphaned: 
  * deleted, failed, or was left starting by a crashed create. Its delete releases it; this
  * catches a release that failed. A claim whose browser this region has never seen is another
  * region's to judge. Claims younger than 15 minutes are left alone: their create may still run.
+ * A deleted browser's claim is released as browser_deleted (the owner's decision: its rest is
+ * charged); a failed or never-started one as browser_failed (only its held hours are charged).
  */
 export async function releaseDeadBrowserIspClaims(): Promise<number> {
   const open = await dbGlobal.execute(sql`
@@ -139,13 +160,16 @@ export async function releaseDeadBrowserIspClaims(): Promise<number> {
      WHERE released_at IS NULL AND browser_id IS NOT NULL AND claimed_at < now() - interval '15 minutes'
      LIMIT 1000`) as Array<{ id: string; org_id: string; browser_id: string }>;
   if (!open.length) return 0;
-  const dead = new Set((await db.execute(sql`
-    SELECT id, org_id FROM browsers
+  const dead = new Map((await db.execute(sql`
+    SELECT id, org_id, deleted_at IS NOT NULL AS deleted FROM browsers
      WHERE id IN ${ids(open.map((c) => c.browser_id))}
        AND (deleted_at IS NOT NULL OR failed_at IS NOT NULL
             OR (ready_at IS NULL AND created_at < now() - interval '15 minutes'))`) as any[])
-    .map((b) => `${b.id}\u0000${b.org_id}`));
-  return releaseAll(open.filter((c) => dead.has(`${c.browser_id}\u0000${c.org_id}`)), 'browser_deleted');
+    .map((b) => [`${b.id}\u0000${b.org_id}`, b.deleted === true] as const));
+  const gone = open.filter((c) => dead.has(`${c.browser_id}\u0000${c.org_id}`));
+  const deleted = gone.filter((c) => dead.get(`${c.browser_id}\u0000${c.org_id}`));
+  const failed = gone.filter((c) => !dead.get(`${c.browser_id}\u0000${c.org_id}`));
+  return (await releaseAll(deleted, 'browser_deleted')) + (await releaseAll(failed, 'browser_failed'));
 }
 
 // ── reservations ────────────────────────────────────────────────────────────

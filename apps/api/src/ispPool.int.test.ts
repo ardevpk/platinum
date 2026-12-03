@@ -26,7 +26,7 @@ import {
   claimIspIp, ispClaimOf, ispGrantUrls, IspRefusal, openIspClaim, profileIspView, releaseIspClaim, releaseProfileIsp,
   ISP_CLAIM_KEY,
 } from './ispPool';
-import { billIspClaims, releaseIdleIspClaims, reserveIspIps, syncIspPool } from './ispSweep';
+import { billIspClaims, releaseDeadBrowserIspClaims, releaseIdleIspClaims, reserveIspIps, syncIspPool } from './ispSweep';
 
 const ACTOR = 'ispPool.int';
 const ENV_KEYS = ['BRIGHTDATA_CUSTOMER_ID', 'BRIGHTDATA_ZONE', 'BRIGHTDATA_ZONE_PASSWORD', 'BRIGHTDATA_ISP_ZONE',
@@ -492,20 +492,125 @@ dbTest('one org holds at most isp.max_claims_per_org_country open claims per cou
   }
 }, 60_000);
 
-dbTest('a claim its owner ends is charged for the cooldown at least; an idle release is not', async () => {
-  await seed('tl', 2);
+/** Each billing event of `org` on ISP IPs: its claim, its hours, and the [from, to) it covered. */
+const ispEvents = async (org: string) => (await pg!`
+  SELECT split_part(id, ':', 2) AS claim, quantity::int AS q,
+         split_part(id, ':', 3) || ':' || split_part(id, ':', 4) || ':' || split_part(id, ':', 5) AS from_iso,
+         split_part(id, ':', 6) || ':' || split_part(id, ':', 7) || ':' || split_part(id, ':', 8) AS to_iso
+    FROM billing_events WHERE org_id = ${org} AND event_type = 'browser.isp_ip'`).map((r: any) => ({
+  claim: String(r.claim), q: Number(r.q), from: Date.parse(r.from_iso), to: Date.parse(r.to_iso),
+}));
+/** No hour charged twice: the events' ranges, sorted, never overlap. */
+const overlaps = (ev: Array<{ from: number; to: number }>) =>
+  [...ev].sort((a, b) => a.from - b.from).filter((e, i, a) => i > 0 && e.from < a[i - 1]!.to).length;
+const H = 3_600_000;
+/** Move every claim of `org`, and the pool rows it touched, `hours` into the past. */
+const age = async (org: string, hours: number) => {
+  const by = `${hours} hours`;
+  await pg!`UPDATE isp_claims SET claimed_at = claimed_at - ${by}::interval, released_at = released_at - ${by}::interval,
+                                  billed_through = billed_through - ${by}::interval, last_used_at = last_used_at - ${by}::interval
+             WHERE org_id = ${org}`;
+  await pg!`UPDATE isp_pool_ips SET released_at = released_at - ${by}::interval WHERE last_org_id = ${org}`;
+};
+
+dbTest('an owner\'s release charges each hour the IP rests, and stops the hour the same org takes it back: no hour twice', async () => {
+  const [ip] = await seed('tl', 1);
   const org = await newOrg();
-  const owned = await claimIspIp({ orgId: org, country: 'tl', profileId: await newProfile(org), browserId: brw(1400) });
-  const idle = await claimIspIp({ orgId: org, country: 'tl', profileId: await newProfile(org), browserId: brw(1401) });
+  const first = await claimIspIp({ orgId: org, country: 'tl', profileId: await newProfile(org), browserId: brw(1400) });
+  await releaseIspClaim(first.claimId, 'owner');
+  // Six hours on: the hour it was held, and 5 completed hours of rest (the current one is not over).
+  await age(org, 6);
+  await billIspClaims();
+  const resting = await ispEvents(org);
+  expect(resting.map((e) => [e.claim, e.q])).toEqual([[first.claimId, 6]]);
+  // The org takes the IP back (another of its profiles): the rest stops, the new claim bills from this hour.
+  const again = await claimIspIp({ orgId: org, country: 'tl', profileId: await newProfile(org), browserId: brw(1401) });
+  expect(again.ip).toBe(ip);
+  await billIspClaims();
+  await billIspClaims();
+  const ev = await ispEvents(org);
+  const by = (c: string) => ev.filter((e) => e.claim === c).reduce((a, e) => a + e.q, 0);
+  expect([by(first.claimId), by(again.claimId)]).toEqual([6, 1]);
+  expect(overlaps(ev)).toBe(0);
+  // Released and taken back within the same hour: that hour is not charged again either.
+  await releaseIspClaim(again.claimId, 'owner');
+  const third = await claimIspIp({ orgId: org, country: 'tl', profileId: await newProfile(org), browserId: brw(1402) });
+  await billIspClaims();
+  expect(overlaps(await ispEvents(org))).toBe(0);
+  expect((await ispEvents(org)).filter((e) => e.claim === third.claimId)).toEqual([]);
+  console.log(`[metric] owner_release_rest: 1 held hour + 5 resting -> ${by(first.claimId)} IP-hours; reclaim -> ${by(again.claimId)} more, 0 overlapping`);
+}, 60_000);
+
+dbTest('a create-use-delete loop on one IP, without a profile, charges each hour once: held hours plus actual rest', async () => {
+  const [ip] = await seed('tw', 1);
+  const org = await newOrg();
+  const claims: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const h = await claimIspIp({ orgId: org, country: 'tw', browserId: brw(1450 + i) });
+    expect(h.ip).toBe(ip);
+    await releaseIspClaim(h.claimId, 'browser_deleted');
+    claims.push(h.claimId);
+  }
+  // All five within one hour, then 3 hours pass: the hour they were held, and 2 completed hours of rest.
+  await age(org, 3);
+  await billIspClaims();
+  await billIspClaims();
+  const ev = await ispEvents(org);
+  const total = ev.reduce((a, e) => a + e.q, 0);
+  expect(overlaps(ev)).toBe(0);
+  expect(total).toBe(3);
+  console.log(`[metric] create_use_delete_loop: 5 browsers on one IP in one hour, then 3 hours -> ${total} IP-hours charged`);
+}, 60_000);
+
+dbTest('the rest ends with the cooldown; an idle release, a retired IP and an IP reserved for the org rest without a charge', async () => {
+  await seed('tg', 4);
+  const org = await newOrg();
+  const hold = async (n: number) => claimIspIp({ orgId: org, country: 'tg', profileId: await newProfile(org), browserId: brw(1500 + n) });
+  const [owned, idle, retired, reserved] = [await hold(0), await hold(1), await hold(2), await hold(3)];
   await releaseIspClaim(owned.claimId, 'owner');
   await releaseIspClaim(idle.claimId, 'idle');
+  await releaseIspClaim(retired.claimId, 'owner');
+  await releaseIspClaim(reserved.claimId, 'owner');
+  await pg!`UPDATE isp_pool_ips SET state = 'retired' WHERE ip = ${retired.ip} AND zone = ${ZONE}`;
+  await pg!`UPDATE isp_pool_ips SET reserved_org_id = ${org} WHERE ip = ${reserved.ip} AND zone = ${ZONE}`;
+  // Released 20 days ago: the 14-day cooldown is over.
+  await age(org, 20 * 24);
   await billIspClaims();
   await billIspClaims();
-  const q = Object.fromEntries((await pg!`SELECT split_part(id, ':', 2) AS claim, SUM(quantity)::int AS q FROM billing_events WHERE org_id = ${org} GROUP BY 1`)
-    .map((r: any) => [r.claim, r.q]));
-  // 14 days (ISP_REUSE_COOLDOWN_DAYS) from the hour it began, against the one hour it was held.
-  expect(q).toEqual({ [owned.claimId]: 14 * 24, [idle.claimId]: 1 });
-  console.log(`[metric] owner_release_min_billing: claim released at once -> ${q[owned.claimId]} IP-hours charged (was 1)`);
+  const ev = await ispEvents(org);
+  const by = (c: string) => ev.filter((e) => e.claim === c).reduce((a, e) => a + e.q, 0);
+  // Held: the one hour. Rest: through the hour the cooldown ended (14 days after the release, less its partial hour).
+  const [{ rest }] = await pg!`SELECT (EXTRACT(EPOCH FROM date_trunc('hour', released_at + interval '14 days')
+                                       - (date_trunc('hour', released_at) + interval '1 hour')) / 3600)::int AS rest
+                                 FROM isp_claims WHERE id = ${owned.claimId}`;
+  expect(by(owned.claimId)).toBe(1 + Number(rest));
+  expect([by(idle.claimId), by(retired.claimId), by(reserved.claimId)]).toEqual([1, 1, 1]);
+}, 60_000);
+
+dbTest('the dead-browser sweep releases a failed or never-started browser as browser_failed, a deleted one as browser_deleted', async () => {
+  await seed('tm', 3);
+  const org = await newOrg();
+  const ids3 = [brw(1600), brw(1601), brw(1602)];
+  const held = await Promise.all(ids3.map((b) => claimIspIp({ orgId: org, country: 'tm', browserId: b })));
+  await pg!`UPDATE isp_claims SET claimed_at = now() - interval '20 minutes' WHERE org_id = ${org}`;
+  await pg!`INSERT INTO browsers (id, org_id, failed_at, created_at) VALUES (${ids3[0]}, ${org}, now(), now() - interval '20 minutes')`;
+  await pg!`INSERT INTO browsers (id, org_id, created_at) VALUES (${ids3[1]}, ${org}, now() - interval '20 minutes')`;
+  await pg!`INSERT INTO browsers (id, org_id, ready_at, deleted_at, created_at) VALUES (${ids3[2]}, ${org}, now(), now(), now() - interval '20 minutes')`;
+  try {
+    expect(await releaseDeadBrowserIspClaims()).toBeGreaterThanOrEqual(3);
+    const reason = Object.fromEntries((await pg!`SELECT id, release_reason FROM isp_claims WHERE org_id = ${org}`).map((r: any) => [r.id, r.release_reason]));
+    expect(held.map((h) => reason[h.claimId])).toEqual(['browser_failed', 'browser_failed', 'browser_deleted']);
+    // A day on: the failed ones are charged their held hour only; the deleted one its rest too.
+    await age(org, 24);
+    await billIspClaims();
+    const ev = await ispEvents(org);
+    const by = (c: string) => ev.filter((e) => e.claim === c).reduce((a, e) => a + e.q, 0);
+    expect(by(held[0]!.claimId)).toBe(1);
+    expect(by(held[1]!.claimId)).toBe(1);
+    expect(by(held[2]!.claimId)).toBeGreaterThan(1);
+  } finally {
+    await pg!`DELETE FROM browsers WHERE org_id = ${org}`;
+  }
 }, 60_000);
 
 dbTest('a create that is refused does not stamp the claim as used; only a grant does', async () => {

@@ -70,7 +70,7 @@ beforeAll(async () => {
   await setConfig(K.ENFORCE_ORG_ALLOWLIST, [], 'residentialIsp.int');
   await setConfig(K.BILLING_ENFORCED, true, 'residentialIsp.int');
   await setConfig(K.EGRESS_PRICE, 40_000, 'residentialIsp.int');
-  await setConfig(K.ISP_GIB_PRICE, 8_000_000, 'residentialIsp.int');
+  await setConfig(K.ISP_GIB_PRICE, 8_600_000, 'residentialIsp.int');
   await loadConfig();
   ORG = await makeOrg(pg, { internal: true });
   await makeCreditAccount(pg, ORG, 100_000_000);
@@ -148,7 +148,7 @@ dbTest('an ISP sandbox\'s proxy bytes are ISP bytes, charged at pricing.isp_gib_
                                                 FROM billing_events WHERE sandbox_id = ${isp}
                                                  AND event_type IN ('sandbox.egress', 'sandbox.residential_proxy', 'sandbox.isp_proxy') GROUP BY 1`)
     .map((e: any) => [e.event_type, [Number(e.q), Number(e.price)]]));
-  expect(events).toEqual({ 'sandbox.egress': [3 * MIB, 40_000], 'sandbox.isp_proxy': [7 * MIB, 8_000_000] });
+  expect(events).toEqual({ 'sandbox.egress': [3 * MIB, 40_000], 'sandbox.isp_proxy': [7 * MIB, 8_600_000] });
   // The cursor still moved: the same counter reported again bills nothing later either.
   const [{ last }] = await pg!`SELECT residential_last_bytes AS last FROM sandbox_egress_cursor WHERE sandbox_id = ${isp} AND epoch = 'rp1'`;
   expect(Number(last)).toBe(7 * MIB);

@@ -487,7 +487,8 @@ How an IP is held:
 - Without a profile, the browser holds its own IP until you delete it.
 - An IP your organization holds is never given to another organization.
 - A released IP rests for 14 days before another organization can take it. Your organization can take it back at once.
-- A create that fails before its browser ever used the IP gives the IP back with no rest and no charge.
+- A create refused before its browser's sandbox exists gives the IP back with no rest and no charge.
+- A browser that fails to start releases its IP. Its held hours are charged; its rest is not.
 - A profile holds one IP in one country. A create with another country fails with `isp_country_mismatch`.
 - Your organization holds at most 10 ISP IPs per country, one per profile and one per browser without a profile. Past that, a create fails with `isp_claim_limit`. Release one, or ask support to raise the limit.
 - With no free IP in the country, the create fails with `isp_pool_exhausted`. Nothing is created. Retry later, or pick another country.
@@ -495,8 +496,8 @@ How an IP is held:
 What it costs ([billing](billing.md)):
 
 - The IP: $5 per IP-month, charged per started hour while it is held, whether or not a browser runs.
-- When you release it, or delete the profile or the browser that holds it, at least 14 days from when it was taken are charged. That is how long it then rests.
-- Its traffic: $8 per GiB in both directions, plus egress.
+- After you release it, or delete the profile or the browser that holds it, the IP rests for up to 14 days, and each full hour it rests is charged at the same rate. The charge stops the hour your organization takes the IP back; that claim is then billed instead, and no hour is billed twice.
+- Its traffic: $8.60 per GiB in both directions, plus egress.
 
 Reads show the IP. It is not a secret.
 
@@ -524,8 +525,8 @@ A browser still running on a released IP loses its exit within 5 minutes. Its we
 Billing:
 
 - Each IP your organization holds is billed per IP-month, prorated by the hour. See [billing](billing.md).
-- An IP is billed while it is held, whether or not a browser runs.
-- Traffic through an ISP IP is billed as normal egress. It carries no residential charge per GiB.
+- An IP is billed while it is held, whether or not a browser runs, and while it rests after you release it, as above.
+- Traffic through an ISP IP is billed per GiB at the ISP traffic rate, plus egress. It carries no residential charge.
 - ISP IPs need an organization that has bought credits, like the managed proxy.
 
 ## Security
