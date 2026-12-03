@@ -1,6 +1,6 @@
 // Browser cost guardrails against real Postgres: usage and its estimated cost on
 // GET /v1/browsers/:id, max_duration_minutes and expires_at, the expiry sweep, the org default
-// idle timeout, the running count and limit, and the CDP URLs a pause kills. The sandbox layer is faked at its one entry
+// idle timeout, the running count and limit, and the CDP URLs a pause keeps. The sandbox layer is faked at its one entry
 // point (internalRequest) and the in-guest CDP probe at execInvm, as api/browsers.int.test.ts
 // does; the browsers and sandboxes rows, billing_events, sandbox_egress_hourly, the stop claim
 // and the host command it enqueues are real.
@@ -621,45 +621,36 @@ dbTest('a resume starts the clock again when the browser is ready, not when the 
   } finally { probeDelayMs = 0; }
 }, 30_000);
 
-dbTest('a pause, from the API or at max_duration, kills every CDP URL issued before it; one minted while paused, and the resume\'s, work', async () => {
+dbTest('a CDP URL minted before a pause, from the API or at max_duration, is still accepted while paused and after the resume', async () => {
   const org = orgs[7];
-  const r = await call(org, 'POST', '/v1/browsers', { name: 'cut-off', max_duration_minutes: 30 });
+  const r = await call(org, 'POST', '/v1/browsers', { name: 'kept', max_duration_minutes: 30 });
   expect(r.status).toBe(201);
   const id = r.body.id as string;
   const created = r.body.cdp_url as string;
-  const rotatedTo = async () => (await sandboxOf(id)).metadata;
-  expect(await cdpUrlWorks(id, created)).toBe(true);
-  expect((await rotatedTo()).exposures['3000'].generation).toBe(0);
-  // Another URL minted while it runs dies with the same pause.
   const minted = (await call(org, 'POST', `/v1/browsers/${id}/cdp-url`, { ttl_seconds: 600 })).body.cdp_url as string;
-  expect(await cdpUrlWorks(id, minted)).toBe(true);
+  const exposure = async () => {
+    const m = (await sandboxOf(id)).metadata;
+    return { exposures: m.exposures, revoked_generations: m.revoked_generations ?? null };
+  };
+  const before = await exposure();
+  for (const u of [created, minted]) expect(await cdpUrlWorks(id, u)).toBe(true);
 
-  // An API pause: the stop claim moves the CDP exposure on, exactly as a rotate would.
+  // An API pause closes the open CDP sockets (sandboxProxy.unexposeevict.int.test.ts) and leaves
+  // the grant alone: connecting with either URL while paused wakes the browser.
   const paused = await call(org, 'POST', `/v1/browsers/${id}/pause`);
   expect(paused.body.status).toBe('paused');
-  expect(await rotatedTo()).toMatchObject({ exposures: { 3000: { public: false, has_token: true, generation: 1 } }, revoked_generations: { 3000: 1 } });
-  expect(await cdpUrlWorks(id, created)).toBe(false);
-  expect(await cdpUrlWorks(id, minted)).toBe(false);
-  // A URL minted while paused works (connecting with it wakes the browser), and the resume's does.
-  const whilePaused = await call(org, 'POST', `/v1/browsers/${id}/cdp-url`, {});
-  expect(whilePaused.status).toBe(200);
-  expect(await cdpUrlWorks(id, whilePaused.body.cdp_url)).toBe(true);
+  expect(await exposure()).toEqual(before);
+  for (const u of [created, minted]) expect(await cdpUrlWorks(id, u)).toBe(true);
   const resumed = await call(org, 'POST', `/v1/browsers/${id}/resume`);
   expect(resumed.status).toBe(200);
-  expect(await cdpUrlWorks(id, resumed.body.cdp_url)).toBe(true);
-  expect(await cdpUrlWorks(id, created)).toBe(false);
+  for (const u of [created, minted, resumed.body.cdp_url]) expect(await cdpUrlWorks(id, u)).toBe(true);
 
-  // The expiry sweep's pause does the same.
+  // The expiry sweep's pause too.
   await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(${Date.now() - 31 * 60_000}::bigint))
             WHERE id = ${(await sandboxOf(id)).id}`;
   expect((await reapExpiredBrowsers()).paused).toContain(id);
-  expect(await rotatedTo()).toMatchObject({ exposures: { 3000: { generation: 2 } }, revoked_generations: { 3000: 2 } });
-  expect(await cdpUrlWorks(id, resumed.body.cdp_url)).toBe(false);
-  expect(await cdpUrlWorks(id, whilePaused.body.cdp_url)).toBe(false);
-  // Still exposed: a URL minted now works.
-  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${(await sandboxOf(id)).id}`;
-  const afterExpiry = await call(org, 'POST', `/v1/browsers/${id}/cdp-url`, {});
-  expect(await cdpUrlWorks(id, afterExpiry.body.cdp_url)).toBe(true);
+  expect(await exposure()).toEqual(before);
+  for (const u of [created, minted, resumed.body.cdp_url]) expect(await cdpUrlWorks(id, u)).toBe(true);
 }, 60_000);
 
 dbTest('a browser someone else deleted during the pass is neither counted nor audited as expired', async () => {

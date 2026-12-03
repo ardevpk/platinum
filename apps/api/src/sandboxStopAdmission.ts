@@ -4,7 +4,7 @@ import { policyFor, stopVisibilityTimeoutSql } from './hostCommandPolicy';
 import { ulid } from 'ulid';
 import { wakeHost } from './commandWake';
 import { forgetPreviewRoute } from './previewRouteCache';
-import { cdpExposedSql, cdpRevokeSql } from './browsers/cdpGrant';
+import { CDP_PORT, STOP_CLOSE, browserSandboxSql } from './browsers/cdpClose';
 
 type StopState = 'running' | 'starting';
 
@@ -50,16 +50,14 @@ export async function claimAndEnqueueSandboxStop(
   if (args.extraWhere) conditions.push(args.extraWhere);
   const policy = policyFor('sandbox.stop');
   const commandId = `cmd_${ulid()}`;
-  // A browser's sandbox also has its CDP exposure moved to the next generation
-  // in the same claim (browsers/cdpGrant.ts): every CDP URL issued before the
-  // stop dies with it, and `cdp_revoked` says so. Any other sandbox's metadata
-  // is written back as it was.
+  // `browser`: the claimed sandbox is a browser's, whose open CDP sockets this
+  // process closes once the claim committed (browsers/cdpClose.ts).
   const rows = await database.execute(sql`
     WITH claimed AS (
       UPDATE ${sandboxes}
-         SET state = 'stopping', ${cdpRevokeSql()}
+         SET state = 'stopping'
        WHERE ${and(...conditions)!}
-      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb, ${cdpExposedSql()} AS cdp_revoked
+      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb, ${browserSandboxSql()} AS browser
     ), command AS (
       INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
       SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
@@ -73,28 +71,29 @@ export async function claimAndEnqueueSandboxStop(
         FROM claimed c
       RETURNING id
     )
-    SELECT command.id AS id, claimed.cdp_revoked AS cdp_revoked FROM command, claimed
-  `) as Array<{ id: string; cdp_revoked?: boolean }>;
+    SELECT command.id AS id, claimed.browser AS browser FROM command, claimed
+  `) as Array<{ id: string; browser?: boolean }>;
   const inserted = rows[0]?.id ?? null;
   if (inserted) {
     // The row says `stopping` from here on, so this process stops signing
     // `running` route hints for it at once, not up to a second later
     // (previewRouteCache.ts). Every stop path claims here.
     forgetPreviewRoute(args.sandboxId);
-    if (rows[0]?.cdp_revoked === true) closeRevokedCdpSockets(args.sandboxId);
+    if (rows[0]?.browser === true) closeCdpSockets(args.sandboxId);
     wakeHost(args.hostId);
   }
   return inserted;
 }
 
 /**
- * A browser's earlier CDP URLs died with its stop claim: this process's open
- * preview sockets on them are judged again and closed 1008 (sandboxProxy.ts
- * forgetRoute), as after a rotate. Loaded on first use: the stop claim is
- * imported by the reconciler and its tests, which have no preview proxy.
+ * A stopping browser's open CDP sockets would hang into its frozen guest: this
+ * process closes them now (sandboxProxy.ts closePreviewSockets). Their URLs
+ * stay valid, and connecting again wakes the browser. Loaded on first use: the
+ * stop claim is imported by the reconciler and its tests, which have no
+ * preview proxy.
  */
-function closeRevokedCdpSockets(sandboxId: string): void {
+function closeCdpSockets(sandboxId: string): void {
   import('./sandboxProxy')
-    .then((m) => m.forgetRoute(sandboxId))
+    .then((m) => m.closePreviewSockets(sandboxId, CDP_PORT, STOP_CLOSE.code, STOP_CLOSE.reason))
     .catch((e: any) => console.warn(`[stop] ${sandboxId}: open CDP sockets not closed: ${e?.message ?? e}`));
 }

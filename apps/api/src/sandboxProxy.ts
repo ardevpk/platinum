@@ -996,10 +996,10 @@ export function trackedProxySocketCount(sbxId?: string): number {
   return n;
 }
 
-function closeForGrant(ws: ProxySocket, reason: string): void {
+function closeForGrant(ws: ProxySocket, reason: string, code = 1008): void {
   untrackProxySocket(ws);
-  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.previewPort}: closing an open preview socket 1008: ${reason}`);
-  try { ws.close(1008, reason); } catch {}
+  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.previewPort}: closing an open preview socket ${code}: ${reason}`);
+  try { ws.close(code, reason); } catch {}
 }
 
 function trackProxySocket(ws: ProxySocket): void {
@@ -1061,6 +1061,23 @@ function rejudgeProxySockets(sbxId: string): void {
   }).catch((e: any) => console.warn(`[sbx-proxy-ws] ${sbxId}: re-judging open sockets failed: ${e?.message ?? e}`));
   rejudging.set(sbxId, run);
   void run.finally(() => { if (rejudging.get(sbxId) === run) rejudging.delete(sbxId); });
+}
+
+/**
+ * Close this process's open preview sockets on one port of a sandbox, whatever
+ * their grant. A stopping browser's CDP sockets (browsers/cdpClose.ts): its
+ * guest freezes under the stop, and a socket into it only hangs. The grant is
+ * untouched, so the URL that opened one opens a new connection (and wakes the
+ * sandbox). How many.
+ */
+export function closePreviewSockets(sbxId: string, port: number, code: number, reason: string): number {
+  const sockets = liveProxySockets.get(sbxId);
+  if (!sockets) return 0;
+  let n = 0;
+  for (const ws of [...sockets]) {
+    if (ws.data.previewPort === port) { closeForGrant(ws, reason, code); n++; }
+  }
+  return n;
 }
 
 /** A token was revoked (POST /:id/expose/revoke): close this process's open sockets that presented it. */

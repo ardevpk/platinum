@@ -57,7 +57,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
-import { isBrowserSandbox } from '../browsers/cdpGrant';
+import { isBrowserSandbox } from '../browsers/cdpClose';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -12879,7 +12879,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const hostId: string | null = prev?.host_id ?? null;
       if (hostId) wakeHost(hostId);
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
-      // A browser's open CDP sockets close now (browsers/cdpGrant.ts): judged
+      // A browser's open CDP sockets close now (browsers/cdpClose.ts): judged
       // again against the deleted route, which grants nothing. Its guest is
       // going away, and they would hang with every command timing out.
       if (isBrowserSandbox(sbx.metadata)) forgetRoute(id);

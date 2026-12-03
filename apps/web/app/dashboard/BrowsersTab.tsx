@@ -298,20 +298,18 @@ function useLive(api, browser) {
         default:
       }
     };
-    // A socket the server closed may have had its URL killed (a pause or a rotate): the next start mints one.
-    ws.onclose = () => { if (sockRef.current === ws) { sockRef.current = null; secretRef.current = null; setState('closed'); setNote((n) => n || 'disconnected'); } };
+    ws.onclose = () => { if (sockRef.current === ws) { sockRef.current = null; setState('closed'); setNote((n) => n || 'disconnected'); } };
     ws.onerror = () => {};
   };
 
   // The view is always on: it starts with the panel and again after a resume.
-  // A different browser, or any state other than running, drops the socket,
-  // and the URL: a pause kills every CDP URL issued before it.
+  // A different browser, or any state other than running, drops the socket.
   useEffect(() => () => stop(), [stop]);
   useEffect(() => {
     stop(); setState('idle'); setTabs([]); setWatched(null); setAgent(null); setTrail([]); setSwitching(false); secretRef.current = null; last.current = null;
   }, [browser.id, stop]);
   useEffect(() => {
-    if (browser.status === 'running') start(); else { stop(); setState('idle'); secretRef.current = null; }
+    if (browser.status === 'running') start(); else { stop(); setState('idle'); }
   }, [browser.id, browser.status]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Turning follow back on jumps to the agent's tab; after that the socket handler keeps it there.

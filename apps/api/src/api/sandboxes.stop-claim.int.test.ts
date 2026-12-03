@@ -158,34 +158,19 @@ dbTest('a stop asked to discard memory tells the host so; a plain stop does not'
   expect(byId[plain]).not.toHaveProperty('discardMemory');
 });
 
-dbTest("a browser sandbox's stop moves its CDP exposure to the next generation; no other sandbox's metadata changes", async () => {
+dbTest("a browser sandbox's stop leaves its CDP exposure as it is: a URL a client holds keeps working", async () => {
   const make = async (metadata: Record<string, unknown>) => {
     const id = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
     sandboxIds.push(id);
     await pg!`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb, metadata = ${pg!.json(metadata as any)} WHERE id = ${id}`;
     return id;
   };
-  const cdp = (generation: unknown) => ({ exposures: { 3000: { public: false, has_token: true, generation } } });
-  const metaOf = async (id: string) => (await pg!`SELECT metadata FROM sandboxes WHERE id = ${id}`)[0].metadata;
-  // Rotated twice before: generation 2, revoked up to 2. Another port's revocation is kept.
-  const browser = await make({ browser_id: 'brw_stop', ...cdp(2), revoked_generations: { 3000: 2, 8080: 5 } });
-  const fresh = await make({ browser_id: 'brw_fresh', ...cdp(0) });
-  // Not a browser's: the same private port-3000 exposure, which must not move.
-  const plain = await make({ ...cdp(4), owner: 'someone' });
-  // A browser's whose generation is not a whole number: the stop still goes through, untouched.
-  const odd = await make({ browser_id: 'brw_odd', ...cdp('x'), revoked_generations: { 3000: 'y' } });
-  const before = { plain: await metaOf(plain), odd: await metaOf(odd) };
-
-  for (const id of [browser, fresh, plain, odd]) expect(await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId })).toBeTruthy();
-
-  expect(await metaOf(browser)).toEqual({ browser_id: 'brw_stop', ...cdp(3), revoked_generations: { 3000: 3, 8080: 5 } });
-  expect(await metaOf(fresh)).toEqual({ browser_id: 'brw_fresh', ...cdp(1), revoked_generations: { 3000: 1 } });
-  expect(await metaOf(plain)).toEqual(before.plain);
-  expect(await metaOf(odd)).toEqual(before.odd);
-  // The port stays exposed: a URL minted while paused wakes the browser.
-  const ports = await pg!`SELECT exposed_ports FROM sandboxes WHERE id IN ${pg!([browser, fresh])}`;
-  for (const r of ports) expect(r.exposed_ports).toEqual([3000]);
-  // A claim that loses (already stopping) moves nothing again.
-  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: browser, hostId })).toBeNull();
-  expect((await metaOf(browser)).exposures['3000'].generation).toBe(3);
+  const row = async (id: string) => (await pg!`SELECT exposed_ports, metadata FROM sandboxes WHERE id = ${id}`)[0];
+  const exposure = { exposures: { 3000: { public: false, has_token: true, generation: 2 } }, revoked_generations: { 3000: 2 } };
+  const browser = await make({ browser_id: 'brw_stop', ...exposure });
+  const plain = await make({ ...exposure, owner: 'someone' });
+  const before = { browser: await row(browser), plain: await row(plain) };
+  for (const id of [browser, plain]) expect(await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId })).toBeTruthy();
+  expect(await row(browser)).toEqual(before.browser);
+  expect(await row(plain)).toEqual(before.plain);
 });
