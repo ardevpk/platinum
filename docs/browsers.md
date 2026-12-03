@@ -164,7 +164,12 @@ What a restricted browser refuses:
 - Request bodies: `postData` is removed from network events, and `Network.getRequestPostData` is refused. A login form's password stays out of network logs.
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
 - The browser's files: file uploads by path (`DOM.setFileInputFiles`) and navigation to `file://`.
+- The browser's own machine. Navigation, new tabs and rewritten requests cannot go to `localhost`, loopback, private or link-local addresses.
+- Chromium's DevTools port, on any host. A browser policy also blocks pages that send themselves there, or to `file://`.
 - Chromium's own pages, such as `chrome://` settings. A restricted browser starts on `about:blank`.
+- Sessions on a page that moves to one of those. The page is judged by where it is now, not where it was.
+- Downloads outside one fixed folder. A client's `downloadPath` is replaced.
+- History steps to entries the client has not listed. Playwright's and Puppeteer's `goBack` list them first and work.
 - Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
 
 The filter lists the methods it allows, not the ones it blocks. A method Chromium adds later is refused until Platinum lists it. A refused call answers a CDP error that names the method. The connection stays open.
@@ -175,6 +180,8 @@ What it cannot stop:
 - While it holds the URL, the agent acts as the signed-in user. It can browse, buy and send as them.
 - A site that shows its own session cookie in a page gives it away.
 - An API key with access to the browser's sandbox controls it fully. Keep API keys away from the agent; give it the CDP URL only. A browser started from a [sealed profile](#sealed-profiles) is the exception: its sandbox refuses that access to every key.
+
+A restricted browser cannot open `localhost` or a private address, so test it against a public URL.
 
 So the guarantee is narrow: httpOnly cookies and stored credentials cannot be exported through CDP. Restricted CDP does not stop an agent from misusing a session it is driving.
 
