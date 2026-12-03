@@ -28,12 +28,18 @@ func newTemplateHotFixture(t *testing.T) *templateHotFixture {
 	templateHotResidency = func(string) float64 { return 1 }
 	t.Cleanup(func() {
 		dataRoot, templateHotStartCollector, chHasTemplateHotRecord, templateHotPoll, templateHotResidency = prevRoot, prevStart, prevCH, prevPoll, prevRes
-		templateHotInFlight.Lock()
-		templateHotInFlight.m = map[string]bool{}
-		templateHotInFlight.Unlock()
+		resetTemplateHotInFlight()
 	})
 	f.bake("2026-12-03T10:00:00Z")
 	return f
+}
+
+// resetTemplateHotInFlight forgets every running recording, as an agent restart does.
+func resetTemplateHotInFlight() {
+	templateHotInFlight.Lock()
+	templateHotInFlight.m = map[string]bool{}
+	templateHotInFlight.byJail = map[string]*templateHotRecording{}
+	templateHotInFlight.Unlock()
 }
 
 // bake writes a template capture the way snapshotTemplate does: the dir is
@@ -179,9 +185,14 @@ func TestTemplateHotRebakeInvalidatesTheList(t *testing.T) {
 	}
 
 	// The control plane re-bakes (#3963 keepPageCache). snapshotTemplate empties
-	// the dir, so plant the old list in the new one too, as if it survived.
+	// the dir, so plant the old list in the new one too, as if it survived,
+	// dated before the new image's meta.json as a leftover would be.
 	f.bake("2026-12-03T11:00:00Z")
 	if err := os.WriteFile(templateHotListPath(f.snapDir, oldID), oldList, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(templateHotListPath(f.snapDir, oldID), past, past); err != nil {
 		t.Fatal(err)
 	}
 	newID := f.id()
@@ -285,7 +296,7 @@ func TestTemplateHotRecordingBounds(t *testing.T) {
 			"bad magic":       append([]byte("NOTHOT01"), encodeHotPages([]uint64{0x1000})[8:]...),
 			"unaligned page":  encodeHotPages([]uint64{0x1001}),
 			"zero pages":      encodeHotPages(nil),
-			"over CH's cap":   encodeHotPages(make([]uint64, hotWarmMaxPages+1)),
+			"over CH's cap":   encodeHotPages(make([]uint64, templateHotMaxListPages+1)),
 			"longer than its": append(encodeHotPages([]uint64{0x1000}), 0, 0, 0, 0, 0, 0, 0, 0),
 		} {
 			if _, err := parseHotPages(data); err == nil {
@@ -307,9 +318,7 @@ func TestTemplateHotRecordingBounds(t *testing.T) {
 			f.started[i].collect()
 		}
 		// An agent restart forgets the in-memory state, not the count on disk.
-		templateHotInFlight.Lock()
-		templateHotInFlight.m = map[string]bool{}
-		templateHotInFlight.Unlock()
+		resetTemplateHotInFlight()
 		step, jail := f.clone("sbx_3")
 		if step.Mode != "" || step.Why != "attempts spent" {
 			t.Fatalf("third restore: %v, want none(attempts spent)", step)

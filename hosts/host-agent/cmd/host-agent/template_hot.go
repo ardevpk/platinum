@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A TEMPLATE'S WAKE-UP LIST.
@@ -64,7 +67,19 @@ import (
 // dir first (snapshotTemplate), and a list recorded from the old image that
 // lands after it is named by the old identity, so no restore ever replays it.
 //
-// PT_TEMPLATE_HOT=0 turns both halves off.
+// Deleting a clone while it records. Every teardown passes the kill gate
+// (awaitUFFDPrefaultBeforeKill) before the jail is removed, and the gate first
+// settles the recording (templateHotBeforeKill): a record CH has written is
+// taken there and then, and one CH has not written is withdrawn and its attempt
+// given back. The gate's next step pauses the vCPUs and waits for the prefault,
+// so CH would otherwise write a list cut at the pause and log "prefault done",
+// and that short list would pass for a whole one.
+//
+// Operations. PT_TEMPLATE_HOT=0 turns both halves off; like every PT_ knob it is
+// read from the agent's environment, so it takes an agent restart. A CH roll
+// that carries 0012 but records nothing spends each image's attempts: after
+// rolling a good CH, `rm /var/platinum/data/snapshot-templates/*/memory-hot.*.attempts`
+// on the host lets the next warm restore of each image record again.
 
 const (
 	// templateHotPrefix names a template's list: memory-hot.<identity>.
@@ -80,15 +95,20 @@ const (
 	templateHotMaxAttempts = 2
 	// templateHotMagic is memory-hot's 8-byte magic (patch 0008 HOT_MAGIC).
 	templateHotMagic = "PTHOT001"
+	// templateHotMaxListPages is CH's own cap on memory-hot (patch 0008
+	// HOT_MAX_PAGES), the same number as hotWarmMaxPages.
+	templateHotMaxListPages = 65536
+	// hotRecordMaxBytes is the longest valid list on disk.
+	hotRecordMaxBytes = 16 + 8*templateHotMaxListPages
 )
 
 func templateHotEnabled() bool { return strings.TrimSpace(os.Getenv("PT_TEMPLATE_HOT")) != "0" }
 
 // templateHotMaxPages is the most pages a template list keeps:
-// PT_TEMPLATE_HOT_MAX_PAGES, default and ceiling CH's own cap (hotWarmMaxPages).
+// PT_TEMPLATE_HOT_MAX_PAGES, default and ceiling CH's own cap.
 // A recording longer than this keeps its first touches.
 func templateHotMaxPages() int {
-	n := hotWarmMaxPages
+	n := templateHotMaxListPages
 	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("PT_TEMPLATE_HOT_MAX_PAGES"))); err == nil && v > 0 && v < n {
 		n = v
 	}
@@ -174,8 +194,8 @@ func parseHotPages(data []byte) ([]uint64, error) {
 		return nil, errors.New("memory-hot: bad magic")
 	}
 	count := binary.LittleEndian.Uint64(data[8:16])
-	if count == 0 || count > hotWarmMaxPages {
-		return nil, fmt.Errorf("memory-hot: %d pages (want 1..%d)", count, hotWarmMaxPages)
+	if count == 0 || count > templateHotMaxListPages {
+		return nil, fmt.Errorf("memory-hot: %d pages (want 1..%d)", count, templateHotMaxListPages)
 	}
 	want := 16 + 8*count
 	if uint64(len(data)) < want {
@@ -205,6 +225,106 @@ func encodeHotPages(pages []uint64) []byte {
 	return b
 }
 
+// The jail and, with a shared CH user, the template dir (chownTreeForCH) belong
+// to a CH identity while the agent reads and writes them as root. So nothing
+// here follows a symlink at the file it opens, a write never lands on a file
+// that is already there, and a read is bounded.
+
+// readNoFollow reads the regular file at path, at most max bytes and never
+// through a symlink.
+func readNoFollow(path string, max int) ([]byte, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return readBounded(os.NewFile(uintptr(fd), path), max)
+}
+
+func readBounded(f *os.File, max int) ([]byte, error) {
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file (%s)", filepath.Base(f.Name()), fi.Mode().Type())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > max {
+		return nil, fmt.Errorf("%s is longer than %d bytes", filepath.Base(f.Name()), max)
+	}
+	return data, nil
+}
+
+// writeNewFile creates path, which must not exist (a symlink there fails the
+// create), and writes data. A failed write leaves no file.
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(path)
+	}
+	return werr
+}
+
+// replaceFile writes data to path in place of whatever is there, a symlink
+// included (os.Remove takes the link, not its target).
+func replaceFile(path string, data []byte) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeNewFile(path, data)
+}
+
+// openJailSnap opens the clone's snap dir with no symlink followed below the
+// jail. The jail's parent (dataRoot/vms) is root's, everything in it the CH's.
+func openJailSnap(jailDir string) (int, error) {
+	jail, err := unix.Open(jailDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, &os.PathError{Op: "open", Path: jailDir, Err: err}
+	}
+	defer unix.Close(jail)
+	fd, err := unix.Openat(jail, "snap", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, &os.PathError{Op: "openat", Path: filepath.Join(jailDir, "snap"), Err: err}
+	}
+	return fd, nil
+}
+
+// readHotRecord reads the clone's record: a regular file, at most one byte past
+// the longest valid list, with no symlink followed below the jail.
+func readHotRecord(jailDir string) ([]byte, error) {
+	snap, err := openJailSnap(jailDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(snap)
+	fd, err := unix.Openat(snap, templateHotRecordFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "openat", Path: templateHotRecordFile, Err: err}
+	}
+	return readBounded(os.NewFile(uintptr(fd), templateHotRecordFile), hotRecordMaxBytes)
+}
+
+// removeHotRecord unlinks the clone's record, with no symlink followed below the jail.
+func removeHotRecord(jailDir string) {
+	snap, err := openJailSnap(jailDir)
+	if err != nil {
+		return
+	}
+	defer unix.Close(snap)
+	_ = unix.Unlinkat(snap, templateHotRecordFile, 0)
+}
+
 // templateHotStep is what a template restore did about its wake-up list.
 type templateHotStep struct {
 	Mode  string // "replay", "record", or "" (neither; Why says why)
@@ -222,16 +342,24 @@ func (s templateHotStep) String() string {
 	return "none(" + s.Why + ")"
 }
 
-// templateHotInFlight holds the images being recorded on this host, by list path.
+// templateHotInFlight holds the recordings running on this host: by list path
+// (one per image) and by the recording clone's jail (for the kill gate).
 var templateHotInFlight = struct {
 	sync.Mutex
-	m map[string]bool
-}{m: map[string]bool{}}
+	m      map[string]bool
+	byJail map[string]*templateHotRecording
+}{m: map[string]bool{}, byJail: map[string]*templateHotRecording{}}
 
 // templateHotPrepare runs before a restore's CH spawn, with the clone's snap dir
 // built. It hands CH the image's list when there is one, or asks CH to record
 // it. It never fails the restore: every error is a restore without a list.
 func templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir string) templateHotStep {
+	// A jail can be reused (a retry of the same sandbox): CH must never find a
+	// list or a record request an earlier restore left there, whatever this
+	// restore is from.
+	for _, f := range []string{templateHotReplayFile, templateHotRecordFile} {
+		_ = os.Remove(filepath.Join(cloneSnapDir, f))
+	}
 	if !isTemplateSnapDir(snapDir) {
 		return templateHotStep{Why: "not a template"}
 	}
@@ -249,10 +377,10 @@ func templateHotPrepareTemplate(sandboxID, snapDir, cloneSnapDir, jailDir string
 		return templateHotStep{Why: "no identity"}
 	}
 	listPath := templateHotListPath(snapDir, id)
-	if data, err := os.ReadFile(listPath); err == nil {
+	if data, err := readNoFollow(listPath, hotRecordMaxBytes); err == nil {
 		pages, perr := parseHotPages(data)
 		if perr == nil {
-			if werr := os.WriteFile(filepath.Join(cloneSnapDir, templateHotReplayFile), data, 0o644); werr != nil {
+			if werr := writeNewFile(filepath.Join(cloneSnapDir, templateHotReplayFile), data); werr != nil {
 				return templateHotStep{Why: "copy failed"}
 			}
 			return templateHotStep{Mode: "replay", Pages: len(pages)}
@@ -261,101 +389,203 @@ func templateHotPrepareTemplate(sandboxID, snapDir, cloneSnapDir, jailDir string
 		// a crash. Drop it and record again.
 		log.Printf("[template-hot] %s: dropping unreadable list %s: %v", filepath.Base(snapDir), filepath.Base(listPath), perr)
 		_ = os.Remove(listPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[template-hot] %s: dropping unreadable list %s: %v", filepath.Base(snapDir), filepath.Base(listPath), err)
+		_ = os.Remove(listPath)
 	}
 	if !chHasTemplateHotRecord() {
 		return templateHotStep{Why: "ch cannot record"}
 	}
-	// Before the slot and the attempt: a cold image is skipped, not failed.
+	// The cheap refusals first: an image already recording, or one whose
+	// attempts are spent, never pays the residency sample below.
+	if why := templateHotRecordRefusal(snapDir, id, listPath); why != "" {
+		return templateHotStep{Why: why}
+	}
+	// A cold image is skipped, not failed: no slot, no attempt.
 	if r := templateHotResidency(snapDir); r >= 0 && r < templateHotWarmFrac {
 		return templateHotStep{Why: "image cold"}
 	}
 	templateHotInFlight.Lock()
 	defer templateHotInFlight.Unlock()
-	if templateHotInFlight.m[listPath] {
-		return templateHotStep{Why: "recording"}
+	if why := templateHotRecordRefusalLocked(snapDir, id, listPath); why != "" {
+		return templateHotStep{Why: why} // another restore got there during the sample
 	}
-	attempts := readAttempts(templateHotAttemptsPath(snapDir, id))
-	if attempts >= templateHotMaxAttempts {
-		return templateHotStep{Why: "attempts spent"}
-	}
-	if err := os.WriteFile(templateHotAttemptsPath(snapDir, id), []byte(strconv.Itoa(attempts+1)), 0o644); err != nil {
+	attempts, _ := readAttempts(templateHotAttemptsPath(snapDir, id))
+	if err := replaceFile(templateHotAttemptsPath(snapDir, id), []byte(strconv.Itoa(attempts+1))); err != nil {
 		return templateHotStep{Why: "attempts not writable"}
 	}
-	recordPath := filepath.Join(cloneSnapDir, templateHotRecordFile)
-	if err := os.WriteFile(recordPath, nil, 0o644); err != nil {
+	if err := writeNewFile(filepath.Join(cloneSnapDir, templateHotRecordFile), nil); err != nil {
 		return templateHotStep{Why: "record not writable"}
 	}
-	templateHotInFlight.m[listPath] = true
-	templateHotStartCollector(&templateHotRecording{
-		sandboxID: sandboxID, snapDir: snapDir, id: id,
-		recordPath: recordPath, jailDir: jailDir,
+	r := &templateHotRecording{
+		sandboxID: sandboxID, snapDir: snapDir, id: id, jailDir: jailDir,
 		deadline: time.Now().Add(templateHotRecordWait()),
-	})
+	}
+	templateHotInFlight.m[listPath] = true
+	templateHotInFlight.byJail[jailDir] = r
+	templateHotStartCollector(r)
 	return templateHotStep{Mode: "record"}
 }
 
-func readAttempts(path string) int {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || n < 0 {
-		return templateHotMaxAttempts // unreadable: never ask again for this image
-	}
-	return n
+func templateHotRecordRefusal(snapDir, id, listPath string) string {
+	templateHotInFlight.Lock()
+	defer templateHotInFlight.Unlock()
+	return templateHotRecordRefusalLocked(snapDir, id, listPath)
 }
 
-// templateHotRecording is one clone's recording of its template's list.
+func templateHotRecordRefusalLocked(snapDir, id, listPath string) string {
+	if templateHotInFlight.m[listPath] {
+		return "recording"
+	}
+	if n, _ := readAttempts(templateHotAttemptsPath(snapDir, id)); n >= templateHotMaxAttempts {
+		return "attempts spent"
+	}
+	return ""
+}
+
+// readAttempts is the image's attempt count. ok is false for a file that is not
+// a count, which reads as spent: never ask again for that image.
+func readAttempts(path string) (n int, ok bool) {
+	b, err := readNoFollow(path, 32)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, true
+	}
+	if err != nil {
+		return templateHotMaxAttempts, false
+	}
+	n, err = strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 0 {
+		return templateHotMaxAttempts, false
+	}
+	return n, true
+}
+
+// refundTemplateHotAttempt gives back an attempt a recording did not use.
+func refundTemplateHotAttempt(snapDir, id string) {
+	templateHotInFlight.Lock()
+	defer templateHotInFlight.Unlock()
+	p := templateHotAttemptsPath(snapDir, id)
+	if n, ok := readAttempts(p); ok && n > 0 {
+		_ = replaceFile(p, []byte(strconv.Itoa(n-1)))
+	}
+}
+
+// templateHotRecording is one clone's recording of its template's list. The
+// collector and the kill gate both end it; settle lets only the first one act.
 type templateHotRecording struct {
 	sandboxID, snapDir, id string
-	recordPath, jailDir    string
+	jailDir                string
 	deadline               time.Time
+
+	mu      sync.Mutex
+	settled bool
+}
+
+// settle runs end once for this recording, under its lock, and releases the
+// image and the jail. It returns false when the recording was already settled.
+func (r *templateHotRecording) settle(end func()) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.settled {
+		return false
+	}
+	r.settled = true
+	end()
+	templateHotInFlight.Lock()
+	delete(templateHotInFlight.m, templateHotListPath(r.snapDir, r.id))
+	if templateHotInFlight.byJail[r.jailDir] == r {
+		delete(templateHotInFlight.byJail, r.jailDir)
+	}
+	templateHotInFlight.Unlock()
+	return true
+}
+
+func (r *templateHotRecording) isSettled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.settled
 }
 
 // collect waits for the clone's CH to fill the record and keeps it as the
-// image's list. It gives up when the clone's jail goes (a failed or deleted
-// clone), when the record is malformed, or at the deadline; the attempt stays
-// counted.
+// image's list. It gives up when the record goes (a clone that died on its own
+// and was torn down), when the record is malformed or not a plain file, or at
+// the deadline; the attempt stays counted. A clone the agent deletes is settled
+// by the kill gate first (templateHotBeforeKill).
 func (r *templateHotRecording) collect() {
-	listPath := templateHotListPath(r.snapDir, r.id)
-	defer func() {
-		templateHotInFlight.Lock()
-		delete(templateHotInFlight.m, listPath)
-		templateHotInFlight.Unlock()
-	}()
-	tpl := filepath.Base(r.snapDir)
-	for {
+	for !r.isSettled() {
 		pages, why, done := r.poll()
 		if done {
-			if why != "" {
-				log.Printf("[template-hot] %s: no list from %s: %s", tpl, r.sandboxID, why)
-				return
-			}
-			if err := r.keep(pages); err != nil {
-				log.Printf("[template-hot] %s: list from %s not kept: %v", tpl, r.sandboxID, err)
-				return
-			}
-			log.Printf("[template-hot] %s: kept %d wake-up pages recorded by %s as %s; later restores replay them",
-				tpl, len(pages), r.sandboxID, filepath.Base(listPath))
+			r.settle(func() { r.finish(pages, why) })
 			return
 		}
 		if time.Now().After(r.deadline) {
-			log.Printf("[template-hot] %s: no list from %s: nothing recorded within %s", tpl, r.sandboxID, templateHotRecordWait())
+			r.settle(func() {
+				log.Printf("[template-hot] %s: no list from %s: nothing recorded within %s", filepath.Base(r.snapDir), r.sandboxID, templateHotRecordWait())
+			})
 			return
 		}
 		time.Sleep(templateHotPoll)
 	}
 }
 
+// finish keeps a complete list, or logs why there is none. Called settled.
+func (r *templateHotRecording) finish(pages []uint64, why string) {
+	tpl := filepath.Base(r.snapDir)
+	if why != "" {
+		log.Printf("[template-hot] %s: no list from %s: %s", tpl, r.sandboxID, why)
+		return
+	}
+	if err := r.keep(pages); err != nil {
+		log.Printf("[template-hot] %s: list from %s not kept: %v", tpl, r.sandboxID, err)
+		return
+	}
+	log.Printf("[template-hot] %s: kept %d wake-up pages recorded by %s as %s; later restores replay them",
+		tpl, len(pages), r.sandboxID, filepath.Base(templateHotListPath(r.snapDir, r.id)))
+}
+
+// templateHotBeforeKill settles the template recording in jailDir, if one is
+// running, before the kill gate pauses its guest. CH writes the record just
+// before its "prefault done" line: with the line there the record is complete
+// and is taken now, before the teardown removes the jail. Without it, the gate
+// would pause the vCPUs and CH would then finish the prefault and write a list
+// cut at the pause: the request is withdrawn first and the attempt given back,
+// since the clone, not the image, ended the recording.
+func templateHotBeforeKill(jailDir string) {
+	templateHotInFlight.Lock()
+	r := templateHotInFlight.byJail[jailDir]
+	templateHotInFlight.Unlock()
+	if r == nil {
+		return
+	}
+	if chLogHasPrefaultDone(jailDir) {
+		r.settle(func() {
+			pages, why, done := r.poll()
+			if !done {
+				why = "the session reached its prefault but left no complete record"
+			}
+			r.finish(pages, why)
+		})
+		return
+	}
+	r.settle(func() {
+		removeHotRecord(jailDir)
+		refundTemplateHotAttempt(r.snapDir, r.id)
+		log.Printf("[template-hot] %s: %s torn down before its prefault was done; its recording is withdrawn and the attempt given back",
+			filepath.Base(r.snapDir), r.sandboxID)
+	})
+}
+
 // poll looks at the record once. done with why=="" and pages: a complete list
 // from a session that reached its prefault. done with why: give up.
 func (r *templateHotRecording) poll() (pages []uint64, why string, done bool) {
-	data, err := os.ReadFile(r.recordPath)
+	data, err := readHotRecord(r.jailDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, "the clone's jail is gone", true
 	}
-	if err != nil || len(data) == 0 {
+	if err != nil {
+		return nil, err.Error(), true
+	}
+	if len(data) == 0 {
 		return nil, "", false
 	}
 	pages, err = parseHotPages(data)
@@ -390,28 +620,42 @@ func (r *templateHotRecording) keep(pages []uint64) error {
 	}
 	listPath := templateHotListPath(r.snapDir, r.id)
 	tmp := listPath + ".tmp"
-	if err := os.WriteFile(tmp, encodeHotPages(pages), 0o644); err != nil {
+	if err := replaceFile(tmp, encodeHotPages(pages)); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, listPath); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	_ = os.Remove(r.recordPath)
+	// A re-bake between the check above and the rename puts this list in the
+	// new image's dir under the old name: take it out again.
+	if after, err := templateHotIdentity(r.snapDir); err != nil || after != r.id {
+		_ = os.Remove(listPath)
+		return fmt.Errorf("template re-baked while its list was written (%s)", r.id)
+	}
+	removeHotRecord(r.jailDir)
 	removeStaleTemplateHot(r.snapDir, r.id)
 	return nil
 }
 
-// removeStaleTemplateHot removes every list, attempt count and leftover temp
-// file in snapDir that belongs to another image than id.
+// removeStaleTemplateHot removes the lists, attempt counts and temp files of
+// images older than the one in snapDir: those of another identity written
+// before its meta.json (a bake writes meta.json last). One of another identity
+// written after it belongs to a newer image, a re-bake racing this call, and
+// is left alone, as is everything of id.
 func removeStaleTemplateHot(snapDir, id string) {
+	meta, err := os.Stat(filepath.Join(snapDir, "meta.json"))
+	if err != nil {
+		return
+	}
 	matches, _ := filepath.Glob(filepath.Join(snapDir, templateHotPrefix+"*"))
 	for _, m := range matches {
-		rest := strings.TrimPrefix(filepath.Base(m), templateHotPrefix)
-		if rest == "record" || strings.HasPrefix(rest, id) {
+		if strings.HasPrefix(strings.TrimPrefix(filepath.Base(m), templateHotPrefix), id) {
 			continue
 		}
-		_ = os.Remove(m)
+		if fi, err := os.Lstat(m); err == nil && fi.ModTime().Before(meta.ModTime()) {
+			_ = os.Remove(m)
+		}
 	}
 }
 

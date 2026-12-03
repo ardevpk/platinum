@@ -159,6 +159,76 @@
       "fails_without_change": false
     },
     {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotDeleteBeforeThePrefaultWithdrawsTheRecordingAndRefunds",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotDeleteBeforeThePrefaultWithdrawsTheRecordingAndRefunds -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With templateHotBeforeKill doing nothing (53d57bf56bdb): delete 1: the record request survived the kill gate. With the refund taken out: delete 1: attempts 1 after the refund, want 0."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotDeleteAfterThePrefaultKeepsTheRecordBeforeTheJailGoes",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotDeleteAfterThePrefaultKeepsTheRecordBeforeTheJailGoes -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With templateHotBeforeKill doing nothing (53d57bf56bdb): the record was lost with the jail (the template dir held no list after the teardown)."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestKillGateSettlesATemplateRecordingBeforeItPauses",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestKillGateSettlesATemplateRecordingBeforeItPauses -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the templateHotBeforeKill call taken out of awaitUFFDPrefaultBeforeKill: the record request was still there when the gate paused the vCPUs."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotSampleOnlyWhenARecordingCouldStart",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotSampleOnlyWhenARecordingCouldStart -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the residency sample before the in-flight and attempts checks: restore during a recording: none(recording) after 2 samples, want no sample."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotRecordIsReadWithoutTrustingTheJail",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotRecordIsReadWithoutTrustingTheJail -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the record read by os.ReadFile: a list was kept from a symlinked record and from a symlinked snap dir."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotKeepLeavesANewerImagesListAlone",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotKeepLeavesANewerImagesListAlone -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the stale sweep ignoring the meta.json date: a newer image's list was deleted."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotClearsAReusedJail",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotClearsAReusedJail -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the reused-jail cleanup: memory-hot from an earlier restore is still in the reused jail."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_linux_test.go::TestTemplateHotRecordFIFOIsRefused",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotRecordFIFOIsRefused -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotFailedCopyLeavesNothing",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotFailedCopyLeavesNothing -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
       "id": "verify/giga/checks_browsers_wake_list.py::browsers.restore_wake_list",
       "kind": "giga",
       "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check browsers.restore_wake_list (targets.json: dev = https://api-dev.platinum.dev with key_file, allow light+heavy)",
@@ -196,7 +266,7 @@
       "why": "The lane runs it after ready-for-test; its result is added here when it lands."
     }
   ],
-  "rollback": "PT_TEMPLATE_HOT=0 in host.env turns record and replay off; deploy-ch prev returns the CH binary without 0012 (it is not in the REQUIRE list); or revert the PR.",
+  "rollback": "PT_TEMPLATE_HOT=0 in host.env and an agent restart turn record and replay off; deploy-ch prev returns the CH binary without 0012; or revert. After a bad CH roll: rm snapshot-templates/*/memory-hot.*.attempts lets each image record again.",
   "links": [
     "infra/ch/patches/0012-vmm-record-wake-up-pages-for-the-host.patch",
     "hosts/host-agent/cmd/host-agent/template_hot.go",
