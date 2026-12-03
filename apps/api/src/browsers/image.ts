@@ -376,7 +376,7 @@ const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
  * whole session with no fingerprint (HeadlessChrome in the UA, UTC, SwiftShader; e2e 2026-12-03,
  * three testers, 4/34, 3/28, 6/35). A create of this API sends START=2 and SUM, the sha256 of its
  * PT_BROWSER_ lines but SUM, sorted bytewise (service.ts withEnvSum): the hold reads the file into
- * one snapshot until that snapshot's sum matches, for at most 3 s, and exports from it. START=1
+ * one snapshot until that snapshot's sum matches, for at most about 3 s by the clock, and exports from it. START=1
  * (an older API) is taken as before.
  */
 export const ENV_COMPLETE_WAIT = `pt_env_ok() {
@@ -384,9 +384,9 @@ export const ENV_COMPLETE_WAIT = `pt_env_ok() {
     w=$(printf '%s\\n' "$1" | sed -n 's/^${SUM_ENV}=//p' | tail -1)
     [ -n "$w" ] && [ "$(printf '%s\\n' "$1" | grep '^PT_BROWSER_' | grep -v '^${SUM_ENV}=' | LC_ALL=C sort | sha256sum | cut -c1-64)" = "$w" ]
   }
-  pt_env=$(cat ${PT_ENV_FILE} 2>/dev/null); i=0
-  until pt_env_ok "$pt_env" || [ $i -ge 150 ]; do sleep 0.02; i=$((i + 1)); pt_env=$(cat ${PT_ENV_FILE} 2>/dev/null); done
-  [ $i -ge 150 ] && echo "[pt-browser] WARNING: the create's env never read whole; starting with what it has"`;
+  pt_env=$(cat ${PT_ENV_FILE} 2>/dev/null); pt_end=$(($(date +%s) + 3))
+  until pt_env_ok "$pt_env" || [ "$(date +%s)" -ge "$pt_end" ]; do sleep 0.02; pt_env=$(cat ${PT_ENV_FILE} 2>/dev/null); done
+  pt_env_ok "$pt_env" || echo "[pt-browser] WARNING: the create's env never read whole; starting with what it has"`;
 
 const CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
   mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}

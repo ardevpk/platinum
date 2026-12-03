@@ -7025,7 +7025,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // 2026-12-03). A guest agent without replace_file gets the plain write, as before.
       const envBytes = new TextEncoder().encode(lines);
       await writeFileStream(sbxId, '/etc/pt-env', new Blob([envBytes]).stream(), envBytes.byteLength, 0o644, 120000, undefined, {}, { atomic: true })
-        .catch(() => writeFile(sbxId, '/etc/pt-env', envBytes, 0o644))
+        .catch((e) => {
+          // Only an agent without replace_file gets the plain write; any other failure is reported, not redone.
+          if (!isUnknownOpError({ ok: false, error: e?.message ?? String(e) })) throw e;   // as PUT /files does
+          return writeFile(sbxId, '/etc/pt-env', envBytes, 0o644);
+        })
         .catch((e) => console.warn('[restore /etc/pt-env write]', sbxId, e?.message ?? e));
       fireForget('pt-apply-env-restore',
         execInvm(sbxId, ['/sbin/pt-apply-env'], 5000)
