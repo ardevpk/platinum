@@ -521,7 +521,7 @@ In both modes the agent's `Network`, `Fetch`, `Audits` and `DOMStorage` events l
 
 Each refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
 
-Live links are not held. The handoff's own link acts during the handoff, and so does every other `control` link, including the dashboard's viewer. A `view` link never acts. An agent that drives through a `control` link of its own is not held either, so give an agent the CDP URL, never a control link.
+Live links are not held. The handoff's own link acts during the handoff, and so does every other `control` link, including the dashboard's viewer. The exception is a handoff's first 2.5 seconds. Each control-plane process learns of a new handoff within two seconds, and an agent connected through one that has not yet is not held. So a `control` link's input waits until all of them have, then goes on in order. Watching is not held. A `view` link never acts. An agent that drives through a `control` link of its own is not held either, so give an agent the CDP URL, never a control link.
 
 The lock holds connections that reach the browser through the control plane. A host's edge serves its port 80 to anyone unless its peer gate is enforced, and a CDP URL's token sent straight to the host's address would skip the lock. On a self-hosted installation, [gate each host's edge proxy](self-hosting/hardening.md#gate-each-hosts-edge-proxy) (`EDGE_PEER_GATE=enforce`).
 

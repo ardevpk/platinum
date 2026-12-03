@@ -36,8 +36,13 @@
 // token for the CDP port sent straight to the host would skip this module.
 //
 // Every process learns of a handoff from region_state: the one that starts or ends it at once,
-// every other one within a second (POLL_MS), from a poll that runs only while this process holds
-// a CDP connection. A connection opened while the poll is stale waits for one read first.
+// every other one from a poll that runs every POLL_MS while this process holds a CDP connection
+// (and once at once when it starts), so within two polls. A connection opened while the poll is
+// stale waits for one read first. Until a process has read a handoff, an agent's connection there
+// is not held, so a control link's input waits (holdInput) until the record's input_at
+// (HANDOFF_SETTLE_MS, two polls and a margin, after it was written): no input of the person's
+// reaches the browser before every process holds the agent. The rest of the link (watching,
+// attaching, the screencast) is not held. A process whose poll fails keeps what it knew.
 // Revoked links are closed by the same poll on every process (at once on the one that revoked).
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
@@ -48,14 +53,15 @@ import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxP
 import { BROWSER_PORT } from './image';
 import { browsers } from './schema';
 import {
-  activeHandoffs, endHandoff, expireHandoff, handoffKey, isLiveToken, onHandoffChange, readLiveToken, revocationKey,
-  type HandoffRecord, type HandoffResult, type LiveClaims,
+  activeHandoffs, endHandoff, expireHandoff, HANDOFF_POLL_MS, handoffInputAt, handoffKey, isLiveToken, onHandoffChange,
+  readLiveToken, revocationKey, type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
-  filter, gateCommand, judgeEvent, parseMessage, POLICIES, screencastFrame, stripAnswer, type FilterState, type LiveMode,
+  CONTROL_METHODS, filter, gateCommand, judgeEvent, parseMessage, POLICIES, screencastFrame, stripAnswer, VIEW_METHODS,
+  type FilterState, type LiveMode,
 } from './liveScope';
 
-const POLL_MS = 1000;
+const POLL_MS = HANDOFF_POLL_MS;
 /** How long a live link waits for its own target discovery before it closes. */
 let discoveryStartMs = 10_000;
 /** A poll older than this is not trusted for a new connection: it reads again first. */
@@ -77,6 +83,10 @@ type LiveState = {
   /** The id of the relay's own Target.setDiscoverTargets, and its deadline. */
   discoverId?: number;
   discoverTimer?: ReturnType<typeof setTimeout>;
+  /** A control link's input sent before the handoff's input_at, in order (holdInput), and the
+   *  timer that sends it on. */
+  input: string[];
+  inputTimer?: ReturnType<typeof setTimeout>;
 };
 /** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
  *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
@@ -97,8 +107,10 @@ let timer: ReturnType<typeof setInterval> | null = null;
 
 const send = (ws: Ws, m: object) => { try { ws.send(JSON.stringify(m)); } catch { /* closed */ } };
 const closeWs = (ws: Ws, code: number, reason: string) => { sockets.delete(ws); try { ws.close(code, reason); } catch { /* closed */ } };
-const handoffInfo = (r: HandoffRecord | undefined) =>
-  r ? { id: r.id, block: r.block, instructions: r.instructions, started_at: r.started_at, expires_at: r.expires_at } : null;
+const handoffInfo = (r: HandoffRecord | undefined) => r ? {
+  id: r.id, block: r.block, instructions: r.instructions, started_at: r.started_at, expires_at: r.expires_at,
+  input_at: new Date(handoffInputAt(r)).toISOString(),
+} : null;
 
 function started(r: HandoffRecord) {
   const had = gates.get(r.sandbox_id)?.id === r.id;
@@ -169,6 +181,9 @@ function pollOnce(): Promise<void> {
 function track(ws: Ws) {
   sockets.add(ws);
   if (timer) return;
+  // What this process knows may be up to FRESH_MS old and the next poll is POLL_MS away: one now,
+  // unless the last is younger than a poll, so a handoff is read within two polls of its write.
+  if (Date.now() - lastPoll >= POLL_MS) void pollOnce();
   timer = setInterval(() => {
     for (const s of sockets) if (s.readyState >= 2) sockets.delete(s);
     if (!sockets.size) { clearInterval(timer!); timer = null; return; }
@@ -236,7 +251,7 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
   if (link) {
     const sessions = new Map();
-    const live: LiveState = { link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false };
+    const live: LiveState = { link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false, input: [] };
     const own: Own = { next: -1, pending: new Set(), remap: new Map() };
     d.cdp = { live, own };
     d.wrapClient = (ws) => {
@@ -319,10 +334,12 @@ function activeGate(sbxId: string): HandoffRecord | undefined {
 function agentClient(ws: Ws, own: Own) {
   return {
     data: ws.data,
-    send: (m: string | Uint8Array) => {
-      if (typeof m !== 'string') return ws.send(m);
+    send: (msg: string | Uint8Array) => {
       const gate = activeGate(ws.data.sbxId);
-      if (!gate && !own.pending.size && !own.remap.size) return ws.send(m);
+      if (!gate && !own.pending.size && !own.remap.size) return ws.send(msg);
+      // Chromium sends text. A binary message is judged as the text it carries, as a live link's
+      // are (cdpMessage): passed on as it came, it would skip the gate.
+      const m = typeof msg === 'string' ? msg : text(msg);
       const o = parseMessage(m);
       if (ownAnswer(own, o) !== null) return 1;
       const back = remappedAnswer(own, o);
@@ -422,10 +439,8 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
     // The page's own calls never reach Chromium: they need no discovery first.
     if (platinumMethod(ws, tag.live, m)) return true;
     if (!tag.live.ready) { tag.live.held.push(t); return true; }
-    if (clientDiscovery(ws, tag.live, m)) return true;
-    const v = filter.command(t, tag.live.sessions, tag.live.st, POLICIES[tag.live.link.m as LiveMode]);
-    if (v.forward !== undefined) forwardSandboxProxyMessage(ws, v.forward);
-    else try { ws.send(v.reply!); } catch { /* closed */ }
+    if (holdInput(ws, tag.live, t, m)) return true;
+    liveCommand(ws, tag.live, t, m);
     return true;
   }
   const gate = activeGate(ws.data.sbxId);
@@ -434,6 +449,66 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   if ('reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
   else forwardSandboxProxyMessage(ws, gate.block === 'all' ? remapped(tag.own, v.forward) : v.forward);
   return true;
+}
+
+/** A live link's command (parsed as `m`), judged by its scope: forwarded, or answered here. */
+function liveCommand(ws: Ws, live: LiveState, t: string, m: any) {
+  if (clientDiscovery(ws, live, m)) return;
+  const v = filter.command(t, live.sessions, live.st, POLICIES[live.link.m as LiveMode]);
+  if (v.forward !== undefined) forwardSandboxProxyMessage(ws, v.forward);
+  else try { ws.send(v.reply!); } catch { /* closed */ }
+}
+
+/** What a control link sends that a view link cannot: the person's hands (input, a tab to the
+ *  front, a reload, a dialog's answer) and the history read. Derived, so a method added to the
+ *  control scope is held too. */
+const HANDS = new Set(CONTROL_METHODS.filter((x) => !VIEW_METHODS.includes(x)));
+/** Held input past this many messages is refused (a client sending without reading). */
+const INPUT_HELD_MAX = 1024;
+
+/**
+ * A handoff's first HANDOFF_SETTLE_MS: a control link's input waits here until the record's
+ * input_at, when every control-plane process has read the handoff and holds the agent's
+ * connections; before it, an agent connected through another process could still see what the
+ * person types, as frames, console messages and Network events. It then goes on in the order it
+ * came, each judged by the scope as it goes. Once one is held, the input after it waits behind it.
+ * True when `m` was held (or refused: too much held).
+ */
+function holdInput(ws: Ws, live: LiveState, t: string, m: any): boolean {
+  if (live.link.m !== 'control' || typeof m?.method !== 'string' || !HANDS.has(m.method)) return false;
+  if (!live.input.length) {
+    const gate = activeGate(live.link.s);
+    if (!gate || Date.now() >= handoffInputAt(gate)) return false;
+  }
+  if (live.input.length >= INPUT_HELD_MAX) {
+    const gate = activeGate(live.link.s);
+    const until = gate ? ` until ${new Date(handoffInputAt(gate)).toISOString()}` : '';
+    send(ws, {
+      id: Number.isSafeInteger(m.id) ? m.id : 0,
+      error: { code: -32000, message: `${m.method} is refused: a handoff is taking control of this browser, input waits${until}, and too much is waiting; send it again then` },
+      ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
+    });
+    return true;
+  }
+  live.input.push(t);
+  armInput(ws, live);
+  return true;
+}
+
+function armInput(ws: Ws, live: LiveState) {
+  if (live.inputTimer) return;
+  const gate = activeGate(live.link.s);
+  live.inputTimer = setTimeout(() => { live.inputTimer = undefined; releaseInput(ws, live); }, gate ? Math.max(0, handoffInputAt(gate) - Date.now()) : 0);
+  live.inputTimer.unref?.();
+}
+
+/** At input_at: the held input goes on, in order. A connection gone takes it with it; a handoff
+ *  started meanwhile, with a later input_at, holds it on. */
+function releaseInput(ws: Ws, live: LiveState) {
+  if (ws.readyState >= 2) { live.input.length = 0; return; }
+  const gate = activeGate(live.link.s);
+  if (gate && Date.now() < handoffInputAt(gate)) { armInput(ws, live); return; }
+  for (const t of live.input.splice(0)) liveCommand(ws, live, t, parseMessage(t));
 }
 
 /**

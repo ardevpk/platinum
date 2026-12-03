@@ -20,7 +20,9 @@
 // URL (the agent's) lose what would race the person (liveScope.ts handoffRefuses). Its state is
 // one region_state row per browser sandbox, `browser.handoff.<sandbox id>`, which every
 // control-plane process reads (liveRelay.ts polls it each second while it holds a CDP connection
-// to some browser).
+// to some browser). Only the process that starts a handoff knows of it at once, so the person's
+// input waits for the others: a control link's input sent before the record's `input_at`
+// (HANDOFF_SETTLE_MS after the start) goes on at that time, when every process holds the agent.
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ulid } from 'ulid';
@@ -45,6 +47,13 @@ export const HANDOFF_TIMEOUT_MIN_S = 30;
 export const HANDOFF_TIMEOUT_MAX_S = 3600;
 export const HANDOFF_INSTRUCTIONS_MAX = 2000;
 export const HANDOFF_NOTE_MAX = 500;
+/** How often a control-plane process reads the active handoffs while it holds a CDP connection
+ *  (liveRelay.ts). */
+export const HANDOFF_POLL_MS = 1000;
+/** From a handoff's start to when its control links take input: two polls and a margin, by when
+ *  every control-plane process has read it and holds the agent's connections (liveRelay.ts). The
+ *  margin is the poll's own time: sized for a database that answers it in well under 500 ms. */
+export const HANDOFF_SETTLE_MS = 2 * HANDOFF_POLL_MS + 500;
 
 // ── the token ───────────────────────────────────────────────────────────────
 
@@ -149,6 +158,8 @@ export type HandoffStatus = 'active' | 'done' | 'failed' | 'timeout';
 export type HandoffRecord = {
   id: string; browser_id: string; org_id: string; sandbox_id: string; status: HandoffStatus; block: HandoffBlock;
   instructions: string | null; link_id: string; started_at: string; expires_at: string; ended_at: string | null; note: string | null;
+  /** When control links take input: HANDOFF_SETTLE_MS after the record was written. */
+  input_at?: string;
 };
 /** What a read shows: no link id, no org. */
 export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id'>;
@@ -158,7 +169,15 @@ export const handoffView = (r: HandoffRecord): HandoffView => ({
 });
 
 export const handoffKey = (sandboxId: string) => `browser.handoff.${sandboxId}`;
+
 export const HANDOFF_KEY_PREFIX = 'browser.handoff.';
+
+/** When a handoff's control links take input (epoch ms): its input_at, or, for a record written
+ *  before there was one, HANDOFF_SETTLE_MS after its start. */
+export function handoffInputAt(r: HandoffRecord): number {
+  const at = Date.parse(r.input_at ?? '');
+  return Number.isFinite(at) ? at : Date.parse(r.started_at) + HANDOFF_SETTLE_MS;
+}
 
 /** Told of every handoff start and end, and every revoke, this process makes (liveRelay.ts). */
 let onStarted: ((r: HandoffRecord) => void) | undefined;
@@ -224,6 +243,8 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     id: hid, browser_id: row.id, org_id: row.orgId, sandbox_id: sid, status: 'active', block: input.block,
     instructions: input.instructions?.trim() || null, link_id: link.id,
     started_at: started.toISOString(), expires_at: new Date(expiresAt * 1000).toISOString(), ended_at: null, note: null,
+    // From the write, not the start: the link above may have taken a while.
+    input_at: new Date(Date.now() + HANDOFF_SETTLE_MS).toISOString(),
   };
   const won = rowsOf(await db.execute(sql`
     INSERT INTO region_state (key, value, updated_by, updated_at)

@@ -4,7 +4,7 @@
 
 import { beforeEach, expect, test } from 'bun:test';
 import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
-import type { HandoffRecord, LiveClaims } from './live';
+import { HANDOFF_SETTLE_MS, type HandoffRecord, type LiveClaims } from './live';
 
 type Sent = { toGuest: string[]; toClient: string[]; closed?: [number, string] };
 function socket(port = 3000, sbx = 'sbx_A') {
@@ -30,6 +30,8 @@ const handoff = (over: Partial<HandoffRecord> = {}): HandoffRecord => ({
   expires_at: new Date(Date.now() + 600_000).toISOString(), ended_at: null, note: null, ...over,
 });
 const msg = (m: object) => JSON.stringify(m);
+/** A handoff every control-plane process has read by now: its control links take input. */
+const settled = (over: Partial<HandoffRecord> = {}) => handoff({ input_at: new Date(Date.now() - 1).toISOString(), ...over });
 /** A live link's client once the relay's own target discovery is answered, as Chromium answers it. */
 function openLive(ws: any, s: Sent) {
   const client = ws.data.wrapClient(ws);
@@ -92,7 +94,7 @@ test('an agent on the CDP port: untouched without a handoff; while one is active
 test('a live link is never held by the handoff: it is the person', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link({ m: 'control', h: 'hnd_A' }));
-  _test.gates.set('sbx_A', handoff());
+  _test.gates.set('sbx_A', settled());
   openLive(ws, s).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
   cdpMessage(ws, msg({ id: 1, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
   expect(s.toGuest.length).toBe(1);
@@ -193,7 +195,7 @@ test('an agent\'s events while a handoff is active: Network and Fetch lose bodie
 test('a control link with no handoff binding (the dashboard\'s viewer) is not held either: only the agent\'s CDP URL is', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link({ m: 'control', k: 'lvl_dash' }));
-  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  _test.gates.set('sbx_A', settled({ block: 'all' }));
   openLive(ws, s).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
   cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'operator' }, sessionId: 'S' }));
   expect(s.toGuest.map((m) => JSON.parse(m).method)).toEqual(['Input.insertText']);
@@ -422,4 +424,112 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   _test.gates.delete('sbx_A');
   client.send(msg({ id: late, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 8, sessionId: 'S', result: {} });
+});
+
+// ── a handoff's first seconds: every other process reads it on its next poll ─────────────────
+
+const attached = (client: any, url = 'https://a.example/') =>
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url } } }));
+const guestMethods = (s: Sent) => s.toGuest.map((m) => [JSON.parse(m).id, JSON.parse(m).method]);
+
+test('a control link\'s input waits for the handoff\'s input_at, then goes on in order; watching is not held', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control', h: 'hnd_A' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 150).toISOString() }));
+  attached(openLive(ws, s));
+  cdpMessage(ws, msg({ id: 1, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 2, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 3, method: 'Input.insertText', params: { text: 'bc' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 4, method: 'Page.bringToFront', params: {}, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[2, 'Page.captureScreenshot']]);
+  expect(s.toClient.filter((m) => JSON.parse(m).id)).toEqual([]);
+  await Bun.sleep(200);
+  expect(guestMethods(s)).toEqual([[2, 'Page.captureScreenshot'], [1, 'Input.dispatchKeyEvent'], [3, 'Input.insertText'], [4, 'Page.bringToFront']]);
+  // Past input_at, input goes straight on.
+  cdpMessage(ws, msg({ id: 5, method: 'Input.insertText', params: { text: 'd' }, sessionId: 'S' }));
+  expect(guestMethods(s).at(-1)).toEqual([5, 'Input.insertText']);
+});
+
+test('held input is judged as it goes: a tab that moved to chrome://newtab meanwhile refuses it', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 100).toISOString() }));
+  const client = openLive(ws, s);
+  attached(client);
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'a' }, sessionId: 'S' }));
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: 'chrome://newtab/' } } }));
+  await Bun.sleep(150);
+  expect(s.toGuest).toEqual([]);
+  expect(JSON.parse(s.toClient.at(-1)!)).toMatchObject({ id: 1, error: { message: expect.stringContaining('which is not a web page') } });
+});
+
+test('a record without input_at holds input until HANDOFF_SETTLE_MS after its start; no handoff, or a view link, holds nothing', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  attached(openLive(ws, s));
+  // No handoff: straight on.
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'a' }, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText']]);
+  // Started HANDOFF_SETTLE_MS - 100 ms ago: held for about 100 ms more.
+  _test.gates.set('sbx_A', handoff({ started_at: new Date(Date.now() - HANDOFF_SETTLE_MS + 100).toISOString() }));
+  cdpMessage(ws, msg({ id: 2, method: 'Input.insertText', params: { text: 'b' }, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText']]);
+  await Bun.sleep(150);
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText'], [2, 'Input.insertText']]);
+  // A view link's input is refused at once, never held.
+  const v = socket();
+  await tagCdpSocket(v.ws.data, link());
+  attached(openLive(v.ws, v.s));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 60_000).toISOString() }));
+  cdpMessage(v.ws, msg({ id: 3, method: 'Input.insertText', params: { text: 'c' }, sessionId: 'S' }));
+  expect(JSON.parse(v.s.toClient.at(-1)!).error.message).toContain('this live link is view only');
+});
+
+test('held input dies with its connection; too much held is refused with when input opens', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  const at = new Date(Date.now() + 100).toISOString();
+  _test.gates.set('sbx_A', handoff({ input_at: at }));
+  attached(openLive(ws, s));
+  for (let i = 1; i <= 1025; i++) cdpMessage(ws, msg({ id: i, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: i, y: 1 }, sessionId: 'S' }));
+  const refused = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.error);
+  expect(refused.map((m) => m.id)).toEqual([1025]);
+  expect(refused[0].error.message).toContain(`a handoff is taking control of this browser, input waits until ${at}`);
+  ws.close(1000, 'gone');
+  await Bun.sleep(150);
+  expect(s.toGuest).toEqual([]);
+});
+
+test('the page learns when its input opens: Platinum.getLiveInfo and handoffStarted carry input_at', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control', h: 'hnd_A' }));
+  openLive(ws, s);
+  const started = new Date(Date.now() - 1000).toISOString();
+  _test.started(handoff({ started_at: started }));
+  const pushed = JSON.parse(s.toClient.at(-1)!);
+  expect(pushed.method).toBe('Platinum.handoffStarted');
+  expect(pushed.params.input_at).toBe(new Date(Date.parse(started) + HANDOFF_SETTLE_MS).toISOString());
+  const at = new Date(Date.now() + 2000).toISOString();
+  _test.gates.set('sbx_A', handoff({ input_at: at }));
+  cdpMessage(ws, msg({ id: 7, method: 'Platinum.getLiveInfo' }));
+  expect(JSON.parse(s.toClient.at(-1)!).result.handoff.input_at).toBe(at);
+});
+
+test('block "all": a binary message to the agent is judged as the text it carries, never passed on unread', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const bin = (m: object) => new TextEncoder().encode(msg(m));
+  // No handoff: as it came.
+  const before = bin({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'AAAA', metadata: {}, sessionId: 1 } });
+  client.send(before);
+  expect(s.toClient.at(-1)).toBe(before as any);
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  const n = s.toClient.length;
+  expect(client.send(bin({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'AAAA', metadata: {}, sessionId: 2 } }))).toBe(1);
+  expect(JSON.parse(s.toGuest.at(-1)!)).toMatchObject({ method: 'Page.screencastFrameAck', params: { sessionId: 2 } });
+  expect(client.send(bin({ method: 'Runtime.consoleAPICalled', sessionId: 'S', params: { args: [{ value: 'typed: 482913' }] } }))).toBe(1);
+  expect(client.send(new Uint8Array([0xff, 0x00, 0x01]))).toBe(1);
+  expect(s.toClient.length).toBe(n);
 });
