@@ -95,6 +95,12 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   const { targetId } = await c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
   const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
   await c.send('Runtime.enable', {}, sessionId);
+  // The target opens on about:blank and then commits the site: probe the site's own document,
+  // not the blank one its commit destroys ("Execution context was destroyed").
+  for (let i = 0, host = null; i < 100 && host !== `127.0.0.1:${site.port}`; i++) {
+    await Bun.sleep(100);
+    host = (await c.send('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.host', returnByValue: true }, sessionId)).result?.value;
+  }
   const res = await c.send('Runtime.evaluate', { expression: PROBE, awaitPromise: true, returnByValue: true }, sessionId);
   expect(res.exceptionDetails).toBeUndefined();
   const r = res.result.value;
@@ -137,13 +143,13 @@ const NESTED = `const n=new Worker(URL.createObjectURL(new Blob([${JSON.stringif
 const PLATFORM_PROBE = `(async () => {
   ${PLATFORM_OF}
   const src = (reply) => URL.createObjectURL(new Blob([${JSON.stringify(PLATFORM_OF)} + reply], { type: 'text/javascript' }));
-  // Each answer within 20 s, else the step that did not answer is what the test reads.
-  const within = (step, f) => new Promise((res) => { setTimeout(() => res('no answer: ' + step), 20000); f(res); });
+  // Each answer within 8 s, else the step that did not answer is what the test reads.
+  const within = (step, f) => new Promise((res) => { setTimeout(() => res('no answer: ' + step), 8000); f(res); });
   const dedicated = await within('dedicated', (res) => { const w = new Worker(src('postMessage(ptPlatform())')); w.onmessage = (e) => res(e.data); });
   const nested = await within('nested', (res) => { const w = new Worker(src(${JSON.stringify(NESTED)})); w.onmessage = (e) => res(e.data); });
   const shared = await within('shared', (res) => { const w = new SharedWorker(src('onconnect=(e)=>e.ports[0].postMessage(ptPlatform())')); w.port.onmessage = (e) => res(e.data); });
-  const reg = await navigator.serviceWorker.register('/sw.js');
-  const service = await within('service', (res) => { navigator.serviceWorker.onmessage = (e) => res(e.data); (reg.installing || reg.waiting || reg.active).postMessage(0); });
+  const service = await within('service', (res) => navigator.serviceWorker.register('/sw.js').then((reg) => {
+    navigator.serviceWorker.onmessage = (e) => res(e.data); (reg.installing || reg.waiting || reg.active).postMessage(0); }, (e) => res('register: ' + e)));
   // A sandboxed srcdoc frame whose inline script reads at once.
   const framed = await within('framed', (res) => {
     const f = document.createElement('iframe');
@@ -189,24 +195,31 @@ test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-sit
     ? new Response(PLATFORM_OF + 'onmessage=(e)=>e.source.postMessage(ptPlatform())', { headers: { 'content-type': 'text/javascript' } })
     : new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
   procs.push({ kill: () => site.stop(true) });
-  const { targetId } = await c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
-  const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
-  await c.send('Runtime.enable', {}, sessionId);
-  const evaluate = async (expression: string) => {
-    const res = await c.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+  // Every CDP answer within 15 s, else the test fails naming the step that got none.
+  const step = <T>(name: string, p: Promise<T>) => Promise.race([p, Bun.sleep(15_000).then(() => { throw new Error(`no CDP answer: ${name}`); })]);
+  const { targetId } = await step('createTarget', c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` }));
+  const { sessionId } = await step('attachToTarget', c.send('Target.attachToTarget', { targetId, flatten: true }));
+  await step('Runtime.enable', c.send('Runtime.enable', {}, sessionId));
+  const evaluate = async (name: string, expression: string) => {
+    const res = await step(name, c.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId));
     expect(res.exceptionDetails).toBeUndefined();
     return res.result.value;
   };
-  const first = await evaluate('navigator.platform');
+  // The site's own document first (the target opens on about:blank).
+  for (let i = 0, host = null; i < 100 && host !== `127.0.0.1:${site.port}`; i++) {
+    await Bun.sleep(100);
+    host = (await step('first load', c.send('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.host', returnByValue: true }, sessionId))).result?.value;
+  }
+  const first = await evaluate('first page', 'navigator.platform');
   // 127.0.0.1 and localhost are two sites: the page goes on in a renderer of its own, which
   // Emulation.setUserAgentOverride's platform does not reach.
-  await c.send('Page.navigate', { url: `http://localhost:${site.port}/` }, sessionId);
+  await step('navigate', c.send('Page.navigate', { url: `http://localhost:${site.port}/` }, sessionId));
   let host = null;
   for (let i = 0; i < 100 && host !== 'localhost'; i++) {
     await Bun.sleep(100);
-    host = (await c.send('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.hostname', returnByValue: true }, sessionId)).result?.value;
+    host = (await step('load', c.send('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.hostname', returnByValue: true }, sessionId))).result?.value;
   }
-  const r = await evaluate(PLATFORM_PROBE);
+  const r = await evaluate('probe', PLATFORM_PROBE);
   c.close();
 
   expect(first).toBe('Win32');
