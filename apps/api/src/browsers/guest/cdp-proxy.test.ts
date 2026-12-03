@@ -6,10 +6,11 @@
 // DOM.describeNode, DOM.resolveNode) as Chromium does.
 
 import { afterAll, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import type { Server, ServerWebSocket } from 'bun';
 
 type Msg = { id?: number; method?: string; params?: any; sessionId?: string; result?: any; error?: any };
@@ -119,7 +120,8 @@ const FILE_PORT = PORT + 2;
 const markerDir = mkdtempSync(join(tmpdir(), 'pt-console-events-'));
 const MARKER = join(markerDir, 'console-events');
 const fileProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: MARKER },
+  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: MARKER,
+    PT_PROXY_MAX_MESSAGE_DOWN: String(1024 * 1024) },
   stdout: 'ignore', stderr: 'inherit',
 });
 afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
@@ -135,13 +137,14 @@ async function client(port = PORT) {
   }
   const got: Msg[] = [];
   const pend = new Map<number, (m: Msg) => void>();
-  let id = 0;
+  let id = 0, closed = 0;
   w!.onmessage = (e) => { const m = JSON.parse(String(e.data)); got.push(m); if (m.id !== undefined) pend.get(m.id)?.(m); };
+  w!.onclose = (e) => { closed = e.code; };
   const send = (method: string, params: object = {}, sessionId?: string) => new Promise<Msg>((r) => {
     const i = ++id; pend.set(i, r); w!.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
   const created = () => got.filter((m) => m.method === 'Runtime.executionContextCreated').map((m) => m.params.context);
-  return { got, send, created, raw: (o: Msg) => w!.send(JSON.stringify(o)), close: () => w!.close() };
+  return { got, send, created, raw: (o: Msg) => w!.send(JSON.stringify(o)), closed: () => closed, close: () => w!.close() };
 }
 const settle = () => Bun.sleep(150);
 const until = async (f: () => boolean, ms = 1500) => { for (const end = Date.now() + ms; !f() && Date.now() < end;) await Bun.sleep(10); return f(); };
@@ -367,6 +370,53 @@ test("the proxy's own answers are matched by session and id: a client's id in th
   await enabled;
   expect(c.created().filter((x) => x.auxData?.isDefault)).toHaveLength(3);
   c.close();
+});
+
+// The stand-in itself (cdp-proxy.cjs stubFor), run from the proxy's own source in a fresh realm,
+// with a binding put in its place as the proxy does: what the page sees and what the client gets.
+test("the stand-in: its calls are made once; a reference the page kept forwards later calls to the binding; pagehide makes kept ones", () => {
+  const src = readFileSync(join(import.meta.dir, 'cdp-proxy.cjs'), 'utf8');
+  const stubFor = runInNewContext(`(${/const stubFor = (\(name, secret\) => `[\s\S]*?`);/.exec(src)![1]})`) as (n: string, k: string) => string;
+  const page = () => {
+    const listeners: Record<string, () => void> = {}, delivered: string[] = [];
+    const g: any = runInNewContext('this');
+    g.addEventListener = (type: string, f: () => void) => { listeners[type] = f; };
+    runInNewContext(stubFor('report', 'secret'), g);
+    const bind = () => { g.report = (p: string) => { delivered.push(p); }; };
+    return { g, listeners, delivered, bind };
+  };
+  // Playwright before 1.53 keeps the function it finds at the document's start: the stand-in.
+  const a = page();
+  const held = a.g.report;
+  held('early');
+  a.bind();
+  for (const p of held('secret')) a.g.report(p);           // the proxy's FLUSH
+  held('after load');
+  expect(a.delivered).toEqual(['early', 'after load']);
+  // Not one string: the binding's own TypeError, nothing kept.
+  expect(() => held(1)).toThrow('Invalid arguments: should be exactly one string.');
+  expect(() => held('a', 'b')).toThrow('Invalid arguments: should be exactly one string.');
+  // The page leaves with the binding in place but before the flush: the kept calls are made then.
+  const b = page();
+  b.g.report('before leaving');
+  b.bind();
+  b.listeners.pagehide();
+  expect(b.delivered).toEqual(['before leaving']);
+  // Before the binding is in place, a later call is kept, not lost or forwarded to itself.
+  const c = page();
+  c.g.report('one'); c.g.report('two');
+  c.listeners.pagehide();
+  expect(c.g.report('secret')).toEqual(['one', 'two']);
+});
+
+test('a message from Chromium over the cap toward clients (the edge\'s 128 MiB; 1 MiB here) closes the connection with 1009; one under it passes', async () => {
+  const c = await client(FILE_PORT);
+  const params = { data: 'y'.repeat(512 * 1024) };
+  toClient({ method: 'Page.screencastFrame', params });
+  expect(await until(() => c.got.some((m) => m.method === 'Page.screencastFrame'))).toBe(true);
+  toClient({ method: 'Page.screencastFrame', params: { data: 'z'.repeat(2 * 1024 * 1024) } });
+  expect(await until(() => c.closed() !== 0, 3000)).toBe(true);
+  expect(c.closed()).toBe(1009);
 });
 
 test('a client message over 256 MiB closes the connection with 1009', async () => {

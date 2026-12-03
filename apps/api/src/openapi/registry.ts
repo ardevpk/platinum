@@ -1631,7 +1631,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'serialize every console call for the client, and pages time that (sites show "developer tools open" or "CDP detected"); the browser answers '
           + 'that for them instead. What differs for the client: it gets none of the page\'s console calls or uncaught errors (page.on("pageerror") never '
           + 'fires; page.on("console") hears only Chrome\'s own log entries, such as a failed resource load); an exposed function is a JavaScript stand-in for '
-          + 'the first moments of each new document, whose calls reach the client once the real one replaces it; execution contexts have no uniqueId. '
+          + 'the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. '
           + 'true: clients get the page\'s console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when '
           + 'it cannot be turned on. Fixed at create; kept across pause and resume.',
       },

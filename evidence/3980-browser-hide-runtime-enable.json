@@ -111,12 +111,20 @@
    "without_change": "against the original cdp-proxy.cjs 6 of the 8 hiding cases fail: Runtime.enable reached the scripted Chromium and no executionContextCreated was told"
   },
   {
-   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts: setContent message, binding stand-ins, session-matched answers, the 1009 cap, console_events from the create-written file",
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts: setContent message, binding stand-ins (a kept reference forwards, pagehide), answers by session, 1009 both ways, console_events file",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts (14 pass)",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts (16 pass)",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "against the proxy at 49f0429d3 all 5 fail: no console message for setContent, no stand-in script, the client's id 2000000001 answer taken (none in 1.5 s), no 1009 for a 300 MiB frame, Runtime.enable hidden with the marker file present"
+  },
+  {
+   "id": "Playwright 1.49.1 (keeps the function it finds at a document's start): exposeFunction called after load, twice, and in the next document",
+   "kind": "e2e",
+   "command": "node t.mjs (scratch harness, playwright-core 1.49.1) through this branch's proxy against local Chromium 159: ack after load 1, ack after load 2, ack next",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "through the proxy at 5b47c5dfa all three calls got no answer within 4 s (the stand-in kept them after its one flush)"
   },
   {
    "id": "apps/api/src/browsers/guest/cdp-proxy.e2e.test.ts: Playwright setContent, a frame's setContent, an exposed function called while parsing, console cost (real Chromium 159)",

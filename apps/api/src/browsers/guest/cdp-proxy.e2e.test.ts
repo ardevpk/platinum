@@ -57,7 +57,8 @@ test.skipIf(!chrome)("a client's Runtime.enable costs the page nothing, and its 
     stdout: 'ignore', stderr: 'inherit',
   }));
   // The page calls the client's binding while it is still being parsed (an inline script).
-  const page = (n: number) => `<title>p${n}</title><iframe src="/frame"></iframe><script>window.mark = ${n}; new Worker('/w.js'); report('parse ${n}');</script>`;
+  // It also keeps the function it found then, as Playwright before 1.53 does, and calls it later.
+  const page = (n: number) => `<title>p${n}</title><iframe src="/frame"></iframe><script>window.mark = ${n}; new Worker('/w.js'); report('parse ${n}'); window.held = report;</script>`;
   let n = 0;
   const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => {
     const path = new URL(req.url).pathname;
@@ -100,6 +101,9 @@ test.skipIf(!chrome)("a client's Runtime.enable costs the page nothing, and its 
     expect((await c!.send('Runtime.evaluate', { contextId: util.id, expression: 'typeof window.mark', returnByValue: true }, s)).result.value).toBe('undefined');
     // The call the page made while it was parsed arrives, from its main world.
     expect(await until(() => ev.some((m) => m.method === 'Runtime.bindingCalled' && m.params.payload === `parse ${n}` && m.params.executionContextId === main))).toBe(true);
+    // A call through the function the page kept at its start reaches the client too.
+    await c!.send('Runtime.evaluate', { contextId: main, expression: `held("held ${round}")` }, s);
+    expect(await until(() => ev.some((m) => m.method === 'Runtime.bindingCalled' && m.params.payload === `held ${round}`))).toBe(true);
     // The client's binding is in the new document, and calls from it name the main world.
     await c!.send('Runtime.evaluate', { contextId: main, expression: `report("round ${round}")` }, s);
     expect(await until(() => ev.some((m) => m.method === 'Runtime.bindingCalled' && m.params.payload === `round ${round}` && m.params.executionContextId === main))).toBe(true);

@@ -68,7 +68,9 @@
 //    function is the stand-in, a function of page script, for the first moments of a document.
 //    Navigations are followed through the client's own Page events, so a client that enables
 //    Runtime without Page hears of the contexts that exist then and of no later ones. The relay
-//    holds each message whole, so one over MAX_MESSAGE closes the connection with 1009.
+//    holds each message whole, so one over MAX_MESSAGE (from the client) or MAX_MESSAGE_DOWN (from
+//    Chromium) closes the connection with 1009. Calls a page makes in the first moments of a
+//    document that it leaves before the proxy has read it are lost (the binding never reached it).
 //
 //    A browser created with console_events (its env names it, and the create writes it beside the
 //    launch settings: CONSOLE_EVENTS_FILE) is relayed as it was before part 4: byte for byte
@@ -260,9 +262,12 @@ const WORLD = '__pt_world__';
 /** Ids of the proxy's own commands on a client's connection: far above any client's count, and
  *  matched with their session, so a client's own id in this range is never taken for one. */
 const FIRST_ID = 2e9, LAST_ID = 2 ** 31 - 1;
-/** A message over this closes the connection with 1009 (too big), the client told why: the relay
- *  holds each message whole. The restricted filter's own cap (cdp-filter.cjs MAX_CLIENT_MESSAGE). */
+/** A message over these closes the connection with 1009 (too big), the client told why: the relay
+ *  holds each message whole. From the client, the restricted filter's own cap (cdp-filter.cjs
+ *  MAX_CLIENT_MESSAGE); from Chromium, what the edge relays to a client (128 MiB), so a message the
+ *  edge would refuse is not held in full first. PT_PROXY_MAX_MESSAGE_DOWN: tests set it lower. */
 const MAX_MESSAGE = 256 * 1024 * 1024;
+const MAX_MESSAGE_DOWN = Number(process.env.PT_PROXY_MAX_MESSAGE_DOWN) || 128 * 1024 * 1024;
 const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
 /** What Playwright's setContent logs, from its utility world, right after document.open(), and
  *  waits for as a console message before it waits for the load (its frames.ts setContent). */
@@ -283,7 +288,7 @@ function frameHead(op, n, masked) {
  *  raw being the frame as it came when the message is one unmasked frame (to pass on as is),
  *  and each control frame to on(null, raw). Chunks are joined only once a frame is whole. A
  *  client's payload is unmasked in place. */
-function frames(masked, on) {
+function frames(masked, on, max) {
   let q = [], have = 0, need = 2, parts = [], size = 0, first = 0;
   return (d) => {
     q.push(d); have += d.length;
@@ -293,7 +298,7 @@ function frames(masked, on) {
       let n = b[1] & 127, o = n < 126 ? 2 : n < 127 ? 4 : 10;
       if (have < o) { need = o; continue; }
       if (n > 125) n = o > 4 ? Number(b.readBigUInt64BE(2)) : b.readUInt16BE(2);
-      if ((b[0] & 15) < 8 && size + n > MAX_MESSAGE) throw Object.assign(new Error('a message over the size limit'), { tooBig: true });
+      if ((b[0] & 15) < 8 && size + n > max) throw Object.assign(new Error('a message over the size limit'), { tooBig: true });
       if (masked) o += 4;
       if (have < (need = o + n)) continue;
       const raw = b.subarray(0, need), p = raw.subarray(o), op = b[0] & 15;
@@ -313,10 +318,23 @@ function frames(masked, on) {
 
 /** A binding's stand-in for the start of each new document (part 4), until the proxy puts the
  *  binding itself in its place: it keeps the page's calls, and hands them over to the one caller
- *  that knows the connection's secret. It is not there when the page already has the name. */
-const stubFor = (name, secret) => `(() => { const g = globalThis, n = ${JSON.stringify(name)}, k = ${JSON.stringify(secret)}, q = [];
+ *  that knows the connection's secret (FLUSH). After that, a call through a reference the page
+ *  kept to it (Playwright before 1.53 keeps one from the document's start) goes straight to the
+ *  binding, through the apply it took then. Calls kept when the page leaves, with the binding in
+ *  place but not yet flushed, are made through it then (pagehide). It answers a call that is not
+ *  one string as the binding does. It is not there when the page already has the name. */
+const stubFor = (name, secret) => `(() => { const g = globalThis, n = ${JSON.stringify(name)}, k = ${JSON.stringify(secret)}, q = [], apply = Reflect.apply;
   if (Object.getOwnPropertyDescriptor(g, n)) return;
-  g[n] = { [n](p) { if (p === k) return q.splice(0); if (q.length < 10000) q.push(String(p)); } }[n]; })();`;
+  let drained = false;
+  const s = { [n](p) {
+    if (arguments.length !== 1 || typeof p !== 'string') throw new TypeError('Invalid arguments: should be exactly one string.');
+    if (p === k) { drained = true; return q.splice(0); }
+    if (drained && g[n] !== s) return apply(g[n], g, [p]);
+    if (q.length < 10000) q.push(p);
+  } }[n];
+  g[n] = s;
+  g.addEventListener('pagehide', () => { if (!drained && g[n] !== s) { drained = true; for (const p of q.splice(0)) apply(g[n], g, [p]); } });
+})();`;
 /** Called on the stand-in, once the binding has replaced it: each kept call, through the binding. */
 const FLUSH = 'function (k, n) { const q = this(k); if (Array.isArray(q)) for (const p of q) globalThis[n](p); }';
 
@@ -352,7 +370,7 @@ function hide(c, u, first) {
   async function bind(sessionId, id, name) {
     const stub = await call(sessionId, 'Runtime.evaluate', { expression: `globalThis[${JSON.stringify(name)}]`, contextId: id });
     await call(sessionId, 'Runtime.addBinding', { name, executionContextId: id });
-    // Only the stand-in (its text, as V8 describes it, not as the page's toString would say):
+    // Only the stand-in (its method's text, as V8 describes it, not as the page's toString would say):
     // in a document from before the binding there is none, or the binding itself.
     if (stub?.result?.objectId && String(stub.result.description).includes('q.splice(0)')) {
       call(sessionId, 'Runtime.callFunctionOn', { objectId: stub.result.objectId, functionDeclaration: FLUSH,
@@ -452,7 +470,7 @@ function hide(c, u, first) {
       if (m.method === 'Page.createIsolatedWorld') worlds.set(m.id, { sessionId: m.sessionId, frameId: q.frameId, name: q.worldName || '' });
     }
     write(u, c, frameHead(op, p.length, true), p);
-  });
+  }, MAX_MESSAGE);
 
   const fromChromium = frames(false, (p, raw, op) => {
     const pass = () => (raw ? write(c, u, raw) : write(c, u, frameHead(op, p.length), p));
@@ -485,7 +503,7 @@ function hide(c, u, first) {
       return readFrame(m.sessionId, s, q.frame).catch(close);
     }
     pass();
-  });
+  }, MAX_MESSAGE_DOWN);
 
   let answer = Buffer.alloc(0);
   u.on('data', (d) => {

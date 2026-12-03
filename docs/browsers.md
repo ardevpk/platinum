@@ -152,7 +152,8 @@ differs for your client:
   Chrome's own log entries, such as a resource that failed to load.
 - A function you expose (`exposeFunction`, `exposeBinding`) is a JavaScript stand-in for the first
   moments of each new document, until the browser puts the real one in its place. Calls the page
-  makes then, even from an inline script, are kept and reach your client right after, in order.
+  makes then, even from an inline script, are kept and reach your client right after, in order. A
+  page that leaves the document within those moments loses the calls it made there.
 - Execution contexts have no `uniqueId`.
 
 Navigation, clicks, typing, `evaluate`, `setContent`, frames, popups, workers and exposed
