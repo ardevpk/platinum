@@ -17,6 +17,7 @@ import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
 import { orgGrantedPools, orgSpecLimits } from "./config";
 import { GENERAL_POOL } from "./hostPools";
+import { BROWSER_TEMPLATE_PREFIXES, HEADFUL_TEMPLATE_PREFIXES } from "./browsers/image";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -283,7 +284,7 @@ export function captureTimeoutSec(v: unknown): number {
   return Math.min(n, MAX_CAPTURE_TIMEOUT_S);
 }
 
-function statefulCfgFor(tpl: { id: string; name: string; orgId?: string | null; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any; captureEnv?: any }): SnapshotConfig {
+export function statefulCfgFor(tpl: { id: string; name: string; orgId?: string | null; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any; captureEnv?: any }): SnapshotConfig {
   const cc = tpl.captureCondition ?? {};
   return {
     template: tpl.name,
@@ -635,6 +636,37 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
   return false;
 }
 
+// A browser template's builder starts Chromium once, so its files are in the
+// guest page cache when the image is taken (browsers/image.ts CAPTURE_HOLD). The
+// host's default prep drops that cache first (prep_snapshot, meant for KSM, which
+// is off), so every browser restored from the image read Chromium again from its
+// own reflinked disk, which no other clone shares in the host page cache: 1.5 s on
+// a lone create's first Chromium start, and 6.8 s p50 to the first CDP answer
+// with 10 creates on one host, the guests at 59% IO wait p50 and up to 80% (Dev,
+// 2026-12-03). keepPageCache
+// asks the host to sync only (host-agent prepTemplateGuest), so those pages stay
+// in the image, which every clone faults from one file in the host page cache.
+// A host-agent without the field ignores it and drops as before.
+//
+// Global templates only: the browser templates are global, and an org's template
+// that is merely named like one keeps the default.
+export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | null }): boolean {
+  return !cfg.ownerOrgId
+    && [...BROWSER_TEMPLATE_PREFIXES, ...HEADFUL_TEMPLATE_PREFIXES].some((p) => cfg.template.startsWith(p));
+}
+
+/** The template.snapshot payload for a builder of this config. */
+export function templateSnapshotPayload(
+  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
+  builderId: string,
+): { sandboxId: string; templateName: string; keepPageCache?: true } {
+  return {
+    sandboxId: builderId,
+    templateName: cfg.snapshotName,
+    ...(keepsPageCache(cfg) ? { keepPageCache: true as const } : {}),
+  };
+}
+
 // Build a snapshot template by cold-booting a builder VM on a SPECIFIC host,
 // snapshotting it (lands at /var/platinum/data/snapshot-templates/<name>/ on that
 // host), killing the builder. Returns true on success.
@@ -905,7 +937,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     hostId: placement.hostId,
     sandboxId: builderId,
     op: "template.snapshot",
-    payload: { sandboxId: builderId, templateName: cfg.snapshotName },
+    payload: templateSnapshotPayload(cfg, builderId),
   });
   // Wide ceiling: an 8 GiB kortix template.snapshot clocks 70-90 s on prod
   // NVMe (memory dump dominates). The previous 30 s was guaranteed to time

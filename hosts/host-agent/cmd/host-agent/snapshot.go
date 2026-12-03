@@ -15,7 +15,8 @@ package main
 //   patchSnapshotConfig  rewrites tap/mac/disk/vsock socket in a CH config.json
 //                        so the cloned snapshot points at THIS sandbox's net + disk
 //   prepGuestForSnapshot in-VM sync + drop_caches + zero-touch free RAM so the
-//                        snapshot's unique bytes are minimal (KSM-merges aggressively)
+//                        snapshot's unique bytes are minimal (KSM-merges aggressively);
+//                        a template snapshot with keepPageCache only syncs (prepTemplateGuest)
 //   guestSendRaw         length-prefixed JSON RPC to invm-agent via vsock
 //
 // All snapshot ops share the snapTemplateLock mutex per (sandbox or template)
@@ -717,8 +718,9 @@ type snapshotMeta struct {
 // snapshotTemplate pauses a running pool VM, takes a CH snapshot under
 // /var/platinum/data/snapshot-templates/<name>/, and copies the live rootfs into
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
-// the source sandbox is deleted). Source VM is killed afterwards.
-func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
+// the source sandbox is deleted). Source VM is killed afterwards. keepPageCache
+// leaves the guest's page cache in the image (prepTemplateGuest).
+func snapshotTemplate(sandboxID, templateName string, keepPageCache bool) (_ any, err error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -775,10 +777,9 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	// it through its record: its release hands the capture back to root.
 	chownForRunningCH(v.apiSock, snapDir)
 
-	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
-	// Drops the unique-per-clone byte count after restore because zeroed pages
-	// KSM-merge to a single shared page across all clones. Best-effort.
-	prepGuestForSnapshot(sandboxID)
+	// Pre-snapshot prep inside the guest (prepTemplateGuest): a sync, and unless the
+	// caller keeps the page cache, drop_caches and a zero-touch of free RAM. Best-effort.
+	prepTemplateGuest(sandboxID, keepPageCache)
 
 	start := time.Now()
 	if out, perr := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); perr != nil {
@@ -826,15 +827,25 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 		}
 		return nil
 	})
-	log.Printf("[host-agent] snapshot-template %s built in %dms (snap=%dms size=%dMB guestIp=%s)",
-		templateName, totalMs, snapMs, size/1024/1024, meta.GuestIP)
+	// The memory image's allocated bytes, which is what every clone's prefault
+	// copies in (it skips holes). size counts the sparse files' lengths instead.
+	var memData int64
+	if fi, serr := os.Stat(filepath.Join(snapDir, "memory-ranges")); serr == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			memData = st.Blocks * 512
+		}
+	}
+	log.Printf("[host-agent] snapshot-template %s built in %dms (snap=%dms size=%dMB memData=%dMB keepPageCache=%v guestIp=%s)",
+		templateName, totalMs, snapMs, size/1024/1024, memData/1024/1024, keepPageCache, meta.GuestIP)
 	return map[string]any{
-		"path":      snapDir,
-		"guestIp":   meta.GuestIP,
-		"guestMac":  meta.GuestMac,
-		"sizeBytes": size,
-		"snapMs":    snapMs,
-		"totalMs":   totalMs,
+		"path":          snapDir,
+		"guestIp":       meta.GuestIP,
+		"guestMac":      meta.GuestMac,
+		"sizeBytes":     size,
+		"memDataBytes":  memData,
+		"keptPageCache": keepPageCache,
+		"snapMs":        snapMs,
+		"totalMs":       totalMs,
 	}, nil
 }
 
@@ -1517,6 +1528,70 @@ func stripSnapshotFSDevices(cfgPath string) (bool, error) {
 // unique bytes ~30-40 % by giving KSM more zero pages to dedup across clones.
 func prepGuestForSnapshot(sandboxID string) {
 	_ = guestSendRaw(sandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
+}
+
+// templateSnapshotReq is the template.snapshot command's payload (seedBaker.ts
+// templateSnapshotPayload).
+type templateSnapshotReq struct {
+	SandboxID    string `json:"sandboxId"`
+	TemplateName string `json:"templateName"`
+	// KeepPageCache: snapshot the builder with its guest page cache (prepTemplateGuest).
+	// The seed baker sets it for the browser templates. Absent (an older control
+	// plane, every other template) is false, the drop as before.
+	KeepPageCache bool `json:"keepPageCache"`
+}
+
+// prepTemplateGuest readies a template builder's guest for its snapshot.
+//
+// The default is prepGuestForSnapshot: sync, drop_caches=3, then touch and free
+// 64 MiB, so clones would have zero pages for KSM to merge. KSM is off: every
+// clone runs mergeable=false (patchSnapshotConfig), and CH v52 refuses mergeable
+// with shared=on. Nor does the drop make the image smaller. A builder boots
+// without the free-page-reporting balloon (liveResize:false opts it out,
+// freePageReportingArgs), so CH writes every page the guest ever touched: the
+// dropped pages ship in the image as stale data, and the guest only loses its
+// index to them.
+//
+// What the drop costs is every clone's first reads. A browser template's builder
+// starts Chromium once so its files are in the page cache (apps/api
+// browsers/image.ts CAPTURE_HOLD). Dropped, each clone reads them again from its
+// own reflinked rootfs, a new inode whose host page cache no other clone shares,
+// so from NVMe: ~196 MB and 1.5 s on its first Chromium start, and with 10
+// creates at once on one host the guests spent 59% of their time in IO wait (p50,
+// up to 80%) and the first CDP answer took 6.8 s p50 (Dev, 2026-12-03). Kept,
+// those pages are in the template's memory image, one file in the host page
+// cache that every clone faults from (warmOneSnapshot reads it in after the bake).
+//
+// keepPageCache keeps them: a plain sync (what stopDiskOnly sends), so the
+// rootfs copy holds what the guest wrote, and nothing dropped. The image holds
+// the same pages either way; the prefault (CH patch 0004) skips only holes.
+func prepTemplateGuest(sandboxID string, keepPageCache bool) {
+	if keepPageCache {
+		templatePrepSync(sandboxID)
+		return
+	}
+	templatePrepDropCache(sandboxID)
+}
+
+// The two preps, as variables so a test can see which one ran.
+var (
+	templatePrepDropCache = prepGuestForSnapshot
+	templatePrepSync      = syncGuestForSnapshot
+)
+
+// syncGuestForSnapshot flushes the guest's dirty pages to its disk and keeps its
+// page cache. Best-effort like prepGuestForSnapshot: a guest that does not answer
+// is snapshotted anyway, and says so.
+func syncGuestForSnapshot(sandboxID string) {
+	out, err := guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
+	if m, ok := out.(map[string]any); err == nil && ok {
+		if rc, _ := m["exit_code"].(int); rc != 0 {
+			err = fmt.Errorf("exit %d: %v", rc, m["stderr"])
+		}
+	}
+	if err != nil {
+		log.Printf("[host-agent] snapshot-template %s: guest sync failed (%v); snapshotting anyway", sandboxID, err)
+	}
 }
 
 // writeGuestEnv lands KEY=VALUE lines at /etc/pt-env inside the running

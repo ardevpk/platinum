@@ -5165,10 +5165,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "template.snapshot":
-		var p struct {
-			SandboxID    string `json:"sandboxId"`
-			TemplateName string `json:"templateName"`
-		}
+		var p templateSnapshotReq
 		_ = json.Unmarshal(c.Payload, &p)
 		// Serialize on templateName: two builders snapshotting into the
 		// SAME /var/platinum/data/snapshot-templates/<name>/ dir would race
@@ -5178,7 +5175,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// real risk: cross-sandbox same-template clobber.
 		muT, releaseT := snapTemplateLock("tplsnap:" + p.TemplateName)
 		muT.Lock()
-		res, err := snapshotTemplate(p.SandboxID, p.TemplateName)
+		res, err := snapshotTemplate(p.SandboxID, p.TemplateName, p.KeepPageCache)
 		releaseT()
 		if err != nil {
 			errMsg = err.Error()
