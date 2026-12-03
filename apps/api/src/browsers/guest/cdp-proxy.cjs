@@ -194,7 +194,9 @@ function startInjector() {
       all.push(
         q('Network.setUserAgentOverride', ua),
         q('Emulation.setHardwareConcurrencyOverride', { hardwareConcurrency: f.hardwareConcurrency }),
-        q('Runtime.evaluate', { expression: workerScript, silent: true }),
+        // The worker's host for stealth.cjs (navigator.connection): its URL's, as in Chromium; a blob
+        // or data worker has none.
+        q('Runtime.evaluate', { expression: `${workerScript.slice(0, -2)}, ${JSON.stringify(/^https?:\/\//.test(t.url) ? new URL(t.url).hostname : '')});`, silent: true }),
       );
     }
     if (waitingForDebugger) all.push(q('Runtime.runIfWaitingForDebugger'));

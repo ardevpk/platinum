@@ -46,6 +46,13 @@ const PROBE = `(async () => {
   let t0 = performance.now(); console.table(big); const tableMs = performance.now() - t0;
   t0 = performance.now(); console.log(big); const logMs = performance.now() - t0;
   const gl = document.createElement('canvas').getContext('webgl'); const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  const net = (c) => [c.rtt, c.downlink, c.effectiveType];
+  // A worker loaded from the site's URL (the server's /w.js), and about:blank frames, one moved to
+  // this page's URL by document.open.
+  const urlWorker = await new Promise((res) => { const w = new Worker('/w.js'); w.onmessage = (e) => res(e.data); });
+  const blank = document.createElement('iframe'); document.body.append(blank);
+  const opened = document.createElement('iframe'); document.body.append(opened);
+  opened.contentDocument.open(); opened.contentDocument.write('<p>x</p>'); opened.contentDocument.close();
   const worker = await new Promise((res) => { const w = new Worker(URL.createObjectURL(new Blob([
     'let h=0;Error.prepareStackTrace=()=>{h++};console.log(new Error("w"));Error.prepareStackTrace=undefined;'
     + 'const c=new OffscreenCanvas(1,1).getContext("webgl");const e=c&&c.getExtension("WEBGL_debug_renderer_info");'
@@ -57,6 +64,7 @@ const PROBE = `(async () => {
     langs: navigator.languages, locale: Intl.DateTimeFormat().resolvedOptions().locale, tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
     voices: speechSynthesis.getVoices().length, notification: typeof Notification, devices: (await navigator.mediaDevices.enumerateDevices()).length,
     rtt: navigator.connection.rtt, dl: navigator.connection.downlink, ect: navigator.connection.effectiveType,
+    nets: { page: net(navigator.connection), urlWorker, blank: net(blank.contentWindow.navigator.connection), opened: net(opened.contentWindow.navigator.connection) },
     native: [Navigator.prototype.__lookupGetter__('deviceMemory'), WebGLRenderingContext.prototype.getParameter, console.log, Function.prototype.toString]
       .map((f) => Function.prototype.toString.call(f)),
     // A frame's toString on this realm's functions (each realm has its own registry).
@@ -81,7 +89,9 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   for (let i = 0; i < 100 && !c; i++) { await Bun.sleep(100); c = await cdp(`ws://127.0.0.1:${PORT}/`).catch(() => null); }
   expect(c).not.toBeNull();
   // A page of its own origin, as any site (a data: URL is opaque and may not start a blob Worker).
-  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
+  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (q) => new URL(q.url).pathname === '/w.js'
+    ? new Response('const c=navigator.connection;postMessage([c.rtt,c.downlink,c.effectiveType])', { headers: { 'content-type': 'text/javascript' } })
+    : new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
   procs.push({ kill: () => site.stop(true) });
   const { targetId } = await c!.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
   const { sessionId } = await c!.send('Target.attachToTarget', { targetId, flatten: true });
@@ -107,6 +117,12 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   expect(steps.map((m) => Math.round(Math.min(downlink * m, 10) * 20) / 20)).toContain(r.dl);
   expect([r.worker.rtt, r.worker.dl]).toEqual([Math.round(rtt / 50) * 50, downlink]);
   expect([r.ect, r.worker.ect]).toEqual([effectiveType, effectiveType]);
+  // As in Chromium: a worker from the site's URL reads the page's figures, an about:blank frame the
+  // host-less ones until document.open gives it the page's URL. (This fingerprint's figures differ
+  // between the page's host and none: 9.8 against 10 Mbit/s.)
+  const hostless = [Math.round(rtt / 50) * 50, downlink, effectiveType];
+  expect(r.nets.page).not.toEqual(hostless);
+  expect(r.nets).toEqual({ page: r.nets.page, urlWorker: r.nets.page, blank: hostless, opened: r.nets.page });
   expect(effectiveType).toBe('4g');
   expect(r.screen).toEqual([fp.screen.width, fp.screen.height, fp.screen.height - fp.workArea.top - fp.workArea.bottom]);
   expect(r.outer).toEqual([fp.window.width, fp.window.height]);

@@ -9,7 +9,7 @@
 // native one it replaced.
 
 /* eslint-disable no-extend-native */
-function ptStealth(fp, inWorker) {
+function ptStealth(fp, inWorker, workerHost) {
   'use strict';
   const g = globalThis;
   // Function.prototype.toString answers for each function replaced here with the native
@@ -42,13 +42,14 @@ function ptStealth(fp, inWorker) {
   Object.defineProperty(Function.prototype, 'toString', { value: toString, writable: true, configurable: true, enumerable: false });
 
   /** Replace a getter on proto, keeping its name, length and toString. */
-  const getter = (proto, prop, make) => {
+  const getter = (proto, prop, make, apply = Reflect.apply) => {
     const d = proto && Object.getOwnPropertyDescriptor(proto, prop);
     if (!d || !d.get) return;
     const orig = d.get;
     const get = make(orig);
-    // A method, not a function literal: no prototype, like a native accessor.
-    const fn = { get [prop]() { return get.call(this); } };
+    // A method, not a function literal: no prototype, like a native accessor. Through the
+    // Reflect.apply of the start: a page that replaced Function.prototype.call is not called.
+    const fn = { get [prop]() { return apply(get, this, []); } };
     const nf = Object.getOwnPropertyDescriptor(fn, prop).get;
     native.set(nf, Reflect.apply(fnToString, orig, []));
     Object.defineProperty(proto, prop, { ...d, get: nf });
@@ -66,13 +67,13 @@ function ptStealth(fp, inWorker) {
   };
 
   /** navigator.connection on this site: the fingerprint's figures for it (fingerprint.ts
-   *  siteFigures), picked by its host, and the effective type. Picked once, before any page
-   *  script, and read through a Reflect.apply taken now: a read calls nothing a page can replace. */
-  function connection(NP, { sites, effectiveType }, host, apply = Reflect.apply) {
-    let h = 0;
-    for (const c of host) h = h * 31 + c.charCodeAt() >>> 0;
-    const [rtt, downlink] = sites[host ? h % 21 : 21], n = { rtt, downlink, effectiveType };
-    for (const k in n) getter(NP, k, (orig) => function () { apply(orig, this, []); return n[k]; });
+   *  siteFigures), picked on each read by the host as Chromium does (an about:blank frame takes
+   *  its parent's after document.open), and the effective type. A read calls nothing a page can
+   *  replace: Reflect.apply and charCodeAt are taken now, and a window's location is unforgeable. */
+  function connection(NP, { sites, effectiveType }, host, apply = Reflect.apply, code = ''.charCodeAt) {
+    const site = (i) => { const s = host(); let h = 0; for (let j = 0; j < s.length; j++) h = h * 31 + apply(code, s, [j]) >>> 0; return sites[s ? h % 21 : 21][i]; };
+    const n = { rtt: () => site(0), downlink: () => site(1), effectiveType: () => effectiveType };
+    for (const k in n) getter(NP, k, (orig) => function () { apply(orig, this, []); return n[k](); });
   }
 
   // navigator.deviceMemory: the native getter first, so a wrong receiver throws its own TypeError.
@@ -95,9 +96,9 @@ function ptStealth(fp, inWorker) {
 
   // navigator.connection: headless Chromium has no network quality estimate (rtt 0). A CDP
   // override of it does not outlive a renderer swap, so it is set here, in pages and workers.
-  // A worker takes no host, as Chromium's blob and data workers have none: reading a worker's
-  // location before its own script runs hangs it (Chromium 159).
-  if (fp.network?.sites && g.NetworkInformation) connection(g.NetworkInformation.prototype, fp.network, inWorker ? '' : g.location.hostname);
+  // A worker's host is its URL's, from the CDP proxy (workerHost; none for a blob or data worker,
+  // as in Chromium): reading a worker's location before its own script runs hangs it (Chromium 159).
+  if (fp.network?.sites && g.NetworkInformation) connection(g.NetworkInformation.prototype, fp.network, inWorker ? () => workerHost || '' : () => g.location.hostname);
 
   // Speech voices: the guest has no speech service, so Chromium lists none; a desktop Chrome
   // lists its network voices at least. Voices of our own are SpeechSynthesisVoice objects whose
