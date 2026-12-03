@@ -190,3 +190,16 @@ test('a control link with no handoff binding (the dashboard\'s viewer) is not he
   cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'operator' }, sessionId: 'S' }));
   expect(s.toGuest.map((m) => JSON.parse(m).method)).toEqual(['Input.insertText']);
 });
+
+test('a live link judges a session as its target is now: a tab that moves to chrome://newtab takes no more input', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  const client = ws.data.wrapClient(ws);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'http://localhost:3001/' } } }));
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'a' }, sessionId: 'S' }));
+  // The viewer discovers targets, so Chromium tells it of the move.
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: 'chrome://newtab/' } } }));
+  cdpMessage(ws, msg({ id: 2, method: 'Input.insertText', params: { text: 'b' }, sessionId: 'S' }));
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1]);
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('chrome://newtab/, which is not a web page');
+});

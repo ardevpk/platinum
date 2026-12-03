@@ -463,6 +463,8 @@ A `control` link also accepts `Input.dispatchMouseEvent`, `dispatchKeyEvent`, `i
 
 A `control` link never steps through history: it refuses `Page.navigateToHistoryEntry`, and a mouse event whose `button` is `back` or `forward`. A tab that started on the new tab page keeps it in its history, and that page runs with powers no website has.
 
+A session on one of Chromium's own pages (`chrome://`, the new tab page), a `file://` page or Chromium's DevTools port takes no command. A tab is judged by where it is now when your viewer discovers targets, as the live page does. Pages on any host count as web pages, `localhost` included, so a link can show an app the agent runs in its sandbox. On a [restricted browser](#restricted-cdp) the browser's own rules apply underneath, so its tabs on `localhost` or a private address take no command either.
+
 Two more methods are answered by Platinum, not Chromium. `Platinum.getLiveInfo` returns the link's mode, expiry and active handoff. `Platinum.completeHandoff` with `{"result": "done"}` ends the handoff from its own link. The link also receives `Platinum.handoffStarted` and `Platinum.handoffEnded` events.
 
 The live view uses CDP screencast frames, so it shows page content only. Native pickers, permission prompts and file choosers do not appear.

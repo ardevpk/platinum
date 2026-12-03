@@ -7,10 +7,10 @@
 // Skipped where no Chromium is found (PT_TEST_CHROME, or Playwright's cache).
 
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from './image';
+import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedPolicy } from './image';
 import { forwardSandboxProxyMessage } from '../sandboxProxy';
 import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
 import { CONTROL_METHODS, VIEW_METHODS, filter } from './liveScope';
@@ -33,6 +33,11 @@ const SBX = 'sbx_01KXE2E0000000000000000000';
 const procs: { kill: (s?: number) => void }[] = [];
 const dirs: string[] = [];
 let guestUrl = '', chromiumPort = 0;
+/** A second guest: a restricted browser (the guest's CDP filter in its proxy), which reaches the
+ *  test site by a name of its own, since the filter keeps a restricted browser off 127.0.0.1. */
+const SBX_R = 'sbx_01KXE2E0000000000000000001';
+const R_HOST = 'pt-live.test';
+let restrictedUrl = '';
 
 // A page with a button that names its click in the title, and a session cookie.
 const SESSION = 'live-httponly-session-3b7d';
@@ -52,16 +57,18 @@ const cp = Bun.serve<any>({
   port: 0, hostname: '127.0.0.1',
   async fetch(req, srv) {
     const as = new URL(req.url).searchParams.get('as') as As;
-    const data: any = { kind: 'sandbox-proxy', sbxId: SBX, previewPort: 3000, pendingFromClient: [], pendingBytes: 0 };
+    const restricted = new URL(req.url).searchParams.get('guest') === 'restricted';
+    const sbx = restricted ? SBX_R : SBX;
+    const data: any = { kind: 'sandbox-proxy', sbxId: sbx, previewPort: 3000, pendingFromClient: [], pendingBytes: 0, guestUrl: restricted ? restrictedUrl : guestUrl };
     const link: LiveClaims | undefined = as === 'agent' ? undefined
-      : { s: SBX, b: 'brw_E2E', o: 'org_e2e', m: as, k: `lvl_${as}`, g: 0, x: Math.floor(Date.now() / 1000) + 600 };
+      : { s: sbx, b: 'brw_E2E', o: 'org_e2e', m: as, k: `lvl_${as}`, g: 0, x: Math.floor(Date.now() / 1000) + 600 };
     _test.markFresh();
     await tagCdpSocket(data, link);
     return srv.upgrade(req, { data }) ? undefined : new Response('no upgrade', { status: 400 });
   },
   websocket: {
     open(ws) {
-      const up = new WebSocket(guestUrl);
+      const up = new WebSocket(ws.data.guestUrl);
       const client = ws.data.wrapClient(ws);
       up.onmessage = (e) => client.send(String(e.data));
       up.onclose = () => { try { ws.close(); } catch { /* gone */ } };
@@ -98,6 +105,32 @@ beforeAll(async () => {
     if (await fetch(`http://127.0.0.1:${chromiumPort}/json/version`).then((r) => r.ok, () => false)) break;
   }
   guestUrl = `ws://127.0.0.1:${port}/`;
+  // The restricted guest: Chromium on about:blank, as the supervisor starts one, behind the proxy
+  // with the filter the create writes (guest/cdp-filter.cjs).
+  const rport = port + 2000;
+  // Where Chromium reads managed policy is fixed (Chrome for Testing: /etc/opt/chrome_for_testing/
+  // policies/managed). PT_TEST_POLICY_DIR names it, writable (a private mount namespace), and the
+  // restricted guest's policy goes there, as its supervisor writes it. Every Chromium on the
+  // machine reads it, so run only the restricted-guest test that way (-t 'restricted browser').
+  if (process.env.PT_TEST_POLICY_DIR) {
+    writeFileSync(join(process.env.PT_TEST_POLICY_DIR, 'pt-restricted-cdp.json'), JSON.stringify(restrictedPolicy(rport + 1)));
+  }
+  const rprofile = mkdtempSync(join(tmpdir(), 'pt-live-e2e-r-'));
+  dirs.push(rprofile);
+  const rflags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${R_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${rport + 1}`
+    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${rprofile}` : f).map((f) => `'${f}'`).join(' ');
+  procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${rflags} ${FINGERPRINT_FLAGS} about:blank`], { stdout: 'ignore', stderr: 'ignore' }));
+  procs.push(Bun.spawn(['node', join(import.meta.dir, 'guest/cdp-proxy.cjs')], {
+    env: { ...process.env, PT_PROXY_PORT: String(rport), PT_CHROMIUM_PORT: String(rport + 1), PT_PROXY_HOST: '127.0.0.1',
+      PT_CDP_FILTER_FILE: join(import.meta.dir, 'guest/cdp-filter.cjs'), PT_BROWSER_CDP_ACCESS: 'restricted',
+      PT_CDP_DOWNLOAD_DIR: join(rprofile, 'downloads') } as Record<string, string>,
+    stdout: 'ignore', stderr: 'inherit',
+  }));
+  for (let i = 0; i < 100; i++) {
+    await Bun.sleep(100);
+    if (await fetch(`http://127.0.0.1:${rport + 1}/json/version`).then((r) => r.ok, () => false)) break;
+  }
+  restrictedUrl = `ws://127.0.0.1:${rport}/`;
 });
 afterAll(() => {
   for (const p of procs) p.kill(9);
@@ -106,8 +139,8 @@ afterAll(() => {
 });
 
 type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
-async function cdp(as: As) {
-  const w = new WebSocket(`ws://127.0.0.1:${cp.port}/?as=${as}`);
+async function cdp(as: As, guest: 'full' | 'restricted' = 'full') {
+  const w = new WebSocket(`ws://127.0.0.1:${cp.port}/?as=${as}&guest=${guest}`);
   await new Promise((r, j) => { w.onopen = r; w.onerror = () => j(new Error('no connection')); });
   let id = 0;
   const pend = new Map<number, (m: Msg) => void>();
@@ -361,3 +394,53 @@ test.skipIf(!chrome)('a handoff hides what the person submits from the agent\'s 
   expect(JSON.stringify(agent.events.splice(0))).toContain('no-handoff-77');
   agent.close();
 });
+
+test.skipIf(!chrome)('behind a restricted browser\'s own filter: a view link\'s screencast and a control link\'s clicks still get through', async () => {
+  const RSITE = `http://${R_HOST}:${site.port}/`;
+  const agent = await cdp('agent', 'restricted');
+  const made = await agent.call('Target.createTarget', { url: RSITE });
+  expect(made.error).toBeUndefined();
+  const targetId = made.result.targetId;
+  const a = await attach(agent, targetId);
+  await Bun.sleep(600);
+  expect(await evalIn(agent, a, 'document.title')).toBe('ready');
+  // The live view's own sequence (apps/web live-session.ts), through the control plane's view
+  // scope and then the guest's restricted filter.
+  const view = await cdp('view', 'restricted');
+  expect((await view.call('Target.setDiscoverTargets', { discover: true })).error).toBeUndefined();
+  expect((await view.call('Target.getTargets')).result.targetInfos.some((t: any) => t.targetId === targetId)).toBe(true);
+  expect((await view.call('Target.getTargetInfo', { targetId })).error).toBeUndefined();
+  const s = await attach(view, targetId);
+  expect(s).toBeDefined();
+  expect((await view.call('Runtime.evaluate', { expression: 'performance.timeOrigin', returnByValue: true }, s)).result.result.value).toBeGreaterThan(1.7e12);
+  expect((await view.call('Page.startScreencast', { format: 'jpeg', quality: 72, maxWidth: 1600, maxHeight: 1000, everyNthFrame: 1 }, s)).error).toBeUndefined();
+  let frames = 0;
+  for (let i = 0; i < 60 && frames < 3; i++) {
+    await Bun.sleep(100);
+    for (const e of view.events.splice(0)) {
+      if (e.method === 'Page.screencastFrame' && e.sessionId === s) { frames++; expect((await view.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s)).error).toBeUndefined(); }
+    }
+  }
+  expect(frames).toBeGreaterThanOrEqual(3);
+  expect((await view.call('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, s)).result.data.length).toBeGreaterThan(100);
+  expect((await view.call('Input.insertText', { text: 'x' }, s)).error?.message).toContain('this live link is view only');
+  expect((await view.call('Page.stopScreencast', {}, s)).error).toBeUndefined();
+  // A control link drives the restricted browser: bring to front, click, type.
+  const ctl = await cdp('control', 'restricted');
+  const c = await attach(ctl, targetId);
+  expect((await ctl.call('Page.bringToFront', {}, c)).error).toBeUndefined();
+  const clicks = [];
+  for (const type of ['mousePressed', 'mouseReleased']) clicks.push(await ctl.call('Input.dispatchMouseEvent', { type, x: 50, y: 50, button: 'left', clickCount: 1 }, c));
+  expect(clicks.every((r) => !r.error)).toBe(true);
+  await Bun.sleep(300);
+  expect(await evalIn(agent, a, 'document.title')).toBe('clicked');
+  // Still nothing past the scope, whatever the guest would take: no cookies, no history step.
+  for (const [method, params, sid] of [['Storage.getCookies', {}], ['Runtime.evaluate', { expression: 'document.cookie' }, c],
+    ['Page.navigateToHistoryEntry', { entryId: 1 }, c]] as [string, object, string?][]) {
+    const r = await ctl.call(method, params, sid);
+    expect(JSON.stringify(r)).not.toContain(SESSION);
+    expect(r.error?.message).toContain('a control live link sends input and watches');
+  }
+  console.log(`[live e2e] restricted browser: view link ${frames} screencast frames and a still; control link clicked (${clicks.length}/2 accepted)`);
+  view.close(); ctl.close(); agent.close();
+}, 30_000);
