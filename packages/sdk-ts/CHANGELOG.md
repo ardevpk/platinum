@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- `runners.create({ size, image?, caches?, ttl_seconds? })` creates a CI runner VM and returns its id, deadline, cache
+  forks and a sandbox handle to run commands with; `runners.finish(id, { success })` keeps or drops its cache writes and
+  deletes it; `runners.delete(id)`; `runners.caches.list()` / `runners.caches.delete(tag)`.
+- `auth.oidcExchange(jwt)` trades a CI job's OIDC token for a short-lived key (sent without the client's key), and
+  `Platinum.fromOidc(jwt)` returns a client holding it.
+- `sandboxes.create({ ttl_seconds })` and `sandboxes.update(id, { ttl_seconds })`: a hard lifetime, after which the
+  sandbox is deleted.
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
   uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
   `web_bot_auth_key_id`.
