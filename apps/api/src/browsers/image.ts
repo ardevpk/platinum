@@ -305,7 +305,8 @@ done) &
 `;
 
 /** The guest files go into the template's entrypoint, which the templates routes cap at 65536
- *  characters for a global template (templateSpecSteps.ts TEMPLATE_ENTRYPOINT_MAX_GLOBAL): as
+ *  characters for a global template, with a spec build's Dockerfile line of at most 65535 bytes
+ *  (templateSpecSteps.ts TEMPLATE_ENTRYPOINT_MAX_GLOBAL, SPEC_LINE_MAX_BYTES): as
  *  JavaScript without comments or whitespace (the same code), all in one JSON object,
  *  brotli-compressed and base64, which the image's node unpacks into the run directory. */
 // `minify` is a Transpiler option bun-types does not list yet.
