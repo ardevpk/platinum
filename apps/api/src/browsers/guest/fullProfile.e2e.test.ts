@@ -18,12 +18,14 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
+import { createServer } from 'node:net';
 import { CHROMIUM_FLAGS } from '../image';
 import { ARCHIVE_GUEST_SCRIPT } from '../profileArchiveGuest';
 import { PROFILE_GUEST_SCRIPT } from '../profileGuest';
 import {
   ArchiveInspector, PRUNED, archiveAad, archiveLimits, decryptStream, encryptStream, newDataKey, openDataKey, prunePatterns, sealDataKey,
 } from '../profileArchive';
+import { tar, userDataDir, zst } from '../../test/profileArchiveFixture';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -53,11 +55,18 @@ afterAll(() => {
 
 // ── a browser under a supervisor loop, and a CDP client ─────────────────────
 
-let nextPort = 43000 + Math.floor(Math.random() * 1500);
-function browser(name: string) {
+/** A port nothing listens on now (other browsers on the machine hold ports in every range). */
+async function freePort(): Promise<number> {
+  const srv = createServer();
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const port = (srv.address() as { port: number }).port;
+  await new Promise((r) => srv.close(r));
+  return port;
+}
+async function browser(name: string) {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
-  const port = nextPort++;
+  const port = await freePort();
   const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${dir}` : f).map((f) => `'${f}'`).join(' ');
   const loop = spawn('sh', ['-c', `while :; do rm -f '${dir}'/Singleton*; '${chrome}' ${flags} --window-size=1280,800 & c=$!; wait $c; sleep 1; done`],
@@ -179,7 +188,7 @@ test.skipIf(!chrome)('a full profile carries a sign-in a storage state cannot: c
   const version = /(\d+\.\d+\.\d+\.\d+)/.exec(spawnSync(chrome!, ['--version']).stdout.toString())![1];
 
   // 1. Sign in on browser A.
-  const a = browser('a');
+  const a = await browser('a');
   let ca = await cdp(a.port);
   expect(await ca.visit(`${ORIGIN}/login`, 'window.done')).toBe('signed in');
   const before = await ca.visit(`${ORIGIN}/`, LOOK);
@@ -243,7 +252,7 @@ test.skipIf(!chrome)('a full profile carries a sign-in a storage state cannot: c
   expect(opened.equals(raw)).toBe(true);
 
   // 5. A fresh browser B, signed out; the archive staged in parts and loaded by the guest script.
-  const b = browser('b');
+  const b = await browser('b');
   let cb = await cdp(b.port);
   expect(await cb.visit(`${ORIGIN}/`, LOOK)).toEqual({ signedIn: false, sessionCookie: false, localStorage: null, indexedDB: null });
   cb.close();
@@ -253,11 +262,11 @@ test.skipIf(!chrome)('a full profile carries a sign-in a storage state cannot: c
   let n = 0;
   for (let i = 0; i < opened.length; i += PART) writeFileSync(join(parts, `part-${String(n++).padStart(5, '0')}`), opened.subarray(i, i + PART), { mode: 0o600 });
   // Older than the profile: refused, B untouched.
-  const newer = guest(ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify({ dir: b.dir, stage: parts, parts: n, exclude: [...PRUNED], version: '999.0.0.0' }));
+  const newer = guest(ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify({ dir: b.dir, stage: parts, parts: n, exclude: [...PRUNED], version: '999.0.0.0', maxEntries: limits.maxEntries }));
   expect(newer).toMatchObject({ ok: false, code: 'profile_chromium_newer' });
   const pidB = mainPid(b.dir);
   const t1 = Date.now();
-  const load = guest(ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify({ dir: b.dir, stage: parts, parts: n, exclude: [...PRUNED], version: facts.chromiumVersion }));
+  const load = guest(ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify({ dir: b.dir, stage: parts, parts: n, exclude: [...PRUNED], version: facts.chromiumVersion, maxEntries: limits.maxEntries }));
   const loadMs = Date.now() - t1;
   expect(load).toEqual({ ok: true, chromium_version: version });
   cb = await restarted(b.dir, b.port, pidB);
@@ -269,7 +278,7 @@ test.skipIf(!chrome)('a full profile carries a sign-in a storage state cannot: c
   expect(readdirSync(root).filter((d) => d.startsWith('.b.'))).toEqual([]);
 
   // 6. The same sign-in through a storage-state profile, into a fresh browser C.
-  const c = browser('c');
+  const c = await browser('c');
   let cc = await cdp(c.port);
   const statePath = join(root, 'state.json');
   writeFileSync(statePath, JSON.stringify(stateCapture.state), { mode: 0o600 });
@@ -285,6 +294,21 @@ test.skipIf(!chrome)('a full profile carries a sign-in a storage state cannot: c
   const result = { chromium: version, full: survived(full, fullPassword), state: survived(state, statePassword),
     archive_bytes: raw.length, unpacked_bytes: facts.unpackedBytes, files: facts.files, capture_ms: captureMs, load_ms: loadMs };
   console.log(`[full-profile-e2e] ${JSON.stringify(result)}`);
+
+  // 7. Whatever the archive checker and GNU tar might read differently, the load never swaps in a
+  //    link: an archive with one, staged past the checker, is refused after unpacking and B keeps its profile.
+  const linked = join(stage, 'load-linked');
+  mkdirSync(linked, { recursive: true, mode: 0o700 });
+  writeFileSync(join(linked, 'part-00000'), zst(tar([...userDataDir(version), { name: './Default/evil', type: '2', link: '/etc' }])), { mode: 0o600 });
+  const pidB2 = mainPid(b.dir);
+  const refusedLink = guest(ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify({ dir: b.dir, stage: linked, parts: 1, exclude: [...PRUNED], version, maxEntries: limits.maxEntries }));
+  expect(refusedLink.ok).toBe(false);
+  expect(refusedLink.error).toMatch(/"Default\/evil" is a symbolic link/);
+  expect(mainPid(b.dir)).toBe(pidB2);
+  cb = await cdp(b.port);
+  expect(await cb.visit(`${ORIGIN}/`, LOOK)).toMatchObject({ signedIn: true, indexedDB: TOKEN });
+  cb.close();
+  expect(readdirSync(root).filter((d) => d.startsWith('.b.'))).toEqual([]);
 
   // The key proof: B is signed in, its IndexedDB intact, its saved password there.
   expect(result.full).toEqual({ httpOnlyCookie: true, sessionCookie: false, localStorage: true, indexedDB: true, savedPassword: true });

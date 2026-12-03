@@ -43,7 +43,7 @@ import {
   newDataKey, openDataKey, prunePatterns, refuseDowngrade, sealDataKey, type ArchiveFacts, type ArchiveVersion,
 } from './profileArchive';
 import { archiveObjectKey, profileArchiveStore, type ProfileArchiveStore } from './profileArchiveStore';
-import { archiveCaptureCmd, archiveLoadCmd } from './profileArchiveGuest';
+import { archiveCaptureCmd, archiveLoadCmd, releaseHoldCmd } from './profileArchiveGuest';
 import { CDP_PROBE_EXEC_SLACK_MS, cdpProbeCmd, cdpProbeOk } from './image';
 import { BrowserError, getBrowser } from './service';
 import { PROFILE_DIR } from './image';
@@ -380,6 +380,30 @@ async function nextVersion(row: Row): Promise<number> {
  * once each get their own version; the one that finishes last is current (last write wins, the
  * other stays a version to roll back to).
  */
+/** Archive uploads and full saves one org may run at once on this control plane
+ *  (PT_BROWSER_PROFILE_ARCHIVE_CONCURRENCY, default 2): each holds a decompressor and an upload
+ *  open while its bytes stream, so an org cannot pile them up on a shared control plane. */
+const archiveConcurrency = () => {
+  const n = Number(process.env.PT_BROWSER_PROFILE_ARCHIVE_CONCURRENCY);
+  return Number.isSafeInteger(n) && n > 0 ? n : 2;
+};
+const archiveSlots = new Map<string, number>();
+export const PROFILE_ARCHIVE_BUSY = 'profile_archive_busy';
+async function withArchiveSlot<T>(orgId: string, fn: () => Promise<T>): Promise<T> {
+  const held = archiveSlots.get(orgId) ?? 0;
+  const max = archiveConcurrency();
+  if (held >= max) {
+    throw new BrowserError(429, PROFILE_ARCHIVE_BUSY,
+      `this organization already has ${held} full-profile archive transfers running (at most ${max} at once); retry when one ends`, 5);
+  }
+  archiveSlots.set(orgId, held + 1);
+  try { return await fn(); }
+  finally {
+    const left = (archiveSlots.get(orgId) ?? 1) - 1;
+    if (left > 0) archiveSlots.set(orgId, left); else archiveSlots.delete(orgId);
+  }
+}
+
 /** The bytes stopped coming (an upload cut off or over the request cap, a guest read that failed): not the archive's fault. */
 export class ArchiveSourceError extends Error {
   override name = 'ArchiveSourceError';
@@ -496,7 +520,11 @@ async function saveFullProfile(auth: AuthCtx, row: Row, browserId: string, opts:
   if (b.status !== 'running' || !b.sandbox_id) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);
   }
-  const sid = b.sandbox_id;
+  // The slot is taken before Chromium is stopped: a refused save never restarts it.
+  return withArchiveSlot(row.orgId, () => captureInto(auth, row, b.id, b.sandbox_id!, opts));
+}
+
+async function captureInto(auth: AuthCtx, row: Row, browserId: string, sid: string, opts: SaveOptions): Promise<ProfileView & { chromium_restarted: boolean }> {
   const limits = archiveLimits();
   const out = `${STAGE_DIR}/save-${ulid()}.tar.zst`;
   let answer: ReturnType<typeof guestAnswer>;
@@ -510,6 +538,13 @@ async function saveFullProfile(auth: AuthCtx, row: Row, browserId: string, opts:
     answer = { ok: false, error: (e as Error).message };
     reached = false;
   }
+  // No answer (the exec timed out, the guest connection was lost): the capture may still hold
+  // Chromium stopped. End it and continue the supervisor now rather than when the guest's
+  // watchdog fires, then wait for Chromium as after any capture.
+  if (!reached) {
+    await execInvm(sid, releaseHoldCmd(), 30_000).catch(() => {});
+    reached = true;
+  }
   try {
     if (!answer.ok) {
       if (answer.code === 'payload_too_large') throw new BrowserError(413, 'payload_too_large', String(answer.error));
@@ -518,7 +553,7 @@ async function saveFullProfile(auth: AuthCtx, row: Row, browserId: string, opts:
     const size = Number(answer.bytes);
     if (!Number.isSafeInteger(size) || size <= 0) throw new BrowserError(502, 'browser_profile_save_failed', 'the browser did not say how large its profile archive is');
     let saved: Row;
-    try { saved = await ingest(row, guestFile(sid, out, size), { source: 'capture', browserId: b.id, savedBy: auth.userId ?? null }); }
+    try { saved = await ingest(row, guestFile(sid, out, size), { source: 'capture', browserId, savedBy: auth.userId ?? null }); }
     catch (e) {
       if (e instanceof BrowserError) throw e;
       throw new BrowserError(502, 'browser_profile_save_failed', `the browser's profile could not be stored: ${(e as Error).message}`);
@@ -574,6 +609,7 @@ function fullLoader(row: Row): ((sandboxId: string) => Promise<void>) | undefine
       const parts = await stageArchive(sandboxId, stage, (await store.get(current.key)).pipeThrough(decryptStream(dataKey, aad)));
       answer = guestAnswer(await execInvm(sandboxId, archiveLoadCmd({
         dir: PROFILE_DIR, stage, parts, user: BROWSER_USER, exclude: [...PRUNED], version: current.chromium_version,
+        maxEntries: archiveLimits().maxEntries,
       }), LOAD_TIMEOUT_MS));
     } catch (e) {
       answer = { ok: false, error: (e as Error).message };
@@ -593,7 +629,7 @@ function fullLoader(row: Row): ((sandboxId: string) => Promise<void>) | undefine
 export async function putProfileArchive(auth: AuthCtx, id: string, body: ReadableStream<Uint8Array>): Promise<ProfileView> {
   const row = await load(auth, id);
   if (row.format === 'state' && !isEmpty(row)) throw formatMismatch('state');
-  return view(await ingest(row, body, { source: 'upload', browserId: null, savedBy: auth.userId ?? null }));
+  return view(await withArchiveSlot(row.orgId, () => ingest(row, body, { source: 'upload', browserId: null, savedBy: auth.userId ?? null })));
 }
 
 /** The current version's tar.zst, decrypted as it streams. A sealed profile is refused before

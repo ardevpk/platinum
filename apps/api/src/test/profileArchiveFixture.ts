@@ -3,9 +3,17 @@
 
 import { zstdCompressSync } from 'node:zlib';
 
-export type TarEntry = { name: string; type?: string; body?: string | Uint8Array; mode?: number; link?: string; pax?: Record<string, string>; gnuLong?: boolean };
+export type TarEntry = {
+  name: string; type?: string; body?: string | Uint8Array; mode?: number; link?: string;
+  /** A pax header ('x', or 'g' with paxGlobal) before the entry. */
+  pax?: Record<string, string>; paxGlobal?: boolean;
+  /** A GNU long-name ('L') header before the entry. */
+  gnuLong?: boolean;
+  /** The size the header states, whatever the type; with `raw`, bytes that follow the header as its body. */
+  size?: number; raw?: Uint8Array;
+};
 
-function header(name: string, type: string, size: number, mode: number, link = ''): Buffer {
+export function header(name: string, type: string, size: number, mode: number, link = ''): Buffer {
   const h = Buffer.alloc(512);
   h.write(name, 0, 100, 'utf8');
   h.write(mode.toString(8).padStart(7, '0') + '\0', 100, 'latin1');
@@ -39,10 +47,12 @@ export function tar(entries: TarEntry[], end = true): Buffer {
   for (const e of entries) {
     const type = e.type ?? '0';
     const body = typeof e.body === 'string' ? Buffer.from(e.body) : Buffer.from(e.body ?? new Uint8Array());
-    if (e.pax) { const p = paxBody(e.pax); out.push(header('PaxHeader', 'x', p.length, 0o644), p, pad(p.length)); }
+    if (e.pax) { const p = paxBody(e.pax); out.push(header(e.paxGlobal ? 'GlobalHead' : 'PaxHeader', e.paxGlobal ? 'g' : 'x', p.length, 0o644), p, pad(p.length)); }
     if (e.gnuLong) { const n = Buffer.from(e.name + '\0'); out.push(header('././@LongLink', 'L', n.length, 0o644), n, pad(n.length)); }
-    out.push(header(e.gnuLong ? e.name.slice(0, 99) : e.name, type, type === '0' ? body.length : 0, e.mode ?? 0o644, e.link ?? ''));
-    if (type === '0' && body.length) out.push(body, pad(body.length));
+    const size = e.size ?? (type === '0' ? body.length : 0);
+    out.push(header(e.gnuLong ? e.name.slice(0, 99) : e.name, type, size, e.mode ?? 0o644, e.link ?? ''));
+    if (e.raw) out.push(Buffer.from(e.raw), pad(e.raw.length));
+    else if (type === '0' && body.length) out.push(body, pad(body.length));
   }
   if (end) out.push(Buffer.alloc(1024));
   return Buffer.concat(out);
@@ -57,8 +67,8 @@ export const userDataDir = (chromium = '155.0.8059.84', marker = 'm'): TarEntry[
   { name: './Last Version', body: chromium },
   { name: './Default/', type: '5', mode: 0o700 },
   { name: './Default/Cookies', body: `SQLite format 3\0${marker}` },
-  { name: './Default/IndexedDB/', type: '5' },
-  { name: './Default/IndexedDB/http_127.0.0.1_8080.indexeddb.leveldb/', type: '5' },
+  { name: './Default/IndexedDB/', type: '5', mode: 0o700 },
+  { name: './Default/IndexedDB/http_127.0.0.1_8080.indexeddb.leveldb/', type: '5', mode: 0o700 },
   { name: './Default/IndexedDB/http_127.0.0.1_8080.indexeddb.leveldb/000003.log', body: `leveldb ${marker}` },
 ];
 

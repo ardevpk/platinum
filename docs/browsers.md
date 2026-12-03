@@ -508,7 +508,7 @@ tar -C ~/playwright-profile -cf - . | zstd -o profile.tar.zst
 
 With Playwright, the directory is the `userDataDir` you pass to `launchPersistentContext`. Chromium must have run on it once, so it holds a `Last Version` file.
 
-Every archive is checked before it is kept. It may hold only regular files and directories, under relative paths. Links, device files, and paths outside the directory fail with `400 archive_invalid`. An archive is at most 256 MiB, and 1 GiB unpacked. An upload through `api.platinum.dev` carries at most 100 MiB. Save a larger profile from a browser instead.
+Every archive is checked before it is kept. It may hold only regular files and directories, under relative paths. Links, device files, and paths outside the directory fail with `400 archive_invalid`. Compress with zstd at level 19 or lower, without `--long` or `--ultra`. An archive is at most 256 MiB, and 1 GiB unpacked. An upload through `api.platinum.dev` carries at most 100 MiB. Save a larger profile from a browser instead.
 
 Cookies and passwords travel only in a profile from Linux Chromium with `--password-store=basic`. Playwright uses that store on Linux by default. Desktop Chrome on macOS keeps its key in the Keychain. On Windows, the key is bound to the machine. Such a profile loads, but its cookies and saved passwords cannot be read. Sign in inside a Platinum browser instead, then save it.
 
@@ -700,6 +700,7 @@ Errors use the standard `{ error, code }` shape.
 | `profile_chromium_newer` | 409 | A newer Chromium wrote the full profile than the browser runs. It never loads into an older one. |
 | `archive_invalid` | 400 | The archive is not a usable profile archive. The message says why. |
 | `profile_storage_unavailable` | 503 | Full profiles need object storage, which cannot be reached. Storage-state profiles still work. |
+| `profile_archive_busy` | 429 | Your organization already runs 2 archive uploads or full saves on this API node. Retry after `Retry-After` seconds. |
 | `profile_sealed` | 409 | You cannot make a sealed profile exportable again. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB, or a full profile's archive is over its limit. |
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
@@ -728,6 +729,7 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Page size for `list` | 1 to 200, default 50 |
 | Full profile archive | 256 MiB compressed, 1 GiB unpacked, 200,000 files; 100 MiB per upload through `api.platinum.dev` |
 | Full profile versions kept | 3, the current one included |
+| Full profile uploads and saves at once | 2 per organization on each API node |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Metadata filter keys per `list` | 5 |
 

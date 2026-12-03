@@ -14,7 +14,8 @@ import {
   type ArchiveLimits,
 } from './profileArchive';
 import { secretsKeyId } from '../secrets';
-import { tar, zst, userDataDir, type TarEntry } from '../test/profileArchiveFixture';
+import { header, tar, zst, userDataDir, type TarEntry } from '../test/profileArchiveFixture';
+import { constants as zc, createZstdCompress } from 'node:zlib';
 
 
 const PROFILE: TarEntry[] = userDataDir();
@@ -52,15 +53,14 @@ describe('an archive on the way in', () => {
     expect((await refusal(zst(tar([...PROFILE, { name: `Default/${'a'.repeat(120)}/../../../../evil`, body: 'x', gnuLong: true }])))).message).toMatch(/leaves/);
   });
 
-  test('links are refused, symbolic or hard, wherever they point; a running Chromium\'s Singleton links are tolerated', async () => {
+  test('links are refused, symbolic or hard, wherever they point, Singleton links included', async () => {
     for (const [type, link] of [['2', '/etc/shadow'], ['2', '../../outside'], ['2', 'Cookies'], ['1', 'Default/Cookies']]) {
       const e = await refusal(zst(tar([...PROFILE, { name: 'Default/link', type, link }])));
       expect(e.code).toBe('archive_invalid');
       expect(e.message).toMatch(type === '2' ? /symbolic link/ : /hard link/);
     }
-    const facts = await inspectArchive([zst(tar([...PROFILE, { name: './SingletonLock', type: '2', link: 'host-1234' }, { name: './SingletonSocket', type: '2', link: '/tmp/x/s' }]))], LIMITS);
-    expect(facts.pruned).toBe(2);
-    // Only at the top: a link named like one deeper down is still a link.
+    // A running Chromium's Singleton links too: an archive is made from a closed browser.
+    expect((await refusal(zst(tar([...PROFILE, { name: './SingletonLock', type: '2', link: 'host-1234' }])))).message).toMatch(/symbolic link/);
     expect((await refusal(zst(tar([...PROFILE, { name: 'Default/SingletonLock', type: '2', link: '/etc' }])))).message).toMatch(/symbolic link/);
   });
 
@@ -218,4 +218,67 @@ test('the archives the giga check uploads are what it says: two usable profiles 
   const blob = (name: string) => Buffer.from(new RegExp(`${name} = base64\\.b64decode\\(\\s*"([A-Za-z0-9+/=]+)"\\)`).exec(src)![1], 'base64');
   for (const name of ['_ARCHIVE_A', '_ARCHIVE_B']) expect((await inspectArchive([blob(name)], LIMITS)).chromiumVersion).toBe('155.0.8059.84');
   expect((await refusal(blob('_ARCHIVE_TRAVERSAL'))).message).toMatch(/leaves the profile directory/);
+});
+
+// ── review findings: what GNU tar would read differently, and decompression cost ──
+
+/** Two entries GNU tar would unpack if the parser skipped them as a body: a link out of the profile and a hidden file. */
+const hidden = Buffer.concat([header('Default/evil', '2', 0, 0o777, '/etc'), header('Default/smuggled', '0', 0, 0o644)]);
+
+describe('archives GNU tar reads differently from the checker are refused', () => {
+  test('(a) a directory entry with a size: GNU tar reads its "body" as more entries', async () => {
+    const e = await refusal(zst(tar([...PROFILE, { name: 'Default/x/', type: '5', size: hidden.length, raw: hidden }])));
+    expect([e.code, e.message]).toEqual(['archive_invalid', expect.stringMatching(/"Default\/x" is a directory with a size/)]);
+  });
+  test('(b) a top-level Singleton link with a size, and Singleton links at all', async () => {
+    expect((await refusal(zst(tar([...PROFILE, { name: 'SingletonLock', type: '2', link: 'host-1', size: hidden.length, raw: hidden }])))).message)
+      .toMatch(/symbolic link/);
+    expect((await refusal(zst(tar([...PROFILE, { name: './SingletonLock', type: '2', link: 'host-1234' }])))).message)
+      .toMatch(/symbolic link.*close Chromium before archiving/);
+  });
+  test('(c) a pax path and a GNU long name on one entry', async () => {
+    const e = await refusal(zst(tar([...PROFILE, { name: 'SingletonLock', type: '0', body: 'x', pax: { path: 'Default/evil' }, gnuLong: true }])));
+    expect(e.message).toMatch(/both a pax path and a GNU long name/);
+  });
+  test('(d) a global pax header', async () => {
+    const e = await refusal(zst(tar([...PROFILE, { name: 'Default/after', body: 'x', pax: { path: 'Default/evil' }, paxGlobal: true }])));
+    expect(e.message).toMatch(/global pax header/);
+  });
+  test('(e) GNU sparse and other GNU pax keys', async () => {
+    const e = await refusal(zst(tar([...PROFILE, { name: 'Default/ok', body: 'x', pax: { path: 'Default/ok', 'GNU.sparse.name': 'Default/renamed' } }])));
+    expect(e.message).toMatch(/pax key GNU\.sparse\.name/);
+  });
+  test('a regular file whose name ends in a slash (old tars read it as a directory) and a second long name', async () => {
+    expect((await refusal(zst(tar([...PROFILE, { name: 'Default/d/', type: '0', size: hidden.length, raw: hidden }])))).message).toMatch(/ends in a slash/);
+    const twoNames = Buffer.concat([tar(PROFILE, false), header('././@LongLink', 'L', 8, 0o644), Buffer.from('Default/a'.padEnd(512, '\0')),
+      header('././@LongLink', 'L', 8, 0o644), Buffer.from('Default/b'.padEnd(512, '\0')), header('x', '0', 0, 0o644), Buffer.alloc(1024)]);
+    expect((await refusal(zst(twoNames))).message).toMatch(/two GNU long names/);
+  });
+});
+
+describe('decompression stays cheap', () => {
+  test('a zstd frame with a window over 8 MiB (zstd --long, --ultra) is refused before it is decoded', async () => {
+    const z = createZstdCompress({ params: { [zc.ZSTD_c_windowLog]: 27, [zc.ZSTD_c_enableLongDistanceMatching]: 1 } });
+    const parts: Buffer[] = [];
+    z.on('data', (d: Buffer) => parts.push(d));
+    const ended = new Promise((r) => z.on('end', r));
+    z.end(tar(PROFILE));
+    await ended;
+    const e = await refusal(Buffer.concat(parts));
+    expect(e.message).toMatch(/window over 8 MiB.*zstd -19 or lower/);
+  });
+  test('padding after the end of the archive is capped at one tar record (10 KiB): a stream of zeros is refused', async () => {
+    expect((await inspectArchive([zst(Buffer.concat([tar(PROFILE), Buffer.alloc(10240 - 1024)]))], LIMITS)).files).toBe(4);
+    const e = await refusal(zst(Buffer.concat([tar(PROFILE), Buffer.alloc(2 << 20)])), { ...LIMITS, maxUnpackedBytes: 64 << 20 });
+    expect(e.message).toMatch(/more than 10240 bytes follow the end of the archive/);
+  });
+  test('an archive the way a capture writes it (node zstd, level 3, no size given) passes', async () => {
+    const z = createZstdCompress({ params: { [zc.ZSTD_c_compressionLevel]: 3 } });
+    const parts: Buffer[] = [];
+    z.on('data', (d: Buffer) => parts.push(d));
+    const ended = new Promise((r) => z.on('end', r));
+    z.end(tar([...PROFILE, { name: 'Default/blob', body: randomBytes(3 << 20) }]));
+    await ended;
+    expect((await inspectArchive([Buffer.concat(parts)], { ...LIMITS, maxArchiveBytes: 8 << 20, maxUnpackedBytes: 16 << 20 })).files).toBe(5);
+  });
 });

@@ -21,7 +21,7 @@
 // of the profile directory, so an uploaded archive that carries them still loads clean.
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { createZstdDecompress } from 'node:zlib';
+import { constants as zlibConstants, createZstdDecompress } from 'node:zlib';
 import { decryptWithAad, encryptWithAad, secretsKeyId, type EncryptedSecretV2 } from '../secrets';
 
 /** A refusal of an archive: the status and code the API answers with. */
@@ -163,6 +163,14 @@ const MAX_NAME_BYTES = 255;
 
 const invalid = (why: string) => new ArchiveError(400, 'archive_invalid', `not a usable profile archive: ${why}`);
 
+/** The largest zstd window the checker decodes: 8 MiB (log 23), what `zstd -19` uses at most. A
+ *  frame asking for more (`zstd --long`, `--ultra`) would make every open upload hold that much. */
+export const ZSTD_WINDOW_LOG_MAX = 23;
+/** What may follow the end-of-archive blocks: zero padding up to one tar record (20 blocks). */
+export const TRAILING_PADDING_MAX = 10240;
+/** pax keys GNU tar reads that change what it unpacks (sparse maps and renames, dump dirs, volumes). */
+const PAX_GNU_KEY = /^GNU\./;
+
 const cstr = (b: Buffer, off: number, len: number) => {
   const s = b.subarray(off, off + len);
   const z = s.indexOf(0);
@@ -210,7 +218,7 @@ export function checkedPath(raw: string): string {
   return path;
 }
 
-type Pending = { path?: string; size?: number; linkpath?: string };
+type Pending = { path?: string; size?: number; linkpath?: string; paxPath?: boolean; longName?: boolean; pax?: boolean };
 
 /**
  * Checks a profile archive as it streams past, chunk by chunk, holding at most one tar header
@@ -227,7 +235,8 @@ export class ArchiveInspector {
   private pruned = 0;
   private hash = createHash('sha256');
   private head: number[] = [];
-  private z = createZstdDecompress();
+  private z = createZstdDecompress({ params: { [zlibConstants.ZSTD_d_windowLogMax]: ZSTD_WINDOW_LOG_MAX } });
+  private trailing = 0;
   private failure: Error | null = null;
   private ended: Promise<void>;
   // tar state
@@ -251,7 +260,12 @@ export class ArchiveInspector {
     });
     this.ended = new Promise((resolve) => {
       this.z.on('end', () => resolve());
-      this.z.on('error', (e: Error) => { this.fail(this.failure ?? invalid(`the zstd stream is corrupt (${e.message})`)); resolve(); });
+      this.z.on('error', (e: Error) => {
+        this.fail(this.failure ?? (/too much memory|window/i.test(e.message)
+          ? invalid('it was compressed with a window over 8 MiB (zstd --long or --ultra); compress with zstd -19 or lower')
+          : invalid(`the zstd stream is corrupt (${e.message})`)));
+        resolve();
+      });
       this.z.on('close', () => resolve());
     });
   }
@@ -340,7 +354,10 @@ export class ArchiveInspector {
         this.padRemaining -= n; off += n;
         if (this.padRemaining === 0) this.mode = 'header';
       } else {
-        // After the end marker only zero padding may follow (tar pads to its record size).
+        // After the end marker only zero padding may follow, up to tar's record size: anything more
+        // is a stream of zeros decompressed for nothing.
+        this.trailing += d.length - off;
+        if (this.trailing > TRAILING_PADDING_MAX) throw invalid(`more than ${TRAILING_PADDING_MAX} bytes follow the end of the archive`);
         for (let i = off; i < d.length; i++) if (d[i] !== 0) throw invalid('data follows the end of the archive');
         off = d.length;
       }
@@ -364,7 +381,9 @@ export class ArchiveInspector {
     if (!body || !kind) return;
     if (kind === 'pax') {
       const r = paxRecords(body);
-      if (r.path !== undefined) this.pending.path = r.path;
+      const gnu = Object.keys(r).find((k) => PAX_GNU_KEY.test(k));
+      if (gnu) throw invalid(`pax key ${gnu.slice(0, 40)} is not accepted (GNU sparse, dump and volume records)`);
+      if (r.path !== undefined) { this.pending.path = r.path; this.pending.paxPath = true; }
       if (r.linkpath !== undefined) this.pending.linkpath = r.linkpath;
       if (r.size !== undefined) {
         const n = Number(r.size);
@@ -373,6 +392,7 @@ export class ArchiveInspector {
       }
     } else if (kind === 'gnu-name') {
       this.pending.path = cstr(body, 0, body.length);
+      this.pending.longName = true;
     } else if (kind === 'gnu-link') {
       this.pending.linkpath = cstr(body, 0, body.length);
     } else if (kind === 'last-version') {
@@ -396,15 +416,22 @@ export class ArchiveInspector {
     let size = octal(h, 124, 12, 'size');
     const magic = h.subarray(257, 263).toString('latin1');
 
-    // Metadata entries describe the next header.
-    if (type === 'x' || type === 'L' || type === 'K' || type === 'g') {
+    // Metadata entries describe the next header. Only one of each, and never both names: GNU tar
+    // and this checker would then disagree on which one the entry has. A global pax header would
+    // apply to every later entry, so none is taken.
+    if (type === 'g') throw invalid('a global pax header is not accepted');
+    if (type === 'x' || type === 'L' || type === 'K') {
       if (size > MAX_META_BYTES) throw invalid('a pax or long-name header is too large');
-      this.startBody(size, type === 'x' ? 'pax' : type === 'L' ? 'gnu-name' : type === 'K' ? 'gnu-link' : null);
+      if (type === 'x' && this.pending.pax) throw invalid('an entry has two pax headers');
+      if (type === 'L' && this.pending.longName) throw invalid('an entry has two GNU long names');
+      if (type === 'x') this.pending.pax = true;
+      this.startBody(size, type === 'x' ? 'pax' : type === 'L' ? 'gnu-name' : 'gnu-link');
       return;
     }
 
     const pending = this.pending;
     this.pending = {};
+    if (pending.paxPath && pending.longName) throw invalid('an entry has both a pax path and a GNU long name');
     let raw = pending.path;
     if (raw === undefined) {
       raw = cstr(h, 0, 100);
@@ -424,21 +451,24 @@ export class ArchiveInspector {
     switch (type) {
       case '0': case '7': {
         if (path === '') throw invalid('a file entry has no name');
+        // Older tars read a regular-file entry named with a trailing slash as a directory.
+        if (raw.endsWith('/')) throw invalid(`the file entry ${JSON.stringify(path.slice(0, 120))} ends in a slash`);
         this.files++;
         if (isPruned) this.pruned++;
         this.startBody(size, path === 'Last Version' && size <= 64 ? 'last-version' : null);
         return;
       }
       case '5': {
+        // GNU tar reads no body for a directory: what this size would skip, it unpacks as entries.
+        if (size !== 0) throw invalid(`${JSON.stringify(path.slice(0, 120))} is a directory with a size`);
         this.dirs++;
         if (isPruned) this.pruned++;
-        this.startBody(size, null);
+        this.startBody(0, null);
         return;
       }
       case '2':
-        // A running Chromium's lock links: never extracted (PRUNED), so tolerated.
-        if (isPruned && !path.includes('/') && path.startsWith('Singleton')) { this.pruned++; this.startBody(size, null); return; }
-        throw invalid(`${JSON.stringify(path.slice(0, 120))} is a symbolic link; a profile archive holds files and directories only`);
+        throw invalid(`${JSON.stringify(path.slice(0, 120))} is a symbolic link; a profile archive holds files and directories only`
+          + (path.split('/').pop()!.startsWith('Singleton') ? ' (close Chromium before archiving: a running one leaves Singleton* links)' : ''));
       case '1':
         throw invalid(`${JSON.stringify(path.slice(0, 120))} is a hard link; a profile archive holds files and directories only`);
       case '3': case '4':

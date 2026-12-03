@@ -47,6 +47,9 @@ const guestSteps: { op: string; sandboxId: string; args?: any }[] = [];
 let captureArchive: Uint8Array = profileArchive();
 let loadAnswer: Record<string, unknown> = { ok: true, chromium_version: '155.0.8059.84' };
 let loadedBytes: Buffer | null = null;
+// A capture exec that never answers (the control plane's timeout, a lost guest connection).
+let captureThrows = false;
+let probes = 0;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
@@ -54,6 +57,7 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'node' && cmd[3] === 'archive-capture') {
       const args = JSON.parse(cmd[4]);
       guestSteps.push({ op: 'capture', sandboxId, args });
+      if (captureThrows) throw new Error('vsock exec: no answer within 120000 ms');
       guestFs.set(`${sandboxId}:${args.out}`, captureArchive);
       return { ok: true, exit_code: 0, stdout: JSON.stringify({ ok: true, path: args.out, bytes: captureArchive.length, unpacked_bytes: 1, chromium_version: '155.0.8059.84' }) + '\n' };
     }
@@ -66,8 +70,11 @@ mock.module('../invmAgent', () => ({
       return { ok: true, exit_code: loadAnswer.ok ? 0 : 1, stdout: JSON.stringify(loadAnswer) + '\n' };
     }
     if (cmd[0] === 'mkdir') { guestSteps.push({ op: 'mkdir', sandboxId, args: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[0] === 'sh' && cmd[2]?.includes('kill -CONT')) { guestSteps.push({ op: 'release', sandboxId, args: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) return { ok: true, exit_code: 0, stdout: '' };
     // Every other exec is the CDP probe: Chromium answers.
+    probes++;
+    guestSteps.push({ op: 'probe', sandboxId });
     return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/155.0.8059.84"}\n' };
   },
   readFileStream: async (sandboxId: string, path: string) => {
@@ -133,7 +140,9 @@ beforeEach(() => {
   captureArchive = profileArchive();
   loadAnswer = { ok: true, chromium_version: '155.0.8059.84' };
   loadedBytes = null;
+  captureThrows = false;
   delete process.env.PT_BROWSER_PROFILE_ARCHIVE_MAX_BYTES;
+  delete process.env.PT_BROWSER_PROFILE_ARCHIVE_CONCURRENCY;
 });
 afterAll(async () => {
   setProfileArchiveStoreForTests(undefined);
@@ -259,7 +268,7 @@ dbTest('save-profile format full captures a running browser; a create with the p
   const started = await call(orgA, 'POST', '/v1/browsers', { name: 'signed-in', profile_id: pid });
   expect(started.status).toBe(201);
   const load = guestSteps.find((s) => s.op === 'load')!;
-  expect(load.args).toMatchObject({ dir: '/var/lib/platinum-browser/profile', user: 'kernel', version: '155.0.8059.84', parts: 1 });
+  expect(load.args).toMatchObject({ dir: '/var/lib/platinum-browser/profile', user: 'kernel', version: '155.0.8059.84', parts: 1, maxEntries: 200000 });
   expect(load.args.exclude).toContain('Singleton*');
   expect(load.args.exclude).not.toContain('CacheStorage');
   expect(sha(loadedBytes!)).toBe(sha(captureArchive));
@@ -376,4 +385,41 @@ dbTest('two saves at once each get a version; the last to finish is current and 
   const v = await call(orgA, 'GET', `/v1/browsers/profiles/${pid}/versions`);
   expect(v.body.versions.map((x: any) => x.version)).toEqual([2, 1]);
   expect([1, 2]).toContain(v.body.current);
+});
+
+dbTest('a capture whose exec fails lets Chromium go at once and waits for it, instead of leaving it stopped for the guest watchdog', async () => {
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'capture-lost', format: 'full' });
+  const b = await call(orgA, 'POST', '/v1/browsers', { name: 'lost' });
+  guestSteps.length = 0;
+  captureThrows = true;
+  const r = await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: pid });
+  expect([r.status, r.body.code]).toEqual([502, 'browser_profile_save_failed']);
+  const ops = guestSteps.filter((s) => s.sandboxId === b.body.sandbox_id).map((s) => s.op);
+  // The capture, then the release (end the capture, continue the supervisor), then the CDP probe.
+  expect(ops.indexOf('release')).toBeGreaterThan(ops.indexOf('capture'));
+  expect(ops.lastIndexOf('probe')).toBeGreaterThan(ops.indexOf('release'));
+  expect((await call(orgA, 'GET', `/v1/browsers/profiles/${pid}`)).body.archive).toBeNull();
+  await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
+});
+
+dbTest('archive uploads and captures of one org are capped at once: another waits with 429 and Retry-After; another org is not held up', async () => {
+  process.env.PT_BROWSER_PROFILE_ARCHIVE_CONCURRENCY = '1';
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'one-at-a-time', format: 'full' });
+  const archive = profileArchive();
+  let release!: () => void;
+  const stalled = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(archive.subarray(0, 10)); release = () => { c.enqueue(archive.subarray(10)); c.close(); }; },
+  });
+  const first = appAs(orgA).request(`/v1/browsers/profiles/${pid}/archive`, { method: 'PUT', body: stalled, duplex: 'half' } as RequestInit);
+  await Bun.sleep(100);
+  const second = await upload(orgA, pid, archive);
+  expect([second.status, second.body.code]).toEqual([429, 'profile_archive_busy']);
+  expect(Number(second.headers.get('retry-after'))).toBeGreaterThan(0);
+  // The cap is per org.
+  const { body: { id: other } } = await call(orgB, 'POST', '/v1/browsers/profiles', { name: 'other-org', format: 'full' });
+  expect((await upload(orgB, other, archive)).status).toBe(200);
+  release();
+  expect((await first).status).toBe(200);
+  // The slot is free again once the first one is done.
+  expect((await upload(orgA, pid, archive)).status).toBe(200);
 });

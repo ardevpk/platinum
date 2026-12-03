@@ -46,7 +46,10 @@ const bad = (c: any, e: z.ZodError) =>
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
   catch (e) {
-    if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
+    if (e instanceof BrowserError) {
+      if (e.retryAfterS) c.header('Retry-After', String(e.retryAfterS));
+      return c.json({ error: e.message, code: e.code }, e.status as any);
+    }
     throw e;
   }
 }
@@ -169,7 +172,8 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = c.req.raw.body;
     if (!body) return c.json({ error: 'body: expected a tar.zst of a Chromium user-data-dir', code: 'bad_request' }, 400);
     let res: Response;
-    try { res = await held(c, () => answer(c, () => profiles.putProfileArchive(c.get('auth'), pid, body))); }
+    // Not held past the idle timeout: the body is streaming, and an upload that stops sending is cut off.
+    try { res = await answer(c, () => profiles.putProfileArchive(c.get('auth'), pid, body)); }
     catch (e) {
       // The body itself failed: past the request cap, or cut off. Anything else is a fault for apiOnError.
       if ((e as Error)?.name !== 'ArchiveSourceError') throw e;

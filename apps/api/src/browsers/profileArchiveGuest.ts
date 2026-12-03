@@ -22,8 +22,14 @@
 // start one on a half-swapped or half-copied directory, the script stops the supervisor's shell
 // (SIGSTOP; the parent of Chromium's browser process) for the few seconds the copy or the swap
 // takes, and continues it (SIGCONT) when done, on every way out: the exit handler, and a detached
-// watchdog that continues it after HOLD_MAX_S should this script itself be killed. Open tabs and
-// CDP connections do not survive the restart.
+// watchdog that continues it after HOLD_MAX_S should this script itself be killed. The copy has
+// HOLD_COPY_S from the stop to finish, else it is given up and Chromium let go: inside the control
+// plane's exec timeout (profiles.ts CAPTURE_TIMEOUT_MS), so the control plane always hears the
+// answer and never leaves Chromium stopped. Open tabs and CDP connections do not survive the restart.
+//
+// After unpacking, a load walks the new directory without following links and refuses anything
+// but regular files and directories, setuid or setgid bits, and more entries than the control
+// plane allows: whatever the archive checker and GNU tar read differently, no link is swapped in.
 
 export const ARCHIVE_GUEST_SCRIPT = String.raw`
 const fs = require('fs');
@@ -31,7 +37,8 @@ const path = require('path');
 const zlib = require('zlib');
 const { spawn, spawnSync } = require('child_process');
 const [mode, raw] = process.argv.slice(1);
-const HOLD_MAX_S = 180;
+const HOLD_COPY_S = 90;
+const HOLD_MAX_S = 110;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function answer(o) { process.stdout.write(JSON.stringify(o) + '\n'); process.exit(o.ok ? 0 : 1); }
 function fail(error, code) { answer(code ? { ok: false, error, code } : { ok: false, error }); }
@@ -127,7 +134,7 @@ function stageDir(dir) {
 
 function waitExit(child) { return new Promise((r) => child.on('close', (code, sig) => r(code === null ? 128 : code))); }
 
-async function tarTo(file) {
+async function tarTo(file, deadline) {
   const t = run(asUser(['tar', '-C', a.dir, '--sort=name', '--numeric-owner', ...excludes(), '-cf', '-', '.']), { stdio: ['ignore', 'pipe', 'pipe'], cwd: '/' });
   let err = '', unpacked = 0, bytes = 0, over = null;
   t.stderr.on('data', (d) => { err = (err + d).slice(-1500); });
@@ -137,8 +144,10 @@ async function tarTo(file) {
   t.stdout.on('data', (d) => { unpacked += d.length; if (!over && unpacked > a.maxUnpacked) { over = 'the profile unpacks to more than ' + a.maxUnpacked + ' bytes'; t.kill('SIGKILL'); } });
   z.on('data', (d) => { bytes += d.length; if (!over && bytes > a.maxBytes) { over = 'the profile archive is over ' + a.maxBytes + ' bytes'; t.kill('SIGKILL'); } });
   t.stdout.pipe(z).pipe(w);
+  const timer = setTimeout(() => { if (!over) { over = 'the copy took longer than ' + HOLD_COPY_S + ' s'; t.kill('SIGKILL'); } }, Math.max(0, deadline - Date.now()));
   const [code] = await Promise.all([waitExit(t), new Promise((r) => w.on('close', r))]);
-  if (over) throw Object.assign(new Error(over), { code: 'payload_too_large' });
+  clearTimeout(timer);
+  if (over) throw Object.assign(new Error(over), over.startsWith('the copy took') ? {} : { code: 'payload_too_large' });
   // 1: a file changed while it was read. Chromium is stopped, so nothing of the profile's did.
   if (code !== 0 && code !== 1) throw new Error('tar exited ' + code + ': ' + err.trim().split('\n').pop());
   return { bytes, unpacked };
@@ -164,6 +173,25 @@ async function untarInto(dest) {
   const [code] = await Promise.all([waitExit(t), feed.catch((e) => { t.kill('SIGKILL'); throw e; })]);
   if (zerr) throw new Error('the archive does not decompress: ' + zerr.message);
   if (code !== 0) throw new Error('tar exited ' + code + ': ' + err.trim().split('\n').pop());
+}
+
+// Every entry under dir, never following a link: regular files and directories only, no setuid or
+// setgid, at most a.maxEntries of them.
+function verifyTree(dir) {
+  let n = 0;
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      const rel = path.relative(dir, p);
+      if (++n > (a.maxEntries || 200000)) throw new Error('the profile holds more than ' + (a.maxEntries || 200000) + ' entries');
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink()) throw new Error(JSON.stringify(rel.slice(0, 120)) + ' is a symbolic link');
+      if (!st.isFile() && !st.isDirectory()) throw new Error(JSON.stringify(rel.slice(0, 120)) + ' is not a regular file or a directory');
+      if (st.mode & 0o6000) throw new Error(JSON.stringify(rel.slice(0, 120)) + ' is setuid or setgid');
+      if (st.isDirectory()) walk(p);
+    }
+  };
+  walk(dir);
 }
 
 function chromiumVersion(b) {
@@ -192,10 +220,11 @@ async function capture() {
   if (b.error) fail(b.error);
   stageDir(path.dirname(a.out));
   const release = hold(b);
+  const deadline = Date.now() + HOLD_COPY_S * 1000;
   let r;
   try {
     if (!(await stop(b, true))) throw new Error('Chromium did not stop');
-    r = await tarTo(a.out);
+    r = await tarTo(a.out, deadline);
   } catch (e) {
     try { fs.unlinkSync(a.out); } catch {}
     dropLocks(a.dir);
@@ -227,6 +256,7 @@ async function load() {
       fs.lchownSync(fresh, +id.stdout.trim(), +gid.stdout.trim());
     }
     await untarInto(fresh);
+    verifyTree(fresh);
   } catch (e) {
     spawn('rm', ['-rf', fresh], { detached: true, stdio: 'ignore' }).unref();
     fail('the profile could not be unpacked: ' + String(e && e.message || e));
@@ -258,9 +288,18 @@ async function load() {
 export type ArchiveCaptureArgs = { dir: string; out: string; port: number; user?: string; exclude: string[]; maxBytes: number; maxUnpacked: number };
 /** What archive-load is told: the profile directory, the staged parts, the user to unpack as, what
  *  to leave out, and the Chromium version that wrote the profile. */
-export type ArchiveLoadArgs = { dir: string; stage: string; parts: number; user?: string; exclude: string[]; version: string };
+export type ArchiveLoadArgs = { dir: string; stage: string; parts: number; user?: string; exclude: string[]; version: string; maxEntries: number };
 
 /** argv for execInvm: capture the running browser's profile directory into `out`. */
 export const archiveCaptureCmd = (a: ArchiveCaptureArgs): string[] => ['node', '-e', ARCHIVE_GUEST_SCRIPT, 'archive-capture', JSON.stringify(a)];
 /** argv for execInvm: load the staged archive into the running browser's profile directory. */
 export const archiveLoadCmd = (a: ArchiveLoadArgs): string[] => ['node', '-e', ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify(a)];
+
+/** argv for execInvm after a capture whose exec failed (a timeout, a lost guest connection): ends
+ *  that capture if it still runs, and continues a supervisor it left stopped, so Chromium starts
+ *  again now rather than when the watchdog fires. */
+export const releaseHoldCmd = (): string[] => ['sh', '-c',
+  'for d in /proc/[0-9]*; do l=$(tr "\\0" " " <$d/cmdline 2>/dev/null) || continue; case "$l" in '
+  + '"node -e "*archive-capture*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; '
+  + 'for d in /proc/[0-9]*; do s=$(awk \'{print $3}\' $d/stat 2>/dev/null); [ "$s" = T ] || continue; '
+  + 'l=$(tr "\\0" " " <$d/cmdline 2>/dev/null); case "$l" in "sh -c exec >>/var/log/pt-app.log"*) kill -CONT "${d#/proc/}";; esac; done; true'];
