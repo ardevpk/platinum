@@ -605,7 +605,7 @@ def browsers_resume_twice(ctx):
                     raise Fail(f"CDP does not answer after resume {n}")
                 if n == 2:
                     # Written on a cold-booted disk and NOT synced: the pause must keep it.
-                    ctx.exec(sid, "echo kept > /var/tmp/giga-resume-mark", check_rc=False)
+                    ctx.exec(sid, "echo kept > /var/tmp/giga-resume-mark")  # a failed write fails here, as itself
                 if n == 3:
                     kept, _, _ = ctx.exec(sid, "cat /var/tmp/giga-resume-mark 2>&1", check_rc=False)
                     if "kept" not in kept:

@@ -3,9 +3,12 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -34,50 +37,125 @@ func TestExt4NeedsRecoveryReadsTheSuperblockFlag(t *testing.T) {
 	}
 }
 
-func TestReplayRunsOnlyWhenTheJournalNeedsIt(t *testing.T) {
+func TestReplayRunsOnlyWhenTheJournalNeedsItAndAFailedReplayStopsTheBoot(t *testing.T) {
 	prev := replayJournalRun
 	t.Cleanup(func() { replayJournalRun = prev })
 	calls := 0
-	replayJournalRun = func(path string) (fsckOutcome, error) {
+	clear := func(path string) error {
 		calls++
 		b, _ := os.ReadFile(path)
 		binary.LittleEndian.PutUint32(b[1024+0x60:], binary.LittleEndian.Uint32(b[1024+0x60:])&^ext4IncompatRecover)
-		return fsckOutcome{Repaired: true}, os.WriteFile(path, b, 0o644)
+		return os.WriteFile(path, b, 0o644)
 	}
-	replayJournalBeforeOfflineWrite("sbx_test", writeSuperblock(t, 0xEF53, 0x2c2))
-	if calls != 0 {
-		t.Fatalf("a clean image was replayed (%d calls)", calls)
+	replayJournalRun = clear
+	if err := replayJournalBeforeOfflineWrite("sbx_test", writeSuperblock(t, 0xEF53, 0x2c2)); err != nil || calls != 0 {
+		t.Fatalf("a clean image: err=%v calls=%d", err, calls)
 	}
 	dirty := writeSuperblock(t, 0xEF53, 0x2c2|ext4IncompatRecover)
-	replayJournalBeforeOfflineWrite("sbx_test", dirty)
-	if need, _ := ext4NeedsRecovery(dirty); calls != 1 || need {
-		t.Fatalf("dirty image: calls=%d still needs recovery=%v", calls, need)
+	if err := replayJournalBeforeOfflineWrite("sbx_test", dirty); err != nil || calls != 1 {
+		t.Fatalf("a dirty image: err=%v calls=%d", err, calls)
+	}
+	if need, _ := ext4NeedsRecovery(dirty); need {
+		t.Fatal("still needs recovery after the replay")
+	}
+	// A replay that leaves the flag set (debugfs exits 0 either way) stops the boot.
+	replayJournalRun = func(string) error { return nil }
+	if err := replayJournalBeforeOfflineWrite("sbx_test", writeSuperblock(t, 0xEF53, 0x2c2|ext4IncompatRecover)); err == nil {
+		t.Fatal("a replay that did not clear needs_recovery let the write go ahead")
 	}
 }
 
-// The real tools: the e2fsck invocation clears needs_recovery on a real ext4 image.
-func TestE2fsckJournalOnlyClearsNeedsRecovery(t *testing.T) {
-	for _, tool := range []string{"mkfs.ext4", "debugfs", "e2fsck"} {
+// The bug and the fix on a real image: a journal transaction holding /etc's directory,
+// inode-table and bitmap blocks (as a guest killed with / mounted leaves), then the boot
+// env written the old way (debugfs first, the replay after, as the kernel's mount did)
+// and the new way (journalReplayArgs first).
+func TestJournalReplayBeforeTheWriteKeepsTheDisk(t *testing.T) {
+	for _, tool := range []string{"mkfs.ext4", "debugfs", "e2fsck", "dumpe2fs"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s not installed", tool)
 		}
 	}
-	img := filepath.Join(t.TempDir(), "rootfs.ext4")
-	if out, err := exec.Command("mkfs.ext4", "-q", "-F", "-O", "has_journal", img, "64M").CombinedOutput(); err != nil {
-		t.Fatalf("mkfs: %v %s", err, out)
+	if out, _ := exec.Command("debugfs", "-R", "help", "/dev/null").CombinedOutput(); !strings.Contains(string(out), "journal_run") {
+		t.Skip("debugfs has no journal commands")
 	}
-	if out, err := exec.Command("debugfs", "-w", "-R", "feature needs_recovery", img).CombinedOutput(); err != nil {
-		t.Fatalf("debugfs: %v %s", err, out)
+	dir := t.TempDir()
+	run := func(stdin string, name string, args ...string) string {
+		t.Helper()
+		c := exec.Command(name, args...)
+		c.Dir = dir
+		if stdin != "" {
+			c.Stdin = strings.NewReader(stdin)
+		}
+		out, _ := c.CombinedOutput()
+		return string(out)
 	}
-	if need, err := ext4NeedsRecovery(img); err != nil || !need {
-		t.Fatalf("setup: need=%v err=%v", need, err)
+	if err := os.WriteFile(filepath.Join(dir, "old.env"), []byte("OLD=1\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	out, err := exec.Command("e2fsck", "-y", "-E", "journal_only", img).CombinedOutput()
-	if ee := (*exec.ExitError)(nil); err != nil && (!errors.As(err, &ee) || ee.ExitCode() > 2) {
-		t.Fatalf("e2fsck: %v %s", err, out)
+	var big strings.Builder
+	for i := 0; i < 160; i++ {
+		fmt.Fprintf(&big, "PT_BROWSER_K%d=value-%04d-abcdefghijklmnopqrstuvwxyz\n", i, i)
 	}
-	if need, _ := ext4NeedsRecovery(img); need {
-		t.Fatalf("e2fsck -E journal_only left needs_recovery set: %s", out)
+	if err := os.WriteFile(filepath.Join(dir, "new.env"), []byte(big.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirty := func(img string) {
+		run("", "mkfs.ext4", "-q", "-F", "-O", "has_journal", img, "64M")
+		run("", "debugfs", "-w", "-R", "mkdir /etc", img)
+		run("write old.env /etc/pt-env\n", "debugfs", "-w", "-f", "-", img)
+		num := func(out, re string) string {
+			m := regexp.MustCompile(re).FindStringSubmatch(out)
+			if m == nil {
+				t.Fatalf("no %q in %q", re, out)
+			}
+			return m[1]
+		}
+		blocks := []string{
+			num(run("", "debugfs", "-R", "blocks /etc", img), `(\d+)`),
+			num(run("", "debugfs", "-R", "imap /etc/pt-env", img), `located at block (\d+)`),
+			num(run("", "dumpe2fs", img), `Block bitmap at (\d+)`),
+			num(run("", "dumpe2fs", img), `Inode bitmap at (\d+)`),
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, img))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var txn []byte
+		for _, b := range blocks {
+			n, _ := strconv.Atoi(b)
+			txn = append(txn, raw[n*4096:(n+1)*4096]...)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "txn.bin"), txn, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("jo\njw -b "+strings.Join(blocks, ",")+" txn.bin\njc\n", "debugfs", "-w", "-f", "-", img)
+		if need, err := ext4NeedsRecovery(filepath.Join(dir, img)); err != nil || !need {
+			t.Fatalf("setup: %s needs_recovery=%v err=%v", img, need, err)
+		}
+	}
+	write := "rm /etc/pt-env\nwrite new.env /etc/pt-env\n"
+	fsckClean := func(img string) bool { return exec.Command("e2fsck", "-fn", filepath.Join(dir, img)).Run() == nil }
+	size := func(img string) int { // stdout only: debugfs puts its version banner on stderr
+		out, _ := exec.Command("debugfs", "-R", "cat /etc/pt-env", filepath.Join(dir, img)).Output()
+		return len(out)
+	}
+
+	dirty("before.img")
+	run(write, "debugfs", "-w", "-f", "-", "before.img")
+	run("", "debugfs", "-w", "-R", "journal_run", "before.img") // the kernel's replay at mount
+	if fsckClean("before.img") && size("before.img") == big.Len() {
+		t.Fatal("the old order no longer corrupts: this test no longer shows the bug")
+	}
+
+	dirty("after.img")
+	args := journalReplayArgs(filepath.Join(dir, "after.img"))
+	run("", args[0], args[1:]...)
+	if need, _ := ext4NeedsRecovery(filepath.Join(dir, "after.img")); need {
+		t.Fatal("journalReplayArgs left needs_recovery set")
+	}
+	run(write, "debugfs", "-w", "-f", "-", "after.img")
+	if !fsckClean("after.img") || size("after.img") != big.Len() {
+		t.Fatalf("replayed first: fsck clean=%v, /etc/pt-env %d bytes, want %d", fsckClean("after.img"), size("after.img"), big.Len())
 	}
 }
 

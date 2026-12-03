@@ -27,7 +27,12 @@ import (
 // second pause (fsfreeze) resumed in 4.1 s.
 //
 // So before any offline write the journal is replayed offline, the way the
-// kernel would have: e2fsck -E journal_only, only when the flag is set.
+// kernel would have, only when the flag is set: debugfs journal_run, which
+// replays and clears needs_recovery and checks nothing else (e2fsck -E
+// journal_only goes on into a full -y repair whenever its superblock check
+// fixes something: review of #3947). Reproduced offline in
+// TestJournalReplayBeforeTheWriteKeepsTheDisk: written first, the new file reads
+// 0 bytes and e2fsck exits 4; replayed first, it is whole and the check clean.
 
 // ext4NeedsRecovery reads an ext4 image's superblock: whether its journal still
 // has to be replayed (INCOMPAT_RECOVER).
@@ -51,28 +56,39 @@ const ext4IncompatRecover = 0x0004
 
 var errNotExt4 = errors.New("not an ext4 image")
 
-// replayJournalRun replays one image's journal (a var so tests stand in for e2fsck).
-var replayJournalRun = func(path string) (fsckOutcome, error) {
-	return fsckExt4CommandWithin(path, time.Minute, "e2fsck", "-y", "-E", "journal_only", path)
+// journalReplayArgs is the replay command for one image (the tests run the same).
+func journalReplayArgs(path string) []string {
+	return []string{"debugfs", "-w", "-R", "journal_run", path}
+}
+
+// replayJournalRun replays one image's journal (a var so tests stand in for debugfs).
+// debugfs exits 0 whether or not a command worked: the caller reads the flag back.
+var replayJournalRun = func(path string) error {
+	t := guestFS(path, journalReplayArgs(path)...)
+	t.Timeout = time.Minute
+	if out, err := t.combinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, truncateBytes(out, 300))
+	}
+	return nil
 }
 
 // replayJournalBeforeOfflineWrite replays the journal of an image about to be
-// written offline, when it has one to replay. It never fails the boot: a
-// replay that did not clear the flag is logged and reported, and the boot goes
-// on as it did before this existed.
-func replayJournalBeforeOfflineWrite(sandboxID, path string) {
+// written offline, when it has one to replay. A replay that did not clear the
+// flag fails the boot: writing anyway is what corrupts the disk, and a failed
+// disk-only resume puts the kept disk back for a retry (pause.go).
+func replayJournalBeforeOfflineWrite(sandboxID, path string) error {
 	need, err := ext4NeedsRecovery(path)
 	if err != nil || !need {
-		return
+		return nil
 	}
 	t0 := time.Now()
-	outcome, rerr := replayJournalRun(path)
-	still, _ := ext4NeedsRecovery(path)
-	if rerr != nil || still {
-		err := fmt.Errorf("journal replay before the offline env write left %s needing recovery: %v %s", path, rerr, outcome.Output)
+	rerr := replayJournalRun(path)
+	if still, serr := ext4NeedsRecovery(path); rerr != nil || serr != nil || still {
+		err := fmt.Errorf("the rootfs journal could not be replayed before the boot env write (%v %v); not booting a disk the write would corrupt", rerr, serr)
 		log.Printf("[host-agent] %s: %v", sandboxID, err)
 		captureErr(err, "rootfs-journal-replay", map[string]string{"sandboxId": sandboxID})
-		return
+		return err
 	}
 	log.Printf("[host-agent] %s: replayed the rootfs journal before writing its env (%dms)", sandboxID, time.Since(t0).Milliseconds())
+	return nil
 }

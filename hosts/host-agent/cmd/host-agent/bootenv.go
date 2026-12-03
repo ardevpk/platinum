@@ -249,7 +249,9 @@ func prepareBootEnv(sandboxID, overlayPath, jailDir string, rootVol bool, egress
 	// A disk whose guest was killed mid-mount (every disk-only stop) still has a
 	// journal to replay; debugfs would write under it (rootfs_journal_replay.go).
 	if ca != nil || len(bootEnv) > 0 {
-		replayJournalBeforeOfflineWrite(sandboxID, overlayPath)
+		if err := replayJournalBeforeOfflineWrite(sandboxID, overlayPath); err != nil {
+			return err
+		}
 	}
 	if ca != nil {
 		caEnv, err := prepareCAInOverlay(overlayPath, jailDir, ca)
