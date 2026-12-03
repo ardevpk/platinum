@@ -887,16 +887,26 @@ Create the browser with `solve_captchas: true`. The browser then clicks the chec
 ```ts
 const browser = await client.browsers.create({ solve_captchas: true, proxy: { type: "managed" } });
 ```
+```python
+browser = client.browsers.create(solve_captchas=True, proxy={"type": "managed"})
+```
 ```bash
+pt browser create --solve-captchas
+```
+```curl
 curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"solve_captchas": true, "proxy": {"type": "managed"}}'
 ```
 
 - For each widget, it waits 3 seconds for a pass without a click. Then it moves the mouse to the checkbox the way a hand does and clicks. It tries up to three times, 8 seconds apart.
-- It runs no script in the page and never reads the token. The page gets ordinary mouse events, as from a person's mouse.
-- It does not solve reCAPTCHA, hCaptcha or GeeTest.
+- It never reads the token, and the page's own scripts see no code of it. The page gets ordinary mouse events, as from a person's mouse.
+- It presses only when the widget itself is under the pointer, checked just before the press and again before the release. A page that lays another site's button over the checkbox gets no click.
+- A page gets at most three clicks a minute, however many widgets it shows.
+- While your client types into a field of the page, it waits. After its click, the focus goes back to where it was.
+- It does not solve reCAPTCHA, hCaptcha or GeeTest. It does not solve a widget inside another site's frame, or one on a `cloudflare.com` page (the widget is then part of the page, not a frame of its own).
+- In the dashboard, select **Browsers**, then **New browser**, then **Solve CAPTCHAs automatically**.
 - The create's answer says `"solve_captchas": true`. The setting is fixed at create.
-- `400` with `web_bot_auth: true`, or with `fingerprint: false`.
+- `400` with `web_bot_auth: true`, or with `fingerprint: false`. `502 browser_init_failed` when the solver cannot be set up in the browser; the create never answers `"solve_captchas": true` for a browser that does not run it.
 - On Dev, with a Playwright client that never clicks, headless browsers passed every try: the managed Turnstile widget 20 of 20 and the challenge page 20 of 20, with and without the managed proxy. Headful browsers with the managed proxy passed the widget 24 of 27 and the challenge page 32 of 40. They missed while the 2 GB browser was short of memory and Chromium was stopped to free it.
 
 ### Web Bot Auth browsers never solve
