@@ -159,7 +159,10 @@ lines; the file wins). Jobs cannot change these: a job cannot redirect
   an API or VM failure is a system failure (`SYSTEM_FAILURE_EXIT_CODE`).
 * **cancel / timeout**: gitlab-runner's SIGTERM makes the executor TERM the
   script's process group in the VM, then KILL it after 10 s.
-* **cleanup** finishes (with caches) or deletes the VM, then removes the state file.
+* **cleanup** ends a runner VM with `POST /v1/sandboxes/:id/runner/finish {success}`
+  (with or without caches; the API settles the caches and deletes the VM), and
+  deletes it directly when finish could not (or in template mode), then removes
+  the state file.
 
 Jobs run as root in the VM. Each VM is a separate kernel; nothing is shared
 between jobs except the caches you name.

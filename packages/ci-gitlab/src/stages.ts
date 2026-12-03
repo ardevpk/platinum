@@ -433,16 +433,26 @@ export async function cleanupStage(ctx: Ctx): Promise<number> {
     const api = await jobApi(ctx, s, st);
     const deadline = Date.now() + 300_000;
     const success = shouldPromote(s, st);
-    if (st.caches.length) {
+    // A runner VM is always ended with finish, success or not: it settles the
+    // caches (promoted or discarded) and deletes the VM. A plain sandbox
+    // (template mode) is not a runner, so it is deleted directly.
+    if (!s.template) {
       try {
-        await withRetry(ctx, 'finish', deadline, () => api.finishRunner(st.sandbox_id!, success));
-        log(ctx, success
-          ? `runner VM ${st.sandbox_id} finished; caches ${st.caches.map((c) => c.tag).join(', ')} promoted`
-          : `runner VM ${st.sandbox_id} finished; cache changes discarded (${st.failed ? 'job failed' : !st.step_ran ? 'the job script never ran' : `PLATINUM_CACHE_PROMOTE=${s.promote}`})`);
-        return 0;
+        // 502 delete_failed: the caches' verdict is recorded and only the
+        // delete failed; finishing again would not help, deleting might.
+        const r = await withRetry(ctx, 'finish', deadline, () => api.finishRunner(st.sandbox_id!, success).catch((e) => {
+          if (e instanceof ApiError && e.code === 'delete_failed') return { deleted: false };
+          throw e;
+        })) as { deleted?: boolean } | null;
+        const verdict = !st.caches.length ? ''
+          : success ? `; caches ${st.caches.map((c) => c.tag).join(', ')} promoted`
+          : `; cache changes discarded (${st.failed ? 'job failed' : !st.step_ran ? 'the job script never ran' : `PLATINUM_CACHE_PROMOTE=${s.promote}`})`;
+        log(ctx, `runner VM ${st.sandbox_id} finished (success: ${success})${verdict}`);
+        if (r?.deleted !== false) return 0;
+        log(ctx, `warning: finish did not delete runner VM ${st.sandbox_id}; deleting it`);
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) return 0;   // already gone (TTL)
-        log(ctx, `warning: finish failed (${(e as Error).message}); deleting the VM without promoting its caches`);
+        log(ctx, `warning: finish failed (${(e as Error).message}); deleting the VM${st.caches.length ? ' without promoting its caches' : ''}`);
       }
     }
     try {

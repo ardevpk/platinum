@@ -111,9 +111,11 @@ export class MockApi {
     if ((m = p.match(/^\/v1\/sandboxes\/([^/]+)\/runner\/finish$/)) && req.method === 'POST') {
       const sb = this.sandboxes.get(m[1]!);
       if (!sb || sb.deleted) return json({ error: 'not found' }, 404);
+      if (this.opts.finishStatus === 502) return json({ id: sb.id, deleted: false, error: 'the VM could not be deleted', code: 'delete_failed' }, 502);
       if (this.opts.finishStatus && this.opts.finishStatus !== 200) return json({ error: 'finish failed' }, this.opts.finishStatus);
+      if (!sb.body?.runner) return json({ error: 'this sandbox is not a runner VM', code: 'not_a_runner' }, 409);
       sb.finished = true; sb.deleted = true;
-      return json({ ok: true, promoted: body?.success === true });
+      return json({ id: sb.id, success: body?.success === true, deleted: true, finished_at: new Date().toISOString(), caches: [] });
     }
     if ((m = p.match(/^\/v1\/sandboxes\/([^/]+)\/files$/)) && req.method === 'PUT') {
       this.files.set(u.searchParams.get('path')!, body as Buffer);

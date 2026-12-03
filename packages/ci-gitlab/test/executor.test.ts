@@ -154,13 +154,25 @@ describe('lifecycle', () => {
     expect(api.callsTo('POST', /\/runner\/finish$/)[0]!.body).toEqual({ success: false });
   });
 
-  test('without caches, cleanup deletes the VM directly', async () => {
+  test('without caches, cleanup still ends the VM with finish', async () => {
     setup();
     const e = env();
     await prepareStage(ctx(e));
+    await runStage(ctx(e), script('s', 'true'), 'step_script');
     await cleanupStage(ctx(e));
-    expect(api.callsTo('POST', /\/runner\/finish$/)).toHaveLength(0);
+    expect(api.callsTo('POST', /\/runner\/finish$/).map((c) => c.body)).toEqual([{ success: true }]);
+    expect(api.sandboxes.get('sbx_1')!.deleted).toBe(true);
+    expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)).toHaveLength(0);
+  });
+
+  test('a finish that could not delete the VM is followed by a delete', async () => {
+    setup({ finishStatus: 502 });
+    const e = env();
+    await prepareStage(ctx(e));
+    await cleanupStage(ctx(e));
+    expect(api.callsTo('POST', /\/runner\/finish$/)).toHaveLength(1);   // not retried
     expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)).toHaveLength(1);
+    expect(api.sandboxes.get('sbx_1')!.deleted).toBe(true);
   });
 
   test('a refused finish falls back to delete; a VM already gone is fine', async () => {
@@ -201,7 +213,8 @@ describe('prepare', () => {
     setup({ createState: 'provisioning', finalState: 'failed-start' });
     await expect(prepareStage(ctx(env()))).rejects.toBeInstanceOf(SystemFailure);
     await cleanupStage(ctx(env()));
-    expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)).toHaveLength(1);
+    expect(api.callsTo('POST', /\/runner\/finish$/).map((c) => c.body)).toEqual([{ success: false }]);
+    expect(api.sandboxes.get('sbx_1')!.deleted).toBe(true);
   });
 
   test('OIDC: the job token is exchanged and the minted key is used for the job', async () => {
@@ -214,7 +227,7 @@ describe('prepare', () => {
     await runStage(ctx(e), script('s', 'echo hi'), 'step_script');
     expect(api.callsTo('POST', /\/processes$/).at(-1)!.headers.authorization).toBe('Bearer pt_minted');
     await cleanupStage(ctx(e));
-    expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)[0]!.headers.authorization).toBe('Bearer pt_minted');
+    expect(api.callsTo('POST', /\/runner\/finish$/)[0]!.headers.authorization).toBe('Bearer pt_minted');
   });
 
   test('OIDC: a minted key about to expire is renewed with the job token', async () => {
@@ -246,6 +259,7 @@ describe('prepare', () => {
       ttl_seconds: 3600, auto_stop_minutes: 0, pool: 'iolab', pool_fallback: 'any',
     });
     await cleanupStage(ctx(env({ PLATINUM_TEMPLATE: 'tpl_custom' })));
+    expect(api.callsTo('POST', /\/runner\/finish$/)).toHaveLength(0);
     expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)).toHaveLength(1);
     await expect(prepareStage(ctx(env({ PLATINUM_TEMPLATE: 't', PLATINUM_RUNNER_CACHES: 'a:/a' })))).rejects.toThrow(/no named caches/);
   });
