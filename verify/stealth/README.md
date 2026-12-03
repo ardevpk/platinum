@@ -23,8 +23,9 @@ only the headline config, in about 8 minutes. The key needs `browsers:read` and 
 browsers flag. The residential configs also need the managed proxy (credits, or the org override).
 The key is read from the file and sent only as a header. A browser's `cdp_url` never reaches a log.
 
-The runner uses node, which runs the TypeScript directly. Playwright's `connectOverCDP` times out
-under bun 1.3, but the tests and the raw client work under bun.
+The runner uses node, which runs the TypeScript directly; every measured run used it. Under bun
+1.3.14, Playwright's `connectOverCDP` timed out on the one browser tried (possibly the url-`''`
+tab hang below). The tests and the raw client work under bun.
 
 | Option | Default | Meaning |
 |---|---|---|

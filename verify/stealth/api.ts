@@ -32,6 +32,8 @@ export const scrub = (s: string) => s.replace(/wss?:\/\/\S+/g, '<ws-url>').repla
 export class Api {
   readonly base: string;
   private readonly key: string;
+  /** Pause between create retries (tests shorten it). */
+  retryDelayMs = 5000;
   constructor(base: string, key: string) {
     const u = new URL(base);
     this.key = key;
@@ -55,20 +57,21 @@ export class Api {
 
   /**
    * POST /v1/browsers. A create waits for Chromium (up to ~3.5 min), and an edge may cut it with
-   * a 502/504 page while the browser is still being made, so a cut connection or a non-JSON 5xx is
-   * retried with the same Idempotency-Key: the retry answers with that same browser instead of a
-   * second one. A JSON answer (the API's own verdict, even a 5xx) is returned as it is.
+   * a 502/504 (at ~90 s on Development) while the browser is still being made, so a cut connection
+   * or an edge 5xx is retried with the same Idempotency-Key: the retry answers with that same browser
+   * instead of a second one. The API's own answer (JSON with a `code`, even a 5xx) is returned as is.
    */
   async createBrowser(body: Record<string, unknown>, idem: string): Promise<Res<BrowserRow>> {
     let last: Res<BrowserRow> | undefined;
     for (let i = 0; i < 3; i++) {
       try {
         last = await this.req<BrowserRow>('POST', '/v1/browsers', body, { timeoutMs: 270_000, idem });
-        if (last.status < 500 || typeof last.body === 'object') return last;
+        // The API's own verdict carries `code`; an edge's 502/504 (an HTML page, or Cloudflare's JSON) does not.
+        if (last.status < 500 || (typeof last.body === 'object' && last.body && 'code' in last.body)) return last;
       } catch (e: any) {
         last = { status: 0, body: { error: scrub(String(e?.message ?? e)) } as any, ms: 0 };
       }
-      await sleep(5000);
+      await sleep(this.retryDelayMs);
     }
     return last!;
   }

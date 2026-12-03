@@ -225,6 +225,23 @@ describe('configs and report', () => {
     expect(() => new Api('http://api-dev.platinum.dev', 'k')).toThrow(/https/);
     expect(new Api('https://api-dev.platinum.dev/', 'k').base).toBe('https://api-dev.platinum.dev');
   });
+  test('a create cut by the edge is retried with the same Idempotency-Key; the API\'s own verdict is not', async () => {
+    const real = globalThis.fetch;
+    const seen: (string | null)[] = [];
+    const answers = [
+      new Response(JSON.stringify({ type: 'https://developers.cloudflare.com/x/error-504/', title: 'Error 504: Gateway time-out' }), { status: 504 }),
+      new Response(JSON.stringify({ id: 'brw_X', status: 'running' }), { status: 201 }),
+      new Response(JSON.stringify({ error: 'exit down', code: 'proxy_exit_unreachable' }), { status: 502 }),
+    ];
+    globalThis.fetch = (async (_u: any, init: any) => { seen.push(new Headers(init.headers).get('idempotency-key')); return answers.shift()!; }) as any;
+    try {
+      const api = new Api('https://api-dev.platinum.dev', 'k'); api.retryDelayMs = 1;
+      const ok = await api.createBrowser({}, 'idem-1');
+      expect([ok.status, ok.body.id, seen]).toEqual([201, 'brw_X', ['idem-1', 'idem-1']]);
+      const verdict = await api.createBrowser({}, 'idem-2');
+      expect([verdict.status, seen.length]).toEqual([502, 3]);
+    } finally { globalThis.fetch = real; }
+  });
   test('a cdp_url or proxy credential never survives into a message', () => {
     expect(scrub('connect wss://h.example/cdp?token=abc failed')).toBe('connect <ws-url> failed');
     expect(scrub('proxy http://user:pw@host:1 down')).toBe('proxy http://<cred>@host:1 down');
