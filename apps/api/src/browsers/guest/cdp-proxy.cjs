@@ -176,10 +176,13 @@ function startInjector() {
     if (!v) return retry(CHROMIUM_POLL_MS);
     const f = matchVersion(fp, v.product);
     const ws = sock = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
-    ws.onerror = () => {};
+    // A handshake that fails (refused, closed before the upgrade, or Chromium refusing the id of the
+    // one it replaced) fires only `error` in Node 22: no `close`, readyState left at 0. Main ignored
+    // it, so that try waited out the whole INJECTOR_TRY_MS; it is made again at the poll's pace.
+    ws.onerror = () => retry(CHROMIUM_POLL_MS);
     // A session that was attached closes when Chromium goes away (a restart the create asked for
-    // starts the next one at once): look for it again at the poll's pace, as on a first start.
-    // One that never attached (Chromium refused it) waits the full second before it tries again.
+    // starts the next one at once): look for it again at the poll's pace, as on a first start. One
+    // that opened and never attached (Chromium refused the attach) waits a second before it tries again.
     ws.onclose = () => { log('the injector session closed; opening it again'); retry(injector.ok ? CHROMIUM_POLL_MS : 1000); };
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }

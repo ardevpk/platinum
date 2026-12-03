@@ -473,6 +473,46 @@ test('the CDP proxy is back on a restarted Chromium at the poll\'s pace, not aft
   } finally { proxy.kill(); chrome.stop(true); }
 }, 20_000);
 
+test('a refused handshake is made again at the poll\'s pace, not after the try\'s limit', async () => {
+  // Node 22 fires only `error` for a failed handshake (no `close`): a Chromium that refuses the id of
+  // the one it replaced, or closes before the upgrade. Main ignored it and hung for good.
+  const d = mkdtempSync(join(tmpdir(), 'cdp-refused-'));
+  const files = guestFiles(BROWSER_SUPERVISOR);
+  writeFileSync(join(d, 'cdp-proxy.js'), files['cdp-proxy.js']);
+  writeFileSync(join(d, 'stealth.cjs'), files['stealth.cjs']);
+  const fp = fingerprintFor('br_refused', { country: 'US' });
+  let upgrades = 0, firstUpgrade = 0;
+  const attached: number[] = [];
+  const chrome = Bun.serve({
+    port: 0,
+    fetch(req, srv) {
+      if (new URL(req.url).pathname === '/json/version') {
+        return Response.json({ Browser: `Chrome/${fp.uaMetadata.fullVersion}`, webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
+      }
+      if (++upgrades === 1) { firstUpgrade = performance.now(); return new Response('No such target id', { status: 404 }); }
+      return srv.upgrade(req) ? undefined : new Response('no', { status: 400 });
+    },
+    websocket: {
+      message(ws, m) {
+        const msg = JSON.parse(String(m));
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        if (msg.method === 'Target.setAutoAttach' && !msg.sessionId) attached.push(performance.now());
+      },
+    },
+  });
+  const port = 39600 + Math.floor(Math.random() * 90);
+  const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
+    stdout: 'ignore', stderr: 'ignore',
+    env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome.port), PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'), PT_BROWSER_FP_FILE: join(d, 'none') },
+  });
+  try {
+    for (let i = 0; i < 250 && attached.length === 0; i++) await Bun.sleep(20);
+    expect(attached).toHaveLength(1);
+    expect(upgrades).toBe(2);
+    expect(attached[0] - firstUpgrade).toBeLessThan(500);
+  } finally { proxy.kill(); chrome.stop(true); }
+}, 20_000);
+
 test('a session try that hangs (a handshake or an attach never answered) is dropped and made again', async () => {
   // A Chromium killed as it starts can leave the session's request hanging with no error and no
   // close; the session then never attached and the proxy held every client (Dev: 4 of 30 restarts).
