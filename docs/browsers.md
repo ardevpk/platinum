@@ -907,7 +907,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 - In the dashboard, select **Browsers**, then **New browser**, then **Solve CAPTCHAs automatically**.
 - The create's answer says `"solve_captchas": true`. The setting is fixed at create.
 - `400` with `web_bot_auth: true`, or with `fingerprint: false`. `502 browser_init_failed` when the solver cannot be set up in the browser; the create never answers `"solve_captchas": true` for a browser that does not run it.
-- On Dev, with a Playwright client that never clicks, headless browsers passed every try: the managed Turnstile widget 20 of 20 and the challenge page 20 of 20, with and without the managed proxy. Headful browsers with the managed proxy passed the widget 24 of 27 and the challenge page 32 of 40. They missed while the 2 GB browser was short of memory and Chromium was stopped to free it.
+- On Dev, with a Playwright client that never clicks, headless browsers passed the managed Turnstile widget 30 of 30 and the challenge page 38 of 40, with and without the managed proxy. In both challenge misses the checkbox was ticked and Cloudflare had not answered after 40 seconds. Headful browsers with the managed proxy passed the widget 24 of 27 and the challenge page 22 of 30. They missed while the 2 GB browser was short of memory and Chromium was stopped to free it.
 
 ### Web Bot Auth browsers never solve
 

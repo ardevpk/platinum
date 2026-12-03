@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "browser-solve-captchas",
  "pr": 3996,
- "commit": "f5c1c7d1c79cac65fea27b6d8db6e83b0fda0697",
+ "commit": "e39d71b7f7c652d8b68e126bb561d26e4af6505f",
  "claim": "Browsers created with solve_captchas click Cloudflare's managed Turnstile themselves: 0/10 to 10/10 tokens through the managed proxy with a client that never clicks.",
  "metrics": [
   {
@@ -11,9 +11,36 @@
    "before": 0.0,
    "after": 100.0,
    "n_before": 10,
-   "n_after": 10,
+   "n_after": 20,
    "where": "dev",
-   "source": "before: AUTO=15000 bun solveloop.ts HR peet-res 10 (no token in the 15 s before its click, every try); after: guest files of this commit in the browser (swap.mjs + instsolver.mjs), node ~/.cache/camo-turnstile/autoloop.mjs HR peet-solve 10 (Playwright, cookies cleared, token within 35 s), p50 14.7 s"
+   "source": "before: AUTO=15000 bun solveloop.ts HR peet-res 10 (no token in the 15 s before its click, every try); after: the PR's guest files in the browser (swap.mjs + instsolver.mjs / prove.mjs), node ~/.cache/camo-turnstile/autoloop.mjs HR peet-solve 10 (p50 14.7 s) and, with the overlay, typing and per-page guards, P1 peet-v2 10 (p50 11.6 s)"
+  },
+  {
+   "name": "clicks another site's frame laid over the widget took (static overlay, overlay shown at the first mouse move)",
+   "unit": "clicks",
+   "before": 6.0,
+   "after": 0.0,
+   "n": 2,
+   "where": "local",
+   "source": "cd apps/api && PT_CAPTCHA_E2E=1 PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/captcha-solver.e2e.test.ts -t 'laid over' (before: captcha-solver.cjs at 11fbedfe4; after: this commit)"
+  },
+  {
+   "name": "keys a client typing into the page lost to the solver's click (65 typed, one per 120 ms)",
+   "unit": "keys",
+   "before": 23.0,
+   "after": 0.0,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && PT_CAPTCHA_E2E=1 PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/captcha-solver.e2e.test.ts -t typing (before: captcha-solver.cjs at 11fbedfe4, 42 of 65 landed)"
+  },
+  {
+   "name": "solve_captchas guest calls on the create's path, managed proxy browser, median",
+   "unit": "ms",
+   "before": 158.0,
+   "after": 104.0,
+   "n": 7,
+   "where": "dev",
+   "source": "node ~/.cache/camo-turnstile/installtime.mjs P1 files-v2 7: before, wait for the launch directory + write + move (3 calls, no proof); after, write + move and prove the proxy loaded it (2 calls), through POST /v1/sandboxes/{id}/exec; the create now also runs them beside the profile load and the clock"
   },
   {
    "name": "peet managed Turnstile token, client never clicks, headless, no proxy",
@@ -36,16 +63,16 @@
   {
    "name": "scrapingcourse challenge passed within 40 s, client never clicks, solve_captchas, headless",
    "unit": "%",
-   "after": 100.0,
-   "n": 20,
+   "after": 95.0,
+   "n": 40,
    "where": "dev",
-   "source": "WAIT=40000 node ~/.cache/camo-turnstile/firstload.mjs H2 sc-solve 10 pw (p50 12.5 s) and HR sc-solve 10 pw (p50 11.8 s)"
+   "source": "WAIT=40000 node ~/.cache/camo-turnstile/firstload.mjs H2 sc-solve 10 pw (no proxy, 10/10), HR sc-solve 10 pw (managed US, 10/10), P1 sc-v2 10 and sc-v2b 10 pw (managed US, this commit's solver: 8/10 and 10/10; both misses ticked, still pending at 40 s)"
   },
   {
    "name": "scrapingcourse challenge passed within 40 s, client never clicks, solve_captchas, headful 2 GB, managed proxy",
    "unit": "%",
-   "after": 80.0,
-   "n": 40,
+   "after": 73.3,
+   "n": 30,
    "where": "dev",
    "source": "WAIT=40000 node ~/.cache/camo-turnstile/firstload.mjs GR sc-solve 10 pw (exit UZ: 3/10, during pt-guard memory stops in dmesg), GR sc-solve2 10 pw (10/10, p50 10.9 s), GU sc-solve 10 pw (exit US: 9/10, the miss never loaded in 60 s); control without the solver on GR: sc-nosolve 5/6"
   },
@@ -71,23 +98,23 @@
  ],
  "tests": [
   {
-   "id": "apps/api/src/browsers/guest/captcha-solver.test.ts (9 tests: frames acted on, click point and path, timing, give-up, not in the template)",
+   "id": "apps/api/src/browsers/guest/captcha-solver.test.ts (15 tests: frames acted on, click point, path, timing, no press when another frame is under the pointer, three clicks a minute per page, typing and focus, the proxy's signalled load, the proof command)",
    "kind": "unit",
    "command": "cd apps/api && bun test src/browsers/guest/captcha-solver.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "Without guest/captcha-solver.cjs the file does not load: 0 pass; with cdp-proxy.cjs from main the last test fails (the proxy names no solver file)."
+   "without_change": "With captcha-solver.cjs at 11fbedfe4: 9 pass, 4 fail (the overlay, covered-during-press, per-page cap and typing tests); without the file at all nothing loads."
   },
   {
-   "id": "apps/api/src/browsers/guest/captcha-solver.e2e.test.ts (real Chromium, the guest CDP proxy, Cloudflare's always-interactive test sitekey)",
+   "id": "apps/api/src/browsers/guest/captcha-solver.e2e.test.ts (4 tests, real Chromium, the guest CDP proxy, Cloudflare's always-interactive test sitekey: a token with the solver, none without, an overlaid victim frame gets no click, a typing client keeps every key)",
    "kind": "e2e",
    "command": "cd apps/api && PT_CAPTCHA_E2E=1 PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/captcha-solver.e2e.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With cdp-proxy.cjs from main: (fail) with solve_captchas the browser clicks an interactive Turnstile itself, and the page gets its token; Expected: > 0, Received: 0 after 30 s."
+   "without_change": "With cdp-proxy.cjs from main: no token in 30 s (Expected: > 0, Received: 0). With captcha-solver.cjs at 11fbedfe4: the victim frame took 6 clicks (Expected: 0, Received: 6) and the field got 42 of 65 keys."
   },
   {
-   "id": "apps/api/src/api/browsers.int.test.ts solve_captchas (the create writes the solver, root's, through a temporary file; 400 with web_bot_auth or fingerprint false)",
+   "id": "apps/api/src/api/browsers.int.test.ts solve_captchas (the create writes the solver, root's, through a temporary file, in two guest calls; it proves the proxy loaded it; a proxy that does not fails the create 502 and cleans the browser; 400 with web_bot_auth or fingerprint false)",
    "kind": "integration",
    "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/api/browsers.int.test.ts",
    "result": "pass",
@@ -103,27 +130,36 @@
    "without_change": "With src/core.ts from main: 1 pass, 3 fail (two toMatchObject failures after 10 s; DOM.querySelectorAll: Could not find node with given id thrown out of the solve)."
   },
   {
+   "id": "solve_captchas in the clients: sdk-ts browser-solve-captchas.test.ts, sdk-py test_browser_solve_captchas.py (sync and async), cli browser-cdp-access.test.ts, mcp browsers.test.ts (solve group only), web browser-create.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/browser-solve-captchas.test.ts; cd packages/sdk-py && python -m pytest tests/test_browser_solve_captchas.py; cd packages/cli && bun test test/browser-cdp-access.test.ts; cd packages/mcp && bun test test/browsers.test.ts; cd apps/web && bun test test",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the MCP server on an SDK built before this change, browser_create sent no solve_captchas (Expected solve_captchas: true, received the body without it); apps/web without the checkbox: every CreateBody field is settable from the panel or named in NOT_IN_PANEL_YET, actual ['solve_captchas']."
+  },
+  {
    "id": "verify/giga/checks_browsers_solve_captchas.py::browsers.solve_captchas",
    "kind": "giga",
-   "command": "python3 verify/giga/giga.py run --target bench --check browsers.solve_captchas",
-   "result": "not_run",
-   "fails_without_change": false
+   "command": "python3 verify/giga/giga.py run --check browsers.solve_captchas on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against Dev on main 6b4297fcf (GIGA_TARGETS with the dev target, run 20261203T223321-f85465): FAIL, create -> 400: bad_request (solve_captchas is not a create field there)."
   }
  ],
  "eval": [
   {
    "kind": "live-dev",
-   "commit": "f5c1c7d1c79cac65fea27b6d8db6e83b0fda0697",
+   "commit": "e39d71b7f7c652d8b68e126bb561d26e4af6505f",
    "result": "pass",
-   "detail": "This commit's guest files (cdp-proxy.cjs, captcha-solver.cjs) written into four Dev test browsers, Playwright client that never clicks: peet managed Turnstile 10/10 headless no proxy, 10/10 headless managed proxy, 10/10 headful managed proxy UZ, 14/17 headful managed proxy US; scrapingcourse challenge 10/10 headless no proxy, 10/10 headless managed proxy, 13/20 headful UZ, 9/10 headful US. Every headful miss came while pt-guard stopped Chromium for a memory stall on the 2 GB guest.",
-   "source": "~/.cache/camo-turnstile/swap.mjs, instsolver.mjs, autoloop.mjs, firstload.mjs against https://api-dev.platinum.dev"
+   "detail": "PR guest files in Dev test browsers, a client that never clicks. peet managed Turnstile: 10/10 headless no proxy, 20/20 headless managed proxy, 24/27 headful managed proxy. scrapingcourse: 10/10 headless no proxy, 28/30 headless managed proxy, 22/30 headful. Headful misses came during pt-guard memory stops. This commit's solver and proof: proved in 377 ms, peet 10/10, scrapingcourse 18/20.",
+   "source": "~/.cache/camo-turnstile/swap.mjs, instsolver.mjs, prove.mjs, autoloop.mjs, firstload.mjs against https://api-dev.platinum.dev"
   },
   {
    "kind": "ci",
-   "commit": "f5c1c7d1c79cac65fea27b6d8db6e83b0fda0697",
+   "commit": "e39d71b7f7c652d8b68e126bb561d26e4af6505f",
    "result": "pass",
-   "detail": "apps/api tsc; browser unit tests 170/170; browsers.int 29/29, limits, orphans, restrictedCdp, templates int; guest, restricted and captcha-solver e2e with a real Chromium; captcha-turnstile 21/21; MCP captcha 9/9; giga unit tests; run on this commit on a developer box",
-   "source": "the commands in tests[] plus cd apps/api && npx tsc --noEmit"
+   "detail": "apps/api tsc and emit-openapi --check; bun test src/browsers/ 203 pass; browsers.int 29/29 and restrictedCdp.int 6/6; solver, guest and restricted e2e with a real Chromium; captcha-turnstile 21/21 and tsc; sdk-ts 248/248 and tsc; sdk-py 267 passed; mcp 258 pass; cli 314 pass; apps/web 626 pass; giga unit tests; run on this commit on a developer box",
+   "source": "the commands in tests[] plus cd apps/api && npx tsc --noEmit && bun scripts/emit-openapi.ts --check"
   }
  ],
  "not_measured": [
@@ -133,7 +169,7 @@
   },
   {
    "what": "the API create path on Dev",
-   "why": "Dev runs main; the guest files were written by hand into test browsers, as the create's installSolver would."
+   "why": "Dev runs main; the guest files were written by hand into test browsers, and the proof command run as the create's installSolver runs it."
   }
  ],
  "rollback": "git revert of this PR. Nothing is migrated or stored: solve_captchas is off unless a create asks for it, and a browser without the solver file runs exactly as before.",
