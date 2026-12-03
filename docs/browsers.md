@@ -678,8 +678,9 @@ name a `country`, `timezone` or `locale`, the fingerprint is placed where the ad
   finds, when it is in that country. A `US` proxy whose exit is in New York presents
   `America/New_York`. When the lookup does not answer, the timezone is the country's main zone.
   The create answer's `proxy.timezone` is the zone the page runs in.
-- With no proxy, in the country an IP lookup places the browser's region's hosts in, since the
-  browser reaches the internet from their address. For `us-east` that is the United States.
+- With no proxy, in the country of the datacenter its region's hosts are in, since the browser
+  reaches the internet from their address. For `us-east` that is the United States. When a
+  region's hosts are in more than one country, the browser is a US desktop.
 - A browser started from a saved profile with no proxy is a US desktop, in every region. So a
   profile is the same machine wherever its browser runs. Name a `country` to place it.
 

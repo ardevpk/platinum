@@ -135,7 +135,7 @@ mock.module('../api/templates', () => {
 
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { GEO_LOOKUP_URL, EXIT_CHECK_URL } = await import('../browsers/proxy');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, loadConfig, resetConfig, setConfig } = await import('../config');
 
 function appAs(orgId: string, scopes?: string[], role = 'org') {
   const app = new Hono<any>();
@@ -568,60 +568,104 @@ dbTest('a caller who names a country or a timezone keeps it behind a proxy with 
   }
 }, 40_000);
 
-// With no proxy a browser leaves from its host's address, in its region's country (eu-west is
-// Scaleway Paris on Development). A US desktop there read as spoofed to the same three sites.
-dbTest('with no proxy, a browser presents the country its region reaches the internet from', async () => {
+// With no proxy a browser leaves from its host's address. A US desktop on a Scaleway Paris address
+// read as spoofed to the same three sites. The country comes from where the region's hosts are,
+// by zone: the same eu-west is Scaleway Paris on Development and Amsterdam on Production.
+const egressHosts: string[] = [];
+/** Replaces the hosts this file placed: [datacenter tag, zone, pool?], each ready. */
+async function placeHosts(...rows: (readonly [string, string, string?])[]) {
+  if (egressHosts.length) await pg`DELETE FROM hosts WHERE id = ANY(${egressHosts})`;
+  egressHosts.length = 0;
+  for (const [region, zone, pool] of rows) {
+    const id = `host_egress_${egressHosts.length}_${Date.now()}`;
+    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v, pool)
+             VALUES (${id}, ${region}, ${zone}, '203.0.113.98', 'ready', 0, 0, 0, now(), now(), 0, ${pool ?? 'general'})`;
+    egressHosts.push(id);
+  }
+}
+/** One create's env, the browser deleted after. */
+async function createdEnv(body: Record<string, unknown>) {
+  calls.length = 0;
+  const r = await call(orgA, 'POST', '/v1/browsers', body);
+  expect(r.status).toBe(201);
+  const env = createEnv();
+  const sandboxCalls = calls.map((c) => `${c.method} ${c.path}`);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  return { id: r.body.id as string, env, fp: fpOf(env.PT_BROWSER_FP), sandboxCalls };
+}
+
+dbTest('with no proxy, a browser presents the country its region\'s hosts are in: FR on a Development-like eu-west, NL on a Production-like one', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true;
   try {
-    // The region asked for, and with none the template's, as the sandbox create resolves it
-    // (nl-ams is a datacenter of eu-west).
+    // Development registers its hosts in Scaleway Paris (fr-par / fr-par-2). The region asked for,
+    // and with none the template's, as the sandbox create resolves it (nl-ams is a datacenter of eu-west).
+    await placeHosts(['fr-par', 'fr-par-2'], ['eu-west', 'fr-par-1']);
     for (const [body, templateRegion] of [[{ region: 'eu-west' }, null], [{}, 'eu-west'], [{}, 'nl-ams']] as const) {
       await pg`UPDATE templates SET region = ${templateRegion} WHERE id = ${templateId}`;
-      calls.length = 0;
-      const r = await call(orgA, 'POST', '/v1/browsers', body);
-      expect(r.status).toBe(201);
-      const env = createEnv();
+      const { id, env, fp, sandboxCalls } = await createdEnv(body);
       expect(env.PT_BROWSER_TZ).toBe('Europe/Paris');
       expect(env.PT_BROWSER_LANG).toBe('fr-FR');
       expect(env.PT_BROWSER_ACCEPT_LANG).toBe('fr-FR,fr,en-US,en');
-      expect(fpOf(env.PT_BROWSER_FP)).toEqual(fingerprintFor(r.body.id, { country: 'FR' }));
+      expect(fp).toEqual(fingerprintFor(id, { country: 'FR' }));
       // Set at create, in the env: no other sandbox call is made for it.
-      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /']);
-      await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+      expect(sandboxCalls).toEqual(['POST /']);
     }
-    // No region anywhere (a single-region install with an unpinned template): the US default.
     await pg`UPDATE templates SET region = NULL WHERE id = ${templateId}`;
-    calls.length = 0;
-    const r = await call(orgA, 'POST', '/v1/browsers', {});
-    expect(fpOf(createEnv().PT_BROWSER_FP)).toEqual(fingerprintFor(r.body.id));
-    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+
+    // Production tags its hosts eu-west and they sit in Scaleway Amsterdam. A dedicated pool's host
+    // whose zone names no country (Production's fast runner box) never takes a browser: not counted.
+    await placeHosts(['eu-west', 'nl-ams-2'], ['eu-west', 'nl-ams-2'], ['eu-west', 'eu-west-1', 'fast']);
+    const prod = await createdEnv({ region: 'eu-west' });
+    expect(prod.env.PT_BROWSER_TZ).toBe('Europe/Amsterdam');
+    expect(prod.env.PT_BROWSER_LANG).toBe('nl-NL');
+    expect(prod.fp).toEqual(fingerprintFor(prod.id, { country: 'NL' }));
+
+    // Hosts in two countries, a general host whose zone names none, or no hosts at all (eu-west's
+    // own datacenter list spans countries): the US default.
+    for (const rows of [[['fr-par', 'fr-par-2'], ['eu-west', 'nl-ams-2']], [['eu-west', 'nl-ams-2'], ['eu-west', 'eu-west-1']], []] as const) {
+      await placeHosts(...rows);
+      const { id, fp } = await createdEnv({ region: 'eu-west' });
+      expect(fp).toEqual(fingerprintFor(id));
+    }
+
+    // The live map's egress_country wins over the hosts.
+    await placeHosts(['eu-west', 'nl-ams-2']);
+    await setConfig(K.REGIONS, {
+      'eu-west': { label: 'EU West', datacenters: ['eu-west', 'fr-par', 'nl-ams'], egress_country: 'DE' },
+      'us-east': { label: 'US East', datacenters: ['us-east'] },
+    }, 'browsers.int.test');
+    await loadConfig();
+    const over = await createdEnv({ region: 'eu-west' });
+    expect(over.env.PT_BROWSER_TZ).toBe('Europe/Berlin');
+    expect(over.fp).toEqual(fingerprintFor(over.id, { country: 'DE' }));
   } finally {
+    await resetConfig(K.REGIONS, 'browsers.int.test');
+    await loadConfig();
     await pg`UPDATE templates SET region = NULL WHERE id = ${templateId}`;
+    await placeHosts();
   }
-}, 40_000);
+}, 60_000);
 
 dbTest('a profile\'s browser is the same machine in every region: with no proxy it keeps the US default', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true;
   const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'region-stable' });
-  const made: string[] = [];
   try {
+    // Hosts that put any other browser in eu-west in France.
+    await placeHosts(['fr-par', 'fr-par-2']);
+    expect((await createdEnv({ region: 'eu-west' })).env.PT_BROWSER_TZ).toBe('Europe/Paris');
     const seen: any[] = [];
     for (const [body, templateRegion] of [[{ region: 'eu-west' }, null], [{}, 'eu-west'], [{}, null]] as const) {
       await pg`UPDATE templates SET region = ${templateRegion} WHERE id = ${templateId}`;
-      calls.length = 0;
-      const r = await call(orgA, 'POST', '/v1/browsers', { ...body, profile_id: pid });
-      expect(r.status).toBe(201);
-      made.push(r.body.id);
-      seen.push(fpOf(createEnv().PT_BROWSER_FP));
+      seen.push((await createdEnv({ ...body, profile_id: pid })).fp);
     }
     // Seeded by the profile, placed nowhere but the default: every browser of it is one machine.
     for (const fp of seen) expect(fp).toEqual(fingerprintFor(pid));
     expect(seen[0].timezone).toMatch(/^America\//);
   } finally {
     await pg`UPDATE templates SET region = NULL WHERE id = ${templateId}`;
-    for (const id of made) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    await placeHosts();
     // The saved-profile tests below count this org's profiles.
     await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
   }

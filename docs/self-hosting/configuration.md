@@ -136,9 +136,11 @@ curl -s -X PUT https://api.example.com/internal/admin/config/placement.regions \
                  "lab":{"label":"Lab","datacenters":["lab"],"egress_country":"DE"}}}'
 ```
 
-`egress_country` is optional: the ISO 3166-1 alpha-2 country an IP lookup places the region's
-hosts in. A [browser](../browsers.md#where-the-browser-appears-to-be) with no proxy presents
-that country's timezone and languages. Without it, `eu-west` is `FR`, `us-east` is `US`, and any
-other region's browsers present as `US`.
+A [browser](../browsers.md#where-the-browser-appears-to-be) with no proxy presents the country its
+region's hosts are in, read from each ready host's zone, else its datacenter: `fr-par` is `FR`,
+`nl-ams` is `NL`, `pl-waw` is `PL` and `us-east` is `US`, zones such as `nl-ams-2` included. Hosts in
+more than one country, or in a zone outside that list, give a US desktop. `egress_country` is
+optional: an ISO 3166-1 alpha-2 country that names the region's country yourself, for hosts whose
+zone is a name of your own.
 
 A fresh install with no `STRIPE_SECRET_KEY` starts with billing off.

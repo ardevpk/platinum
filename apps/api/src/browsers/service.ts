@@ -11,7 +11,7 @@ import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes, templates } from '../db/schema';
+import { hosts, sandboxes, templates } from '../db/schema';
 import { browsers } from './schema';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
@@ -22,7 +22,8 @@ import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
 import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
 import { browserUsage, usageWanted } from './usage';
-import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
+import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter, resolveRegionToDatacenters } from '../regions';
+import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
@@ -422,6 +423,24 @@ async function setUpProxy(
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
+/** The country a browser with no proxy appears to be in: its region's (regions.ts
+ *  egressCountryForRegion), from the ready general-pool hosts of the region's datacenters, the ones
+ *  its sandbox create may land on (a browser names no dedicated pool). One small read of the hosts
+ *  table; a failed read leaves only the region's override and its listed datacenters to go on. */
+async function regionEgressCountry(publicRegion: string | null): Promise<string | null> {
+  if (!publicRegion) return null;
+  const dcs = resolveRegionToDatacenters(publicRegion);
+  if (!dcs?.length) return egressCountryForRegion(publicRegion);
+  try {
+    const rows = await db.select({ region: hosts.region, zone: hosts.zone }).from(hosts)
+      .where(and(inArray(hosts.region, dcs), eq(hosts.state, 'ready'), eq(hosts.pool, GENERAL_POOL)));
+    return egressCountryForRegion(publicRegion, rows);
+  } catch (e) {
+    console.warn('[browsers] reading the hosts for the egress country:', (e as Error).message);
+    return egressCountryForRegion(publicRegion);
+  }
+}
+
 async function initialize(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
@@ -436,18 +455,18 @@ async function initialize(
     // A fingerprint that names no place (no country, timezone or locale) is put where the page
     // will see its address: behind a proxy, in the proxy's country, then redrawn for the exit's
     // country and timezone once the check finds them (`follow`, below); with no proxy, in the
-    // country the browser's region reaches the internet from (regions.ts egressCountryForRegion).
+    // country its region's hosts are in (regionEgressCountry).
     // A profile's browser with no proxy keeps the US default: a profile stores no country, and the
     // machine it signed in as must not change with the region a browser of it lands in.
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
     const placeNamed = !!(fpIn.country || fpIn.timezone || fpIn.locale);
     const supported = (cc: string | null | undefined) => (cc && SUPPORTED_COUNTRIES.includes(cc) ? cc : undefined);
-    if (!placeNamed) {
+    if (!placeNamed && input.fingerprint !== false) {
       // The region the sandbox create lands in: the one asked for, else the template's, else this
       // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
       const country = proxy ? supported(proxy.country?.toUpperCase())
         : input.profileId ? undefined
-          : supported(egressCountryForRegion(landingRegionFor(
+          : supported(await regionEgressCountry(landingRegionFor(
             normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION)));
       if (country) fpIn.country = country;
     }
