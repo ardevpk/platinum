@@ -52,6 +52,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/live-url/{link}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdLiveurlLink"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}": {
         parameters: {
             query?: never;
@@ -1060,6 +1076,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdHandoff"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/handoff/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdHandoffComplete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/live-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLiveurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/pause": {
         parameters: {
             query?: never;
@@ -1729,6 +1793,43 @@ export interface components {
         /** @description A new sandbox key with its token. The token is returned once, here, and never again. */
         SandboxKeyMinted: components["schemas"]["SandboxKey"] & {
             token: string;
+        };
+        /**
+         * @description view: watch. control: watch and send mouse, keys and text.
+         * @enum {string}
+         */
+        BrowserLiveMode: "view" | "control";
+        /** @enum {string} */
+        BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
+        /**
+         * @description What connections made with the browser's CDP URL (the agent's) lose while a handoff is active. Live links are not held.
+         * @enum {string}
+         */
+        BrowserHandoffBlock: "input" | "all";
+        /** @description A live link: the browser's screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}. */
+        BrowserLiveUrl: {
+            /** @description lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it. */
+            id: string;
+            mode: components["schemas"]["BrowserLiveMode"];
+            /** @description The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees. */
+            url: string;
+            /** @description wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error. */
+            cdp_url: string;
+            expires_at: string;
+        };
+        /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
+        BrowserHandoff: {
+            /** @description hnd_<ulid> */
+            id: string;
+            status: components["schemas"]["BrowserHandoffStatus"];
+            block: components["schemas"]["BrowserHandoffBlock"];
+            instructions: string | null;
+            started_at: string;
+            /** @description When an active handoff ends by itself, as timeout. */
+            expires_at: string;
+            ended_at: string | null;
+            /** @description What the person or the API said when it ended. */
+            note: string | null;
         };
         Browser: {
             /** @description brw_<ulid> */
@@ -3332,7 +3433,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Browser"];
+                    "application/json": components["schemas"]["Browser"] & {
+                        /** @description The active handoff, or the last one to end; null when none. */
+                        handoff: components["schemas"]["BrowserHandoff"] | null;
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -3365,6 +3469,40 @@ export interface operations {
                         id: string;
                         /** @enum {string} */
                         status: "deleted";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdLiveurlLink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                link: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        revoked: true;
                     };
                 };
             };
@@ -4720,6 +4858,7 @@ export interface operations {
                 };
                 limit?: number;
                 offset?: number;
+                regions?: string;
             };
             header?: never;
             path?: never;
@@ -4737,6 +4876,15 @@ export interface operations {
                         rows: components["schemas"]["Browser"][];
                         total: number;
                         has_more: boolean;
+                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
+                        regions?: {
+                            /** @description The other regions asked, besides the one that served the request. */
+                            asked: string[];
+                            unavailable: {
+                                region: string;
+                                error: string;
+                            }[];
+                        };
                     };
                 };
             };
@@ -7177,6 +7325,142 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdHandoff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description What the person should do, shown on the live page. */
+                    instructions?: string;
+                    /**
+                     * @description The handoff ends by itself (timeout) after this.
+                     * @default 600
+                     */
+                    timeout_seconds?: number;
+                    /**
+                     * @description What connections made with the browser's CDP URL (the agent's) lose meanwhile.
+                     * @default input
+                     * @enum {string}
+                     */
+                    block?: "input" | "all";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserLiveUrl"] & {
+                        handoff: components["schemas"]["BrowserHandoff"];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdHandoffComplete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default done
+                     * @enum {string}
+                     */
+                    result?: "done" | "failed";
+                    note?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        handoff: components["schemas"]["BrowserHandoff"];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdLiveurl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description view: watch. control: watch and send mouse, keys and text.
+                     * @default view
+                     * @enum {string}
+                     */
+                    mode?: "view" | "control";
+                    /**
+                     * @description How long the link opens new connections. An open one stays until closed, revoked or rotated.
+                     * @default 3600
+                     */
+                    ttl_seconds?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserLiveUrl"];
                 };
             };
             /** @description Unauthorized */
