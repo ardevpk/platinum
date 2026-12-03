@@ -31,6 +31,13 @@
 // but regular files and directories, setuid or setgid bits, and more entries than the control
 // plane allows: whatever the archive checker and GNU tar read differently, no link is swapped in.
 
+/** The watchdog a hold starts, as `sh -c HOLD_WATCHDOG_SH HOLD_WATCHDOG_NAME <hold file> <hold id>
+ *  <supervisor pid> <seconds>`, in its own process group. It continues the supervisor only while the
+ *  hold file still names its hold: a hold that ended, or one a later hold replaced, leaves it a
+ *  no-op. The name lets releaseHoldCmd find and end it. */
+export const HOLD_WATCHDOG_NAME = 'pt-profile-hold-watchdog';
+export const HOLD_WATCHDOG_SH = 'sleep "$4"; [ "$(cat "$1" 2>/dev/null)" = "$2" ] && rm -f "$1" && kill -CONT "$3"';
+
 export const ARCHIVE_GUEST_SCRIPT = String.raw`
 const fs = require('fs');
 const path = require('path');
@@ -39,6 +46,8 @@ const { spawn, spawnSync } = require('child_process');
 const [mode, raw] = process.argv.slice(1);
 const HOLD_COPY_S = 90;
 const HOLD_MAX_S = 110;
+const WATCHDOG_NAME = ${JSON.stringify(HOLD_WATCHDOG_NAME)};
+const WATCHDOG_SH = ${JSON.stringify(HOLD_WATCHDOG_SH)};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function answer(o) { process.stdout.write(JSON.stringify(o) + '\n'); process.exit(o.ok ? 0 : 1); }
 function fail(error, code) { answer(code ? { ok: false, error, code } : { ok: false, error }); }
@@ -79,17 +88,22 @@ function browserOf() {
   return { pid: m.pid, sup: m.ppid, tree, exe };
 }
 
-// The supervisor holds still until release(), on every way out of this script.
-function hold(b) {
-  const dog = spawn('sh', ['-c', 'sleep ' + HOLD_MAX_S + '; kill -CONT ' + b.sup], { detached: true, stdio: 'ignore' });
+// The supervisor holds still until release(), on every way out of this script. The hold file (in
+// the root-only staging directory) names the current hold; writing it ends any earlier hold's
+// watchdog's say, and release removes it before the watchdog could act.
+function hold(b, holdFile) {
+  const id = process.pid + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  fs.writeFileSync(holdFile, id, { mode: 0o600 });
+  const dog = spawn('sh', ['-c', WATCHDOG_SH, WATCHDOG_NAME, holdFile, id, String(b.sup), String(HOLD_MAX_S)], { detached: true, stdio: 'ignore' });
   dog.unref();
   process.kill(b.sup, 'SIGSTOP');
   let held = true;
   const release = () => {
     if (!held) return;
     held = false;
-    try { process.kill(b.sup, 'SIGCONT'); } catch {}
+    try { if (fs.readFileSync(holdFile, 'utf8') === id) fs.unlinkSync(holdFile); } catch {}
     try { process.kill(-dog.pid, 'SIGKILL'); } catch {}
+    try { process.kill(b.sup, 'SIGCONT'); } catch {}
   };
   process.on('exit', release);
   return release;
@@ -148,8 +162,10 @@ async function tarTo(file, deadline) {
   const [code] = await Promise.all([waitExit(t), new Promise((r) => w.on('close', r))]);
   clearTimeout(timer);
   if (over) throw Object.assign(new Error(over), over.startsWith('the copy took') ? {} : { code: 'payload_too_large' });
-  // 1: a file changed while it was read. Chromium is stopped, so nothing of the profile's did.
-  if (code !== 0 && code !== 1) throw new Error('tar exited ' + code + ': ' + err.trim().split('\n').pop());
+  // Chromium is stopped, so no file of the profile may change while it is read (tar's exit 1):
+  // one that did means something started it again, and the copy is not consistent.
+  if (code === 1) throw new Error('a file of the profile changed while it was copied, so Chromium was not stopped');
+  if (code !== 0) throw new Error('tar exited ' + code + ': ' + err.trim().split('\n').pop());
   return { bytes, unpacked };
 }
 
@@ -219,12 +235,14 @@ async function capture() {
   const b = browserOf();
   if (b.error) fail(b.error);
   stageDir(path.dirname(a.out));
-  const release = hold(b);
+  const release = hold(b, path.join(path.dirname(a.out), 'hold'));
   const deadline = Date.now() + HOLD_COPY_S * 1000;
   let r;
   try {
     if (!(await stop(b, true))) throw new Error('Chromium did not stop');
     r = await tarTo(a.out, deadline);
+    // Still stopped after the copy: a Chromium on the profile now means the copy raced it.
+    if (procs().some((p) => isChrome(p) && p.cmd.includes('--user-data-dir=' + a.dir))) throw new Error('Chromium started again during the copy');
   } catch (e) {
     try { fs.unlinkSync(a.out); } catch {}
     dropLocks(a.dir);
@@ -261,7 +279,7 @@ async function load() {
     spawn('rm', ['-rf', fresh], { detached: true, stdio: 'ignore' }).unref();
     fail('the profile could not be unpacked: ' + String(e && e.message || e));
   }
-  const release = hold(b);
+  const release = hold(b, path.join(path.dirname(a.stage), 'hold'));
   try {
     if (!(await stop(b, false))) throw new Error('Chromium did not stop');
     fs.renameSync(a.dir, old);
@@ -296,10 +314,14 @@ export const archiveCaptureCmd = (a: ArchiveCaptureArgs): string[] => ['node', '
 export const archiveLoadCmd = (a: ArchiveLoadArgs): string[] => ['node', '-e', ARCHIVE_GUEST_SCRIPT, 'archive-load', JSON.stringify(a)];
 
 /** argv for execInvm after a capture whose exec failed (a timeout, a lost guest connection): ends
- *  that capture if it still runs, and continues a supervisor it left stopped, so Chromium starts
- *  again now rather than when the watchdog fires. */
-export const releaseHoldCmd = (): string[] => ['sh', '-c',
+ *  that capture if it still runs and its watchdog (whole process group, so it can never fire into
+ *  a later save), removes the hold file, and continues a supervisor it left stopped, so Chromium
+ *  starts again now rather than when the watchdog would have fired. */
+export const releaseHoldCmd = (holdFile?: string): string[] => ['sh', '-c',
   'for d in /proc/[0-9]*; do l=$(tr "\\0" " " <$d/cmdline 2>/dev/null) || continue; case "$l" in '
-  + '"node -e "*archive-capture*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; '
+  + '"node -e "*archive-capture*) kill -9 "${d#/proc/}" 2>/dev/null;; '
+  + `"sh -c sleep "*${HOLD_WATCHDOG_NAME}*) kill -9 -"\${d#/proc/}" 2>/dev/null;; esac; done; `
+  + (holdFile ? 'rm -f "$1"; ' : '')
   + 'for d in /proc/[0-9]*; do s=$(awk \'{print $3}\' $d/stat 2>/dev/null); [ "$s" = T ] || continue; '
-  + 'l=$(tr "\\0" " " <$d/cmdline 2>/dev/null); case "$l" in "sh -c exec >>/var/log/pt-app.log"*) kill -CONT "${d#/proc/}";; esac; done; true'];
+  + 'l=$(tr "\\0" " " <$d/cmdline 2>/dev/null); case "$l" in "sh -c exec >>/var/log/pt-app.log"*) kill -CONT "${d#/proc/}";; esac; done; true',
+  'pt-profile-release', ...(holdFile ? [holdFile] : [])];

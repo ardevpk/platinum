@@ -542,7 +542,7 @@ async function captureInto(auth: AuthCtx, row: Row, browserId: string, sid: stri
   // Chromium stopped. End it and continue the supervisor now rather than when the guest's
   // watchdog fires, then wait for Chromium as after any capture.
   if (!reached) {
-    await execInvm(sid, releaseHoldCmd(), 30_000).catch(() => {});
+    await execInvm(sid, releaseHoldCmd(`${STAGE_DIR}/hold`), 30_000).catch(() => {});
     reached = true;
   }
   try {

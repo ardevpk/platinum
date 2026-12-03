@@ -111,7 +111,8 @@ describe('an archive on the way in', () => {
     const long = `Default/IndexedDB/${'d'.repeat(150)}/000003.log`;
     const facts = await inspectArchive([zst(tar([...PROFILE, { name: 'short', body: 'x', pax: { path: long } }]))], LIMITS);
     expect(facts.files).toBe(5);
-    expect(checkedPath('./Default//IndexedDB/./x')).toBe('Default/IndexedDB/x');
+    expect(checkedPath('./Default/IndexedDB/x')).toBe('Default/IndexedDB/x');
+    expect(checkedPath('./')).toBe('');
   });
 });
 
@@ -281,4 +282,40 @@ describe('decompression stays cheap', () => {
     await ended;
     expect((await inspectArchive([Buffer.concat(parts)], { ...LIMITS, maxArchiveBytes: 8 << 20, maxUnpackedBytes: 16 << 20 })).files).toBe(5);
   });
+});
+
+// ── second review: strict pax records and dot components ──
+
+/** A raw pax header body, exactly as given (the fixture's writer would make it well formed). */
+const rawPax = (records: string) => {
+  const b = Buffer.from(records);
+  return Buffer.concat([header('PaxHeader', 'x', b.length, 0o644), b, Buffer.alloc((512 - (b.length % 512)) % 512)]);
+};
+const withPax = (records: string) => zst(Buffer.concat([tar(PROFILE, false), rawPax(records), header('Default/f', '0', 0, 0o644), hidden, Buffer.alloc(1024)]));
+
+describe('pax records are read strictly, as GNU tar reads them', () => {
+  test('a record without key=value, a size that is not decimal digits, a length that does not match, a key twice: each refused', async () => {
+    expect((await refusal(withPax('8 nokey\n13 size=1024\n'))).message).toMatch(/pax record has no key=value/);
+    expect((await refusal(withPax('15 size=0x0400\n'))).message).toMatch(/pax size "0x0400" is not a decimal number/);
+    expect((await refusal(withPax('99 size=1024\n'))).message).toMatch(/pax record is malformed/);
+    expect((await refusal(withPax('13 size=1024\n13 size=1536\n'))).message).toMatch(/pax key size twice/);
+  });
+  test('a well-formed pax header still reads', async () => {
+    const long = `Default/IndexedDB/${'d'.repeat(150)}/000003.log`;
+    expect((await inspectArchive([zst(tar([...PROFILE, { name: 'short', body: 'x', pax: { path: long, mtime: '1764700000.5' } }]))], LIMITS)).files).toBe(5);
+  });
+});
+
+describe('dot components', () => {
+  test('a "." or ".." anywhere but a leading ./ is refused, a trailing /. included', async () => {
+    for (const name of ['Default/d/.', 'Default/./x', 'Default//x', './Default/../x']) {
+      expect([name, (await refusal(zst(tar([...PROFILE, { name, body: 'x' }])))).code]).toEqual([name, 'archive_invalid']);
+    }
+    expect(() => checkedPath('Default/d/.')).toThrow(/"\." component/);
+  });
+});
+
+test('a decompression ratio over 200 past the first 64 MiB is refused (a large file of zeros inside the tar)', async () => {
+  const e = await refusal(zst(Buffer.concat([tar(PROFILE, false), header('Default/zeros', '0', 96 << 20, 0o644), Buffer.alloc(96 << 20), Buffer.alloc(1024)])), { ...LIMITS, maxUnpackedBytes: 512 << 20 }, 1 << 20);
+  expect(e.message).toMatch(/unpacks to more than 200 times its size/);
 });

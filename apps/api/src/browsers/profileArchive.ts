@@ -168,6 +168,10 @@ const invalid = (why: string) => new ArchiveError(400, 'archive_invalid', `not a
 export const ZSTD_WINDOW_LOG_MAX = 23;
 /** What may follow the end-of-archive blocks: zero padding up to one tar record (20 blocks). */
 export const TRAILING_PADDING_MAX = 10240;
+/** Past the first RATIO_FREE_BYTES unpacked, an archive may unpack to at most MAX_RATIO times the
+ *  compressed bytes read: a Chromium profile compresses about 5 to 1, a file of zeros thousands to 1. */
+export const MAX_RATIO = 200;
+const RATIO_FREE_BYTES = 64 * 1024 * 1024;
 /** pax keys GNU tar reads that change what it unpacks (sparse maps and renames, dump dirs, volumes). */
 const PAX_GNU_KEY = /^GNU\./;
 
@@ -185,31 +189,40 @@ function octal(b: Buffer, off: number, len: number, what: string): number {
   return parseInt(s, 8);
 }
 
-/** pax records: "<len> <key>=<value>\n", repeated. */
+/** pax records: "<len> <key>=<value>\n", repeated to the end of the body, read as strictly as
+ *  GNU tar reads them (it refuses the archive otherwise): a decimal length that covers the record
+ *  exactly and ends at its newline, a key and an "=", no key twice. */
 function paxRecords(body: Buffer): Record<string, string> {
   const out: Record<string, string> = {};
   let i = 0;
   while (i < body.length) {
     const sp = body.indexOf(0x20, i);
-    if (sp < 0) break;
-    const len = Number(body.subarray(i, sp).toString('ascii'));
-    if (!Number.isSafeInteger(len) || len <= sp - i || i + len > body.length) throw invalid('a pax header is malformed');
+    const lenText = sp < 0 ? '' : body.subarray(i, sp).toString('latin1');
+    const len = /^[1-9][0-9]{0,8}$/.test(lenText) ? Number(lenText) : NaN;
+    if (!(len > sp - i + 1) || i + len > body.length || body[i + len - 1] !== 0x0a) throw invalid('a pax record is malformed');
     const rec = body.subarray(sp + 1, i + len - 1).toString('utf8');
     const eq = rec.indexOf('=');
-    if (eq > 0) out[rec.slice(0, eq)] = rec.slice(eq + 1);
+    if (eq <= 0) throw invalid('a pax record has no key=value');
+    const key = rec.slice(0, eq);
+    if (Object.prototype.hasOwnProperty.call(out, key)) throw invalid(`a pax header gives the pax key ${key.slice(0, 40)} twice`);
+    out[key] = rec.slice(eq + 1);
     i += len;
   }
   return out;
 }
 
-/** The path as it will land under the profile directory: relative, no `.` or `..`, no empty part. */
+/** The path as it will land under the profile directory. Relative; a leading "./" (what
+ *  `tar -C dir -cf - .` writes) and a directory's trailing "/" are taken off, and then no part may
+ *  be empty, "." or "..": GNU tar and this checker must read every name the same way. */
 export function checkedPath(raw: string): string {
   if (raw.includes('\0')) throw invalid('a path holds a NUL byte');
   if (raw.startsWith('/')) throw invalid(`absolute path ${JSON.stringify(raw.slice(0, 120))}`);
+  let rest = raw === '.' || raw === './' ? '' : raw.startsWith('./') ? raw.slice(2) : raw;
+  if (rest.endsWith('/')) rest = rest.slice(0, -1);
   const parts: string[] = [];
-  for (const p of raw.split('/')) {
-    if (p === '' || p === '.') continue;
+  for (const p of rest === '' ? [] : rest.split('/')) {
     if (p === '..') throw invalid(`path ${JSON.stringify(raw.slice(0, 120))} leaves the profile directory`);
+    if (p === '' || p === '.') throw invalid(`path ${JSON.stringify(raw.slice(0, 120))} has an empty or "." component`);
     if (Buffer.byteLength(p) > MAX_NAME_BYTES) throw invalid('a file name is longer than 255 bytes');
     parts.push(p);
   }
@@ -337,6 +350,9 @@ export class ArchiveInspector {
     if (this.unpacked > this.limits.maxUnpackedBytes) {
       throw new ArchiveError(413, 'payload_too_large', `the archive unpacks to more than the ${this.limits.maxUnpackedBytes} bytes a full profile holds`);
     }
+    if (this.unpacked > RATIO_FREE_BYTES && this.unpacked > MAX_RATIO * this.compressed) {
+      throw invalid(`it unpacks to more than ${MAX_RATIO} times its size; a Chromium profile does not compress that far`);
+    }
     let off = 0;
     while (off < d.length) {
       if (this.mode === 'header') {
@@ -386,8 +402,8 @@ export class ArchiveInspector {
       if (r.path !== undefined) { this.pending.path = r.path; this.pending.paxPath = true; }
       if (r.linkpath !== undefined) this.pending.linkpath = r.linkpath;
       if (r.size !== undefined) {
-        const n = Number(r.size);
-        if (!Number.isSafeInteger(n) || n < 0) throw invalid('a pax size is not a number');
+        const n = /^[0-9]{1,15}$/.test(r.size) ? Number(r.size) : NaN;
+        if (!Number.isSafeInteger(n)) throw invalid(`pax size ${JSON.stringify(r.size.slice(0, 20))} is not a decimal number`);
         this.pending.size = n;
       }
     } else if (kind === 'gnu-name') {
