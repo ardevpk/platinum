@@ -78,6 +78,33 @@ test('a page that replaces call, apply and the other builtins the script uses is
   expect(r.seen).toEqual([]);
 });
 
+test('what a page puts on Object.prototype or Array is never read: the console guard, voice defaults, voice lists', () => {
+  const fp = fingerprintFor('stealth-proto', { country: 'US', platform: 'windows' });
+  expect(fp.voices.filter((v) => v.default)).toHaveLength(1);
+  const r = runInNewContext(`
+    const get = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+    globalThis.SpeechSynthesisVoice = class SpeechSynthesisVoice {};
+    for (const k of ['voiceURI', 'name', 'lang', 'localService', 'default']) Object.defineProperty(SpeechSynthesisVoice.prototype, k, { get, configurable: true, enumerable: true });
+    globalThis.SpeechSynthesis = class SpeechSynthesis { getVoices() { return []; } };
+    const speechSynthesis = new SpeechSynthesis();
+    globalThis.console = { log() { return 'logged'; } };
+    ${scriptFor(fp, false)}
+    // The page's own script, from here on.
+    let species = 0;
+    Object.defineProperty(Array, Symbol.species, { configurable: true, get() { species++; return Array; } });
+    Object.defineProperty(Object.prototype, 'default', { configurable: true, writable: true, value: true });
+    Object.defineProperty(Object.prototype, 'get', { configurable: true, writable: true, value: function () {} });
+    Error.prepareStackTrace = () => '';
+    let threw = null; try { console.log({}); } catch (e) { threw = String(e); }
+    const vs = speechSynthesis.getVoices();
+    const fired = species;
+    let defaults = 0; for (let i = 0; i < vs.length; i++) if (vs[i].default) defaults++;
+    delete Object.prototype.get; delete Object.prototype.default; delete Error.prepareStackTrace;
+    ({ threw, fired, defaults, voices: vs.length });
+  `, {});
+  expect(r).toEqual({ threw: null, fired: 0, defaults: 1, voices: fp.voices.length });
+});
+
 test('a Linux fingerprint, or one without a platform, leaves the native getter in place', () => {
   // Linux is the guest's own: Chromium answers "Linux x86_64" itself, in every renderer and worker.
   const linux = fingerprintFor('stealth-linux', { country: 'US', platform: 'linux' });

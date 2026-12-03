@@ -16,8 +16,9 @@ function ptStealth(fp, inWorker) {
   // What this script calls once the page runs, taken now, before any script of the page's: a page
   // that replaces Function.prototype.call, Reflect.apply, a WeakMap or Object method (or reads
   // the stack of an error thrown inside one of ours) is handed none of our functions, nor the
-  // native ones they wrap.
-  const { apply } = Reflect, { getPrototypeOf, getOwnPropertyDescriptor: gopd, defineProperty } = Object;
+  // native ones they wrap. A property is read only when it is the object's own (hasOwn), so none
+  // the page puts on Object.prototype is read either.
+  const { apply } = Reflect, { getPrototypeOf, getOwnPropertyDescriptor: gopd, defineProperty, hasOwn } = Object;
   const wget = WeakMap.prototype.get, endsWith = String.prototype.endsWith, slice = Array.prototype.slice;
   const capture = Error.captureStackTrace, str = String;
   /** Throw e (a wrong receiver's TypeError) with the stack of the call into f, as a native accessor's. */
@@ -34,7 +35,8 @@ function ptStealth(fp, inWorker) {
   // the page's getter). So a function whose text is not native, and which is not ours, is handed
   // to its own realm's toString when that one is ours too, recognised by its text: reading a
   // function's text, its prototype and a data property run no page code, and a Proxy (whose text
-  // reads as native) never gets that far.
+  // reads as native) never gets that far. Not covered: a function of the page's whose prototype the
+  // page made a Proxy, whose getOwnPropertyDescriptor trap then runs.
   const native = new WeakMap();
   const fnToString = Function.prototype.toString;
   const toString = { toString() {
@@ -115,9 +117,11 @@ function ptStealth(fp, inWorker) {
   if (!inWorker && fp.voices && fp.voices.length && g.SpeechSynthesisVoice && g.SpeechSynthesis) {
     const ours = new WeakMap();
     const P = g.SpeechSynthesisVoice.prototype;
-    const fields = { voiceURI: (v) => v.name, name: (v) => v.name, lang: (v) => v.lang, localService: (v) => !!v.local, default: (v) => !!v.default };
+    const fields = { voiceURI: (v) => v.name, name: (v) => v.name, lang: (v) => v.lang, localService: (v) => !!v.local, default: (v) => hasOwn(v, 'default') && !!v.default };
     for (const k of Object.keys(fields)) getter(P, k, (orig) => function () { const v = apply(wget, ours, [this]); return v ? fields[k](v) : apply(orig, this, []); });
     const list = fp.voices.map((v) => { const o = Object.create(P); ours.set(o, v); return o; });
+    // Its copies are plain arrays: with no constructor to look up, slice reads no Symbol.species.
+    defineProperty(list, 'constructor', { value: undefined });
     method(g.SpeechSynthesis.prototype, 'getVoices', (orig) => function () {
       const real = apply(orig, this, []);
       return real.length ? real : apply(slice, list, []);
@@ -139,12 +143,12 @@ function ptStealth(fp, inWorker) {
   // The realm's own Error: V8 reads prepareStackTrace off it, not off whatever window.Error is now.
   // Its descriptor is read, never the property, so a getter the page put there does not run.
   const E = g.Error;
-  const customFormatter = () => { const d = gopd(E, 'prepareStackTrace'); return !!d && (!!d.get || typeof d.value === 'function'); };
+  const customFormatter = () => { const d = gopd(E, 'prepareStackTrace'); return !!d && (hasOwn(d, 'get') ? !!d.get : typeof d.value === 'function'); };
   const isError = typeof E.isError === 'function' ? E.isError : (x) => x instanceof E;
-  const own = (o, k) => { const d = gopd(o, k); return d && 'value' in d ? str(d.value) : ''; };
+  const own = (o, k) => { const d = gopd(o, k); return d && hasOwn(d, 'value') ? str(d.value) : ''; };
   const asText = (e) => {
     let name = 'Error';
-    for (let p = e; p; p = getPrototypeOf(p)) { const d = gopd(p, 'name'); if (d) { if ('value' in d) name = str(d.value); break; } }
+    for (let p = e; p; p = getPrototypeOf(p)) { const d = gopd(p, 'name'); if (d) { if (hasOwn(d, 'value')) name = str(d.value); break; } }
     const m = own(e, 'message');
     return m ? `${name}: ${m}` : name;
   };
@@ -168,8 +172,9 @@ function ptStealth(fp, inWorker) {
         }
         const d = nested && gopd(E, 'prepareStackTrace');
         if (!d || !d.configurable) return apply(orig, this, a);
-        defineProperty(E, 'prepareStackTrace', { value: undefined, writable: true, configurable: true, enumerable: d.enumerable });
-        try { return apply(orig, this, a); } finally { defineProperty(E, 'prepareStackTrace', d); }
+        // Descriptors of no prototype: one inheriting Object.prototype would read a get the page put there.
+        defineProperty(E, 'prepareStackTrace', { __proto__: null, value: undefined, writable: true, configurable: true, enumerable: d.enumerable });
+        try { return apply(orig, this, a); } finally { defineProperty(E, 'prepareStackTrace', { __proto__: null, ...d }); }
       });
     }
   }

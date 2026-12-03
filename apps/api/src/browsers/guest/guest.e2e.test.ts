@@ -164,8 +164,21 @@ const PLATFORM_PROBE = `(async () => {
   // A wrong receiver: the error's stack is the call into the getter, as for one of Chromium's own.
   const stackOf = (f) => { try { RA(f, {}, []); return 'no error'; } catch (e) { return e.stack.split('\\n').slice(1).join('\\n'); } };
   const stacks = [OD(Navigator.prototype, 'platform').get, FTS, OD(Navigator.prototype, 'userAgent').get].map(stackOf);
+  // What a page puts on Object.prototype or Array is never read: a console.log while the page has
+  // a stack formatter, the voices' default flags, the copy of the voice list.
+  let species = 0;
+  Object.defineProperty(Array, Symbol.species, { configurable: true, get() { species++; return Array; } });
+  Object.defineProperty(Object.prototype, 'default', { configurable: true, writable: true, value: true });
+  Object.defineProperty(Object.prototype, 'get', { configurable: true, writable: true, value: function () {} });
+  const was = Error.prepareStackTrace;
+  Error.prepareStackTrace = () => '';
+  let threw = null; try { console.log({}); } catch (e) { threw = String(e); }
+  const vs = speechSynthesis.getVoices();
+  const fired = species;
+  let defaults = 0; for (let i = 0; i < vs.length; i++) if (vs[i].default) defaults++;
+  Error.prepareStackTrace = was; delete Object.prototype.get; delete Object.prototype.default;
   return { host: location.hostname, page: ptPlatform(), dedicated, nested, shared, service, framed, intercepted: { ...read, hits },
-    sameStacks: stacks[0] === stacks[2] && stacks[1] === stacks[2], stacks };
+    sameStacks: stacks[0] === stacks[2] && stacks[1] === stacks[2], stacks, proto: { threw, fired, defaults } };
 })()`;
 
 test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-site navigation, in the page, every kind of worker and a sandboxed frame, and no replaced builtin sees it', async () => {
@@ -202,5 +215,6 @@ test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-sit
   expect(r).toEqual({
     host: 'localhost', page: native, dedicated: native, nested: native, shared: native, service: native, framed: native,
     intercepted: { p: 'Win32', dm: fp.deviceMemory, t: native.t, own: '() => 1', hits: 0 }, sameStacks: true, stacks: r.stacks,
+    proto: { threw: null, fired: 0, defaults: 1 },
   });
 }, 60_000);

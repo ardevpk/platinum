@@ -19,12 +19,14 @@ import { TEMPLATE_CMD_MAX, specSteps } from '../api/templateSpecSteps';
 
 // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
 // HEADFUL_FILES); this is the script it runs, those files put back where they are sourced.
-const HEADFUL_EXPANDED = (() => {
-  const f = guestFiles(HEADFUL_SUPERVISOR);
-  expect(HEADFUL_SUPERVISOR).toContain('. $R/display.sh\n');
-  expect(HEADFUL_SUPERVISOR).toContain('. $R/hold.sh\n');
-  return HEADFUL_SUPERVISOR.replace('. $R/display.sh\n', f['display.sh']).replace('. $R/hold.sh\n', f['hold.sh']);
-})();
+/** A supervisor with the scripts it sources from the guest bundle put back where it sources them. */
+const expanded = (sup: string, names: string[]) => {
+  const f = guestFiles(sup);
+  for (const n of names) expect(sup).toContain(`. $R/${n}\n`);
+  return names.reduce((t, n) => t.replace(`. $R/${n}\n`, f[n]), sup);
+};
+const HEADFUL_EXPANDED = expanded(HEADFUL_SUPERVISOR, ['display.sh', 'hold.sh']);
+const BROWSER_EXPANDED = expanded(BROWSER_SUPERVISOR, ['hold.sh']);
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
 
@@ -46,6 +48,7 @@ function throughTheBuild(entrypoint: string, name: string): string {
 test('the supervisor reaches the guest unchanged through the build heredoc and sh -c', () => {
   expect(throughTheBuild(BROWSER_TEMPLATE_BUILD.entrypoint, 'pt-app')).toBe(BROWSER_SUPERVISOR);
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_SUPERVISOR]).exitCode).toBe(0);
+  expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_EXPANDED]).exitCode).toBe(0);
   expect(BROWSER_TEMPLATE).toMatch(/^browser-3d8e0ae1-[0-9a-f]{8}$/);
 });
 
@@ -340,7 +343,7 @@ test('a headful template never serves a headless create, nor the other way round
 
 /** The wait a captured guest holds in, as the supervisor runs it, on paths under a temp dir. */
 function holdWait(d: string): string[] {
-  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes("bash -c 'exec 4<>"))!;
+  const line = BROWSER_EXPANDED.split('\n').find((l) => l.includes("bash -c 'exec 4<>"))!;
   const cmd = /bash -c '([^']*)'/.exec(line)![1];
   return ['bash', '-c', cmd.replaceAll('/run/pt-browser/go', join(d, 'go')).replaceAll('/etc/pt-env', join(d, 'pt-env'))];
 }
@@ -351,12 +354,12 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(BROWSER_TEMPLATE_BUILD.capture).toBe('stateful');
   expect(BROWSER_TEMPLATE_BUILD.capture_env).toEqual({ PT_BROWSER_CAPTURE: '1' });
   expect(BROWSER_TEMPLATE_BUILD.capture_condition.cmd).toBe('test -f /run/pt-browser/warm');
-  const hold = BROWSER_SUPERVISOR.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
-  const ready = BROWSER_SUPERVISOR.indexOf(': >/run/pt-browser/warm');
-  const killAll = BROWSER_SUPERVISOR.indexOf('kill -9', hold);
-  const loop = BROWSER_SUPERVISOR.indexOf('while :; do\n  for d in /proc');
-  const proxy = BROWSER_SUPERVISOR.indexOf('node $R/cdp-proxy.js');
-  const exported = BROWSER_SUPERVISOR.indexOf('export "$l"');
+  const hold = BROWSER_EXPANDED.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
+  const ready = BROWSER_EXPANDED.indexOf(': >/run/pt-browser/warm');
+  const killAll = BROWSER_EXPANDED.indexOf('kill -9', hold);
+  const loop = BROWSER_EXPANDED.indexOf('while :; do\n  for d in /proc');
+  const proxy = BROWSER_EXPANDED.indexOf('node $R/cdp-proxy.js');
+  const exported = BROWSER_EXPANDED.indexOf('export "$l"');
   // The builder's Chromium is killed before the capture condition can pass, and the CDP proxy
   // and the customer-facing Chromium loop start only after the hold, with the create's env.
   expect(hold).toBeGreaterThan(0);
@@ -366,11 +369,11 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(proxy).toBeGreaterThan(exported);
   expect(loop).toBeGreaterThan(proxy);
   // The warm-up never touches the customer's profile.
-  const warm = BROWSER_SUPERVISOR.slice(hold, ready);
+  const warm = BROWSER_EXPANDED.slice(hold, ready);
   expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
   // The headful template is captured the same way, with its display up before the hold: the
   // image keeps the display server and window manager, and a restore starts only Chromium.
-  expect(HEADFUL_TEMPLATE_BUILD).toMatchObject({ capture: 'stateful', captureCondition: BROWSER_TEMPLATE_BUILD.captureCondition,
+  expect(HEADFUL_TEMPLATE_BUILD).toMatchObject({ capture: 'stateful', capture_condition: BROWSER_TEMPLATE_BUILD.capture_condition,
     capture_env: BROWSER_TEMPLATE_BUILD.capture_env });
   const hHold = HEADFUL_EXPANDED.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
   const hReady = HEADFUL_EXPANDED.indexOf(': >/run/pt-browser/warm');
@@ -396,16 +399,22 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(HEADFUL_EXPANDED).toContain('[ -n "$w" ] || echo "[pt-browser] WARNING: warm-up never answered"');
   // boot_id is read before the image is taken, so every copy of one image shares it.
   expect(HEADFUL_EXPANDED.slice(HEADFUL_EXPANDED.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  cat \/proc\/sys\/kernel\/random\/boot_id >\/dev\/null\n  : >\/run\/pt-browser\/warm\n/);
-  expect(BROWSER_SUPERVISOR).not.toContain('kill -0 $c');
+  expect(BROWSER_EXPANDED).not.toContain('kill -0 $c');
   // The headless supervisor has no display.
-  expect(BROWSER_SUPERVISOR).not.toContain('Xvfb');
+  expect(BROWSER_EXPANDED).not.toContain('Xvfb');
   // Both still fit the template entrypoint cap.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
+  // The headless template is a spec build, which writes its entrypoint as one Containerfile line
+  // (hosts specToDockerfile): from-spec holds that to 16384 characters, whatever the other routes allow.
+  expect(BROWSER_KINDS.headless.route).toBe('/from-spec');
+  expect(BROWSER_TEMPLATE_BUILD.entrypoint.length).toBeLessThanOrEqual(16_384);
+  // Each supervisor holds before Chromium from the guest bundle's hold.sh, not inline.
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) expect(sup).not.toContain('if [ -n "$PT_BROWSER_CAPTURE" ]');
 });
 
 test('a released guest takes its fingerprint from the create env, each value literal', () => {
   // The builder's env has no fingerprint; the proxy and Chromium read it from their env.
-  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('export "$l"'))!;
+  const line = BROWSER_EXPANDED.split('\n').find((l) => l.includes('export "$l"'))!;
   const d = mkdtempSync(join(tmpdir(), 'browser-env-'));
   const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   writeFileSync(join(d, 'pt-env'), [

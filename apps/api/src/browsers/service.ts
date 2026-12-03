@@ -604,7 +604,7 @@ async function initialize(
     // load) is handed out once its sandbox runs and its CDP proxy listens: its Chromium starts as
     // the restore ends, and the proxy holds a client's upgrade until Chromium answers and the
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
-    // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
+    // guest whose host did not write the create's env (image.ts captureHold). The CDP probe still
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;

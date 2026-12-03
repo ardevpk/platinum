@@ -418,8 +418,8 @@ const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
  *  refusing it would abort the capture, and three aborts set the shared template's capture to
  *  'none' (seedBaker.ts), a cold boot for every headful create. The kernel makes its boot_id on
  *  first read; the hold reads it before the image is taken, so every copy of one image shares it
- *  (giga browsers.humanoid_day pairs restores by it). The headless text is unchanged, so its
- *  template name is too. */
+ *  (giga browsers.humanoid_day pairs restores by it). Each supervisor sources its hold from the
+ *  guest bundle (guestScripts). */
 const HOLD_WAIT_FOR_DISPLAY = WAIT_FOR_DISPLAY.replace('[ $n -ge 100 ]', '[ $n -ge 600 ]');
 const L_READY = `  : >${CAPTURE_READY}\n`;
 const WARM_ANSWERED = `  w=; curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 && w=1\n`;
@@ -443,14 +443,15 @@ ${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; d
 fi
 `;
 }
-const CAPTURE_HOLD = captureHold(false);
-const HEADFUL_CAPTURE_HOLD = captureHold(true);
-/** The headful supervisor's display and capture hold, as files of the guest bundle (brotli, then
+/** A supervisor's display (headful) and capture hold, as files of the guest bundle (brotli, then
  *  base64) that it sources from the run directory, which is root's and made afresh at every start:
  *  inline, they put the headful entrypoint over TEMPLATE_CMD_MAX (16384 characters) once the
- *  restricted-CDP policy joined it. Sourced, the hold's exports reach the supervisor as inline. The
- *  headless supervisor keeps its hold inline, so its text and template name are unchanged. */
-const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, 'hold.sh': HEADFUL_CAPTURE_HOLD };
+ *  restricted-CDP policy joined it, and the headless one too once its template became a spec build
+ *  (which writes the entrypoint as one Containerfile line, held to the same cap). Sourced, the
+ *  hold's exports reach the supervisor as inline. */
+const guestScripts = (display: boolean, capture: boolean): Record<string, string> => ({
+  ...(display ? { 'display.sh': HEADFUL_DISPLAY } : {}), ...(capture ? { 'hold.sh': captureHold(display) } : {}),
+});
 
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
@@ -490,7 +491,7 @@ const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, '
  * its New Tab page, which is one of Chromium's own pages: its CDP filter takes no command on
  * those (guest/cdp-filter.cjs), so a first tab that is one would be of no use to a client. Its
  * managed policy (RESTRICTED_POLICY_FILE) is written before Chromium first starts, once the
- * env is known (after CAPTURE_HOLD for a guest restored from the template's image).
+ * env is known (after the capture hold for a guest restored from the template's image).
  *
  * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
  * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
@@ -508,7 +509,7 @@ rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
 chmod 711 $L
 chmod 700 ${WBA_DIR}
-echo ${guestBundle(flags, display ? HEADFUL_FILES : {})} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
+echo ${guestBundle(flags, guestScripts(display, capture))} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &
@@ -516,7 +517,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? (display ? `. $R/hold.sh\n` : CAPTURE_HOLD) : ''}${WRITE_RESTRICTED_POLICY}(while :; do
+${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${WRITE_RESTRICTED_POLICY}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -568,7 +569,7 @@ const BROWSER_RECIPE = {
   default_disk_gb: BROWSER_SANDBOX.disk_gb,
   size_mb: 4096,
   // Stateful: each host boots the template once and keeps that VM's memory once it is held
-  // before the CDP proxy and Chromium (CAPTURE_HOLD); a create restores it instead of booting.
+  // before the CDP proxy and Chromium (captureHold); a create restores it instead of booting.
   // The headful template is captured the same way (HEADFUL_RECIPE).
   capture: 'stateful',
   capture_condition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
@@ -582,7 +583,7 @@ export const BROWSER_TEMPLATE_PREFIXES = ['browser-', 'steel-browser-'] as const
 
 /** The per-sandbox env a create passes for a template of this name, besides the fingerprint's.
  *  The current images take only START_ENV, which releases a browser restored from the template's
- *  image (CAPTURE_HOLD); everything else is in the recipe. The previous image, whose ready template serves creates
+ *  image (captureHold); everything else is in the recipe. The previous image, whose ready template serves creates
  *  while the current one builds, read its profile path, extra flags and dropped flags from env;
  *  without them its profile would live in /tmp and its session recorder would load. */
 export function envFor(templateName: string): Record<string, string> | undefined {
@@ -614,10 +615,10 @@ const HEADFUL_RECIPE = {
   default_disk_gb: HEADFUL_SANDBOX.disk_gb,
   size_mb: 5120,
   // Stateful like the headless template: each host boots it once, holds it before Chromium with
-  // the display already up (HEADFUL_CAPTURE_HOLD), and a create restores that memory image instead
+  // the display already up (captureHold), and a create restores that memory image instead
   // of booting. A cold boot took 6-7 s per create on Dev, 60 s on a host's first (2026-12-03).
   capture: 'stateful',
-  captureCondition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
+  capture_condition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
   capture_env: { [CAPTURE_ENV]: '1' },
 } as const;
 

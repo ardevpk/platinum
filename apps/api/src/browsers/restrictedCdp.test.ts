@@ -19,7 +19,7 @@ test('the proxy in the template reads the filter where the create writes it, and
     expect(Object.keys(guestFiles(sup))).not.toContain('cdp-filter.cjs');
   }
   expect(CDP_FILTER_FILE.startsWith(`${LAUNCH_DIR}/`)).toBe(true);
-  // Exported to the proxy and Chromium of a browser restored from the template's image (CAPTURE_HOLD).
+  // Exported to the proxy and Chromium of a browser restored from the template's image (image.ts captureHold).
   expect(CDP_ACCESS_ENV.startsWith('PT_BROWSER_')).toBe(true);
 });
 
@@ -50,11 +50,10 @@ test('a restricted browser\'s Chromium starts under a managed policy that blocks
   expect(restrictedPolicy(port).URLAllowlist).toEqual(['chrome://top-chrome']);
   // Chrome for Testing reads this directory (the image links it to /etc/chromium/policies).
   expect(RESTRICTED_POLICY_FILE.startsWith('/etc/opt/chrome_for_testing/policies/managed/')).toBe(true);
-  // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
-  // HEADFUL_FILES): read the script it runs, those files put back where they are sourced.
-  const files = guestFiles(HEADFUL_SUPERVISOR);
-  const headful = HEADFUL_SUPERVISOR.replace('. $R/display.sh\n', files['display.sh']).replace('. $R/hold.sh\n', files['hold.sh']);
-  for (const sup of [BROWSER_SUPERVISOR, headful]) {
+  // Each supervisor sources its capture hold (and the headful one its display) from the guest
+  // bundle (image.ts guestScripts): read the script it runs, those files put back where they are sourced.
+  const run = (sup: string) => { const f = guestFiles(sup); return sup.replace('. $R/display.sh\n', f['display.sh'] ?? '').replace('. $R/hold.sh\n', f['hold.sh']); };
+  for (const sup of [run(BROWSER_SUPERVISOR), run(HEADFUL_SUPERVISOR)]) {
     const lines = sup.split('\n');
     const write = lines.findIndex((l) => l.includes(RESTRICTED_POLICY_FILE));
     expect(write).toBeGreaterThan(-1);
