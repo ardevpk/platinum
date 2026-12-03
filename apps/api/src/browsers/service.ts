@@ -29,7 +29,7 @@ import {
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
-import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -381,13 +381,25 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
 // that named no place, on a proxy whose country was not known before the check, is drawn again
 // for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
+/** Whether the browser's sandbox was made from a saved profile (the browser_profile_id its create
+ *  wrote), so it shares that profile's residential exit (residentialGrants.ts browserProfileOf). */
+async function startedFromProfile(sandboxId: string): Promise<boolean> {
+  const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  const m = r?.metadata as { browser_profile_id?: unknown } | null | undefined;
+  return typeof m?.browser_profile_id === 'string' && m.browser_profile_id !== '';
+}
+
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
   follow?: (geo: Geo) => Fingerprint | null,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
   try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow }); }
-  catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
+  catch (e) {
+    const err = e instanceof BrowserError && e.code === 'proxy_exit_unreachable' && await startedFromProfile(sandboxId)
+      ? new BrowserError(e.status, e.code, e.message.replace(EXIT_ADVICE, PROFILE_EXIT_ADVICE)) : e;
+    await failAndClean(auth, id, (err as Error).message); throw err instanceof BrowserError ? err : initFailed((err as Error).message);
+  }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
