@@ -261,6 +261,8 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bea
 
 You can also skip `resume`. Connecting with a valid CDP URL wakes a paused browser.
 
+A client that reconnects by itself when its connection closes wakes the browser again, so it undoes every pause, an idle one included: a new connection counts as activity. If the browser should stay paused, do not reconnect on close.
+
 ### Set an idle timeout
 
 By default a browser never pauses by itself. Set `idle_timeout_minutes` to pause it after that many idle minutes.

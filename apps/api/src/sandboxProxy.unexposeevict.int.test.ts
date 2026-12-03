@@ -23,10 +23,16 @@ import { __setConfigLoadedForTest } from './config';
 
 process.env.PT_SBX_DOMAIN = 'sbx.test';
 // A host edge that accepts every upgrade and echoes: the open sockets below are
-// real ones, client → this file's control plane → here.
+// real ones, client → this file's control plane → here. `holdUpgrade` holds the
+// next upgrade until it is released (a guest slow to accept).
+let holdUpgrade: { seen: () => void; release: Promise<void> } | null = null;
 const edge = Bun.serve<{ echo: true }>({
   port: 0, hostname: '127.0.0.1',
-  fetch(req, srv) { return srv.upgrade(req, { data: { echo: true } }) ? undefined : new Response('no upgrade', { status: 500 }); },
+  async fetch(req, srv) {
+    const hold = holdUpgrade;
+    if (hold) { holdUpgrade = null; hold.seen(); await hold.release; }
+    return srv.upgrade(req, { data: { echo: true } }) ? undefined : new Response('no upgrade', { status: 500 });
+  },
   websocket: { message(ws, m) { ws.send(m); } },
 });
 process.env.PT_EDGE_PORT = String(edge.port);
@@ -325,6 +331,31 @@ dbTest('a browser\'s stop closes its open CDP socket within a second; the same U
   expect(await other.echo('still here')).toBe('still here');
   side.ws.close();
   other.ws.close();
+}, 60_000);
+
+dbTest('a CDP socket still in its handshake when the stop is claimed is closed as it opens; a client that connects after the stop is not', async () => {
+  const id = await browserBox();
+  const token = await expose(id, 3000, false);
+  // The route is read, then the edge holds the upgrade: the stop is claimed in between.
+  let seen!: () => void;
+  const arrived = new Promise<void>((r) => { seen = r; });
+  let release!: () => void;
+  holdUpgrade = { seen, release: new Promise<void>((r) => { release = r; }) };
+  const opening = openWs(id, 3000, token);
+  await arrived;
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: HOST })).toBeTruthy();
+  await Bun.sleep(100);   // the claim's close runs once the proxy module resolves
+  release();
+  const late = await opening;
+  const c = await within(late.closed, 1000);
+  expect(c).not.toBe('still open');
+  expect(c).toMatchObject({ code: STOP_CLOSE.code, reason: STOP_CLOSE.reason });
+  expect(trackedProxySocketCount(id)).toBe(0);
+  // A connect after the stop reads it and is let through: on a paused browser, the edge wakes it.
+  const after = await openWs(id, 3000, token);
+  expect(await after.echo('wake')).toBe('wake');
+  expect(await within(after.closed, 300)).toBe('still open');
+  after.ws.close();
 }, 60_000);
 
 dbTest('the max_duration expiry pause closes the browser\'s open CDP socket too, and its URL opens again', async () => {

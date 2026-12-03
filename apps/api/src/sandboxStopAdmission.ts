@@ -86,9 +86,9 @@ export async function claimAndEnqueueSandboxStop(
 }
 
 /**
- * A stopping browser's open CDP sockets would hang into its frozen guest: this
- * process closes them now (sandboxProxy.ts closePreviewSockets). Their URLs
- * stay valid, and connecting again wakes the browser. Loaded on first use: the
+ * A stopping browser's CDP sockets would hang into its frozen guest: this
+ * process closes them now, open or still in their handshake (sandboxProxy.ts
+ * closePreviewSockets). Their URLs stay valid. Loaded on first use: the
  * stop claim is imported by the reconciler and its tests, which have no
  * preview proxy.
  */
