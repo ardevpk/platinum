@@ -250,6 +250,10 @@ async function proxyListening(sandboxId: string): Promise<boolean> {
 // Each probe waits inside the guest (cdpProbeCmd), never past the deadline, so
 // readiness is seen within one in-guest poll and the request stays inside its
 // budget. Only an exec that failed outright is retried after a pause.
+const SANDBOX_GONE = 'the browser sandbox was deleted';
+const browserMarkedDeleted = async (id: string): Promise<boolean> =>
+  Boolean((await db.select({ d: browsers.deletedAt }).from(browsers).where(eq(browsers.id, id)).limit(1))[0]?.d);
+
 async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
   for (;;) {
     const waitMs = Math.min(CDP_PROBE_WAIT_MS, Math.max(1000, deadline - Date.now()));
@@ -260,7 +264,7 @@ async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
     // 2026-12-03, 3 of 3).
     const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes)
       .where(eq(sandboxes.id, sandboxId)).limit(1);
-    if (!s || s.deletedAt || s.state === 'deleted') throw new Error('the browser sandbox was deleted');
+    if (!s || s.deletedAt || s.state === 'deleted') throw new Error(SANDBOX_GONE);
     if (s.state !== 'running') throw new Error(`the browser sandbox is ${s.state}`);
     if (Date.now() >= deadline) throw new Error('Chromium did not answer on its CDP endpoint in time');
     await Bun.sleep(CDP_PROBE_INTERVAL_MS);
@@ -535,6 +539,12 @@ async function initialize(
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
   } catch (e) {
     if (e instanceof BrowserError) throw e;
+    // A sandbox deleted under the create (the CDP wait saw it gone) is a DELETE in flight: it
+    // removes the sandbox, then marks the browser. Wait for that mark briefly, so the create
+    // answers 404 'deleted while it was starting' rather than a failed start.
+    if ((e as Error).message === SANDBOX_GONE) {
+      for (let i = 0; i < 20 && !(await browserMarkedDeleted(id)); i++) await Bun.sleep(150);
+    }
     if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
     const why = (e as Error).message;
     await failAndClean(auth, id, why);
@@ -714,15 +724,14 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
 export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: string; status: 'deleted' }> {
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
   if (!row) throw notFound();
-  // Marked first, then swept: a create in flight then finds the browser deleted (its own checks
-  // answer 404 'deleted while it was starting' and clean up) instead of waiting on a sandbox that
-  // is gone. Always sweep, even for a browser already marked deleted: a repeated DELETE is how a
-  // leftover sandbox gets removed, so a sweep that fails here is retried by the next DELETE.
+  // Always sweep the sandboxes, even for a browser already marked deleted: a
+  // repeated DELETE is how a leftover sandbox gets removed. Swept first, so a sweep that
+  // fails leaves the browser undeleted for the expiry sweep's next pass to retry.
+  await deleteSandboxes(auth, row);
   if (!row.deletedAt) {
     const now = new Date();
     await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
   }
-  await deleteSandboxes(auth, row);
   return { id, status: 'deleted' };
 }
 
