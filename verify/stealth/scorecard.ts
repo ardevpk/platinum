@@ -120,6 +120,10 @@ export async function visit(driver: Driver, check: Check, base: string): Promise
 
 // ---------- one config ----------
 
+/** The visit failed because the CDP connection or the page target went away, not on a verdict. */
+export const lostConnection = (a: Attempt) =>
+  !!a.noVerdict && /has been closed|Target closed|WebSocket is not open|socket hang up|disconnected|raw CDP: .*timed out/i.test(a.error ?? '');
+
 export async function runConfig(api: Api, cfg: Config, o: { runId: string; checks: Check[]; tries: number; country: string; out: string; existing?: BrowserRow }): Promise<ConfigResult> {
   const t0 = Date.now();
   const res: ConfigResult = { config: cfg, checks: [], score: null, passed: 0, pageLoads: 0, ms: 0 };
@@ -163,10 +167,23 @@ export async function runConfig(api: Api, cfg: Config, o: { runId: string; check
     res.browser = { id: row.id, proxy: row.proxy ? { country: row.proxy.country ?? null, timezone: row.proxy.timezone ?? null } : null };
     driver = await withTimeout(driverFor(cfg.client, row.cdp_url!), 150_000, 'connect');
     if (driver.notes.length) { res.notes = [...driver.notes]; log(`${cfg.id}: ${driver.notes.join('; ')}`); }
+    let reconnects = 0;
     for (const check of o.checks) {
       const attempts: Attempt[] = [];
       for (let t = 1; t <= o.tries; t++) {
-        const a = await visit(driver, check, join(dir, `${check.id}-t${t}`));
+        let a = await visit(driver, check, join(dir, `${check.id}-t${t}`));
+        // A dropped CDP connection is not a detector's verdict: reconnect (at most twice per config)
+        // and redo this visit. If the browser cannot be reached again, the config reads n/a.
+        while (lostConnection(a)) {
+          if (reconnects >= 2) throw new Error(`CDP connection lost again at ${check.id} after ${reconnects} reconnects: ${a.error}`);
+          reconnects++;
+          (res.notes ??= []).push(`CDP connection lost at ${check.id} (${(a.error ?? '').slice(0, 90)}); reconnected`);
+          log(`${cfg.id}: connection lost at ${check.id}; reconnecting (${reconnects})`);
+          await withTimeout(driver.disconnect(), 15_000, 'disconnect').catch(() => {});
+          const fresh = await api.existingBrowser(row.id).catch((e) => { throw new Error(`CDP connection lost at ${check.id}, browser unreachable: ${msg(e)}`); });
+          driver = await withTimeout(driverFor(cfg.client, fresh.cdp_url!), 150_000, 'reconnect');
+          a = await visit(driver, check, join(dir, `${check.id}-t${t}`));
+        }
         attempts.push(a); res.pageLoads++;
         log(`${cfg.id}: ${check.id} try ${t}: ${a.verdict}${a.signals.length ? ` (${a.signals.slice(0, 3).join('; ')})` : ''} ${Math.round(a.ms / 1000)} s`);
         if (a.verdict === 'PASS') break;

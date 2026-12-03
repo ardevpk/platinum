@@ -11,7 +11,7 @@ import {
 import { Api, readKey, scrub } from './api.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { CONFIGS, HEADLINE, cell, configFor, markdown, selectConfigs, visit, type ConfigResult } from './scorecard.ts';
+import { CONFIGS, HEADLINE, cell, configFor, lostConnection, markdown, selectConfigs, visit, type ConfigResult } from './scorecard.ts';
 import type { Driver } from './drivers.ts';
 
 const fx = (name: string): Capture => JSON.parse(readFileSync(join(import.meta.dir, 'fixtures', `${name}.json`), 'utf8'));
@@ -183,6 +183,15 @@ describe('score', () => {
 });
 
 describe('configs and report', () => {
+  test('a dropped CDP connection is told apart from a detector verdict', () => {
+    const a = (error?: string, noVerdict = true): Attempt => ({ verdict: 'FAIL', signals: [], noVerdict, ms: 1, ...(error ? { error } : {}) });
+    expect(lostConnection(a('read text: page.evaluate: Target page, context or browser has been closed'))).toBe(true);
+    expect(lostConnection(a('could not open: browserContext.newPage: Target page, context or browser has been closed'))).toBe(true);
+    expect(lostConnection(a('raw CDP: Target.createTarget timed out'))).toBe(true);
+    expect(lostConnection(a(undefined))).toBe(false);
+    expect(lostConnection(a('net::ERR_NAME_NOT_RESOLVED'))).toBe(false);
+    expect(lostConnection(a('Target closed', false))).toBe(false);
+  });
   test('8 configs: client x network x mode; the headline is Playwright + residential + headless', () => {
     expect(CONFIGS.map((c) => c.id).sort()).toEqual([
       'pw-direct-headful', 'pw-direct-headless', 'pw-resi-headful', 'pw-resi-headless',
