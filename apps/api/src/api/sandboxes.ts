@@ -2986,22 +2986,30 @@ export async function sandboxLiteRowById(auth: AuthCtx, id: string): Promise<San
   return row;
 }
 
-// Whether a sandbox carries the sealed-browser tag (sealedSandboxGate.ts), by id. The create writes
-// it in its own insert and nothing adds or removes it later, so either answer holds for the
-// sandbox's life: kept per process (bounded), so the re-expose path (about 10 a second on prod)
-// reads it once per sandbox rather than once per call. Ask only after an org-scoped read found the row.
-const sealedById = new Map<string, boolean>();
+// Whether a sandbox carries the sealed-browser tag (sealedSandboxGate.ts), by id. Asked by the
+// re-expose path (about 10 a second on prod), so it is kept per process: the tag only ever goes from
+// absent to true (a create writes it, or browsers/sealTags.ts adds it to a browser whose profile was
+// sealed later), so a true is kept for good and an absent one for SEALED_UNKNOWN_TTL_MS, after which
+// it is read again. Ask only after an org-scoped read found the row.
+const SEALED_UNKNOWN_TTL_MS = 60_000;
+const sealedById = new Map<string, { sealed: boolean; until: number }>();
 async function sandboxSealed(id: string): Promise<boolean> {
   const hit = sealedById.get(id);
-  if (hit !== undefined) return hit;
+  if (hit && (hit.sealed || hit.until > Date.now())) return hit.sealed;
   const key = sqlExpr.raw(`'${BROWSER_PROFILE_SEALED}'`);
   const [r] = await db.select({ sealed: sqlExpr<boolean>`coalesce(${sandboxes.metadata} ->> ${key} = 'true', false)` })
     .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
   const sealed = r?.sealed === true;
   if (sealedById.size >= 100_000) sealedById.clear();
-  sealedById.set(id, sealed);
+  sealedById.set(id, { sealed, until: Date.now() + SEALED_UNKNOWN_TTL_MS });
   return sealed;
 }
+/** A sandbox was just given the sealed-browser tag (browsers/sealTags.ts): this process knows at once. */
+export function noteSandboxSealed(id: string): void {
+  sealedById.set(id, { sealed: true, until: Infinity });
+  invalidateSbx(id);
+}
+
 async function sandboxRunningRowById(auth: AuthCtx, id: string): Promise<RunningSandboxRow | undefined> {
   if (!canPrepare()) {
     const [row] = await db.select(RUNNING_SANDBOX_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);

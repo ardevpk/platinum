@@ -3061,7 +3061,7 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed. */
+                    /** @description false seals the profile, for good, and the browsers already running from it (their saves and sandboxes; their CDP mode stays as created, so recreate them to restrict it). true on a sealed profile is refused with 409 profile_sealed. */
                     exportable?: boolean;
                     /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Replaces the profile's metadata whole. */
                     metadata?: {

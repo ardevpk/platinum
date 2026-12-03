@@ -1117,7 +1117,8 @@ export interface BrowserProfileCreateOptions {
 }
 
 export interface BrowserProfileUpdate {
-  /** `false` seals the profile for good; `true` on a sealed profile is refused (409 `profile_sealed`). */
+  /** `false` seals the profile for good, and the browsers already running from it (not their CDP mode:
+   *  recreate them to restrict it); `true` on a sealed profile is refused (409 `profile_sealed`). */
   exportable?: boolean;
   /** Replaces the profile's metadata whole. */
   metadata?: Record<string, string>;

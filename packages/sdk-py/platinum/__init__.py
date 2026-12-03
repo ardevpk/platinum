@@ -1411,7 +1411,9 @@ class _BrowserProfiles:
     def update(self, profile_id: str, exportable: Optional[bool] = None,
                metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
         """Seal the profile (``exportable=False``, for good) or replace its metadata.
-        ``exportable=True`` on a sealed profile is refused (409 ``profile_sealed``)."""
+        Sealing also seals browsers already running from it, except their CDP mode
+        (recreate them to restrict it). ``exportable=True`` on a sealed profile is
+        refused (409 ``profile_sealed``)."""
         return cast("dict[str, Any]", self._c.request(
             "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}",
             json=_compact({"exportable": exportable, "metadata": metadata})))

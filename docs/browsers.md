@@ -451,6 +451,7 @@ Reads show a sealed profile with `exportable: false`.
 | `create` with `profile_id` | Loads the state. The browser gets [restricted CDP](#restricted-cdp). `cdp_access: "full"` fails with `403 profile_sealed` before any browser is made. |
 | `save-profile`, `upload` | Replace the state, as for any profile. |
 | `download` | Fails with `403 profile_sealed` for every API key. The audit log records each refusal. |
+| `update` with `exportable: false` | Seals it. Browsers already running from it are sealed too, except their CDP mode (see below). |
 | `update` with `exportable: true` | Fails with `409 profile_sealed`. A sealed profile stays sealed. |
 | `delete` | Deletes the profile and its state. Browsers started from it stay sealed. |
 
@@ -462,9 +463,12 @@ A browser started from a sealed profile stays sealed for its whole life:
 
 So the API never hands out a sealed profile's state: not as a download, not over CDP, not through another profile, and not from the browser's disk.
 
+Sealing a profile also seals the browsers already running from it, within five minutes: their saves go only into sealed profiles, and their sandboxes refuse disk and code access. Their CDP mode cannot change after create. A browser started before its profile was sealed, or before sealed profiles' browsers got restricted CDP, keeps the mode it was created with, so a holder of its CDP URL may still read its cookies. To restrict it, `save-profile` it into the sealed profile if you want to keep what it collected, delete it, and create it again from the sealed profile.
+
 What sealing does not stop:
 
 - A page script reads what the page itself can, such as cookies that are not httpOnly and `localStorage`. An agent that drives the browser acts as the signed-in user. See [Restricted CDP](#restricted-cdp).
+- A browser started before its profile was sealed keeps its CDP mode until you recreate it (above).
 - Keeping the cookie jar from a CDP client rests on the restricted CDP filter. It lists the methods it allows, so a method Chromium adds later is refused until Platinum lists it. See [Restricted CDP](#restricted-cdp) for what it refuses.
 
 ## Tag browsers and profiles

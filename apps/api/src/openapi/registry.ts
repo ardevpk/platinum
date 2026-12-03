@@ -1497,7 +1497,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     description: 'Give at least one field.',
     properties: {
-      exportable: { type: 'boolean', description: 'false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed.' },
+      exportable: { type: 'boolean', description: 'false seals the profile, for good, and the browsers already running from it (their saves and sandboxes; their CDP mode stays as created, so recreate them to restrict it). true on a sealed profile is refused with 409 profile_sealed.' },
       metadata: OwnerMetadata(' Replaces the profile\'s metadata whole.'),
     },
   },

@@ -38,6 +38,7 @@ import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { BrowserError, getBrowser, startedFromSealedProfile } from './service';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
+import { tagSealedBrowsers } from './sealTags';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
 export const MAX_PROFILE_STATE_BYTES = 4 * 1024 * 1024;
@@ -195,6 +196,14 @@ export async function updateProfile(auth: AuthCtx, id: string, patch: { exportab
   const [r] = await dbGlobal.update(browserProfiles).set(set).where(eq(browserProfiles.id, row.id)).returning();
   // Deleted between the read and the write.
   if (!r) throw notFound();
+  // Sealed just now: the browsers already running from it get the tag a create from a sealed profile
+  // writes (sealTags.ts), so their state stops reaching exportable profiles and their sandboxes close.
+  // This region's at once; every region's leader pass catches the rest. A failure here leaves the seal
+  // itself in place, and the pass retries.
+  if (row.exportable && !r.exportable) {
+    await tagSealedBrowsers({ profileIds: [r.id] })
+      .catch((e) => console.warn(`[browsers] profile ${r.id} sealed; tagging its browsers failed: ${(e as Error).message}`));
+  }
   return view(r);
 }
 
