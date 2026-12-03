@@ -276,7 +276,10 @@ const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RES
  * 2026-12-03). Measured on a Dev browser with this policy and the guest's resolver set to Google
  * alone: bash.ws saw Cloudflare's resolvers only, against 28 Google lookups without it; Chromium
  * still asks the system resolver once, for the DoH server's own name (with no system resolver
- * at all no name resolved). Cloudflare's template is the one Chrome's own settings offer.
+ * at all no name resolved). Two resolvers of two operators, each the template Chrome's own
+ * settings offer for it: in secure mode there is no fallback to the system resolver, so an exit
+ * that cannot reach one of them would otherwise hand out a browser that resolves no name (the
+ * create also proves one of them answers through the exit, proxy.ts DOH_PROBE_URLS).
  *
  * Chromium reads managed policy only when it starts (RESTART_CHROMIUM_CMD), so it is written
  * twice, like the restricted policy: by the supervisor before the first start, when the create's
@@ -285,9 +288,10 @@ const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RES
  * guest restored before the host wrote that env.
  */
 export const DOH_ENV = 'PT_BROWSER_DOH';
-export const DOH_TEMPLATE = 'https://chrome.cloudflare-dns.com/dns-query';
+export const DOH_TEMPLATES = ['https://chrome.cloudflare-dns.com/dns-query', 'https://dns.google/dns-query{?dns}'] as const;
 export const DOH_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-doh.json';
-export const DOH_POLICY = { DnsOverHttpsMode: 'secure', DnsOverHttpsTemplates: DOH_TEMPLATE } as const;
+/** DnsOverHttpsTemplates takes several templates separated by spaces. */
+export const DOH_POLICY = { DnsOverHttpsMode: 'secure', DnsOverHttpsTemplates: DOH_TEMPLATES.join(' ') } as const;
 const dohPolicySh = () => {
   const dir = DOH_POLICY_FILE.replace(/\/[^/]+$/, '');
   return `mkdir -p ${dir} && printf %s '${JSON.stringify(DOH_POLICY)}' >${DOH_POLICY_FILE}.new && mv -f ${DOH_POLICY_FILE}.new ${DOH_POLICY_FILE}`;

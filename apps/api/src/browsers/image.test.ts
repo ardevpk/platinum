@@ -14,7 +14,7 @@ import {
   BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
-  DOH_ENV, DOH_POLICY, DOH_POLICY_FILE,
+  DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
@@ -364,6 +364,9 @@ test('the supervisor writes the DNS-over-HTTPS policy before Chromium starts, on
   expect(() => readFileSync(f, 'utf8')).toThrow();
   expect(run({ [DOH_ENV]: '1' }).exitCode).toBe(0);
   expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual(DOH_POLICY);
+  // Both resolvers' templates, as Chromium reads them (space-separated): one blocked is not fatal.
+  expect(JSON.parse(readFileSync(f, 'utf8')).DnsOverHttpsTemplates.split(' ')).toEqual(['https://chrome.cloudflare-dns.com/dns-query', 'https://dns.google/dns-query{?dns}']);
+  expect([...DOH_TEMPLATES]).toHaveLength(2);
   expect(DOH_POLICY_FILE).toBe('/etc/opt/chrome_for_testing/policies/managed/pt-doh.json');
   // A write that fails ends the supervisor before Chromium starts (the create's wait then fails).
   writeFileSync(join(d, 'doh.sh'), 'exit 3');

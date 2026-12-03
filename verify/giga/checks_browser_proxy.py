@@ -226,7 +226,7 @@ def _proxy(ctx):
                 pol = json.loads(lines[0])
             except (ValueError, IndexError):
                 raise Fail(f"no DNS-over-HTTPS policy in the managed browser's guest: {out[:200]!r}")
-            if pol != {"DnsOverHttpsMode": "secure", "DnsOverHttpsTemplates": "https://chrome.cloudflare-dns.com/dns-query"}:
+            if pol != {"DnsOverHttpsMode": "secure", "DnsOverHttpsTemplates": "https://chrome.cloudflare-dns.com/dns-query https://dns.google/dns-query{?dns}"}:
                 raise Fail(f"DNS-over-HTTPS policy reads {pol}")
             marks = dict(kv.split("=", 1) for kv in (lines[-1].split() if lines else []) if "=" in kv)
             try:

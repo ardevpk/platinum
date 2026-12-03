@@ -962,8 +962,8 @@ func (p *Policy) Fingerprint() string {
 	w("r=", rs)
 	w("b=", p.Bypass)
 	fmt.Fprintf(&b, "u=%v;p=%v", p.Upstream, p.Proxy)
-	// Only when set, for the reason Substitute is: every policy without it
-	// fingerprints exactly as before the field existed.
+	// Only when set, so every policy without it fingerprints exactly as before
+	// the field existed.
 	if p.WebOnly {
 		b.WriteString(";w=true")
 	}

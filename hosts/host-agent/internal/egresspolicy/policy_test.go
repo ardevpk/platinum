@@ -647,9 +647,10 @@ func TestWebOnlyParse(t *testing.T) {
 	mustParse(t, deny)
 }
 
-// A policy without webOnly fingerprints exactly as before the field existed: a
-// changed fingerprint re-applies the policy and tears down live connections,
-// on every host roll, for every residential sandbox.
+// A policy without webOnly fingerprints exactly as before the field existed,
+// and one with it differs. Nothing in the agent compares fingerprints today
+// (Fingerprint and FingerprintHash have no production caller); this keeps the
+// function an exact identity of the policy for whatever does next.
 func TestFingerprintUnchangedWithoutWebOnly(t *testing.T) {
 	w := browserWire()
 	w.WebOnly = false
@@ -658,7 +659,7 @@ func TestFingerprintUnchangedWithoutWebOnly(t *testing.T) {
 		t.Fatalf("fingerprint without webOnly changed shape: %q", fp)
 	}
 	if with := mustParse(t, browserWire()); with.Fingerprint() == without.Fingerprint() {
-		t.Fatal("turning webOnly on must change the fingerprint, or the re-apply would be skipped")
+		t.Fatal("turning webOnly on must change the fingerprint")
 	}
 }
 

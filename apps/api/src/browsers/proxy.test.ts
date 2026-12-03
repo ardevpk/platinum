@@ -11,9 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { BROWSER_SUPERVISOR, DOH_POLICY, DOH_POLICY_FILE, guestFiles, writeDohPolicyCmd, writeRestrictedPolicyCmd } from './image';
+import { BROWSER_SUPERVISOR, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, guestFiles, writeDohPolicyCmd, writeRestrictedPolicyCmd } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, LOOKUP_TRIES, LOOKUP_TRY_S, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, DOH_PROBE_URLS, launchEnv, launchFlags, LOOKUP_TRIES_S, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { browserResidential } from '../api/network';
 import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
@@ -136,9 +136,22 @@ const NO_ANSWER = { ok: true, status: 0, body: null };
 const GUEST_DNS_FAILED = { ok: false, code: 'proxy_unreachable', error: 'cannot connect (ENOTFOUND)' };
 const managed = () => resolveProxy(ProxyInput.parse({ type: 'managed', country: 'US' }));
 const guest = (f: (url: string) => Answer) => { guestProbe = f; probed.length = 0; wroteFlags.length = 0; steps.length = 0; };
-const LOOKUPS = Array.from({ length: LOOKUP_TRIES }, (): [string, string] => ['direct', GEO_LOOKUP_URL]);
+const OK_200 = { ok: true, status: 200, body: null };
+const asked = (url: string) => probed.filter(([, u]) => u === url).length;
+const isDoh = (url: string) => DOH_PROBE_URLS.includes(url);
+const cmdsFor = (url: string) => steps.filter((s) => s.endsWith(`'${url}'`));
+// A guest whose lookup, DoH resolvers and exit check each answer as given.
+const answers = (a: { lookup: (n: number) => Answer; doh?: (url: string, n: number) => Answer; check?: Answer }) => {
+  const n: Record<string, number> = {};
+  guest((url) => {
+    n[url] = (n[url] ?? 0) + 1;
+    if (url === GEO_LOOKUP_URL) return a.lookup(n[url]);
+    if (isDoh(url)) return (a.doh ?? (() => say(OK_200)))(url, n[url]);
+    return a.check ?? say(OK_200);
+  });
+};
 
-test('the exit check leaves through the residential exit: another host than the lookup, and a browser bypasses nothing', () => {
+test('the exit check leaves through the residential exit: another host than the lookup, and a browser bypasses only the API', () => {
   const check = new URL(EXIT_CHECK_URL), lookup = new URL(GEO_LOOKUP_URL);
   expect(check.protocol).toBe('https:');
   expect(check.hostname).not.toBe(lookup.hostname);
@@ -147,32 +160,35 @@ test('the exit check leaves through the residential exit: another host than the 
   expect(bypassed('api.platinum.dev')).toBe(true);
   expect(bypassed(check.hostname)).toBe(false);
   expect(bypassed(lookup.hostname)).toBe(false);
-  // A browser's sandbox has no bypass at all (api/network.ts browserResidential): github.com and
-  // *.platinum.dev, which a plain residential sandbox dials directly, go through the exit too.
+  // A browser's sandbox bypasses the platform's API alone (api/network.ts browserResidential):
+  // github.com and the rest of *.platinum.dev, which a plain residential sandbox dials directly,
+  // go through the exit, and so do the lookup, the exit check and both DoH resolvers.
   const plain = { v: 2 as const, allow: [], deny: [], domains: [], allowDns: [], rules: [], proxy: true,
     residential: { country: 'us', bypass: [...RESIDENTIAL_DEFAULT_BYPASS] } };
-  expect(browserResidential(plain).residential).toEqual({ country: 'us', bypass: [], webOnly: true });
+  expect(browserResidential(plain, 'api.platinum.dev').residential).toEqual({ country: 'us', bypass: ['api.platinum.dev'], webOnly: true });
+  for (const u of [EXIT_CHECK_URL, GEO_LOOKUP_URL, ...DOH_PROBE_URLS]) expect(new URL(u).hostname).not.toBe('api.platinum.dev');
 });
 
-test('a managed lookup that answers sets the exit, and nothing else is asked', async () => {
-  guest(() => say(LOOKUP));
+test('a managed lookup that answers sets the exit; both DoH resolvers are asked beside it, and nothing else', async () => {
+  answers({ lookup: () => say(LOOKUP) });
   const r = await applyProxy('sbx_t', managed());
   expect(r.exitIp).toBe('198.51.100.20');
   expect(r.geo.timezone).toBe('America/Chicago');
-  expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
+  expect(asked(GEO_LOOKUP_URL)).toBe(1);
+  expect(DOH_PROBE_URLS.map(asked)).toEqual([1, 1]);
+  expect(asked(EXIT_CHECK_URL)).toBe(0);
+  // In parallel: every first try is out before any answer is read.
+  expect(probed.slice(0, 3).map(([, u]) => u).sort()).toEqual([GEO_LOOKUP_URL, ...DOH_PROBE_URLS].sort());
 });
 
-test('a managed lookup is tried in short tries: a stalled first try is cut off and the next one answers', async () => {
-  let n = 0;
-  guest(() => (++n === 1 ? { exit_code: 124, stdout: '' } : say(LOOKUP)));
+test('a managed lookup is tried with rising cut-offs: a stalled first try is cut off at 4 s and the next one answers', async () => {
+  answers({ lookup: (n) => (n === 1 ? { exit_code: 124, stdout: '' } : say(LOOKUP)) });
   const r = await applyProxy('sbx_t', managed());
   expect(r.exitIp).toBe('198.51.100.20');
-  expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_LOOKUP_URL]]);
-  // Each lookup is cut off in the guest after LOOKUP_TRY_S, so at most LOOKUP_TRIES * LOOKUP_TRY_S
-  // (12 s) of lookups against the forwarder's own 15 s before.
-  expect(steps.filter((s) => s.includes('fwd.js probe'))).toEqual(Array(2).fill(
-    `exec timeout -k 1 ${LOOKUP_TRY_S} setpriv --reuid=nobody --regid=nogroup --clear-groups -- node /run/pt-browser/fwd.js probe direct '${GEO_LOOKUP_URL}'`));
-  expect([LOOKUP_TRIES, LOOKUP_TRY_S]).toEqual([3, 4]);
+  expect(asked(GEO_LOOKUP_URL)).toBe(2);
+  expect([...LOOKUP_TRIES_S]).toEqual([4, 6, 8]);
+  expect(cmdsFor(GEO_LOOKUP_URL)).toEqual([4, 6].map((s) =>
+    `exec timeout -k 1 ${s} setpriv --reuid=nobody --regid=nogroup --clear-groups -- node /run/pt-browser/fwd.js probe direct '${GEO_LOOKUP_URL}'`));
   // The command runs as written: coreutils timeout kills a probe that outlives its try.
   const t0 = Date.now();
   const cut = Bun.spawnSync(['sh', '-c', 'exec timeout -k 1 1 sleep 5']);
@@ -180,43 +196,74 @@ test('a managed lookup is tried in short tries: a stalled first try is cut off a
   expect(Date.now() - t0).toBeLessThan(3_000);
 });
 
-test('a managed lookup that fails, through an exit that answers elsewhere, starts with no exit IP', async () => {
+test('a managed lookup that fails starts with no exit IP when a DoH resolver answered through the exit, with no exit check', async () => {
   // No answer from the lookup (down, slow, dropped), a guest that cannot resolve it, a failed exec,
-  // a try cut off: each try fails, the exit check answers, so the browser starts on the caller's country.
+  // a try cut off: all three tries fail, and the DoH resolver's answer has already proved the exit.
   for (const lookup of [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), new Error('exec timed out'), { exit_code: 137, stdout: '' }, { exit_code: 124, stdout: '' }]) {
-    guest((url) => (url === GEO_LOOKUP_URL ? lookup : say({ ok: true, status: 200, body: null })));
+    answers({ lookup: () => lookup });
     const r = await applyProxy('sbx_t', managed());
     expect(r.exitIp).toBeNull();
     expect(r.geo).toEqual(launchGeo('US'));
-    expect(probed).toEqual([...LOOKUPS, ['direct', EXIT_CHECK_URL]]);
-    // The exit check gets one full try, as before.
-    expect(steps.find((s) => s.includes(EXIT_CHECK_URL))).toStartWith('exec setpriv ');
+    expect(cmdsFor(GEO_LOOKUP_URL).map((c) => c.split(' ')[4])).toEqual(['4', '6', '8']);
+    expect(asked(EXIT_CHECK_URL)).toBe(0);
     expect(wroteFlags).toHaveLength(1);
   }
-  // Any HTTP answer from the lookup proves the exit, whatever its status or body: no second request.
+  // Any HTTP answer from the lookup proves the exit, whatever its status or body.
   for (const lookup of [{ ok: true, status: 403, body: null }, { ok: true, status: 429, body: { error: 'rate limited' } }, { ok: true, status: 200, body: null }, { ok: true, status: 200, body: { nope: 1 } }]) {
-    guest(() => say(lookup));
+    answers({ lookup: () => say(lookup) });
     const r = await applyProxy('sbx_t', managed());
     expect(r.exitIp).toBeNull();
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
+    expect([asked(GEO_LOOKUP_URL), asked(EXIT_CHECK_URL)]).toEqual([1, 0]);
   }
 });
 
-test('a managed exit that answers neither request fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
+test('one DoH resolver blocked through the exit is not fatal: the other answers, and the blocked one stops trying', async () => {
+  for (const blocked of DOH_PROBE_URLS) {
+    answers({ lookup: () => say(LOOKUP), doh: (url) => (url === blocked ? say(NO_ANSWER) : say(OK_200)) });
+    const r = await applyProxy('sbx_t', managed());
+    expect(r.exitIp).toBe('198.51.100.20');
+    expect(asked(DOH_PROBE_URLS.find((u) => u !== blocked)!)).toBe(1);
+    expect(asked(blocked)).toBeLessThan(LOOKUP_TRIES_S.length);
+    expect(wroteFlags).toHaveLength(1);
+  }
+});
+
+test('an exit that reaches neither DoH resolver fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
+  // The lookup answers (the exit carries traffic), and the exit check is not needed for that.
+  answers({ lookup: () => say(LOOKUP), doh: () => say(NO_ANSWER) });
+  let e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x) as BrowserError;
+  expect(e).toBeInstanceOf(BrowserError);
+  expect([e.status, e.code]).toEqual([502, 'proxy_exit_unreachable']);
+  expect(e.message).toContain('reaches neither DNS-over-HTTPS resolver (chrome.cloudflare-dns.com, dns.google)');
+  expect(DOH_PROBE_URLS.map(asked)).toEqual([3, 3]);
+  expect(asked(EXIT_CHECK_URL)).toBe(0);
+  expect(steps.filter((s) => s === 'doh' || s === 'restart')).toEqual([]);
+  expect(wroteFlags).toEqual([]);
+  // The lookup fails too and the exit check answers: the exit works, the resolvers do not.
+  answers({ lookup: () => say(NO_ANSWER), doh: () => say(NO_ANSWER), check: say(OK_200) });
+  e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x) as BrowserError;
+  expect([e.status, e.code]).toEqual([502, 'proxy_exit_unreachable']);
+  expect(e.message).toContain('reaches neither DNS-over-HTTPS resolver');
+  expect(asked(EXIT_CHECK_URL)).toBe(1);
+});
+
+test('a managed exit that answers nothing fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
   const cases: [Answer, Answer, string][] = [
     [say(NO_ANSWER), say(NO_ANSWER), 'answered through it.'],
     [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), '(cannot connect (ENOTFOUND))'],
     [new Error('exec timed out'), new Error('exec timed out'), '(the check could not run (exec timed out))'],
   ];
   for (const [lookup, check, why] of cases) {
-    guest((url) => (url === GEO_LOOKUP_URL ? lookup : check));
+    answers({ lookup: () => lookup, doh: () => lookup, check });
     const e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x);
     expect(e).toBeInstanceOf(BrowserError);
     const b = e as BrowserError;
     expect([b.status, b.code]).toEqual([502, 'proxy_exit_unreachable']);
     expect(b.message).toContain('neither ipinfo.io nor www.cloudflare.com answered through it');
     expect(b.message).toContain(why);
-    expect(probed).toEqual([...LOOKUPS, ['direct', EXIT_CHECK_URL]]);
+    expect([asked(GEO_LOOKUP_URL), ...DOH_PROBE_URLS.map(asked), asked(EXIT_CHECK_URL)]).toEqual([3, 3, 3, 1]);
+    // The exit check gets one full try, as before.
+    expect(cmdsFor(EXIT_CHECK_URL)[0]).toStartWith('exec setpriv ');
     expect(wroteFlags).toEqual([]);
     expect(steps.filter((s) => s === 'doh' || s === 'restart')).toEqual([]);
   }
@@ -244,8 +291,18 @@ test('a managed proxy writes the DNS-over-HTTPS policy before Chromium restarts;
   } finally { dohExit = 0; }
 });
 
-test('the DNS-over-HTTPS policy: secure mode on Cloudflare\'s template, root\'s, beside the restricted policy, one argv', () => {
-  expect(DOH_POLICY).toEqual({ DnsOverHttpsMode: 'secure', DnsOverHttpsTemplates: 'https://chrome.cloudflare-dns.com/dns-query' });
+test('the DNS-over-HTTPS policy: secure mode on two operators\' templates, root\'s, beside the restricted policy, one argv', () => {
+  // Both templates, space-separated as DnsOverHttpsTemplates takes them: one resolver the exit
+  // cannot reach is not every name failing.
+  expect(DOH_POLICY).toEqual({ DnsOverHttpsMode: 'secure', DnsOverHttpsTemplates: 'https://chrome.cloudflare-dns.com/dns-query https://dns.google/dns-query{?dns}' });
+  expect(new Set(DOH_TEMPLATES.map((t) => new URL(t).hostname.split('.').slice(-2).join('.'))).size).toBe(2);
+  // The create asks each one RFC 8484's own GET query (www.example.com A).
+  expect(DOH_PROBE_URLS).toEqual([
+    'https://chrome.cloudflare-dns.com/dns-query?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB',
+    'https://dns.google/dns-query?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB',
+  ]);
+  const q = Buffer.from('AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB', 'base64url');
+  expect(q.subarray(12, 29).toString('latin1')).toBe('\x03www\x07example\x03com\x00');
   const cmd = writeDohPolicyCmd();
   expect(cmd.slice(3)).toEqual(['doh-policy', '/etc/opt/chrome_for_testing/policies/managed', JSON.stringify(DOH_POLICY), DOH_POLICY_FILE]);
   expect(cmd[2]).toBe(writeRestrictedPolicyCmd()[2]);

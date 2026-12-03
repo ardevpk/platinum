@@ -77,6 +77,9 @@ let loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
 let proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
 // What a managed proxy's second check answers (proxy.ts EXIT_CHECK_URL): any probe of another URL than the lookup.
 let exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+// What a managed proxy's DNS-over-HTTPS resolvers answer through the exit (proxy.ts DOH_PROBE_URLS).
+let dohAnswer = '{"ok":true,"status":200,"body":null}';
+const isDoh = (url?: string) => !!url && url.includes('/dns-query?dns=');
 const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string; mode?: number }[] = [];
 // Whether the in-guest request signer says it intercepts (web_bot_auth creates wait for it).
 let wbaReady = true;
@@ -96,7 +99,7 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes('fwd.js probe')) {
       const url = /'([^']+)'$/.exec(cmd[2])?.[1];
       guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd, path: url });
-      const answer = url === GEO_LOOKUP_URL ? proxyAnswer : exitCheckAnswer;
+      const answer = url === GEO_LOOKUP_URL ? proxyAnswer : isDoh(url) ? dohAnswer : exitCheckAnswer;
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
     }
     // A managed proxy's DNS-over-HTTPS policy (image.ts writeDohPolicyCmd).
@@ -136,7 +139,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
-const { GEO_LOOKUP_URL, EXIT_CHECK_URL } = await import('../browsers/proxy');
+const { GEO_LOOKUP_URL, EXIT_CHECK_URL, DOH_PROBE_URLS } = await import('../browsers/proxy');
 const { writeDohPolicyCmd } = await import('../browsers/image');
 const { K, loadConfig, setConfig } = await import('../config');
 
@@ -557,10 +560,11 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   expect(flags).toContain('--webrtc-ip-handling-policy=disable_non_proxied_udp');
   expect(guestCalls.some((g) => g.path?.includes('upstream.json'))).toBe(false);
   // The lookup ran straight out: the host carries it through the residential exit. It answered,
-  // so it was the only request.
+  // so beside the two DNS-over-HTTPS resolvers (asked with it) it was the only request.
   const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
-  expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
-  expect(probes[0].argv!.join(' ')).toContain('probe direct');
+  expect(probes.filter((g) => !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+  expect(probes.filter((g) => isDoh(g.path)).map((g) => g.path)).toStrictEqual(DOH_PROBE_URLS);
+  expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
   // Chromium resolves over HTTPS through the exit: the env names the policy for the supervisor,
   // and the create writes it before the restart that puts the proxy's switches in.
   expect(created.body.envVars.PT_BROWSER_DOH).toBe('1');
@@ -586,10 +590,11 @@ dbTest('only a managed proxy gets the DNS-over-HTTPS policy: a custom proxy and 
   }
 }, 20_000);
 
-dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit answers elsewhere', async () => {
+dbTest('a managed proxy whose lookup fails starts with no exit IP when a DNS-over-HTTPS resolver answers through the exit', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true;
-  // ipinfo.io gives no answer (down, or dropping the connection): the exit check through the same exit decides.
+  // ipinfo.io gives no answer (down, or dropping the connection): a resolver's answer, asked beside
+  // the lookup, has proved the exit, so the exit check is not needed.
   for (const lookup of ['{"ok":true,"status":0,"body":null}', '{"ok":false,"code":"proxy_unreachable","error":"cannot connect (ENOTFOUND)"}']) {
     guestCalls.length = 0; calls.length = 0;
     proxyAnswer = lookup;
@@ -598,11 +603,10 @@ dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit 
     expect(r.status).toBe(201);
     expect(r.body.status).toBe('running');
     expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US', timezone: 'America/New_York', locale: 'en-US' });
-    // The lookup gets its 3 tries of 4 s (proxy.ts LOOKUP_TRIES, LOOKUP_TRY_S), then the exit check decides.
-    const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
-    expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, EXIT_CHECK_URL]);
-    expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
-    expect(probes.slice(0, 3).every((g) => g.argv![2].startsWith(`exec timeout -k 1 4 `))).toBe(true);
+    // The lookup gets its 3 tries, cut off at 4, 6 and 8 s (proxy.ts LOOKUP_TRIES_S).
+    const probes = guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path));
+    expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+    expect(probes.map((g) => g.argv![2].split(' ').slice(0, 5).join(' '))).toStrictEqual(['4', '6', '8'].map((s) => `exec timeout -k 1 ${s}`));
     expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(true);
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
   }
@@ -613,10 +617,31 @@ dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit 
   const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
   expect(r.status).toBe(201);
   expect(r.body.proxy.exit_ip).toBeNull();
-  expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+  expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
   proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
   exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+}, 30_000);
+
+dbTest('a managed exit that reaches neither DNS-over-HTTPS resolver fails the create, rather than hand out a browser that resolves no name', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.20","country":"US","timezone":"America/Chicago"}}';
+  dohAnswer = '{"ok":true,"status":0,"body":null}';
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'no-doh', proxy: { type: 'managed', country: 'us' } });
+    expect([r.status, r.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect(r.body.error).toContain('reaches neither DNS-over-HTTPS resolver');
+    expect(guestCalls.filter((g) => isDoh(g.path)).length).toBe(6);
+    expect(guestCalls.some((g) => g.op === 'doh-policy' || (g.op === 'write' && g.path?.endsWith('/flags')))).toBe(false);
+    const [row] = await pg`SELECT sandbox_id, failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'no-doh'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'no-doh'`;
+  } finally {
+    dohAnswer = '{"ok":true,"status":200,"body":null}';
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  }
 }, 30_000);
 
 dbTest('a managed proxy whose exit answers nothing fails the create with proxy_exit_unreachable and cleans up', async () => {
@@ -625,11 +650,13 @@ dbTest('a managed proxy whose exit answers nothing fails the create with proxy_e
   // The host takes the guest's connect and closes it: the residential exit carries nothing.
   proxyAnswer = '{"ok":true,"status":0,"body":null}';
   exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
+  dohAnswer = '{"ok":true,"status":0,"body":null}';
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit', proxy: { type: 'managed', country: 'us' } });
+  dohAnswer = '{"ok":true,"status":200,"body":null}';
   expect(r.status).toBe(502);
   expect(r.body.code).toBe('proxy_exit_unreachable');
   expect(r.body.error).toContain('residential exit carries no connection');
-  expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, EXIT_CHECK_URL]);
+  expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, EXIT_CHECK_URL]);
   // Chromium was never restarted on it.
   expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
   expect(guestCalls.some((g) => g.op === 'doh-policy')).toBe(false);
