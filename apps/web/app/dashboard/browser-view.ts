@@ -194,6 +194,53 @@ export function hueOf(url: string): number {
   return (h % 8) * 45;
 }
 
+/** Chromium's DevTools port inside a browser (apps/api cdp-filter.cjs DEVTOOLS_PORT). */
+export const DEVTOOLS_PORT = 9222;
+
+/** A loopback, private, link-local or shared (CGNAT) address, or a localhost name, as the URL standard
+ *  writes a host (so 0x7f000001 is 127.0.0.1). */
+export function privateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/\.+$/, '');
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128);
+  }
+  if (h.startsWith('[')) {
+    const v6 = h.slice(1, -1);
+    return v6 === '::1' || v6 === '::' || /^f[cd][0-9a-f]{0,2}:/.test(v6) || /^fe[89ab][0-9a-f]?:/.test(v6) || /^::ffff:(7f|a|c0a8|a9fe)/.test(v6);
+  }
+  return false;
+}
+
+export type Hidden = { kind: 'private' | 'internal' | 'devtools'; where: string } | null;
+
+/**
+ * Why the live view shows nothing of a tab, or null when it shows it. No link shows Chromium's own
+ * pages (chrome://, an error page, file://) or its DevTools port. A drive link, the dashboard's, does
+ * not show a loopback or private address either: a public page's redirect can take a tab there (apps/api
+ * liveScope.ts driveTarget). A view or control link does, so with one of those (an older API) such a tab
+ * is shown. `mode` null (not answered yet) is read as the dashboard's drive.
+ */
+export function hiddenTab(url: string, mode: string | null): Hidden {
+  if (!url || /^about:(blank|srcdoc)/i.test(url) || /^data:/i.test(url)) return null;
+  let u: URL;
+  try { u = new URL(url); } catch { return { kind: 'internal', where: url }; }
+  if (u.protocol === 'blob:') return null;
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { kind: 'internal', where: url.replace(/\/$/, '') };
+  if (Number(u.port || (u.protocol === 'https:' ? 443 : 80)) === DEVTOOLS_PORT) return { kind: 'devtools', where: u.host };
+  if (mode === 'view' || mode === 'control') return null;
+  return privateHost(u.hostname) ? { kind: 'private', where: u.host } : null;
+}
+
+/** The placeholder's words for a tab the live view does not show. */
+export function hiddenText(h: NonNullable<Hidden>): { title: string; body: string } {
+  if (h.kind === 'devtools') return { title: 'Not shown here', body: `This tab is on Chromium's DevTools port (${h.where}). The live view never shows it.` };
+  if (h.kind === 'internal') return { title: 'Not shown here', body: `This tab is on one of the browser's own pages (${h.where}). The live view shows only web pages.` };
+  return { title: 'Not shown here', body: `This tab is on a private or internal address (${h.where}). The live view shows only public web pages.` };
+}
+
 // ── connection ─────────────────────────────────────────────────────────────
 
 /** How long to wait before reconnect attempt `n` (0-based): 1 s, 2 s, 4 s, 8 s, then every 10 s. */

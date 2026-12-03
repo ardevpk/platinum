@@ -41,6 +41,8 @@ export type LiveSnapshot = {
   loading: boolean;
   /** Why the last address or new tab did not open, in words for the address bar; '' once one opens. */
   navError: string;
+  /** The link's mode (view, control, drive) as Platinum.getLiveInfo says; null until it answers. */
+  mode: string | null;
 };
 
 /** A screencast's frame size limits (Page.startScreencast maxWidth and maxHeight). */
@@ -305,7 +307,9 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
           if (closed || ready) return;
           ready = true; sync();
           // What this link may do (a drive link takes the tab strip's calls itself); answered by the relay.
-          send('Platinum.getLiveInfo', {}, undefined, (r) => { if (typeof r.result?.mode === 'string') linkMode = r.result.mode; });
+          send('Platinum.getLiveInfo', {}, undefined, (r) => {
+            if (typeof r.result?.mode === 'string') { linkMode = r.result.mode; deps.onChange({ mode: linkMode }); }
+          });
           trail = [...early, ...seedEntries(map.values())].map(row).slice(0, TRAIL_MAX);
           deps.onChange({ trail });
           followAgent();

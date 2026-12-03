@@ -56,6 +56,14 @@ test('the agent tab follows the newest open, navigation, title or foreign attach
   e = applyEvent(tabs, 'Target.targetInfoChanged', { targetInfo: page('c', 'about:blank', '', true) }, 50);
   assert.equal(agentOf(tabs.values())!.id, 'c');
 
+  // A listed tab that moves to one of the browser's own pages stays in the strip, with that URL (the live
+  // view says why it shows nothing there); a tab that starts there is never listed.
+  e = applyEvent(tabs, 'Target.targetInfoChanged', { targetInfo: page('b', 'chrome://newtab/', 'New Tab') }, 52);
+  assert.deepEqual([e!.kind, e!.text], ['nav', 'went to chrome://newtab/']);
+  assert.equal(tabs.get('b')!.url, 'chrome://newtab/');
+  assert.equal(applyEvent(tabs, 'Target.targetCreated', { targetInfo: page('n', 'chrome://newtab/') }, 53), null);
+  assert.equal(tabs.has('n'), false);
+
   // Chromium turns a closing tab into type "other" just before destroying it.
   assert.equal(applyEvent(tabs, 'Target.targetInfoChanged', { targetInfo: { ...page('c', 'about:blank'), type: 'other' } }, 55), null);
   e = applyEvent(tabs, 'Target.targetDestroyed', { targetId: 'c' }, 60);

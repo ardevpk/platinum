@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  activeHandoff, addressTarget, controllerOf, displayUrl, fitRect, hueOf, isInteractive, isSecure, isTransitional, needsRescreen,
+  activeHandoff, addressTarget, controllerOf, displayUrl, fitRect, hiddenTab, hiddenText, hueOf, isInteractive, isSecure, isTransitional, needsRescreen, privateHost,
   nextAfterClose, phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, searchWithView, SEARCH_URL, timeLeft, uaSummary,
   uptime, viewIdFromSearch,
 } from '../app/dashboard/browser-view';
@@ -160,4 +160,34 @@ test('the view\'s URL: ?browser=<id> opens it, other params stay, anything else 
   assert.equal(searchWithView('?state=s&installation_id=1', 'brw_01M8YZZ0XBR8QFC8YK27BTGXV2'), '?state=s&installation_id=1&browser=brw_01M8YZZ0XBR8QFC8YK27BTGXV2');
   assert.equal(searchWithView('?browser=brw_01M8YZZ0XBR8QFC8YK27BTGXV2', null), '');
   assert.equal(searchWithView('?a=1&browser=brw_01M8YZZ0XBR8QFC8YK27BTGXV2', null), '?a=1');
+});
+
+test('a tab the live view does not show: Chromium\'s own pages and its DevTools port on any link; loopback and private addresses on a drive link', () => {
+  // No link shows these.
+  for (const mode of ['drive', 'control', 'view', null]) {
+    assert.deepEqual(hiddenTab('chrome://newtab/', mode), { kind: 'internal', where: 'chrome://newtab' });
+    assert.deepEqual(hiddenTab('chrome-error://chromewebdata/', mode), { kind: 'internal', where: 'chrome-error://chromewebdata' });
+    assert.deepEqual(hiddenTab('file:///etc/hosts', mode), { kind: 'internal', where: 'file:///etc/hosts' });
+    assert.deepEqual(hiddenTab('http://127.0.0.1:9222/json/version', mode), { kind: 'devtools', where: '127.0.0.1:9222' });
+    assert.deepEqual(hiddenTab('https://a.example:9222/', mode), { kind: 'devtools', where: 'a.example:9222' });
+  }
+  // A drive link (the dashboard's), or one that has not said yet, does not show a loopback or private address.
+  for (const mode of ['drive', null]) {
+    assert.deepEqual(hiddenTab('http://localhost:3000/app', mode), { kind: 'private', where: 'localhost:3000' });
+    assert.deepEqual(hiddenTab('http://0x7f000001:8080/', mode), { kind: 'private', where: '127.0.0.1:8080' });
+    assert.deepEqual(hiddenTab('http://192.168.1.20/', mode), { kind: 'private', where: '192.168.1.20' });
+    assert.deepEqual(hiddenTab('http://[::1]:5000/', mode), { kind: 'private', where: '[::1]:5000' });
+  }
+  // A view or control link (an older API) shows a local app; nobody hides the public web or a blank page.
+  assert.equal(hiddenTab('http://localhost:3000/', 'control'), null);
+  assert.equal(hiddenTab('http://10.0.0.5/', 'view'), null);
+  for (const url of ['https://example.com/', 'about:blank', '', 'data:text/html,hi', 'http://100.128.0.1/', 'http://172.32.0.1/']) assert.equal(hiddenTab(url, 'drive'), null, url);
+  assert.deepEqual(['localhost', 'app.localhost', '10.1.2.3', '172.16.0.1', '172.31.9.9', '169.254.169.254', '100.64.0.1', '0.0.0.0', '[fd00::1]', '[fe80::1]', '[::ffff:7f00:1]'].map(privateHost),
+    Array(11).fill(true));
+  assert.deepEqual(['example.com', '8.8.8.8', '172.15.0.1', '[2001:db8::1]'].map(privateHost), [false, false, false, false]);
+  // What the placeholder says, naming where the tab is.
+  assert.equal(hiddenText({ kind: 'private', where: 'localhost:3000' }).body,
+    'This tab is on a private or internal address (localhost:3000). The live view shows only public web pages.');
+  assert.match(hiddenText({ kind: 'internal', where: 'chrome://newtab' }).body, /browser's own pages \(chrome:\/\/newtab\)/);
+  assert.match(hiddenText({ kind: 'devtools', where: '127.0.0.1:9222' }).body, /DevTools port \(127\.0\.0\.1:9222\)\. The live view never shows it\./);
 });

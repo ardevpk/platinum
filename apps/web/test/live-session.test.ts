@@ -559,3 +559,16 @@ test('a control link refusing a tab it does not act in keeps later calls on the 
   assert.equal(opened, 0);
   assert.equal(h.sent.filter((m) => m.method === 'Page.navigate').length, 2);
 });
+
+test('the link\'s mode reaches the view (Platinum.getLiveInfo), so it knows which tabs a drive link does not show', async () => {
+  const h = harness({ reply: (m) => (m.method === 'Platinum.getLiveInfo' ? { result: { mode: 'drive' } } : browser(m)) });
+  assert.equal(h.state.mode, undefined);
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(h.state.mode, 'drive');
+  // A socket that is not a live link (no Platinum.* answer) leaves it unknown.
+  const plain = harness({ reply: (m) => (m.method === 'Platinum.getLiveInfo' ? { error: { code: -32601, message: "'Platinum.getLiveInfo' wasn't found" } } : browser(m)) });
+  plain.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await plain.settle();
+  assert.equal(plain.state.mode, undefined);
+});

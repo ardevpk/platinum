@@ -83,7 +83,9 @@ export function applyEvent(
       const id = t?.targetId, cur = id ? tabs.get(id) : undefined;
       if (!cur) return null;
       // A closing tab turns into type "other" just before targetDestroyed: keep it so the close is logged.
-      if (!isPage(t)) return null;
+      // A listed tab that moves to one of Chromium's own pages (chrome://newtab, an error page) stays,
+      // with that URL: the live view says why it shows nothing there (browser-view.ts hiddenTab).
+      if (t.type !== 'page') return null;
       const url = t.url || '', title = t.title || '';
       const moved = url !== cur.url && !blank(url);
       const titled = !moved && title !== cur.title && !!title && title !== url && title !== 'about:blank';

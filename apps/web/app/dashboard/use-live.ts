@@ -45,7 +45,7 @@ export type LiveView = LiveSnapshot & {
 };
 
 const IDLE: LiveSnapshot = {
-  state: 'idle', note: '', tabs: [], watched: null, switching: false, agent: null, trail: [], nav: { back: false, forward: false }, loading: false, navError: '',
+  state: 'idle', note: '', tabs: [], watched: null, switching: false, agent: null, trail: [], nav: { back: false, forward: false }, loading: false, navError: '', mode: null,
 };
 
 const b64Blob = (b64: string) => {

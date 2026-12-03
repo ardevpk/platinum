@@ -24,7 +24,7 @@ import {
 import { isPasteKey, keyParams, mouseParams, wheelParams } from './live-session';
 import { tabName } from './browser-tabs';
 import {
-  activeHandoff, addressTarget, controllerOf, displayUrl, endOwnHandoff, fitRect, isSecure, isTransitional, needsRescreen, nextAfterClose,
+  activeHandoff, addressTarget, controllerOf, displayUrl, endOwnHandoff, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose,
   phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, timeLeft, uaSummary, uptime,
 } from './browser-view';
 
@@ -113,6 +113,10 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const cur = live.tabs.find((t) => t.id === live.watched);
   const blank = b ? blankTab(live, b) : false;
   const canDrive = phase === 'live' || phase === 'empty';
+  // The shown tab is somewhere the live view does not show (a private address, the browser's own page):
+  // a placeholder says so, instead of a blank or a stale frame.
+  const hidden = cur && (phase === 'live' || phase === 'connecting') ? hiddenTab(cur.url, live.mode) : null;
+  const notShown = !!hidden;
 
   // One clock for every countdown on the page (uptime, handoff, reconnect, a start's elapsed time).
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
@@ -164,7 +168,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
 
   // ── control ──
   const take = useCallback(async () => {
-    if (controller === 'other' || !canDrive) return;
+    if (controller === 'other' || !canDrive || notShown) return;
     interactRef.current = true; setInteract(true); setNotice('');
     live.cmd('Page.bringToFront', {});
     cvRef.current?.focus({ preventScroll: true });
@@ -183,7 +187,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
         setNotice('Someone else took control first.'); setTick((x) => x + 1);
       } else setNotice(`You are driving, but the agent is not held: ${errText(e)}`);
     }
-  }, [api, id, controller, canDrive, live]);
+  }, [api, id, controller, canDrive, notShown, live]);
 
   const release = useCallback(async () => {
     interactRef.current = false; setInteract(false);
@@ -246,6 +250,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const mouse = (type) => (e) => {
     const cv = cvRef.current;
     if (!cv) return;
+    if (hidden) return;
     // Watching, a press takes control and is then delivered (#3950); take() marks it at once.
     if (pressTakes({ type, controller, phase })) void take();
     if (!interactRef.current) return;
@@ -383,7 +388,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
       h('div', { className: 'bv-main' },
         // ── the browser's own chrome: tabs, then the toolbar ──
         h('div', { className: 'bv-chrome' + (canDrive ? '' : ' off') },
-          h(TabStrip, { live, enabled: canDrive, onNew: newTab, onClose: closeTab }),
+          h(TabStrip, { live, enabled: canDrive, onNew: newTab, onClose: closeTab, isHidden: (t) => !!hiddenTab(t.url, live.mode) }),
           h('div', { className: 'bv-toolbar' },
             h(NavButton, { n: 'back', label: 'Back', disabled: !canDrive || !cur || !live.nav.back, onClick: () => live.history(-1) }),
             h(NavButton, { n: 'fwd', label: 'Forward', disabled: !canDrive || !cur || !live.nav.forward, onClick: () => live.history(1) }),
@@ -393,14 +398,14 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             h(Omnibox, { live, cur, enabled: canDrive, inputRef: addrRef, onDone: () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); } }),
             h('button', { type: 'button', className: 'bv-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow, disabled: !canDrive,
               title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), h('span', { className: 'bv-wide' }, 'Follow agent')),
-            h(ControlPill, { controller, handoff, enabled: canDrive && phase === 'live', now, onTake: take, onRelease: release, onEndTheirs: endTheirs })),
+            h(ControlPill, { controller, handoff, enabled: canDrive && phase === 'live' && !hidden, now, onTake: take, onRelease: release, onEndTheirs: endTheirs })),
           (notice || (live.note && canDrive && live.note !== live.navError)) && h('div', { className: 'bv-note', role: 'status' }, h(Svg, { n: 'info', s: 13 }), h('span', { className: 'brw-trunc' }, notice || live.note))),
 
         // ── the page ──
         h('div', { ref: stageRef, className: 'bv-stage' },
           // The page's frame: only while there is a page to show (live, or its last frame while connecting).
           h('div', { className: 'bv-frame' + (you ? ' you' : '') + (phase === 'live' ? '' : ' dim')
-            + (phase === 'live' || ((phase === 'connecting' || phase === 'lost') && live.last.current) ? '' : ' hidden'),
+            + (!hidden && (phase === 'live' || ((phase === 'connecting' || phase === 'lost') && live.last.current)) ? '' : ' hidden'),
             style: { width: rect.width, height: rect.height, left: rect.left, top: rect.top } },
             h(LiveCanvas, { live, innerRef: cvRef, tabIndex: phase === 'live' ? 0 : -1, className: 'bv-canvas',
               'aria-label': you ? 'The page. You are in control: Esc gives it back.' : 'The page. Click to take control.',
@@ -410,18 +415,18 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
               onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
               onKeyDown: key('keyDown'), onKeyUp: key('keyUp'), onPaste: paste,
               onBlur: () => { flushMove(); } }),
-            phase === 'live' && controller === 'agent' && !blank && h('div', { className: 'bv-takehint' }, h(Svg, { n: 'pointer', s: 13 }), 'Click the page to take control')),
-          h(StageCard, { phase, b, live, blank, now, enteredAt, retryAt, onResume: () => doAct('resume'), onDelete: () => doAct('delete'), onBack: onClose, onReconnect: () => { tries.current = 0; live.restart(); }, readErr })),
+            phase === 'live' && controller === 'agent' && !blank && !hidden && h('div', { className: 'bv-takehint' }, h(Svg, { n: 'pointer', s: 13 }), 'Click the page to take control')),
+          hidden ? h(HiddenCard, { hidden, live, onNew: newTab }) : h(StageCard, { phase, b, live, blank, now, enteredAt, retryAt, onResume: () => doAct('resume'), onDelete: () => doAct('delete'), onBack: onClose, onReconnect: () => { tries.current = 0; live.restart(); }, readErr })),
 
         // ── status bar ──
         h('footer', { className: 'bv-status' },
           h('span', { className: 'bv-dot ' + (phase === 'live' || phase === 'empty' ? 'on' : phase === 'failed' || phase === 'gone' ? 'err' : phase === 'paused' ? 'off' : 'wait') }),
-          h('span', { className: 'bv-status-phase' }, PHASE_TEXT[phase] + (phase === 'lost' && retryAt > now ? ` in ${Math.ceil((retryAt - now) / 1000)} s` : '')),
+          h('span', { className: 'bv-status-phase' }, hidden ? 'Not shown' : PHASE_TEXT[phase] + (phase === 'lost' && retryAt > now ? ` in ${Math.ceil((retryAt - now) / 1000)} s` : '')),
           cur && canDrive && h('span', { className: 'brw-trunc bv-status-url' }, cur.url || 'New tab'),
           h('span', { className: 'flex-1' }),
-          phase === 'live' && h('span', { className: 'bv-wide tabular-nums' }, `${live.sess.current.w} × ${live.sess.current.h}`),
+          phase === 'live' && !hidden && h('span', { className: 'bv-wide tabular-nums' }, `${live.sess.current.w} × ${live.sess.current.h}`),
           h('span', { className: 'bv-status-hint' },
-            you ? (metaAsCtrl ? 'You are in control · ⌘ is sent as Ctrl · Esc gives control back · Shift+Esc sends Esc'
+            hidden ? 'This tab is not shown in the live view' : you ? (metaAsCtrl ? 'You are in control · ⌘ is sent as Ctrl · Esc gives control back · Shift+Esc sends Esc'
               : 'You are in control · Esc gives control back · Shift+Esc sends Esc to the page')
               : controller === 'other' ? 'Someone else is driving' : phase === 'live' ? 'Watching · click the page to take control' : ''))),
 
@@ -480,14 +485,16 @@ function ShareMenu({ disabled, onPick }) {
         h('span', null, h('b', null, 'Can control'), h('small', null, 'Watches and uses the mouse and keyboard.')))));
 }
 
-function TabStrip({ live, enabled, onNew, onClose }) {
+function TabStrip({ live, enabled, onNew, onClose, isHidden }) {
   const list = live.tabs;
   return h('div', { className: 'bv-tabs', role: 'tablist', 'aria-label': 'Tabs' },
     list.map((t) => {
       const on = t.id === live.watched;
       const name = tabName(t);
-      return h('div', { key: t.id, role: 'tab', 'aria-selected': on, tabIndex: on ? 0 : -1, title: name + (t.url ? '\n' + t.url : ''),
-        className: 'bv-tab' + (on ? ' on' : '') + (on && (live.loading || live.switching) ? ' loading' : ''),
+      const off = isHidden(t);
+      return h('div', { key: t.id, role: 'tab', 'aria-selected': on, tabIndex: on ? 0 : -1,
+        title: name + (t.url ? '\n' + t.url : '') + (off ? '\nNot shown in the live view' : ''),
+        className: 'bv-tab' + (on ? ' on' : '') + (off ? ' off' : '') + (on && !off && (live.loading || live.switching) ? ' loading' : ''),
         onClick: () => enabled && live.show(t.id),
         onAuxClick: (e) => { if (e.button === 1 && enabled) { e.preventDefault(); onClose(t.id); } },
         onKeyDown: (e) => {
@@ -502,7 +509,7 @@ function TabStrip({ live, enabled, onNew, onClose }) {
           }
         } },
         t.id === live.agent && h('span', { className: 'bv-tab-agent', title: 'The agent is on this tab' }),
-        h(Fav, { url: t.url, tint: true }),
+        off ? h('span', { className: 'bv-tab-off', 'aria-label': 'not shown' }, h(Svg, { n: 'padlock', s: 12 })) : h(Fav, { url: t.url, tint: true }),
         h('span', { className: 'bv-tab-name brw-trunc' }, name),
         t.id === live.agent && h('span', { className: 'bv-tab-badge', 'aria-label': 'agent' }, h(Svg, { n: 'agent', s: 11 })),
         h('button', { type: 'button', className: 'bv-tab-x', tabIndex: -1, disabled: !enabled, 'aria-label': 'Close ' + name,
@@ -519,6 +526,8 @@ function Omnibox({ live, cur, enabled, inputRef, onDone }) {
   const [text, setText] = useState('');
   const [editing, setEditing] = useState(false);
   const [focused, setFocused] = useState(false);
+  // Focused by a press: its mouseup must not collapse the select-all that focus made.
+  const pressed = useRef(false);
   useEffect(() => { if (!editing) setText(focused ? (url === 'about:blank' ? '' : url) : displayUrl(url)); }, [url, editing, focused]);
   const go = async (e) => {
     e.preventDefault();
@@ -543,7 +552,15 @@ function Omnibox({ live, cur, enabled, inputRef, onDone }) {
       h(Svg, { n: cur && isSecure(url) ? 'padlock' : cur && url && url !== 'about:blank' ? 'info' : 'globe', s: 13 })),
     h('input', { ref: inputRef, className: 'bv-omni-input', value: text, disabled: !enabled, spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
       'aria-label': 'Address and search bar', placeholder: cur ? 'Search or type a URL' : 'Open a page: search or type a URL',
-      onFocus: (e) => { setFocused(true); setText(url === 'about:blank' ? '' : url); requestAnimationFrame(() => e.target.select()); },
+      // The whole URL, selected at once, so what is typed next replaces it (as in Chrome), however fast.
+      onFocus: (e) => {
+        const full = url === 'about:blank' ? '' : url;
+        if (e.target.value !== full) e.target.value = full;
+        e.target.select();
+        setFocused(true); setText(full);
+      },
+      onMouseDown: (e) => { pressed.current = document.activeElement !== e.currentTarget; },
+      onMouseUp: (e) => { if (pressed.current) { e.preventDefault(); pressed.current = false; } },
       onBlur: () => { setFocused(false); setEditing(false); },
       onChange: (e) => { setEditing(true); setText(e.target.value); },
       onKeyDown: (e) => {
@@ -569,6 +586,19 @@ function ControlPill({ controller, handoff, enabled, now, onTake, onRelease, onE
     enabled && h('span', { className: 'bv-control-who' }, h(Svg, { n: 'agent', s: 13 }), h('span', { className: 'bv-wide' }, 'Agent in control')),
     h(Button, { variant: 'accent', size: 'sm', disabled: !enabled, onClick: onTake, title: 'Use the mouse and keyboard here; the agent’s input is held until you release' },
       h(Svg, { n: 'hand', s: 13 }), 'Take control'));
+}
+
+// The shown tab is where the live view does not show (browser-view.ts hiddenTab): say where, and why.
+function HiddenCard({ hidden, live, onNew }) {
+  const { title, body } = hiddenText(hidden);
+  const others = live.tabs.filter((t) => t.id !== live.watched && !hiddenTab(t.url, live.mode));
+  return h('div', { className: 'bv-overlay' }, h('div', { className: 'bv-card', role: 'status' },
+    h('div', { className: 'bv-card-icon' }, h(Svg, { n: 'padlock', s: 18 })),
+    h('div', { className: 'bv-card-title' }, title),
+    h('div', { className: 'bv-card-sub' }, body),
+    h('div', { className: 'bv-card-actions' },
+      others[0] && h(Button, { variant: 'secondary', size: 'sm', onClick: () => live.show(others[0].id) }, 'Show ' + tabName(others[0])),
+      h(Button, { variant: 'ghost', size: 'sm', onClick: onNew }, h(Svg, { n: 'plus', s: 13 }), 'Open a new tab'))));
 }
 
 // Over the stage when the page is not on it: what is happening, and what to do.
