@@ -9,9 +9,10 @@ import unittest
 import checks_browsers_start as s
 from test_browser_pids import proc_entry
 
-# The two supervisor scans as apps/api/src/browsers/image.ts wrote them, before and after KILL_CHROMIUM.
-READ_SCAN = ('for d in /proc/[0-9]*; do pc=; { read -r pc <"$d/comm"; } 2>/dev/null; '
-             'case "$pc" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done')
+# The two supervisor scans as apps/api/src/browsers/image.ts writes them: KILL_CHROMIUM in the
+# supervisor's `kc` function, and the loop it replaced.
+READ_SCAN = ('kc(){ for d in /proc/[0-9]*; do read -r pc 2>/dev/null <$d/comm || pc=; '
+             'case $pc in chromium*|chrome*) kill -9 ${d#/proc/} 2>/dev/null;; esac; done; }')
 FORK_SCAN = ('for d in /proc/[0-9]*; do\n    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) '
              'kill -9 "${d#/proc/}" 2>/dev/null;; esac\n  done')
 
@@ -76,7 +77,7 @@ class RestoredStart(unittest.TestCase):
 
     def test_the_patterns_in_the_script_match_the_real_scan_text(self):
         # The image's own KILL_CHROMIUM is READ_SCAN (apps/api/src/browsers/image.test.ts runs it).
-        self.assertIn("read -r pc <", READ_SCAN)
+        self.assertIn("read -r pc ", READ_SCAN)
         self.assertIn('cat "$d/comm"', FORK_SCAN)
         self.assertIn("for d in /proc/[0-9]*", s.GUEST_TIMES)
 

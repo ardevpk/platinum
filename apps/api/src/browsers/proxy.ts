@@ -35,7 +35,7 @@ import { z } from 'zod';
 import { decryptWithAad, encryptWithAad } from '../secrets';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
-import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
+import { KILL_CHROMIUM, LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
@@ -239,7 +239,7 @@ const sh = async (sandboxId: string, script: string, timeoutMs = 15_000) => {
 };
 
 /** Kill Chromium; the supervisor starts it again within a second, reading the launch settings. */
-const RESTART_CHROMIUM = 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; true';
+export const RESTART_CHROMIUM = `${KILL_CHROMIUM}; true`;
 
 /** The environment Chromium starts with for this geo: its timezone, and a LANG whose language
  *  Chromium takes as its UI locale (what Intl formats with; --lang alone leaves Intl at en-US). */

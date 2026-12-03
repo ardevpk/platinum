@@ -11,9 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { BROWSER_SUPERVISOR, guestFiles } from './image';
+import { BROWSER_SUPERVISOR, KILL_CHROMIUM, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, EXIT_CHECK_URL, RESTART_CHROMIUM, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
@@ -416,3 +416,8 @@ test('the CDP proxy applies a launch fingerprint over the create one, read again
     expect(locales.at(-1)).toBe('de-DE');
   } finally { proxy.kill(); chrome.stop(true); }
 }, 20_000);
+
+test('the proxy setup restarts Chromium with the shared scan, no fork per process', () => {
+  // image.test.ts holds KILL_CHROMIUM to one read per /proc entry; a copy here could fork again.
+  expect(RESTART_CHROMIUM).toBe(`${KILL_CHROMIUM}; true`);
+});

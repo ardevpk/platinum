@@ -173,12 +173,16 @@ const LOG_CAP_BYTES = 16 * 1024 * 1024;
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
 /** The proxy, by its command line and the browser user only: no other process can be named. */
 const KILL_PROXY = `pkill -9 -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'`;
-/** Every Chromium process, by its name, before the supervisor starts one. Each name is read with the
- *  shell's own `read`, not `$(cat ...)`: that forked a `cat` per process, about 90 in a restored
- *  guest, and the restored browser's Chromium started 320 ms (p50, Dev 2026-12-03) after its CDP
- *  proxy for nothing but that scan. A process that exits mid-scan leaves no name and is skipped. */
-export const KILL_CHROMIUM = 'for d in /proc/[0-9]*; do pc=; { read -r pc <"$d/comm"; } 2>/dev/null; '
-  + 'case "$pc" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done';
+/** Every Chromium process, by its name: before each Chromium start (the supervisor's `kc`, also its
+ *  capture hold's), and in the control plane's restarts (RESTART_CHROMIUM_CMD, proxy.ts). Each name is
+ *  read with the shell's own `read`, never `$(cat ...)`: that forked a `cat` per process, about 90 in a
+ *  restored guest, and the restored browser's Chromium started 320 ms (p50, Dev 2026-12-03) after its
+ *  CDP proxy for nothing but that scan. stderr goes before the input, so a process that exits mid-scan
+ *  leaves no message and an empty name. Unquoted: a /proc entry is digits, and `case` does not split. */
+export const KILL_CHROMIUM = 'for d in /proc/[0-9]*; do read -r pc 2>/dev/null <$d/comm || pc=; '
+  + 'case $pc in chromium*|chrome*) kill -9 ${d#/proc/} 2>/dev/null;; esac; done';
+/** The supervisor's shell function running KILL_CHROMIUM, defined once at its top. */
+const KC = 'kc';
 
 /**
  * The watch beside one Chromium (argv: its pid; or `logs`, the app log's cap), run as root by bash: a long-lived process the
@@ -378,9 +382,7 @@ const CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
   c=$! i=0
   until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
   kill -9 $c
-  for d in /proc/[0-9]*; do
-    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
-  done
+  ${KC}
   rm -rf ${WARM_PROFILE}
   mkfifo ${CAPTURE_GO}
   : >${CAPTURE_READY}
@@ -440,6 +442,7 @@ fi
 function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
   return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR} L=${LAUNCH_DIR}
+${KC}(){ ${KILL_CHROMIUM}; }
 ${DROP_IMAGE_CA}
 ${UNBLOCK_PERMISSIONS}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
@@ -461,7 +464,7 @@ ${capture ? CAPTURE_HOLD : ''}${WRITE_RESTRICTED_POLICY}${display ? HEADFUL_DISP
   sleep 0.5
 done) &
 while :; do
-  ${KILL_CHROMIUM}
+  ${KC}
   rm -f ${PROFILE_DIR}/Singleton*
   if [ -f $L/upstream.json ] && ! kill -0 "$fw" 2>/dev/null; then
     (while :; do
@@ -636,8 +639,7 @@ export function writeRestrictedPolicyCmd(): string[] {
  *  policy written 2 s or 8 s after the start was not applied within 60 s). A restricted create whose
  *  proof finds the policy not in force kills Chromium, and the supervisor starts it again (within
  *  a second) with the policy in place. The CDP proxy proves the policy again for the new one. */
-export const RESTART_CHROMIUM_CMD: string[] = ['sh', '-c',
-  'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; exit 0'];
+export const RESTART_CHROMIUM_CMD: string[] = ['sh', '-c', `${KILL_CHROMIUM}; exit 0`];
 
 /** For a create with cdp_access "restricted", once the filter and the policy are written: the
  *  browser's proof, from inside the guest. First Chromium itself, on its own DevTools port: a hidden
