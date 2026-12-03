@@ -224,11 +224,15 @@ export const DESTROY_SITES = {
     why: 'the compat APIs\' delete-sandbox call, forwarded to DELETE /v1/sandboxes/:id as the caller; the owner asked.',
   },
   'runner-vm-delete': {
-    file: 'runners/controller.ts', sites: 1, safety: 'single-use',
-    why: 'a runner VM: one just-in-time GitHub runner the controller started for one job (runners/image.ts '
-       + 'sandboxSpec: backup_interval_min 0, auto_delete_days 1), removed once its job is done or it is judged '
-       + 'dead, and an orphan carrying one of the org\'s runner names that no live runner row holds. runner_name '
-       + 'is not a reserved metadata key, so a sandbox the org tagged with a live runner\'s name by hand would match.',
+    file: 'runners/controller.ts', sites: 1, safety: 'UNSAFE',
+    why: 'deleteSandboxes in the runner controller, one site for two callers. A judged runner VM is single-use: one '
+       + 'just-in-time GitHub runner the controller started for one job (runners/image.ts sandboxSpec: '
+       + 'backup_interval_min 0, auto_delete_days 1), removed once its job is done or it is judged dead. sweepOrphans '
+       + 'is not: it deletes any live sandbox of the org whose metadata.runner_name matches one of the org\'s runner '
+       + 'rows, and runner_name is not reserved (api/sandboxes.ts stripReservedMetadata), so a sandbox the org tagged '
+       + 'by hand, with backups of its own, is in reach. Reserving the key needs the controller to pass it on the '
+       + 'service channel, as browser_id is (serviceMetadataOf), because its create goes through the same route. '
+       + 'Tracked on #3925\'s review: UNOWNED, it needs its own runners branch.',
   },
   'runner-image-smoke-vm': {
     file: 'runners/images/pipeline.ts', sites: 1, safety: 'single-use',

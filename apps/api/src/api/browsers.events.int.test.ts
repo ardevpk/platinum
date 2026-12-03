@@ -444,6 +444,38 @@ dbTest('a create past its deadline fails itself: browser.failed, its sandbox del
   expect((await eventsOf(orgA, row.id)).map((e) => [e.seq, e.type])).toEqual([[1, 'browser.created'], [2, 'browser.failed']]);
 }, 30_000);
 
+dbTest('a ready write that commits just before the deadline\'s failure wins: the browser is handed out, not failed', async () => {
+  bootState = 'running';
+  service.__setCreateDeadlineForTests(400);
+  // Hold the browser row from the first CDP probe until both writes queue behind the hold: the
+  // create's ready write first, then the deadline's failure. The ready write commits first.
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  let holding: Promise<unknown> | null = null;
+  onProbe = async () => {
+    await new Promise<void>((locked) => {
+      holding = pg.begin(async (tx) => {
+        await tx`SELECT 1 FROM browsers WHERE org_id = ${orgA} AND name = 'events-deadline-race' FOR UPDATE`;
+        locked();
+        await held;
+      });
+    });
+    setTimeout(release, 1200);   // well past the 400 ms deadline
+  };
+  let r;
+  try { r = await call(orgA, 'POST', '/v1/browsers', { name: 'events-deadline-race' }); }
+  finally { service.__setCreateDeadlineForTests(); release(); await holding; }
+  expect(r.status).toBe(201);
+  expect(r.body.status).toBe('running');
+  expect(r.body.cdp_url).toMatch(/^wss?:/);
+  const [row] = await pg`SELECT failed_at, ready_at, sandbox_id FROM browsers WHERE id = ${r.body.id}`;
+  expect(row.failed_at).toBeNull();
+  expect(row.ready_at).not.toBeNull();
+  expect((await pg`SELECT state FROM sandboxes WHERE id = ${row.sandbox_id}`)[0].state).toBe('running');
+  expect((await eventsOf(orgA, r.body.id)).map((e) => e.type)).toEqual(['browser.created', 'browser.ready']);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 30_000);
+
 dbTest('a create still inside its deadline is never swept, however slow', async () => {
   bootState = 'running';
   let swept: string[] | null = null;

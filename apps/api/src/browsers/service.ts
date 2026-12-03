@@ -343,13 +343,20 @@ async function cleanIfDeleted(auth: AuthCtx, id: string): Promise<boolean> {
 
 // Failed first, then cleaned: if the cleanup is refused the row still says
 // failed, and DELETE /v1/browsers/:id retries it.
-async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<void> {
+// Before ready (every caller but the one past browser.ready) the UPDATE also needs
+// ready_at IS NULL: a create's ready write that commits first (the deadline firing as Chromium
+// answers) wins, and the browser is kept rather than failed and cleaned up after browser.ready
+// went out. False then, and nothing is deleted.
+async function failAndClean(auth: AuthCtx, id: string, why: string, afterReady = false): Promise<boolean> {
   const now = new Date();
   const failed = await db.update(browsers).set({ failedAt: now, lastError: why, updatedAt: now })
-    .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+    .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt),
+      afterReady ? undefined : isNull(browsers.readyAt))).returning({ id: browsers.id });
   if (failed.length) await recordBrowserEvent(id, 'browser.failed', 'failed', why);
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
+  if (!afterReady && row?.readyAt && !row.failedAt && !row.deletedAt) return false;
   if (row) await deleteSandboxes(auth, row).catch((e) => console.warn('[browsers] cleanup', id, (e as Error).message));
+  return true;
 }
 
 // ── operations ──────────────────────────────────────────────────────────────
@@ -542,8 +549,10 @@ async function initialize(
     if (e instanceof BrowserError) throw e;
     if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
     const why = (e as Error).message;
-    await failAndClean(auth, id, why);
-    throw initFailed(why);
+    if (await failAndClean(auth, id, why)) throw initFailed(why);
+    // The ready write committed before the failure could: browser.ready went out and the browser
+    // is ready, so it is handed out below. Its steps only have the event left to record.
+    await steps.catch(() => {});
   }
   if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
   // Past ready the browser has sent browser.ready and is the caller's by id. Only a sandbox that
@@ -555,7 +564,7 @@ async function initialize(
   catch (e) { throw notHandedOut(id, (e as Error).message); }
   if (v.status === 'failed' || v.status === 'deleted') {
     const why = v.last_error ?? `the browser sandbox is ${v.status === 'deleted' ? 'gone' : 'failed'}`;
-    await failAndClean(auth, id, why);
+    await failAndClean(auth, id, why, true);
     throw initFailed(why);
   }
   if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);

@@ -211,7 +211,7 @@ async function deleteSandboxes(orgId: string, ids: string[]): Promise<boolean> {
   let ok = true;
   for (const id of ids) {
     try {
-      // DESTROY(runner-vm-delete): a single-use runner VM (backups off, auto_delete_days 1).
+      // DESTROY(runner-vm-delete): UNSAFE through sweepOrphans (runner_name is not reserved); see destruction.ts.
       const r = await sbx(orgId, 'DELETE', `/${id}`);
       if (r.status >= 400 && r.status !== 404) { ok = false; console.warn(`[runners] delete ${id} refused: ${answerOf(r)}`); }
     } catch (e: any) { ok = false; console.warn(`[runners] delete ${id}: ${e?.message ?? e}`); }
