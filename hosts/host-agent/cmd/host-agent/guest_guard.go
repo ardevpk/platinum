@@ -114,6 +114,21 @@ const guestZram = `if [ -z "$R" ] && [ -r /proc/swaps ] && [ "$(wc -l < /proc/sw
 fi
 `
 
+// guestGuardKind tells the guard whether the guest is a browser: its create's
+// env, which the host writes to /etc/pt-env, names PT_BROWSER_* (every browser
+// create sets PT_BROWSER_START). Written on every baseline run, not only with
+// a new guard: a restored browser resumes the template's guard and its tmpfs,
+// and the env stays on the root disk through a cold boot or a move to another
+// host. The guard reads /run/pt/guard.kind every 10 s (pt-guard.sh "browser").
+// Another guest keeps every default; a user who names PT_BROWSER_* in their own
+// box's env changes only their own box's guard.
+const guestGuardKind = `k=
+grep -qs '^PT_BROWSER_' "$R/etc/pt-env" && k=browser
+hk=
+read -r hk 2>/dev/null < "$R/run/pt/guard.kind"
+[ "$hk" = "$k" ] || { echo "$k" > "$R/run/pt/guard.kind" && echo "guard kind: ${k:-any}"; }
+`
+
 // guestGuardInstall is the install, appended to the baseline script. Only in
 // a real guest ($R empty): the baseline's tests run on a fake root.
 func guestGuardInstall(lim vmRateLimits) string {
@@ -126,7 +141,7 @@ func guestGuardInstall(lim vmRateLimits) string {
 	}
 	return guestScratchCaches + guestZram + fmt.Sprintf(`if [ -z "$R" ] && [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
 %s  if grep -qs ' /run/pt tmpfs ' /proc/mounts; then
-    v=%s gp=
+%s    v=%s gp=
     read -r have 2>/dev/null < /run/pt/guard.version || have=
     read -r gp 2>/dev/null < /run/pt/guard.pid || gp=
     gc=
@@ -146,5 +161,5 @@ PTGUARD
     fi
   fi
 fi
-`, guestRunTmpfs, ptGuardVersion(), strings.TrimRight(ptGuardScript, "\n"), bps)
+`, guestRunTmpfs, guestGuardKind, ptGuardVersion(), strings.TrimRight(ptGuardScript, "\n"), bps)
 }

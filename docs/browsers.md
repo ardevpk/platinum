@@ -235,7 +235,7 @@ A browser whose sandbox is deleted through the sandbox API shows as `deleted`. A
 
 ### When a browser runs out of memory
 
-A browser short of memory closes its heaviest tab first: CDP reports that tab's target as crashed (`Target.targetCrashed`), and the other tabs and connections stay. While memory is short, `get` can show `unresponsive` for up to about a minute. A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
+A browser short of memory closes its tabs one at a time, heaviest first, until it has room again, even when every tab is small. CDP reports each closed tab's target as crashed (`Target.targetCrashed`); the other tabs and the connections stay. While memory is short, `get` can show `unresponsive`; in our tests it read `running` again within 40 seconds. A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
 
 ## Pause and resume
 
