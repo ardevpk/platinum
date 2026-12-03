@@ -1259,6 +1259,8 @@ export interface BrowserProfile {
   updated_at: string;
   /** `false`: a sealed profile, whose state is never downloaded. */
   exportable: boolean;
+  /** The persist browser that is the profile's one writer; null when none. */
+  persist_browser_id?: string | null;
   /** The profile's tags (`{}` for none). */
   metadata: Record<string, string>;
 }
@@ -1907,6 +1909,10 @@ export class Platinum {
       /** POST /v1/browsers/profiles/:id/rollback — make a kept version the one browsers load. */
       rollback: async (id: string, version: number): Promise<BrowserProfile> =>
         this.request('POST', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/rollback`, { version }),
+      /** DELETE /v1/browsers/profiles/:id/lease — take the profile back from the persist browser that
+       *  is its one writer (`persist_browser_id`); that browser saves nothing more into it. */
+      releaseLease: async (id: string): Promise<BrowserProfile> =>
+        this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/lease`),
       /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good) or replace its metadata. */
       update: async (id: string, patch: BrowserProfileUpdate): Promise<BrowserProfile> =>
         this.request('PATCH', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`, patch),

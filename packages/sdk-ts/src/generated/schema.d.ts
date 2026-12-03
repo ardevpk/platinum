@@ -20,6 +20,22 @@ export interface paths {
         patch: operations["patchV1BrowsersProfilesId"];
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersProfilesIdLease"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/signing-keys/{id}": {
         parameters: {
             query?: never;
@@ -2006,8 +2022,10 @@ export interface components {
             format: "state" | "full";
             /** @description A full profile's current version; null for a state profile or before the first save. */
             archive: components["schemas"]["BrowserProfileArchive"] | null;
-            /** @description Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full profile), so open tabs closed and CDP connections dropped. */
+            /** @description Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped. */
             chromium_restarted?: boolean;
+            /** @description The persist browser that is the profile's one writer (created with persist: true), null when none. DELETE /v1/browsers/profiles/{id}/lease takes it back. */
+            persist_browser_id?: string | null;
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
             origins: string[];
@@ -3437,6 +3455,35 @@ export interface operations {
                 };
             };
         };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersProfilesIdLease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description OK */
             200: {
@@ -5031,7 +5078,7 @@ export interface operations {
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
                     /**
-                     * @description Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile's format, then stops it; a failed save is recorded in last_persist_error and never blocks the stop. The browser is the profile's one writer until it is deleted: another persist create, or another browser's save-profile, into the profile answers 409 profile_in_use with the holder's browser_id. Creates without persist still start from it.
+                     * @description Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile's format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. The browser is the profile's one writer until it is deleted: another persist create, or another browser's save-profile, into the profile answers 409 profile_in_use with the holder's browser_id. Creates without persist still start from it.
                      * @default false
                      */
                     persist?: boolean;

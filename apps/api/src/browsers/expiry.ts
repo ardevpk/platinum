@@ -35,7 +35,7 @@ import type { AuthCtx } from '../auth';
 import { BrowserError, deleteBrowser } from './service';
 import { LIFETIME_KEY, expiredSql, readLifetime } from './limits';
 import { deletingSql } from './lifetimeKey';
-import { saveBeforeStop, startPersistStop, stopIdlePersistBrowsers } from './persist';
+import { PERSIST_SAVE_BUDGET_MS, saveBeforeStop, startPersistStop, stopIdlePersistBrowsers } from './persist';
 
 /** Expired browsers acted on per pass; the next pass takes the rest. */
 const EXPIRY_BATCH = 500;
@@ -84,8 +84,11 @@ async function pass(): Promise<ExpiryPass> {
     if (r.persist) {
       // The delete saves first itself (service.ts deleteBrowser); a pause is saved here.
       const b = { id: r.id, orgId: r.org_id, profileId: r.profile_id ?? null, persist: true, sandboxId: r.sandbox_id };
-      const work = lifetime.onExpire === 'delete' ? () => expireByDelete(r) : async () => { await saveBeforeStop(b); await expireByPause(r); };
-      if (startPersistStop(r.id, work)) (out.persisting ??= []).push(r.id);
+      const work = lifetime.onExpire === 'delete' ? () => expireByDelete(r, { saveBudgetMs: PERSIST_SAVE_BUDGET_MS }) : async () => {
+        const release = await saveBeforeStop(b, PERSIST_SAVE_BUDGET_MS);
+        try { await expireByPause(r); } finally { await release(); }
+      };
+      if (startPersistStop(r.id, r.org_id, work)) (out.persisting ??= []).push(r.id);
       continue;
     }
     try {
@@ -165,12 +168,12 @@ async function releaseDeleting(sandboxId: string): Promise<void> {
                         WHERE id = ${sandboxId} AND (metadata -> ${LIFETIME_KEY} -> 'deleting') IS NOT NULL`);
 }
 
-async function expireByDelete(r: Expired, opts: { pending?: boolean } = {}): Promise<'deleted' | 'paused' | null> {
+async function expireByDelete(r: Expired, opts: { pending?: boolean; saveBudgetMs?: number } = {}): Promise<'deleted' | 'paused' | null> {
   // deleteBrowser stamps deleted_at with this process's clock, after its sandbox delete answered.
   const before = new Date();
   try {
     // DESTROY(browser-expired-delete): the owner's on_expire "delete"; the sandbox goes through DELETE /v1/sandboxes/:id first.
-    await deleteBrowser(ownerOf(r.org_id), r.id);
+    await deleteBrowser(ownerOf(r.org_id), r.id, opts.saveBudgetMs);
   } catch (e) {
     if (!(e instanceof BrowserError) || e.code !== 'sandbox_has_children') throw e;
     // A live child keeps the sandbox: the delete stays pending, stamped with this try, only while

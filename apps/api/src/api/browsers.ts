@@ -133,8 +133,14 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
-      const { sealed, prepare } = profile_id ? await profileLoader(auth, profile_id) : { sealed: false, prepare: undefined };
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare, sealed }, idemKey));
+      // A persist create reads the profile only once it holds the profile's lease (service.ts), so it
+      // starts from the last save its previous holder made; any other create reads it here.
+      const loadProfile = profile_id ? () => profileLoader(auth, profile_id) : undefined;
+      const loaded = loadProfile && !input.persist ? await loadProfile() : undefined;
+      const out = await held(c, () => createBrowser(auth, {
+        ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id,
+        prepare: loaded?.prepare, sealed: loaded?.sealed, loadProfile: input.persist ? loadProfile : undefined,
+      }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

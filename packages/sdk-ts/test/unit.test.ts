@@ -1320,8 +1320,9 @@ test('persist and load-profile: create with persist sends it beside profile_id; 
   await dn.browsers.create({ profile_id: 'bpf_1', persist: true });
   const loaded = await dn.browsers.loadProfile('brw_1', 'bpf_2');
   await dn.browsers.delete('brw_1');
+  await dn.browsers.profiles.releaseLease('bpf_1');
   expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
-    'POST /v1/browsers', 'POST /v1/browsers/brw_1/load-profile', 'DELETE /v1/browsers/brw_1',
+    'POST /v1/browsers', 'POST /v1/browsers/brw_1/load-profile', 'DELETE /v1/browsers/brw_1', 'DELETE /v1/browsers/profiles/bpf_1/lease',
   ]);
   expect(JSON.parse(calls[0].body as string)).toEqual({ profile_id: 'bpf_1', persist: true });
   expect(JSON.parse(calls[1].body as string)).toEqual({ profile_id: 'bpf_2' });

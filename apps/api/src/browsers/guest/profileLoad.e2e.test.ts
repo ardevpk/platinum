@@ -1,8 +1,9 @@
 // load-profile against a real Chromium, with the guest's own scripts and switches: a RUNNING
 // browser signed in as bob is given alice's profile.
 //
-//   - state (profileGuest.ts replace): bob's cookies and localStorage are cleared, alice's state is
-//     loaded, and Chromium keeps running (same process, an open CDP client stays connected);
+//   - state: Chromium starts again on an empty profile directory (profileArchiveGuest.ts
+//     archive-wipe) and alice's state is loaded into it as a create loads it; bob's open tab, which
+//     keeps writing his cookie and localStorage, his IndexedDB and his Cache Storage are all gone;
 //   - full (profileArchiveGuest.ts archive-load, as a create runs it): alice's whole profile
 //     directory replaces bob's, Chromium restarts on it (an open CDP client is closed), and nothing
 //     of bob's is left, IndexedDB included.
@@ -162,7 +163,7 @@ async function signIn(port: number, who: string, origins: string[]) {
   c.close();
 }
 
-test.skipIf(!chrome)('load-profile, state: a running browser\'s cookies and localStorage are replaced by the profile\'s, with no Chromium restart', async () => {
+test.skipIf(!chrome)('load-profile, state: bob\'s running browser, an open tab writing back and IndexedDB and Cache Storage included, holds alice\'s state and nothing of bob\'s', async () => {
   // Alice's state, as save-profile captures it.
   const a = await browser('state-a');
   await signIn(a.port, 'alice', [ONE]);
@@ -170,56 +171,60 @@ test.skipIf(!chrome)('load-profile, state: a running browser\'s cookies and loca
   expect(captured.ok).toBe(true);
   expect(captured.state.origins.map((o: any) => o.origin)).toEqual([ONE]);
 
-  // Bob, signed in on both sites, with a CDP client attached.
+  // Bob, signed in on both sites, with stores a state capture never sees (IndexedDB, Cache Storage)
+  // and a tab that keeps writing his cookie and localStorage back every 200 ms.
   const b = await browser('state-b');
   await signIn(b.port, 'bob', [ONE, TWO]);
-  const watcher = await cdp(b.port);
+  const cb = await cdp(b.port);
+  expect(await cb.visit(`${ONE}/`, `(async () => { const c = await caches.open('app'); await c.put('/x', new Response('bob-cached')); return 'cached'; })()`)).toBe('cached');
+  const { targetId } = await cb.send('Target.createTarget', { url: `${ONE}/` });
+  const { sessionId } = await cb.send('Target.attachToTarget', { targetId, flatten: true });
+  await Bun.sleep(500);
+  await cb.send('Runtime.evaluate', { expression: `setInterval(() => { document.cookie = 'pt_js=bob; max-age=86400; path=/'; localStorage.setItem('pt_user', 'bob'); localStorage.setItem('pt_spa_token', 'bob-spa'); }, 200); 'ok'` }, sessionId);
+  await Bun.sleep(500);
   const pid = mainPid(b.dir);
-  const file = join(root, 'alice.json');
-  writeFileSync(file, JSON.stringify(captured.state), { mode: 0o600 });
-  const t0 = Date.now();
-  const r = guest(stateScript(b.port), 'replace', file, b.dir);
-  const replaceMs = Date.now() - t0;
-  expect(r).toMatchObject({ ok: true, cookies: captured.state.cookies.length, origins: 1 });
-  expect(r.cleared).toBeGreaterThanOrEqual(2);
-  // The state file is gone, Chromium is the same process, and the CDP client is still connected.
-  expect(existsSync(file)).toBe(false);
-  expect(mainPid(b.dir)).toBe(pid);
-  expect(watcher.isOpen()).toBe(true);
 
-  const c = await cdp(b.port);
-  const one = await c.visit(`${ONE}/`, LOOK);
-  const two = await c.visit(`${TWO}/`, LOOK);
-  c.close();
-  // Alice on site one, by her cookies and localStorage; nothing of bob's anywhere. IndexedDB is not
-  // part of a storage state, so bob's record there stays (a full profile replaces it: next test).
-  expect(one).toMatchObject({ user: 'alice', cookies: ['pt_alice_only', 'pt_session'], localStorage: { pt_user: 'alice', pt_alice_only: '1' } });
-  expect(two).toMatchObject({ user: null, cookies: [], localStorage: {} });
-  // A capture now sees exactly alice's state.
-  const after = guest(stateScript(b.port), 'capture', b.dir);
-  expect(after.state.cookies.map((x: any) => `${x.domain}|${x.name}`).sort()).toEqual(captured.state.cookies.map((x: any) => `${x.domain}|${x.name}`).sort());
-  expect(after.state.origins).toEqual(captured.state.origins);
-
-  // An empty state clears the browser.
-  writeFileSync(file, JSON.stringify({ cookies: [], origins: [] }), { mode: 0o600 });
-  expect(guest(stateScript(b.port), 'replace', file, b.dir)).toMatchObject({ ok: true, cookies: 0, origins: 0 });
-  const empty = guest(stateScript(b.port), 'capture', b.dir);
-  expect(empty.state).toEqual({ cookies: [], origins: [] });
-  watcher.close();
-
-  // Why it clears first: the create's load (into a fresh browser) only adds, so into a running browser
-  // signed in as bob it would leave bob's cookies and localStorage beside alice's.
+  // Before: the create's load into the running browser only adds. Bob's items stay, the tab writes his back.
   const m = await browser('state-merge');
   await signIn(m.port, 'bob', [ONE, TWO]);
+  const file = join(root, 'alice.json');
   writeFileSync(file, JSON.stringify(captured.state), { mode: 0o600 });
   expect(guest(stateScript(m.port), 'load', file).ok).toBe(true);
   const merged = guest(stateScript(m.port), 'capture', m.dir).state;
-  const bobLeft = (st: any) => st.cookies.filter((x: any) => x.name === 'pt_bob_only' || x.value === 'bob').length
-    + st.origins.filter((o: any) => o.localStorage.some((i: any) => i.name === 'pt_bob_only')).length;
+  const bobLeft = (st: any) => st.cookies.filter((x: any) => x.name === 'pt_bob_only' || x.name === 'pt_js' || x.value === 'bob').length
+    + st.origins.reduce((n: number, o: any) => n + o.localStorage.filter((i: any) => i.name === 'pt_bob_only' || i.value === 'bob' || i.value === 'bob-spa').length, 0);
   expect(bobLeft(merged)).toBeGreaterThan(0);
-  expect(bobLeft(after.state)).toBe(0);
-  console.log(`[profile-load-e2e] ${JSON.stringify({ mode: 'state', replace_ms: replaceMs, cookies: r.cookies, cleared_origins: r.cleared,
-    bob_items_left_after_load: bobLeft(merged), bob_items_left_after_replace: bobLeft(after.state) })}`);
+
+  // load-profile: an empty profile directory (Chromium restarts on it), then the create's load.
+  const stage = join(root, 'stage-wipe');
+  const t0 = Date.now();
+  const w = guest(ARCHIVE_GUEST_SCRIPT, 'archive-wipe', JSON.stringify({ dir: b.dir, stage }));
+  expect(w).toEqual({ ok: true });
+  const back = await restarted(b.dir, b.port, pid);
+  back.close();
+  writeFileSync(file, JSON.stringify(captured.state), { mode: 0o600 });
+  const r = guest(stateScript(b.port), 'load', file);
+  const loadMs = Date.now() - t0;
+  expect(r).toMatchObject({ ok: true, cookies: captured.state.cookies.length, origins: 1 });
+  expect(mainPid(b.dir)).not.toBe(pid);
+  // The writing tab went with the old Chromium, and so did the CDP client that opened it.
+  await Promise.race([cb.closed, Bun.sleep(5_000)]);
+  expect(cb.isOpen()).toBe(false);
+  await Bun.sleep(1_500);
+
+  const c = await cdp(b.port);
+  const CACHED = `(async () => { const c = await caches.open('app'); const r = await c.match('/x'); return r ? await r.text() : null; })()`;
+  const one = { ...(await c.visit(`${ONE}/`, LOOK)), cache: await c.visit(`${ONE}/`, CACHED) };
+  const two = await c.visit(`${TWO}/`, LOOK);
+  c.close();
+  expect(one).toEqual({ user: 'alice', cookies: ['pt_alice_only', 'pt_session'], localStorage: { pt_user: 'alice', pt_alice_only: '1' }, indexedDB: null, cache: null });
+  expect(two).toEqual({ user: null, cookies: [], localStorage: {}, indexedDB: null });
+  const after = guest(stateScript(b.port), 'capture', b.dir).state;
+  expect(bobLeft(after)).toBe(0);
+  expect(after.cookies.map((x: any) => `${x.domain}|${x.name}`).sort()).toEqual(captured.state.cookies.map((x: any) => `${x.domain}|${x.name}`).sort());
+  expect(existsSync(file)).toBe(false);
+  console.log(`[profile-load-e2e] ${JSON.stringify({ mode: 'state', wipe_and_load_ms: loadMs, cookies: r.cookies,
+    bob_items_left_after_merge_load: bobLeft(merged), bob_items_left_after_load_profile: bobLeft(after) })}`);
 }, 120_000);
 
 test.skipIf(!chrome)('load-profile, full: alice\'s whole profile directory replaces a running browser\'s, Chromium restarts on it and its CDP clients are closed', async () => {

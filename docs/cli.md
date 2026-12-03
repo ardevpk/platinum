@@ -192,7 +192,8 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |
 | `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
 | `pt browser create --browser-profile bpf_… --persist` | Create a browser that saves itself into the profile at every pause, delete, idle timeout and max-duration stop. See [Keep a profile up to date](browsers.md#keep-a-profile-up-to-date). |
-| `pt browser load-profile <id> <profile-id>` | Load a profile into a running browser, replacing what it stores. See [Load a profile into a running browser](browsers.md#load-a-profile-into-a-running-browser). |
+| `pt browser load-profile <id> <profile-id>` | Load a profile into a running browser, replacing everything it stores; Chromium restarts. See [Load a profile into a running browser](browsers.md#load-a-profile-into-a-running-browser). |
+| `pt browser profile release <id>` | Take a profile back from the `persist` browser that is its one writer. |
 | `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manage saved profiles. `--sealed` makes a profile that no key can download. |
 | `pt browser profile seal <id>` | Seal a saved profile. Browsers still load it and save to it, and no key can download it again. Permanent. |
 | `pt browser profile create <name> --full` / `pt browser save-profile <id> <profile-id> --full [--service-worker-cache]` | Make a [full profile](browsers.md#full-profiles), and save a browser's whole profile directory into it as a new version. A full save restarts the browser's Chromium: open tabs close. |

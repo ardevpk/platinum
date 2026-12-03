@@ -266,7 +266,8 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 | `delete(id)` | Delete the browser and its profile permanently |
 | `saveProfile(id, profileId)` | Overwrite a saved profile with this running browser's cookies and localStorage |
 | `create({ profile_id, persist: true })` | [Keep the profile up to date](../browsers.md#keep-a-profile-up-to-date): every stop saves the browser into it first |
-| `loadProfile(id, profileId)` | [Load a profile](../browsers.md#load-a-profile-into-a-running-browser) into this running browser, replacing what it stores |
+| `loadProfile(id, profileId)` | [Load a profile](../browsers.md#load-a-profile-into-a-running-browser) into this running browser, replacing everything it stores |
+| `profiles.releaseLease(id)` | Take a profile back from the `persist` browser that is its one writer |
 | `profiles.create(name, { exportable?, metadata? })` / `profiles.list({ limit?, offset?, metadata? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values. `exportable: false` makes a [sealed profile](../browsers.md#sealed-profiles) |
 | `profiles.update(id, { exportable?, metadata? })` | Seal a profile (`exportable: false`, permanent) or replace its metadata |
 | `saveProfile(id, profileId, { format: 'full', serviceWorkerCache? })` / `profiles.create(name, { format: 'full' })` | A [full profile](../browsers.md#full-profiles): the whole Chromium profile directory, saved as versions. A full save restarts the browser's Chromium |

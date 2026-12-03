@@ -1513,6 +1513,12 @@ class _BrowserProfiles:
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/rollback", json={"version": version}))
 
+    def release_lease(self, profile_id: str) -> dict[str, Any]:
+        """Take the profile back from the persist browser that is its one writer
+        (``persist_browser_id``); that browser saves nothing more into it."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/lease"))
+
     def update(self, profile_id: str, exportable: Optional[bool] = None,
                metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
         """Seal the profile (``exportable=False``, for good) or replace its metadata.

@@ -60,6 +60,10 @@ export const browsers = pgTable('browsers', {
   persist: boolean('persist').notNull().default(false),
   lastPersistAt: timestamp('last_persist_at', { withTimezone: true }),
   lastPersistError: jsonb('last_persist_error').$type<{ code: string; message: string; at: string }>(),
+  // The one save-before-stop running for this browser (persist.ts): a token and when it was taken.
+  // A pause, a delete and a sweep that find it held wait for it instead of saving again.
+  persistClaim: text('persist_claim'),
+  persistClaimAt: timestamp('persist_claim_at', { withTimezone: true }),
   // Set when the browser was created from a sealed profile (exportable: false), and never cleared:
   // it holds that profile's state, so it saves only into sealed profiles (browsers/profiles.ts).
   sealedAt: timestamp('sealed_at', { withTimezone: true }),

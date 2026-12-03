@@ -175,7 +175,7 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const meta: Record<string, unknown> = { browser_id: id };
     if (res.status < 400) {
       const b = await res.clone().json().catch(() => null);
-      if (b?.chromium_restarted) { meta.format = 'full'; meta.version = b.archive?.version ?? null; }
+      if (b?.format === 'full') { meta.format = 'full'; meta.version = b.archive?.version ?? null; }
     } else meta.code = (await res.clone().json().catch(() => null))?.code ?? null;
     await audit(c, 'browser.load_profile', { ...on(profile_id, res.status < 400), metadata: meta });
     return res;
@@ -232,6 +232,14 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
       throw e;
     }
+  })
+
+  // The owner takes a profile's writer lease back from the persist browser that holds it.
+  .delete('/profiles/:id/lease', async (c) => {
+    const pid = c.req.param('id');
+    const res = await answer(c, () => profiles.releaseProfileLease(c.get('auth'), pid));
+    await audit(c, 'browser.profile_lease_release', on(pid, res.status < 400));
+    return res;
   })
 
   .get('/profiles/:id/versions', (c) => answer(c, () => profiles.listProfileVersions(c.get('auth'), c.req.param('id'))))

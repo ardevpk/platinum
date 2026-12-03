@@ -376,11 +376,21 @@ const profileRollback = defineCommand({
     printStored(ctx, await ctx.client.post(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}/rollback`, { version }));
   }),
 });
+const profileRelease = defineCommand({
+  meta: { name: 'release', description: 'Take a profile back from the persist browser that is its one writer; that browser saves nothing more into it.' },
+  args: { ...GLOBAL_ARGS, id: PROFILE_ID },
+  run: handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id, 'profile id');
+    const r = await ctx.client.del(`/v1/browsers/profiles/${id}/lease`);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    note(ctx, paint.green('✓') + ` released ${id}`);
+  }),
+});
 const profile = defineCommand({
   meta: { name: 'profile', description: 'Manage saved profiles (cookies + localStorage, or the whole profile directory, a browser starts with).' },
   subCommands: {
     create: profileCreate, list: profileList, ls: profileList, get: profileGet, seal: profileSeal, rm: profileRm, delete: profileRm,
-    upload: profileUpload, download: profileDownload, versions: profileVersions, rollback: profileRollback,
+    upload: profileUpload, download: profileDownload, versions: profileVersions, rollback: profileRollback, release: profileRelease,
   },
 });
 const saveProfile = defineCommand({

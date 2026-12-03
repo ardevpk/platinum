@@ -70,18 +70,21 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
-  it('browser_load_profile loads a state in place, and says a full load restarted Chromium; a refusal reads as the API code', async () => {
+  it('browser_load_profile loads a profile, says when Chromium restarted, refuses a sealed profile, and a refusal reads as the API code', async () => {
     let full = false;
     const { m, c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/profiles/bpf_1', respond: () => ({ status: 200, json: { id: 'bpf_1', exportable: true } }) },
+      { method: 'GET', path: '/v1/browsers/profiles/bpf_sealed', respond: () => ({ status: 200, json: { id: 'bpf_sealed', exportable: false } }) },
       { method: 'POST', path: '/v1/browsers/brw_1/load-profile', respond: () => ({ status: 200, json: full
         ? { id: 'bpf_1', format: 'full', cookie_count: 0, origins: [], archive: { version: 3 }, chromium_restarted: true }
-        : { id: 'bpf_1', format: 'state', cookie_count: 2, origins: ['https://a.example'], archive: null, chromium_restarted: false } }) },
+        : { id: 'bpf_1', format: 'state', cookie_count: 2, origins: ['https://a.example'], archive: null, chromium_restarted: true } }) },
       { method: 'POST', path: '/v1/browsers/brw_2/load-profile', respond: () => ({ status: 409, json: { error: 'this browser persists into profile bpf_9 (persist: true); it loads only that profile', code: 'persist_profile_mismatch' } }) },
     ]);
     const r = await call('browser_load_profile', { browser_id: 'brw_1', profile_id: 'bpf_1' });
     expect(r.isError).toBeFalsy();
-    expect(m.calls[0].body).toEqual({ profile_id: 'bpf_1' });
-    expect(r.structuredContent).toEqual({ browser_id: 'brw_1', profile_id: 'bpf_1', format: 'state', chromium_restarted: false, cookie_count: 2, origins: ['https://a.example'], archive_version: null });
+    expect(m.calls.map((x: any) => `${x.method} ${x.path}`)).toEqual(['GET /v1/browsers/profiles/bpf_1', 'POST /v1/browsers/brw_1/load-profile']);
+    expect(m.calls[1].body).toEqual({ profile_id: 'bpf_1' });
+    expect(r.structuredContent).toEqual({ browser_id: 'brw_1', profile_id: 'bpf_1', format: 'state', chromium_restarted: true, cookie_count: 2, origins: ['https://a.example'], archive_version: null });
     expect(r.text).toContain('loaded profile bpf_1 into browser brw_1: 2 cookies, 1 origins');
     full = true;
     const f = await call('browser_load_profile', { browser_id: 'brw_1', profile_id: 'bpf_1' });
@@ -90,6 +93,12 @@ describe('browser lifecycle tools', () => {
     const refused = await call('browser_load_profile', { browser_id: 'brw_2', profile_id: 'bpf_1' });
     expect(refused.isError).toBe(true);
     expect(refused.text).toContain('persists into profile bpf_9');
+    // A sealed profile is refused before anything is loaded.
+    const before = m.calls.filter((x: any) => x.method === 'POST').length;
+    const sealed = await call('browser_load_profile', { browser_id: 'brw_1', profile_id: 'bpf_sealed' });
+    expect(sealed.isError).toBe(true);
+    expect(sealed.text).toContain('is sealed');
+    expect(m.calls.filter((x: any) => x.method === 'POST').length).toBe(before);
     await c.close();
   });
 

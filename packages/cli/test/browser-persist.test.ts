@@ -18,7 +18,8 @@ beforeAll(() => {
     port: 0,
     async fetch(req) {
       const u = new URL(req.url);
-      seen.push({ method: req.method, path: u.pathname, body: req.method === 'GET' ? undefined : await req.json() });
+      seen.push({ method: req.method, path: u.pathname, body: req.method === 'GET' || req.method === 'DELETE' ? undefined : await req.json() });
+      if (u.pathname.endsWith('/lease')) return Response.json({ ...STATE_PROFILE, persist_browser_id: null });
       if (u.pathname.endsWith('/load-profile')) return Response.json(full ? { ...FULL_PROFILE, chromium_restarted: true } : { ...STATE_PROFILE, chromium_restarted: false });
       return Response.json({ id: 'brw_1', status: 'running', cdp_url: 'wss://cdp.example/x?t=secret', persist: true, profile_id: BPF }, { status: 201 });
     },
@@ -62,5 +63,13 @@ describe('pt browser persist and load-profile', () => {
     expect(f.out).toContain('Chromium was restarted to load the profile');
     const bad = await pt(['browser', 'load-profile', 'brw_1', '../x']);
     expect(bad.code).not.toBe(0);
+  });
+
+  test('profile release takes the lease back', async () => {
+    seen.length = 0;
+    const r = await pt(['browser', 'profile', 'release', BPF]);
+    expect(r.code).toBe(0);
+    expect(seen).toEqual([{ method: 'DELETE', path: `/v1/browsers/profiles/${BPF}/lease`, body: undefined }]);
+    expect(r.err + r.out).toContain(`released ${BPF}`);
   });
 });

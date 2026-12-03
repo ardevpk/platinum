@@ -787,9 +787,9 @@ export function registerBrowserTools(
 
   if (can('manage')) server.registerTool('browser_load_profile', {
     title: 'Load profile into browser',
-    description: 'Load a saved profile into a running browser, replacing what it stores: a storage-state profile replaces its cookies and '
-      + 'localStorage (open tabs stay); a full profile replaces its whole profile directory and restarts Chromium (open tabs close). '
-      + 'The browser keeps its fingerprint and proxy exit. A browser created with persist loads only its own profile.',
+    description: 'Load a saved profile into a running browser, replacing everything it stores: Chromium restarts on the profile '
+      + '(open tabs close, page tools reconnect). The browser keeps its fingerprint and proxy exit. A browser created with persist '
+      + 'loads only its own profile. Sealed profiles are refused here: these tools read cookies over CDP.',
     inputSchema: { browser_id: browserId, profile_id: profileId.describe('The saved profile (bpf_…) to load.') },
     outputSchema: {
       browser_id: z.string(), profile_id: z.string(), format: z.string(), chromium_restarted: z.boolean(),
@@ -798,6 +798,11 @@ export function registerBrowserTools(
     annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ browser_id, profile_id }) => {
     try {
+      // A sealed profile's state never reaches a client that reads cookies over CDP, as these tools do.
+      if ((await client.browsers.profiles.get(profile_id)).exportable === false) {
+        return fail(new BrowserToolError(`Profile ${profile_id} is sealed (exportable: false): browser_load_profile does not load sealed profiles. `
+          + 'Create the browser from it instead (browser_create with profile_id), or load it through the API.'));
+      }
       const p = await client.browsers.loadProfile(browser_id, profile_id);
       // Chromium restarted: the pooled CDP link is dead; the next page tool reconnects.
       if (p.chromium_restarted) pool.forget(client, browser_id);

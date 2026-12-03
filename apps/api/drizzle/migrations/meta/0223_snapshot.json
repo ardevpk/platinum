@@ -4655,6 +4655,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "persist_claim": {
+          "name": "persist_claim",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "persist_claim_at": {
+          "name": "persist_claim_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "sealed_at": {
           "name": "sealed_at",
           "type": "timestamp with time zone",

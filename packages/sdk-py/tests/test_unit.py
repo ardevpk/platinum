@@ -2613,6 +2613,7 @@ def test_browser_persist_and_load_profile_sync_and_async():
     def check():
         assert [(m, p) for m, p, _ in seen] == [
             ("POST", "/v1/browsers"), ("POST", "/v1/browsers/brw_1/load-profile"), ("DELETE", "/v1/browsers/brw_1"),
+            ("DELETE", "/v1/browsers/profiles/bpf_1/lease"),
         ]
         assert json.loads(seen[0][2]) == {"profile_id": "bpf_1", "persist": True}
         assert json.loads(seen[1][2]) == {"profile_id": "bpf_2"}
@@ -2621,6 +2622,7 @@ def test_browser_persist_and_load_profile_sync_and_async():
     dn.browsers.create(profile_id="bpf_1", persist=True)
     assert dn.browsers.load_profile("brw_1", "bpf_2")["chromium_restarted"] is False
     dn.browsers.delete("brw_1")
+    dn.browsers.profiles.release_lease("bpf_1")
     check()
     seen.clear()
 
@@ -2629,6 +2631,7 @@ def test_browser_persist_and_load_profile_sync_and_async():
             await adn.browsers.create(profile_id="bpf_1", persist=True)
             await adn.browsers.load_profile("brw_1", "bpf_2")
             await adn.browsers.delete("brw_1")
+            await adn.browsers.profiles.release_lease("bpf_1")
 
     run(go())
     check()

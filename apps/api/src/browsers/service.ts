@@ -477,6 +477,8 @@ type CreateInput = {
   persist?: boolean;
   /** Created from a sealed profile: the browser is marked (sealed_at) and saves only into sealed profiles. */
   sealed?: boolean;
+  /** A persist create's profile read, run once the lease is held: its `sealed` and `prepare` stand for the two above. */
+  loadProfile?: () => Promise<{ sealed: boolean; prepare?: (sandboxId: string) => Promise<void> }>;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
@@ -533,6 +535,18 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     const { takePersistLease } = await import('./profiles');
     try { await takePersistLease(auth.orgId, input.profileId, id); }
     catch (e) { await db.delete(browsers).where(eq(browsers.id, id)); throw e; }
+  }
+  // The profile is read once the lease is held: no save of a previous holder lands after the read.
+  if (input.loadProfile) {
+    try {
+      const { sealed, prepare } = await input.loadProfile();
+      input = { ...input, sealed, prepare };
+      if (sealed) await db.update(browsers).set({ sealedAt: new Date() }).where(eq(browsers.id, id));
+    } catch (e) {
+      await releaseLease({ id, profileId: input.profileId ?? null });
+      await db.delete(browsers).where(eq(browsers.id, id));
+      throw e;
+    }
   }
   return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null) };
 }
@@ -612,8 +626,9 @@ async function initialize(
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.
-      await db.delete(browsers).where(eq(browsers.id, id));
+      // The lease first: a row deleted before its lease is released would name a holder no region has.
       if (input.persist) await releaseLease({ id, profileId: input.profileId ?? null });
+      await db.delete(browsers).where(eq(browsers.id, id));
       throw passthrough(res);
     }
     if (sandboxId) {
@@ -799,9 +814,12 @@ const touch = (id: string) => db.update(browsers).set({ updatedAt: new Date() })
 export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
-  // A persist browser saves into its profile first; a failed save is recorded and the pause goes on.
-  if (row.persist) await (await import('./persist')).saveBeforeStop(row);
-  const res = await sbxCall(auth, 'POST', `/${row.sandboxId}/pause`, {}, { wait_for_state: 'stopped', wait_timeout_ms: 60_000 });
+  // A persist browser saves into its profile first (one save at a time, held until the stop is
+  // done); a failed save is recorded and the pause goes on.
+  const release = row.persist ? await (await import('./persist')).saveBeforeStop(row) : async () => {};
+  let res: Awaited<ReturnType<typeof sbxCall>>;
+  try { res = await sbxCall(auth, 'POST', `/${row.sandboxId}/pause`, {}, { wait_for_state: 'stopped', wait_timeout_ms: 60_000 }); }
+  finally { await release(); }
   if (res.status === 409 && res.body?.code === 'sandbox_not_running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
   if (res.status >= 400) throw passthrough(res);
   await touch(id);
@@ -846,19 +864,23 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   return mintCdp(auth, sid, ttlS);
 }
 
-export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: string; status: 'deleted' }> {
+/** `saveBudgetMs`: how long a persist browser's save may hold the delete (a sweep's delete gives it longer). */
+export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: number): Promise<{ id: string; status: 'deleted' }> {
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
   if (!row) throw notFound();
-  // A running persist browser saves into its profile first (a paused one saved when it paused);
-  // a failed save is recorded and never blocks the delete.
-  if (row.persist && !row.deletedAt) await (await import('./persist')).saveBeforeStop(row);
-  // Always sweep the sandboxes, even for a browser already marked deleted: a
-  // repeated DELETE is how a leftover sandbox gets removed.
-  await deleteSandboxes(auth, row);
-  if (!row.deletedAt) {
-    const now = new Date();
-    await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
-  }
+  // A running persist browser saves into its profile first (a paused one saved when it paused; a
+  // second DELETE waits for the first one's save instead of saving again); a failed save is
+  // recorded and never blocks the delete.
+  const release = row.persist && !row.deletedAt ? await (await import('./persist')).saveBeforeStop(row, saveBudgetMs) : async () => {};
+  try {
+    // Always sweep the sandboxes, even for a browser already marked deleted: a
+    // repeated DELETE is how a leftover sandbox gets removed.
+    await deleteSandboxes(auth, row);
+    if (!row.deletedAt) {
+      const now = new Date();
+      await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
+    }
+  } finally { await release(); }
   // Released on every DELETE, a repeated one too: that is how a release that failed is retried.
   if (row.persist) await releaseLease(row);
   return { id, status: 'deleted' };
