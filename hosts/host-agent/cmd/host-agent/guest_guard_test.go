@@ -464,10 +464,14 @@ func TestPtGuardWorkMemoryHighLeavesTheCacheFloor(t *testing.T) {
 	}{
 		// 63.6 GiB: minus 1 GiB control, minus a tenth (6.4 GiB).
 		{"a 64 GB box", 66700008, 66700008*1024 - 1<<30 - 66700008*1024/10},
-		// 4 GiB: control 256 MiB (1/16), floor 1 GiB (the minimum).
-		{"a 4 GB box", 4194304, 4194304*1024 - 256<<20 - 1<<30},
-		// 2 GiB: never under half of RAM.
-		{"a 2 GB box", 2097152, 2097152 * 1024 / 2},
+		// 8 GiB: control 512 MiB (1/16), floor 1 GiB (the minimum, an eighth here).
+		{"an 8 GB box", 8388608, 8388608*1024 - 512<<20 - 1<<30},
+		// 4 GiB: control 256 MiB (1/16), floor 512 MiB (an eighth, under the 1 GiB minimum).
+		{"a 4 GB box", 4194304, 4194304*1024 - 256<<20 - 512<<20},
+		// 2 GiB, a browser's size: control 256 MiB (its least), floor 256 MiB (an eighth).
+		// Before, a 1 GiB floor left the work half the RAM, and 8 tabs of 160 MiB thrashed
+		// at that ceiling with 700 MB free (e2e 2026-12-03).
+		{"a 2 GB box", 2097152, 2097152*1024 - 256<<20 - 256<<20},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root := memRoot(t)
@@ -766,6 +770,112 @@ func TestPtGuardDoesNotPickASleepPagingIn(t *testing.T) {
 	}
 	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "sleep") || strings.Contains(ev, "slowed") {
 		t.Errorf("events touch the sleep or slowed something:\n%s", ev)
+	}
+}
+
+// A browser's tabs stalled under a full memory stall while the API's status
+// probe (`sh -c 'exec node -e ...'`, one per GET, started by the agent) pages
+// itself in: the probe is the only process that grows (8 MiB a second) and
+// holds less than pt-hog's ceiling, so slowing it would do nothing. It is no
+// hog: the biggest process is judged instead and the heaviest tab goes, as
+// when a tab is the biggest or when the tabs sit swapped out behind the
+// browser process. Before, the probe was slowed ("slowed node (pid 1693),
+// which holds 0.0 GB"), exited, and from then on the guard wanted a pick
+// growing 64 MiB a second, which a stalled tab never is: 17 minutes
+// unresponsive with nothing taken (e2e 2026-12-03).
+func TestPtGuardTakesATabWhenAStatusProbeIsThePick(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name            string
+		browser, tab    int    // resident pages of the browser process and of each heavy tab
+		swappedKB       string // each heavy tab's VmSwap
+		want, wantEvent string
+	}{
+		{"a heavy tab is the biggest", 25600, 179200, "0", "KILL 93",
+			"stopped chromium (pid 93, 0.7 GB), which its program marks as the first to give up memory."},
+		{"the tabs are swapped out behind the browser process", 76800, 12800, "600000", "KILL 93",
+			"stopped chromium (pid 93, 0.6 GB), a part of chromium (pid 90) its program marks as the first to give up memory."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			proc(t, root, "70", "sh", "1", 256, "0", "666")
+			proc(t, root, "80", "node", "70", 12800, "0", "670")
+			proc(t, root, "90", "chromium", "70", c.browser, "0", "680")
+			proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+			proc(t, root, "92", "chromium", "91", c.tab-2560, "300", "1010")
+			proc(t, root, "93", "chromium", "91", c.tab, "300", "1012")
+			for _, p := range []string{"92", "93"} {
+				r := c.tab
+				if p == "92" {
+					r -= 2560
+				}
+				writeFile(t, root, "proc/"+p+"/status", fmt.Sprintf("Name:\tchromium\nVmRSS:\t%d kB\nVmSwap:\t%s kB\n", r*4, c.swappedKB))
+			}
+			proc(t, root, "99", "node", "50", 7680, "0", "650") // the probe, under the agent
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "70\n80\n90\n91\n92\n93\n99\n")
+			nap(t, root, decayAfterKill+`; echo "900000 $((7680 + (n + 1) * 2048)) 10 1 0 0 0" > $R/proc/99/statm`)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+			if got := readFile(t, root, "run/pt/killed"); got != c.want {
+				t.Errorf("killed %q, want the browser's heaviest tab (%s)", got, c.want)
+			}
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+				t.Errorf("pt-hog holds %q: something was slowed", got)
+			}
+			if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, c.wantEvent) || strings.Contains(ev, "slowed") {
+				t.Errorf("events lack %q or slowed something:\n%s", c.wantEvent, ev)
+			}
+		})
+	}
+}
+
+// A process outside the browser was the pick, was slowed and exited while the
+// stall went on, and the browser's tabs, stalled, never grow: the guard still
+// takes the heaviest tab (the browser marks it to go first), where before it
+// waited for a pick growing 64 MiB a second and took nothing for as long as
+// the stall lasted. Nothing else is slowed.
+func TestPtGuardTakesATabAfterTheSlowedPickExits(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "70", "sh", "1", 256, "0", "666")
+	proc(t, root, "77", "python3", "70", 25600, "0", "690")
+	proc(t, root, "80", "node", "70", 12800, "0", "670")
+	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+	proc(t, root, "92", "chromium", "91", 153600, "300", "1010")
+	proc(t, root, "93", "chromium", "91", 179200, "300", "1012")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "70\n77\n80\n90\n91\n92\n93\n")
+	// The guard's nap: python3 grows 4 MiB a second until it is slowed, then
+	// exits (its /proc entry goes) and the stall stays at 48%, until a tab is
+	// killed.
+	writeFile(t, root, "run/pt/sleep", fmt.Sprintf(`#!/bin/sh
+R=%[1]s
+if grep -qx 77 $R/sys/fs/cgroup/pt-hog/cgroup.procs 2>/dev/null; then rm -rf $R/proc/77
+elif [ -d $R/proc/77 ]; then read -r a b rest < $R/proc/77/statm; echo "$a $((b + 1024)) $rest" > $R/proc/77/statm; fi
+[ -e $R/run/pt/killed ] && printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n' > $R/proc/pressure/memory
+exec sleep "$1"
+`, root))
+	if err := os.Chmod(filepath.Join(root, "run/pt/sleep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=5"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 93" {
+		t.Errorf("killed %q, want the browser's heaviest tab (93) after the slowed pick exited", got)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, want := range []string{
+		"slowed python3 (pid 77)",
+		"stopped chromium (pid 93, 0.7 GB), which its program marks as the first to give up memory.",
+	} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events lack %q:\n%s", want, ev)
+		}
+	}
+	if strings.Count(ev, "slowed") != 1 {
+		t.Errorf("something besides the first pick was slowed:\n%s", ev)
 	}
 }
 

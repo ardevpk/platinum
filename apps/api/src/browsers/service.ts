@@ -34,6 +34,7 @@ import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInput
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { inFlightOnce } from './inflight';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -101,11 +102,16 @@ type BrowserView = ReturnType<typeof view>;
 
 const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, template: templates.name, cpu: sandboxes.cpu, ...LIFETIME_COLS };
 
-/** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no. */
-async function cdpAnswering(sandboxId: string): Promise<boolean> {
-  const { cmd, timeoutMs } = oneCdpProbe();
-  try { return cdpProbeOk(await execInvm(sandboxId, cmd, timeoutMs)); }
-  catch { return false; }
+/** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no.
+ *  Reads of one browser while its ask runs share it (inflight.ts): each ask is a node process in
+ *  the guest, and a stalled guest holds one for seconds. */
+const probeOnce = inFlightOnce<string, boolean>();
+function cdpAnswering(sandboxId: string): Promise<boolean> {
+  return probeOnce(sandboxId, async () => {
+    const { cmd, timeoutMs } = oneCdpProbe();
+    try { return cdpProbeOk(await execInvm(sandboxId, cmd, timeoutMs)); }
+    catch { return false; }
+  });
 }
 
 /** The view a single read returns: a browser whose sandbox runs is asked whether Chromium

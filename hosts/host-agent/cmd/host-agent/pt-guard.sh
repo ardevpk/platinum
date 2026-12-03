@@ -54,7 +54,8 @@
 #              RAM, guest_guard.go): the kernel then compresses cold anonymous
 #              pages instead of evicting the page cache every process runs from.
 #   ceiling    with swap, pt-work's memory.high is RAM minus pt-control's
-#              ceiling minus a page-cache floor (a tenth of RAM, 1-8 GiB):
+#              ceiling minus a page-cache floor (a tenth of RAM, 1-8 GiB;
+#              under 8 GiB of RAM at least an eighth instead of 1 GiB):
 #              past it the work's cold pages go to swap first. Without swap it
 #              stays "max" (see work_high). Followed every 10 s (a live resize
 #              changes RAM).
@@ -77,7 +78,11 @@
 #              is judged from that program's outermost process instead, so a
 #              small tab still paging itself in, while the heavy ones sit
 #              stalled, costs the browser its heaviest tab, not a minute of
-#              stall with the small one slowed. A marked process
+#              stall with the small one slowed. A pick not worth slowing (one
+#              holding no more than HOG_HIGH and growing under 64 MiB a second,
+#              such as a status probe paging itself in, or any pick under the
+#              "again" rule below) that finds no tab is no hog: the biggest
+#              process is judged the same way instead. A marked process
 #              outside the pick's program is never touched. The next MEM_ON_SECS
 #              are judged by the "full" total counter, not avg10 (which still
 #              holds the stall from before the kill): the trigger fires at
@@ -105,8 +110,11 @@
 #   again      a hog that is gone (it exited, or was killed) while the pressure
 #              is not ends the throttle; the pressure must hold MEM_ON_SECS
 #              again, and until it has gone under MEM_OFF the next pick must be
-#              growing by 64 MiB a second (as a second hog while one is held):
-#              a pressure the guard cannot reach never costs an idle bystander.
+#              growing by 64 MiB a second (as a second hog while one is held)
+#              to be slowed: a pressure the guard cannot reach never costs an
+#              idle bystander. A browser's tab still goes by the marked rule
+#              (the browser marks it to go first): a short-lived pick that
+#              exited never leaves the guard unable to take one.
 #   Each step is one line (events, kernel log, tmux) and, on a PTXP box, a
 #   notification on the user's computer (`ptxp local notify`).
 #
@@ -118,7 +126,7 @@
 # PT_GUARD_WRITER_MIN_BPS (the least write rate that makes a process a writer)
 # PT_GUARD_CONTROL_MIN (memory.min floor of pt-control, bytes)
 # PT_GUARD_CONTROL_MAX (its ceiling; default the smaller of 1 GiB and 1/16 of RAM).
-# PT_GUARD_CACHE_FLOOR (bytes kept out of pt-work's memory.high; default 1/10 of RAM, 1-8 GiB)
+# PT_GUARD_CACHE_FLOOR (bytes kept out of pt-work's memory.high; default 1/10 of RAM, 1-8 GiB, under 8 GiB at least 1/8)
 # PT_GUARD_MEM_ON PT_GUARD_MEM_ON_SECS PT_GUARD_MEM_OFF PT_GUARD_MEM_OFF_SECS
 # PT_GUARD_MEM_FREEZE_SECS PT_GUARD_MEM_KILL_SECS (0 turns the kill off)
 # PT_GUARD_HOG_HIGH (pt-hog's memory.high, bytes; default 64 MiB)
@@ -279,8 +287,15 @@ work_high() {
 	fi
 	fl=$CACHE_FLOOR
 	if [ -z "$fl" ]; then
+		# A tenth of RAM, at least 1 GiB, but never more than an eighth of
+		# RAM for that minimum: on a 2 GB box a 1 GiB floor left the work half
+		# the RAM, and a browser's 8 tabs of 160 MiB thrashed at that
+		# ceiling once zram was full, 80-91 % memory pressure with 700 MB
+		# free, and lost tabs to the memory rule (e2e 2026-12-03).
+		lo=1073741824
+		[ $((t / 8)) -lt "$lo" ] && lo=$((t / 8))
 		fl=$((t / 10))
-		[ "$fl" -lt 1073741824 ] && fl=1073741824
+		[ "$fl" -lt "$lo" ] && fl=$lo
 		[ "$fl" -gt 8589934592 ] && fl=8589934592
 	fi
 	want=$((t - CONTROL_MAX - fl))
@@ -342,8 +357,9 @@ rss() {
 }
 
 # pick_hog: "<pid> <comm> <rss> <growth/s>" of the work process growing
-# fastest over 1 s, or the biggest when none grew by GROW_MIN. "0" when none
-# qualifies. GROW_MIN (2 MiB, more than a one-shot command such as sleep holds
+# fastest over 1 s, or the biggest when none grew by GROW_MIN, then
+# "<pid> <comm> <rss>" of the biggest. "0" when none qualifies. GROW_MIN
+# (2 MiB, more than a one-shot command such as sleep holds
 # in all) keeps out a process merely paging itself in: under a full stall the
 # processes that fill the box cannot grow, and a loop's fresh sleep, caught
 # loading its libc, was the fastest grower. It was slowed, the stall went on,
@@ -368,8 +384,8 @@ pick_hog() {
 		[ "$d" -ge "$GROW_MIN" ] && [ "$d" -gt "$best" ] && { best=$d bp=$p bc=$c br=$r; }
 		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
 	done < "$CG/pt-work/cgroup.procs"
-	if [ -n "$bp" ]; then echo "$bp $bc $br $best"
-	elif [ -n "$gp" ]; then echo "$gp $gc $big 0"
+	if [ -n "$bp" ]; then echo "$bp $bc $br $best $gp $gc $big"
+	elif [ -n "$gp" ]; then echo "$gp $gc $big 0 $gp $gc $big"
 	else echo 0; fi
 }
 
@@ -459,6 +475,24 @@ program_root() {
 		rp=$pp n=$((n + 1))
 	done
 	echo "$rp ${rc:-?}"
+}
+
+# tab_of <pid>: "<pid> <comm> <bytes> <judged pid> <judged comm>" of the tab
+# the tab rule takes for this pick: the marked process its tree holds
+# (marked_under), else the one its program's outermost process holds
+# (program_root), with the process it was judged from; "0" when neither has
+# one.
+tab_of() {
+	tp=$1 tc=
+	read -r tc 2>/dev/null < "$R/proc/$1/comm"
+	set -- $(marked_under "$tp")
+	if [ "${1:-0}" -le 1 ]; then
+		set -- $(program_root "$tp")
+		[ "$1" != "$tp" ] || { echo 0; return 0; }
+		tp=$1 tc=$2
+		set -- $(marked_under "$tp")
+	fi
+	if [ "${1:-0}" -gt 1 ]; then echo "$1 $2 $3 $tp ${tc:-?}"; else echo 0; fi
 }
 
 # hog_alive: a process is still in pt-hog.
@@ -760,43 +794,48 @@ while :; do
 	[ "$moff" -ge "$MEM_OFF_SECS" ] && again=
 	if [ -z "$mstate" ] && [ "$mon" -ge "$MEM_ON_SECS" ]; then
 		set -- $(pick_hog)
-		# After a hog went with the pressure still on: only a process growing
-		# as a hog does (64 MiB in a second) is one.
-		[ -n "$again" ] && [ "${4:-0}" -lt 67108864 ] && set -- 0
-		tab=0 gpg=
-		if [ "${1:-0}" -gt 1 ]; then
-			pk="$*" hp=$1 hc=$2
-			set -- $(marked_under "$hp")
-			if [ "${1:-0}" -le 1 ]; then
-				# A tab picked (a new one paging itself in, or one not yet
-				# marked, while the heavy ones sit stalled) is judged with
-				# its whole browser: the browser's heaviest tab goes, as when
-				# the browser process is the pick, not the small one slowed
-				# for a minute while the heavy ones hold the stall.
-				set -- $(program_root "$hp")
-				if [ "$1" != "$hp" ]; then
-					hp=$1 hc=$2
-					set -- $(marked_under "$hp")
-				else
-					set -- 0
-				fi
-			fi
-			if [ "${1:-0}" -gt 1 ]; then
-				killp KILL "$1"
-				if [ "$1" = "$hp" ]; then
-					tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $2 (pid $1, $(gb "$3")), which its program marks as the first to give up memory. Nothing else was stopped."
-				else
-					tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $2 (pid $1, $(gb "$3")), a part of $hc (pid $hp) its program marks as the first to give up memory. Nothing else was stopped."
-				fi
-				# The window starts now, after the kill (a leading word, so the
-				# count is samples + 1).
-				tab=1 mon=0 shed=w
-				mem_read
-				[ -n "$mtot" ] && [ -n "$mcs" ] && shed="w $mtot:$mcs"
-			else
-				set -- $pk
-			fi
+		pk="$*" bg=${5:-0}
+		# A pick not worth slowing. After a hog went with the pressure still
+		# on, only a process growing as a hog does (64 MiB in a second) is
+		# one. And one that holds no more than pt-hog's ceiling and grows
+		# slower is a command paging itself in (a status probe's node): its
+		# ceiling would not slow it, and its exit a moment later would leave
+		# the guard waiting for a 64 MiB/s grower, which a stalled tab never
+		# is (e2e 2026-12-03: "slowed node (pid 1693), which holds 0.0 GB",
+		# then 17 minutes stalled with 8 tabs and nothing taken).
+		weak=
+		if [ "${4:-0}" -lt 67108864 ]; then
+			if [ -n "$again" ]; then weak=again
+			elif [ "${3:-0}" -le "$HOG_HIGH" ]; then weak=small; fi
 		fi
+		tab=0 gpg=
+		set -- 0
+		# A tab picked (a new one paging itself in, or one not yet marked,
+		# while the heavy ones sit stalled) is judged with its whole browser:
+		# the browser's heaviest tab goes, as when the browser process is the
+		# pick, not the small one slowed for a minute while the heavy ones
+		# hold the stall. A weak pick with no tab to take is no hog, so the
+		# biggest process is judged the same way: a browser's tab is what the
+		# browser marks to go first, never an idle bystander.
+		[ "${pk%% *}" -gt 1 ] && set -- $(tab_of "${pk%% *}")
+		[ "${1:-0}" -le 1 ] && [ -n "$weak" ] && [ "$bg" -gt 1 ] && [ "$bg" != "${pk%% *}" ] && set -- $(tab_of "$bg")
+		if [ "${1:-0}" -gt 1 ]; then
+			killp KILL "$1"
+			if [ "$1" = "$4" ]; then
+				tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $2 (pid $1, $(gb "$3")), which its program marks as the first to give up memory. Nothing else was stopped."
+			else
+				tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $2 (pid $1, $(gb "$3")), a part of $5 (pid $4) its program marks as the first to give up memory. Nothing else was stopped."
+			fi
+			# The window starts now, after the kill (a leading word, so the
+			# count is samples + 1).
+			tab=1 mon=0 shed=w
+			mem_read
+			[ -n "$mtot" ] && [ -n "$mcs" ] && shed="w $mtot:$mcs"
+		fi
+		set -- $pk
+		# After a hog went: nothing else is slowed for a pressure the guard
+		# cannot reach (an idle bystander is not the cause).
+		[ "$weak" = again ] && set -- 0
 		if [ "$tab" = 0 ] && [ "${1:-0}" -gt 1 ]; then
 			# GROUP: many middling processes of one command (a script that
 			# started 40 CLIs in the background, prod 2026-11-28) fill the box
