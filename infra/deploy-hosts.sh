@@ -225,13 +225,21 @@ for H in "${HOSTS[@]}"; do
   # it) and 18 VMs were intact. A false abort is expensive twice — it leaves the
   # fleet HALF-ROLLED needing a human, and it teaches the operator that the gate
   # lies, which is how a real failure gets waved through later.
+  # Free page reporting for memory-snapshot boots goes to the canary hosts the
+  # lane names (PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS) before the lane
+  # value says all (PR #2596's rollout: one host first, compare, then the fleet).
+  # In a lane variable, not a hand edit, so the next roll keeps it.
+  host_fpr="${PT_GUEST_FREE_PAGE_REPORTING:-off}"
+  if [ "$host_fpr" = on ] && [[ " ${PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS:-} " == *" $H "* ]]; then
+    host_fpr=all
+  fi
   ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
     cas_codec='${PT_CAS_CODEC:-zstd}'
     live_resize='${PT_LIVE_RESIZE_MODE:-off}'
     live_resize_cpu='${PT_LIVE_RESIZE_MAX_CPU:-}'
     live_resize_ram='${PT_LIVE_RESIZE_MAX_RAM_MB:-}'
-    free_page_reporting='${PT_GUEST_FREE_PAGE_REPORTING:-off}'
+    free_page_reporting='$host_fpr'
     legacy_volume_cleanup='$LEGACY_VOLUME_CLEANUP'
     expected_agent='${want:-}'
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
