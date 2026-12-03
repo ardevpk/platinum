@@ -95,9 +95,11 @@
 #              in, a fresh command), any pick under the "again" rule below,
 #              and in a browser guest the browser's own frame however big or
 #              fast (see protected: the CDP proxy and the Chromium browser
-#              process). The marked rule above may take a tab for it, and the
-#              group rule below still weighs it against its group (but not
-#              under "again", as before). In a browser guest, where the marked
+#              process, run as the browser's user), until one alone holds more
+#              than half of RAM: a leak, then an ordinary pick, which the
+#              supervisor restarts once killed. The marked rule above may take
+#              a tab for it, and the group rule below still weighs it against
+#              its group (but not under "again", as before). In a browser guest, where the marked
 #              rule finds none, the biggest process is judged the same way;
 #              when no tab in its tree holds more than HOG_HIGH, or its tabs
 #              together hold less than it does, the one of its tabs the kernel
@@ -380,15 +382,23 @@ spared() {
 # paused or killed (see weak): the Chromium browser process, the outermost
 # chromium (its parent is the supervisor, where a renderer's or a utility's is
 # another chromium; losing it loses the session), and the CDP proxy, a node the
-# supervisor's loop runs as the browser's user (parent a shell, uid not root;
-# losing it drops every client). The API's probes and a user's exec run as
-# root, so they are never protected. Read from /proc only: on a Dev browser the
-# proxy was node, parent sh, uid 1000, the browser process chromium, parent the
-# supervisor's sh, and a probe node, parent invm-agent, uid 0 (2026-12-03).
+# supervisor's loop runs by a shell (losing it drops every client). Both run as
+# the browser's user, never root: the API's probes, a user's exec, a root
+# chromedriver or a crash handler reparented to init are never protected. Read
+# from /proc only: on a Dev browser the proxy was node, parent sh, uid 1000,
+# the browser process chromium, parent the supervisor's sh, uid 1000, and a
+# probe node, parent invm-agent, uid 0 (2026-12-03). The backstop: one that
+# alone holds more than half of the guest's RAM is a leak, not the frame, and
+# is an ordinary pick (slowed, paused, then killed; the supervisor starts it
+# again), so a leaking proxy never stalls the box until the kernel's OOM kill.
 protected() {
 	[ -n "$BROWSER" ] || return 1
 	pc=
 	read -r pc 2>/dev/null < "$R/proc/$1/comm" || return 1
+	case "$pc" in chromium*|chrome*|node) ;; *) return 1 ;; esac
+	pu=0
+	while read -r k v _; do [ "$k" = Uid: ] && pu=$v; done 2>/dev/null < "$R/proc/$1/status"
+	[ "${pu:-0}" != 0 ] || return 1
 	l=
 	read -r l 2>/dev/null < "$R/proc/$1/stat" || return 1
 	l=${l##*) }
@@ -397,16 +407,11 @@ protected() {
 	qc=
 	read -r qc 2>/dev/null < "$R/proc/$pp/comm"
 	case "$pc" in
-	chromium*|chrome*)
-		case "$qc" in chromium*|chrome*) return 1 ;; esac
-		return 0 ;;
-	node)
-		pu=0
-		while read -r k v _; do [ "$k" = Uid: ] && pu=$v; done 2>/dev/null < "$R/proc/$1/status"
-		[ "${pu:-0}" != 0 ] || return 1
-		case "$qc" in sh|dash|bash) return 0 ;; esac ;;
+	chromium*|chrome*) case "$qc" in chromium*|chrome*) return 1 ;; esac ;;
+	node) case "$qc" in sh|dash|bash) ;; *) return 1 ;; esac ;;
 	esac
-	return 1
+	[ "$(held "$1")" -gt $(($(mem_total) / 2)) ] && return 1
+	return 0
 }
 
 # rss <pid>: its resident bytes (statm's second field, 4 KiB pages).

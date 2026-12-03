@@ -1079,8 +1079,8 @@ func TestPtGuardStopsAGroupOfSmallProcesses(t *testing.T) {
 // browserFrame writes a browser as its supervisor runs it (2026-12-03, Dev):
 // the supervisor shell (70), the subshell looping the CDP proxy (75), the proxy
 // (80: node, parent that shell, uid 1000), the Chromium browser process (90,
-// parent the supervisor), its zygote (91) and the tabs under it, marked to go
-// first, pid -> resident pages, ranked by pid order and score.
+// parent the supervisor, uid 1000), its zygote (91) and the tabs under it,
+// marked to go first, pid -> resident pages, ranked by pid order and score.
 func browserFrame(t *testing.T, root string, proxy, browser int, tabs map[string]int, scores map[string]string) string {
 	t.Helper()
 	writeFile(t, root, "run/pt/guard.kind", "browser\n")
@@ -1089,6 +1089,7 @@ func browserFrame(t *testing.T, root string, proxy, browser int, tabs map[string
 	proc(t, root, "80", "node", "75", proxy, "0", "670")
 	writeFile(t, root, "proc/80/status", "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\n")
 	proc(t, root, "90", "chromium", "70", browser, "0", "680")
+	writeFile(t, root, "proc/90/status", "Name:\tchromium\nUid:\t1000\t1000\t1000\t1000\n")
 	proc(t, root, "91", "chromium", "90", 2560, "0", "660")
 	work := "70\n75\n80\n90\n91\n"
 	for _, pid := range []string{"92", "93", "94"} {
@@ -1153,6 +1154,78 @@ func TestPtGuardNeverTouchesTheBrowsersFrame(t *testing.T) {
 			}
 			if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "slowed") || strings.Contains(ev, "paused") || strings.Contains(ev, "node") {
 				t.Errorf("events slow, pause or name the proxy:\n%s", ev)
+			}
+		})
+	}
+}
+
+// The frame runs as the browser's user: a root process named like Chromium (a
+// root chromedriver, a crash handler reparented to init) is never protected.
+// As the pick, holding 200 MiB beside small tabs, it is slowed as any hog; the
+// browser user's browser process in the same place costs a tab instead.
+func TestPtGuardProtectsOnlyTheBrowsersOwnChromium(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name, uid, hog, killed string
+	}{
+		{"a root chromium", "0", "90", ""},
+		{"the browser user's chromium", "1000", "", "KILL 93"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			work := browserFrame(t, root, 10240, 51200, map[string]int{"92": 12800, "93": 12800, "94": 12800},
+				map[string]string{"92": "1010", "93": "1012", "94": "1011"})
+			writeFile(t, root, "proc/90/status", "Name:\tchromium\nUid:\t"+c.uid+"\t"+c.uid+"\t"+c.uid+"\t"+c.uid+"\n")
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=1"}, memTicks...)...)
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != c.hog {
+				t.Errorf("pt-hog holds %q, want %q", got, c.hog)
+			}
+			if got := readFile(t, root, "run/pt/killed"); got != c.killed {
+				t.Errorf("killed %q, want %q", got, c.killed)
+			}
+		})
+	}
+}
+
+// The backstop: a protected process that alone holds more than half of the
+// guest's RAM is a leak, not the frame. A proxy holding 60% of a 2 GiB browser
+// with no tab to take is an ordinary pick: slowed, paused, then killed (the
+// supervisor starts it again), not left to stall the box until the kernel's
+// OOM kill. One holding 30% with no tab is left alone.
+func TestPtGuardBackstopsALeakingProxy(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	const ramK = 2097152 // 2 GiB
+	for _, c := range []struct {
+		name   string
+		share  int // per cent of RAM the proxy holds
+		killed string
+		events []string
+	}{
+		{"a proxy holding 60%", 60, "KILL 80", []string{"slowed node (pid 80)", "paused node (pid 80)", "stopped node (pid 80, 1.2 GB)"}},
+		{"a proxy holding 30%", 30, "", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\n", ramK))
+			work := browserFrame(t, root, ramK/4*c.share/100, 25600, map[string]int{}, nil)
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+			if got := readFile(t, root, "run/pt/killed"); got != c.killed {
+				t.Errorf("killed %q, want %q", got, c.killed)
+			}
+			ev := readFile(t, root, "run/pt/events")
+			for _, w := range c.events {
+				if !strings.Contains(ev, w) {
+					t.Errorf("events lack %q:\n%s", w, ev)
+				}
+			}
+			if c.events == nil && ev != "" {
+				t.Errorf("a proxy under half of RAM was acted on:\n%s", ev)
 			}
 		})
 	}
