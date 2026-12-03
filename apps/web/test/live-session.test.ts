@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  keyParams, linkFromFragment, modifiers, mouseParams, normalizeAddress, openLiveSession, wheelParams, type LiveSnapshot, type SocketLike,
+  keyParams, linkFromFragment, modifiers, mouseParams, pressTakesControl, normalizeAddress, openLiveSession, wheelParams, type LiveSnapshot, type SocketLike,
 } from '../app/dashboard/live-session';
 
 type Sent = { id: number; method: string; params: any; sessionId?: string };
@@ -253,4 +253,12 @@ test('with no tab shown, an address opens a new tab on it; a refused tab says wh
   assert.equal(h.state.watched, 'T');
   assert.equal(await h.session.openTab('https://no.example/'), null);
   assert.match(String(h.state.note), /could not open a tab: refused by the filter/);
+});
+
+test('watching, a press on the live page takes control; nothing else does', () => {
+  assert.equal(pressTakesControl('mousePressed', false, true), true);
+  assert.equal(pressTakesControl('mousePressed', true, true), false);   // already driving: just delivered
+  assert.equal(pressTakesControl('mousePressed', false, false), false); // not live: nothing to drive
+  assert.equal(pressTakesControl('mouseMoved', false, true), false);    // hovering only watches
+  assert.equal(pressTakesControl('mouseReleased', false, true), false);
 });

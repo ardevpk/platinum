@@ -11,7 +11,7 @@ import { Alert as UiAlert } from '@/components/ui/feedback';
 import { ToneBadge } from '@/components/tone-badge';
 import { AddIcon } from '@/components/add-icon';
 import { reportPageError } from '@/lib/page-error';
-import { keyParams, mouseParams, wheelParams } from './live-session';
+import { keyParams, mouseParams, pressTakesControl, wheelParams } from './live-session';
 import { useLiveView } from './use-live';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
@@ -221,6 +221,8 @@ function LiveWindow({ live, browser, onClose }) {
   const compact = live.tabs.length > 5;
   const cur = live.tabs.find((t) => t.id === live.watched);
   const isLive = live.state === 'live' && browser.status === 'running';
+  const isLiveRef = useRef(false);
+  isLiveRef.current = isLive;
 
   useEffect(() => {
     const onKey = (e) => {
@@ -239,6 +241,12 @@ function LiveWindow({ live, browser, onClose }) {
 
   // Input, scaled from canvas pixels to the remote CSS viewport (live-session.ts).
   const mouse = (type) => (e) => {
+    // Watching, a click on the page takes control and is delivered, front tab first (see above).
+    if (pressTakesControl(type, interactRef.current, isLiveRef.current)) {
+      interactRef.current = true;
+      setInteract(true);
+      live.cmd('Page.bringToFront', {});
+    }
     if (!interactRef.current) return;
     if (type !== 'mouseMoved') e.currentTarget.focus();
     live.cmd('Input.dispatchMouseEvent', mouseParams(type, e, e.currentTarget.getBoundingClientRect(), live.sess.current));
@@ -289,11 +297,12 @@ function LiveWindow({ live, browser, onClose }) {
             h('button', { className: interact ? 'on' : '', disabled: !isLive, title: 'Send your mouse and keyboard to the page', onClick: () => setInteract(!interact) }, h(Svg, { n: 'pointer', s: 13 }), 'Take control'))),
         h('div', { className: 'relative' },
           h(LiveCanvas, { live, innerRef: cvRef, tabIndex: 0, className: 'brw-canvas block w-full',
-            style: { cursor: interact ? 'crosshair' : 'default', outline: 'none', opacity: isLive ? 1 : 0.4 },
+            style: { cursor: interact ? 'crosshair' : isLive ? 'pointer' : 'default', outline: 'none', opacity: isLive ? 1 : 0.4 },
             onMouseDown: mouse('mousePressed'), onMouseUp: mouse('mouseReleased'), onMouseMove: mouse('mouseMoved'),
             onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
             onKeyDown: key('keyDown'), onKeyUp: key('keyUp') }),
           interact && h('div', { className: 'brw-driving' }),
+          !interact && isLive && !noPage(live, browser) && h('div', { className: 'brw-takeover' }, h(Svg, { n: 'pointer', s: 13 }), 'Click to take control'),
           noPage(live, browser) && h('div', { className: 'brw-msg' },
             h('span', null, 'No tab is open.'),
             h(Button, { variant: 'ghost', size: 'sm', onClick: () => live.openTab().then(() => addrRef.current?.focus()) }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))),
@@ -301,7 +310,7 @@ function LiveWindow({ live, browser, onClose }) {
           h('span', { className: dotClass(live, browser.status) }),
           h('span', { className: 'text-zinc-300' }, label(browser)),
           h('span', { className: 'brw-trunc flex-1' }, latest ? latest.text : ''),
-          h('span', null, interact ? 'you are driving · Esc to stop' : 'Esc to close')))),
+          h('span', null, interact ? 'you are driving · Esc to stop' : isLive ? 'watching · click the page to take control · Esc to close' : 'Esc to close')))),
     document.body);
 }
 

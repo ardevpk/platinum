@@ -341,6 +341,15 @@ const BUTTONS = ['left', 'middle', 'right'] as const;
 export type MouseType = 'mousePressed' | 'mouseReleased' | 'mouseMoved';
 
 /** Input.dispatchMouseEvent's parameters for a press, release or move. */
+/**
+ * Whether a mouse event on the live view takes control. Watching, a press on the page takes it
+ * (and is then delivered: the person clicked the page to use it), so control is never behind a
+ * toggle only. Nothing takes control while the view is not live, and a move or release never does.
+ */
+export function pressTakesControl(type: MouseType, interacting: boolean, isLive: boolean): boolean {
+  return !interacting && isLive && type === 'mousePressed';
+}
+
 export function mouseParams(type: MouseType, e: Mods & { clientX: number; clientY: number; button: number; buttons: number; detail: number }, r: Rect, v: Viewport) {
   return {
     type, ...toPage(e, r, v), button: type === 'mouseMoved' ? 'none' : BUTTONS[e.button] || 'left',

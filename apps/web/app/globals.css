@@ -1516,6 +1516,10 @@ html.pt-boot-light body { background: #ffffff; }
 .brw-seg button.on { background: #f0f0f3; color: #0a0a0a; }
 .brw-seg button:disabled { opacity: .35; cursor: not-allowed; }
 .brw-driving { position: absolute; inset: 0; box-shadow: inset 0 0 0 2px #a78bfa; pointer-events: none; }
+/* Watching: says the page takes a click, and lets the click through to the canvas. */
+.brw-takeover { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 6px;
+  padding: 6px 12px; border-radius: 999px; background: rgba(9,9,11,.82); color: #fafafa; font-size: 12px; pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(167,139,250,.5); }
 .brw-win-foot { display: flex; align-items: center; gap: 14px; padding: 8px 12px; border-top: 1px solid #18181b; font-size: 11px; color: #71717a; }
 .brw-win .brw-canvas { aspect-ratio: auto; object-fit: fill; }
 /* top toasts */
