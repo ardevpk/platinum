@@ -33,7 +33,7 @@ test('a restricted browser\'s Chromium starts on about:blank, never its New Tab 
 
 test('the filter is too large for the template entrypoint, which still fits without it', () => {
   // A global template's cap: the browser templates are global (BROWSER_TEMPLATE_BUILD.global).
-  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(Buffer.byteLength(b.entrypoint, 'utf8')).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
   expect(BROWSER_TEMPLATE_BUILD.entrypoint.length + Buffer.from(CDP_FILTER_JS).toString('base64').length).toBeGreaterThan(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
 });
 

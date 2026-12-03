@@ -18,10 +18,12 @@ export const templateCmd = z.string().max(TEMPLATE_CMD_MAX, `at most ${TEMPLATE_
 // Dockerfile line, `CMD ["sh", "-c", <the entrypoint as Go's JSON>]`
 // (specToDockerfile), and the hosts' builder keeps a line only up to
 // SPEC_LINE_MAX_BYTES. So a global entrypoint takes up to
-// TEMPLATE_ENTRYPOINT_MAX_GLOBAL characters whose line is at most
+// TEMPLATE_ENTRYPOINT_MAX_GLOBAL bytes of UTF-8 whose line is at most
 // SPEC_LINE_MAX_BYTES, on every route, so the template can be built either way.
-// The browser supervisor's line is 1.03 times its length (mostly base64), so it
-// has room to about 63500 characters. Tenant templates keep TEMPLATE_CMD_MAX.
+// Both are bytes, not characters: a character may take up to 4 bytes in the
+// argument and the line. The browser supervisor's line is 1.03 times its length
+// (mostly base64), so it has room to about 63500 characters. Tenant templates
+// keep TEMPLATE_CMD_MAX (characters, at most 65536 bytes).
 export const TEMPLATE_ENTRYPOINT_MAX_GLOBAL = 65_536;
 /** The longest Dockerfile line the hosts' builder keeps. podman 4.9.3 (Ubuntu 24.04's, what
  *  host-install.sh installs), building as uid 1000: a CMD line of 65535 bytes is kept whole; one
@@ -36,7 +38,8 @@ export function specCmdLineBytes(entrypoint: string): number {
   return Buffer.byteLength(`CMD ["sh", "-c", ${json}]`, 'utf8');
 }
 const templateEntrypointGlobal = z.string()
-  .max(TEMPLATE_ENTRYPOINT_MAX_GLOBAL, { message: `at most ${TEMPLATE_ENTRYPOINT_MAX_GLOBAL} characters`, abort: true })
+  .refine((s) => Buffer.byteLength(s, 'utf8') <= TEMPLATE_ENTRYPOINT_MAX_GLOBAL,
+    { message: `at most ${TEMPLATE_ENTRYPOINT_MAX_GLOBAL} bytes of UTF-8`, abort: true })
   .refine((s) => specCmdLineBytes(s) <= SPEC_LINE_MAX_BYTES,
     `at most ${SPEC_LINE_MAX_BYTES} bytes as a spec build's Dockerfile line (CMD ["sh", "-c", <the entrypoint as JSON>]); <, > and & take 6 bytes there`);
 /** The entrypoint field of a route that can make or edit a global template (from-image,
