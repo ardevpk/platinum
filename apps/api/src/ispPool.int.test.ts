@@ -508,7 +508,8 @@ const H = 3_600_000;
 const age = async (org: string, hours: number) => {
   const by = `${hours} hours`;
   await pg!`UPDATE isp_claims SET claimed_at = claimed_at - ${by}::interval, released_at = released_at - ${by}::interval,
-                                  billed_through = billed_through - ${by}::interval, last_used_at = last_used_at - ${by}::interval
+                                  billed_through = billed_through - ${by}::interval, last_used_at = last_used_at - ${by}::interval,
+                                  prev_released_at = prev_released_at - ${by}::interval
              WHERE org_id = ${org}`;
   await pg!`UPDATE isp_pool_ips SET released_at = released_at - ${by}::interval WHERE last_org_id = ${org}`;
 };
@@ -539,6 +540,35 @@ dbTest('an owner\'s release charges each hour the IP rests, and stops the hour t
   expect(overlaps(await ispEvents(org))).toBe(0);
   expect((await ispEvents(org)).filter((e) => e.claim === third.claimId)).toEqual([]);
   console.log(`[metric] owner_release_rest: 1 held hour + 5 resting -> ${by(first.claimId)} IP-hours; reclaim -> ${by(again.claimId)} more, 0 overlapping`);
+}, 60_000);
+
+dbTest('a reclaim that is open but never granted stops the rest too; given back untouched, the rest resumes', async () => {
+  const [ip] = await seed('tz', 1);
+  const org = await newOrg();
+  const first = await claimIspIp({ orgId: org, country: 'tz', profileId: await newProfile(org), browserId: brw(1420) });
+  await releaseIspClaim(first.claimId, 'owner');
+  // The org takes it back at once (say its browser then failed before any host asked): open, no grant.
+  const again = await claimIspIp({ orgId: org, country: 'tz', profileId: await newProfile(org), browserId: brw(1421) });
+  expect(again.ip).toBe(ip);
+  expect((await pg!`SELECT granted_at, released_at FROM isp_claims WHERE id = ${again.claimId}`)[0]).toEqual({ granted_at: null, released_at: null });
+  await age(org, 4);
+  await billIspClaims();
+  await billIspClaims();
+  let ev = await ispEvents(org);
+  const by = (c: string) => ev.filter((e) => e.claim === c).reduce((a, e) => a + e.q, 0);
+  // The first claim: its held hour, no rest (the IP was held again). The open one: its own hours, from the next hour on.
+  expect(overlaps(ev)).toBe(0);
+  expect(by(first.claimId)).toBe(1);
+  expect(by(again.claimId)).toBe(4);
+  // Given back untouched now: the first claim's rest is owed again, from after the hours the open
+  // claim was charged (its 4, through the end of this hour). Three hours on, 2 completed hours of
+  // rest: 1 + 4 + 2 = 7 charges for the 7 hours since the first claim. (The event ranges are not
+  // compared here: `age` moves the claims, not the events already written.)
+  await releaseIspClaim(again.claimId, 'create_refused');
+  await age(org, 3);
+  await billIspClaims();
+  ev = await ispEvents(org);
+  expect([by(first.claimId), by(again.claimId)]).toEqual([3, 4]);
 }, 60_000);
 
 dbTest('a create-use-delete loop on one IP, without a profile, charges each hour once: held hours plus actual rest', async () => {

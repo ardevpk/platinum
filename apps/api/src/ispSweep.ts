@@ -118,7 +118,8 @@ function billEnd() {
         date_trunc('hour', c.released_at + make_interval(days => ${ispReuseCooldownDays()})),
         COALESCE((SELECT date_trunc('hour', min(n.claimed_at)) FROM isp_claims n
                    WHERE n.ip_id = c.ip_id AND n.id <> c.id AND n.claimed_at >= c.released_at
-                     AND NOT (n.release_reason = 'create_refused' AND n.granted_at IS NULL)),
+                     -- NULL-safe: an open claim (no reason, no grant yet) holds the IP and stops the rest.
+                     AND (n.release_reason IS DISTINCT FROM 'create_refused' OR n.granted_at IS NOT NULL)),
                  'infinity'::timestamptz)))
     ELSE ${heldEnd} END)`;
 }

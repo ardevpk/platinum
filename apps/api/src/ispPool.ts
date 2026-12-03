@@ -275,13 +275,22 @@ export async function releaseIspClaim(
       UPDATE isp_claims SET released_at = now(), release_reason = ${reason}
        WHERE id = ${claimId} AND released_at IS NULL
              ${opts.onlyIfUnused ? sql`AND picked_at IS NULL AND granted_at IS NULL` : sql``}
-      RETURNING ip_id, org_id, granted_at, prev_released_at, prev_last_org_id`) as any[];
+      RETURNING ip_id, org_id, granted_at, prev_released_at, prev_last_org_id, billed_through`) as any[];
     if (!c) return null;
     const untouched = reason === 'create_refused' && c.granted_at == null;
     if (untouched) {
       await tx.execute(sql`
         UPDATE isp_claims SET billed_through = GREATEST(billed_through, date_trunc('hour', now()) + interval '1 hour')
          WHERE id = ${claimId}`);
+      // This claim stopped the rest of the org's claim that ended before it (ispSweep.ts billEnd);
+      // given back, it no longer does, and that rest resumes. Hours this claim was already charged
+      // for are not charged again there.
+      if (c.prev_released_at && c.prev_last_org_id === c.org_id) {
+        await tx.execute(sql`
+          UPDATE isp_claims SET billed_through = GREATEST(billed_through, ${c.billed_through}::timestamptz)
+           WHERE ip_id = ${c.ip_id} AND org_id = ${c.org_id} AND id <> ${claimId}
+             AND released_at = ${c.prev_released_at}::timestamptz`);
+      }
     }
     const [p] = await tx.execute(untouched
       ? sql`
