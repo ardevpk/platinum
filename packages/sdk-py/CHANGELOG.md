@@ -17,6 +17,8 @@
   `browsers.save_profile(browser_id, profile_id, format="full")` keep a browser's whole Chromium profile directory as versions
   (the save restarts its Chromium: `chromium_restarted`). `browsers.profiles.upload_archive`, `download_archive`, `versions` and
   `rollback`, sync and async. A profile carries `format` and `archive`.
+- `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
+  `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
 
 ## 0.8.0
 
