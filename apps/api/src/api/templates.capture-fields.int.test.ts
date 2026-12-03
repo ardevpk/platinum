@@ -141,7 +141,7 @@ dbTest('the headful browser template still builds from its image', async () => {
   expect(r.status).toBe(202);
   const { t, hc } = await templateOf(r.body.id);
   // Its capture is whatever its recipe says, under either name from-image reads.
-  const b: { capture?: string; capture_condition?: unknown; captureCondition?: unknown; capture_env?: unknown } = build;
+  const b: Record<string, unknown> = build;
   expect([t.capture, t.capture_condition, t.capture_env]).toEqual([b.capture ?? 'none', b.capture_condition ?? b.captureCondition ?? null, b.capture_env ?? null]);
   expect([t.image, t.entrypoint]).toEqual([build.image, build.entrypoint]);
   expect(hc.op).toBe('template.build_from_image');
