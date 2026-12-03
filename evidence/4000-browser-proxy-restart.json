@@ -65,10 +65,10 @@
       "name": "headless browser template entrypoint length (cap TEMPLATE_CMD_MAX 16384)",
       "unit": "chars",
       "before": 15800,
-      "after": 15966,
+      "after": 15970,
       "n": 1,
       "where": "local",
-      "source": "bun 1.4.2: BROWSER_TEMPLATE_BUILD.entrypoint.length at 9ae94c605 (main) and at this commit; headful 15691 -> 15865."
+      "source": "bun 1.4.2: BROWSER_TEMPLATE_BUILD.entrypoint.length at 9ae94c605 (main) 15800 and at b1e409ebcfc2 15970; headful 15691 -> 15869."
     }
   ],
   "tests": [
@@ -97,6 +97,14 @@
       "without_change": "with gh/main's guest/cdp-proxy.cjs: no session attached within 6 s after a first handshake that was never answered (attached count 0, expected 1)."
     },
     {
+      "id": "apps/api/src/browsers/proxy.test.ts: a refused handshake is made again at the poll's pace, not after the try's limit",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test src/browsers/proxy.test.ts: 20 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with ws.onerror ignored (as on gh/main, where Node 22 fires no close after a failed handshake): the session attached 2941 ms after the refused first handshake (expected under 500)."
+    },
+    {
       "id": "apps/api/src/browsers/proxy.test.ts: the restart that puts the proxy in asks the supervisor for no pause before it kills Chromium",
       "kind": "unit",
       "command": "cd apps/api && bun 1.4.2 test src/browsers/proxy.test.ts",
@@ -115,9 +123,10 @@
     {
       "id": "verify/giga/checks_browsers_restart.py::browsers.restart_on_request",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target dev --check browsers.restart_on_request; unit: python3 -m pytest verify/giga/test_browsers_restart.py (3 pass)",
+      "command": "python3 verify/giga/giga.py run --target dev --check browsers.restart_on_request (skips on a template from before the mark); unit: python3 -m pytest verify/giga/test_browsers_restart.py (3 pass); its guest script run on 8 restored Dev guests of this recipe (validate_check.py, ~/.cache/proxy-create-perf/validate-check.jsonl)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "after main's restart text (RESTART_CHROMIUM_CMD with no mark) the check's read gave 1393-1441 ms from the launch files to the next Chromium, over its 900 ms limit, 4 of 4 fail; after the shipped text 364-414 ms, 4 of 4 pass."
     }
   ],
   "eval": [
@@ -126,6 +135,13 @@
       "commit": "6f1cd7a621abc971aad355d435d32899f78eb420",
       "detail": "Restored managed-proxy guests from a private template built from this commit's recipe (perfproxy-70945867, same BROWSER_TEMPLATE as the commit): 29 restarts, every client through the CDP proxy within 5.6 s, kill to client 1163 ms p50 against 2488 ms on main's template in the same run.",
       "source": "~/.cache/proxy-create-perf/ab3.jsonl and tail-pr.jsonl (scratch harness ab2.mjs / diag2.mjs), Dev, 2026-12-03 21:52-22:00 UTC",
+      "result": "pass"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "b1e409ebcfc2a0d3f3706616e87ec088a868269d",
+      "detail": "browsers.restart_on_request's guest script on restored managed-proxy guests of a private template built from this commit's recipe (perfproxy-bac7c240): after an emulated applyLaunch with the shipped restart, 4 of 4 pass (launch files to the next Chromium 364-414 ms, one restart, mark used up, a crash paused 1242-5220 ms, a client through the CDP proxy in 1739-6716 ms).",
+      "source": "~/.cache/proxy-create-perf/validate_check.py and validate-check.jsonl, Dev, 2026-12-03 UTC (after the 21:52 A/B)",
       "result": "pass"
     }
   ],
@@ -140,7 +156,7 @@
     },
     {
       "what": "the giga check against a live target",
-      "why": "Dev's browser template is main's recipe until this deploys, so the check skips there; its guest script was exercised by the same in-guest steps in the A/B harness."
+      "why": "Dev creates browsers on main's template and main's restart text until this deploys, so the check skips there; its own guest script was run on 8 restored guests of this recipe after an emulated create restart (eval above)."
     }
   ],
   "rollback": "Revert the commit. Both browser templates rebuild on the previous recipe through the existing upgrade path; no data or migration involved.",
