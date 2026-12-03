@@ -23,4 +23,5 @@ END $$;
 --> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS "browser_events_browser_seq_uniq" ON "browser_events" USING btree ("browser_id","seq");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "browser_events_org_time_idx" ON "browser_events" USING btree ("org_id","occurred_at","id");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "browser_events_browser_time_idx" ON "browser_events" USING btree ("browser_id","occurred_at","id");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "browser_events_occurred_idx" ON "browser_events" USING btree ("occurred_at");

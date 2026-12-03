@@ -7176,7 +7176,7 @@
             "schema": {
               "type": "string",
               "format": "date-time",
-              "description": "Only events at or after this time. Never older than 7 days."
+              "description": "Only events at or after this time. Never older than 7 days. This list leaves out the last 5 seconds, so an event stored a moment after a later one still shows before it: read again for newer events."
             }
           }
         ],

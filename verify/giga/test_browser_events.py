@@ -8,9 +8,11 @@ from core import REGISTRY, Fail
 BID, SID = "brw_1", "sbx_1"
 
 
-def fake_ctx(record=True):
-    """A target whose browser routes record an event per step, as the API does; `record=False` records none."""
+def fake_ctx(record=True, settle_reads=0):
+    """A target whose browser routes record an event per step, as the API does; `record=False` records none.
+    The org list leaves out the newest event for its first `settle_reads` reads, as its settle window does."""
     events = []
+    org_reads = [0]
 
     def add(kind, status):
         if record:
@@ -32,7 +34,9 @@ def fake_ctx(record=True):
             return 200, {"rows": list(events), "has_more": False, "next_cursor": None}, 1
         if method == "GET" and path.startswith("/v1/browsers/events"):
             other = {"id": "bev_99", "type": "browser.created", "browser_id": "brw_other"}
-            return 200, {"rows": [other, *events], "has_more": False, "next_cursor": None}, 1
+            org_reads[0] += 1
+            shown = events[:-1] if org_reads[0] <= settle_reads else events
+            return 200, {"rows": [other, *shown], "has_more": False, "next_cursor": None}, 1
         raise AssertionError((method, path))
 
     def created(_ctx, extra=None):
@@ -56,6 +60,21 @@ class BrowserEvents(unittest.TestCase):
         with patch.object(c, "browsers_on"), patch.object(c, "_create_running", side_effect=created):
             c.browsers_events(ctx)
         ctx.metric.assert_any_call("events_recorded", 5)
+
+    def test_reads_the_org_list_again_until_the_newest_event_settles(self):
+        ctx, created = fake_ctx(settle_reads=2)
+        with patch.object(c, "browsers_on"), patch.object(c, "_create_running", side_effect=created), \
+                patch.object(c.time, "sleep") as slept:
+            c.browsers_events(ctx)
+        self.assertEqual(slept.call_count, 2)
+
+    def test_fails_when_the_org_list_never_shows_the_newest_event(self):
+        ctx, created = fake_ctx(settle_reads=10_000)
+        clock = iter(range(0, 10_000, 5))
+        with patch.object(c, "browsers_on"), patch.object(c, "_create_running", side_effect=created), \
+                patch.object(c.time, "sleep"), patch.object(c.time, "monotonic", side_effect=lambda: next(clock)):
+            with self.assertRaises(Fail):
+                c.browsers_events(ctx)
 
     def test_fails_when_no_event_is_recorded(self):
         ctx, created = fake_ctx(record=False)

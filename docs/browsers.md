@@ -288,7 +288,7 @@ A browser records an event each time the browsers API changes its state. Read th
 |---|---|---|
 | `browser.created` | The create has made the browser's sandbox. | `starting` |
 | `browser.ready` | Chromium answers, and the create returns. | `running` |
-| `browser.failed` | The create failed. `reason` says why. | `failed` |
+| `browser.failed` | The create failed, or stopped before Chromium answered and is still not ready after 5 minutes. `reason` says why. | `failed` |
 | `browser.paused` | `pause` returned. | `paused`, or `pausing` while the stop finishes |
 | `browser.resumed` | `resume` returned, and Chromium answers again. | `running` |
 | `browser.deleted` | `delete` deleted the browser. A repeated `delete` adds no event. | `deleted` |
@@ -335,6 +335,8 @@ curl "$PT_API_URL/v1/browsers/events?since=2026-12-01T00:00:00Z&limit=100" -H "A
 ```
 
 The list holds the last 7 days, oldest first. A page holds 1 to 200 events, default 50. Pass `next_cursor` back as `cursor` for the next page. `next_cursor` is `null` on the last page. `since` starts the list at that time.
+
+The list of every browser's events leaves out the last 5 seconds. An event can be stored a moment after a later one, and the delay lets it show first. To follow the list, read again with `since` set to the last `occurred_at` you saw, and dedupe on `id`. One browser's list shows each event at once.
 
 An idle pause, a resume on connect, and a Chromium restart send no browser event. The browser's sandbox sends `sandbox.state_updated` for the first two.
 

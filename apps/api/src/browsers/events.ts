@@ -17,6 +17,14 @@
 //
 // Never throws and never fails the operation it describes: the row is written after the state
 // change committed, and a failed write is logged and dropped.
+//
+// The org-wide list holds back its newest EVENTS_SETTLE_MS. occurred_at is stamped when the
+// INSERT runs, but the row becomes visible when it commits, so a row stamped earlier can commit
+// after one stamped later. A reader that tails the list from the last row it saw (since or a
+// cursor) would step past the late one for good. An insert commits within moments of its stamp,
+// so once a row is older than the window every row stamped before it has committed too, and the
+// list never shows a later row before an earlier one. A browser's own list shows rows at once:
+// seq orders them, and a gap says one is missing.
 
 import { and, asc, eq, gte, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -95,6 +103,8 @@ export async function recordBrowserEvent(
 
 export const EVENTS_LIMIT_DEFAULT = 50;
 export const EVENTS_LIMIT_MAX = 200;
+/** How far behind now the org-wide list stops (see the head of this file). */
+export const EVENTS_SETTLE_MS = 5000;
 
 /** An opaque position: the last event a page returned, as (occurred_at, id). */
 export type EventCursor = { at: Date; id: string };
@@ -112,7 +122,8 @@ export function decodeCursor(s: string): EventCursor | null {
 /**
  * One page of the caller's browser events, oldest first: the org's, or one browser's when
  * `browserId` is given (the route checks that the browser is the caller's first). Never older
- * than the retention, nor than `since`; after `cursor` when given.
+ * than the retention, nor than `since`; after `cursor` when given. The org's list stops
+ * EVENTS_SETTLE_MS before the database's now, so it never shows a row before an earlier one.
  */
 export async function listBrowserEvents(auth: AuthCtx, opts: {
   browserId?: string; since?: Date | null; cursor?: EventCursor | null; limit: number;
@@ -124,6 +135,8 @@ export async function listBrowserEvents(auth: AuthCtx, opts: {
     orgScope(auth, browserEvents),
     opts.browserId ? eq(browserEvents.browserId, opts.browserId) : undefined,
     gte(browserEvents.occurredAt, from),
+    // The database's clock, which stamped the rows.
+    opts.browserId ? undefined : sql`${browserEvents.occurredAt} < now() - make_interval(secs => ${EVENTS_SETTLE_MS / 1000})`,
     opts.cursor
       ? sql`(${browserEvents.occurredAt}, ${browserEvents.id}) > (${opts.cursor.at.toISOString()}::timestamptz, ${opts.cursor.id})`
       : undefined,
@@ -149,7 +162,9 @@ export async function browserVisible(auth: AuthCtx, id: string): Promise<boolean
 // ── retention ───────────────────────────────────────────────────────────────
 
 const PRUNE_EVERY_MS = 60 * 60_000;
-const PRUNE_BATCH = 5000;
+export const PRUNE_BATCH = 5000;
+/** How long one prune keeps taking batches; the next hour's prune takes the rest. */
+const PRUNE_BUDGET_MS = 20_000;
 let lastPrune = 0;
 
 /** At most once an hour per process, from whichever read or write comes first; never awaited. */
@@ -160,21 +175,28 @@ function maybePrune(now = Date.now()): void {
 }
 
 /**
- * Delete events past the retention, in batches of PRUNE_BATCH. A browser's newest event stays
- * while the browser is not deleted: the next seq is its seq plus one. Event rows only; the
- * browsers rows are read, never written. Returns how many rows went.
+ * Delete events past the retention, in batches of PRUNE_BATCH, until a batch comes back short
+ * or PRUNE_BUDGET_MS is spent: one batch an hour would fall behind for good once more than
+ * PRUNE_BATCH rows an hour age out. A browser's newest event stays while the browser is not
+ * deleted: the next seq is its seq plus one. Event rows only; the browsers rows are read, never
+ * written. Returns how many rows went.
  */
 export async function pruneBrowserEvents(retentionDays = BROWSER_EVENTS_RETENTION_DAYS): Promise<number> {
-  const rows = await db.execute(sql`
-    DELETE FROM browser_events WHERE id IN (
-      SELECT e.id FROM browser_events e
-       WHERE e.occurred_at < now() - make_interval(days => ${retentionDays})
-         AND (EXISTS (SELECT 1 FROM browser_events n WHERE n.browser_id = e.browser_id AND n.seq > e.seq)
-              OR EXISTS (SELECT 1 FROM browsers b WHERE b.id = e.browser_id AND b.deleted_at IS NOT NULL))
-       LIMIT ${PRUNE_BATCH})
-    RETURNING id
-  `) as unknown as unknown[];
-  return rows.length;
+  const end = Date.now() + PRUNE_BUDGET_MS;
+  let total = 0;
+  for (;;) {
+    const rows = await db.execute(sql`
+      DELETE FROM browser_events WHERE id IN (
+        SELECT e.id FROM browser_events e
+         WHERE e.occurred_at < now() - make_interval(days => ${retentionDays})
+           AND (EXISTS (SELECT 1 FROM browser_events n WHERE n.browser_id = e.browser_id AND n.seq > e.seq)
+                OR EXISTS (SELECT 1 FROM browsers b WHERE b.id = e.browser_id AND b.deleted_at IS NOT NULL))
+         LIMIT ${PRUNE_BATCH})
+      RETURNING id
+    `) as unknown as unknown[];
+    total += rows.length;
+    if (rows.length < PRUNE_BATCH || Date.now() >= end) return total;
+  }
 }
 
 export function __resetBrowserEventsPruneForTests(at = 0): void { lastPrune = at; }

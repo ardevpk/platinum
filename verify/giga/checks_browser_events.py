@@ -4,9 +4,12 @@ The check creates a browser, pauses, resumes and deletes it, then reads its even
 (GET /v1/browsers/{id}/events) and the org's (GET /v1/browsers/events?since=). It asserts one
 event per step, in order, numbered 1 to 5 by seq, each naming the browser and its sandbox, with
 the status the step left it in, and that the org list returns the same events in the same order.
+The org list leaves out its newest 5 seconds (browsers/events.ts EVENTS_SETTLE_MS), so the check
+reads it again until the last event shows, for up to ORG_LIST_WAIT_S.
 Webhook delivery of the same objects is proven against Postgres by
 apps/api/src/api/browsers.events.int.test.ts: a lane target has no public receiver to sign for.
 """
+import time
 import urllib.parse
 
 from checks_browsers import _create_running, browsers_on, failure_metric
@@ -19,6 +22,10 @@ WANT = [
     ("browser.resumed", "running"),
     ("browser.deleted", "deleted"),
 ]
+
+
+# The org list's settle window is 5 s; this leaves room for a slow target.
+ORG_LIST_WAIT_S = 20
 
 
 def _page(ctx, path):
@@ -58,14 +65,19 @@ def browsers_events(ctx):
                     raise Fail(f"an event names the wrong browser or sandbox: {str(e)[:200]}")
 
             since = urllib.parse.quote(rows[0]["occurred_at"])
-            org, cursor = [], None
-            for _ in range(50):
-                q = f"/v1/browsers/events?limit=200&since={since}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else "")
-                page = _page(ctx, q)
-                org += [e for e in page["rows"] if e.get("browser_id") == bid]
-                cursor = page.get("next_cursor")
-                if not cursor:
+            deadline = time.monotonic() + ORG_LIST_WAIT_S
+            while True:
+                org, cursor = [], None
+                for _ in range(50):
+                    q = f"/v1/browsers/events?limit=200&since={since}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else "")
+                    page = _page(ctx, q)
+                    org += [e for e in page["rows"] if e.get("browser_id") == bid]
+                    cursor = page.get("next_cursor")
+                    if not cursor:
+                        break
+                if len(org) >= len(rows) or time.monotonic() > deadline:
                     break
+                time.sleep(1)
             if [e.get("id") for e in org] != [e["id"] for e in rows]:
                 raise Fail(f"the org list has {len(org)} of this browser's {len(rows)} events, or another order")
         finally:

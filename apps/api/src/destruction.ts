@@ -175,7 +175,13 @@ export const DESTROY_SITES = {
   // ── SAFE: the user asked ──────────────────────────────────────────────────
   'user-delete-sandbox': {
     file: 'api/sandboxes.ts', sites: 2, safety: 'user-requested',
-    why: 'DELETE /v1/sandboxes/:id — the owner asking to destroy their own box is the one case that needs no proof.',
+    why: 'DELETE /v1/sandboxes/:id — the owner asking to destroy their own box is the one case that needs no proof. '
+       + 'browsers/service.ts deleteSandboxes calls it in-process for a browser\'s own sandbox: on the owner\'s '
+       + 'DELETE /v1/browsers/:id, when the owner\'s create fails, and, with nobody asking, from the region leader\'s '
+       + 'stale-start sweep (failStaleStarts). That last caller is NOT user-requested. Its proof is the browser row: '
+       + 'no ready_at, failed_at or deleted_at, and older than STARTING_STALE_MS, so the create was interrupted and '
+       + 'never handed the browser out (a create returns its CDP URL only after ready_at is set). The sandbox is the '
+       + 'one the row records, else the one tagged with its browser_id, which only the browsers service sets.',
   },
   'user-delete-schedule': {
     file: 'sandboxSchedules.ts', sites: 1, safety: 'user-requested',

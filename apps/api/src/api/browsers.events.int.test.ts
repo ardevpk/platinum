@@ -24,6 +24,11 @@ let bootState = 'running';
 // The sandbox create refuses before any sandbox exists (quota, credits): the browser row goes.
 let refuseCreate = false;
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
+// Runs once, at the next CDP probe: what changes while Chromium is first asked, after the
+// sandbox runs and before the create sets ready_at.
+let onProbe: ((sandboxId: string) => Promise<void>) | null = null;
+// What POST /:id/expose answers (409: the sandbox is not running).
+let exposeStatus = 200;
 let templateId = '';
 
 mock.module('../compat/core/dispatch', () => ({
@@ -38,7 +43,11 @@ mock.module('../compat/core/dispatch', () => ({
                WHERE id = ${id}`;
       return { status: 201, body: { id, state: bootState, via: 'cold-boot', ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
-    if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
+    if (method === 'POST' && path.endsWith('/expose')) {
+      return exposeStatus >= 400
+        ? { status: exposeStatus, body: { error: 'sandbox is not running', code: 'sandbox_not_running' } }
+        : { status: 200, body: {} };
+    }
     if (method === 'POST' && path.endsWith('/pause')) {
       const sid = path.split('/')[1];
       await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sid}`;
@@ -60,7 +69,10 @@ const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   // Every exec here is the CDP probe (no proxy, profile or signing in these creates): Chromium answers.
-  execInvm: async () => ({ ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }),
+  execInvm: async (sandboxId: string) => {
+    if (onProbe) { const f = onProbe; onProbe = null; await f(sandboxId); }
+    return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
+  },
   writeFile: async () => {},
 }));
 mock.module('../api/templates', () => {
@@ -71,6 +83,7 @@ mock.module('../api/templates', () => {
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { K, loadConfig, setConfig } = await import('../config');
 const events = await import('../browsers/events');
+const service = await import('../browsers/service');
 const emitter = await import('../webhookEmitter');
 const { encrypt } = await import('../secrets');
 
@@ -87,6 +100,9 @@ const call = async (orgId: string, method: string, path: string, body?: unknown)
   });
   return { status: res.status, body: await res.json() as any };
 };
+// The org-wide list holds back its newest events (events.ts EVENTS_SETTLE_MS). Moving an org's
+// events a minute back is the window passing, for the tests that read that list at once.
+const settle = (orgId: string) => pg`UPDATE browser_events SET occurred_at = occurred_at - interval '1 minute' WHERE org_id = ${orgId}`;
 const eventsOf = async (orgId: string, browserId: string) => {
   const r = await call(orgId, 'GET', `/v1/browsers/${browserId}/events?limit=200`);
   expect(r.status).toBe(200);
@@ -122,6 +138,7 @@ async function hitsFor(n: number, pred: (h: Hit) => boolean, ms = 10_000): Promi
 let orgA = '';
 let orgB = '';
 let orgW = '';
+let orgC = '';
 const hookBrowser = `wh_brwev_${process.pid}_${Date.now().toString(36)}`;
 const hookSandbox = `${hookBrowser}_sbx`;
 beforeAll(async () => {
@@ -129,6 +146,7 @@ beforeAll(async () => {
   orgA = await makeOrg(pg);
   orgB = await makeOrg(pg);
   orgW = await makeOrg(pg);
+  orgC = await makeOrg(pg);
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
   await setConfig(K.BROWSERS_ENABLED, true, 'browsers.events.int.test');
@@ -145,7 +163,7 @@ afterAll(async () => {
   if (!DB_READY) return;
   await setConfig(K.BROWSERS_ENABLED, false, 'browsers.events.int.test');
   await pg`DELETE FROM webhooks WHERE id IN (${hookBrowser}, ${hookSandbox})`;
-  for (const org of [orgA, orgB, orgW]) {
+  for (const org of [orgA, orgB, orgW, orgC]) {
     await pg`DELETE FROM browsers WHERE org_id = ${org}`;   // its browser_events go with it (FK cascade)
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
     await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
@@ -261,9 +279,10 @@ dbTest('the org list pages by cursor without repeats, even across equal timestam
     ids.push(b.body.id);
   }
   await call(orgB, 'POST', `/v1/browsers/${ids[0]}/pause`);
+  await settle(orgB);
   // Three events share one millisecond: the id breaks the tie, so a page boundary between them
   // neither repeats nor drops one.
-  await pg`UPDATE browser_events SET occurred_at = date_trunc('milliseconds', now())
+  await pg`UPDATE browser_events SET occurred_at = date_trunc('milliseconds', now()) - interval '1 minute'
             WHERE org_id = ${orgB} AND browser_id = ${ids[1]} OR (org_id = ${orgB} AND browser_id = ${ids[2]} AND seq = 1)`;
   const all = (await call(orgB, 'GET', '/v1/browsers/events?limit=200')).body;
   expect(all.rows).toHaveLength(7);
@@ -328,6 +347,8 @@ dbTest('the prune drops events past the retention but keeps a live browser\'s ne
 dbTest('another org reads none of a browser\'s events, by id or in its own list', async () => {
   bootState = 'running';
   const mine = (await call(orgA, 'POST', '/v1/browsers', { name: 'events-scoped' })).body.id;
+  await settle(orgA);
+  await settle(orgB);
   const r = await call(orgB, 'GET', `/v1/browsers/${mine}/events`);
   expect(r.status).toBe(404);
   expect(r.body.code).toBe('not_found');
@@ -351,4 +372,139 @@ dbTest('two writers racing on one browser both land, with seq 1 and 2', async ()
   ]);
   expect([a!.seq, b!.seq].sort()).toEqual([1, 2]);
   await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+}, 30_000);
+
+// ── review fixes ────────────────────────────────────────────────────────────
+
+dbTest('a create that cannot hand the browser out after ready records browser.failed after browser.ready, and cleans up', async () => {
+  bootState = 'running';
+  // The sandbox stops between the CDP probe and the final read: the view says pausing.
+  onProbe = async (sid) => { await pg`UPDATE sandboxes SET state = 'stopping' WHERE id = ${sid}`; };
+  const stopped = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-stopped' });
+  expect(stopped.status).toBe(502);
+  // The CDP port's exposure is revoked and cannot be put back: minting the CDP URL throws.
+  onProbe = async (sid) => { await pg`UPDATE sandboxes SET exposed_ports = '[]'::jsonb WHERE id = ${sid}`; exposeStatus = 409; };
+  let unexposed;
+  try { unexposed = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-unexposed' }); }
+  finally { exposeStatus = 200; onProbe = null; }
+  expect(unexposed.status).toBe(409);
+  expect(unexposed.body.code).toBe('browser_not_running');
+
+  for (const name of ['events-after-ready-stopped', 'events-after-ready-unexposed']) {
+    const [row] = await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = ${name}`;
+    const got = await eventsOf(orgA, row.id);
+    expect(got.map((e) => [e.seq, e.type, e.status])).toEqual([
+      [1, 'browser.created', 'starting'], [2, 'browser.ready', 'running'], [3, 'browser.failed', 'failed'],
+    ]);
+    expect(row.failed_at).not.toBeNull();
+    expect(got[2].reason).toBe(row.last_error);
+    // The sandbox nobody was handed is gone.
+    const [sbx] = await pg`SELECT state, deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+    expect(sbx.state).toBe('deleted');
+    expect((await call(orgA, 'GET', `/v1/browsers/${row.id}`)).body.status).toBe('failed');
+  }
+}, 30_000);
+
+dbTest('the sweep marks an interrupted create failed with exactly one browser.failed, cleans its sandbox, and a second sweep records nothing', async () => {
+  const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  const brw = (tag: string) => `brw_${tag}_${process.pid}_${Date.now().toString(36)}`;
+  const insert = (id: string, createdMinutesAgo: number, extra: { sandboxId?: string; ready?: boolean } = {}) => pg`
+    INSERT INTO browsers (id, org_id, sandbox_id, name, created_at, updated_at, ready_at)
+    VALUES (${id}, ${orgC}, ${extra.sandboxId ?? null}, ${id}, ${at(createdMinutesAgo)}, ${at(createdMinutesAgo)},
+            ${extra.ready ? at(createdMinutesAgo - 1) : null})`;
+  // Its control plane stopped after browser.created: the sandbox is recorded and running.
+  const recorded = brw('stale_rec');
+  const recordedSbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
+  await insert(recorded, 6, { sandboxId: recordedSbx });
+  expect((await events.recordBrowserEvent(recorded, 'browser.created', 'starting'))?.seq).toBe(1);
+  // Its control plane stopped before the sandbox id was recorded: only the tag names it.
+  const tagged = brw('stale_tag');
+  const taggedSbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ browser_id: tagged })} WHERE id = ${taggedSbx}`;
+  await insert(tagged, 6);
+  // Left alone: one still inside the create's time, one that became ready.
+  const fresh = brw('fresh');
+  await insert(fresh, 1);
+  const ready = brw('ready');
+  const readySbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
+  await insert(ready, 10, { sandboxId: readySbx, ready: true });
+
+  const marked = await service.failStaleStarts();
+  expect(marked).toContain(recorded);
+  expect(marked).toContain(tagged);
+  expect(marked).not.toContain(fresh);
+  expect(marked).not.toContain(ready);
+
+  const rows = await pg`SELECT id, failed_at, last_error FROM browsers WHERE id IN (${recorded}, ${tagged})`;
+  for (const r of rows) {
+    expect(r.failed_at).not.toBeNull();
+    expect(r.last_error).toBe('browser creation was interrupted before Chromium was ready');
+  }
+  const recEvents = await eventsOf(orgC, recorded);
+  expect(recEvents.map((e) => [e.seq, e.type, e.status])).toEqual([[1, 'browser.created', 'starting'], [2, 'browser.failed', 'failed']]);
+  expect(recEvents[1].reason).toBe('browser creation was interrupted before Chromium was ready');
+  expect((await eventsOf(orgC, tagged)).map((e) => [e.seq, e.type])).toEqual([[1, 'browser.failed']]);
+  // The read says what the event said.
+  const view = (await call(orgC, 'GET', `/v1/browsers/${recorded}`)).body;
+  expect([view.status, view.last_error]).toEqual(['failed', recEvents[1].reason]);
+  // Both sandboxes the interrupted creates made are gone; the ready browser's is not.
+  const sbx = await pg`SELECT id, state FROM sandboxes WHERE id IN (${recordedSbx}, ${taggedSbx}, ${readySbx}) ORDER BY id`;
+  expect(Object.fromEntries(sbx.map((r: any) => [r.id, r.state]))).toEqual({
+    [recordedSbx]: 'deleted', [taggedSbx]: 'deleted', [readySbx]: 'running',
+  });
+  expect(await eventsOf(orgC, fresh)).toEqual([]);
+  expect(await eventsOf(orgC, ready)).toEqual([]);
+
+  // Again: nothing new is marked, and no second browser.failed.
+  const [{ n: before }] = await pg`SELECT count(*)::int AS n FROM browser_events WHERE org_id = ${orgC}`;
+  const again = await service.failStaleStarts();
+  expect(again).not.toContain(recorded);
+  expect(again).not.toContain(tagged);
+  const [{ n: after }] = await pg`SELECT count(*)::int AS n FROM browser_events WHERE org_id = ${orgC}`;
+  expect(after).toBe(before);
+  expect((await eventsOf(orgC, recorded)).filter((e) => e.type === 'browser.failed')).toHaveLength(1);
+}, 30_000);
+
+dbTest('the prune drains more than one batch in one run', async () => {
+  const id = `brw_purge_${process.pid}_${Date.now().toString(36)}`;
+  await pg`INSERT INTO browsers (id, org_id, name, deleted_at) VALUES (${id}, ${orgC}, ${id}, now())`;
+  const n = events.PRUNE_BATCH * 2 + 1234;
+  await pg`INSERT INTO browser_events (id, org_id, browser_id, seq, type, status, occurred_at)
+           SELECT ${id} || '_' || g, ${orgC}, ${id}, g, 'browser.paused', 'paused', now() - interval '8 days'
+             FROM generate_series(1, ${n}::int) g`;
+  const gone = await events.pruneBrowserEvents();
+  expect(gone).toBeGreaterThanOrEqual(n);
+  const [{ left }] = await pg`SELECT count(*)::int AS left FROM browser_events WHERE browser_id = ${id}`;
+  expect(left).toBe(0);
+}, 60_000);
+
+dbTest('a reader tailing the org list does not skip an event stamped earlier that commits later', async () => {
+  const id = `brw_tail_${process.pid}_${Date.now().toString(36)}`;
+  await pg`INSERT INTO browsers (id, org_id, name) VALUES (${id}, ${orgC}, ${id})`;
+  await pg`DELETE FROM browser_events WHERE org_id = ${orgC}`;
+  const ev = (seq: number, at: string) => pg`
+    INSERT INTO browser_events (id, org_id, browser_id, seq, type, status, occurred_at)
+    VALUES (${`${id}_${seq}`}, ${orgC}, ${id}, ${seq}, 'browser.paused', 'paused', ${at}::timestamptz)
+    RETURNING id, occurred_at`;
+  // A tailing reader, as docs/browsers.md describes it: from the last time it saw, deduped on id.
+  const seen: string[] = [];
+  let since: string | null = null;
+  const poll = async () => {
+    const r = await call(orgC, 'GET', `/v1/browsers/events?limit=200${since ? `&since=${encodeURIComponent(since)}` : ''}`);
+    expect(r.status).toBe(200);
+    for (const e of r.body.rows) if (!seen.includes(e.id)) { seen.push(e.id); since = e.occurred_at; }
+  };
+
+  // B, stamped 3 s ago, commits first.
+  const [{ occurred_at: bAt }] = await pg`SELECT date_trunc('milliseconds', now() - interval '3 seconds') AS occurred_at`;
+  const [b] = await ev(2, new Date(bAt).toISOString());
+  // A browser's own list shows it at once, as before.
+  expect((await eventsOf(orgC, id)).map((e) => e.id)).toEqual([b.id]);
+  await poll();
+  // A, stamped 100 ms before B, commits after the reader looked.
+  const [a] = await ev(1, new Date(new Date(bAt).getTime() - 100).toISOString());
+  // Both are now older than the window.
+  await Bun.sleep(events.EVENTS_SETTLE_MS - 3000 + 1000);
+  await poll();
+  expect(seen).toEqual([a.id, b.id]);
 }, 30_000);

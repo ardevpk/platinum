@@ -2386,11 +2386,11 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('until_ms', 'integer', false, { description: 'Window end, epoch ms (default now).' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Resources listed (default 200). Totals always cover the whole window.' }),
   ],
-  // api/browserEvents.ts: the same three on both.
+  // api/browserEvents.ts: the same three on both. The org's list stops 5 s before now (events.ts EVENTS_SETTLE_MS).
   'GET /v1/browsers/events': [
     q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }),
     q('cursor', 'string', false, { description: 'next_cursor from the previous page.' }),
-    q('since', 'string', false, { format: 'date-time', description: 'Only events at or after this time. Never older than 7 days.' }),
+    q('since', 'string', false, { format: 'date-time', description: 'Only events at or after this time. Never older than 7 days. This list leaves out the last 5 seconds, so an event stored a moment after a later one still shows before it: read again for newer events.' }),
   ],
   'GET /v1/browsers/{id}/events': [
     q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }),

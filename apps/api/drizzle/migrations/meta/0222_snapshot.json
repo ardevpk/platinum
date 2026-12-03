@@ -4303,6 +4303,33 @@
           "method": "btree",
           "with": {}
         },
+        "browser_events_browser_time_idx": {
+          "name": "browser_events_browser_time_idx",
+          "columns": [
+            {
+              "expression": "browser_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "occurred_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "browser_events_occurred_idx": {
           "name": "browser_events_occurred_idx",
           "columns": [
