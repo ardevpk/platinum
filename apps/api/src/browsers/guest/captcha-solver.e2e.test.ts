@@ -46,6 +46,12 @@ const site = Bun.serve({
     const overlay = (show: boolean) => `<iframe id="v" src="http://localhost:${u.port}/victim" style="position:absolute;left:0;top:0;width:460px;height:200px;border:0;z-index:9;display:${show ? 'block' : 'none'}"></iframe>`;
     if (u.pathname === '/overlay') return html(`<body style="margin:40px">${widget}${overlay(true)}</body>`);
     if (u.pathname === '/overlay-late') return html(`<body style="margin:40px">${widget}${overlay(false)}<script>addEventListener('mousemove', () => { document.getElementById('v').style.display = 'block'; }, { once: true });</script></body>`);
+    // The widget made click-through (pointer-events: none) over another site's frame: a real click lands on the frame under it.
+    if (u.pathname === '/click-through') return html(`<body style="margin:40px"><div style="position:relative"><div style="position:relative;z-index:2;pointer-events:none">${widget}</div><iframe src="http://localhost:${u.port}/victim" style="position:absolute;left:0;top:0;width:420px;height:120px;border:0;z-index:1"></iframe></div></body>`);
+    // Another site's frame over the checkbox in stripes: [x+0.25, x+1) is the frame, [x, x+0.25) the widget, for every
+    // whole x across the checkbox. A hit test of a rounded point finds the widget, while a press at the unrounded point
+    // lands on the frame three times in four.
+    if (u.pathname === '/stripes') return html(`<body style="margin:40px">${widget}${Array.from({ length: 70 }, (_, i) => `<iframe src="http://localhost:${u.port}/victim" style="position:absolute;left:${40 + i + 0.25}px;top:0;width:0.75px;height:200px;border:0;z-index:9"></iframe>`).join('')}</body>`);
     if (u.pathname === '/typing') return html(`<body style="margin:40px">${widget}<input id="t" style="margin-top:20px;width:400px"></body>`);
     return html(`<body style="margin:40px">${widget}</body>`);
   },
@@ -129,3 +135,15 @@ test.skipIf(!run)('a client typing into the page keeps every key: the click wait
   expect(value).toBe(typed);
   expect(tok).toBeGreaterThan(0);
 }, 90_000);
+
+test.skipIf(!run)('a widget made click-through over another site\'s frame gets no press: the hit test passes through pointer-events: none as a click does', async () => {
+  victimClicks = 0;
+  expect(await tokenAfter(true, 25_000, '/click-through')).toBe(0);
+  expect(victimClicks).toBe(0);
+}, 60_000);
+
+test.skipIf(!run)('another site\'s frame in sub-pixel stripes over the checkbox: the press goes to the very pixel tested, the widget, never a stripe', async () => {
+  victimClicks = 0;
+  expect(await tokenAfter(true, 45_000, '/stripes')).toBeGreaterThan(0);
+  expect(victimClicks).toBe(0);
+}, 80_000);

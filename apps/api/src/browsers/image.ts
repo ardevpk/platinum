@@ -164,17 +164,17 @@ export const CAPTCHA_SOLVER_JS = guestFile('captcha-solver.cjs');
 export const CAPTCHA_SOLVER_LOADED = 'the CAPTCHA solver is loaded';
 /**
  * Puts the solver the create wrote beside its file (`${CAPTCHA_SOLVER_FILE}.new`) in place, root's,
- * then proves the CDP proxy runs it: the proxy is asked to load it now (SIGUSR2, again each second,
- * in case the first reached a proxy still starting) and the guest log must say it loaded, and that
- * the proxy's own CDP session (the one the solver clicks through) is attached. Exit 3: not moved;
- * 4: not proven within `waitS` seconds. The launch directory exists by then: the supervisor makes
- * it before it starts the proxy, and the create runs this once the proxy listens or Chromium answers.
+ * then proves the CDP proxy runs it: the proxy looks for the file each second (guest/cdp-proxy.cjs),
+ * and the guest log must say it loaded it, and that the proxy's own CDP session (the one the
+ * solver clicks through) is attached. No signal: one that reached a proxy still starting would
+ * end it. Exit 3: not moved; 4: not proven within `waitS` seconds. The launch directory exists by
+ * then: the supervisor makes it before it starts the proxy, and the create runs this once the
+ * proxy listens or Chromium answers.
  */
 export function captchaSolverInstallCmd(waitS: number): string[] {
   const tmp = `${CAPTCHA_SOLVER_FILE}.new`;
   return ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CAPTCHA_SOLVER_FILE} || exit 3
 i=0; until grep -aq '${CAPTCHA_SOLVER_LOADED}' ${APP_LOG} && grep -aq 'injector attached' ${APP_LOG}; do
-  [ $((i % 10)) -eq 0 ] && pkill -USR2 -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'
   i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
 done`];
 }

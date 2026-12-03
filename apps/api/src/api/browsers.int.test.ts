@@ -297,7 +297,7 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   bootState = 'failed-start';
   calls.length = 0;
   const r = await call(orgA, 'POST', '/v1/browsers', {});
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('browser_init_failed');
 
   const created = calls.find((c) => c.method === 'POST' && c.path === '/')!;
@@ -895,7 +895,7 @@ dbTest('solve_captchas: the create writes the solver into the guest, root\'s, an
   const proved = guestCalls.slice(guestCalls.indexOf(write)).find((g) => g.op === 'solver-prove')!;
   expect(proved.argv![2]).toContain(`chown root:root ${CAPTCHA_SOLVER_FILE}.new`);
   expect(proved.argv![2]).toContain(`mv -f ${CAPTCHA_SOLVER_FILE}.new ${CAPTCHA_SOLVER_FILE}`);
-  expect(proved.argv![2]).toContain('pkill -USR2');
+  expect(proved.argv![2]).not.toContain('kill');
   // Two guest calls on the create's path: no wait for the launch directory, which the supervisor made before the proxy.
   expect(guestCalls.filter((g) => g.sandboxId === made.body.sandbox_id && (g.op === 'write' || g.op === 'solver-prove' || (g.op === 'sh' && g.argv![2].includes('until [ -d'))))
     .map((g) => g.op)).toEqual(['write', 'solver-prove']);
@@ -905,7 +905,7 @@ dbTest('solve_captchas: the create writes the solver into the guest, root\'s, an
   calls.length = 0;
   try {
     const failed = await call(orgA, 'POST', '/v1/browsers', { solve_captchas: true });
-    expect(failed.status).toBe(502);
+    expect(failed.status).toBe(500);
     expect(failed.body.code).toBe('browser_init_failed');
     expect(failed.body.error ?? failed.body.message).toContain('CAPTCHA solver');
     const sid = lastSandbox;

@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_LOADED, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, captchaSolverInstallCmd, guestFiles } from '../image';
 
-const { watch, path, readWidget } = require('./captcha-solver.cjs');
+const { watch, path, readWidget, browserState } = require('./captcha-solver.cjs');
 
 const CHALLENGE = 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/light/fbE/new/normal/auto/';
 const FRAME_BOX = { x: 40, y: 250, w: 300, h: 65 };
@@ -28,15 +28,21 @@ const widgetDoc = (state: 'checkbox' | 'verifying' | 'success') => ({
     ] }] }] }] }],
 });
 
+type Sent = { method: string; params: any; session?: string; t: number };
 /** A page with one frame. `state(clicks, t)` is what the widget shows; `url(t)` the frame's URL; `hit(sent)` the node
- *  under the pointer (5 is the widget's frame); `typing(t)` whether a field of the page took a key in the last 2 s. */
+ *  under the pointer (5 is the widget's frame); `typing(t)` whether a key reached the page while the solver watched.
+ *  `browser` and `clock` are shared by several fakes to stand for several widgets, tabs or popups of one browser; `log`
+ *  collects every fake's CDP calls in order. */
 function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying' | 'success'; url?: (t: number) => string; pageIsFrame?: boolean;
-  hit?: (sent: { method: string; params: any }[]) => number; typing?: (t: number) => boolean; page?: string }) {
-  let t = 0, clicks = 0;
+  hit?: (sent: Sent[]) => number; typing?: (t: number) => boolean; page?: string; browser?: any; clock?: { t: number }; log?: Sent[] }) {
+  const clock = o.clock ?? { t: 0 };
+  let clicks = 0;
   const page = o.page ?? `PS${++pages}`;
-  const sent: { method: string; params: any; session?: string; t: number }[] = [];
+  const sent: Sent[] = [];
   const send = async (method: string, params: any = {}, session?: string): Promise<any> => {
+    const t = clock.t;
     sent.push({ method, params, session, t });
+    o.log?.push({ method, params, session, t });
     switch (method) {
       case 'Page.getFrameTree': return { frameTree: { frame: { id: 'P', ...(o.pageIsFrame ? { parentId: 'X' } : {}) } } };
       case 'Target.getTargetInfo': return { targetInfo: { targetId: 'F', type: 'iframe', url: (o.url ?? (() => CHALLENGE))(t) } };
@@ -48,14 +54,14 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
       case 'Page.createIsolatedWorld': return { executionContextId: 9 };
       case 'Runtime.evaluate':
         if (params.expression === 'document.activeElement') return { result: { type: 'object', subtype: 'node', objectId: 'focused-input' } };
-        if (params.expression.includes('activeElement')) return { result: { type: 'boolean', value: (o.typing ?? (() => false))(t) } };
+        if (params.expression === 'window.__ptKey === true') return { result: { type: 'boolean', value: (o.typing ?? (() => false))(t) } };
         return { result: { type: 'undefined' } };
       case 'Input.dispatchMouseEvent': if (params.type === 'mouseReleased') clicks++; return {};
       default: return {};
     }
   };
   const run = () => watch({ send, page, frame: 'FS', target: { targetId: 'F', type: 'iframe', url: '', parentFrameId: 'P' },
-    sleep: async (ms: number) => { t += ms; }, now: () => t });
+    sleep: async (ms: number) => { clock.t += ms; }, now: () => clock.t, browser: o.browser ?? browserState() });
   return { run, sent, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent'), presses: () => sent.filter((s) => s.params?.type === 'mousePressed') };
 }
 
@@ -75,6 +81,17 @@ test('an interactive widget: after the wait for a pass without a click, one clic
     expect(e.params.y).toBeGreaterThan(cy); expect(e.params.y).toBeLessThan(cy + CHECKBOX.h);
   }
   expect(press.params).toMatchObject({ button: 'left', buttons: 1, clickCount: 1 });
+  // One whole pixel for the hit test, the press and the release; hit-tested as a real click is (pointer-events: none passed
+  // through), twice a frame apart before the press and once before the release.
+  expect(Number.isInteger(press.params.x) && Number.isInteger(press.params.y)).toBe(true);
+  expect(release.params).toMatchObject({ x: press.params.x, y: press.params.y });
+  const hits = f.sent.filter((s) => s.method === 'DOM.getNodeForLocation');
+  expect(hits.map((h) => h.params)).toEqual(Array(3).fill({ x: press.params.x, y: press.params.y, includeUserAgentShadowDOM: true, ignorePointerEventsNone: false }));
+  const pressAt = f.sent.indexOf(press), releaseAt = f.sent.indexOf(release);
+  expect(hits.filter((h) => f.sent.indexOf(h) < pressAt)).toHaveLength(2);
+  expect(hits[1].t - hits[0].t).toBeGreaterThanOrEqual(16);
+  expect(f.sent.indexOf(hits[2])).toBeGreaterThan(pressAt);
+  expect(f.sent.indexOf(hits[2])).toBeLessThan(releaseAt);
   expect(release.params).toMatchObject({ button: 'left', buttons: 0, clickCount: 1 });
   // It came from elsewhere, ended where it presses, pressed after a rest, and held the button.
   expect(Math.hypot(moves[0].params.x - press.params.x, moves[0].params.y - press.params.y)).toBeGreaterThan(50);
@@ -101,19 +118,37 @@ test('covered between the press and the release: the release still goes (the pre
   expect(f.input().filter((e) => e.params.type !== 'mouseMoved').map((e) => e.params.type)).toEqual(['mousePressed', 'mouseReleased']);
 });
 
-test('a page gets at most three clicks a minute, however many widgets it renders', async () => {
-  const page = `PS-farm-${Date.now()}`;
-  let presses = 0;
-  for (let i = 0; i < 3; i++) {
-    const f = fake({ state: () => 'checkbox', page });
-    await f.run();
-    presses += f.presses().length;
-  }
-  // Each widget alone would take three; the page's three are spent by the first, in under a minute of the fake clock.
-  expect(presses).toBe(3);
+/** At most `max` presses in any 60 s of the shared clock. */
+const perMinute = (presses: Sent[]) => Math.max(0, ...presses.map((p) => presses.filter((q) => q.t >= p.t && q.t - p.t < 60_000).length));
+
+test('the browser gets at most three clicks a minute and ten an hour, across every tab and popup', async () => {
+  const browser = browserState(), clock = { t: 0 }, log: Sent[] = [];
+  // Twenty tabs, one after the other, each with a widget that keeps asking.
+  for (let i = 0; i < 20; i++) await fake({ state: () => 'checkbox', browser, clock, log }).run();
+  const presses = log.filter((s) => s.params?.type === 'mousePressed');
+  expect(perMinute(presses)).toBeLessThanOrEqual(3);
+  const hour = presses.filter((p) => p.t < 3_600_000);
+  expect(hour.length).toBeLessThanOrEqual(10);
+  expect(hour.length).toBeGreaterThan(3);
 });
 
-test('no click while a field of the page is being typed into; the focus goes back to it after the click', async () => {
+test('six widgets at once: the slot is taken before the mouse moves, so three presses, and one widget drives the mouse at a time', async () => {
+  const browser = browserState(), clock = { t: 0 }, log: Sent[] = [];
+  await Promise.all(Array.from({ length: 6 }, () => fake({ state: () => 'checkbox', browser, clock, log }).run()));
+  const input = log.filter((s) => s.method === 'Input.dispatchMouseEvent');
+  const presses = input.filter((s) => s.params.type === 'mousePressed');
+  expect(perMinute(presses)).toBeLessThanOrEqual(3);
+  // From each try's first move to its release, every mouse event is that tab's own.
+  for (let k = 0; k < input.length; k++) {
+    if (input[k].params.type !== 'mouseReleased') continue;
+    let a = k; while (a > 0 && input[a - 1].session === input[k].session && input[a - 1].params.type === 'mouseMoved' || (a > 0 && input[a - 1].params.type === 'mousePressed' && input[a - 1].session === input[k].session)) a--;
+    const run = input.slice(a, k + 1);
+    expect(new Set(run.map((e) => e.session)).size).toBe(1);
+    expect(run.filter((e) => e.params.type === 'mouseMoved').length).toBeGreaterThanOrEqual(10);
+  }
+});
+
+test('a key reaching the page during a try calls it off before the press; listeners only around a try; the focus goes back after the click', async () => {
   const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), typing: (t) => t < 12_000 });
   expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
   expect(f.presses()[0].t).toBeGreaterThanOrEqual(12_000);
@@ -122,8 +157,14 @@ test('no click while a field of the page is being typed into; the focus goes bac
   expect(refocus).toBeGreaterThan(release);
   expect(f.sent[refocus].params).toMatchObject({ objectId: 'focused-input' });
   expect(f.sent[refocus].params.functionDeclaration).toContain('focus');
-  // All of it in the isolated world the solver made, never the page's own (no contextId-less evaluate).
-  expect(f.sent.filter((s) => s.method === 'Runtime.evaluate').every((s) => s.params.contextId === 9)).toBe(true);
+  // Every evaluate is in the isolated world the solver made, never the page's own.
+  const evals = f.sent.filter((s) => s.method === 'Runtime.evaluate');
+  expect(evals.every((s) => s.params.contextId === 9)).toBe(true);
+  // Each try adds the listeners and removes them; none are left between tries, or after the click.
+  const kinds = evals.map((s) => (s.params.expression.includes('addEventListener') ? 'on' : s.params.expression.includes('removeEventListener') ? 'off' : 'x'))
+    .filter((k) => k !== 'x');
+  expect(kinds.length).toBeGreaterThanOrEqual(4);
+  expect(kinds.join(' ')).toMatch(/^(on off ?)+$/);
 });
 
 test('a frame attached before its first navigation (no URL yet) is followed until it is the challenge', async () => {
@@ -178,14 +219,13 @@ test('the solver is not in the template (the create writes it), and the proxy lo
   expect(readFileSync(join(import.meta.dir, 'cdp-proxy.cjs'), 'utf8')).toContain(`'${CAPTCHA_SOLVER_FILE}'`);
 });
 
-// The create proves the solver runs (service.ts installSolver): it signals the proxy, which loads the file
-// and logs the line the create waits for; a file that does not load is logged as such, never as loaded.
-test('the CDP proxy loads the solver when signalled, and logs the line the create waits for only when it loaded', async () => {
+// The create proves the solver runs (service.ts installSolver): the proxy finds the file the create wrote within a
+// second, loads it and logs the line the create waits for; a file that does not load is logged as such, never as loaded.
+test('the CDP proxy loads the solver once the create writes it, and logs the line the create waits for only when it loaded', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-solver-proxy-'));
-  const broken = join(dir, 'broken.cjs');
-  writeFileSync(broken, 'module.exports = {');
   try {
-    for (const [file, want, never] of [[join(import.meta.dir, 'captcha-solver.cjs'), CAPTCHA_SOLVER_LOADED, 'does not load'], [broken, 'the CAPTCHA solver does not load', CAPTCHA_SOLVER_LOADED]]) {
+    for (const [src, want, never] of [[readFileSync(join(import.meta.dir, 'captcha-solver.cjs'), 'utf8'), CAPTCHA_SOLVER_LOADED, 'does not load'], ['module.exports = {', 'the CAPTCHA solver does not load', CAPTCHA_SOLVER_LOADED]]) {
+      const file = join(dir, `solver-${never.length}.cjs`);
       const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
         env: { ...process.env, PT_PROXY_PORT: String(45000 + Math.floor(Math.random() * 2000)), PT_CHROMIUM_PORT: '1', PT_PROXY_HOST: '127.0.0.1',
           PT_CAPTCHA_SOLVER_FILE: file, PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: join(dir, 'no-fp') },
@@ -193,9 +233,9 @@ test('the CDP proxy loads the solver when signalled, and logs the line the creat
       });
       let out = '';
       (async () => { for await (const c of p.stdout) out += new TextDecoder().decode(c); })();
-      await Bun.sleep(400);
+      await Bun.sleep(1500);
       expect(out).not.toContain('CAPTCHA solver');
-      p.kill('SIGUSR2');
+      writeFileSync(file, src);
       for (let i = 0; i < 30 && !out.includes(want); i++) await Bun.sleep(100);
       p.kill(9);
       expect(out).toContain(want);
@@ -204,10 +244,10 @@ test('the CDP proxy loads the solver when signalled, and logs the line the creat
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('the create\'s proof waits for the loaded line and the proxy\'s attached session, and signals the proxy until then', () => {
+test('the create\'s proof waits for the loaded line and the proxy\'s attached session, and sends the proxy no signal', () => {
   const cmd = captchaSolverInstallCmd(10)[2];
   expect(cmd).toContain(`grep -aq '${CAPTCHA_SOLVER_LOADED}'`);
   expect(cmd).toContain("grep -aq 'injector attached'");
-  expect(cmd).toContain("pkill -USR2 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'");
+  expect(cmd).not.toContain('kill');
   expect(cmd).toContain('[ $i -gt 100 ] && exit 4');
 });

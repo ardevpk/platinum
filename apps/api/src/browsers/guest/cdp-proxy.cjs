@@ -204,8 +204,9 @@ function startInjector() {
 }
 
 // solve_captchas (guest/captcha-solver.cjs): the create writes the solver beside the launch
-// settings, and every out-of-process frame is offered to it. Without the file, nothing. The
-// create has it loaded at once (SIGUSR2) and proves it from the log line (image.ts
+// settings, and every out-of-process frame is offered to it. Without the file, nothing. It is
+// looked for each second through the proxy's first 15 minutes too, so it loads within a second of
+// the create writing it, and the create proves it from the log line (image.ts
 // captchaSolverInstallCmd); one that does not load says so there, and the create fails.
 const SOLVER_FILE = process.env.PT_CAPTCHA_SOLVER_FILE || '/var/lib/pt-browser-launch/captcha-solver.cjs';
 let solver;
@@ -215,7 +216,7 @@ function captchaSolver() {
   }
   return solver;
 }
-process.on('SIGUSR2', captchaSolver);
+const solverPoll = setInterval(() => { if (captchaSolver() || process.uptime() > 900) clearInterval(solverPoll); }, 1000);
 
 // ── clients ─────────────────────────────────────────────────────────────────
 

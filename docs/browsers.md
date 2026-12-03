@@ -900,13 +900,13 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 - For each widget, it waits 3 seconds for a pass without a click. Then it moves the mouse to the checkbox the way a hand does and clicks. It tries up to three times, 8 seconds apart.
 - It never reads the token, and the page's own scripts see no code of it. The page gets ordinary mouse events, as from a person's mouse.
-- It presses only when the widget itself is under the pointer, checked just before the press and again before the release. A page that lays another site's button over the checkbox gets no click.
-- A page gets at most three clicks a minute, however many widgets it shows.
-- While your client types into a field of the page, it waits. After its click, the focus goes back to where it was.
+- It presses only when the widget itself is under the pointer, as a real click finds it, at the very pixel it presses: twice just before the press and again before the release. A page that lays another site's button over the checkbox, or makes the widget click-through over one, gets no click.
+- The browser gets at most three clicks a minute and ten an hour, across all its tabs and popups, and one widget at a time moves the mouse.
+- While your client types into the page, it waits. After its click, the focus goes back to where it was.
 - It does not solve reCAPTCHA, hCaptcha or GeeTest. It does not solve a widget inside another site's frame, or one on a `cloudflare.com` page (the widget is then part of the page, not a frame of its own).
 - In the dashboard, select **Browsers**, then **New browser**, then **Solve CAPTCHAs automatically**.
 - The create's answer says `"solve_captchas": true`. The setting is fixed at create.
-- `400` with `web_bot_auth: true`, or with `fingerprint: false`. `502 browser_init_failed` when the solver cannot be set up in the browser; the create never answers `"solve_captchas": true` for a browser that does not run it.
+- `400` with `web_bot_auth: true`, or with `fingerprint: false`. `500 browser_init_failed` when the solver cannot be set up in the browser; the create never answers `"solve_captchas": true` for a browser that does not run it.
 - On Dev, with a Playwright client that never clicks, headless browsers passed the managed Turnstile widget 30 of 30 and the challenge page 38 of 40, with and without the managed proxy. In both challenge misses the checkbox was ticked and Cloudflare had not answered after 40 seconds. Headful browsers with the managed proxy passed the widget 24 of 27 and the challenge page 22 of 30. They missed while the 2 GB browser was short of memory and Chromium was stopped to free it.
 
 ### Web Bot Auth browsers never solve
@@ -1173,7 +1173,7 @@ Errors use the standard `{ error, code }` shape.
 | `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
-| `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
+| `browser_init_failed` | 500 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
