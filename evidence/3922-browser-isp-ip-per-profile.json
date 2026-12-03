@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-isp-ip-per-profile",
   "pr": 3922,
-  "commit": "1faa2446be336956e16df932172caa7a3e2dbaed",
+  "commit": "6f730593d4632e7fa0a53f93992c0904ef55967b",
   "claim": "Browsers with proxy {type: isp} and one profile leave from that profile's one static ISP IP; one org cannot rest a pool cheaply, purchases are budgeted and serialized, and ISP traffic is billed.",
   "metrics": [
     {
@@ -126,6 +126,15 @@
       "n": 2,
       "where": "local",
       "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'owner\\'s release charges each hour' ([metric] owner_release_rest): 1 held + 5 resting hours, then a reclaim in a later hour and one in the same hour; before = the reclaim's cursor at its own hour, as in 325501a86"
+    },
+    {
+      "name": "rest hours charged while the same org's reclaim of the IP was open but not yet granted",
+      "unit": "hours",
+      "before": 3,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'open but never granted': owner release, an immediate reclaim left ungranted, 4 hours on; before = the rest stop of 4740273da (NULL for an open claim): the first claim charged 1 held + 3 rest hours over the reclaim's 4"
     }
   ],
   "tests": [
@@ -148,10 +157,10 @@
     {
       "id": "apps/api/src/ispPool.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum_isp bun test src/ispPool.int.test.ts, 23/23, 3 runs",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum_isp bun test src/ispPool.int.test.ts, 24/24, 3 runs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "each review fix reverted alone fails its own test: give-back restore, claim limit, hourly rest (rest stop, reclaim cursor, 14-day minimum), resting-IP top-up, budget, provider count, requested country, young IPs, lock, browser_failed sweep, no stamp on a create; at 79ad1dd2c the file does not load"
+      "without_change": "each review fix reverted alone fails its own test: give-back restore, claim limit, hourly rest (rest stop, NULL-safe stop, reclaim cursor, 14-day minimum), resting-IP top-up, budget, provider count, country, young IPs, lock, browser_failed, no stamp on create; at 79ad1dd2c the file does not load"
     },
     {
       "id": "apps/api/src/browsers/isp.test.ts",
@@ -186,9 +195,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "1faa2446be336956e16df932172caa7a3e2dbaed",
+      "commit": "6f730593d4632e7fa0a53f93992c0904ef55967b",
       "result": "pass",
-      "detail": "tsc --noEmit -p apps/api clean; emit-openapi --check up to date, sdk-ts/sdk-py regenerated; 749 of 750 apps/api unit files pass (vol/sweepIncremental.test.ts times out at 600 s on the unchanged #3915 base too); ISP, residential, egress, config and billing int files pass",
+      "detail": "tsc --noEmit -p apps/api clean; emit-openapi --check up to date; 749 of 750 apps/api unit files pass at 1faa2446b (vol/sweepIncremental.test.ts times out at 600 s on the unchanged #3915 base too), and this commit changes only ispSweep/ispPool and their int test; ISP int files pass",
       "source": "the commands in tests[] on this commit, Linux, bun 1.4.2 and 1.3.14, a private Postgres 18 at 127.0.0.1:55493 (database platinum_isp, migrated through the edited 0220)"
     }
   ],
