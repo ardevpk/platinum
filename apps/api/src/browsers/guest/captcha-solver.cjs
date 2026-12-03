@@ -71,7 +71,9 @@ const pointer = new Map();
 function watch({ send, page, frame, target, log = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now, rnd = Math.random }) {
   const targetId = target.targetId;
   let t0 = now(), clicks = 0, last = -Infinity, seen = false;
-  return (async () => {
+  // How each challenge frame ended goes to the guest log (no other frame does).
+  return run().then((r) => { if (seen) log(`a Turnstile frame ${r.why} after ${r.clicks} click(s)`); return r; });
+  async function run() {
     // The session it came through is a page's when its frame tree's root has no parent.
     const tree = await send('Page.getFrameTree', {}, page);
     if (!tree || tree.frameTree.frame.parentId) return { clicks, why: 'not in a page' };
@@ -115,7 +117,7 @@ function watch({ send, page, frame, target, log = () => {}, sleep = (ms) => new 
       log(`clicked the challenge checkbox (${clicks})`);
     }
     return { clicks, why: 'timed out' };
-  })();
+  }
 }
 
 module.exports = { watch, path, readWidget, FRAME };
