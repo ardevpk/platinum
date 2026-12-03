@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-lifecycle-events",
   "pr": 3925,
-  "commit": "3ec0a2318353a8ac088bea5d1ad325441c96dd26",
+  "commit": "c1c4f21d3e1031876862a494bea0e5fb55a8926d",
   "claim": "Browser state changes reach platform customers without polling: 6 browser.* webhook events, signed by the existing org webhooks, and a 7-day events list per browser and per org.",
   "metrics": [
     {
@@ -28,7 +28,7 @@
       "after": 4,
       "n": 7,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_events bun test src/api/browsers.events.int.test.ts -t 'the org list pages by cursor': 4 pages, 7 distinct ids in (occurred_at, id) order, 0 repeated, equal to the limit 200 read"
+      "source": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_events bun test src/api/browsers.events.int.test.ts -t 'the org list pages by cursor': 4 pages, 7 distinct ids in (occurred_at, seq, id) order, 0 repeated, equal to the limit 200 read"
     },
     {
       "name": "recordBrowserEvent latency: one INSERT ... SELECT that assigns seq, on one browser",
@@ -126,6 +126,15 @@
       "n": 1,
       "where": "local",
       "source": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts -t 'commits just before the deadline'; the row held FOR UPDATE until both writes queued, deadline 400 ms; now 201 with a CDP URL; before: without ready_at IS NULL on failAndClean's UPDATE the create answered 502 and the browser was failed"
+    },
+    {
+      "name": "events of one browser out of seq order when three share one occurred_at",
+      "unit": "events",
+      "before": 2,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts -t 'share a millisecond'; ids set to sort against seq; both lists and one-row cursor pages return seq 1, 2, 3; before: ordered by (occurred_at, id) the browser list returned 3, 2, 1"
     }
   ],
   "tests": [
@@ -164,7 +173,7 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::after browser.ready, a create fails the browser only when its sandbox failed; a transient error keeps it for a retry",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With the efa9d847e post-ready block the pausing create answered 502 browser_init_failed and was failed (expected 503 browser_not_ready); with the 0ef0179d1 block the failed sandbox recorded no browser.failed."
@@ -172,7 +181,7 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::a create past its deadline fails itself: browser.failed, its sandbox deleted, and no browser.ready after it",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Without the deadline race the create waited out the slow probe and answered 201 instead of 502."
@@ -180,7 +189,7 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::a ready write that commits just before the deadline's failure wins: the browser is handed out, not failed",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Without ready_at IS NULL on failAndClean's UPDATE the failure queued behind the ready write matched anyway: expected 201, received 502."
@@ -188,7 +197,7 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::a create still inside its deadline is never swept, however slow",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With STARTING_STALE_MS at 5 minutes (efa9d847e) the sweep marked the 9.5-minute-old create failed and the create answered 502."
@@ -196,7 +205,7 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::a browser marked failed while its sandbox is being created records no browser.created after browser.failed",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Without failed_at IS NULL on the sandbox-id UPDATE the events were [failed, created]: browser.created arrived after browser.failed."
@@ -204,7 +213,7 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::a failed, never-ready browser whose sandbox outlived the mark gets it deleted by the next pass, once",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With cleanFailedStarts doing nothing the pass returned [] and both sandboxes stayed running."
@@ -212,7 +221,7 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::a browser the orphan reaper marks deleted records browser.deleted, once",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Without the event in reapOrphanedBrowsers the events ended at browser.ready: expected browser.deleted as seq 3."
@@ -228,15 +237,23 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::the sweep marks an interrupted create failed with exactly one browser.failed, cleans its sandbox, and a second sweep records nothing",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With the sweep's UPDATE removed the sweep marked [] (expected the stale browser); with the failed_at IS NULL guard removed the second sweep marked both browsers again."
     },
     {
+      "id": "apps/api/src/api/browsers.events.int.test.ts::events of one browser that share a millisecond come in seq order in both lists, and a cursor crosses the tie",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With events.ts ordering by (occurred_at, id) the browser list returned seq 3, 2, 1 for three events in one millisecond; the paging test's (occurred_at, seq, id) order check failed too."
+    },
+    {
       "id": "apps/api/src/api/browsers.events.int.test.ts::the prune drains more than one batch in one run",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With the one-batch prune of 0ef0179d1 the run deleted 5000 rows: expected at least 11234."
@@ -244,7 +261,7 @@
     {
       "id": "apps/api/src/api/browsers.events.int.test.ts::a reader tailing the org list does not skip an event stamped earlier that commits later",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix3 bun test src/api/browsers.events.int.test.ts",
+      "command": "cd apps/api && DATABASE_URL=postgres://...:55432/platinum_bevfix4 bun test src/api/browsers.events.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Without the 5 s settle window the reader saw only the later event: the earlier-stamped one committed after its first read and fell behind its since."
@@ -301,6 +318,13 @@
     }
   ],
   "eval": [
+    {
+      "kind": "ci",
+      "commit": "c1c4f21d3e1031876862a494bea0e5fb55a8926d",
+      "result": "pass",
+      "detail": "Seq-ordered ties: browsers.events.int 19/19 in 3 runs, the tie test failing with the old (occurred_at, id) order; browsers unit 6 files, 49 pass (1 e2e skipped); browsers.int 26/26, orphans 4/4, guard 8/8, lint-migrations 17/17, ownership lint 4/4; sdk-ts and cli browser-events 1+4; tsc clean; db:gen no changes; openapi --check up to date",
+      "source": "the commands in tests[], bun 1.4.2, on this commit in a developer worktree against a fresh local Postgres 18 database migrated with both lanes"
+    },
     {
       "kind": "ci",
       "commit": "3ec0a2318353a8ac088bea5d1ad325441c96dd26",
