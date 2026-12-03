@@ -337,6 +337,21 @@ const CAPTURE_TIMEOUT_MS = 120_000;
 const LOAD_TIMEOUT_MS = 120_000;
 /** How long Chromium has to answer again after a capture or a load restarted it. */
 const CHROMIUM_BACK_MS = 60_000;
+/**
+ * The whole full-profile load of a create, end to end: staging the archive in the guest, unpacking
+ * and swapping it, and Chromium answering again (PT_BROWSER_PROFILE_LOAD_BUDGET_MS, default 180 s).
+ * Each step gets what is left, and a load that runs out fails the create with
+ * browser_profile_load_failed rather than run on. It keeps a create with a full profile well
+ * inside the create's own deadline (#3925 CREATE_DEADLINE_MS, 10 min), next to the other steps
+ * (about 6 min at most without a profile load).
+ */
+const fullLoadBudgetMs = () => {
+  const n = Number(process.env.PT_BROWSER_PROFILE_LOAD_BUDGET_MS);
+  return Number.isSafeInteger(n) && n > 0 ? n : 180_000;
+};
+/** What staging leaves for the unpack and the restart, and what the unpack leaves for the restart. */
+const AFTER_STAGING_MS = 45_000;
+const AFTER_UNPACK_MS = 15_000;
 /** A guest file is read in windows of this size (a single read returns at most 256 MiB). */
 const READ_WINDOW_BYTES = 64 * 1024 * 1024;
 /** The archive goes into the guest in parts this size, under the host proxy's per-write cap. */
@@ -566,15 +581,27 @@ async function captureInto(auth: AuthCtx, row: Row, browserId: string, sid: stri
   }
 }
 
-/** Puts the decrypted archive into the guest as parts under `stage`; returns how many. */
-async function stageArchive(sandboxId: string, stage: string, plain: ReadableStream<Uint8Array>): Promise<number> {
+/** A full-profile load that ran out of its budget (fullLoadBudgetMs). */
+class LoadBudgetSpent extends Error {}
+
+/** Puts the decrypted archive into the guest as parts under `stage`; returns how many. Each part
+ *  must start while `end` still leaves AFTER_STAGING_MS (a share of the budget) for what follows. */
+async function stageArchive(sandboxId: string, stage: string, plain: ReadableStream<Uint8Array>, end: number, total: number): Promise<number> {
   const max = partBytes();
+  const reserve = Math.min(AFTER_STAGING_MS, fullLoadBudgetMs() / 4);
   let n = 0;
+  let sent = 0;
   let held: Uint8Array[] = [];
   let len = 0;
   const flush = async (upTo: number) => {
+    const left = end - Date.now() - reserve;
+    if (left <= 0) {
+      throw new LoadBudgetSpent(`staging it in the browser did not finish within the ${Math.round(fullLoadBudgetMs() / 1000)} s a full-profile load may take `
+        + `(${(sent / 1048576).toFixed(1)} of ${(total / 1048576).toFixed(1)} MiB staged)`);
+    }
     const all = Buffer.concat(held, len);
-    await writeFile(sandboxId, `${stage}/part-${String(n++).padStart(5, '0')}`, all.subarray(0, upTo), 0o600, 60_000);
+    await writeFile(sandboxId, `${stage}/part-${String(n++).padStart(5, '0')}`, all.subarray(0, upTo), 0o600, Math.min(60_000, left));
+    sent += upTo;
     held = upTo < len ? [all.subarray(upTo)] : [];
     len -= upTo;
   };
@@ -602,15 +629,20 @@ function fullLoader(row: Row): ((sandboxId: string) => Promise<void>) | undefine
   const dataKey = openDataKey(current.dek, aad);
   return async (sandboxId) => {
     const stage = `${STAGE_DIR}/load-${ulid()}`;
+    // One budget for the whole load (fullLoadBudgetMs): every step gets what is left of it.
+    const end = Date.now() + fullLoadBudgetMs();
+    const left = () => end - Date.now();
     let answer: ReturnType<typeof guestAnswer>;
     try {
-      const made = await execInvm(sandboxId, ['mkdir', '-p', '-m', '700', stage], 30_000);
+      const made = await execInvm(sandboxId, ['mkdir', '-p', '-m', '700', stage], Math.min(30_000, left()));
       if ((made?.exit_code ?? 1) !== 0) throw new Error('the staging directory could not be made');
-      const parts = await stageArchive(sandboxId, stage, (await store.get(current.key)).pipeThrough(decryptStream(dataKey, aad)));
+      const parts = await stageArchive(sandboxId, stage, (await store.get(current.key)).pipeThrough(decryptStream(dataKey, aad)), end, current.bytes);
+      const unpackMs = Math.min(LOAD_TIMEOUT_MS, left() - Math.min(AFTER_UNPACK_MS, fullLoadBudgetMs() / 8));
+      if (unpackMs <= 0) throw new LoadBudgetSpent(`it was staged, but the ${Math.round(fullLoadBudgetMs() / 1000)} s a full-profile load may take left no time to unpack it`);
       answer = guestAnswer(await execInvm(sandboxId, archiveLoadCmd({
         dir: PROFILE_DIR, stage, parts, user: BROWSER_USER, exclude: [...PRUNED], version: current.chromium_version,
         maxEntries: archiveLimits().maxEntries,
-      }), LOAD_TIMEOUT_MS));
+      }), unpackMs));
     } catch (e) {
       answer = { ok: false, error: (e as Error).message };
     }
@@ -619,7 +651,7 @@ function fullLoader(row: Row): ((sandboxId: string) => Promise<void>) | undefine
       if (answer.code === PROFILE_CHROMIUM_NEWER) throw new BrowserError(409, PROFILE_CHROMIUM_NEWER, String(answer.error));
       throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
     }
-    if (!(await chromiumBack(sandboxId))) {
+    if (!(await chromiumBack(sandboxId, Math.max(5_000, Math.min(CHROMIUM_BACK_MS, left()))))) {
       throw new BrowserError(502, 'browser_profile_load_failed', 'Chromium did not answer again after the profile was loaded');
     }
   };

@@ -8,7 +8,7 @@
 // Installs module mocks: run in its own process (scripts/test-isolated.sh does).
 
 import { expect, beforeAll, afterAll, beforeEach, mock } from 'bun:test';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
@@ -49,6 +49,8 @@ let loadAnswer: Record<string, unknown> = { ok: true, chromium_version: '155.0.8
 let loadedBytes: Buffer | null = null;
 // A capture exec that never answers (the control plane's timeout, a lost guest connection).
 let captureThrows = false;
+// A guest write that takes this long (a slow link into the guest).
+let writeDelayMs = 0;
 let probes = 0;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
@@ -83,6 +85,7 @@ mock.module('../invmAgent', () => ({
     return { size: b.length, mode: 0o600, returned: b.length, eof: true, body: new Response(b).body, stream: new Response(b).body };
   },
   writeFile: async (sandboxId: string, path: string, body: Uint8Array, mode?: number) => {
+    if (writeDelayMs) await Bun.sleep(writeDelayMs);
     guestSteps.push({ op: 'write', sandboxId, args: { path, bytes: body.byteLength, mode } });
     guestFs.set(`${sandboxId}:${path}`, Buffer.from(body));
   },
@@ -141,6 +144,8 @@ beforeEach(() => {
   loadAnswer = { ok: true, chromium_version: '155.0.8059.84' };
   loadedBytes = null;
   captureThrows = false;
+  writeDelayMs = 0;
+  delete process.env.PT_BROWSER_PROFILE_LOAD_BUDGET_MS;
   delete process.env.PT_BROWSER_PROFILE_ARCHIVE_MAX_BYTES;
   delete process.env.PT_BROWSER_PROFILE_ARCHIVE_CONCURRENCY;
 });
@@ -422,4 +427,29 @@ dbTest('archive uploads and captures of one org are capped at once: another wait
   expect((await first).status).toBe(200);
   // The slot is free again once the first one is done.
   expect((await upload(orgA, pid, archive)).status).toBe(200);
+});
+
+dbTest('a full-profile load has one time budget: one that runs out fails the create with browser_profile_load_failed instead of running on', async () => {
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'slow-link', format: 'full' });
+  expect((await upload(orgA, pid, profileArchive())).status).toBe(200);
+  // A 1 s budget and a guest write of 0.9 s: staging fits, nothing is left to unpack in.
+  process.env.PT_BROWSER_PROFILE_LOAD_BUDGET_MS = '1000';
+  writeDelayMs = 900;
+  guestSteps.length = 0;
+  const t0 = Date.now();
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'slow-load', profile_id: pid });
+  expect([r.status, r.body.code]).toEqual([502, 'browser_profile_load_failed']);
+  expect(r.body.error).toMatch(/left no time to unpack it/);
+  expect(Date.now() - t0).toBeLessThan(5_000);
+  expect(guestSteps.some((s) => s.op === 'load')).toBe(false);
+  const [row] = await pg`SELECT failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'slow-load'`;
+  expect(row.failed_at).not.toBeNull();
+  // A larger archive (two parts) on the same slow link: the second part would not start in time.
+  const big = zst(tar([...userDataDir(), { name: './Default/blob', body: randomBytes(9 << 20) }]));
+  const { body: { id: bigPid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'slow-link-big', format: 'full' });
+  expect((await upload(orgA, bigPid, big)).status).toBe(200);
+  writeDelayMs = 800;
+  const r2 = await call(orgA, 'POST', '/v1/browsers', { name: 'slow-load-big', profile_id: bigPid });
+  expect([r2.status, r2.body.code]).toEqual([502, 'browser_profile_load_failed']);
+  expect(r2.body.error).toMatch(/staging it in the browser did not finish within the 1 s a full-profile load may take \(8\.0 of 9\.\d MiB staged\)/);
 });
