@@ -6,7 +6,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
-import { profileLoader } from '../browsers/profiles';
+import { getProfile, profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
@@ -137,6 +137,8 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // starts from the last save its previous holder made; any other create reads it here.
       const loadProfile = profile_id ? () => profileLoader(auth, profile_id) : undefined;
       const loaded = loadProfile && !input.persist ? await loadProfile() : undefined;
+      // An unknown profile is a 404 before anything else, persist or not.
+      if (input.persist && profile_id) await getProfile(auth, profile_id);
       const out = await held(c, () => createBrowser(auth, {
         ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id,
         prepare: loaded?.prepare, sealed: loaded?.sealed, loadProfile: input.persist ? loadProfile : undefined,
