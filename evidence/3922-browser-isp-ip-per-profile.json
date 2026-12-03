@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-isp-ip-per-profile",
   "pr": 3922,
-  "commit": "9d8fd1509f4fdef56ac325c4fc3b053b9b999161",
-  "claim": "Browsers created with proxy {type: isp} and one profile leave from that profile's one static ISP IP: 30 claims got 1 IP, and 0 of 6 pool IPs had two orgs in a 12-way race.",
+  "commit": "e6c682f299d59c62ce7b6cdcacc46b825e18d64a",
+  "claim": "Browsers with proxy {type: isp} and one profile leave from that profile's one static ISP IP; one org cannot rest a pool cheaply, purchases are budgeted and serialized, and ISP traffic is billed.",
   "metrics": [
     {
       "name": "residential bytes billed for 7 MiB of proxy traffic from a browser sandbox on an ISP IP",
@@ -12,7 +12,7 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && bun test src/residentialIsp.int.test.ts -t 'egress only': ingestNetUsage of 3 MiB egress plus 7 MiB residential for the ISP sandbox, then SUM(residential_bytes); before = egressMetering.ts at 79ad1dd2c with the test kept, after = this commit. Egress stays 3145728 bytes either way."
+      "source": "cd apps/api && bun test src/residentialIsp.int.test.ts -t 'ISP bytes': ingestNetUsage of 3 MiB egress plus 7 MiB on the residential counter for the ISP sandbox; before = egressMetering.ts at 79ad1dd2c, after = this commit. The 7 MiB now settle as sandbox.isp_proxy at pricing.isp_gib_micros."
     },
     {
       "name": "browser creates with proxy {type: isp} from one profile answered with a browser on the profile's IP",
@@ -54,45 +54,108 @@
       "n": 2,
       "where": "local",
       "source": "cd apps/api && bun test src/ispPool.int.test.ts, the billing test: billIspClaims writes one browser.isp_ip event of 4 IP-hours (4000 µ$ at 730000 µ$ per IP-month) and one usage debit; the second pass writes 0 events; a release then charges its last 2 hours once"
+    },
+    {
+      "name": "ISP traffic price on top of egress, per GiB",
+      "unit": "µ$",
+      "before": 0,
+      "after": 8000000,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/residentialIsp.int.test.ts: 7 MiB through the ISP IP settle as one sandbox.isp_proxy event at 8000000 µ$/GiB beside sandbox.egress at 40000; before (the review's 2a78990a8) they were egress only. Reverting the isp_bytes counter fails that test"
+    },
+    {
+      "name": "pool rows left resting after a never-granted claim was given back",
+      "unit": "rows",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'given back before any grant': before = the restore removed (2a78990a8 set released_at and last_org_id on every release): the row rested and another org was refused; after: the row as it was, claimable at once, nothing charged"
+    },
+    {
+      "name": "claims one org won with 6 concurrent claims in one country at a limit of 2",
+      "unit": "claims",
+      "before": 6,
+      "after": 2,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'max_claims_per_org_country' ([metric] claim_cap); before = the limit check removed, 2a78990a8 had no limit"
+    },
+    {
+      "name": "IP-hours charged for a claim its owner released at once",
+      "unit": "IP-hours",
+      "before": 1,
+      "after": 336,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'owner ends' ([metric] owner_release_min_billing): 14 days (ISP_REUSE_COOLDOWN_DAYS) from the hour it began; an idle release stays 1"
+    },
+    {
+      "name": "purchases over 11 syncs when bought IPs list under another country or with none",
+      "unit": "purchases",
+      "before": 11,
+      "after": 1,
+      "n": 11,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'keep the country asked for' ([metric] maxmind_mismatch); before = the sync rules of 2a78990a8 put back (country rewritten from maxmind, unmapped IPs dropped from the list, young IPs retired): every sync bought again"
+    },
+    {
+      "name": "purchases when three syncs run at once for a country with none available",
+      "unit": "purchases",
+      "before": 3,
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'buy once' ([metric] concurrent_sync), the fake POST taking 300 ms; before = the advisory lock removed"
+    },
+    {
+      "name": "purchases for a country whose only IPs rest in their cooldown",
+      "unit": "purchases",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/ispPool.int.test.ts -t 'only resting': before = resting IPs counted as not free, as in 2a78990a8"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/api/browsers.isp.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgresql://postgres@127.0.0.1:55432/platinum_isp bun test src/api/browsers.isp.int.test.ts (Postgres 18, db:migrate plus migrations/*.sql), 5/5",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum_isp bun test src/api/browsers.isp.int.test.ts (Postgres 18, db:migrate plus migrations/*.sql), 6/6",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "every source reverted to 79ad1dd2c, tests kept: 0 pass, 5 fail; POST /v1/browsers with proxy type isp answered 400 where 201 was expected"
+      "without_change": "every source reverted to 79ad1dd2c: 0 pass, 5 fail (proxy type isp answered 400). Review fixes reverted alone: no give-back on a failed insert, or no restore of the pool row, -> 'a browser row that fails to insert...' fails"
     },
     {
       "id": "apps/api/src/residentialIsp.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgresql://postgres@127.0.0.1:55432/platinum_isp bun test src/residentialIsp.int.test.ts (real sandbox create and residentialGrants), 2/2",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum_isp bun test src/residentialIsp.int.test.ts (real sandbox create and residentialGrants), 3/3",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "residentialGrants.ts and egressMetering.ts reverted to 79ad1dd2c: 0 pass, 2 fail; the grant was a residential session (session-glob_a03298a4694cdb91) instead of the ISP IP 192.0.2.44, and 7340032 residential bytes were billed instead of 0"
+      "without_change": "residentialGrants.ts and egressMetering.ts at 79ad1dd2c: 0 pass, the grant was a residential session. Review fixes reverted alone: no isp_bytes -> 'ISP bytes, charged at pricing.isp_gib_micros' fails; the ceiling refusing ISP grants -> 'refuses residential grants, not ISP' fails"
     },
     {
       "id": "apps/api/src/ispPool.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgresql://postgres@127.0.0.1:55432/platinum_isp bun test src/ispPool.int.test.ts, 11/11 (claim, reuse, cooldown, empty pool, race, idle and orphan sweeps, billing, grant, give-back, reservations, provider sync with a fake fetch)",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:55493/platinum_isp bun test src/ispPool.int.test.ts, 20/20, 3 runs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "every source reverted to 79ad1dd2c: the file does not load, error Cannot find module './ispPool'; there is no pool, claim or sweep to test"
+      "without_change": "each review fix reverted alone fails its own test: give-back restore, claim limit, owner minimum, resting-IP top-up, purchase budget, provider count, requested country, unmapped IPs kept, young IPs kept (sync test), advisory lock, no stamp on a create; at 79ad1dd2c the file does not load"
     },
     {
       "id": "apps/api/src/browsers/isp.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/isp.test.ts, 6/6: the create schema, the stored view, the sandbox network, the Bright Data ISP username grammar and account API shapes, the reserved metadata key",
+      "command": "cd apps/api && bun test src/browsers/isp.test.ts, 10/10: the schema, the view, the network, the ISP grammar and API shapes, the reserved key, zone env, per-country count, cooldown floor, .env.example",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "every source reverted to 79ad1dd2c: 0 pass, 1 fail; the file does not load (brightDataIsp and ispProxyUrl are not exported by residentialProxy.ts)"
+      "without_change": "each fix reverted alone: zone env check -> 'one ISP zone per environment' fails; cooldown floor -> 'at least 1' fails; unmapped IPs dropped -> the account API test fails; at 79ad1dd2c the file does not load"
     },
     {
       "id": "verify/giga/checks_browser_isp.py::browsers.isp_ip_per_profile",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m unittest test_browser_isp (8/8): the check driven against an offline fake target only, never a live API; 1075 offline giga tests pass",
+      "command": "cd verify/giga && python3 -m pytest -q test_browser_isp.py (8/8): the check against an offline fake target only, now also with 409 isp_claim_limit; never a live API",
       "result": "pass",
       "fails_without_change": false
     },
@@ -106,7 +169,7 @@
     {
       "id": "apps/api destructivePaths.guard, noDestructionWithoutProof (unit and int), audit-coverage, db/ownership, config.validate, config.policy, lint-migrations, browsers.int, egressMetering int, residential suites, sandboxes.reserved-metadata, copy-markers, admin.billing.int, openapi",
       "kind": "integration",
-      "command": "cd apps/api && bun test (those files, existing, two updated for the new price key), all pass; bun src/db/lint-migrations.ts clean (307 files); bun scripts/emit-openapi.ts --check up to date",
+      "command": "cd apps/api && bun test (those files, plus config.validate's ispMaxClaims case and lint-migrations, assert-journal-applied, request-meter-journal), all pass; db:gen reports no schema changes; bun scripts/emit-openapi.ts --check up to date",
       "result": "pass",
       "fails_without_change": false
     }
@@ -114,10 +177,10 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "9d8fd1509f4fdef56ac325c4fc3b053b9b999161",
+      "commit": "e6c682f299d59c62ce7b6cdcacc46b825e18d64a",
       "result": "pass",
-      "detail": "tsc --noEmit -p apps/api printed nothing; the tests above pass; TS and Python models regenerated with the pinned generators show no drift; on a merge-tree of every open browser branch plus this one, the ISP tests, browsers.int, browsers.tenancy.int, restrictedCdp.int, orphans.int and the dashboard contract test (11/11) pass",
-      "source": "the commands in tests[] on this commit, Linux, bun 1.4.2 and 1.3.14, Postgres 18 at 127.0.0.1:55432 (own databases platinum_isp and platinum_isp_merged)"
+      "detail": "tsc --noEmit -p apps/api clean; db:gen: no schema changes; emit-openapi --check up to date, sdk-ts/sdk-py regenerated; 749 of 750 apps/api unit files pass (vol/sweepIncremental.test.ts times out at 600 s on the unchanged #3915 base too); ISP, residential, egress, config and billing int files pass",
+      "source": "the commands in tests[] on this commit, Linux, bun 1.4.2 and 1.3.14, a private Postgres 18 at 127.0.0.1:55493 (database platinum_isp, migrated through the edited 0220)"
     }
   ],
   "not_measured": [
@@ -132,9 +195,13 @@
     {
       "what": "pre-prod gate and a live-dev eval on this commit",
       "why": "stacked on #3915 and #3911 and deployed nowhere; migration 0220 needs 0217 (#3899), 0218 (#3912) and 0219 (#3921) first"
+    },
+    {
+      "what": "Bright Data's per-country count and a real purchase",
+      "why": "countIps and addIps were driven with a fake fetch; no ISP IP was bought"
     }
   ],
-  "rollback": "git revert of this PR. Migration 0220 only adds two tables, which nothing reads after a revert; existing browsers keep working. Without a revert: unset BRIGHTDATA_ISP_ZONE_PASSWORD, and proxy type isp answers 400 isp_unavailable while running ISP browsers fail closed within 5 minutes.",
+  "rollback": "git revert of this PR. Migration 0220 adds three tables and two sandbox_egress_hourly columns, which nothing reads after a revert. Without a revert: unset BRIGHTDATA_ISP_ZONE_PASSWORD (ISP answers 400 isp_unavailable; running ISP browsers fail closed within 5 minutes).",
   "links": [
     "apps/api/src/ispPool.ts",
     "apps/api/src/ispSweep.ts",
