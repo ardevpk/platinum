@@ -30,7 +30,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -629,6 +629,7 @@ async function initialize(
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
+    if (input.console_events) await markConsoleEvents(auth, id, sid);
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
@@ -655,6 +656,19 @@ async function initialize(
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
   return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
+}
+
+// console_events in the guest as a file too (image.ts CONSOLE_EVENTS_FILE), written before the
+// create answers, so the CDP proxy sees it at the first client even on a guest restored from the
+// template's image that started before the host wrote the create's env (image.ts CAPTURE_HOLD). A
+// create that asked for it fails rather than hand out a browser whose clients get no console events.
+async function markConsoleEvents(auth: AuthCtx, id: string, sandboxId: string): Promise<void> {
+  let ok = false;
+  try { ok = ((await execInvm(sandboxId, consoleEventsMarkCmd(), 15_000))?.exit_code ?? 1) === 0; } catch { /* reported below */ }
+  if (ok) return;
+  const why = 'console events could not be turned on in the browser';
+  await failAndClean(auth, id, why);
+  throw new BrowserError(502, 'browser_console_events_failed', why);
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */

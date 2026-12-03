@@ -56,7 +56,8 @@ test.skipIf(!chrome)("a client's Runtime.enable costs the page nothing, and its 
     env: { ...process.env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(PORT + 1), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent' },
     stdout: 'ignore', stderr: 'inherit',
   }));
-  const page = (n: number) => `<title>p${n}</title><iframe src="/frame"></iframe><script>window.mark = ${n}; new Worker('/w.js');</script>`;
+  // The page calls the client's binding while it is still being parsed (an inline script).
+  const page = (n: number) => `<title>p${n}</title><iframe src="/frame"></iframe><script>window.mark = ${n}; new Worker('/w.js'); report('parse ${n}');</script>`;
   let n = 0;
   const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => {
     const path = new URL(req.url).pathname;
@@ -97,6 +98,8 @@ test.skipIf(!chrome)("a client's Runtime.enable costs the page nothing, and its 
     const util = contexts().slice(seen).find((x) => x.name === 'util' && x.auxData.frameId === targetId);
     expect(util.auxData).toEqual({ isDefault: false, type: 'isolated', frameId: targetId });
     expect((await c!.send('Runtime.evaluate', { contextId: util.id, expression: 'typeof window.mark', returnByValue: true }, s)).result.value).toBe('undefined');
+    // The call the page made while it was parsed arrives, from its main world.
+    expect(await until(() => ev.some((m) => m.method === 'Runtime.bindingCalled' && m.params.payload === `parse ${n}` && m.params.executionContextId === main))).toBe(true);
     // The client's binding is in the new document, and calls from it name the main world.
     await c!.send('Runtime.evaluate', { contextId: main, expression: `report("round ${round}")` }, s);
     expect(await until(() => ev.some((m) => m.method === 'Runtime.bindingCalled' && m.params.payload === `round ${round}` && m.params.executionContextId === main))).toBe(true);
@@ -159,3 +162,40 @@ test.skipIf(!chrome)('with console_events the client gets console messages and p
   expect(ev.filter((m) => m.method === 'Runtime.consoleAPICalled').map((m) => m.params.type)).not.toContain('table');
   c!.close();
 }, 30_000);
+
+// Playwright itself, through the first test's proxy and Chromium, where it is installed
+// (PT_TEST_PLAYWRIGHT: its package directory, as for restricted.e2e.test.ts): setContent waits
+// for a console message it logs from its utility world, and an exposed function may be called by
+// the page while it is parsed.
+const playwright = await import(process.env.PT_TEST_PLAYWRIGHT ?? 'playwright-core').catch(() => null) as any;
+test.skipIf(!chrome || !playwright)('Playwright: setContent, a frame\'s setContent and an exposed function called while parsing work, and console calls cost nothing', async () => {
+  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => {
+    const path = new URL(req.url).pathname;
+    const body = path === '/early' ? '<script>window.got = []; Promise.resolve(window.ptEarly("parse")).then((v) => window.got.push(v), (e) => window.got.push("ERR " + e.message));</script>'
+      : path === '/frames' ? '<iframe src="/plain"></iframe>' : '<p>plain</p><script>console.log("plain loaded")</script>';
+    return new Response(body, { headers: { 'content-type': 'text/html' } });
+  } });
+  procs.push({ kill: () => site.stop(true) });
+  const browser = await playwright.chromium.connectOverCDP(`ws://127.0.0.1:${PORT}/`);
+  const page = await browser.contexts()[0].newPage();
+  const logged: string[] = [];
+  page.on('console', (m: any) => logged.push(m.text()));
+  for (let i = 0; i < 3; i++) {
+    await page.setContent(`<h1 id=h>set ${i}</h1>`, { timeout: 5000 });
+    expect(await page.textContent('#h')).toBe(`set ${i}`);
+  }
+  await page.goto(`http://127.0.0.1:${site.port}/frames`);
+  const frame = page.frames()[1];
+  await frame.setContent('<b id=x>in frame</b>', { timeout: 5000 });
+  expect(await frame.textContent('#x')).toBe('in frame');
+  await page.exposeFunction('ptEarly', (x: string) => `ack:${x}`);
+  await page.goto(`http://127.0.0.1:${site.port}/early`);
+  await page.waitForFunction(() => (globalThis as any).got.length, null, { timeout: 5000 });
+  expect(await page.evaluate(() => (globalThis as any).got)).toEqual(['ack:parse']);
+  await page.goto(`http://127.0.0.1:${site.port}/plain`);
+  expect(logged).not.toContain('plain loaded');
+  const probe = await page.evaluate(PROBE);
+  expect(probe.hit).toBe(false);
+  expect(probe.ms).toBeLessThan(50);
+  await browser.close();
+}, 60_000);

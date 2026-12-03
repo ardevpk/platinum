@@ -55,19 +55,25 @@
 //    time it commits a document (Page.frameNavigated, which Chromium sends for every document,
 //    an iframe's first about:blank too); a frame's contexts end when it navigates or detaches
 //    (the session's own frame: executionContextsCleared). A binding the client adds for every
-//    context (Runtime.addBinding with no context id) is added to each new context the proxy
-//    reports, before the client hears of it: Chromium adds them only with Runtime on.
+//    context (Runtime.addBinding with no context id; exposeFunction's) is added to each new
+//    context the proxy reports: Chromium adds them only with Runtime on. Until then, from the
+//    document's start, a stand-in of the proxy's (stubFor, an init script on the client's session)
+//    keeps the page's calls, and they are made through the binding once it is in place, in order.
+//    Playwright's setContent waits for the console message it logs after document.open(): the
+//    proxy sends that one message itself, before the call runs.
 //    What the client no longer gets: the page's console calls and uncaught exceptions
 //    (Runtime.consoleAPICalled, exceptionThrown), which only exist with the domain on, and a
 //    context's uniqueId. Playwright's and Puppeteer's page.on("pageerror") never fires, and their
-//    page.on("console") hears only Chromium's own log entries (Log.entryAdded). A page script that calls an exposed function in the first moments of a
-//    new document, before the proxy has read the document's contexts, finds no binding yet.
+//    page.on("console") hears only Chromium's own log entries (Log.entryAdded). An exposed
+//    function is the stand-in, a function of page script, for the first moments of a document.
 //    Navigations are followed through the client's own Page events, so a client that enables
-//    Runtime without Page hears of the contexts that exist then and of no later ones.
+//    Runtime without Page hears of the contexts that exist then and of no later ones. The relay
+//    holds each message whole, so one over MAX_MESSAGE closes the connection with 1009.
 //
-//    A browser created with console_events (its env names it: CONSOLE_EVENTS_ENV) is relayed as
-//    it was before part 4: byte for byte without a filter, the client's Runtime.enable reaches
-//    Chromium, and the client gets console messages and uncaught exceptions. Pages can then time
+//    A browser created with console_events (its env names it, and the create writes it beside the
+//    launch settings: CONSOLE_EVENTS_FILE) is relayed as it was before part 4: byte for byte
+//    without a filter, the client's Runtime.enable reaches Chromium, and the client gets console
+//    messages and uncaught exceptions. Pages can then time
 //    the client's console use, as above; the init script's console guard (stealth.cjs) keeps the
 //    page's own Error.prepareStackTrace from running and console.table from costing more than a
 //    log, which is what it can do.
@@ -83,8 +89,12 @@ const http = require('http'), net = require('net'), path = require('path');
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
 const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 const INJECTOR_WAIT_MS = 5000;
-/** The create's console_events (browsers/service.ts, image.ts CONSOLE_EVENTS_ENV): part 4 is off. */
-const CONSOLE_EVENTS = process.env.PT_BROWSER_CONSOLE_EVENTS === '1';
+/** The create's console_events (browsers/service.ts): part 4 is off. The create puts it in the env
+ *  (image.ts CONSOLE_EVENTS_ENV) and writes it as a file beside the launch settings
+ *  (CONSOLE_EVENTS_FILE), read at each client and each target: a guest restored from the template's
+ *  image may start this proxy before the host wrote the create's env (image.ts CAPTURE_HOLD). */
+const CONSOLE_EVENTS_FILE = process.env.PT_CONSOLE_EVENTS_FILE || '/var/lib/pt-browser-launch/console-events';
+const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || require('fs').existsSync(CONSOLE_EVENTS_FILE);
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
@@ -130,8 +140,8 @@ let fp = loadFp();
 const { ptStealth } = require(path.join(path.dirname(process.argv[1]), 'stealth.cjs'));
 
 /** The init script for one kind of global: the fingerprint's values only, as JSON. */
-const scriptFor = (f, inWorker) => `(${ptStealth.toString()})(${JSON.stringify({
-  deviceMemory: f?.deviceMemory, webgl: f?.webgl, voices: f?.voices, network: f?.network, consoleGuard: CONSOLE_EVENTS,
+const scriptFor = (f, inWorker, consoleGuard) => `(${ptStealth.toString()})(${JSON.stringify({
+  deviceMemory: f?.deviceMemory, webgl: f?.webgl, voices: f?.voices, network: f?.network, consoleGuard,
 })}, ${inWorker});`;
 
 /** Chrome's GREASE brand list for a major version (its user-agent utils; the same function as
@@ -209,14 +219,15 @@ function startInjector() {
     };
   })().catch((e) => { log('injector:', e.message); retry(); });
 
-  const pageScript = scriptFor(fp, false), workerScript = scriptFor(fp, true);
+  // With and without the console guard (only for a browser created with console_events).
+  const scripts = [false, true].map((guard) => ({ page: scriptFor(fp, false, guard), worker: scriptFor(fp, true, guard) }));
 
   /** Everything for one target, sent in one go (a session runs its commands in order), the
    *  release last. A command a target type does not have answers an error, which is ignored. */
   function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }) {
     const q = (method, params) => send(ws, method, params, s);
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
-    const all = [];
+    const all = [], { page: pageScript, worker: workerScript } = scripts[consoleEvents() ? 1 : 0];
     if (t.type === 'page' || t.type === 'iframe') {
       all.push(
         q('Emulation.setUserAgentOverride', ua),
@@ -246,8 +257,16 @@ function startInjector() {
 const HIDDEN = /^(page|iframe|worker|shared_worker|service_worker)$/;
 /** The world a frame's document is read through while the client has named none of its own. */
 const WORLD = '__pt_world__';
-/** Ids of the proxy's own commands on a client's connection: far above any client's count. */
+/** Ids of the proxy's own commands on a client's connection: far above any client's count, and
+ *  matched with their session, so a client's own id in this range is never taken for one. */
 const FIRST_ID = 2e9, LAST_ID = 2 ** 31 - 1;
+/** A message over this closes the connection with 1009 (too big), the client told why: the relay
+ *  holds each message whole. The restricted filter's own cap (cdp-filter.cjs MAX_CLIENT_MESSAGE). */
+const MAX_MESSAGE = 256 * 1024 * 1024;
+const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
+/** What Playwright's setContent logs, from its utility world, right after document.open(), and
+ *  waits for as a console message before it waits for the load (its frames.ts setContent). */
+const SET_CONTENT = /"(--playwright--set--content--[\w-]{1,128}--)"/;
 
 /** A frame's header: FIN, the opcode, the length, and for Chromium a mask bit with an all-zero
  *  key, which leaves the payload as it is (the key guards caches on shared paths; this hop is
@@ -265,7 +284,7 @@ function frameHead(op, n, masked) {
  *  and each control frame to on(null, raw). Chunks are joined only once a frame is whole. A
  *  client's payload is unmasked in place. */
 function frames(masked, on) {
-  let q = [], have = 0, need = 2, parts = [], first = 0;
+  let q = [], have = 0, need = 2, parts = [], size = 0, first = 0;
   return (d) => {
     q.push(d); have += d.length;
     while (have >= need) {
@@ -274,6 +293,7 @@ function frames(masked, on) {
       let n = b[1] & 127, o = n < 126 ? 2 : n < 127 ? 4 : 10;
       if (have < o) { need = o; continue; }
       if (n > 125) n = o > 4 ? Number(b.readBigUInt64BE(2)) : b.readUInt16BE(2);
+      if ((b[0] & 15) < 8 && size + n > MAX_MESSAGE) throw Object.assign(new Error('a message over the size limit'), { tooBig: true });
       if (masked) o += 4;
       if (have < (need = o + n)) continue;
       const raw = b.subarray(0, need), p = raw.subarray(o), op = b[0] & 15;
@@ -281,15 +301,24 @@ function frames(masked, on) {
       if (op > 7) { on(null, raw); continue; }
       if (masked) for (let i = 0; i < n; i++) p[i] ^= raw[o - 4 + (i & 3)];
       if (op) first = op;
-      parts.push(p);
+      parts.push(p); size += n;
       if (b[0] & 128) {
         const one = parts.length === 1;
         on(one ? p : Buffer.concat(parts), one && !masked ? raw : null, first);
-        parts = [];
+        parts = []; size = 0;
       }
     }
   };
 }
+
+/** A binding's stand-in for the start of each new document (part 4), until the proxy puts the
+ *  binding itself in its place: it keeps the page's calls, and hands them over to the one caller
+ *  that knows the connection's secret. It is not there when the page already has the name. */
+const stubFor = (name, secret) => `(() => { const g = globalThis, n = ${JSON.stringify(name)}, k = ${JSON.stringify(secret)}, q = [];
+  if (Object.getOwnPropertyDescriptor(g, n)) return;
+  g[n] = { [n](p) { if (p === k) return q.splice(0); if (q.length < 10000) q.push(String(p)); } }[n]; })();`;
+/** Called on the stand-in, once the binding has replaced it: each kept call, through the binding. */
+const FLUSH = 'function (k, n) { const q = this(k); if (Array.isArray(q)) for (const p of q) globalThis[n](p); }';
 
 /** Relays one client connection (c, the client's side; u, Chromium's socket with the upgrade
  *  request written) and answers the client's Runtime.enable on pages, frames and workers itself
@@ -297,7 +326,10 @@ function frames(masked, on) {
 function hide(c, u, first) {
   const sessions = new Map(), mine = new Map(), worlds = new Map();
   let next = FIRST_ID, gen = 0;
-  const close = () => { c.destroy(); u.destroy(); };
+  const close = (e) => { if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG); c.destroy(); u.destroy(); };
+  const key = (sessionId, id) => `${sessionId || ''} ${id}`;
+  // What a binding's stand-in (stubFor) answers with its queue: no page knows it.
+  const secret = require('crypto').randomBytes(16).toString('hex');
   // Backpressure: a destination that buffers pauses its source until it drains.
   const write = (to, from, ...bufs) => {
     let ok = true;
@@ -309,18 +341,32 @@ function hide(c, u, first) {
   /** One command of the proxy's own in a client's session: its result, or null. */
   const call = (sessionId, method, params) => new Promise((resolve) => {
     const id = next = next < LAST_ID ? next + 1 : FIRST_ID;
-    mine.set(id, resolve);
+    mine.set(key(sessionId, id), resolve);
     const b = Buffer.from(JSON.stringify({ id, method, params, sessionId }));
     write(u, c, frameHead(1, b.length, true), b);
   });
   const contextOf = (r) => Number(/^-?\d+\.(\d+)\./.exec(r && r.objectId)?.[1]);
+
+  /** A binding the client added for every context, in a new main world (part 4): the stand-in's
+   *  queue is read, the binding put in its place, and each queued call made through it, in order. */
+  async function bind(sessionId, id, name) {
+    const stub = await call(sessionId, 'Runtime.evaluate', { expression: `globalThis[${JSON.stringify(name)}]`, contextId: id });
+    await call(sessionId, 'Runtime.addBinding', { name, executionContextId: id });
+    // Only the stand-in (its text, as V8 describes it, not as the page's toString would say):
+    // in a document from before the binding there is none, or the binding itself.
+    if (stub?.result?.objectId && String(stub.result.description).includes('q.splice(0)')) {
+      call(sessionId, 'Runtime.callFunctionOn', { objectId: stub.result.objectId, functionDeclaration: FLUSH,
+        arguments: [{ value: secret }, { value: name }], silent: true });
+    }
+  }
 
   /** A context the client is told of once, with the session's bindings for it added first. */
   function report(sessionId, s, id, frameId, name, isDefault) {
     if (!(id > 0) || s.contexts.has(id)) return;
     s.contexts.set(id, frameId);
     for (const [binding, world] of s.bindings) {
-      if (world === null || world === name) call(sessionId, 'Runtime.addBinding', { name: binding, executionContextId: id });
+      if (world === null && isDefault && frameId && s.stubs.has(binding)) bind(sessionId, id, binding).catch(close);
+      else if (world === null || world === name) call(sessionId, 'Runtime.addBinding', { name: binding, executionContextId: id });
     }
     const origin = frameId ? s.frames.get(frameId)?.origin ?? '' : s.url;
     emit(sessionId, 'Runtime.executionContextCreated', { context: {
@@ -371,15 +417,37 @@ function hide(c, u, first) {
     if (!p) return write(u, c, raw);
     const text = p.toString();
     let m = null;
-    if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)) {
+    if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)
+      || text.includes('--playwright--set--content--')) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
     }
     const s = m && sessions.get(m.sessionId), q = (m && m.params) || {};
     if (s) {
       if (m.method === 'Runtime.enable') return enable(m.sessionId, s, m.id).catch(close);
       if (m.method === 'Runtime.disable') { s.on = false; s.contexts.clear(); s.bindings.clear(); return toClient({ id: m.id, result: {}, sessionId: m.sessionId }); }
-      if (m.method === 'Runtime.addBinding' && q.executionContextId === undefined) s.bindings.set(q.name, q.executionContextName ?? null);
-      if (m.method === 'Runtime.removeBinding') s.bindings.delete(q.name);
+      if (m.method === 'Runtime.addBinding' && q.executionContextId === undefined && typeof q.name === 'string') {
+        s.bindings.set(q.name, q.executionContextName ?? null);
+        // Chromium adds a binding to a new document's context only with Runtime on: a stand-in
+        // is there from the document's start, until the proxy reads the context (bind).
+        if (q.executionContextName === undefined && /^(page|iframe)$/.test(s.type) && !s.stubs.has(q.name)) {
+          s.stubs.set(q.name, null);
+          call(m.sessionId, 'Page.addScriptToEvaluateOnNewDocument', { source: stubFor(q.name, secret) })
+            .then((r) => { if (s.stubs.has(q.name)) s.stubs.set(q.name, r && r.identifier); });
+        }
+      }
+      if (m.method === 'Runtime.removeBinding') {
+        s.bindings.delete(q.name);
+        const stub = s.stubs.get(q.name);
+        s.stubs.delete(q.name);
+        if (stub) call(m.sessionId, 'Page.removeScriptToEvaluateOnNewDocument', { identifier: stub });
+      }
+      // Playwright's setContent waits for the console message it logs after document.open(),
+      // which Chromium sends only with Runtime on: the proxy sends it, before the call runs.
+      const tag = s.on && /^Runtime\.(callFunctionOn|evaluate)$/.test(m.method) && SET_CONTENT.exec(text);
+      if (tag) {
+        const context = q.executionContextId ?? q.contextId ?? contextOf(q);
+        if (context > 0) emit(m.sessionId, 'Runtime.consoleAPICalled', { type: 'debug', args: [{ type: 'string', value: tag[1] }], executionContextId: context, timestamp: Date.now() });
+      }
       if (m.method === 'Page.addScriptToEvaluateOnNewDocument' && q.worldName) s.worlds.add(q.worldName);
       if (m.method === 'Page.createIsolatedWorld') worlds.set(m.id, { sessionId: m.sessionId, frameId: q.frameId, name: q.worldName || '' });
     }
@@ -391,9 +459,10 @@ function hide(c, u, first) {
     if (!p) return write(c, u, raw);
     const h = /^\{"(?:id":(\d+)|method":"(Target\.attachedToTarget|Target\.detachedFromTarget|Page\.frameNavigated|Page\.frameDetached)")/.exec(p.toString('latin1', 0, 64));
     const id = h && Number(h[1]);
-    if (!h || (h[1] && !mine.has(id) && !worlds.has(id))) return pass();
+    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id))) return pass();
     const m = JSON.parse(p.toString()), q = m.params || {}, s = sessions.get(m.sessionId);
-    if (mine.has(id)) { mine.get(id)(m.result || null); return mine.delete(id); }
+    if (h[1] && mine.has(key(m.sessionId, id))) { mine.get(key(m.sessionId, id))(m.result || null); return mine.delete(key(m.sessionId, id)); }
+    if (h[1] && !worlds.has(id)) return pass();
     if (worlds.has(id)) {
       const w = worlds.get(id);
       if (w.sessionId === m.sessionId) {
@@ -403,7 +472,8 @@ function hide(c, u, first) {
     } else if (h[2] === 'Target.attachedToTarget') {
       const t = q.targetInfo || {};
       if (HIDDEN.test(t.type)) {
-        sessions.set(q.sessionId, { type: t.type, target: t.targetId, url: t.url, on: false, contexts: new Map(), frames: new Map(), worlds: new Set(), bindings: new Map() });
+        sessions.set(q.sessionId, { type: t.type, target: t.targetId, url: t.url, on: false, contexts: new Map(), frames: new Map(),
+          worlds: new Set(), bindings: new Map(), stubs: new Map() });
       }
     } else if (h[2] === 'Target.detachedFromTarget') sessions.delete(q.sessionId);
     else if (s && s.on && h[2] === 'Page.frameDetached') gone(m.sessionId, s, q.frameId);
@@ -432,10 +502,10 @@ function hide(c, u, first) {
         d = rest;
       }
       if (d.length) fromChromium(d);
-    } catch { close(); }
+    } catch (e) { close(e); }
   });
-  c.on('data', (d) => { try { fromClient(d); } catch { close(); } });
-  if (first && first.length) { try { fromClient(first); } catch { close(); } }
+  c.on('data', (d) => { try { fromClient(d); } catch (e) { close(e); } });
+  if (first && first.length) { try { fromClient(first); } catch (e) { close(e); } }
 }
 
 // ── clients ─────────────────────────────────────────────────────────────────
@@ -469,12 +539,12 @@ srv.on('upgrade', async (q, c, head) => {
   }
   if (!path) return refuse(c, '503 Service Unavailable');
   // Asked last, so a filter the create wrote while this upgrade waited is the one it gets.
-  const f = cdpFilter();
+  const f = cdpFilter(), events = consoleEvents();
   if (f === false) return refuse(c, '503 Service Unavailable');
   let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:' + CHROMIUM_PORT + '\r\n';
   for (let i = 0; i < q.rawHeaders.length; i += 2) {
     const h = q.rawHeaders[i].toLowerCase();
-    if (keep.has(h) && !(h === 'sec-websocket-extensions' && (f || !CONSOLE_EVENTS))) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
+    if (keep.has(h) && !(h === 'sec-websocket-extensions' && (f || !events))) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
   }
   const u = net.connect(CHROMIUM_PORT, '127.0.0.1');
   const end = () => { u.destroy(); c.destroy(); };
@@ -482,7 +552,7 @@ srv.on('upgrade', async (q, c, head) => {
   u.on('connect', () => {
     u.setNoDelay(true); c.setNoDelay(true);
     u.write(req + '\r\n');
-    if (CONSOLE_EVENTS) {
+    if (events) {
       if (f) return f.relay(c, u, head, log);
       if (head && head.length) u.write(head);
       return void (u.pipe(c), c.pipe(u));

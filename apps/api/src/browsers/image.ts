@@ -65,6 +65,13 @@ export const CDP_ACCESS_ENV = 'PT_BROWSER_CDP_ACCESS';
  *  pages can tell a client is attached (guest/cdp-proxy.cjs part 4). A PT_BROWSER_ name, so a
  *  guest restored from the template's image exports it before the proxy starts (CAPTURE_HOLD). */
 export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
+/** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
+ *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
+ *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
+export const CONSOLE_EVENTS_FILE = `${LAUNCH_DIR}/console-events`;
+/** Writes CONSOLE_EVENTS_FILE, once the supervisor has made the launch directory. */
+export const consoleEventsMarkCmd = (): string[] => ['sh', '-c',
+  `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done; : >${CONSOLE_EVENTS_FILE} && chmod 644 ${CONSOLE_EVENTS_FILE}`];
 /** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
 export const PROXY_FORWARDER_PORT = 18120;
 export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;

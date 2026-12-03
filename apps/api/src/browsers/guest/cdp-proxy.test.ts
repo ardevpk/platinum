@@ -6,7 +6,9 @@
 // DOM.describeNode, DOM.resolveNode) as Chromium does.
 
 import { afterAll, beforeEach, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server, ServerWebSocket } from 'bun';
 
@@ -21,6 +23,11 @@ const TARGETS: Record<string, { type: string; url: string; frames?: Record<strin
   B: { type: 'browser', url: '' },
 };
 let seen: Msg[] = [];
+/** Answers held back this long, by method (to put a client's answer before one of the proxy's). */
+let delays: Record<string, number> = {};
+/** Whether the page has the proxy's stand-in for a binding where a new document starts. */
+let stubHere = false;
+let nextScript = 0;
 let chromium: ServerWebSocket<undefined> | null = null;
 let nextContext = 100;
 const worlds = new Map<string, number>();      // `${frame} ${name}` -> isolated world id (this document)
@@ -35,7 +42,10 @@ function newDocument(frame: string) {
 }
 
 function answer(m: Msg) {
-  const p = m.params || {}, reply = (result: object) => toClient({ id: m.id, result, ...(m.sessionId ? { sessionId: m.sessionId } : {}) });
+  const p = m.params || {}, reply = (result: object) => {
+    const send = () => toClient({ id: m.id, result, ...(m.sessionId ? { sessionId: m.sessionId } : {}) });
+    if (delays[m.method!]) setTimeout(send, delays[m.method!]); else send();
+  };
   const target = m.sessionId ? TARGETS[m.sessionId.slice(2)] : TARGETS.B;
   switch (m.method) {
     case 'Target.attachToTarget': {
@@ -56,7 +66,13 @@ function answer(m: Msg) {
     case 'Runtime.evaluate':
       if (p.expression === 'self') return reply({ result: { type: 'object', objectId: '-7701.7.1' } });
       if (p.expression === 'document' && worldFrame.has(p.contextId)) return reply({ result: { type: 'object', objectId: `-7701.${p.contextId}.1` } });
+      if (/^globalThis\["\w+"\]$/.test(p.expression) && stubHere) {
+        return reply({ result: { type: 'function', className: 'Function', objectId: `-7701.${p.contextId}.9`,
+          description: 'b(p) { if (p === k) return q.splice(0); if (q.length < 10000) q.push(String(p)); }' } });
+      }
       return reply({ result: { type: 'undefined' } });
+    case 'Page.addScriptToEvaluateOnNewDocument':
+      return reply({ identifier: `script-${++nextScript}` });
     case 'DOM.describeNode': {
       const world = Number(/^-7701\.(\d+)\.1$/.exec(p.objectId)?.[1]);
       if (!worldFrame.has(world)) return toClient({ id: m.id, error: { code: -32000, message: 'Could not find object' }, sessionId: m.sessionId });
@@ -98,9 +114,17 @@ const consoleProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')],
   env: { ...process.env, PT_PROXY_PORT: String(CONSOLE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CONSOLE_EVENTS: '1' },
   stdout: 'ignore', stderr: 'inherit',
 });
-afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fake.stop(true); });
+// And one whose console_events comes only from the file the create writes (no env).
+const FILE_PORT = PORT + 2;
+const markerDir = mkdtempSync(join(tmpdir(), 'pt-console-events-'));
+const MARKER = join(markerDir, 'console-events');
+const fileProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: MARKER },
+  stdout: 'ignore', stderr: 'inherit',
+});
+afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
 
-beforeEach(() => { seen = []; worlds.clear(); worldFrame.clear(); main.clear(); });
+beforeEach(() => { seen = []; worlds.clear(); worldFrame.clear(); main.clear(); delays = {}; stubHere = false; });
 
 /** A client on the proxy: every message it is sent, in order, and send() for its commands. */
 async function client(port = PORT) {
@@ -117,9 +141,10 @@ async function client(port = PORT) {
     const i = ++id; pend.set(i, r); w!.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
   const created = () => got.filter((m) => m.method === 'Runtime.executionContextCreated').map((m) => m.params.context);
-  return { got, send, created, close: () => w!.close() };
+  return { got, send, created, raw: (o: Msg) => w!.send(JSON.stringify(o)), close: () => w!.close() };
 }
 const settle = () => Bun.sleep(150);
+const until = async (f: () => boolean, ms = 1500) => { for (const end = Date.now() + ms; !f() && Date.now() < end;) await Bun.sleep(10); return f(); };
 const sentToChromium = (method: string) => seen.filter((m) => m.method === method);
 
 test("a page's Runtime.enable never reaches Chromium; the client hears of every frame's main world first", async () => {
@@ -262,6 +287,117 @@ test('a browser created with console_events: Runtime.enable reaches Chromium as 
   expect(c.got.filter((m) => m.method?.startsWith('Runtime.'))).toEqual([
     { method: 'Runtime.consoleAPICalled', params: consoleCall, sessionId }, { method: 'Runtime.exceptionThrown', params: pageError, sessionId }]);
   c.close();
+});
+
+test("Playwright's setContent message is told by the proxy before its call runs, on a session whose Runtime it answers", async () => {
+  const c = await client();
+  const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  const TAG = '--playwright--set--content--0123456789abcdef0123456789abcdef--';
+  // As Playwright's frame.setContent sends it: in the utility world, the tag among the arguments.
+  const setContent = (ctx: number) => ({ objectId: `-7701.${ctx}.3`, functionDeclaration: '(utilityScript, ...args) => {}', returnByValue: true,
+    arguments: [{ objectId: `-7701.${ctx}.3` }, { value: { o: [{ k: 'html', v: { s: '<p>x</p>' } }, { k: 'tag', v: { s: TAG } }] } }] });
+  // Without Runtime enabled the client hears nothing of it, as from Chromium.
+  await c.send('Runtime.callFunctionOn', setContent(41), sessionId);
+  expect(c.got.some((m) => m.method === 'Runtime.consoleAPICalled')).toBe(false);
+  await c.send('Runtime.enable', {}, sessionId);
+  const n = c.got.length;
+  const r = await c.send('Runtime.callFunctionOn', setContent(41), sessionId);
+  const after = c.got.slice(n);
+  expect(after.map((m) => m.method ?? 'answer')).toEqual(['Runtime.consoleAPICalled', 'answer']);
+  expect(after[0]).toMatchObject({ method: 'Runtime.consoleAPICalled', sessionId,
+    params: { type: 'debug', args: [{ type: 'string', value: TAG }], executionContextId: 41 } });
+  expect(r.id).toBe(after[1].id);
+  // The call itself reaches Chromium as the client sent it.
+  expect(seen.filter((m) => m.method === 'Runtime.callFunctionOn').map((m) => m.params)).toEqual([setContent(41), setContent(41)]);
+  c.close();
+});
+
+test("a binding for every context has a stand-in from each new document's start, whose calls are made once the binding replaces it", async () => {
+  const c = await client();
+  const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  await c.send('Page.enable', {}, sessionId);
+  await c.send('Runtime.enable', {}, sessionId);
+  await c.send('Runtime.addBinding', { name: 'b' }, sessionId);
+  await settle();
+  const script = seen.find((m) => m.method === 'Page.addScriptToEvaluateOnNewDocument')!;
+  expect(script.id).toBeGreaterThan(2e9);
+  expect(script.params.source).toContain('n = "b"');
+  expect(script.params.source).toContain('q.splice(0)');
+  // A new document: the stand-in is read, the binding put in its place, then its queue flushed.
+  stubHere = true;
+  seen = [];
+  newDocument('T'); newDocument('F1'); newDocument('F2');
+  toClient({ method: 'Page.frameNavigated', params: { frame: { id: 'T', url: 'https://a.example/2', securityOrigin: 'https://a.example' } }, sessionId });
+  await settle();
+  const t = main.get('T')!;
+  const steps = seen.filter((m) => m.params?.executionContextId === t || m.params?.contextId === t || m.params?.objectId === `-7701.${t}.9`)
+    .map((m) => [m.method, m.params.expression ?? m.params.name ?? m.params.functionDeclaration?.slice(0, 13)]);
+  expect(steps).toEqual([['Runtime.evaluate', 'globalThis["b"]'], ['Runtime.addBinding', 'b'], ['Runtime.callFunctionOn', 'function (k, ']]);
+  const flush = seen.find((m) => m.method === 'Runtime.callFunctionOn')!;
+  expect(flush.params.arguments[1]).toEqual({ value: 'b' });
+  expect(flush.params.arguments[0].value).toMatch(/^[0-9a-f]{32}$/);
+  // A document without the stand-in (the page had the name already): nothing is called on it.
+  stubHere = false;
+  seen = [];
+  newDocument('T');
+  toClient({ method: 'Page.frameNavigated', params: { frame: { id: 'T', url: 'https://a.example/3', securityOrigin: 'https://a.example' } }, sessionId });
+  await settle();
+  expect(seen.some((m) => m.method === 'Runtime.callFunctionOn')).toBe(false);
+  expect(seen.filter((m) => m.method === 'Runtime.addBinding').map((m) => m.params)).toEqual([{ name: 'b', executionContextId: main.get('T') }]);
+  // Removed: so is its stand-in.
+  await c.send('Runtime.removeBinding', { name: 'b' }, sessionId);
+  await settle();
+  expect(seen.filter((m) => m.method === 'Page.removeScriptToEvaluateOnNewDocument').map((m) => m.params)).toEqual([{ identifier: `script-${nextScript}` }]);
+  c.close();
+});
+
+test("the proxy's own answers are matched by session and id: a client's id in the proxy's range on another session is the client's", async () => {
+  const c = await client();
+  const { result: { sessionId: s } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  const { result: { sessionId: w } } = await c.send('Target.attachToTarget', { targetId: 'W', flatten: true });
+  // The proxy's first command on this connection (Page.getFrameTree, id 2000000001 on T) is
+  // answered late; the client's own 2000000001 on W is answered at once, while it is pending.
+  delays = { 'Page.getFrameTree': 300 };
+  const enabled = c.send('Runtime.enable', {}, s);
+  await Bun.sleep(50);
+  c.raw({ id: 2000000001, method: 'Runtime.evaluate', params: { expression: 'x' }, sessionId: w });
+  expect(await until(() => c.got.some((m) => m.id === 2000000001 && m.sessionId === w))).toBe(true);
+  expect(c.got.find((m) => m.id === 2000000001)).toEqual({ id: 2000000001, result: { result: { type: 'undefined' } }, sessionId: w });
+  // And the proxy got its own answer: every frame's main world is told.
+  await enabled;
+  expect(c.created().filter((x) => x.auxData?.isDefault)).toHaveLength(3);
+  c.close();
+});
+
+test('a client message over 256 MiB closes the connection with 1009', async () => {
+  const sock = connect(PORT, '127.0.0.1');
+  await new Promise((r) => sock.on('connect', r));
+  const answered = new Promise((r) => sock.once('data', r));
+  sock.write(`GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+  expect(String(await answered)).toStartWith('HTTP/1.1 101 ');
+  const got: Buffer[] = [];
+  sock.on('data', (d: Buffer) => got.push(d));
+  const closed = new Promise((r) => sock.on('close', r));
+  // A text frame announcing 300 MiB (64-bit length, masked), then a little of it.
+  const head = Buffer.alloc(14); head[0] = 0x81; head[1] = 0x80 | 127; head.writeBigUInt64BE(300n * 1024n * 1024n, 2);
+  sock.write(Buffer.concat([head, Buffer.alloc(1024)]));
+  await Promise.race([closed, Bun.sleep(3000)]);
+  expect(sock.destroyed || sock.readyState === 'closed').toBe(true);
+  expect(Buffer.concat(got).subarray(0, 4)).toEqual(Buffer.from([0x88, 0x02, 0x03, 0xf1]));
+});
+
+test('console_events from the file the create writes, read at each client: a restored guest whose env came late has it', async () => {
+  const before = await client(FILE_PORT);
+  const { result: { sessionId: s1 } } = await before.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  await before.send('Runtime.enable', {}, s1);
+  expect(seen.filter((m) => m.method === 'Runtime.enable')).toEqual([]);
+  before.close();
+  writeFileSync(MARKER, '');
+  const after = await client(FILE_PORT);
+  const { result: { sessionId: s2 } } = await after.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  await after.send('Runtime.enable', {}, s2);
+  expect(seen.filter((m) => m.method === 'Runtime.enable').map((m) => m.sessionId)).toEqual([s2]);
+  after.close();
 });
 
 test('messages of every size pass both ways unchanged, and a fragmented client message is joined', async () => {

@@ -144,11 +144,19 @@ Reuse the first context to see the cookies and storage already in the profile. A
 
 ### Console events
 
-Console events are off by default. Pages then cannot tell that a CDP client is attached, and your
-client does not get the page's console calls (`console.log` and the like) or its uncaught errors.
-In Playwright and Puppeteer, `page.on("pageerror")` never fires, and `page.on("console")` hears
-only Chrome's own log entries, such as a resource that failed to load. Everything else works as
-usual: navigation, clicks, typing, `evaluate`, frames, popups, workers and exposed functions.
+Console events are off by default. Pages then cannot tell that a CDP client is attached. What
+differs for your client:
+
+- It does not get the page's console calls (`console.log` and the like) or its uncaught errors. In
+  Playwright and Puppeteer, `page.on("pageerror")` never fires, and `page.on("console")` hears only
+  Chrome's own log entries, such as a resource that failed to load.
+- A function you expose (`exposeFunction`, `exposeBinding`) is a JavaScript stand-in for the first
+  moments of each new document, until the browser puts the real one in its place. Calls the page
+  makes then, even from an inline script, are kept and reach your client right after, in order.
+- Execution contexts have no `uniqueId`.
+
+Navigation, clicks, typing, `evaluate`, `setContent`, frames, popups, workers and exposed
+functions work as before, with Playwright and Puppeteer.
 
 The reason is a cost a page can measure. Playwright and Puppeteer turn on Chrome's Runtime domain
 for every page, and Chrome then copies every console call's arguments for the client. A page that
@@ -1177,6 +1185,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
+| `browser_console_events_failed` | 502 | Console events could not be turned on in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
 | `browser_template_unavailable` | 503 | The [browser image](#browser-images) is still being built, which takes a few minutes, or its build failed and is being retried. Retry after `Retry-After` seconds. |
