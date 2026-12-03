@@ -572,3 +572,44 @@ test('the link\'s mode reaches the view (Platinum.getLiveInfo), so it knows whic
   for (let i = 0; i < 10; i++) await plain.settle();
   assert.equal(plain.state.mode, undefined);
 });
+
+test('handing control back: the person\'s tabs are never the agent\'s; a popup the agent\'s page opens is; front() brings a tab forward', async () => {
+  const h = harness({
+    follow: false,
+    reply: (m) => {
+      if (m.method === 'Target.createTarget') return { result: { targetId: 'P' } };
+      if (m.method === 'Page.bringToFront') return { result: {} };
+      return browser(m);
+    },
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(h.state.agent, 'A');
+  // The person opens a tab (its targetCreated comes first, as from Chromium): it is theirs, not the agent's.
+  h.sock().deliver({ method: 'Target.targetCreated', params: { targetInfo: page('P', 'about:blank') } });
+  assert.equal(await h.session.openTab(), 'P');
+  await h.settle();
+  assert.equal(h.state.tabs!.find((t) => t.id === 'P')!.by, 'person');
+  assert.equal(h.state.agent, 'A');
+  // The person browses in it: still not the agent's.
+  h.sock().deliver({ method: 'Target.targetInfoChanged', params: { targetInfo: page('P', 'https://p.example/', 'P') } });
+  assert.equal(h.state.agent, 'A');
+  // A popup the agent's page opens while the person drives: listed at once, and the agent's.
+  h.sock().deliver({ method: 'Target.targetCreated', params: { targetInfo: page('Q', 'https://pop.example/', 'Popup') } });
+  assert.equal(h.state.agent, 'Q');
+  assert.equal(h.state.watched, 'P');   // follow is off while the person drives: the view stays
+  // Handing back: the agent's tab comes to the front, attached first.
+  const going = h.session.front('Q');
+  for (let i = 0; i < 5; i++) await h.settle();
+  assert.equal(await going, true);
+  assert.equal(h.state.watched, 'Q');
+  const fronted = h.sent.filter((m) => m.method === 'Page.bringToFront').map((m) => m.sessionId);
+  assert.deepEqual(fronted, ['s-Q']);
+  // The shown tab is brought forward directly; an unknown one is not.
+  assert.equal(await h.session.front('Q'), true);
+  assert.equal(await h.session.front('nope'), false);
+  // Another client attaching to the person's tab makes it the agent's from then on.
+  h.sock().deliver({ method: 'Target.targetInfoChanged', params: { targetInfo: { ...page('P', 'https://p.example/next', 'P'), attached: true } } });
+  // (Its activity then counts like any tab's; the harness clock is fixed, so ties go to the later listed.)
+  assert.equal(h.state.tabs!.find((t) => t.id === 'P')!.by, undefined);
+});

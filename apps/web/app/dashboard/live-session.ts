@@ -110,6 +110,9 @@ export type LiveSession = {
   closeTab(targetId: string): Promise<boolean>;
   /** Frames up to this size from now on (the screencast restarts on the shown tab). */
   screencast(shot: Shot): void;
+  /** Bring a tab to the front (attached and shown first when it is not the shown one): the agent's
+   *  tab when a person hands control back. Resolves false when it could not. */
+  front(targetId: string): Promise<boolean>;
   /** A full-quality PNG of the shown tab (base64), or null. */
   screenshot(): Promise<string | null>;
   /** The caller painted a frame of `sessionId`: the view is live once the watched tab has painted. */
@@ -141,6 +144,8 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   let linkRefuses = false;
   let linkMode: string | null = null;
   let loads = 0;                                      // navigations started here and not yet answered
+  const opened = new Set<string>();                  // tabs this view opened (the person's), until listed
+  let fronting: { id: string; done: (ok: boolean) => void } | null = null;
   let trail: Row[] = [];
 
   const send = (method: string, params?: object, sessionId?: string, cb?: (m: Msg) => void) => {
@@ -176,6 +181,7 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       if (!sid) { if (want === targetId) deps.onChange({ note: 'could not attach to the tab' }); return; }
       if (want !== targetId) { send('Target.detachFromTarget', { sessionId: sid }); return; }
       sess.sid = sid;
+      if (fronting?.id === targetId) { const f = fronting; fronting = null; send('Page.bringToFront', {}, sid, (r) => f.done(!r.error)); }
       send('Page.startScreencast', shot, sid);
       readHistory();
       // Idle pages emit no screencast frames: grab one still so the canvas is never blank.
@@ -237,9 +243,18 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     return ownerCall(null, (owner) => owner('Target.createTarget', { url })).then((r) => {
       const id = r.result?.targetId as string | undefined;
       if (!id) { failed(what, r); return null; }
+      markPerson(id);
       if (!closed) watch(id);
       return id;
     }, (e) => { failed(what, null, e); return null; });
+  };
+  // A tab the person opened is never the agent's (agentOf skips it). Its targetCreated may come before
+  // or after the createTarget answer: whichever is second marks it.
+  const markPerson = (id: string) => {
+    const t = map.get(id);
+    if (!t) { opened.add(id); return; }
+    map.set(id, { ...t, by: 'person' });
+    sync();
   };
   const followAgent = () => {
     if (!ready) return;
@@ -280,6 +295,7 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     const id = p.targetInfo?.targetId || p.targetId;
     const known = map.has(id);
     const e = applyEvent(map, method, p, now(), own);
+    if (!known && opened.delete(id) && map.has(id)) map.set(id, { ...map.get(id)!, by: 'person' });
     if (!known && !map.has(id)) return;
     sync(); log(e);
     if (e?.kind === 'nav' || e?.kind === 'open') {
@@ -400,6 +416,19 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       const sid = sess.sid;
       if (!sid) return Promise.resolve(null);
       return new Promise((resolve) => send('Page.captureScreenshot', { format: 'png' }, sid, (r) => resolve(typeof r.result?.data === 'string' ? r.result.data : null)));
+    },
+    front(targetId) {
+      if (!map.has(targetId) || ws.readyState !== 1) return Promise.resolve(false);
+      if (targetId === want && sess.sid) {
+        const sid = sess.sid;
+        return new Promise((resolve) => send('Page.bringToFront', {}, sid, (r) => resolve(!r.error)));
+      }
+      return new Promise((resolve) => {
+        fronting?.done(false);
+        fronting = { id: targetId, done: resolve };
+        watch(targetId);
+        later(() => { if (fronting?.id === targetId) { fronting = null; resolve(false); } }, 3000);
+      });
     },
     screencast(next) {
       shot = { ...SHOT, maxWidth: Math.round(next.maxWidth), maxHeight: Math.round(next.maxHeight) };

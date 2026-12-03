@@ -109,6 +109,23 @@ export async function endOwnHandoff(api: Api, browserId: string, mine: string, r
   return 'ended';
 }
 
+/** What handing control back does: the agent's tab (its newest activity, never a tab the person opened)
+ *  comes back to the front, so the agent goes on where it was, and the tabs the person opened while in
+ *  control are named (they stay open for the agent). `personAtTake`: the person's tabs when control began. */
+export function releasePlan(tabs: readonly { id: string; by?: string }[], agent: string | null, personAtTake: readonly string[]): { front: string | null; opened: string[] } {
+  const ids = new Set(tabs.map((t) => t.id));
+  return {
+    front: agent && ids.has(agent) ? agent : null,
+    opened: tabs.filter((t) => t.by === 'person' && !personAtTake.includes(t.id)).map((t) => t.id),
+  };
+}
+
+/** The toast after handing back: "You opened 2 tabs", or null when the person opened none. */
+export function openedNote(n: number): { text: string; sub: string } | null {
+  if (n <= 0) return null;
+  return { text: n === 1 ? 'You opened 1 tab' : `You opened ${n} tabs`, sub: n === 1 ? 'it stays open for the agent' : 'they stay open for the agent' };
+}
+
 /** Watching, a press on the live page takes control (#3950); not while someone else holds it. */
 export function pressTakes(o: { type: string; controller: Controller; phase: Phase }): boolean {
   return o.type === 'mousePressed' && o.controller === 'agent' && o.phase === 'live';

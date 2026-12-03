@@ -79,3 +79,12 @@ test('relative times', () => {
   assert.equal(ago(0, 3 * 3600_000), '3h');
   assert.equal(ago(0, 2 * 86400_000), '2d');
 });
+
+test('a tab the person opened is never the agent\'s, however new its activity', () => {
+  const tabs = new Map<string, Tab>([
+    ['a', { id: 'a', title: '', url: 'https://a.test/', t: 10, attached: false }],
+    ['p', { id: 'p', title: '', url: 'https://p.test/', t: 99, attached: false, by: 'person' }],
+  ]);
+  assert.equal(agentOf(tabs.values())!.id, 'a');
+  assert.equal(agentOf([tabs.get('p')!]), null);
+});

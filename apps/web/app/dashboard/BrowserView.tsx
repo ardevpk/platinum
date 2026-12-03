@@ -24,7 +24,7 @@ import {
 import { isPasteKey, keyParams, mouseParams, wheelParams } from './live-session';
 import { tabName } from './browser-tabs';
 import {
-  activeHandoff, addressTarget, controllerOf, displayUrl, endOwnHandoff, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose,
+  activeHandoff, addressTarget, controllerOf, displayUrl, endOwnHandoff, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
   phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, timeLeft, uaSummary, uptime,
 } from './browser-view';
 
@@ -65,6 +65,8 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const interactRef = useRef(false);
   const mineRef = useRef(null);
   const endedRef = useRef(new Set());              // handoffs this page ended: a read older than the end must not revive them
+  const personAtTake = useRef([]);                  // the tabs the person had opened when control began
+  const liveRef = useRef(null);
   const heard = (hf) => (hf && endedRef.current.has(hf.id) ? { ...hf, status: 'done' } : hf);
   interactRef.current = interact;
   mineRef.current = mine;
@@ -107,6 +109,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     },
   });
 
+  liveRef.current = live;
   const busyAct = pending[id];
   const phase = phaseOf(b, live, busyAct, gone);
   const controller = controllerOf({ interacting: interact, handoff, mine, now });
@@ -169,6 +172,11 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   // ── control ──
   const take = useCallback(async () => {
     if (controller === 'other' || !canDrive || notShown) return;
+    if (!interactRef.current) {
+      // The person drives the tab they see: an agent's popup does not move the view until control returns.
+      personAtTake.current = live.tabs.filter((t) => t.by === 'person').map((t) => t.id);
+      live.setFollow(false);
+    }
     interactRef.current = true; setInteract(true); setNotice('');
     live.cmd('Page.bringToFront', {});
     cvRef.current?.focus({ preventScroll: true });
@@ -189,17 +197,31 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     }
   }, [api, id, controller, canDrive, notShown, live]);
 
-  const release = useCallback(async () => {
+  // Handing control back: the agent's tab (its newest activity, never one the person opened) comes back
+  // to the front over this page's own link, before the handoff ends, so the agent goes on where it was;
+  // the view follows the agent again; the tabs the person opened stay, and a toast says so.
+  const release = useCallback(async (handBack = true) => {
+    const driving = interactRef.current || !!mineRef.current;
     interactRef.current = false; setInteract(false);
     if (document.activeElement === cvRef.current) cvRef.current?.blur();
     const hid = mineRef.current;
     mineRef.current = null; setMine(null);
+    if (driving && handBack) {
+      const lv = liveRef.current;
+      const plan = releasePlan(lv.tabs, lv.agent, personAtTake.current);
+      if (plan.front) await lv.front(plan.front);
+      lv.setFollow(true);
+      const note = openedNote(plan.opened.length);
+      if (note) topToast(note.text, note.sub);
+    }
     if (!hid) return;
     endedRef.current.add(hid);
     setHandoff((cur) => (cur && cur.id === hid ? { ...cur, status: 'done' } : cur));
     // Only our own: after a missed "handoff ended", the active one may be the next person's.
     try { await endOwnHandoff(api, id, hid); } catch { /* it times out by itself */ }
   }, [api, id]);
+  // Leaving by the header's back button hands control back first.
+  const leave = async () => { if (interactRef.current || mineRef.current) await release(); onClose(); };
 
   const endTheirs = async () => {
     if (!await confirm({
@@ -233,7 +255,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     };
   }, [api, id]);
   // Not live any more (paused, lost, no page): nothing to drive.
-  useEffect(() => { if (!canDrive && interactRef.current) void release(); }, [canDrive]);
+  useEffect(() => { if (!canDrive && interactRef.current) void release(false); }, [canDrive]);
   // Headless Chromium takes input in its front tab only: a switch while driving brings the new tab forward.
   useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);
   // A notice or a refusal from the browser stays a few seconds.
@@ -336,7 +358,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     topToast('Screenshot saved', a.download);
   };
   const doAct = async (kind) => {
-    if (kind !== 'resume') await release();
+    if (kind !== 'resume') await release(false);
     const ok = await act(b, kind);
     if (ok && kind === 'delete') onClose();
     setTick((x) => x + 1);
@@ -364,7 +386,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   return createPortal(h('div', { ref: rootRef, className: 'bv' + (panel ? ' with-panel' : '') + (light ? ' pt-light' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': b ? `Browser ${label(b)}` : 'Browser' },
     // ── header: where you are, the facts, the actions ──
     h('header', { className: 'bv-head' },
-      h(Button, { variant: 'ghost', size: 'sm', onClick: onClose, 'aria-label': 'Back to browsers', title: 'Back to browsers' }, h(Svg, { n: 'back', s: 14 }), h('span', { className: 'bv-wide' }, 'Browsers')),
+      h(Button, { variant: 'ghost', size: 'sm', onClick: leave, 'aria-label': 'Back to browsers', title: 'Back to browsers' }, h(Svg, { n: 'back', s: 14 }), h('span', { className: 'bv-wide' }, 'Browsers')),
       h('div', { className: 'bv-title' },
         h('span', { className: 'bv-name brw-trunc', title: b ? label(b) : id }, b ? label(b) : id),
         b && h(ToneBadge, { cls: badgeClass(busyAct ? 'starting' : b.status) }, busyAct ? busyAct.replace('…', '') : b.status)),
@@ -398,7 +420,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             h(Omnibox, { live, cur, enabled: canDrive, inputRef: addrRef, onDone: () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); } }),
             h('button', { type: 'button', className: 'bv-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow, disabled: !canDrive,
               title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), h('span', { className: 'bv-wide' }, 'Follow agent')),
-            h(ControlPill, { controller, handoff, enabled: canDrive && phase === 'live' && !hidden, now, onTake: take, onRelease: release, onEndTheirs: endTheirs })),
+            h(ControlPill, { controller, handoff, enabled: canDrive && phase === 'live' && !hidden, now, onTake: take, onRelease: () => release(), onEndTheirs: endTheirs })),
           (notice || (live.note && canDrive && live.note !== live.navError)) && h('div', { className: 'bv-note', role: 'status' }, h(Svg, { n: 'info', s: 13 }), h('span', { className: 'brw-trunc' }, notice || live.note))),
 
         // ── the page ──
@@ -511,7 +533,8 @@ function TabStrip({ live, enabled, onNew, onClose, isHidden }) {
         t.id === live.agent && h('span', { className: 'bv-tab-agent', title: 'The agent is on this tab' }),
         off ? h('span', { className: 'bv-tab-off', 'aria-label': 'not shown' }, h(Svg, { n: 'padlock', s: 12 })) : h(Fav, { url: t.url, tint: true }),
         h('span', { className: 'bv-tab-name brw-trunc' }, name),
-        t.id === live.agent && h('span', { className: 'bv-tab-badge', 'aria-label': 'agent' }, h(Svg, { n: 'agent', s: 11 })),
+        t.id === live.agent && h('span', { className: 'bv-tab-badge', title: 'The agent is on this tab', 'aria-label': 'agent' }, h(Svg, { n: 'agent', s: 11 })),
+        t.by === 'person' && t.id !== live.agent && h('span', { className: 'bv-tab-you', title: 'You opened this tab', 'aria-label': 'opened by you' }, h(Svg, { n: 'you', s: 11 })),
         h('button', { type: 'button', className: 'bv-tab-x', tabIndex: -1, disabled: !enabled, 'aria-label': 'Close ' + name,
           onClick: (e) => { e.stopPropagation(); onClose(t.id); } }, h(Svg, { n: 'x', s: 11 })));
     }),

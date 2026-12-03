@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   activeHandoff, addressTarget, controllerOf, displayUrl, fitRect, hiddenTab, hiddenText, hueOf, isInteractive, isSecure, isTransitional, needsRescreen, privateHost,
-  nextAfterClose, phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, searchWithView, SEARCH_URL, timeLeft, uaSummary,
+  nextAfterClose, openedNote, phaseOf, pressTakes, releasePlan, proxyLine, reconnectDelay, screencastSize, searchWithView, SEARCH_URL, timeLeft, uaSummary,
   uptime, viewIdFromSearch,
 } from '../app/dashboard/browser-view';
 
@@ -190,4 +190,16 @@ test('a tab the live view does not show: Chromium\'s own pages and its DevTools 
     'This tab is on a private or internal address (localhost:3000). The live view shows only public web pages.');
   assert.match(hiddenText({ kind: 'internal', where: 'chrome://newtab' }).body, /browser's own pages \(chrome:\/\/newtab\)/);
   assert.match(hiddenText({ kind: 'devtools', where: '127.0.0.1:9222' }).body, /DevTools port \(127\.0\.0\.1:9222\)\. The live view never shows it\./);
+});
+
+test('handing control back: the agent\'s tab to the front, and the tabs the person opened named', () => {
+  const tabs = [{ id: 'A' }, { id: 'P1', by: 'person' }, { id: 'P2', by: 'person' }, { id: 'OLD', by: 'person' }, { id: 'Q' }];
+  // OLD was the person's before this control began; the agent's newest activity is the popup Q.
+  assert.deepEqual(releasePlan(tabs, 'Q', ['OLD']), { front: 'Q', opened: ['P1', 'P2'] });
+  // The agent's tab closed meanwhile, or there is none: nothing to bring forward.
+  assert.deepEqual(releasePlan(tabs, 'GONE', []), { front: null, opened: ['P1', 'P2', 'OLD'] });
+  assert.deepEqual(releasePlan([], null, []), { front: null, opened: [] });
+  assert.deepEqual(openedNote(2), { text: 'You opened 2 tabs', sub: 'they stay open for the agent' });
+  assert.deepEqual(openedNote(1), { text: 'You opened 1 tab', sub: 'it stays open for the agent' });
+  assert.equal(openedNote(0), null);
 });

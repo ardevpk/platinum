@@ -37,6 +37,8 @@ export type LiveView = LiveSnapshot & {
   screencast: (shot: Shot) => void;
   /** A full-quality PNG of the shown tab (base64), or null. */
   screenshot: () => Promise<string | null>;
+  /** Bring a tab to the front (shown first); false when it could not. */
+  front: (id: string) => Promise<boolean>;
   canvases: { current: Set<HTMLCanvasElement> };
   /** An offscreen copy of the newest frame, for a canvas mounted later. */
   last: { current: HTMLCanvasElement | null };
@@ -172,6 +174,7 @@ export function useLiveView(opts: {
     closeTab: (id) => sessionRef.current?.closeTab(id) ?? Promise.resolve(false),
     screencast: (shot) => { shotRef.current = shot; sessionRef.current?.screencast(shot); },
     screenshot: () => sessionRef.current?.screenshot() ?? Promise.resolve(null),
+    front: (id) => sessionRef.current?.front(id) ?? Promise.resolve(false),
     canvases,
     last,
     sess: { get current() { return sessionRef.current?.viewport ?? { w: 1920, h: 1080 }; } },
