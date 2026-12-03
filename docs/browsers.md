@@ -897,7 +897,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 - It does not solve reCAPTCHA, hCaptcha or GeeTest.
 - The create's answer says `"solve_captchas": true`. The setting is fixed at create.
 - `400` with `web_bot_auth: true`, or with `fingerprint: false`.
-- On Dev, with a Playwright client that never clicks: the managed Turnstile widget and the challenge page passed in every try, headless and headful, with and without the managed proxy.
+- On Dev, with a Playwright client that never clicks, headless browsers passed every try: the managed Turnstile widget 20 of 20 and the challenge page 20 of 20, with and without the managed proxy. Headful browsers with the managed proxy passed the widget 24 of 27 and the challenge page 32 of 40. They missed while the 2 GB browser was short of memory and Chromium was stopped to free it.
 
 ### Web Bot Auth browsers never solve
 
