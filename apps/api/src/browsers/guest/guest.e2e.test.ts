@@ -86,6 +86,13 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   const { targetId } = await c!.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
   const { sessionId } = await c!.send('Target.attachToTarget', { targetId, flatten: true });
   await c!.send('Runtime.enable', {}, sessionId);
+  // The tab is still loading the site: wait for it, as a client does before it evaluates (an
+  // evaluate that lands while the document commits answers an error).
+  for (let i = 0; i < 100; i++) {
+    const state = await c!.send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true }, sessionId);
+    if (state?.result?.value === 'complete') break;
+    await Bun.sleep(50);
+  }
   const res = await c!.send('Runtime.evaluate', { expression: PROBE, awaitPromise: true, returnByValue: true }, sessionId);
   expect(res.exceptionDetails).toBeUndefined();
   const r = res.result.value;
@@ -113,6 +120,8 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   expect(r.cyclic).toBe('TypeError');
   expect(r.frame).toEqual(['function get deviceMemory() { [native code] }', 'function toString() { [native code] }']);
   expect(r.symbols).toBe(0);
-  // console.table goes out as a log: a table of a large object costs no more than its log.
-  expect(r.tableMs).toBeLessThan(10 * Math.max(r.logMs, 0.1));
+  // A table of a large object costs what it costs with no client: the client's Runtime.enable
+  // never reaches Chromium (cdp-proxy.cjs part 4). With it on, Chromium previews every row of it
+  // for the client: 52-56 ms here, against 0-0.2 ms.
+  expect(r.tableMs).toBeLessThan(10);
 }, 30_000);
