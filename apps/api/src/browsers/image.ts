@@ -238,7 +238,14 @@ fi`;
  *  prompt is never answered, so nothing is granted). Each key is on a line of its own between
  *  others, so the file stays valid JSON; the rest of the policy is left as it is. */
 const POLICY_FILE = '/etc/chromium/policies/managed/policy.json';
-const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' ${POLICY_FILE}`;
+/** The image's policy also opens every new tab on https://start.duckduckgo.com/ (NewTabPageLocation):
+ *  each boot's first tab and every tab a CDP client opened loaded DuckDuckGo, through the customer's
+ *  proxy when there is one (e2e 2026-12-03). New tabs open about:blank, Chromium's own CDP default.
+ *  AllowFileSelectionDialogs false: a file input clicked without interception opened a GTK dialog in a
+ *  headful browser that nothing (CDP, the screencast, the live view) could see, holding X focus until
+ *  its tab closed; an intercepted file chooser (Playwright's, Puppeteer's) works as before. Every edit
+ *  is idempotent: a cold boot runs it again on the same file. */
+export const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i -e '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' -e 's#"NewTabPageLocation": *"[^"]*"#"NewTabPageLocation": "about:blank"#' ${POLICY_FILE} && { grep -q '"AllowFileSelectionDialogs"' ${POLICY_FILE} || sed -i '0,/^{/s//{\\n  "AllowFileSelectionDialogs": false,/' ${POLICY_FILE}; }`;
 
 /** Restricted CDP's enforcing layer inside Chromium: a managed policy the supervisor writes before
  *  Chromium starts, for a browser whose env names the mode (CDP_ACCESS_ENV). Its URLBlocklist
@@ -315,6 +322,9 @@ const guestBundle = (flags: readonly string[]) => brotliCompressSync(JSON.string
   'stealth.cjs': minifier.transformSync(STEALTH_JS),
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
   'watch.sh': WATCH_SH,
+  // The image's managed policy, edited before any Chromium starts (UNBLOCK_PERMISSIONS); a file, so
+  // the entrypoint stays under its cap.
+  'policy.sh': UNBLOCK_PERMISSIONS,
   'wba-signer.js': shrinker.transformSync(WBA_SIGNER_SCRIPT),
 }), { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }).toString('base64');
 /** The files a supervisor writes into the run directory, by name, as the guest unpacks them. */
@@ -435,13 +445,13 @@ function supervisor(flags: readonly string[], fingerprintFlags: string, display:
   return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR} L=${LAUNCH_DIR}
 ${DROP_IMAGE_CA}
-${UNBLOCK_PERMISSIONS}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 [ -L ${WBA_DIR} ] && rm -f ${WBA_DIR}
 mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
 chmod 711 $L
 chmod 700 ${WBA_DIR}
 echo ${guestBundle(flags)} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
+sh $R/policy.sh
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &
