@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  keyParams, linkFromFragment, modifiers, mouseParams, openLiveSession, wheelParams, type LiveSnapshot, type SocketLike,
+  keyParams, linkFromFragment, modifiers, mouseParams, normalizeAddress, openLiveSession, wheelParams, type LiveSnapshot, type SocketLike,
 } from '../app/dashboard/live-session';
 
 type Sent = { id: number; method: string; params: any; sessionId?: string };
@@ -183,4 +183,74 @@ test('a live page opens only a live link on an allowed host', () => {
     '#javascript:alert(1)',
   ]) assert.equal(linkFromFragment(bad, ['platinum.dev']), null, bad);
   assert.equal(linkFromFragment('#wss://3000-x.sbx.example.org/?t=lv1.a.b', ['platinum.dev', '.example.org']), 'wss://3000-x.sbx.example.org/?t=lv1.a.b');
+});
+
+test('the address bar opens web pages: a host gets https, other schemes and words are refused', () => {
+  assert.equal(normalizeAddress('example.com'), 'https://example.com/');
+  assert.equal(normalizeAddress('  news.ycombinator.com/item?id=1 '), 'https://news.ycombinator.com/item?id=1');
+  assert.equal(normalizeAddress('localhost:3000/x'), 'https://localhost:3000/x');
+  assert.equal(normalizeAddress('http://a.example/p'), 'http://a.example/p');
+  assert.equal(normalizeAddress('HTTPS://A.example'), 'https://a.example/');
+  assert.equal(normalizeAddress('about:blank'), 'about:blank');
+  for (const bad of ['', '   ', 'javascript:alert(1)', 'file:///etc/passwd', 'chrome://settings', 'data:text/html,x', 'two words', 'nodot']) {
+    assert.equal(normalizeAddress(bad), null, bad);
+  }
+});
+
+test('navigation: open a tab and watch it, go to an address in the watched tab, step through history, reload', async () => {
+  const h = harness({
+    reply: (m) => {
+      switch (m.method) {
+        case 'Target.createTarget': return { result: { targetId: 'N' } };
+        case 'Page.navigate': return { result: { frameId: 'f' } };
+        case 'Page.getNavigationHistory': return { result: { currentIndex: 1, entries: [{ id: 11, url: 'https://a.example/' }, { id: 12, url: 'https://b.example/' }] } };
+        default: return browser(m);
+      }
+    },
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  // A new tab: created at about:blank, then attached and screencast.
+  assert.equal(await h.session.openTab(), 'N');
+  await h.settle();
+  const created = h.sent.find((m) => m.method === 'Target.createTarget')!;
+  assert.deepEqual(created.params, { url: 'about:blank' });
+  assert.equal(created.sessionId, undefined);
+  assert.ok(h.sent.some((m) => m.method === 'Target.attachToTarget' && m.params.targetId === 'N'));
+  assert.equal(h.state.watched, 'N');
+  // Typed address: normalized, sent to the watched tab's session.
+  assert.equal(await h.session.navigate('example.com'), true);
+  const nav = h.sent.filter((m) => m.method === 'Page.navigate').at(-1)!;
+  assert.deepEqual([nav.params, nav.sessionId], [{ url: 'https://example.com/' }, 's-N']);
+  // A refused address sends nothing.
+  const before = h.sent.length;
+  assert.equal(await h.session.navigate('javascript:alert(1)'), false);
+  assert.equal(h.sent.length, before);
+  // Back from entry 12 goes to entry 11; forward from the end goes nowhere.
+  h.session.history(-1);
+  await h.settle(); await h.settle();
+  assert.deepEqual(h.sent.filter((m) => m.method === 'Page.navigateToHistoryEntry').map((m) => [m.params.entryId, m.sessionId]), [[11, 's-N']]);
+  h.session.history(1);
+  await h.settle(); await h.settle();
+  assert.equal(h.sent.filter((m) => m.method === 'Page.navigateToHistoryEntry').length, 1);
+  h.session.reload();
+  assert.deepEqual([h.sent.at(-1)!.method, h.sent.at(-1)!.sessionId], ['Page.reload', 's-N']);
+});
+
+test('with no tab shown, an address opens a new tab on it; a refused tab says why', async () => {
+  const h = harness({
+    reply: (m) => {
+      if (m.method === 'Target.getTargets') return { result: { targetInfos: [] } };
+      if (m.method === 'Target.createTarget') return m.params.url === 'https://ok.example/' ? { result: { targetId: 'T' } } : { error: { message: 'refused by the filter' } };
+      return browser(m);
+    },
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(h.state.note, 'no open page');
+  assert.equal(await h.session.navigate('ok.example'), true);
+  assert.deepEqual(h.sent.find((m) => m.method === 'Target.createTarget')!.params, { url: 'https://ok.example/' });
+  assert.equal(h.state.watched, 'T');
+  assert.equal(await h.session.openTab('https://no.example/'), null);
+  assert.match(String(h.state.note), /could not open a tab: refused by the filter/);
 });

@@ -22,6 +22,13 @@ export type LiveView = LiveSnapshot & {
   cmd: (method: string, params?: object) => void;
   /** A browser-level call that waits for its answer. */
   call: LiveSession['call'];
+  /** Open a tab (about:blank by default) and show it; stops following the agent. */
+  openTab: (url?: string) => Promise<string | null>;
+  /** Go to what the user typed, in the shown tab (or a new one); stops following the agent. */
+  navigate: (input: string) => Promise<boolean>;
+  /** Back (-1) or forward (+1) in the shown tab. */
+  history: (delta: -1 | 1) => void;
+  reload: () => void;
   canvases: { current: Set<HTMLCanvasElement> };
   /** An offscreen copy of the newest frame, for a canvas mounted later. */
   last: { current: HTMLCanvasElement | null };
@@ -134,6 +141,10 @@ export function useLiveView(opts: {
     start: () => { void start(); },
     cmd: (method, params) => sessionRef.current?.cmd(method, params),
     call: (method, params) => sessionRef.current?.call(method, params) ?? Promise.resolve({ error: { message: 'not connected' } }),
+    openTab: (url) => { followRef.current = false; setFollowState(false); return sessionRef.current?.openTab(url) ?? Promise.resolve(null); },
+    navigate: (input) => { followRef.current = false; setFollowState(false); return sessionRef.current?.navigate(input) ?? Promise.resolve(false); },
+    history: (delta) => sessionRef.current?.history(delta),
+    reload: () => sessionRef.current?.reload(),
     canvases,
     last,
     sess: { get current() { return sessionRef.current?.viewport ?? { w: 1920, h: 1080 }; } },

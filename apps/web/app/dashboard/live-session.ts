@@ -68,6 +68,15 @@ export type LiveSession = {
   cmd(method: string, params?: object): void;
   /** A browser-level call that waits for its answer (Platinum.getLiveInfo, Platinum.completeHandoff). */
   call(method: string, params?: object): Promise<Msg>;
+  /** Open a tab on `url` (default about:blank) and show it. Resolves with the tab's id, or null. */
+  openTab(url?: string): Promise<string | null>;
+  /** Go to what the user typed (normalizeAddress) in the watched tab, or a new tab when none is
+   *  shown. Resolves false when the address is refused or the browser refused the navigation. */
+  navigate(input: string): Promise<boolean>;
+  /** One step back (-1) or forward (+1) in the watched tab's history; nothing at either end. */
+  history(delta: -1 | 1): void;
+  /** Reload the watched tab. */
+  reload(): void;
   /** The caller painted a frame of `sessionId`: the view is live once the watched tab has painted. */
   painted(sessionId: string): void;
   /** Whether a frame of `sessionId` would still be shown (a slow decode must not paint the old tab). */
@@ -126,6 +135,15 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, sid, (s) => { if (s.result?.data && sid === sess.sid) deps.onFrame(s.result.data, sid); });
     });
   };
+  const openTab = (url = 'about:blank'): Promise<string | null> => new Promise((resolve) => {
+    if (ws.readyState !== 1) return resolve(null);
+    send('Target.createTarget', { url }, undefined, (r) => {
+      const id = r.result?.targetId as string | undefined;
+      if (!id) { deps.onChange({ note: `could not open a tab: ${r.error?.message ?? 'refused'}` }); return resolve(null); }
+      watch(id);
+      resolve(id);
+    });
+  });
   const followAgent = () => {
     if (!ready) return;
     const a = agentOf(map.values());
@@ -235,6 +253,32 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     cmd(method, params) {
       if (sess.sid) send(method, params, sess.sid);
     },
+    openTab,
+    navigate(input) {
+      const url = normalizeAddress(input);
+      if (!url) return Promise.resolve(false);
+      const sid = sess.sid;
+      if (!sid) return openTab(url).then((id) => !!id);
+      return new Promise((resolve) => {
+        send('Page.navigate', { url }, sid, (r) => {
+          const why = r.error?.message || r.result?.errorText;
+          if (why) deps.onChange({ note: `could not open ${url}: ${why}` });
+          resolve(!why);
+        });
+      });
+    },
+    history(delta) {
+      const sid = sess.sid;
+      if (!sid) return;
+      send('Page.getNavigationHistory', {}, sid, (r) => {
+        const at = r.result?.currentIndex, entries = r.result?.entries;
+        const to = typeof at === 'number' && Array.isArray(entries) ? entries[at + delta] : undefined;
+        if (to && sid === sess.sid) send('Page.navigateToHistoryEntry', { entryId: to.id }, sid);
+      });
+    },
+    reload() {
+      if (sess.sid) send('Page.reload', {}, sess.sid);
+    },
     call(method, params) {
       return new Promise((resolve) => {
         if (ws.readyState !== 1) return resolve({ error: { message: 'not connected' } });
@@ -253,6 +297,26 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       try { ws.close(); } catch { /* already closed */ }
     },
   };
+}
+
+// ── address bar: what a person typed, as the URL the tab goes to ───────────
+
+/** What a person typed into the live view's address bar, as a URL: an http(s) URL as it is,
+ *  about:blank, or a host (with an optional port and path) given https://. Anything else (a
+ *  javascript:, file:, chrome: or data: URL, words with spaces) is null: the address bar opens web
+ *  pages, and a restricted browser would refuse the rest anyway. */
+export function normalizeAddress(input: string): string | null {
+  const s = (input || '').trim();
+  if (!s) return null;
+  if (s === 'about:blank') return s;
+  if (/^https?:\/\//i.test(s)) {
+    try { return new URL(s).href; } catch { return null; }
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[^/:]+:\d+(\/|$)/.test(s)) return null;   // another scheme (host:port is fine)
+  if (/\s/.test(s)) return null;
+  const host = s.split(/[/?#]/)[0].replace(/:\d+$/, '');
+  if (!(host === 'localhost' || host.includes('.') || /^\[[0-9a-f:]+\]$/i.test(host))) return null;
+  try { return new URL('https://' + s).href; } catch { return null; }
 }
 
 // ── input: a pointer or key event, as the CDP Input command it becomes ─────

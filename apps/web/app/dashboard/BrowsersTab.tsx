@@ -22,7 +22,7 @@ import { useLiveView } from './use-live';
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
-  ArrowRight, ArrowsClockwise, CaretDown, Check, Clock, CopySimple as Copy, CornersOut, Cpu, Crosshair, Cursor,
+  ArrowLeft, ArrowRight, ArrowClockwise, ArrowsClockwise, CaretDown, Check, Clock, CopySimple as Copy, CornersOut, Cpu, Crosshair, Cursor,
   FloppyDisk, Globe, Lock, Memory, Pause, Play, Plus, Trash, X,
 } from '@phosphor-icons/react';
 import { createPortal } from 'react-dom';
@@ -53,7 +53,7 @@ const errText = (e) => String(e?.body?.error || e?.message || e);
 const ICONS = {
   globe: Globe, cpu: Cpu, mem: Memory, clock: Clock, copy: Copy, rotate: ArrowsClockwise, max: CornersOut, lock: Lock,
   follow: Crosshair, pointer: Cursor, plus: Plus, x: X, arrow: ArrowRight, chev: CaretDown, pause: Pause, play: Play,
-  trash: Trash, check: Check, save: FloppyDisk,
+  trash: Trash, check: Check, save: FloppyDisk, back: ArrowLeft, fwd: ArrowRight, reload: ArrowClockwise,
 };
 function Svg({ n, s = 14 }) {
   return h(ICONS[n], { size: s, 'aria-hidden': true });
@@ -139,8 +139,12 @@ function LiveScreen({ live, browser, onOpen }) {
         running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
         !running && browser.status === 'paused' && h(Svg, { n: 'pause', s: 13 }),
         h('span', null, msg),
-        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'))));
+        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'),
+        noPage(live, browser) && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.openTab().then(() => onOpen()); } }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))));
 }
+
+/** Running and connected, but no page to show: the browser has no tab open yet. */
+const noPage = (live, browser) => browser.status === 'running' && !live.watched && live.note === 'no open page';
 
 const KIND_ICON = { open: 'plus', close: 'x', nav: 'arrow', title: 'globe' };
 function Activity({ trail }) {
@@ -178,7 +182,37 @@ const FollowToggle = ({ live }) => h('button', { className: 'brw-follow' + (live
   title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 12 }), 'Follow agent');
 
 // ── enlarged view: a browser window in the middle, the page blurred behind ──
+// The live view's address bar: back, forward, reload, the shown tab's URL (type another and press
+// Enter to go there, Escape to put the URL back), and a new tab. With no tab open, typing an address
+// opens one on it. Navigation goes over the same socket as the view (live-session.ts), so a
+// restricted browser's filter decides what it may open.
+function AddressBar({ live, enabled, inputRef }) {
+  const cur = live.tabs.find((t) => t.id === live.watched);
+  const shown = cur ? (cur.url === 'about:blank' ? '' : cur.url) : '';
+  const [text, setText] = useState(shown);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => { if (!editing) setText(shown); }, [shown, editing]);
+  const go = async (e) => {
+    e.preventDefault();
+    const ok = await live.navigate(text);
+    if (ok) { setEditing(false); inputRef.current?.blur(); }
+  };
+  const nav = (label, icon, onClick, disabled) => h('button', { type: 'button', className: 'brw-nav', 'aria-label': label, title: label, disabled, onClick }, h(Svg, { n: icon, s: 13 }));
+  return h('form', { className: 'brw-url brw-addr', onSubmit: go },
+    nav('Back', 'back', () => live.history(-1), !enabled || !cur),
+    nav('Forward', 'fwd', () => live.history(1), !enabled || !cur),
+    nav('Reload', 'reload', () => live.reload(), !enabled || !cur),
+    h('input', { ref: inputRef, className: 'brw-addr-input', value: text, disabled: !enabled, spellCheck: false, autoComplete: 'off',
+      'aria-label': 'Address', placeholder: cur ? 'Type a URL and press Enter' : 'Open a page: type a URL and press Enter',
+      onFocus: (e) => { setEditing(true); e.target.select(); },
+      onBlur: () => setEditing(false),
+      onChange: (e) => setText(e.target.value),
+      onKeyDown: (e) => { e.stopPropagation(); if (e.key === 'Escape') { setText(shown); e.currentTarget.blur(); } } }),
+    nav('New tab', 'plus', () => live.openTab().then(() => inputRef.current?.focus()), !enabled));
+}
+
 function LiveWindow({ live, browser, onClose }) {
+  const addrRef = useRef(null);
   const [interact, setInteract] = useState(false);
   const [menu, setMenu] = useState(false);
   const interactRef = useRef(false);
@@ -249,8 +283,7 @@ function LiveWindow({ live, browser, onClose }) {
               t.id === live.agent && h('span', { className: 'brw-agent' }, 'agent'))))),
           h('button', { onClick: onClose, className: 'drawer-x', 'aria-label': 'close', style: { margin: '0 0 4px' } }, '×')),
         h('div', { className: 'brw-win-addr' },
-          h('div', { className: 'brw-url' }, h(Svg, { n: 'lock', s: 12 }),
-            h('span', { className: 'brw-trunc' }, cur ? (urlLabel(cur.url) || tabName(cur)) : (live.note || 'connecting…'))),
+          h(AddressBar, { live, enabled: browser.status === 'running' && live.state !== 'closed', inputRef: addrRef }),
           h('div', { className: 'brw-seg' },
             h('button', { className: live.follow ? 'on' : '', title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), 'Follow agent'),
             h('button', { className: interact ? 'on' : '', disabled: !isLive, title: 'Send your mouse and keyboard to the page', onClick: () => setInteract(!interact) }, h(Svg, { n: 'pointer', s: 13 }), 'Take control'))),
@@ -260,7 +293,10 @@ function LiveWindow({ live, browser, onClose }) {
             onMouseDown: mouse('mousePressed'), onMouseUp: mouse('mouseReleased'), onMouseMove: mouse('mouseMoved'),
             onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
             onKeyDown: key('keyDown'), onKeyUp: key('keyUp') }),
-          interact && h('div', { className: 'brw-driving' })),
+          interact && h('div', { className: 'brw-driving' }),
+          noPage(live, browser) && h('div', { className: 'brw-msg' },
+            h('span', null, 'No tab is open.'),
+            h(Button, { variant: 'ghost', size: 'sm', onClick: () => live.openTab().then(() => addrRef.current?.focus()) }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))),
         h('div', { className: 'brw-win-foot' },
           h('span', { className: dotClass(live, browser.status) }),
           h('span', { className: 'text-zinc-300' }, label(browser)),
