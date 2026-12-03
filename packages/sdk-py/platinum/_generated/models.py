@@ -1618,6 +1618,7 @@ class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
     cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
+    solve_captchas: bool | None = Field(None, description="On the create's answer: whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.")
 
 
 class RootDisk(BaseModel):

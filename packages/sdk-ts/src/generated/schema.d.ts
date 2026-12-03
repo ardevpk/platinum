@@ -1917,6 +1917,8 @@ export interface components {
              * @enum {string}
              */
             cdp_access?: "full" | "restricted";
+            /** @description On the create's answer: whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes. */
+            solve_captchas?: boolean;
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -4960,6 +4962,11 @@ export interface operations {
                         /** @description One of your organization's signing keys (GET /v1/browsers/signing-keys). */
                         key_id: string;
                     };
+                    /**
+                     * @description The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create. 400 with web_bot_auth or fingerprint false. Sites' terms may forbid automated solving.
+                     * @default false
+                     */
+                    solve_captchas?: boolean;
                     /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it. */
                     metadata?: {
                         [key: string]: string;

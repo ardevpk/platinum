@@ -1349,7 +1349,8 @@ class _Browsers:
                cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
                web_bot_auth: Union[bool, dict[str, str], None] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+               metadata: Optional[Dict[str, str]] = None,
+               solve_captchas: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -1372,12 +1373,16 @@ class _Browsers:
         platform's key; ``web_bot_auth={"key_id": ...}`` under one of your organization's own keys
         (``browsers.signing_keys``).
         ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
-        ``list(metadata=...)`` finds the browsers that carry it."""
+        ``list(metadata=...)`` finds the browsers that carry it.
+        ``solve_captchas=True``: the browser clicks the checkbox of a Cloudflare Turnstile widget or
+        challenge page itself, for any client (not reCAPTCHA, hCaptcha or GeeTest); refused with
+        ``web_bot_auth`` or ``fingerprint=False``."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
+                           "solve_captchas": solve_captchas}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

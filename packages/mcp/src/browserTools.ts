@@ -631,15 +631,22 @@ export function registerBrowserTools(
         + 'verify signed agents recognise it as an automated agent. It says the browser is automated: leave it off unless the user asks.'),
       cdp_access: z.enum(['full', 'restricted']).optional().describe('restricted: every CDP client of the browser, these tools '
         + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
+      // Offered only with the opt-in solve group, as browser_captcha_solve is.
+      ...(can('solve') ? {
+        solve_captchas: z.boolean().optional().describe('The browser clicks Cloudflare Turnstile and challenge checkboxes itself while '
+          + 'you work. Use it only when the user asked you to get past CAPTCHAs: sites\' terms may forbid automated solving. '
+          + 'Not with web_bot_auth. Fixed at create; default off.'),
+      } : {}),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, solve_captchas }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
         name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, ...(country ? { fingerprint: { country } } : {}),
+        ...(can('solve') && solve_captchas !== undefined ? { solve_captchas } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
