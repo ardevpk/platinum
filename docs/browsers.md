@@ -164,12 +164,13 @@ What a restricted browser refuses:
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
 - The browser's files: file uploads by path (`DOM.setFileInputFiles`) and navigation to `file://`.
 - The browser's own machine. Navigation, new tabs and rewritten requests cannot go to `localhost`, loopback, private or link-local addresses.
-- Chromium's DevTools port, on any host. A browser policy also blocks pages that send themselves there, or to `file://`.
-- Chromium's own pages, such as `chrome://` settings. A restricted browser starts on `about:blank`.
-- Sessions on a page that moves to one of those. The page is judged by where it is now, not where it was.
+- Chromium's DevTools port, on any host, and Chromium's own pages, such as `chrome://` settings. A restricted browser starts on `about:blank`.
+- Response bodies of anything but the public web, and sessions on a page that moved off it.
 - Downloads outside one fixed folder. A client's `downloadPath` is replaced.
 - History steps to entries the client has not listed. Playwright's and Puppeteer's `goBack` list them first and work.
 - Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
+
+Two layers enforce this. A Chromium policy keeps every page off `file://`, Chromium's own pages and its DevTools port, however the page got there. The CDP filter allows listed methods only and strips cookie data from events. The filter answers no client until it has proven the policy in force; otherwise every connection gets a 503. On its own, the filter cannot stop a page's own script or a redirect from moving it. It checks addresses by name, so a public name that points at the browser's machine passes.
 
 The filter lists the methods it allows, not the ones it blocks. A method Chromium adds later is refused until Platinum lists it. A refused call answers a CDP error that names the method. The connection stays open.
 

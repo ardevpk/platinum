@@ -9,14 +9,14 @@ import { hostname, networkInterfaces } from 'node:os';
 type Verdict = { forward?: string; reply?: string };
 type Target = { targetId?: string; type?: string; url?: string };
 type Sessions = Map<string, Target>;
-type State = { sessions: Sessions; targets: Map<string, Target>; history: Map<string, Map<number, string>>; asked: Map<string, number>; paused: Map<string, string> };
+type State = { sessions: Sessions; targets: Map<string, Target>; history: Map<string, Map<number, string>>; asked: Map<string, number>; paused: Map<string, string>; requests: Map<string, string> };
 type Watch = (port: number, onReady: () => void, onLost: (why: string) => void) => { targets: Map<string, Target>; close(): void };
 const filter = require('./cdp-filter.cjs') as {
   command(text: string, sessions: Sessions, st?: State): Verdict;
   event(text: string, sessions: Sessions, st?: State): string | null;
   historyAnswer(text: string, st: State): void;
   newState(sessions?: Sessions): State;
-  relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void, opts?: { watch?: Watch }): void;
+  relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void, opts?: { watch?: Watch; prove?: () => Promise<boolean> }): void;
   webUrl(u: unknown): boolean;
   METHODS: Set<string>;
   MAX_CLIENT_MESSAGE: number;
@@ -81,8 +81,11 @@ test('what Playwright, Puppeteer, the live view and CAPTCHA tooling send is forw
   // The history step names an entry the session was shown, as goBack does after getNavigationHistory.
   const st = filter.newState(web);
   st.history.set('S', new Map([[3, 'https://example.com/before']]));
+  // Bodies are read for requests the session's Network events named (Playwright and Puppeteer enable Network first).
+  st.requests.set('S R1', 'https://example.com/app.js');
   for (const method of [...CLIENT_METHODS, ...LIVE_VIEW]) {
     const params = method === 'Page.navigate' ? { url: 'https://example.com/' }
+      : method === 'Network.getResponseBody' ? { requestId: 'R1' }
       : method === 'Target.attachToTarget' ? { targetId: 'T', flatten: true }
       : method === 'Target.setAutoAttach' ? { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }
       : method === 'Page.navigateToHistoryEntry' ? { entryId: 3 }
@@ -401,12 +404,13 @@ function fakeWatch(readyNow = true) {
   return { w, watch };
 }
 
-/** A client, the proxy's two ends with the relay between them, and a fake Chromium. */
-async function rig(head: Buffer = Buffer.alloc(0), answer = ANSWER, fake = fakeWatch()) {
+/** A client, the proxy's two ends with the relay between them, and a fake Chromium. The policy
+ *  proof (policyProven) answers `prove`: proven unless a test says otherwise. */
+async function rig(head: Buffer = Buffer.alloc(0), answer = ANSWER, fake = fakeWatch(), prove: () => Promise<boolean> = async () => true) {
   const [client, proxyClient] = await pair();
   const [proxyUp, chromium] = await pair();
   const logs: string[] = [];
-  filter.relay(proxyClient, proxyUp, head, (...a) => logs.push(a.join(' ')), { watch: fake.watch });
+  filter.relay(proxyClient, proxyUp, head, (...a) => logs.push(a.join(' ')), { watch: fake.watch, prove });
   const atClient = sink(client), atChromium = sink(chromium);
   chromium.write(answer);
   await until(() => atClient.all().length >= answer.length);
@@ -518,7 +522,7 @@ for (const [name, bytes, chromiumSide] of [
 test('relay: a handshake answer that agrees to an extension closes both sockets', async () => {
   const [client, proxyClient] = await pair();
   const [proxyUp, chromium] = await pair();
-  filter.relay(proxyClient, proxyUp, Buffer.alloc(0), () => {}, { watch: fakeWatch().watch });
+  filter.relay(proxyClient, proxyUp, Buffer.alloc(0), () => {}, { watch: fakeWatch().watch, prove: async () => true });
   const atClient = sink(client), atChromium = sink(chromium);
   chromium.write(ANSWER.replace('\r\n\r\n', '\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n'));
   expect(await Promise.race([Promise.all([atClient.closed, atChromium.closed]).then(() => true), Bun.sleep(3000).then(() => false)])).toBe(true);
@@ -576,4 +580,116 @@ test('relay: a history answer the client asked for is read, so its entries can b
   await Bun.sleep(50);
   expect(JSON.parse(r.framesAtClient()[2].payload.toString())).toMatchObject({ id: 2, error: { code: -32602 } });
   expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([1, 3]);
+});
+
+// ── review fixes, round 2: the policy proof, navigation events, resource reads, drops ─────────
+
+test('relay: until the policy is proven the client gets no handshake and nothing goes on; unproven, a 503', async () => {
+  let prove!: (ok: boolean) => void;
+  const proof = new Promise<boolean>((r) => { prove = r; });
+  const head = wsFrame(1, JSON.stringify({ id: 1, method: 'Browser.getVersion' }), { mask: true });
+  const [client, proxyClient] = await pair();
+  const [proxyUp, chromium] = await pair();
+  const logs: string[] = [];
+  filter.relay(proxyClient, proxyUp, head, (...a) => logs.push(a.join(' ')), { watch: fakeWatch().watch, prove: () => proof });
+  const atClient = sink(client), atChromium = sink(chromium);
+  chromium.write(ANSWER);
+  chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 'X', type: 'page', url: 'about:blank' } } })));
+  client.write(wsFrame(1, JSON.stringify({ id: 2, method: 'Target.getTargets' }), { mask: true }));
+  await Bun.sleep(150);
+  expect([atClient.all().length, atChromium.all().length]).toEqual([0, 0]);
+  prove(false);
+  expect(await Promise.race([Promise.all([atClient.closed, atChromium.closed]).then(() => true), Bun.sleep(3000).then(() => false)])).toBe(true);
+  expect(atClient.all().toString()).toBe('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  expect(atChromium.all().length).toBe(0);
+  expect(logs.join('\n')).toContain('not proven to enforce the restricted policy');
+});
+
+test('relay: once proven, the held handshake, Chromium\'s events and the client\'s messages go on in order', async () => {
+  let prove!: (ok: boolean) => void;
+  const proof = new Promise<boolean>((r) => { prove = r; });
+  const r = await (async () => {
+    const [client, proxyClient] = await pair();
+    const [proxyUp, chromium] = await pair();
+    filter.relay(proxyClient, proxyUp, wsFrame(1, JSON.stringify({ id: 1, method: 'Browser.getVersion' }), { mask: true }), () => {}, { watch: fakeWatch().watch, prove: () => proof });
+    return { client, chromium, atClient: sink(client), atChromium: sink(chromium) };
+  })();
+  r.chromium.write(ANSWER);
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 'X', type: 'page', url: 'about:blank' } } })));
+  await Bun.sleep(100);
+  expect(r.atClient.all().length).toBe(0);
+  prove(true);
+  await until(() => r.atClient.all().length > ANSWER.length && readFrames(r.atChromium.all()).length >= 1);
+  expect(r.atClient.all().subarray(0, ANSWER.length).toString()).toBe(ANSWER);
+  expect(JSON.parse(readFrames(r.atClient.all().subarray(ANSWER.length))[0].payload.toString()).method).toBe('Target.targetCreated');
+  expect(JSON.parse(readFrames(r.atChromium.all())[0].payload.toString())).toEqual({ id: 1, method: 'Browser.getVersion' });
+});
+
+test('a session is judged by where its own main frame is going, from its navigation events, before Chromium commits', () => {
+  const st = filter.newState(new Map());
+  ev({ method: 'Target.attachedToTarget', params: { sessionId: 'A', targetInfo: { targetId: 'T1', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } }, st.sessions);
+  const go = (method: string, params: object) => filter.event(JSON.stringify({ method, sessionId: 'A', params }), st.sessions, st);
+  const evaluate = () => filter.command(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'A' }), st.sessions, st);
+  // A child frame's navigation decides nothing for the session.
+  go('Page.frameStartedNavigating', { frameId: 'CHILD', url: 'file:///etc/passwd', loaderId: 'L', navigationType: 'differentDocument' });
+  expect(evaluate().forward).toBeDefined();
+  // history.back() to a file:// entry: refused from the start of the navigation.
+  go('Page.frameStartedNavigating', { frameId: 'T1', url: 'file:///var/lib/platinum-browser/downloads/x.html', loaderId: 'L', navigationType: 'historyDifferentDocument' });
+  expect(refusal(evaluate())?.error.message).toContain('refused on file:///var/lib/platinum-browser/downloads/x.html');
+  go('Page.frameNavigated', { frame: { id: 'T1', url: 'file:///var/lib/platinum-browser/downloads/x.html', loaderId: 'L' }, type: 'Navigation' });
+  expect(refusal(evaluate())?.error.code).toBe(-32601);
+  // A page script sending itself to the DevTools port: frameRequestedNavigation names it first.
+  go('Page.frameNavigated', { frame: { id: 'T1', url: 'https://b.example/', loaderId: 'M' }, type: 'Navigation' });
+  expect(evaluate().forward).toBeDefined();
+  go('Page.frameRequestedNavigation', { frameId: 'T1', reason: 'scriptInitiated', url: 'http://127.0.0.1:9222/json/version', disposition: 'currentTab' });
+  expect(refusal(evaluate())?.error.code).toBe(-32601);
+});
+
+test('while its main frame navigates, a session\'s page reads wait; other commands go on', () => {
+  const st = filter.newState(new Map());
+  ev({ method: 'Target.attachedToTarget', params: { sessionId: 'A', targetInfo: { targetId: 'T1', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } }, st.sessions);
+  filter.event(JSON.stringify({ method: 'Network.requestWillBeSent', sessionId: 'A', params: { requestId: 'R', request: { url: 'https://a.example/app.js', method: 'GET', headers: {} } } }), st.sessions, st);
+  const send = (method: string, params: object) => filter.command(JSON.stringify({ id: 1, method, params, sessionId: 'A' }), st.sessions, st);
+  const reads = (): [string, object][] => [['Page.getResourceContent', { frameId: 'T1', url: 'https://a.example/app.js' }], ['Network.getResponseBody', { requestId: 'R' }]];
+  for (const [m, p] of reads()) expect(send(m, p).forward).toBeDefined();
+  filter.event(JSON.stringify({ method: 'Page.frameStartedNavigating', sessionId: 'A', params: { frameId: 'T1', url: 'https://a.example/next', loaderId: 'L', navigationType: 'differentDocument' } }), st.sessions, st);
+  for (const [m, p] of reads()) expect(refusal(send(m, p))?.error.message).toContain('while this page navigates');
+  expect(send('Runtime.evaluate', { expression: '1' }).forward).toBeDefined();
+  filter.event(JSON.stringify({ method: 'Page.frameNavigated', sessionId: 'A', params: { frame: { id: 'T1', url: 'https://a.example/next', loaderId: 'L' }, type: 'Navigation' } }), st.sessions, st);
+  for (const [m, p] of reads()) expect(send(m, p).forward).toBeDefined();
+});
+
+test('no resource body of the guest\'s files or the DevTools origin comes back, whatever page holds it', () => {
+  const st = filter.newState(web);
+  const seen = (requestId: string, url: string) => filter.event(JSON.stringify({ method: 'Network.requestWillBeSent', sessionId: 'S',
+    params: { requestId, request: { url, method: 'GET', headers: {} } } }), st.sessions, st);
+  const send = (method: string, params: object) => filter.command(JSON.stringify({ id: 1, method, params, sessionId: 'S' }), st.sessions, st);
+  for (const url of ['file:///var/lib/platinum-browser/profile/Default/Cookies', 'file:///etc/passwd', 'http://127.0.0.1:9222/json/list', 'chrome://version/', 'blob:http://localhost/1']) {
+    for (const m of ['Page.getResourceContent', 'Page.searchInResource']) expect([url, refusal(send(m, { frameId: 'F', url, query: 'x' }))?.error.code]).toEqual([url, -32602]);
+    seen(`r-${url}`, url);
+    for (const m of ['Network.getResponseBody', 'Network.searchInResponseBody']) expect([url, refusal(send(m, { requestId: `r-${url}`, query: 'x' }))?.error.code]).toEqual([url, -32602]);
+  }
+  // A request id this session's Network events never named is refused too.
+  expect(refusal(send('Network.getResponseBody', { requestId: '1234.56' }))?.error.code).toBe(-32602);
+  // Web resources, inline data and redirects to the web read as before.
+  seen('w', 'https://a.example/app.js');
+  filter.event(JSON.stringify({ method: 'Network.responseReceived', sessionId: 'S', params: { requestId: 'redir', response: { url: 'https://b.example/final', status: 200, headers: {} } } }), st.sessions, st);
+  for (const [m, p] of [['Page.getResourceContent', { frameId: 'F', url: 'https://a.example/app.js' }], ['Page.getResourceContent', { frameId: 'F', url: 'data:text/css,a{}' }],
+    ['Network.getResponseBody', { requestId: 'w' }], ['Network.getResponseBody', { requestId: 'redir' }]] as [string, object][]) expect(send(m, p).forward).toBeDefined();
+  // Fetch's bodies by the paused request's URL.
+  filter.event(JSON.stringify({ method: 'Fetch.requestPaused', sessionId: 'S', params: { requestId: 'f1', request: { url: 'file:///etc/passwd', headers: {} }, responseStatusCode: 200 } }), st.sessions, st);
+  filter.event(JSON.stringify({ method: 'Fetch.requestPaused', sessionId: 'S', params: { requestId: 'f2', request: { url: 'https://a.example/', headers: {} }, responseStatusCode: 200 } }), st.sessions, st);
+  for (const m of ['Fetch.getResponseBody', 'Fetch.takeResponseBodyAsStream']) {
+    expect(refusal(send(m, { requestId: 'f1' }))?.error.code).toBe(-32602);
+    expect(send(m, { requestId: 'f2' }).forward).toBeDefined();
+  }
+});
+
+test('a drop may carry web URLs only: no file:// or DevTools-port link to navigate to', () => {
+  const drag = (items: object[]) => cmd({ id: 1, method: 'Input.dispatchDragEvent', params: { type: 'drop', x: 5, y: 5, data: { items, dragOperationsMask: 1 } }, sessionId: 'S' });
+  for (const data of ['file:///etc/passwd', 'https://a.example/\r\nfile:///etc/passwd', 'http://127.0.0.1:9222/json/version', 'chrome://settings']) {
+    expect([data, refusal(drag([{ mimeType: 'text/uri-list', data }]))?.error.code]).toEqual([data, -32602]);
+  }
+  expect(drag([{ mimeType: 'text/uri-list', data: '# comment\r\nhttps://a.example/x' }]).forward).toBeDefined();
+  expect(drag([{ mimeType: 'text/plain', data: 'file:///etc/passwd' }, { mimeType: 'text/html', data: '<a href="x">x</a>' }]).forward).toBeDefined();
 });
