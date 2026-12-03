@@ -169,19 +169,34 @@ export async function rawDriver(cdpUrl: string): Promise<Driver> {
           return { text: v.text ?? '', title: v.title, status: null, finalUrl: v.url, extra: v.extra };
         },
         async clickTurnstile() {
-          // The widget's iframe from the frame tree, its box from DOM.getBoxModel: no domain is enabled.
-          const tree = await send('Page.getFrameTree', {}, sessionId);
-          const find = (n: any): any => (/challenges\.cloudflare\.com/.test(n.frame?.url ?? '') ? n.frame : (n.childFrames ?? []).map(find).find(Boolean));
-          const fr = find(tree.frameTree);
-          if (!fr) return false;
-          let quad: number[] | undefined;
+          // Where the widget is, with no domain enabled: the Turnstile container's box from the page
+          // (an isolated-world DOM read; the challenge iframe is cross-site, so it is not in this
+          // session's frame tree), else the iframe's owner box through DOM.getBoxModel.
+          let box: { x: number; y: number; h: number } | undefined;
           try {
-            const owner = await send('DOM.getFrameOwner', { frameId: fr.id }, sessionId);
-            quad = (await send('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }, sessionId)).model?.border;
-          } catch { return false; }
-          if (!quad) return false;
-          const bx = Math.min(quad[0], quad[6]), by = Math.min(quad[1], quad[3]), bh = Math.max(quad[5], quad[7]) - by;
-          const x = bx + rnd(24, 33), y = by + bh / 2 + rnd(-4, 4);
+            const tree = await send('Page.getFrameTree', {}, sessionId);
+            const w = await send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'camo' }, sessionId);
+            const expression = `(() => { const pick = [document.querySelector('iframe[src*="challenges.cloudflare.com"]'), document.querySelector('.cf-turnstile'),
+              document.querySelector('[name="cf-turnstile-response"]') && document.querySelector('[name="cf-turnstile-response"]').parentElement];
+              for (const el of pick) { if (!el) continue; const r = el.getBoundingClientRect(); if (r.width > 40 && r.height > 20) return { x: r.left, y: r.top, h: r.height }; }
+              return null; })()`;
+            const ev = await send('Runtime.evaluate', { expression, contextId: w.executionContextId, returnByValue: true }, sessionId);
+            if (ev.result?.value) box = ev.result.value;
+          } catch { /* next way */ }
+          if (!box) {
+            try {
+              const tree = await send('Page.getFrameTree', {}, sessionId);
+              const find = (n: any): any => (/challenges\.cloudflare\.com/.test(n.frame?.url ?? '') ? n.frame : (n.childFrames ?? []).map(find).find(Boolean));
+              const fr = find(tree.frameTree);
+              if (fr) {
+                const owner = await send('DOM.getFrameOwner', { frameId: fr.id }, sessionId);
+                const q = (await send('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }, sessionId)).model?.border;
+                if (q) box = { x: Math.min(q[0], q[6]), y: Math.min(q[1], q[3]), h: Math.max(q[5], q[7]) - Math.min(q[1], q[3]) };
+              }
+            } catch { /* no widget */ }
+          }
+          if (!box) return false;
+          const x = box.x + rnd(24, 33), y = box.y + box.h / 2 + rnd(-4, 4);
           const mouse = (type: string, px: number, py: number, extra: object = {}) =>
             send('Input.dispatchMouseEvent', { type, x: px, y: py, button: type === 'mouseMoved' ? 'none' : 'left', ...extra }, sessionId);
           for (const pt of mousePath(x, y)) { await mouse('mouseMoved', pt.x, pt.y); await pause(pt.wait); }
