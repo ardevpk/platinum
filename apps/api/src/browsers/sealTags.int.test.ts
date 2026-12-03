@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { resetSealTagCursors, sealedTagPass, sweepSealedBrowsers, tagRecentlySealed, tagSealedBrowsers } from './sealTags';
+import { resetSealTagCursors, sealTagCursors, sealedTagPass, sweepSealedBrowsers, tagRecentlySealed, tagSealedBrowsers } from './sealTags';
 import { startedFromSealedProfile } from './service';
 import { refuseSaveFromSealed, updateProfile } from './profiles';
 
@@ -269,6 +269,44 @@ dbTest('the seal\'s answer says how many running browsers it sealed in this regi
   // Not a seal (already sealed, or only metadata): no such header.
   expect((await patch(pid, { exportable: false })).headers.get('x-pt-browsers-sealed')).toBeNull();
   expect((await patch(pid, { metadata: { owner: 'u1' } })).headers.get('x-pt-browsers-sealed')).toBeNull();
+}, 60_000);
+
+// A new leader reads new seals first: a seal made just after a deploy is not queued behind every
+// profile sealed before it. The backlog still gets walked, with what is left of each pass.
+dbTest('a seal made right after a leader starts is tagged in its first pass, behind a backlog of 300 sealed profiles', async () => {
+  resetSealTagCursors();
+  const tag = ulid().slice(-8).toLowerCase();
+  await pg`INSERT INTO browser_profiles (id, org_id, name, exportable, updated_at)
+           SELECT ${`bpf_bl${tag}`} || lpad(g::text, 4, '0'), ${orgB}, ${`backlog-${tag}-`} || g, false,
+                  now() - interval '30 days' - make_interval(secs => g)
+             FROM generate_series(1, 300) g`;
+  // The backlog's newest profile has a browser: it is the backlog's last row.
+  const backlogBrowser = await browser(orgB, { browser_profile_id: `bpf_bl${tag}0001` });
+  const fresh = await profile(orgA, true);
+  const freshBrowser = await browser(orgA, { browser_profile_id: fresh });
+  await pg`UPDATE browser_profiles SET exportable = false, updated_at = now() WHERE id = ${fresh}`;
+
+  // 250 profiles a pass, at most 100 of them the head's: an oldest-first walk would read only backlog.
+  const bounds = { profilePage: 50, profilePages: 5, headPages: 2, pageSize: 50, maxPages: 2 };
+  await tagRecentlySealed(bounds);
+  expect((await meta(freshBrowser.sid)).browser_profile_sealed).toBe(true);
+  expect((await meta(backlogBrowser.sid)).browser_profile_sealed).toBeUndefined();
+  let passes = 1;
+  while (sealTagCursors().backlog !== null && passes < 10) { await tagRecentlySealed(bounds); passes++; }
+  expect(sealTagCursors().backlog).toBeNull();
+  expect((await meta(backlogBrowser.sid)).browser_profile_sealed).toBe(true);
+  expect(passes).toBeLessThanOrEqual(4);
+}, 60_000);
+
+dbTest('passes that find nothing new leave the head where it rests: it never drifts back', async () => {
+  // Nothing sealed in the last day (this file's own rows; each file runs on its own database), so
+  // every pass's head window is empty.
+  await pg`UPDATE browser_profiles SET updated_at = updated_at - interval '1 day' WHERE exportable = false`;
+  resetSealTagCursors();
+  await tagRecentlySealed({ profilePage: 1000 });
+  const rest = sealTagCursors().head!.from.at;
+  for (let i = 0; i < 3; i++) await tagRecentlySealed({ profilePage: 1000 });
+  expect(sealTagCursors().head!.from.at).toBe(rest);
 }, 60_000);
 
 dbTest('wiring: every region leader runs the pass from server.ts', () => {

@@ -147,12 +147,17 @@ async function tagPages(opts: TagOpts): Promise<{ tagged: string[]; done: boolea
 // ── the leader's pass ───────────────────────────────────────────────────────
 //
 // Driven by the profiles, not the sandboxes: the global table is walked by (updated_at, id) for
-// sealed profiles, from a watermark this process keeps, and each page's browsers are tagged by
-// profile id within those profiles' organizations. A seal writes updated_at, so a seal served by
-// any region's control plane shows up here within one pass, however many other browsers the
-// region runs. At the end of the table the watermark steps back SEALED_LAG_MS, so a seal whose
-// updated_at came from a clock behind ours, or whose transaction committed late, is still read.
-// A new leader starts from the beginning: one walk of every sealed profile, then only new ones.
+// sealed profiles and each page's browsers are tagged by profile id within those profiles'
+// organizations. A seal writes updated_at, so a seal served by any region's control plane shows up
+// here within one pass, however many other browsers the region runs.
+//
+// Two cursors, so a new leader is never late on new seals. The HEAD starts at the database's now
+// minus SEALED_LAG_MS and is walked first, with at most HEAD_PAGES of the pass's pages: a seal made
+// after a deploy is read in the next pass. At the end of the table it rests at the newest row it
+// has seen minus SEALED_LAG_MS (never further back, however many passes find nothing), so a seal
+// whose updated_at came from a clock behind ours, or whose transaction committed late, is still
+// read. The BACKLOG walks from the epoch up to where the head started, with what is left of the
+// pass's pages, once: every seal made before this leader, browsers of an earlier release included.
 //
 // A full sweep of the region's browser sandboxes runs every SWEEP_EVERY passes as a safety net,
 // with a cursor kept across passes and reset only when it reaches the end, so it gets through any
@@ -160,32 +165,40 @@ async function tagPages(opts: TagOpts): Promise<{ tagged: string[]; done: boolea
 
 const SEALED_PROFILE_PAGE = 500;
 const SEALED_PROFILE_PAGES = 10;
+const HEAD_PAGES = 4;
 export const SEALED_LAG_MS = 10 * 60_000;
 /** One full sweep every SWEEP_EVERY passes: every 6 hours at the 5-minute interval. */
 const SWEEP_EVERY = 72;
 
 // `at` is Postgres's own text for the timestamp, microseconds included: a JS Date would round them
-// off, put the watermark before the page's last row, and read that page again on every pass.
+// off, put a cursor before the page's last row, and read that page again on every pass.
 type Watermark = { at: string; id: string };
 const EPOCH: Watermark = { at: '1970-01-01 00:00:00+00', id: '' };
-let watermark: Watermark = EPOCH;
+/** The head: where its next page starts, and the newest row it has seen. Null until a leader's first pass. */
+let head: { from: Watermark; newest: { at: string; id: '' } } | null = null;
+/** The backlog: from the epoch to where the head started; null once walked. */
+let backlog: { from: Watermark; until: string } | null = null;
 let sweepCursor = '';
 let passes = 0;
 
 /** Back to a fresh leader's start (tests). */
-export function resetSealTagCursors(): void { watermark = EPOCH; sweepCursor = ''; passes = 0; }
+export function resetSealTagCursors(): void { head = null; backlog = null; sweepCursor = ''; passes = 0; }
+/** Where the cursors stand (tests). */
+export function sealTagCursors() { return { head, backlog, sweepCursor }; }
 
-type PassBounds = { profilePage?: number; profilePages?: number; pageSize?: number; maxPages?: number };
+type PassBounds = { profilePage?: number; profilePages?: number; headPages?: number; pageSize?: number; maxPages?: number };
 
-/** Sealed profiles past the watermark, page by page; each page's browsers tagged by profile id. */
-export async function tagRecentlySealed(b: PassBounds = {}): Promise<{ tagged: string[]; done: boolean }> {
+/** Up to `pages` pages of sealed profiles after `from` (and before `until`), each page's browsers tagged. */
+async function walkSealed(from: Watermark, until: string | null, pages: number, b: PassBounds) {
   const profilePage = b.profilePage ?? SEALED_PROFILE_PAGE;
   const tagged: string[] = [];
-  for (let page = 0; page < (b.profilePages ?? SEALED_PROFILE_PAGES); page++) {
+  let at = from;
+  for (let page = 0; page < pages; page++) {
     const rows = await dbGlobal.select({ id: browserProfiles.id, orgId: browserProfiles.orgId, updatedAt: sql<string>`${browserProfiles.updatedAt}::text` })
       .from(browserProfiles)
       .where(and(eq(browserProfiles.exportable, false),
-        sql`(${browserProfiles.updatedAt}, ${browserProfiles.id}) > (${watermark.at}::timestamptz, ${watermark.id}::text)`))
+        sql`(${browserProfiles.updatedAt}, ${browserProfiles.id}) > (${at.at}::timestamptz, ${at.id}::text)`,
+        until === null ? undefined : sql`${browserProfiles.updatedAt} < ${until}::timestamptz`))
       .orderBy(browserProfiles.updatedAt, browserProfiles.id).limit(profilePage);
     if (rows.length) {
       const r = await tagSealedBrowsers({
@@ -193,19 +206,47 @@ export async function tagRecentlySealed(b: PassBounds = {}): Promise<{ tagged: s
       });
       tagged.push(...r.tagged);
       // Their browsers outran this pass's bound: the same page again next pass (the tagged drop out).
-      if (!r.done) return { tagged, done: false };
+      if (!r.done) return { tagged, at, used: page + 1, end: false, stalled: true };
       const last = rows[rows.length - 1];
-      watermark = { at: last.updatedAt, id: last.id };
+      at = { at: last.updatedAt, id: last.id };
     }
-    if (rows.length < profilePage) {
-      // The end: next pass reads the last SEALED_LAG_MS again, for late commits and slow clocks.
-      const [back] = Array.from(await dbGlobal.execute(sql`
-        SELECT greatest(${watermark.at}::timestamptz - make_interval(secs => ${SEALED_LAG_MS / 1000}::int), 'epoch'::timestamptz)::text AS at`) as unknown as { at: string }[]);
-      watermark = { at: back.at, id: '' };
-      return { tagged, done: true };
+    if (rows.length < profilePage) return { tagged, at, used: page + 1, end: true, stalled: false };
+  }
+  return { tagged, at, used: pages, end: false, stalled: false };
+}
+
+const lagBehind = async (at: string) => (Array.from(await dbGlobal.execute(sql`
+  SELECT greatest(${at}::timestamptz - make_interval(secs => ${SEALED_LAG_MS / 1000}::int), 'epoch'::timestamptz)::text AS at`)) as unknown as { at: string }[])[0].at;
+
+/** Sealed profiles: the head first (new seals), then the backlog with what is left of the pass. */
+export async function tagRecentlySealed(b: PassBounds = {}): Promise<{ tagged: string[]; done: boolean }> {
+  if (!head) {
+    // A new leader: new seals from the database's now minus the lag, the rest as backlog.
+    const [now] = Array.from(await dbGlobal.execute(sql`SELECT now()::text AS at`)) as unknown as { at: string }[];
+    const start = await lagBehind(now.at);
+    head = { from: { at: start, id: '' }, newest: { at: now.at, id: '' as const } };
+    backlog = { from: EPOCH, until: start };
+  }
+  const budget = b.profilePages ?? SEALED_PROFILE_PAGES;
+  const h = await walkSealed(head.from, null, Math.min(budget, b.headPages ?? HEAD_PAGES), b);
+  // The newest seen, compared by Postgres (the text is its own; its order is not a string's).
+  const [newest] = Array.from(await dbGlobal.execute(sql`
+    SELECT greatest(${h.at.at}::timestamptz, ${head.newest.at}::timestamptz)::text AS at`)) as unknown as { at: string }[];
+  head.newest = { at: newest.at, id: '' as const };
+  // At the end, rest at the newest row seen minus the lag; otherwise go on from where it stopped.
+  head.from = h.end ? { at: await lagBehind(head.newest.at), id: '' } : h.at;
+  const tagged = [...h.tagged];
+  const done = h.end;
+  if (backlog && !h.stalled) {
+    const left = budget - h.used;
+    if (left > 0) {
+      const k = await walkSealed(backlog.from, backlog.until, left, b);
+      tagged.push(...k.tagged);
+      backlog.from = k.at;
+      if (k.end) backlog = null;
     }
   }
-  return { tagged, done: false };
+  return { tagged, done: done && backlog === null };
 }
 
 /** The safety net: every live browser sandbox, from a cursor kept across calls, reset only at the end. */
