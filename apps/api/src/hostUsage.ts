@@ -62,6 +62,8 @@ export type HostUsageRow = {
   residency: number | null; residency_p50: number | null; residency_p90: number | null; residency_max: number | null;
   mem_used_pct: number | null; slice_pct: number | null; cpu_used_pct: number | null;
   cpu_advertised: number; cpu_sold: number; vm_cpu_cores: number | null; running: number; stopped: number; vm_sampled: number;
+  /** Which cold boots get the free page reporting balloon; null for an agent that does not say. */
+  free_page_reporting: 'off' | 'root' | 'all' | null;
 };
 export type HostUsage = {
   generated_at: string; hours: number; step_seconds: number;
@@ -145,10 +147,16 @@ export async function loadHostUsage(ex: Exec, hoursIn: number, now = new Date())
              avg(cpu_used_pct) AS cpu_used_pct, max(cpu_used_pct_max) AS cpu_used_pct_max, sum(vm_cpu_cores) AS vm_cpu_cores,
              sum(running) AS running, sum(stopped) AS stopped
         FROM b GROUP BY 1, 2, 3 ORDER BY 2, 3, 1`),
+    // The host's free page reporting mode (host-agent register metadata,
+    // live_resize.go freePageReportingMode) beside its latest sample, so a
+    // canary host can be compared with the rest on one table.
     ex.execute(sql`
-      SELECT DISTINCT ON (host_id) * FROM host_util_samples
-       WHERE ts > now() - interval '15 minutes'
-       ORDER BY host_id, ts DESC`),
+      SELECT DISTINCT ON (u.host_id) u.*,
+             CASE WHEN h.metadata->>'freePageReporting' IN ('off', 'root', 'all')
+                  THEN h.metadata->>'freePageReporting' END AS free_page_reporting
+        FROM host_util_samples u LEFT JOIN hosts h ON h.id = u.host_id
+       WHERE u.ts > now() - interval '15 minutes'
+       ORDER BY u.host_id, u.ts DESC`),
     ex.execute(sql`
       SELECT region, pool, max(residency_p90) AS p90_max, max(residency_max) AS max
         FROM host_util_samples WHERE ts > now() - make_interval(hours => ${hours})
@@ -193,6 +201,7 @@ export async function loadHostUsage(ex: Exec, hoursIn: number, now = new Date())
       mem_used_pct: round(num(h.mem_used_pct)), slice_pct: round(num(h.vm_slice_mem_pct)), cpu_used_pct: round(num(h.cpu_used_pct)),
       cpu_advertised: Number(h.cpu_total), cpu_sold: Number(h.cpu_allocated), vm_cpu_cores: round(num(h.vm_cpu_cores)),
       running: Number(h.running), stopped: Number(h.stopped), vm_sampled: Number(h.vm_sampled),
+      free_page_reporting: h.free_page_reporting ?? null,
     };
   });
   for (const [key, p] of pools) {

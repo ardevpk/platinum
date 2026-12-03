@@ -26,6 +26,8 @@ def _host_problem(h):
     # A guest cannot hold more than the host has (memory.current counts its page cache too).
     if h["vm_used_mb"] > h["ram_physical_mb"]:
         return f"vm_used_mb {h['vm_used_mb']} > physical {h['ram_physical_mb']}"
+    if h.get("free_page_reporting") not in (None, "off", "root", "all"):
+        return f"free_page_reporting={h.get('free_page_reporting')!r}"
     if h["vm_sampled"] > h["running"]:
         return f"vm_sampled {h['vm_sampled']} > running {h['running']}"
     for k in ("residency", "residency_p50", "residency_p90", "residency_max"):

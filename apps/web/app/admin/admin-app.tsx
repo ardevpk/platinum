@@ -3698,7 +3698,7 @@ const HostUsageView = ({ token }) => {
           </tr></thead>
           <tbody class="divide-y divide-zinc-900">
             ${hosts.map((h) => html`<tr key=${h.host_id}>
-              <td class="font-mono text-zinc-300">${h.host_id}</td>
+              <td class="font-mono text-zinc-300">${h.host_id}<div class="text-[10px] text-zinc-600" title="free page reporting: which cold boots return freed guest memory (off, root-volume boots, all boots)">free pages: ${h.free_page_reporting ?? '—'}</div></td>
               <td class="tabular-nums">${gib(h.ram_physical_mb)}</td>
               <td class="tabular-nums">${gib(h.ram_sold_mb)}</td>
               <td class="tabular-nums">${gib(h.vm_used_mb)}<div class="text-[10px] text-zinc-600">${usageResidency(h.residency)} of ${gib(h.vm_declared_mb)}</div></td>

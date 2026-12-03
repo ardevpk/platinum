@@ -31,7 +31,7 @@ beforeAll(async () => {
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 240, cpu_allocated = 10, ram_total_mb = 393216, ram_allocated_mb = 20480,
              pool = 'general', last_heartbeat = now(),
-             metadata = COALESCE(metadata, '{}'::jsonb) || ${pg.json({ mem_used_pct: 12.5, vm_slice_mem_pct: 30.25, cpu_used_pct: 7.5 })}::jsonb
+             metadata = COALESCE(metadata, '{}'::jsonb) || ${pg.json({ mem_used_pct: 12.5, vm_slice_mem_pct: 30.25, cpu_used_pct: 7.5, freePageReporting: 'all' })}::jsonb
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: null });
   const fresh = new Date().toISOString();
@@ -99,7 +99,7 @@ dbTest('host-usage.json serves the pool series, the host row and the supported R
   const body: any = await res.json();
   expect(body.step_seconds).toBe(300);
   const host = body.hosts.find((h: any) => h.host_id === HOST);
-  expect(host).toMatchObject({ pool: 'general', ram_physical_mb: 393216, ram_sold_mb: 20480, vm_used_mb: 9216, vm_declared_mb: 16384, residency: 0.563, slice_pct: 30.3, running: 7, stopped: 1, vm_sampled: 3 });
+  expect(host).toMatchObject({ pool: 'general', ram_physical_mb: 393216, ram_sold_mb: 20480, vm_used_mb: 9216, vm_declared_mb: 16384, residency: 0.563, slice_pct: 30.3, running: 7, stopped: 1, vm_sampled: 3, free_page_reporting: 'all' });
   const pool = body.pools.find((p: any) => p.pool === 'general' && p.series.length > 0);
   expect(pool).toBeDefined();
   expect(pool.summary.residency_p50).toBeGreaterThan(0);

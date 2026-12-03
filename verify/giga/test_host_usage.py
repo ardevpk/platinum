@@ -58,7 +58,7 @@ class HostUsage(unittest.TestCase):
     def test_impossible_values_fail(self):
         for changes, msg in (({"vm_used_mb": 400000}, "vm_used_mb"), ({"vm_sampled": 81}, "vm_sampled"),
                              ({"residency_max": 3.0}, "residency_max"), ({"ram_physical_mb": 0}, "ram_physical_mb"),
-                             ({"running": None}, "running")):
+                             ({"running": None}, "running"), ({"free_page_reporting": "yes"}, "free_page_reporting")):
             with self.subTest(changes=changes), self.assertRaisesRegex(Fail, msg):
                 self.run_check(usage=self.with_host(**changes))
 
