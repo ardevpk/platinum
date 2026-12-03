@@ -153,6 +153,7 @@ export async function getTrust(orgId: string, id: string): Promise<Trust | null>
  */
 export async function deleteTrust(orgId: string, id: string): Promise<number | null> {
   const prefixes = await dbGlobal.transaction(async (tx) => {
+    // DESTROY(oidc-trust-delete): oidc_trusts, not sandboxes.
     const [t] = await tx.update(oidcTrusts).set({ deletedAt: new Date() })
       .where(and(eq(oidcTrusts.id, id), eq(oidcTrusts.orgId, orgId), isNull(oidcTrusts.deletedAt)))
       .returning({ id: oidcTrusts.id });

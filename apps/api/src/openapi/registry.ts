@@ -2747,3 +2747,55 @@ export const HEADER_PARAMS: Record<string, JSON[]> = {
 export const WILDCARD_OPERATIONS: Record<string, string[]> = {
   '/v1/inference/{path}': ['POST /v1/inference/chat/completions'],
 };
+
+// ── OIDC login from any CI (oidc/routes.ts) ─────────────────────────────────
+// One block appended here so it merges without touching the maps above.
+COMPONENTS.OidcTrust = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' }, name: { type: ['string', 'null'] }, issuer: { type: 'string' }, audience: { type: 'string' },
+    subject_pattern: { type: 'string' }, claims: { type: 'object', additionalProperties: { type: 'string' } },
+    scopes: { type: 'array', items: { type: 'string' } }, ttl_seconds: { type: 'integer' },
+    created_by: { type: ['string', 'null'] }, created_at: { type: 'string', format: 'date-time' },
+    last_used_at: { type: ['string', 'null'], format: 'date-time' },
+  },
+  required: ['id', 'issuer', 'audience', 'subject_pattern', 'claims', 'scopes', 'ttl_seconds', 'created_at'],
+};
+REQUEST_BODIES['POST /v1/auth/oidc/trusts'] = {
+  type: 'object', additionalProperties: false, required: ['issuer', 'audience', 'subject_pattern', 'scopes'],
+  properties: {
+    name: { type: 'string', minLength: 1, maxLength: 120 },
+    issuer: { type: 'string', maxLength: 512, description: 'https issuer URL: https://token.actions.githubusercontent.com, https://gitlab.com (or a self-managed GitLab), https://agent.buildkite.com, or any OIDC issuer with a discovery document.' },
+    audience: { type: 'string', maxLength: 512, description: 'The aud the CI job requests its token for; must match exactly.' },
+    subject_pattern: { type: 'string', maxLength: 512, description: 'Glob on the token\'s sub (* any run of characters, ? one). On GitHub Actions, gitlab.com and Buildkite it must pin your tenant: repo:<owner>/..., project_path:<group>/..., organization:<slug>:..., or an exact-value tenant claim.' },
+    claims: { type: 'object', additionalProperties: { type: 'string', maxLength: 512 }, maxProperties: 16, description: 'More claims that must match: claim name to glob.' },
+    scopes: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32, description: 'Scopes of each minted key, as for API keys.' },
+    ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'Lifetime of each minted key.' },
+  },
+};
+REQUEST_BODIES['POST /v1/auth/oidc/exchange'] = {
+  type: 'object', additionalProperties: false, required: ['token'],
+  properties: {
+    token: { type: 'string', maxLength: 16384, description: 'The CI job\'s OIDC identity token (a JWT).' },
+    org_id: { type: 'string', description: 'Which organization, when the token matches trusts of more than one.' },
+  },
+};
+RESPONSES['POST /v1/auth/oidc/trusts'] = { '201': ref('OidcTrust') };
+RESPONSES['GET /v1/auth/oidc/trusts'] = {
+  '200': { type: 'object', properties: { trusts: { type: 'array', items: ref('OidcTrust') } }, required: ['trusts'] },
+};
+RESPONSES['GET /v1/auth/oidc/trusts/{id}'] = { '200': ref('OidcTrust') };
+RESPONSES['DELETE /v1/auth/oidc/trusts/{id}'] = {
+  '200': { type: 'object', properties: { ok: { type: 'boolean' }, keys_revoked: { type: 'integer' } }, required: ['ok', 'keys_revoked'] },
+};
+RESPONSES['POST /v1/auth/oidc/exchange'] = {
+  '200': {
+    type: 'object',
+    properties: {
+      api_key: { type: 'string', description: 'A pt_live_ key, shown once.' }, key_id: { type: 'string' },
+      expires_at: { type: 'string', format: 'date-time' }, org_id: { type: 'string' },
+      scopes: { type: 'array', items: { type: 'string' } }, trust_id: { type: 'string' },
+    },
+    required: ['api_key', 'key_id', 'expires_at', 'org_id', 'scopes', 'trust_id'],
+  },
+};
