@@ -46,6 +46,8 @@ from . import (
     _key_body,
     _browser_wait,
     _metadata_query,
+    _browser_list_query,
+    _next_cursor,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
@@ -560,6 +562,28 @@ class _AsyncSecrets:
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
+class AsyncBrowserList:
+    """What ``AsyncPlatinum.browsers.list()`` returns. ``await`` it for the first page (a dict), or
+    ``async for`` over it for every browser: it follows ``next_cursor``, fetching each page as the
+    one before is used up."""
+
+    def __init__(self, fetch: Any) -> None:
+        self._fetch = fetch
+
+    def __await__(self) -> Any:
+        return self._fetch(None).__await__()
+
+    async def __aiter__(self) -> AsyncIterator[Dict[str, Any]]:
+        page: Dict[str, Any] = await self._fetch(None)
+        while True:
+            for b in page.get("rows") or []:
+                yield b
+            cur = _next_cursor(page)
+            if cur is None:
+                return
+            page = await self._fetch(cur)
+
+
 class _AsyncBrowsers:
     """Headless Chromium with a persistent profile, driven over CDP. Off until
     the operator enables it; every call 404s while it is off."""
@@ -601,11 +625,18 @@ class _AsyncBrowsers:
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
-    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
-             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
-        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the browsers whose tags hold every pair."""
-        return cast("dict[str, Any]", await self._c.request(
-            "GET", "/v1/browsers", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None, cursor: Optional[str] = None,
+             status: Union[str, List[str], None] = None, profile_id: Optional[str] = None,
+             created_after: Any = None, created_before: Any = None,
+             include_total: Optional[bool] = None) -> "AsyncBrowserList":
+        """Live browsers by default, newest first. ``await`` it for the first page,
+        ``{rows, has_more, next_cursor}``, or ``async for b in client.browsers.list(): ...`` for every
+        browser, page by page. The arguments are the sync client's."""
+        async def fetch(cur: Optional[str]) -> Dict[str, Any]:
+            return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers", query=_browser_list_query(
+                limit, offset, metadata, cur or cursor, status, profile_id, created_after, created_before, include_total)))
+        return AsyncBrowserList(fetch)
 
     async def get(self, browser_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))

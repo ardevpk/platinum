@@ -46,13 +46,55 @@ function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
   note(ctx, `showing ${r.rows.length} of ${r.total}; next page: --offset ${next}`);
 }
 
+/** How an ended browser ended, as a column only when a row has one (a list of live browsers has none). */
+const END_COL: Column = { key: 'ended', get: (r) => r.end_reason ?? '-' };
+const browserCols = (rows: any[]): Column[] => (rows.some((r) => r?.end_reason) ? [...COLS, END_COL] : COLS);
+
+/** A browser table that is not the whole list says so on stderr: how many of how many (when the
+ *  API counted them), and the flag for the next page. A region that did not answer is named. */
+function browserNotes(ctx: Ctx, r: any, offset: string | undefined, all: boolean): void {
+  if (ctx.output !== 'table' || !Array.isArray(r?.rows)) return;
+  const down = (r.regions?.unavailable ?? []).map((u: any) => u?.region).filter(Boolean);
+  if (down.length) note(ctx, `not listed: ${down.join(', ')} did not answer`);
+  const of = typeof r.total === 'number' ? ` of ${r.total}` : '';
+  if (all) { note(ctx, `${r.rows.length}${of} browser${r.rows.length === 1 ? '' : 's'}`); return; }
+  if (!r.has_more) return;
+  const next = offset !== undefined
+    ? `--offset ${(Number.parseInt(offset, 10) || 0) + r.rows.length}`
+    : `--cursor ${r.next_cursor}`;
+  note(ctx, `showing ${r.rows.length}${of}; next page: ${next} (or --all for every page)`);
+}
+
 const list = defineCommand({
-  meta: { name: 'list', description: 'List browsers.' },
-  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' }, metadata: METADATA_FILTER },
+  meta: { name: 'list', description: 'List browsers: live ones by default, newest first.' },
+  args: {
+    ...GLOBAL_ARGS,
+    status: { type: 'string', description: 'active (default), ended, all, or statuses comma separated (running,paused,failed,deleted,…)' },
+    all: { type: 'boolean', description: 'Every page, following the cursor, not just the first' },
+    limit: { type: 'string', description: 'Page size, 1-100 (default 50); with --all, the size of each request' },
+    cursor: { type: 'string', description: 'Start after this next_cursor from an earlier page' },
+    offset: { type: 'string', description: 'Legacy: rows to skip (prefer --cursor)' },
+    regions: { type: 'string', description: 'all: every region; local: only the one that answers' },
+    metadata: METADATA_FILTER,
+  },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get('/v1/browsers', { limit: args.limit, offset: args.offset, ...metadataQuery(args.metadata) });
-    render(ctx.output === 'table' ? r.rows : r, ctx.output, COLS);
-    morePages(ctx, r, args.offset);
+    const query: Record<string, string | undefined> = {
+      limit: args.limit, cursor: args.cursor, offset: args.offset, status: args.status, regions: args.regions, ...metadataQuery(args.metadata),
+    };
+    let r = await ctx.client.get('/v1/browsers', query);
+    if (args.all) {
+      // Each next page from the last one's cursor; an empty page ends it, so a cursor that does
+      // not move cannot loop.
+      const first = r;
+      const rows: any[] = [...(r.rows ?? [])];
+      while (r?.has_more && r.next_cursor && r.rows?.length) {
+        r = await ctx.client.get('/v1/browsers', { ...query, offset: undefined, cursor: r.next_cursor });
+        rows.push(...(r.rows ?? []));
+      }
+      r = { rows, has_more: false, next_cursor: null, ...(typeof first.total === 'number' ? { total: first.total } : {}), ...(first.regions ? { regions: first.regions } : {}) };
+    }
+    render(ctx.output === 'table' ? r.rows : r, ctx.output, browserCols(r.rows ?? []));
+    browserNotes(ctx, r, args.offset, !!args.all);
   }),
 });
 const create = defineCommand({

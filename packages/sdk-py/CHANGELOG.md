@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `browsers.list()` pages by cursor and lists live browsers by default. It returns the first page (a dict with `rows`,
+  `has_more`, `next_cursor` and, when counted, `total`); `for b in client.browsers.list()` yields every browser, page by
+  page, and `async for` does on the async client. New filters: `cursor`, `status`, `profile_id`, `created_after`,
+  `created_before`, `include_total`. A browser carries `profile_id`, `ended_at` and `end_reason`.
 - `browsers.create(headful=True)` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
 - `browsers.create(metadata=...)` and `browsers.profiles.create(name, metadata=...)` tag a browser or a saved profile with

@@ -1315,6 +1315,71 @@ test('browser metadata and sealed profiles: tags on create, metadata[k]=v filter
   expect(calls).toHaveLength(6);
 });
 
+// GET /v1/browsers over `ids`, newest first: keyset pages of `limit`, as the API answers them.
+function browserServer(ids: string[], opts: { emptyPageWithMore?: boolean } = {}) {
+  return client((call) => {
+    const q = call.url.searchParams;
+    const limit = Number(q.get('limit') ?? 50);
+    const from = q.get('cursor') ? ids.indexOf(q.get('cursor')!.replace('cur:', '')) + 1 : 0;
+    if (opts.emptyPageWithMore && from > 0) return json(200, { rows: [], has_more: true, next_cursor: 'cur:stuck' });
+    const rows = ids.slice(from, from + limit).map((id) => ({ id, status: 'running' }));
+    const more = from + limit < ids.length;
+    return json(200, { rows, has_more: more, next_cursor: more ? `cur:${rows[rows.length - 1].id}` : null, total: ids.length });
+  });
+}
+
+test('for await over browsers.list() yields every browser, page by page, by cursor', async () => {
+  const ids = Array.from({ length: 7 }, (_, i) => `brw_${i}`);
+  const { dn, calls } = browserServer(ids);
+  const seen: string[] = [];
+  for await (const b of dn.browsers.list({ limit: 3, status: ['running', 'paused'], metadata: { owner: 'u1' } })) seen.push(b.id);
+  expect(seen).toEqual(ids);
+  expect(calls).toHaveLength(3);
+  expect(calls.map((c) => c.url.searchParams.get('cursor'))).toEqual([null, 'cur:brw_2', 'cur:brw_5']);
+  // Every page carries the same filters and page size.
+  for (const c of calls) {
+    expect(c.url.searchParams.get('limit')).toBe('3');
+    expect(c.url.searchParams.get('status')).toBe('running,paused');
+    expect(c.url.searchParams.get('metadata[owner]')).toBe('u1');
+  }
+});
+
+test('await browsers.list() is one page, one request, a real Promise', async () => {
+  const { dn, calls } = browserServer(['brw_a', 'brw_b', 'brw_c']);
+  const pending = dn.browsers.list({ limit: 2, status: 'all', include_total: true, profile_id: 'bpf_1',
+    created_after: new Date('2026-12-01T00:00:00Z'), created_before: '2026-12-02T00:00:00Z' });
+  expect(pending).toBeInstanceOf(Promise);
+  const page = await pending;
+  expect(calls).toHaveLength(1);
+  expect(page.rows.map((b) => b.id)).toEqual(['brw_a', 'brw_b']);
+  expect(page).toMatchObject({ has_more: true, next_cursor: 'cur:brw_b', total: 3 });
+  expect(Object.fromEntries(calls[0].url.searchParams)).toEqual({
+    limit: '2', status: 'all', include: 'total', profile_id: 'bpf_1',
+    created_after: '2026-12-01T00:00:00.000Z', created_before: '2026-12-02T00:00:00Z',
+  });
+  // The next page by hand: the cursor it was given.
+  const next = await dn.browsers.list({ limit: 2, status: 'all', cursor: page.next_cursor! });
+  expect(next.rows.map((b) => b.id)).toEqual(['brw_c']);
+  expect(next).toMatchObject({ has_more: false, next_cursor: null });
+});
+
+test('iterating from a legacy offset sends it once, then follows cursors; an empty page ends it', async () => {
+  const ids = ['brw_0', 'brw_1', 'brw_2', 'brw_3'];
+  const { dn, calls } = browserServer(ids);
+  const seen: string[] = [];
+  for await (const b of dn.browsers.list({ limit: 2, offset: 0 })) seen.push(b.id);
+  expect(seen).toEqual(ids);
+  expect(calls[0].url.searchParams.get('offset')).toBe('0');
+  expect(calls[1].url.searchParams.get('offset')).toBeNull();
+  expect(calls[1].url.searchParams.get('cursor')).toBe('cur:brw_1');
+
+  const stuck = browserServer(ids, { emptyPageWithMore: true });
+  const got: string[] = [];
+  for await (const b of stuck.dn.browsers.list({ limit: 2 })) got.push(b.id);
+  expect(got).toEqual(['brw_0', 'brw_1']);
+  expect(stuck.calls).toHaveLength(2);
+});
+
 test('browsers.create sends a custom or managed proxy as given', async () => {
   const { dn, calls } = client(() => json(201, { id: 'brw_1', cdp_url: 'wss://x', cdp_url_expires_at: 'z' }));
   await dn.browsers.create({ proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'pw', country: 'DE' } });

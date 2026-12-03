@@ -1010,6 +1010,12 @@ export interface Browser {
   updated_at: string;
   /** The tags the create gave (`{}` for none). List one end user's browsers with `list({ metadata })`. */
   metadata: Record<string, string>;
+  /** The saved profile the browser started from, or null. */
+  profile_id: string | null;
+  /** When the browser ended; null while it lives. An ended browser is kept 30 days, then `get` is a 404. */
+  ended_at: string | null;
+  /** How it ended, when `status` is `failed` or `deleted`. Treat a value you do not know as opaque. */
+  end_reason: 'deleted' | 'failed' | 'orphaned' | null;
 }
 
 /** Bring your own proxy. Credentials go beside `server` or inside it
@@ -1092,11 +1098,90 @@ export interface BrowserCreateOptions {
   signal?: AbortSignal;
 }
 
+/** A status `browsers.list` filters on: a live status, `failed`, `deleted`, or a group. */
+export type BrowserListStatus = Exclude<BrowserStatus, 'unresponsive'> | 'active' | 'ended' | 'all';
+
 export interface BrowserListOptions {
+  /** Rows per page, 1-100 (default 50). Iterating, the size of each page it fetches. */
+  limit?: number;
+  /** The `next_cursor` of an earlier page: start after it. */
+  cursor?: string;
+  /** Legacy: rows to skip. Prefer `cursor`, or iterate. */
+  offset?: number;
+  /** `'active'` (every live status) by default; `'ended'`, `'all'`, or the statuses to show. */
+  status?: BrowserListStatus | BrowserListStatus[];
+  /** Only browsers started from this saved profile. */
+  profile_id?: string;
+  /** Created at or after this time. */
+  created_after?: string | Date;
+  /** Created before this time. */
+  created_before?: string | Date;
+  /** Count every match (`total`) for a list that reaches into ended browsers. A live list always carries it. */
+  include_total?: boolean;
+  /** Only rows whose metadata has every pair given, each value exactly (at most 5 keys). */
+  metadata?: Record<string, string>;
+}
+
+export interface BrowserProfileListOptions {
   limit?: number;
   offset?: number;
   /** Only rows whose metadata has every pair given, each value exactly (at most 5 keys). */
   metadata?: Record<string, string>;
+}
+
+/** One page of `GET /v1/browsers`. */
+export interface BrowserPage {
+  rows: Browser[];
+  has_more: boolean;
+  /** Pass as `cursor` for the next page; null on the last one. */
+  next_cursor: string | null;
+  /** Every match across the pages: on a live list, or when `include_total` asked for it. */
+  total?: number;
+  /** Set when other regions were asked; `unavailable` names any that did not answer. */
+  regions?: { asked: string[]; unavailable: { region: string; error: string }[] };
+}
+
+/**
+ * What `browsers.list()` returns: a Promise of the first page that is also an async iterable
+ * of every browser.
+ *
+ *     const page = await pt.browsers.list({ limit: 20 });
+ *     for await (const b of pt.browsers.list({ status: 'all' })) { ... }
+ *
+ * Iterating starts from that first page and follows `next_cursor`, fetching each page only when
+ * the one before is used up.
+ */
+export type BrowserList = Promise<BrowserPage> & AsyncIterable<Browser>;
+
+function browserList(fetchPage: (cursor?: string) => Promise<BrowserPage>): BrowserList {
+  const first = fetchPage();
+  async function* every(): AsyncGenerator<Browser, void, unknown> {
+    let page = await first;
+    for (;;) {
+      for (const b of page.rows) yield b;
+      // An empty page ends it whatever it says: a list cannot loop on a cursor that does not move.
+      if (!page.has_more || !page.next_cursor || page.rows.length === 0) return;
+      page = await fetchPage(page.next_cursor);
+    }
+  }
+  return Object.assign(first, { [Symbol.asyncIterator]: every });
+}
+
+const isoOf = (v?: string | Date): string | undefined => (v instanceof Date ? v.toISOString() : v);
+
+/** The query of one `GET /v1/browsers` page. A cursor page drops `offset`: the cursor carries the position. */
+function browserListQuery(opts: BrowserListOptions | undefined, cursor?: string): Record<string, string | number | undefined> {
+  const status = opts?.status === undefined ? undefined : (Array.isArray(opts.status) ? opts.status : [opts.status]).join(',');
+  return {
+    limit: opts?.limit,
+    ...(cursor !== undefined ? { cursor } : { cursor: opts?.cursor, offset: opts?.offset }),
+    status: status || undefined,
+    profile_id: opts?.profile_id,
+    created_after: isoOf(opts?.created_after),
+    created_before: isoOf(opts?.created_before),
+    include: opts?.include_total ? 'total' : undefined,
+    ...metadataQuery(opts?.metadata),
+  };
 }
 
 export interface BrowserProfileCreateOptions {
@@ -1610,9 +1695,10 @@ export class Platinum {
         headers: opts?.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : undefined,
       });
     },
-    /** GET /v1/browsers — one page; rows carry no `cdp_url`. `metadata` filters on tags. */
-    list: async (opts?: BrowserListOptions): Promise<{ rows: Browser[]; total: number; has_more: boolean }> =>
-      this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
+    /** GET /v1/browsers — live browsers by default, newest first; rows carry no `cdp_url`. Await it for
+     *  one page, or `for await (const b of pt.browsers.list())` for every browser, page by page. */
+    list: (opts?: BrowserListOptions): BrowserList =>
+      browserList(async (cursor) => this.request<BrowserPage>('GET', '/v1/browsers', undefined, { query: browserListQuery(opts, cursor) })),
     get: async (id: string): Promise<Browser> =>
       this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
     /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
@@ -1647,7 +1733,7 @@ export class Platinum {
         return this.request('POST', '/v1/browsers/profiles', body);
       },
       /** GET /v1/browsers/profiles — one page. `metadata` filters on tags. */
-      list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
+      list: async (opts?: BrowserProfileListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
         this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
       get: async (id: string): Promise<BrowserProfile> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
