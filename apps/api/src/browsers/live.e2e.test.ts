@@ -9,9 +9,10 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedPolicy } from './image';
 import { forwardSandboxProxyMessage } from '../sandboxProxy';
+import { prepareGuestWebSocket } from '../../../edge/src/guestWebSocket';
 import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
 import { CONTROL_METHODS, VIEW_METHODS, filter } from './liveScope';
 import type { HandoffRecord, LiveClaims } from './live';
@@ -32,13 +33,26 @@ const chrome = findChrome();
 const SBX = 'sbx_01KXE2E0000000000000000000';
 const procs: { kill: (s?: number) => void }[] = [];
 const dirs: string[] = [];
-let guestUrl = '', chromiumPort = 0;
-/** A second guest: a restricted browser (the guest's CDP filter in its proxy), which reaches the
- *  test site by a name of its own, since the filter keeps a restricted browser off 127.0.0.1. */
-const SBX_R = 'sbx_01KXE2E0000000000000000001';
+let chromiumPort = 0;
+/** The restricted guests reach the test site by a name of their own: the filter keeps a restricted
+ *  browser off 127.0.0.1. */
 const R_HOST = 'pt-live.test';
-let restrictedUrl = '';
-
+const FILTER = join(import.meta.dir, 'guest/cdp-filter.cjs');
+/** Where Chromium reads managed policy, writable (a private mount namespace), or unset. */
+const POLICY_DIR = process.env.PT_TEST_POLICY_DIR;
+/** Three guests behind the real CDP proxy:
+ *   full        full access, no filter (first tab on the new tab page, as a full-access browser's);
+ *   unproven    restricted, the real filter, and no managed policy in its Chromium: its proxy can
+ *               never prove the policy, so it answers every client 503;
+ *   restricted  restricted with the policy proven: the real filter and the policy written for its
+ *               DevTools port before its Chromium starts, where POLICY_DIR allows; elsewhere the
+ *               filter with its proof answered yes (the filter layer alone, as #3914's e2e does). */
+type Guest = 'full' | 'unproven' | 'restricted';
+const guests: Record<Guest, { sbx: string; port: number }> = {
+  full: { sbx: SBX, port: 0 },
+  unproven: { sbx: 'sbx_01KXE2E0000000000000000002', port: 0 },
+  restricted: { sbx: 'sbx_01KXE2E0000000000000000001', port: 0 },
+};
 // A page with a button that names its click in the title, and a session cookie.
 const SESSION = 'live-httponly-session-3b7d';
 const FORM = `<title>form</title><form method=post action=/done><input id=pw name=pw autofocus></form><script>onload=()=>pw.focus()</script>`;
@@ -56,87 +70,84 @@ const site = Bun.serve({
   }),
 });
 
-// The control plane, as far as these sockets go: the upgrade is tagged before the 101, the edge
-// leg is a WebSocket to the guest's proxy, and messages go through cdpMessage first.
+// The control plane, as far as these sockets go: the upgrade is tagged, then the edge leg to the
+// guest's proxy is prepared before the 101 (prepareGuestWebSocket, as sandboxProxy.ts does), so a
+// guest that refuses the upgrade is answered as itself; then messages go through cdpMessage first.
 type As = 'view' | 'control' | 'agent';
 const cp = Bun.serve<any>({
   port: 0, hostname: '127.0.0.1',
   async fetch(req, srv) {
-    const as = new URL(req.url).searchParams.get('as') as As;
-    const restricted = new URL(req.url).searchParams.get('guest') === 'restricted';
-    const sbx = restricted ? SBX_R : SBX;
-    const data: any = { kind: 'sandbox-proxy', sbxId: sbx, previewPort: 3000, pendingFromClient: [], pendingBytes: 0, guestUrl: restricted ? restrictedUrl : guestUrl };
+    const q = new URL(req.url).searchParams;
+    const as = q.get('as') as As;
+    const { sbx, port } = guests[(q.get('guest') ?? 'full') as Guest];
+    const data: any = { kind: 'sandbox-proxy', sbxId: sbx, previewPort: 3000, pendingFromClient: [], pendingBytes: 0 };
     const link: LiveClaims | undefined = as === 'agent' ? undefined
       : { s: sbx, b: 'brw_E2E', o: 'org_e2e', m: as, k: `lvl_${as}`, g: 0, x: Math.floor(Date.now() / 1000) + 600 };
     _test.markFresh();
     await tagCdpSocket(data, link);
+    try {
+      data.prepared = await prepareGuestWebSocket({ hostname: '127.0.0.1', port, pathAndQs: '/', headers: {} },
+        { maxMessageBytes: 64 << 20, pendingBufferBytes: 16 << 20 }, { log: () => {} });
+    } catch (e: any) {
+      return new Response('edge refused the upgrade', { status: e?.status ?? 502, headers: { 'x-pt-edge-verdict': 'edge-refused-upgrade' } });
+    }
     return srv.upgrade(req, { data }) ? undefined : new Response('no upgrade', { status: 400 });
   },
   websocket: {
-    open(ws) {
-      const up = new WebSocket(ws.data.guestUrl);
-      const client = ws.data.wrapClient(ws);
-      up.onmessage = (e) => client.send(String(e.data));
-      up.onclose = () => { try { ws.close(); } catch { /* gone */ } };
-      up.onopen = () => {
-        ws.data.upstream = { get readyState() { return up.readyState; }, bufferedAmount: 0, send: (m: string) => up.send(m), close: () => up.close() };
-        for (const m of ws.data.pendingFromClient) up.send(m);
-        ws.data.pendingFromClient = [];
-      };
-      ws.data.guest = up;
-    },
+    open(ws) { ws.data.prepared.attach(ws.data.wrapClient?.(ws) ?? ws); },
     message(ws, m) { if (!cdpMessage(ws as any, m as string)) forwardSandboxProxyMessage(ws as any, m as string); },
-    close(ws) { try { ws.data.guest?.close(); } catch { /* gone */ } },
+    drain(ws) { ws.data.prepared?.drain(); },
+    close(ws) { try { ws.data.prepared?.close(1000, 'client closed'); } catch { /* gone */ } },
   },
 });
+
+// Below the kernel's ephemeral range (32768 and up).
+let nextPort = 21000 + Math.floor(Math.random() * 1500) * 2;
+/** One guest: Chromium with the guest's switches and the CDP proxy in front of it. */
+async function startGuest(env: Record<string, string>, extraFlags: string[], startUrl: string, beforeStart?: (devtools: number) => void) {
+  const port = (nextPort += 2000);
+  const profile = mkdtempSync(join(tmpdir(), 'pt-live-e2e-'));
+  dirs.push(profile);
+  beforeStart?.(port + 1);
+  const flags = [...CHROMIUM_FLAGS, ...extraFlags].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
+    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+  procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS} ${startUrl}`], { stdout: 'ignore', stderr: 'ignore' }));
+  procs.push(Bun.spawn(['node', join(import.meta.dir, 'guest/cdp-proxy.cjs')], {
+    env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1',
+      PT_CDP_FILTER_FILE: join(profile, 'no-filter-here.cjs'), PT_CDP_DOWNLOAD_DIR: join(profile, 'downloads'), ...env } as Record<string, string>,
+    stdout: 'ignore', stderr: 'ignore',
+  }));
+  for (let i = 0; i < 100; i++) {
+    await Bun.sleep(100);
+    if (await fetch(`http://127.0.0.1:${port + 1}/json/version`).then((r) => r.ok, () => false)) break;
+  }
+  return port;
+}
 
 beforeAll(async () => {
   // The handoffs here are set by the tests, not read from a database.
   _test.setPolling(false);
   if (!chrome) return;
-  const port = 23000 + Math.floor(Math.random() * 3000) * 2;
-  chromiumPort = port + 1;
-  const profile = mkdtempSync(join(tmpdir(), 'pt-live-e2e-'));
-  dirs.push(profile);
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${chromiumPort}`
-    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
-  procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { stdout: 'ignore', stderr: 'ignore' }));
-  procs.push(Bun.spawn(['node', join(import.meta.dir, 'guest/cdp-proxy.cjs')], {
-    env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chromiumPort), PT_PROXY_HOST: '127.0.0.1',
-      PT_CDP_FILTER_FILE: join(profile, 'no-filter-here.cjs') } as Record<string, string>,
-    stdout: 'ignore', stderr: 'inherit',
-  }));
-  for (let i = 0; i < 100; i++) {
-    await Bun.sleep(100);
-    if (await fetch(`http://127.0.0.1:${chromiumPort}/json/version`).then((r) => r.ok, () => false)) break;
+  guests.full.port = await startGuest({}, [], '');
+  chromiumPort = guests.full.port + 1;
+  const restricted = { PT_BROWSER_CDP_ACCESS: 'restricted' };
+  const mapped = [`--host-resolver-rules=MAP ${R_HOST} 127.0.0.1`];
+  // Started before any policy is written, and never named in one: its proof fails for good.
+  guests.unproven.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: FILTER }, mapped, 'about:blank');
+  if (POLICY_DIR) {
+    // The guest's managed policy for this Chromium's DevTools port, written before it starts, as
+    // its supervisor writes it (image.ts restrictedPolicy). Every Chromium on the machine reads the
+    // directory, so run only the restricted-guest tests this way (-t 'restricted browser').
+    guests.restricted.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: FILTER }, mapped, 'about:blank',
+      (devtools) => writeFileSync(join(POLICY_DIR, 'pt-restricted-cdp.json'), JSON.stringify(restrictedPolicy(devtools))));
+  } else {
+    const only = join(mkdtempSync(join(tmpdir(), 'pt-live-e2e-f-')), 'filter-only.cjs');
+    dirs.push(dirname(only));
+    writeFileSync(only, `const f = require(${JSON.stringify(FILTER)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: async () => true }) };
+`);
+    guests.restricted.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: only }, mapped, 'about:blank');
   }
-  guestUrl = `ws://127.0.0.1:${port}/`;
-  // The restricted guest: Chromium on about:blank, as the supervisor starts one, behind the proxy
-  // with the filter the create writes (guest/cdp-filter.cjs).
-  const rport = port + 2000;
-  // Where Chromium reads managed policy is fixed (Chrome for Testing: /etc/opt/chrome_for_testing/
-  // policies/managed). PT_TEST_POLICY_DIR names it, writable (a private mount namespace), and the
-  // restricted guest's policy goes there, as its supervisor writes it. Every Chromium on the
-  // machine reads it, so run only the restricted-guest test that way (-t 'restricted browser').
-  if (process.env.PT_TEST_POLICY_DIR) {
-    writeFileSync(join(process.env.PT_TEST_POLICY_DIR, 'pt-restricted-cdp.json'), JSON.stringify(restrictedPolicy(rport + 1)));
-  }
-  const rprofile = mkdtempSync(join(tmpdir(), 'pt-live-e2e-r-'));
-  dirs.push(rprofile);
-  const rflags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${R_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${rport + 1}`
-    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${rprofile}` : f).map((f) => `'${f}'`).join(' ');
-  procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${rflags} ${FINGERPRINT_FLAGS} about:blank`], { stdout: 'ignore', stderr: 'ignore' }));
-  procs.push(Bun.spawn(['node', join(import.meta.dir, 'guest/cdp-proxy.cjs')], {
-    env: { ...process.env, PT_PROXY_PORT: String(rport), PT_CHROMIUM_PORT: String(rport + 1), PT_PROXY_HOST: '127.0.0.1',
-      PT_CDP_FILTER_FILE: join(import.meta.dir, 'guest/cdp-filter.cjs'), PT_BROWSER_CDP_ACCESS: 'restricted',
-      PT_CDP_DOWNLOAD_DIR: join(rprofile, 'downloads') } as Record<string, string>,
-    stdout: 'ignore', stderr: 'inherit',
-  }));
-  for (let i = 0; i < 100; i++) {
-    await Bun.sleep(100);
-    if (await fetch(`http://127.0.0.1:${rport + 1}/json/version`).then((r) => r.ok, () => false)) break;
-  }
-  restrictedUrl = `ws://127.0.0.1:${rport}/`;
 });
 afterAll(() => {
   for (const p of procs) p.kill(9);
@@ -145,7 +156,7 @@ afterAll(() => {
 });
 
 type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
-async function cdp(as: As, guest: 'full' | 'restricted' = 'full') {
+async function cdp(as: As, guest: Guest = 'full') {
   const w = new WebSocket(`ws://127.0.0.1:${cp.port}/?as=${as}&guest=${guest}`);
   await new Promise((r, j) => { w.onopen = r; w.onerror = () => j(new Error('no connection')); });
   let id = 0;
@@ -401,8 +412,13 @@ test.skipIf(!chrome)('a handoff hides what the person submits from the agent\'s 
   agent.close();
 });
 
-test.skipIf(!chrome)('behind a restricted browser\'s own filter: a view link\'s screencast and a control link\'s clicks still get through', async () => {
+test.skipIf(!chrome)('a restricted browser, policy proven: a view link waits for the proof, then its screencast and a control link\'s clicks get through', async () => {
   const RSITE = `http://${R_HOST}:${site.port}/`;
+  // This Chromium's first client is a live link: its upgrade waits while the guest's proxy proves
+  // the policy (the edge leg gets no 101 before), then the relay's own discovery goes on it.
+  const t0 = Date.now();
+  const view = await cdp('view', 'restricted');
+  const connectMs = Date.now() - t0;
   const agent = await cdp('agent', 'restricted');
   const made = await agent.call('Target.createTarget', { url: RSITE });
   expect(made.error).toBeUndefined();
@@ -412,7 +428,6 @@ test.skipIf(!chrome)('behind a restricted browser\'s own filter: a view link\'s 
   expect(await evalIn(agent, a, 'document.title')).toBe('ready');
   // The live view's own sequence (apps/web live-session.ts), through the control plane's view
   // scope and then the guest's restricted filter.
-  const view = await cdp('view', 'restricted');
   expect((await view.call('Target.setDiscoverTargets', { discover: true })).error).toBeUndefined();
   expect((await view.call('Target.getTargets')).result.targetInfos.some((t: any) => t.targetId === targetId)).toBe(true);
   expect((await view.call('Target.getTargetInfo', { targetId })).error).toBeUndefined();
@@ -447,7 +462,8 @@ test.skipIf(!chrome)('behind a restricted browser\'s own filter: a view link\'s 
     expect(JSON.stringify(r)).not.toContain(SESSION);
     expect(r.error?.message).toContain('a control live link sends input and watches');
   }
-  console.log(`[live e2e] restricted browser: view link ${frames} screencast frames and a still; control link clicked (${clicks.length}/2 accepted)`);
+  console.log(`[live e2e] restricted browser (${POLICY_DIR ? 'policy written, real proof' : 'filter layer, proof answered yes'}): view link connected in ${connectMs} ms, `
+    + `${frames} screencast frames and a still; control link clicked (${clicks.length}/2 accepted)`);
   view.close(); ctl.close(); agent.close();
 }, 30_000);
 
@@ -519,4 +535,19 @@ test.skipIf(!chrome)('block "all": a screencast the agent started before the han
   expect(d.logs).toEqual([]);
   expect(after.frames).toBeGreaterThan(0);
   agent.close();
+});
+
+test.skipIf(!chrome)('a restricted browser whose policy is not proven: a live link and the agent get the proxy\'s 503, never a connection', async () => {
+  const answers: [string, number, string | null][] = [];
+  for (const as of ['view', 'control', 'agent'] as As[]) {
+    const r = await fetch(`http://127.0.0.1:${cp.port}/?as=${as}&guest=unproven`, {
+      headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13' },
+    });
+    answers.push([as, r.status, r.headers.get('x-pt-edge-verdict')]);
+  }
+  let opened = false;
+  try { (await cdp('control', 'unproven')).close(); opened = true; } catch { /* refused */ }
+  console.log(`[live e2e] restricted browser, policy not proven: ${answers.map(([as, st]) => `${as} ${st}`).join(', ')}; a WebSocket client opened: ${opened}`);
+  expect(answers).toEqual([['view', 503, 'edge-refused-upgrade'], ['control', 503, 'edge-refused-upgrade'], ['agent', 503, 'edge-refused-upgrade']]);
+  expect(opened).toBe(false);
 });

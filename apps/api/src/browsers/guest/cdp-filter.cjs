@@ -3,6 +3,21 @@
 // the guest (image.ts CDP_FILTER_FILE), root's, and the proxy loads it from there. A client can
 // drive every page; it cannot read the browser's cookie jar or the guest's files through CDP.
 //
+// Two layers, and which one enforces what:
+//   - Chromium's managed policy (image.ts restrictedPolicy) is the enforcing layer for where a
+//     page can be: no file://, none of Chromium's own pages, nothing on its DevTools port on any
+//     host, whoever sends the page there (a client, the page's own script, a redirect, a history
+//     step). This filter does not answer a client until it has proven that policy in force on the
+//     Chromium it fronts (policyProven: a hidden tab of its own sent to the DevTools port and to
+//     file:// must come back blocked); unproven, every client gets a 503.
+//   - This filter is the enforcing layer for which methods a client may call and what Chromium's
+//     events carry (the allowlist, the parameter checks, the event scrubbing below). For where a
+//     page is, it is defence in depth with known gaps: it learns of a page's own navigation, a
+//     redirect or a script's history.back() only after the fact (from the client's session events
+//     or from its discovery session), so a command can land on the new page before it hears; and
+//     it checks destinations by name and address, so a public name that resolves to the guest's
+//     loopback passes it (as page script can reach the guest's local ports anyway).
+//
 // Commands (client to Chromium) go through an allowlist of exact method names. Anything else is
 // answered by the proxy with a CDP error and never reaches Chromium, so a method Chromium adds
 // later is refused until it is listed here. A command is forwarded as the proxy re-serialized it,
@@ -21,18 +36,23 @@
 //   - the guest itself: navigation, a new tab or a rewritten intercepted request may not go to a
 //     loopback, private, link-local or guest address, a localhost name, or Chromium's DevTools
 //     port on any host. A page on that port's origin could open tabs on file:// through its
-//     /json/new and read what they load; the guest's managed policy blocks those pages too
-//     (image.ts restrictedPolicy), since a page can also send itself there;
+//     /json/new and read what they load; the policy blocks those pages for any sender;
+//   - resource bodies of anything but the public web: Page.getResourceContent and searchInResource
+//     by the resource's own URL, Network.getResponseBody by the URL this session's Network events
+//     gave the request (a request they never named is refused), Fetch's by the paused request's;
+//     and none of a session's page reads while its main frame is navigating;
+//   - drops of URL lists naming anything but web pages (a drop navigates the tab);
 //   - downloads anywhere but one directory: Browser.setDownloadBehavior's path is replaced with
 //     DOWNLOAD_DIR, so a download cannot land in the profile or anywhere a page loads from;
 //   - the browser's own pages: a session on a target that is not a web page, frame or worker
 //     (chrome://newtab, the omnibox popup, an extension's worker, file://, the DevTools origin)
 //     takes no command but the release of a target paused at its start. Those pages run with
 //     powers no site has, such as the password manager's or a file page's reach into the disk.
-//     A target is judged by what it is now, not only when it was attached: each connection keeps
-//     its own discovery session on Chromium (watchTargets) and refuses a session whose target has
-//     moved to one of those, by a page script, a redirect or a history step. A history step the
-//     client asks for must name an entry this connection was shown, on a page it may load.
+//     A target is judged by what it is now, not only when it was attached: by where its main
+//     frame is going as soon as the client's own session reports the navigation, and by what this
+//     connection's own discovery session on Chromium (watchTargets) reports; either one closes
+//     it. A history step the client asks for must name an entry this connection was shown, on a
+//     page it may load.
 // Kept: what Playwright's connectOverCDP and Puppeteer's connect send for page work (measured
 // with both against Chromium 159), the dashboard's live view, and DOM, CSS, Accessibility,
 // DOMSnapshot, Input, Runtime and Emulation, which act inside the page only.
@@ -185,11 +205,12 @@ const webUrl = (s) => {
 /** A history entry a client may step to: one of the above, by its exact recorded URL. */
 const historyUrl = (s) => typeof s === 'string' && s !== '' && webUrl(s);
 
-/** What one connection has seen: its sessions (sessionId -> target as last announced), the
- *  current state of every target (from its own discovery session, watchTargets), the history
- *  entries each session was shown, and the requests Fetch paused, with their URL. */
-const newState = (sessions = new Map()) => ({ sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map() });
-const LIMIT = 4096;
+/** What one connection has seen: its sessions (sessionId -> target as last announced, with a
+ *  main-frame navigation in flight), the current state of every target (from its own discovery
+ *  session, watchTargets), the history entries each session was shown, the requests Fetch paused
+ *  and the requests the Network domain reported, each with its URL. */
+const newState = (sessions = new Map()) => ({ sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map(), requests: new Map() });
+const LIMIT = 16384;
 const remember = (map, key, value) => { if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
 const key = (sessionId, id) => `${typeof sessionId === 'string' ? sessionId : ''} ${id}`;
 
@@ -204,6 +225,31 @@ function continueOk(p, m, st) {
   return publicHttpUrl(p.url !== undefined ? p.url : st.paused.get(key(m.sessionId, p.requestId)));
 }
 
+/** A resource whose body a client may read: one a public web page loads (http(s) on the public
+ *  internet, inline data, a blob of a public page, about:). A file:// resource, the DevTools
+ *  origin's or the guest's never, whichever page holds it. */
+const webResource = (s) => {
+  const u = typeof s === 'string' ? parse(s) : null;
+  if (!u) return false;
+  if (u.protocol === 'data:' || u.protocol === 'about:') return true;
+  if (u.protocol === 'blob:') { const inner = parse(u.pathname); return !!inner && publicHttp(inner); }
+  return publicHttp(u);
+};
+const requestUrl = (m, p, st) => st.requests.get(key(m.sessionId, p.requestId));
+const pausedUrl = (m, p, st) => st.paused.get(key(m.sessionId, p.requestId));
+/** Reads of a page's resources, refused on a session whose main frame is navigating (below). */
+const PAGE_READS = new Set(['Page.getResourceContent', 'Page.searchInResource', 'Network.getResponseBody', 'Network.searchInResponseBody']);
+/** How long a main-frame navigation holds PAGE_READS at most, for one whose end Chromium never reports. */
+const NAV_SETTLE_MS = 1500;
+/** Drag data: no files by path, and a URL list (what a drop navigates to) names web pages only. */
+function dragOk(p) {
+  if (!p.data) return true;
+  if (p.data.files !== undefined && !(Array.isArray(p.data.files) && !p.data.files.length)) return false;
+  const items = Array.isArray(p.data.items) ? p.data.items : [];
+  return items.every((it) => !it || typeof it !== 'object' || !/uri-list|x-moz-url/i.test(String(it.mimeType || ''))
+    || String(it.data || '').split(/\r?\n/).every((l) => { const x = l.trim(); return !x || x.startsWith('#') || webUrl(x); }));
+}
+
 /** Allowed methods whose parameters could reach past the page; false refuses the call. */
 const CHECKS = new Map([
   ['Page.navigate', (p) => webUrl(p.url)],
@@ -215,8 +261,17 @@ const CHECKS = new Map([
   // Only flat sessions: a non-flat one carries its messages inside Target.sendMessageToTarget.
   ['Target.attachToTarget', (p) => p.flatten === true],
   ['Target.setAutoAttach', (p) => !p.autoAttach || p.flatten === true],
-  // Drag data may name files by path, which the page could then read.
-  ['Input.dispatchDragEvent', (p) => !p.data || p.data.files === undefined || (Array.isArray(p.data.files) && !p.data.files.length)],
+  // Drag data may name files by path, which the page could then read, or a file:// URL to drop.
+  ['Input.dispatchDragEvent', dragOk],
+  // Bodies of the guest's files or the DevTools origin's pages never come back, even on a page
+  // that moved to file:// before this connection heard of it: the resource's own URL decides,
+  // and a request this session's Network events did not name is refused.
+  ['Page.getResourceContent', (p) => webResource(p.url)],
+  ['Page.searchInResource', (p) => webResource(p.url)],
+  ['Network.getResponseBody', (p, m, st) => webResource(requestUrl(m, p, st))],
+  ['Network.searchInResponseBody', (p, m, st) => webResource(requestUrl(m, p, st))],
+  ['Fetch.getResponseBody', (p, m, st) => webResource(pausedUrl(m, p, st))],
+  ['Fetch.takeResponseBodyAsStream', (p, m, st) => webResource(pausedUrl(m, p, st))],
 ]);
 
 /** A target a client may act in: the browser, or a web page, frame or worker on the public web
@@ -261,11 +316,16 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   if (m.sessionId !== undefined) {
     const t = typeof m.sessionId === 'string' ? sessions.get(m.sessionId) : undefined;
     if (!t) return { reply: answer(id, m.sessionId, -32001, `No session ${JSON.stringify(m.sessionId)} on this connection`) };
-    // As announced on this connection, and as the target is now: either one closes it.
+    // As this connection last heard (attach, its own navigation events), where its main frame is
+    // going, and the target as the discovery session sees it now: any one of them closes it.
     const now = t.targetId !== undefined ? st.targets.get(t.targetId) : undefined;
-    const closed = !isWeb(t) ? t : now && !isWeb(now) ? now : null;
+    const going = t.pending !== undefined ? { type: t.type, url: t.pending } : undefined;
+    const closed = !isWeb(t) ? t : going && !isWeb(going) ? going : now && !isWeb(now) ? now : null;
     if (closed && !ON_CLOSED.has(m.method)) {
       return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused on ${closed.url || closed.type}, which is not a web page: ${policy.refused}`) };
+    }
+    if (PAGE_READS.has(m.method) && t.navigating > Date.now()) {
+      return { reply: answer(id, m.sessionId, -32000, `${m.method} is refused while this page navigates; ask again once it has: ${policy.refused}`) };
     }
   }
   const p = m.params === undefined ? {} : m.params;
@@ -296,7 +356,10 @@ const HEADERS = new Set(['cookie', 'set-cookie', 'set-cookie2', 'authorization',
 const KEYS = new Set([...HEADERS, 'cookies', 'associatedcookies', 'blockedcookies', 'exemptedcookies', 'rawcookieline', 'cookieline',
   'headerstext', 'requestheaderstext', 'postdata', 'postdataentries']);
 /** Text that names none of these is no message this filter reads (base64 has no dot). */
-const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.'];
+const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument'];
+/** The main frame's navigation events, as the client's own session reports them. */
+const NAV_START = new Set(['Page.frameStartedNavigating', 'Page.frameRequestedNavigation']);
+const NAV_END = new Set(['Page.frameNavigated', 'Page.frameStoppedLoading', 'Page.navigatedWithinDocument']);
 
 /** Removes, in place and at any depth, the keys above and the {name, value} header entries named above. */
 function scrub(v) {
@@ -335,8 +398,26 @@ function event(text, sessions, st = newState(sessions)) {
     return text;
   }
   if (m.method === 'Target.receivedMessageFromTarget') return null;
+  if (NAV_START.has(m.method) || NAV_END.has(m.method)) {
+    // A session's own main frame (its frame id is the target's): judged by where it is going as
+    // soon as it starts, and its page reads held until the navigation ends.
+    const t = typeof m.sessionId === 'string' ? sessions.get(m.sessionId) : undefined;
+    const frameId = p.frame ? p.frame.id : p.frameId;
+    if (t && frameId !== undefined && frameId === t.targetId) {
+      if (NAV_START.has(m.method)) {
+        if (typeof p.url === 'string') t.pending = p.url;
+        t.navigating = Date.now() + NAV_SETTLE_MS;
+      } else {
+        if (m.method === 'Page.frameNavigated' && typeof p.frame.url === 'string') t.url = p.frame.url;
+        t.pending = undefined; t.navigating = 0;
+      }
+    }
+    return text;
+  }
   if (!SCRUBBED.test(m.method)) return text;
   if (m.method === 'Fetch.requestPaused' && p.request) remember(st.paused, key(m.sessionId, p.requestId), p.request.url);
+  else if (m.method === 'Network.requestWillBeSent' && p.request) remember(st.requests, key(m.sessionId, p.requestId), p.request.url);
+  else if (m.method === 'Network.responseReceived' && p.response) remember(st.requests, key(m.sessionId, p.requestId), p.response.url);
   scrub(m.params);
   return JSON.stringify(m);
 }
@@ -351,31 +432,114 @@ function watchTargets(port, onReady, onLost) {
   const targets = new Map();
   let ws = null, done = false;
   const lost = (why) => { if (done) return; done = true; try { if (ws) ws.close(); } catch { /* closing */ } onLost(why); };
-  const g = http.get({ host: '127.0.0.1', port, path: '/json/version', timeout: 5000 }, (r) => {
-    let b = '';
-    r.setEncoding('utf8');
-    r.on('data', (d) => { b += d; });
-    r.on('end', () => {
-      if (done) return;
-      let path = null;
-      try { path = /^ws:\/\/[^/]+(\/devtools\/browser\/[\w-]+)$/.exec(JSON.parse(b).webSocketDebuggerUrl)[1]; } catch { return lost('Chromium named no browser target'); }
-      ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
-      ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Target.setDiscoverTargets', params: { discover: true, filter: [{}] } }));
-      ws.onmessage = (e) => {
-        let m;
-        try { m = JSON.parse(String(e.data)); } catch { return; }
-        if (m.id === 1) return m.error ? lost('Chromium refused target discovery') : onReady();
-        const t = m.params && m.params.targetInfo;
-        if ((m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') && t) targets.set(t.targetId, { type: t.type, url: t.url });
-        else if (m.method === 'Target.targetDestroyed' && m.params) targets.delete(m.params.targetId);
-      };
-      ws.onerror = () => {};
-      ws.onclose = () => lost('the target watch closed');
-    });
+  browserPathOf(port).then((path) => {
+    if (done) return;
+    if (!path) return lost('Chromium named no browser target');
+    ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Target.setDiscoverTargets', params: { discover: true, filter: [{}] } }));
+    ws.onmessage = (e) => {
+      let m;
+      try { m = JSON.parse(String(e.data)); } catch { return; }
+      if (m.id === 1) return m.error ? lost('Chromium refused target discovery') : onReady();
+      const t = m.params && m.params.targetInfo;
+      if ((m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') && t) targets.set(t.targetId, { type: t.type, url: t.url });
+      else if (m.method === 'Target.targetDestroyed' && m.params) targets.delete(m.params.targetId);
+    };
+    ws.onerror = () => {};
+    ws.onclose = () => lost('the target watch closed');
   });
-  g.on('error', () => lost('Chromium did not answer'));
-  g.on('timeout', () => { g.destroy(); lost('Chromium did not answer'); });
   return { targets, close: () => { done = true; try { if (ws) ws.close(); } catch { /* closing */ } } };
+}
+
+/** Chromium's browser target path (/devtools/browser/<id>, new at every Chromium start), or null. */
+function browserPathOf(port) {
+  return new Promise((resolve) => {
+    const g = http.get({ host: '127.0.0.1', port, path: '/json/version', timeout: 5000 }, (r) => {
+      let b = '';
+      r.setEncoding('utf8');
+      r.on('data', (d) => { b += d; });
+      r.on('end', () => {
+        try { resolve(/^ws:\/\/[^/]+(\/devtools\/browser\/[\w-]+)$/.exec(JSON.parse(b).webSocketDebuggerUrl)[1]); } catch { resolve(null); }
+      });
+    });
+    g.on('error', () => resolve(null));
+    g.on('timeout', () => { g.destroy(); resolve(null); });
+  });
+}
+
+// ── the policy proof ────────────────────────────────────────────────────────
+
+/** How long one proof may take before it counts as failed. */
+const PROOF_MS = 10000;
+/** What the proof asks Chromium to open: its own DevTools port and the guest's disk. */
+const proofUrls = (port) => [`http://127.0.0.1:${port}/json/version`, 'file:///'];
+/**
+ * The managed policy (image.ts restrictedPolicy) is the layer that keeps every page off file://,
+ * Chromium's own pages and its DevTools port; this filter is defence in depth beside it. So no
+ * client gets through until this Chromium is seen to enforce it: over a connection of the proxy's
+ * own, a hidden tab is sent to the DevTools port and to file://, and both must come back blocked
+ * by policy. The tab is closed after. True when proven.
+ */
+function provePolicy(port, path) {
+  return new Promise((resolve) => {
+    let ws = null, done = false, id = 0, targetId = null;
+    const pend = new Map();
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (targetId && ws.readyState === 1) ws.send(JSON.stringify({ id: ++id, method: 'Target.closeTarget', params: { targetId } })); } catch { /* closing */ }
+      setTimeout(() => { try { ws.close(); } catch { /* closing */ } }, 100);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), PROOF_MS);
+    const call = (method, params, sessionId) => new Promise((r) => {
+      const i = ++id;
+      pend.set(i, r);
+      ws.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
+    });
+    try { ws = new WebSocket(`ws://127.0.0.1:${port}${path}`); } catch { return finish(false); }
+    ws.onerror = () => {};
+    ws.onclose = () => finish(false);
+    ws.onmessage = (e) => {
+      let m;
+      try { m = JSON.parse(String(e.data)); } catch { return; }
+      const r = m.id !== undefined && pend.get(m.id);
+      if (r) { pend.delete(m.id); r(m); }
+    };
+    ws.onopen = async () => {
+      try {
+        let t = await call('Target.createTarget', { url: 'about:blank', hidden: true, background: true });
+        if (t.error) t = await call('Target.createTarget', { url: 'about:blank', background: true });
+        targetId = t.result && t.result.targetId;
+        const a = targetId ? await call('Target.attachToTarget', { targetId, flatten: true }) : null;
+        const s = a && a.result && a.result.sessionId;
+        if (!s) return finish(false);
+        call('Runtime.runIfWaitingForDebugger', {}, s);
+        for (const url of proofUrls(port)) {
+          const r = await call('Page.navigate', { url }, s);
+          if (!r.result || r.result.errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') return finish(false);
+        }
+        finish(true);
+      } catch { finish(false); }
+    };
+  });
+}
+
+/** Proofs by Chromium instance (its browser target path). A failed one is forgotten, so the next
+ *  client asks again; a restarted Chromium has a new path and is proven afresh. */
+const proofs = new Map();
+function policyProven(port) {
+  return browserPathOf(port).then((path) => {
+    if (!path) return false;
+    let p = proofs.get(path);
+    if (!p) {
+      p = provePolicy(port, path);
+      proofs.set(path, p);
+      p.then((ok) => { if (!ok) proofs.delete(path); });
+    }
+    return p;
+  });
 }
 
 // ── the relay ───────────────────────────────────────────────────────────────
@@ -466,9 +630,11 @@ const WATCH_START_MS = 10000;
 /**
  * Joins a client socket and Chromium's (connected, the upgrade request already written, its
  * Sec-WebSocket-Extensions dropped) through the filter. `head` is what the client sent after its
- * upgrade request. Any error closes both sockets: nothing passes unfiltered. No client message
- * goes on before the connection's discovery session knows every target, and the connection ends
- * with that session. `opts.watch` stands in for watchTargets (tests).
+ * upgrade request. Any error closes both sockets: nothing passes unfiltered. Until this Chromium
+ * is proven to enforce the managed policy (policyProven), the client gets no handshake and none of
+ * its messages go on; if the proof fails it gets a 503. No client message goes on before the
+ * connection's discovery session knows every target either, and the connection ends with that
+ * session. `opts.watch` and `opts.prove` stand in for watchTargets and policyProven (tests).
  */
 function relay(client, upstream, head, log = () => {}, opts = {}) {
   let watch = null, watchTimer = null;
@@ -494,14 +660,21 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
   const early = [];
   const toClient = (bufs) => { if (open) send(client, upstream, bufs); else early.push(...bufs); };
 
-  // Client messages wait, in order, until the discovery session is ready.
-  let watching = false;
+  // Client messages wait, in order, until the policy is proven and the discovery session is ready.
+  let watching = false, policy = null, handshake = null;
   const held = [];
-  const inOrder = (f) => { if (watching) f(); else held.push(f); };
+  const ready = () => watching && policy === true;
+  const inOrder = (f) => { if (ready()) f(); else held.push(f); };
+  const flush = () => {
+    if (handshake && policy !== null) { const h = handshake; handshake = null; h(); }
+    if (!ready()) return;
+    try { for (const f of held.splice(0)) f(); } catch (e) { close(e.message); }
+  };
+  (opts.prove || policyProven)(opts.port || DEVTOOLS_PORT).then((ok) => ok === true, () => false).then((ok) => { policy = ok; flush(); });
   watch = (opts.watch || watchTargets)(opts.port || DEVTOOLS_PORT, () => {
     clearTimeout(watchTimer);
     watching = true;
-    try { for (const f of held.splice(0)) f(); } catch (e) { close(e.message); }
+    flush();
   }, (why) => close(`the target watch failed: ${why}`));
   st.targets = watch.targets;
   watchTimer = setTimeout(() => { if (!watching) close('the target watch did not start'); }, WATCH_START_MS);
@@ -527,9 +700,12 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 
   // Chromium's handshake answer goes on as it is, once it is known to agree to plain frames.
   let pending = Buffer.alloc(0), refused = false;
+  // What Chromium sends after its answer while the client waits for the proof.
+  const later = [];
   upstream.on('data', (d) => {
     try {
       if (open) return fromServer(d);
+      if (handshake) { later.push(d); return; }
       if (refused) return;
       pending = Buffer.concat([pending, d]);
       const end = pending.indexOf('\r\n\r\n');
@@ -539,10 +715,25 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
       // A refusal (no WebSocket): its answer as far as it came, and the connection ends.
       if (!/^HTTP\/1\.1 101 /.test(text)) { refused = true; send(client, upstream, [answerHead, rest]); client.end(); return; }
       if (/\r\nsec-websocket-extensions:/i.test(text)) return close('Chromium agreed to an extension');
-      send(client, upstream, [answerHead]);
-      open = true;
-      if (early.length) send(client, upstream, early.splice(0));
-      if (rest.length) fromServer(rest);
+      // The client hears Chromium's answer only once the policy is proven; a 503 if it is not.
+      refused = true;
+      handshake = () => {
+        try {
+          if (policy !== true) {
+            log('restricted CDP: refusing a client: Chromium is not proven to enforce the restricted policy');
+            if (!client.destroyed) client.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+            upstream.destroy();
+            return;
+          }
+          refused = false;
+          send(client, upstream, [answerHead]);
+          open = true;
+          if (early.length) send(client, upstream, early.splice(0));
+          if (rest.length) fromServer(rest);
+          if (later.length) fromServer(Buffer.concat(later.splice(0)));
+        } catch (e) { close(e.message); }
+      };
+      flush();
     } catch (e) { close(e.message); }
   });
   client.on('data', (d) => { try { fromClient(d); } catch (e) { close(e.message); } });
@@ -550,6 +741,6 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 }
 
 module.exports = {
-  relay, command, event, historyAnswer, newState, watchTargets, webTarget, webUrl, publicHttpUrl, publicHttp,
+  relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
   METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
 };

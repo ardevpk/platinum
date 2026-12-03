@@ -13,7 +13,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedPolicy } from '../image';
+import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -45,6 +45,7 @@ const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   fetch: (req) => {
     const path = new URL(req.url).pathname;
+    if (path === '/redir') return new Response(null, { status: 302, headers: { location: new URL(req.url).searchParams.get('to') ?? '/' } });
     if (path === '/dl') return new Response('downloaded', { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="d.bin"' } });
     if (path === '/doc.pdf') return new Response('%PDF-1.1\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF', { headers: { 'content-type': 'application/pdf' } });
     return new Response('<title>t</title><button id=b onclick="this.textContent=\'clicked\'">go</button>', {
@@ -56,23 +57,39 @@ const SITE = `http://${SITE_HOST}:${site.port}/`;
 const PROXY = `ws://127.0.0.1:${proxyPort}/`;
 let profile = '', downloads = '';
 
-beforeAll(async () => {
-  if (!run) return;
-  // The policy this guest's supervisor would write, for this Chromium's DevTools port.
-  writeFileSync(join(POLICY_DIR!, 'pt-restricted-cdp.json'), JSON.stringify(restrictedPolicy(devtools)));
-  profile = scratch(); downloads = join(scratch(), 'downloads');
-  const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${devtools}`
-    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+/** One guest: Chromium with the guest's switches on `devtools`, and the CDP proxy on `proxy` with `env`. */
+async function startGuest(proxy: number, devtoolsPort: number, env: Record<string, string>) {
+  const prof = scratch();
+  const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${devtoolsPort}`
+    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${prof}` : f).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS} about:blank`], { stdout: 'ignore', stderr: 'ignore' }));
   procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-    env: { ...process.env, PT_PROXY_PORT: String(proxyPort), PT_CHROMIUM_PORT: String(devtools), PT_PROXY_HOST: '127.0.0.1',
-      PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted', PT_CDP_DOWNLOAD_DIR: downloads } as Record<string, string>,
+    env: { ...process.env, PT_PROXY_PORT: String(proxy), PT_CHROMIUM_PORT: String(devtoolsPort), PT_PROXY_HOST: '127.0.0.1',
+      PT_CDP_FILTER_FILE: join(prof, 'no-filter-here.cjs'), ...env } as Record<string, string>,
     stdout: 'ignore', stderr: 'inherit',
   }));
   for (let i = 0; i < 100; i++) {
     await Bun.sleep(100);
-    if (await fetch(`http://127.0.0.1:${devtools}/json/version`).then((r) => r.ok, () => false)) break;
+    if (await fetch(`http://127.0.0.1:${devtoolsPort}/json/version`).then((r) => r.ok, () => false)) break;
   }
+  return prof;
+}
+// Two more guests for the create's proof: one with full access, one named restricted with no filter.
+const FULL = { proxy: proxyPort + 2, devtools: proxyPort + 3 }, WAITING = { proxy: proxyPort + 4, devtools: proxyPort + 5 };
+
+beforeAll(async () => {
+  if (!run) return;
+  // The policy this guest's supervisor would write, for this Chromium's DevTools port (and the
+  // other two guests' ports, which share the policy directory here).
+  const policy = restrictedPolicy(devtools);
+  policy.URLBlocklist.push(`*:${FULL.devtools}`, `*:${WAITING.devtools}`);
+  writeFileSync(join(POLICY_DIR!, 'pt-restricted-cdp.json'), JSON.stringify(policy));
+  downloads = join(scratch(), 'downloads');
+  [profile] = await Promise.all([
+    startGuest(proxyPort, devtools, { PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted', PT_CDP_DOWNLOAD_DIR: downloads }),
+    startGuest(FULL.proxy, FULL.devtools, {}),
+    startGuest(WAITING.proxy, WAITING.devtools, { PT_BROWSER_CDP_ACCESS: 'restricted' }),
+  ]);
 });
 afterAll(() => {
   for (const p of procs) p.kill(9);
@@ -196,4 +213,42 @@ test.skipIf(!run)('policy and filter: the review\'s chain stops at its first ste
   expect(steps.createTarget).toContain('with these parameters is refused');
   expect(after).toBe(before);
   expect(c.received.filter((m) => m.includes(FILE_SECRET) || m.includes(SESSION) || m.includes('SQLite format 3') || m.includes('webSocketDebuggerUrl'))).toEqual([]);
+}, 30_000);
+
+test.skipIf(!run)('policy: the create\'s proof passes only where the policy holds and the filter refuses the cookies', async () => {
+  const exitOf = async (proxy: number, devtoolsPort: number, waitS: number) => {
+    const [, , , , js] = restrictedCdpProbeCmd(waitS);
+    const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${proxy},C=${devtoolsPort};`)], { stdout: 'pipe', stderr: 'ignore' });
+    const code = await p.exited;
+    expect(await new Response(p.stdout).text()).toBe('');
+    return code;
+  };
+  // Restricted: proven. Full access under the same policy: the cookies come back (3). Named
+  // restricted with no filter: the proxy answers no client (1).
+  expect([await exitOf(proxyPort, devtools, 15), await exitOf(FULL.proxy, FULL.devtools, 10), await exitOf(WAITING.proxy, WAITING.devtools, 2)]).toEqual([0, 3, 1]);
+}, 60_000);
+
+test.skipIf(!run)('policy: a script a client adds to a tab never runs on the DevTools origin, whether the page sends itself there or a site redirects it', async () => {
+  const fileTabs = async () => (await (await fetch(`http://127.0.0.1:${devtools}/json/list`)).json() as { url: string }[]).filter((t) => t.url.startsWith('file://')).length;
+  const before = await fileTabs();
+  const c = await cdp(PROXY);
+  const d = await direct();
+  const to = `http://127.0.0.1:${devtools}/json/version`;
+  for (const how of ['page script', 'redirect']) {
+    const { targetId, sessionId: s } = await tab(c, SITE);
+    await Bun.sleep(400);
+    await c.call('Page.enable', {}, s);
+    expect((await c.call('Page.addScriptToEvaluateOnNewDocument', { source: 'window.__ptAdded = location.origin' }, s)).error).toBeUndefined();
+    if (how === 'page script') await c.call('Runtime.evaluate', { expression: `location.href = ${JSON.stringify(to)}` }, s);
+    else expect((await c.call('Page.navigate', { url: `${SITE}redir?to=${encodeURIComponent(to)}` }, s)).error).toBeUndefined();
+    await Bun.sleep(800);
+    // Seen on Chromium's own port: the blocked page, and the added script never ran there.
+    const { result: { sessionId: ds } } = await d.call('Target.attachToTarget', { targetId, flatten: true });
+    const doc = (await d.call('Runtime.evaluate', { expression: 'document.URL + " " + (window.__ptAdded ?? "none")', returnByValue: true }, ds)).result?.result?.value as string;
+    expect([how, doc.startsWith('chrome-error://'), doc.includes(`127.0.0.1:${devtools}`) && !doc.endsWith('none')]).toEqual([how, true, false]);
+    // And the client's session on that tab takes nothing more.
+    expect(String((await c.call('Runtime.evaluate', { expression: '1' }, s)).error?.message)).toContain('which is not a web page');
+  }
+  expect(await fileTabs()).toBe(before);
+  c.close(); d.close();
 }, 30_000);

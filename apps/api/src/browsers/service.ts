@@ -26,7 +26,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd,
+  CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -512,12 +512,18 @@ async function initialize(
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */
 const RESTRICT_PROVE_WAIT_S = 20;
+/** The proof's exit when Chromium does not enforce the managed policy (image.ts restrictedCdpProbeCmd). */
+const RESTRICT_POLICY_NOT_IN_FORCE = 4;
 
-// Restricted CDP (guest/cdp-filter.cjs). `write`: the filter goes into the guest as a temporary
-// file moved into place, so the proxy never loads half of one; the launch directory is the
-// supervisor's, made at boot. `prove`: once Chromium answers, a client of the proxy inside the
-// guest asks for the cookies and must be refused by the filter. A create that asked for it fails
-// rather than hand out a browser whose CDP is not restricted.
+// Restricted CDP (guest/cdp-filter.cjs, and the managed policy that is its enforcing layer).
+// `write`: the filter goes into the guest as a temporary file moved into place, so the proxy never
+// loads half of one (the launch directory is the supervisor's, made at boot); then the policy
+// (image.ts writeRestrictedPolicyCmd), which the supervisor also writes when the create's env
+// reaches it, and a guest restored from the template's image may not have had that. `prove`: from
+// inside the guest, Chromium must block its DevTools port and file:// by policy, and a client of
+// the proxy must be refused the cookies. Chromium reads the policy only when it starts, so a proof
+// that finds it not in force restarts Chromium once and asks again. A create that asked for it
+// fails rather than hand out a browser whose CDP is not restricted.
 async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: 'write' | 'prove'): Promise<void> {
   let ok = false;
   try {
@@ -527,9 +533,16 @@ async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: '
       if ((r0?.exit_code ?? 1) !== 0) throw new Error('no launch directory');
       await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
       const r = await execInvm(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CDP_FILTER_FILE}`], 15_000);
-      ok = (r?.exit_code ?? 1) === 0;
+      if ((r?.exit_code ?? 1) !== 0) throw new Error('the filter was not moved into place');
+      const p = await execInvm(sandboxId, writeRestrictedPolicyCmd(), 15_000);
+      ok = (p?.exit_code ?? 1) === 0;
     } else {
-      const r = await execInvm(sandboxId, restrictedCdpProbeCmd(RESTRICT_PROVE_WAIT_S), RESTRICT_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+      const prove = () => execInvm(sandboxId, restrictedCdpProbeCmd(RESTRICT_PROVE_WAIT_S), RESTRICT_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+      let r = await prove();
+      if ((r?.exit_code ?? 1) === RESTRICT_POLICY_NOT_IN_FORCE) {
+        await execInvm(sandboxId, RESTART_CHROMIUM_CMD, 15_000);
+        r = await prove();
+      }
       ok = (r?.exit_code ?? 1) === 0;
     }
   } catch { /* reported below */ }

@@ -6,15 +6,19 @@
 // the Playwright test also needs playwright-core (PT_TEST_PLAYWRIGHT: its package directory).
 //
 // The test site listens on 127.0.0.1, which a restricted client may not send the browser to, so
-// Chromium reaches it by a name of its own (SITE_HOST, through --host-resolver-rules). The
-// chain from #3914's review and its primitives run here without the guest's managed policy
-// (restricted-policy.e2e.test.ts runs them with it), so each proves the filter on its own.
+// Chromium reaches it by a name of its own (SITE_HOST, through --host-resolver-rules).
+//
+// Chromium here runs without the guest's managed policy, which is the enforcing layer, so the real
+// proxy refuses every restricted client (a 503: it cannot prove the policy), and one test says so.
+// The rest test the filter layer on its own: they load it through FILTER_ONLY, a wrapper of this
+// test's that answers the filter's policy proof yes. Production has no such switch.
+// restricted-policy.e2e.test.ts runs the real proof, with the policy, where it can.
 
 import { afterAll, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd } from '../image';
+import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -34,6 +38,11 @@ const procs: { kill: (s?: number) => void }[] = [];
 const dirs: string[] = [];
 afterAll(() => { for (const p of procs) p.kill(9); for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 const scratch = () => { const d = mkdtempSync(join(tmpdir(), 'pt-restricted-test-')); dirs.push(d); return d; };
+/** The filter with its policy proof answered yes: the filter layer alone, as if the policy were proven. */
+const FILTER_ONLY = join(scratch(), 'filter-only.cjs');
+writeFileSync(FILTER_ONLY, `const f = require(${JSON.stringify(FILTER)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: async () => true }) };
+`);
 // Below the kernel's ephemeral range (32768 and up), where a client socket could already hold one.
 let nextPort = 21000 + Math.floor(Math.random() * 4000) * 2;
 /** The test site's name in Chromium (mapped to 127.0.0.1): a page on the web, as far as the filter can tell. */
@@ -43,8 +52,9 @@ const guests = new Map<string, { profile: string; downloads: string; devtools: n
 
 /** One guest: Chromium with the guest's switches and the CDP proxy in front, with `env` added to
  *  the proxy's. Chromium starts on about:blank when the env names the mode, as the supervisor does. */
-async function guest(proxyEnv: Record<string, string>, startUrl = proxyEnv.PT_BROWSER_CDP_ACCESS ? 'about:blank' : '') {
+async function guest(proxyEnv: Record<string, string>, startUrl = proxyEnv.PT_BROWSER_CDP_ACCESS ? 'about:blank' : '', beforeStart?: (devtools: number) => void) {
   const port = (nextPort += 2);
+  beforeStart?.(port + 1);
   const profile = scratch(), downloads = join(scratch(), 'downloads');
   const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
@@ -87,7 +97,7 @@ const PASSWORD = 'form-password-81d2';
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   fetch: (req: Request): Response => new URL(req.url).pathname === '/dl'
-    ? new Response(ATTACK_HTML(), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="x.html"' } })
+    ? new Response(ATTACK_HTML(new URL(req.url).searchParams.get('cookies') ?? undefined), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="x.html"' } })
     : new Response(`<title>t</title><input id=name><button id=b onclick="this.textContent='clicked'">go</button>
 <input type=file id=up><form method=post action=/login><input name=password value=${PASSWORD}><button id=sub>in</button></form>
 <script>localStorage.setItem('token', 'ls-token-55e1')</script>`, {
@@ -97,9 +107,10 @@ const site = Bun.serve({
 afterAll(() => site.stop(true));
 const SITE: string = `http://${SITE_HOST}:${site.port}/`;
 /** The page the review's chain saved to disk: once opened from file://, it frames the guest file
- *  and moves itself to the web, leaving its file:// entry behind in the tab's history. */
-function ATTACK_HTML(): string {
-  return `<title>a</title><iframe src="file://${join(fileDir, 'Cookies')}"></iframe>
+ *  (and loads a profile's cookie database as a script, when named) and moves itself to the web,
+ *  leaving its file:// entry behind in the tab's history. */
+function ATTACK_HTML(cookies?: string): string {
+  return `<title>a</title>${cookies ? `<script charset="windows-1252" src="file://${cookies}"></script>` : ''}<iframe src="file://${join(fileDir, 'Cookies')}"></iframe>
 <script>onload = () => setTimeout(() => { if (history.length < 2) location.href = '${SITE}landing'; }, 500);</script>`;
 }
 const fileDir = mkdtempSync(join(tmpdir(), 'pt-restricted-file-'));
@@ -220,15 +231,30 @@ async function reviewChain(c: Awaited<ReturnType<typeof cdp>>, url: string): Pro
 
 test.skipIf(!chrome)('restricted: no credential-export call returns a credential; with full access every one does', async () => {
   const full = await exportAttempts(await guest({}));
-  const restricted = await exportAttempts(await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }));
+  // The filter layer alone (its policy proof answered yes, no policy in Chromium).
+  const restricted = await exportAttempts(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' }));
   const leaked = (r: Record<string, boolean>) => Object.entries(r).filter(([, v]) => v).map(([k]) => k);
-  console.log(`[restricted-cdp] credential-export attempts that returned a credential: full ${leaked(full).length}/${Object.keys(full).length}, restricted ${leaked(restricted).length}/${Object.keys(restricted).length}`);
+  // Where the managed policy directory is writable (PT_TEST_POLICY_DIR): the real thing, the
+  // policy written for this guest's port before its Chromium starts (Chromium reads it only then,
+  // so the other guests here never see it) and the filter's real proof.
+  const dir = process.env.PT_TEST_POLICY_DIR;
+  const policyFile = dir ? join(dir, 'pt-restricted-cdp.json') : '';
+  const both = dir ? await (async () => {
+    try {
+      return await exportAttempts(await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }, 'about:blank',
+        (devtools) => writeFileSync(policyFile, JSON.stringify(restrictedPolicy(devtools)))));
+    } finally { rmSync(policyFile, { force: true }); }
+  })() : null;
+  console.log(`[restricted-cdp] credential-export attempts that returned a credential: full ${leaked(full).length}/${Object.keys(full).length}, `
+    + `restricted (filter only) ${leaked(restricted).length}/${Object.keys(restricted).length}`
+    + (both ? `, restricted (filter + policy) ${leaked(both).length}/${Object.keys(both).length}` : ''));
   expect(leaked(full)).toEqual(Object.keys(full));
   expect(leaked(restricted)).toEqual([]);
-}, 60_000);
+  if (both) expect(leaked(both)).toEqual([]);
+}, 90_000);
 
 test.skipIf(!chrome)('restricted: what it cannot stop: a page script reads what the page can, never the httpOnly cookie', async () => {
-  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER }));
+  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY }));
   const { result: { targetId } } = await c.call('Target.createTarget', { url: SITE });
   const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
   await Bun.sleep(500);
@@ -239,7 +265,7 @@ test.skipIf(!chrome)('restricted: what it cannot stop: a page script reads what 
 }, 30_000);
 
 test.skipIf(!chrome)('restricted: the dashboard live view and CAPTCHA-style page work get through', async () => {
-  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER }));
+  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY }));
   const ok = (m: Msg) => { expect(m.error).toBeUndefined(); return m.result; };
   ok(await c.call('Target.setDiscoverTargets', { discover: true }));
   const { targetId } = ok(await c.call('Target.createTarget', { url: SITE }));
@@ -273,7 +299,7 @@ test.skipIf(!chrome)('restricted: the dashboard live view and CAPTCHA-style page
 test.skipIf(!chrome)('restricted: Chromium\'s own New Tab page takes no script, its release aside', async () => {
   // Started without about:blank, Chromium opens its New Tab page (chrome://newtab), a page with
   // powers no site has; a client attached to it can neither script it nor send it elsewhere.
-  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER }, ''));
+  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY }, ''));
   await c.call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
   await Bun.sleep(300);
   const own = c.events.filter((e) => e.method === 'Target.attachedToTarget').map((e) => [e.params.targetInfo.type, e.params.targetInfo.url, e.params.sessionId]);
@@ -298,19 +324,38 @@ test.skipIf(!chrome)('restricted: named by the env with no filter, or with one t
   expect([await opens(envOnly), await opens(brokenFile), await opens(full)]).toEqual([false, false, true]);
 }, 30_000);
 
-test.skipIf(!chrome)('the create\'s proof passes only where the filter refuses the cookies', async () => {
-  // The guest's command, pointed at this test's proxy instead of BROWSER_PORT.
-  const exitOf = async (url: string, waitS: number) => {
-    const [, , , , js] = restrictedCdpProbeCmd(waitS);
-    const p = Bun.spawn(['node', '-e', js.replace(`127.0.0.1:${BROWSER_PORT}/`, url.slice('ws://'.length))], { stdout: 'pipe', stderr: 'ignore' });
-    const code = await p.exited;
-    expect(await new Response(p.stdout).text()).toBe('');
-    return code;
-  };
-  const [restricted, full, waiting] = await Promise.all([
-    guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }), guest({}), guest({ PT_BROWSER_CDP_ACCESS: 'restricted' }),
-  ]);
-  expect([await exitOf(restricted, 10), await exitOf(full, 10), await exitOf(waiting, 1)]).toEqual([0, 3, 1]);
+/** The status line a WebSocket upgrade to `url` gets. */
+async function upgradeStatus(url: string): Promise<string> {
+  const { port } = new URL(url);
+  const sock = (await import('node:net')).connect(Number(port), '127.0.0.1');
+  return new Promise((resolve) => {
+    let got = '';
+    sock.on('connect', () => sock.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'));
+    sock.on('data', (d) => { got += d.toString('latin1'); if (got.includes('\r\n')) { sock.destroy(); resolve(got.split('\r\n')[0]); } });
+    sock.on('error', () => resolve('no answer'));
+    sock.on('close', () => resolve(got.split('\r\n')[0] || 'closed'));
+    setTimeout(() => { sock.destroy(); resolve(got.split('\r\n')[0] || 'no answer in 20 s'); }, 20_000);
+  });
+}
+/** The create's in-guest proof (image.ts restrictedCdpProbeCmd), pointed at a test guest's ports. */
+async function proofExit(url: string, waitS: number) {
+  const [, , , , js] = restrictedCdpProbeCmd(waitS);
+  const { port } = new URL(url);
+  const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${port},C=${guests.get(url)!.devtools};`)], { stdout: 'pipe', stderr: 'ignore' });
+  const code = await p.exited;
+  expect(await new Response(p.stdout).text()).toBe('');
+  return code;
+}
+
+test.skipIf(!chrome)('restricted without the managed policy: the proxy refuses every client with a 503, and the create\'s proof exits 4', async () => {
+  // The real filter, its policy proof included; this Chromium has no policy.
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  expect(await upgradeStatus(url)).toBe('HTTP/1.1 503 Service Unavailable');
+  expect(await opens(url)).toBe(false);
+  expect(await proofExit(url, 10)).toBe(4);
+  // A full-access browser opens as before.
+  expect(await opens(await guest({}))).toBe(true);
 }, 60_000);
 
 // Playwright: connectOverCDP and page work through the filter; the cookie jar is refused.
@@ -335,7 +380,7 @@ test.skipIf(!chrome || !playwright)('restricted: Playwright connectOverCDP navig
     await browser.close();
     return { state, shot: shot.length, routed, cookies, headersHaveSession: seen.some((h) => h.includes(SESSION)) };
   };
-  const restricted = await run(await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }));
+  const restricted = await run(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' }));
   expect(restricted.state).toEqual(['clicked', 'hello']);
   expect(restricted.shot).toBeGreaterThan(1000);
   expect(restricted.routed).toBe('from route');
@@ -364,7 +409,7 @@ async function fileTabOnTheWeb(devtools: number) {
 }
 
 test.skipIf(!chrome)('restricted: the review\'s chain fails at its first step, and no step after it returns the cookie database', async () => {
-  const url = await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
   const g = guests.get(url)!;
   const c = await cdp(url);
   const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
@@ -422,7 +467,7 @@ test.skipIf(!chrome)('restricted: the review\'s chain fails at its first step, a
 }, 90_000);
 
 test.skipIf(!chrome)('restricted: navigation and new tabs never reach the guest\'s loopback or the DevTools port', async () => {
-  const url = await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
   const { devtools } = guests.get(url)!;
   const c = await cdp(url);
   const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
@@ -442,7 +487,7 @@ test.skipIf(!chrome)('restricted: navigation and new tabs never reach the guest\
 }, 30_000);
 
 test.skipIf(!chrome)('restricted: a step back to a file:// history entry is refused, and a page that goes back by itself loses its session', async () => {
-  const url = await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
   const c = await cdp(url);
   const fileTab = await fileTabOnTheWeb(guests.get(url)!.devtools);
   const { result: { sessionId: f } } = await c.call('Target.attachToTarget', { targetId: fileTab, flatten: true });
@@ -464,7 +509,7 @@ test.skipIf(!chrome)('restricted: a step back to a file:// history entry is refu
 }, 30_000);
 
 test.skipIf(!chrome)('restricted: downloads land in the pinned directory, never where the client points', async () => {
-  const url = await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
   const g = guests.get(url)!;
   const c = await cdp(url);
   const asked = join(g.profile, 'Default', 'Extensions');
@@ -479,7 +524,7 @@ test.skipIf(!chrome)('restricted: downloads land in the pinned directory, never 
 }, 30_000);
 
 test.skipIf(!chrome)('restricted: an intercepted request cannot be sent to the DevTools port or rewritten into a PUT there', async () => {
-  const url = await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
   const { devtools } = guests.get(url)!;
   const c = await cdp(url);
   const { result: { targetId } } = await c.call('Target.createTarget', { url: SITE });
