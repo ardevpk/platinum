@@ -288,10 +288,10 @@ A browser records an event each time the browsers API changes its state. Read th
 |---|---|---|
 | `browser.created` | The create has made the browser's sandbox. | `starting` |
 | `browser.ready` | Chromium answers, and the create returns. | `running` |
-| `browser.failed` | The create failed, or stopped before Chromium answered and is still not ready after 5 minutes. `reason` says why. | `failed` |
+| `browser.failed` | The create failed. A create not ready within 10 minutes fails, and so does one that stopped (for example in a deploy) and is still not ready after 15 minutes. `reason` says why. | `failed` |
 | `browser.paused` | `pause` returned. | `paused`, or `pausing` while the stop finishes |
 | `browser.resumed` | `resume` returned, and Chromium answers again. | `running` |
-| `browser.deleted` | `delete` deleted the browser. A repeated `delete` adds no event. | `deleted` |
+| `browser.deleted` | `delete` deleted the browser, or its sandbox was deleted through the sandbox API about 10 minutes earlier. A repeated `delete` adds no event. | `deleted` |
 
 Each event is `{ id, type, browser_id, org_id, status, sandbox_id, region, seq, occurred_at }`. A `browser.failed` event adds `reason`. `status` is the browser's status when the event was recorded.
 
@@ -548,7 +548,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
-| `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
+| `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. From `create`: the browser started but its CDP URL could not be issued. The browser is kept; retry with the same `Idempotency-Key`, or call `cdp-url` with the id in the message. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
 | `browser_template_unavailable` | 503 | Browsers are still being set up. Retry after `Retry-After` seconds. |
 

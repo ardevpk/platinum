@@ -146,6 +146,22 @@ type Safety =
   | 'user-requested'
   /** A CP-owned row (probe / snapshot builder). Never a customer's, never backed up. */
   | 'never-customer-data'
+  /**
+   * Never handed out: the service that made the sandbox gives a caller access
+   * to it (a URL, an endpoint) only after it sets a marker, and the destroying
+   * statement reads that marker unset, so nobody was given the box and nothing
+   * in it is anyone's work. The browsers service hands a CDP URL out only after
+   * ready_at is set; its proof is `ready_at IS NULL` in the statement (PROOFS in
+   * destructivePaths.guard.test.ts).
+   */
+  | 'never-handed-out'
+  /**
+   * A sandbox its automation created for one job and nothing else, with backups
+   * off (backup_interval_min: 0) and auto_delete_days: 1: it never holds a
+   * backup a restore could use, and the sandbox layer deletes it within a day
+   * regardless. What the job produced leaves through the job, not the box.
+   */
+  | 'single-use'
   /** Not a sandbox at all — some other table's soft delete. */
   | 'not-a-sandbox'
   /** Destroys restorable rows TODAY. Tracked, not excused. */
@@ -175,13 +191,49 @@ export const DESTROY_SITES = {
   // ── SAFE: the user asked ──────────────────────────────────────────────────
   'user-delete-sandbox': {
     file: 'api/sandboxes.ts', sites: 2, safety: 'user-requested',
-    why: 'DELETE /v1/sandboxes/:id — the owner asking to destroy their own box is the one case that needs no proof. '
-       + 'browsers/service.ts deleteSandboxes calls it in-process for a browser\'s own sandbox: on the owner\'s '
-       + 'DELETE /v1/browsers/:id, when the owner\'s create fails, and, with nobody asking, from the region leader\'s '
-       + 'stale-start sweep (failStaleStarts). That last caller is NOT user-requested. Its proof is the browser row: '
-       + 'no ready_at, failed_at or deleted_at, and older than STARTING_STALE_MS, so the create was interrupted and '
-       + 'never handed the browser out (a create returns its CDP URL only after ready_at is set). The sandbox is the '
-       + 'one the row records, else the one tagged with its browser_id, which only the browsers service sets.',
+    why: 'DELETE /v1/sandboxes/:id — the owner asking to destroy their own box is the one case that needs no proof.',
+  },
+  // In-process calls into DELETE /v1/sandboxes/:id: the route's tombstone above,
+  // reached from code that is not the route. Each caller is its own entry, because
+  // 'user-delete-sandbox' is only honest for a request the owner sent to the route.
+  'browser-sandbox-delete': {
+    file: 'browsers/service.ts', sites: 1, safety: 'user-requested',
+    why: 'deleteSandboxes: the browser\'s own sandbox, inside its owner\'s request: DELETE /v1/browsers/:id, the '
+       + 'owner\'s create failing (before it hands the browser out, or after browser.ready only when the sandbox is '
+       + 'already gone or failed) or finding its browser deleted meanwhile, the owner\'s retry with the same Idempotency-Key.',
+  },
+  'browser-never-ready-sandbox': {
+    file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
+    why: 'deleteNeverReadySandboxes, from the region leader\'s stale-start sweep (failStaleStarts, cleanFailedStarts): '
+       + 'nobody asked. The browser row, read again in the statement, failed with ready_at IS NULL, and a create hands '
+       + 'its CDP URL out only after ready_at is set. The sandbox is the one the row records, else the one tagged '
+       + 'with its browser_id, which only the browsers service can set.',
+  },
+  'app-delete-vm': {
+    file: 'api/apps.ts', sites: 1, safety: 'user-requested',
+    why: 'DELETE /v1/apps/:id tears down the app\'s live VM through the sandbox route; the owner asked.',
+  },
+  'app-retire-vm': {
+    file: 'apps/rollout.ts', sites: 1, safety: 'user-requested',
+    why: 'retireVm, inside the owner\'s deploy of their app: blue-green replaces the VM by design, the new one when '
+       + 'its health check fails and the old one after the flip. An app VM boots from its deployment\'s template; '
+       + 'the deploy keeps nothing written inside one (apps/rollout.ts).',
+  },
+  'compat-delete-sandbox': {
+    file: 'compat/core/sandboxService.ts', sites: 1, safety: 'user-requested',
+    why: 'the compat APIs\' delete-sandbox call, forwarded to DELETE /v1/sandboxes/:id as the caller; the owner asked.',
+  },
+  'runner-vm-delete': {
+    file: 'runners/controller.ts', sites: 1, safety: 'single-use',
+    why: 'a runner VM: one just-in-time GitHub runner the controller started for one job (runners/image.ts '
+       + 'sandboxSpec: backup_interval_min 0, auto_delete_days 1), removed once its job is done or it is judged '
+       + 'dead, and an orphan carrying one of the org\'s runner names that no live runner row holds. runner_name '
+       + 'is not a reserved metadata key, so a sandbox the org tagged with a live runner\'s name by hand would match.',
+  },
+  'runner-image-smoke-vm': {
+    file: 'runners/images/pipeline.ts', sites: 1, safety: 'single-use',
+    why: 'the boot check of a runner image build: a VM the pipeline started from the image seconds earlier to run '
+       + 'the smoke script (backup_interval_min 0, auto_delete_days 1), deleted when the check ends.',
   },
   'user-delete-schedule': {
     file: 'sandboxSchedules.ts', sites: 1, safety: 'user-requested',

@@ -36,8 +36,22 @@ type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paus
 type Row = typeof browsers.$inferSelect;
 type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null } | null;
 
-/** Longer than any create can take, so a row still unready after it was left by a crashed create. */
-const STARTING_STALE_MS = 5 * 60_000;
+/**
+ * The longest a create may take, end to end. initialize() fails a create that is still not ready
+ * by then, whatever step it is in, and cleans up its sandbox. The steps' own timeouts add up to
+ * about 7.4 minutes: sandbox start 120 s, the proxy check about 100 s, Chromium 90 s, a profile
+ * load 90 s, the request signer 45 s. #3923 (full profiles: staging up to 32 parts of 60 s each,
+ * a 120 s unpack, a 60 s Chromium restart) must fit its full-profile load inside this deadline,
+ * or raise it; STARTING_STALE_MS follows.
+ */
+export const CREATE_DEADLINE_MS = 10 * 60_000;
+/**
+ * A row still unready this long was left by a create that stopped (its control plane restarted
+ * mid-create): the deadline plus a margin for the create's own failure to land. Reads call such
+ * a row failed, and the stale-start sweep marks it so. Derived, so the two cannot drift.
+ */
+export const STARTING_STALE_MS = CREATE_DEADLINE_MS + 5 * 60_000;
+let createDeadlineMs = CREATE_DEADLINE_MS;
 const INTERRUPTED = 'browser creation was interrupted before Chromium was ready';
 export const DEFAULT_CDP_TTL_S = 3600;
 
@@ -249,6 +263,19 @@ async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
   }
 }
 
+/** `p`, or a rejection once `at` passes, whichever comes first. */
+function beforeDeadline<T>(p: Promise<T>, at: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`the browser was not ready within ${Math.round(createDeadlineMs / 1000)} s`)),
+      Math.max(0, at - Date.now()));
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
+/** Tests only: a shorter create deadline; the default when omitted. */
+export function __setCreateDeadlineForTests(ms = CREATE_DEADLINE_MS): void { createDeadlineMs = ms; }
+
 /** Ready to hand out: the sandbox is running and Chromium answers. `answered` is the
  *  state the create/resume call returned; `onRunning` runs once the box is running. */
 async function waitReady(sandboxId: string, answered: unknown, runningDeadline: number, onRunning?: () => Promise<void>): Promise<void> {
@@ -285,12 +312,18 @@ const withCdp = (v: BrowserView, cdp: { cdp_url: string; expires_at: string }) =
 // recorded the tag is never consulted: a sandbox tagged any other way (a row
 // from before the tag was reserved) is not this browser's to delete. Deleted
 // only through the sandbox route; one already gone is fine.
-async function deleteSandboxes(auth: AuthCtx, b: Pick<Row, 'id' | 'orgId' | 'sandboxId'>): Promise<void> {
+async function liveSandboxIds(b: Pick<Row, 'id' | 'orgId' | 'sandboxId'>): Promise<string[]> {
   // Only sandboxes still alive: a repeated DELETE must not re-delete one that is gone.
   const live = await db.select({ id: sandboxes.id }).from(sandboxes)
     .where(and(eq(sandboxes.orgId, b.orgId), isNull(sandboxes.deletedAt),
       b.sandboxId ? eq(sandboxes.id, b.sandboxId) : sql`${sandboxes.metadata} ->> 'browser_id' = ${b.id}`));
-  for (const { id: sid } of live) {
+  return live.map((r) => r.id);
+}
+// In the owner's own request: DELETE /v1/browsers/:id, the owner's create failing or finding its
+// browser deleted, the owner's retry with the same Idempotency-Key.
+async function deleteSandboxes(auth: AuthCtx, b: Row): Promise<void> {
+  for (const sid of await liveSandboxIds(b)) {
+    // DESTROY(browser-sandbox-delete): the browser's own sandbox, in its owner's request.
     const res = await sbxCall(auth, 'DELETE', `/${sid}`);
     if (res.status >= 400 && res.status !== 404) throw passthrough(res);
   }
@@ -399,7 +432,11 @@ async function initialize(
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
-  try {
+  // One deadline for the whole create (CREATE_DEADLINE_MS): past it the create fails itself and
+  // cleans up, whatever step it is in, so the stale-start sweep never meets a create still going.
+  // The step in flight carries on alone and records nothing after browser.failed: the sandbox-id
+  // and ready writes are guarded by failed_at IS NULL, and failAndClean by its own guard.
+  const steps = (async () => {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
@@ -443,14 +480,21 @@ async function initialize(
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.
-      await db.delete(browsers).where(eq(browsers.id, id));
+      await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt)));
       throw passthrough(res);
     }
     if (sandboxId) {
+      // Not over a failed row either (the deadline passed, or the stale-start sweep marked it):
+      // browser.created never follows browser.failed, and the new sandbox is cleaned up.
       const kept = await db.update(browsers).set({ sandboxId, updatedAt: new Date() })
-        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt))).returning({ id: browsers.id });
-      if (!kept.length && await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
-      if (kept.length) await recordBrowserEvent(id, 'browser.created', 'starting');
+        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+      if (!kept.length) {
+        if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
+        const why = 'the browser failed while its sandbox was being created';
+        await failAndClean(auth, id, why);
+        throw initFailed(why);
+      }
+      await recordBrowserEvent(id, 'browser.created', 'starting');
     }
     if (res.status >= 400 || !sandboxId) throw new Error(`sandbox create answered ${res.status}: ${res.body?.error ?? 'no sandbox id'}`);
     // Create exposes the port itself when its 60 s hold saw the box running, and
@@ -490,6 +534,10 @@ async function initialize(
     const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
     if (readied.length) await recordBrowserEvent(id, 'browser.ready', 'running');
+  })();
+  steps.catch(() => {});   // past the deadline nobody awaits it; its failures are handled in it or guarded
+  try {
+    await beforeDeadline(steps, t0 + createDeadlineMs);
   } catch (e) {
     if (e instanceof BrowserError) throw e;
     if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
@@ -498,19 +546,27 @@ async function initialize(
     throw initFailed(why);
   }
   if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
-  // Past ready, a create that cannot hand the browser out still fails it: receivers saw
-  // browser.ready, so they get browser.failed too, and the sandbox nobody got is cleaned up.
-  try {
-    const { row, sbx } = await load(auth, id);
-    const v = view(row, sbx);
-    if (v.status !== 'running') throw new Error(v.last_error ?? `browser is ${v.status}`);
-    return withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S));
-  } catch (e) {
-    if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
-    await failAndClean(auth, id, (e as Error).message);
-    throw e instanceof BrowserError ? e : initFailed((e as Error).message);
+  // Past ready the browser has sent browser.ready and is the caller's by id. Only a sandbox that
+  // is gone or failed fails it now (browser.failed, cleanup). Anything else, such as a pause
+  // landing or a transient error minting the CDP URL, keeps the browser and answers a retryable
+  // error: a retry with the same Idempotency-Key, or POST /v1/browsers/:id/cdp-url, hands it out.
+  let v: BrowserView;
+  try { const { row, sbx } = await load(auth, id); v = view(row, sbx); }
+  catch (e) { throw notHandedOut(id, (e as Error).message); }
+  if (v.status === 'failed' || v.status === 'deleted') {
+    const why = v.last_error ?? `the browser sandbox is ${v.status === 'deleted' ? 'gone' : 'failed'}`;
+    await failAndClean(auth, id, why);
+    throw initFailed(why);
   }
+  if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);
+  try { return withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)); }
+  catch (e) { throw e instanceof BrowserError ? e : notHandedOut(id, (e as Error).message); }
 }
+
+/** A ready browser the create could not hand out this time; it stays, and a retry gets it. */
+const notHandedOut = (id: string, why: string) => new BrowserError(503, 'browser_not_ready',
+  `browser ${id} started, but its CDP URL could not be issued (${why}); retry with the same Idempotency-Key, `
+  + `or call POST /v1/browsers/${id}/cdp-url`, NOT_ANSWERING_RETRY_S);
 
 /** Wait for the in-guest signer to intercept before Chromium's first request. */
 const WBA_READY_WAIT_S = 15;
@@ -669,62 +725,102 @@ export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> 
        AND browsers.deleted_at IS NULL
     RETURNING browsers.id`) as unknown as { id: string }[];
   const ids = Array.from(rows, (r) => r.id);
+  // Each row this UPDATE changed, once: browser.deleted, as a DELETE of the browser records it.
+  for (const id of ids) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
   if (ids.length) console.log(`[browsers] marked ${ids.length} browser(s) deleted whose sandbox was deleted`);
   return ids;
 }
 
 // ── interrupted creates ─────────────────────────────────────────────────────
 
-/** Rows marked per pass; the next pass takes the rest. */
+/** Rows marked, or cleaned, per pass; the next pass takes the rest. */
 const STALE_START_BATCH = 100;
+/** How long a failed create's own cleanup gets before cleanFailedStarts looks at its sandbox. */
+const FAILED_CLEANUP_GRACE_S = 60;
+/** How far back cleanFailedStarts looks: a failed browser's sandbox is checked for a day. */
+const FAILED_CLEANUP_WINDOW_S = 86_400;
 
 /**
- * A create interrupted before Chromium answered (its control plane stopped mid-create, as a
- * blue-green deploy does) leaves its row starting. Reads call it failed once it is older than
- * STARTING_STALE_MS (deriveStatus), but only a retry with the same Idempotency-Key ran
- * failAndClean: no browser.failed was recorded, and a sandbox the create made kept running.
- * This does failAndClean's work for those rows: one UPDATE marks them failed with the reason
- * reads already show, guarded by failed_at IS NULL, and browser.failed is recorded only for the
- * rows it changed, so each row gets one event however often the sweep runs. Then the sandbox
- * the create made (recorded, or tagged with the browser's id) is deleted through the sandbox
- * route, as failAndClean deletes it; one it cannot delete is left for DELETE /v1/browsers/:id.
- * The browser was never handed out: a create returns its CDP URL only after ready_at is set.
- * Regional, like the table.
+ * The live sandboxes of a browser that failed before it was ever ready, deleted through the
+ * sandbox route. The row is read again here, so only a never-ready browser's go: a create hands
+ * its CDP URL out only after ready_at is set, so nobody was given this sandbox. As the browser's
+ * own org, as its owner: never an operator's powers.
  */
-export async function failStaleStarts(now = new Date()): Promise<string[]> {
-  const cutoff = new Date(now.getTime() - STARTING_STALE_MS);
+async function deleteNeverReadySandboxes(id: string): Promise<void> {
+  const [b] = await db.execute(sql`
+    SELECT id, org_id, sandbox_id FROM browsers
+     WHERE id = ${id} AND ready_at IS NULL AND failed_at IS NOT NULL AND deleted_at IS NULL`) as unknown as
+    { id: string; org_id: string; sandbox_id: string | null }[];
+  if (!b) return;
+  const auth: AuthCtx = { orgId: b.org_id, apiKeyId: null, role: 'org', orgRole: 'owner', scopes: ['*'] };
+  for (const sid of await liveSandboxIds({ id: b.id, orgId: b.org_id, sandboxId: b.sandbox_id })) {
+    // DESTROY(browser-never-ready-sandbox): never handed out; the read above proves ready_at IS NULL.
+    const res = await sbxCall(auth, 'DELETE', `/${sid}`);
+    if (res.status >= 400 && res.status !== 404) throw passthrough(res);
+  }
+}
+
+/**
+ * A create that stopped before Chromium answered (its control plane restarted mid-create, as a
+ * blue-green deploy does) leaves its row starting. A create still running fails itself at
+ * CREATE_DEADLINE_MS, so a row unready past STARTING_STALE_MS has no create behind it. Reads
+ * already call it failed (deriveStatus); this marks it so. One UPDATE, guarded by
+ * failed_at IS NULL, sets failed_at with the database's clock and the reason reads show, and
+ * browser.failed is recorded only for the rows it changed: one event per row however often the
+ * sweep runs. Then the sandbox the create made goes (deleteNeverReadySandboxes). A crash between
+ * the two leaves a failed row with a live sandbox, which cleanFailedStarts finds. Regional.
+ */
+export async function failStaleStarts(): Promise<string[]> {
   const rows = await db.execute(sql`
-    UPDATE browsers SET failed_at = ${now.toISOString()}::timestamptz, updated_at = ${now.toISOString()}::timestamptz,
-                        last_error = COALESCE(browsers.last_error, ${INTERRUPTED})
+    UPDATE browsers SET failed_at = now(), updated_at = now(), last_error = COALESCE(browsers.last_error, ${INTERRUPTED})
      WHERE browsers.id IN (
        SELECT b.id FROM browsers b
         WHERE b.ready_at IS NULL AND b.failed_at IS NULL AND b.deleted_at IS NULL
-          AND b.created_at < ${cutoff.toISOString()}::timestamptz
+          AND b.created_at < now() - make_interval(secs => ${STARTING_STALE_MS / 1000})
         LIMIT ${STALE_START_BATCH})
        AND browsers.ready_at IS NULL AND browsers.failed_at IS NULL AND browsers.deleted_at IS NULL
-    RETURNING browsers.id, browsers.org_id, browsers.sandbox_id, browsers.last_error`) as unknown as
-    { id: string; org_id: string; sandbox_id: string | null; last_error: string }[];
+    RETURNING browsers.id, browsers.last_error`) as unknown as { id: string; last_error: string }[];
   const marked = Array.from(rows);
   for (const r of marked) {
     await recordBrowserEvent(r.id, 'browser.failed', 'failed', r.last_error);
-    // The browser's own org, as its owner: never an operator's powers. The sandbox route's
-    // delete is registered in destruction.ts ('user-delete-sandbox'), which names this caller.
-    const auth: AuthCtx = { orgId: r.org_id, apiKeyId: null, role: 'org', orgRole: 'owner', scopes: ['*'] };
-    await deleteSandboxes(auth, { id: r.id, orgId: r.org_id, sandboxId: r.sandbox_id })
-      .catch((e) => console.warn('[browsers] cleanup', r.id, (e as Error).message));
+    await deleteNeverReadySandboxes(r.id).catch((e) => console.warn('[browsers] cleanup', r.id, (e as Error).message));
   }
   if (marked.length) console.log(`[browsers] marked ${marked.length} interrupted create(s) failed`);
   return marked.map((r) => r.id);
 }
 
+/**
+ * The second, idempotent step: a browser that failed before it was ever ready and still has a
+ * live sandbox (a crash between failStaleStarts' mark and its delete, or a create's own cleanup
+ * that was refused) gets that sandbox deleted. Past FAILED_CLEANUP_GRACE_S, so a failing
+ * create's own cleanup goes first, and for FAILED_CLEANUP_WINDOW_S after the failure.
+ */
+export async function cleanFailedStarts(): Promise<string[]> {
+  const rows = await db.execute(sql`
+    SELECT b.id FROM browsers b
+     WHERE b.ready_at IS NULL AND b.failed_at IS NOT NULL AND b.deleted_at IS NULL
+       AND b.failed_at < now() - make_interval(secs => ${FAILED_CLEANUP_GRACE_S})
+       AND b.failed_at > now() - make_interval(secs => ${FAILED_CLEANUP_WINDOW_S})
+       AND CASE WHEN b.sandbox_id IS NOT NULL
+                THEN EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = b.sandbox_id AND s.deleted_at IS NULL)
+                ELSE EXISTS (SELECT 1 FROM sandboxes s WHERE s.org_id = b.org_id AND s.deleted_at IS NULL
+                               AND s.metadata ->> 'browser_id' = b.id) END
+     LIMIT ${STALE_START_BATCH}`) as unknown as { id: string }[];
+  const ids = Array.from(rows, (r) => r.id);
+  for (const id of ids) await deleteNeverReadySandboxes(id).catch((e) => console.warn('[browsers] cleanup', id, (e as Error).message));
+  if (ids.length) console.log(`[browsers] cleaned the sandboxes of ${ids.length} failed create(s)`);
+  return ids;
+}
+
 let staleStartSweepStarted = false;
-/** Region leader only: browsers is regional. Every minute. */
+/** Region leader only: browsers is regional. Every minute: mark, then clean. */
 export function startBrowserStaleStartSweep(isLeader: () => boolean): void {
   if (staleStartSweepStarted) return;
   staleStartSweepStarted = true;
   setInterval(() => {
     if (!isLeader()) return;
-    failStaleStarts().catch((e: any) => console.warn(`[browsers] stale-start sweep failed: ${e?.message ?? e}`));
+    failStaleStarts().then(() => cleanFailedStarts())
+      .catch((e: any) => console.warn(`[browsers] stale-start sweep failed: ${e?.message ?? e}`));
   }, 60_000).unref?.();
 }
 

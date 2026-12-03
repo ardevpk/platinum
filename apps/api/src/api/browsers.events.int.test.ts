@@ -27,8 +27,9 @@ let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 // Runs once, at the next CDP probe: what changes while Chromium is first asked, after the
 // sandbox runs and before the create sets ready_at.
 let onProbe: ((sandboxId: string) => Promise<void>) | null = null;
-// What POST /:id/expose answers (409: the sandbox is not running).
-let exposeStatus = 200;
+// How POST /:id/expose answers: 200 (and the port is exposed again), 409 (the sandbox is not
+// running), or 'throw' (a transient failure inside the call).
+let exposeMode: 200 | 409 | 'throw' = 200;
 let templateId = '';
 
 mock.module('../compat/core/dispatch', () => ({
@@ -44,9 +45,10 @@ mock.module('../compat/core/dispatch', () => ({
       return { status: 201, body: { id, state: bootState, via: 'cold-boot', ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
     if (method === 'POST' && path.endsWith('/expose')) {
-      return exposeStatus >= 400
-        ? { status: exposeStatus, body: { error: 'sandbox is not running', code: 'sandbox_not_running' } }
-        : { status: 200, body: {} };
+      if (exposeMode === 'throw') throw new Error('connection reset while exposing the port');
+      if (exposeMode === 409) return { status: 409, body: { error: 'sandbox is not running', code: 'sandbox_not_running' } };
+      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: {} };
     }
     if (method === 'POST' && path.endsWith('/pause')) {
       const sid = path.split('/')[1];
@@ -94,9 +96,9 @@ function appAs(orgId: string) {
   app.route('/v1/browsers', browsersRoute);
   return app;
 }
-const call = async (orgId: string, method: string, path: string, body?: unknown) => {
+const call = async (orgId: string, method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
   const res = await appAs(orgId).request(path, {
-    method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    method, headers: { 'content-type': 'application/json', ...headers }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   return { status: res.status, body: await res.json() as any };
 };
@@ -376,58 +378,130 @@ dbTest('two writers racing on one browser both land, with seq 1 and 2', async ()
 
 // ── review fixes ────────────────────────────────────────────────────────────
 
-dbTest('a create that cannot hand the browser out after ready records browser.failed after browser.ready, and cleans up', async () => {
+dbTest('after browser.ready, a create fails the browser only when its sandbox failed; a transient error keeps it for a retry', async () => {
   bootState = 'running';
-  // The sandbox stops between the CDP probe and the final read: the view says pausing.
-  onProbe = async (sid) => { await pg`UPDATE sandboxes SET state = 'stopping' WHERE id = ${sid}`; };
-  const stopped = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-stopped' });
-  expect(stopped.status).toBe(502);
-  // The CDP port's exposure is revoked and cannot be put back: minting the CDP URL throws.
-  onProbe = async (sid) => { await pg`UPDATE sandboxes SET exposed_ports = '[]'::jsonb WHERE id = ${sid}`; exposeStatus = 409; };
-  let unexposed;
-  try { unexposed = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-unexposed' }); }
-  finally { exposeStatus = 200; onProbe = null; }
-  expect(unexposed.status).toBe(409);
-  expect(unexposed.body.code).toBe('browser_not_running');
+  const rowOf = async (name: string) => (await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = ${name}`)[0];
+  const sandboxState = async (sid: string) => (await pg`SELECT state FROM sandboxes WHERE id = ${sid}`)[0].state;
 
-  for (const name of ['events-after-ready-stopped', 'events-after-ready-unexposed']) {
-    const [row] = await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = ${name}`;
-    const got = await eventsOf(orgA, row.id);
-    expect(got.map((e) => [e.seq, e.type, e.status])).toEqual([
-      [1, 'browser.created', 'starting'], [2, 'browser.ready', 'running'], [3, 'browser.failed', 'failed'],
-    ]);
-    expect(row.failed_at).not.toBeNull();
-    expect(got[2].reason).toBe(row.last_error);
-    // The sandbox nobody was handed is gone.
-    const [sbx] = await pg`SELECT state, deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
-    expect(sbx.state).toBe('deleted');
-    expect((await call(orgA, 'GET', `/v1/browsers/${row.id}`)).body.status).toBe('failed');
-  }
+  // The sandbox failed between the CDP probe and the final read: browser.failed, cleaned up.
+  onProbe = async (sid) => { await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${sid}`; };
+  const broken = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-broken' });
+  expect(broken.status).toBe(502);
+  const b = await rowOf('events-after-ready-broken');
+  const brokenEvents = await eventsOf(orgA, b.id);
+  expect(brokenEvents.map((e) => [e.seq, e.type, e.status])).toEqual([
+    [1, 'browser.created', 'starting'], [2, 'browser.ready', 'running'], [3, 'browser.failed', 'failed'],
+  ]);
+  expect(brokenEvents[2].reason).toBe(b.last_error);
+  expect(await sandboxState(b.sandbox_id)).toBe('deleted');
+
+  // A pause lands between the probe and the final read: the browser stays, a retryable 503.
+  onProbe = async (sid) => { await pg`UPDATE sandboxes SET state = 'stopping' WHERE id = ${sid}`; };
+  const pausing = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-pausing' });
+  expect([pausing.status, pausing.body.code]).toEqual([503, 'browser_not_ready']);
+  const p = await rowOf('events-after-ready-pausing');
+  expect(pausing.body.error).toContain(p.id);
+  expect(p.failed_at).toBeNull();
+  expect((await eventsOf(orgA, p.id)).map((e) => e.type)).toEqual(['browser.created', 'browser.ready']);
+  expect(await sandboxState(p.sandbox_id)).toBe('stopping');
+
+  // Minting the CDP URL fails transiently: the browser stays, and a retry with the same key gets it.
+  const key = `events-after-ready-${process.pid}-${Date.now()}`;
+  onProbe = async (sid) => { await pg`UPDATE sandboxes SET exposed_ports = '[]'::jsonb WHERE id = ${sid}`; exposeMode = 'throw'; };
+  let flaky;
+  try { flaky = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-flaky' }, { 'idempotency-key': key }); }
+  finally { exposeMode = 200; onProbe = null; }
+  expect([flaky.status, flaky.body.code]).toEqual([503, 'browser_not_ready']);
+  const f = await rowOf('events-after-ready-flaky');
+  expect(f.failed_at).toBeNull();
+  expect(await sandboxState(f.sandbox_id)).toBe('running');
+  const retried = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-flaky' }, { 'idempotency-key': key });
+  expect(retried.status).toBe(200);
+  expect([retried.body.id, retried.body.status]).toEqual([f.id, 'running']);
+  expect(retried.body.cdp_url).toMatch(/^wss?:/);
+  expect((await eventsOf(orgA, f.id)).map((e) => e.type)).toEqual(['browser.created', 'browser.ready']);
+  for (const id of [p.id, f.id]) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+}, 30_000);
+
+dbTest('a create past its deadline fails itself: browser.failed, its sandbox deleted, and no browser.ready after it', async () => {
+  bootState = 'running';
+  service.__setCreateDeadlineForTests(500);
+  // Chromium answers only after the deadline.
+  onProbe = async () => { await Bun.sleep(1500); };
+  let r;
+  try { r = await call(orgA, 'POST', '/v1/browsers', { name: 'events-deadline' }); }
+  finally { service.__setCreateDeadlineForTests(); }
+  expect(r.status).toBe(502);
+  expect(r.body.error).toContain('not ready within');
+  const [row] = await pg`SELECT id, sandbox_id, failed_at, ready_at FROM browsers WHERE org_id = ${orgA} AND name = 'events-deadline'`;
+  expect(row.failed_at).not.toBeNull();
+  const [sbx] = await pg`SELECT state FROM sandboxes WHERE id = ${row.sandbox_id}`;
+  expect(sbx.state).toBe('deleted');
+  // The step that was in flight finishes after the deadline and records nothing.
+  await Bun.sleep(1500);
+  const [after] = await pg`SELECT ready_at FROM browsers WHERE id = ${row.id}`;
+  expect(after.ready_at).toBeNull();
+  expect((await eventsOf(orgA, row.id)).map((e) => [e.seq, e.type])).toEqual([[1, 'browser.created'], [2, 'browser.failed']]);
+}, 30_000);
+
+dbTest('a create still inside its deadline is never swept, however slow', async () => {
+  bootState = 'running';
+  let swept: string[] | null = null;
+  onProbe = async () => {
+    // The create has run for nearly its whole deadline (longer than the old 5-minute threshold).
+    await pg`UPDATE browsers SET created_at = now() - make_interval(secs => ${(service.CREATE_DEADLINE_MS - 30_000) / 1000})
+              WHERE org_id = ${orgA} AND name = 'events-slow'`;
+    swept = await service.failStaleStarts();
+  };
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'events-slow' });
+  expect(r.status).toBe(201);
+  expect(swept).not.toContain(r.body.id);
+  expect((await eventsOf(orgA, r.body.id)).map((e) => e.type)).toEqual(['browser.created', 'browser.ready']);
+  expect(service.STARTING_STALE_MS).toBeGreaterThan(service.CREATE_DEADLINE_MS);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 30_000);
+
+dbTest('a browser marked failed while its sandbox is being created records no browser.created after browser.failed', async () => {
+  bootState = 'running';
+  let browserId = '';
+  duringCreate = async (id) => {
+    browserId = id;
+    // The stale-start sweep marks it while the sandbox create is still running.
+    await pg`UPDATE browsers SET created_at = now() - interval '1 hour' WHERE id = ${id}`;
+    expect(await service.failStaleStarts()).toContain(id);
+  };
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'events-failed-during-create' });
+  expect(r.status).toBe(502);
+  expect((await eventsOf(orgA, browserId)).map((e) => [e.seq, e.type])).toEqual([[1, 'browser.failed']]);
+  // The sandbox the create made anyway is cleaned up.
+  const live = await pg`SELECT id FROM sandboxes WHERE metadata->>'browser_id' = ${browserId} AND deleted_at IS NULL`;
+  expect(live).toHaveLength(0);
 }, 30_000);
 
 dbTest('the sweep marks an interrupted create failed with exactly one browser.failed, cleans its sandbox, and a second sweep records nothing', async () => {
-  const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
   const brw = (tag: string) => `brw_${tag}_${process.pid}_${Date.now().toString(36)}`;
-  const insert = (id: string, createdMinutesAgo: number, extra: { sandboxId?: string; ready?: boolean } = {}) => pg`
+  const insert = (id: string, createdMsAgo: number, extra: { sandboxId?: string; ready?: boolean } = {}) => pg`
     INSERT INTO browsers (id, org_id, sandbox_id, name, created_at, updated_at, ready_at)
-    VALUES (${id}, ${orgC}, ${extra.sandboxId ?? null}, ${id}, ${at(createdMinutesAgo)}, ${at(createdMinutesAgo)},
-            ${extra.ready ? at(createdMinutesAgo - 1) : null})`;
+    VALUES (${id}, ${orgC}, ${extra.sandboxId ?? null}, ${id}, ${ago(createdMsAgo)}, ${ago(createdMsAgo)},
+            ${extra.ready ? ago(createdMsAgo - 60_000) : null})`;
+  const stale = service.STARTING_STALE_MS + 60_000;
   // Its control plane stopped after browser.created: the sandbox is recorded and running.
   const recorded = brw('stale_rec');
   const recordedSbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
-  await insert(recorded, 6, { sandboxId: recordedSbx });
+  await insert(recorded, stale, { sandboxId: recordedSbx });
   expect((await events.recordBrowserEvent(recorded, 'browser.created', 'starting'))?.seq).toBe(1);
   // Its control plane stopped before the sandbox id was recorded: only the tag names it.
   const tagged = brw('stale_tag');
   const taggedSbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
   await pg`UPDATE sandboxes SET metadata = ${pg.json({ browser_id: tagged })} WHERE id = ${taggedSbx}`;
-  await insert(tagged, 6);
-  // Left alone: one still inside the create's time, one that became ready.
+  await insert(tagged, stale);
+  // Left alone: one still inside its create's deadline, one that became ready.
   const fresh = brw('fresh');
-  await insert(fresh, 1);
+  await insert(fresh, service.CREATE_DEADLINE_MS - 30_000);
   const ready = brw('ready');
   const readySbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
-  await insert(ready, 10, { sandboxId: readySbx, ready: true });
+  await insert(ready, stale + 60_000, { sandboxId: readySbx, ready: true });
 
   const marked = await service.failStaleStarts();
   expect(marked).toContain(recorded);
@@ -444,25 +518,74 @@ dbTest('the sweep marks an interrupted create failed with exactly one browser.fa
   expect(recEvents.map((e) => [e.seq, e.type, e.status])).toEqual([[1, 'browser.created', 'starting'], [2, 'browser.failed', 'failed']]);
   expect(recEvents[1].reason).toBe('browser creation was interrupted before Chromium was ready');
   expect((await eventsOf(orgC, tagged)).map((e) => [e.seq, e.type])).toEqual([[1, 'browser.failed']]);
-  // The read says what the event said.
   const view = (await call(orgC, 'GET', `/v1/browsers/${recorded}`)).body;
   expect([view.status, view.last_error]).toEqual(['failed', recEvents[1].reason]);
-  // Both sandboxes the interrupted creates made are gone; the ready browser's is not.
-  const sbx = await pg`SELECT id, state FROM sandboxes WHERE id IN (${recordedSbx}, ${taggedSbx}, ${readySbx}) ORDER BY id`;
+  const sbx = await pg`SELECT id, state FROM sandboxes WHERE id IN (${recordedSbx}, ${taggedSbx}, ${readySbx})`;
   expect(Object.fromEntries(sbx.map((r: any) => [r.id, r.state]))).toEqual({
     [recordedSbx]: 'deleted', [taggedSbx]: 'deleted', [readySbx]: 'running',
   });
   expect(await eventsOf(orgC, fresh)).toEqual([]);
   expect(await eventsOf(orgC, ready)).toEqual([]);
 
-  // Again: nothing new is marked, and no second browser.failed.
   const [{ n: before }] = await pg`SELECT count(*)::int AS n FROM browser_events WHERE org_id = ${orgC}`;
   const again = await service.failStaleStarts();
   expect(again).not.toContain(recorded);
   expect(again).not.toContain(tagged);
   const [{ n: after }] = await pg`SELECT count(*)::int AS n FROM browser_events WHERE org_id = ${orgC}`;
   expect(after).toBe(before);
-  expect((await eventsOf(orgC, recorded)).filter((e) => e.type === 'browser.failed')).toHaveLength(1);
+}, 30_000);
+
+dbTest('a failed, never-ready browser whose sandbox outlived the mark gets it deleted by the next pass, once', async () => {
+  const brw = (tag: string) => `brw_${tag}_${process.pid}_${Date.now().toString(36)}`;
+  const insert = (id: string, failedSecsAgo: number, sandboxId: string | null = null) => pg`
+    INSERT INTO browsers (id, org_id, sandbox_id, name, created_at, failed_at, last_error)
+    VALUES (${id}, ${orgC}, ${sandboxId}, ${id}, now() - interval '1 hour',
+            now() - make_interval(secs => ${failedSecsAgo}), 'interrupted')`;
+  // A crash between the mark and the delete: failed, never ready, its sandbox still running.
+  const leaked = brw('leak_rec');
+  const leakedSbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
+  await insert(leaked, 120, leakedSbx);
+  const leakedTag = brw('leak_tag');
+  const leakedTagSbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ browser_id: leakedTag })} WHERE id = ${leakedTagSbx}`;
+  await insert(leakedTag, 120);
+  // Left alone: one that was ready before it failed, one whose own cleanup is still in its grace.
+  const wasReady = brw('leak_ready');
+  const wasReadySbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
+  await pg`INSERT INTO browsers (id, org_id, sandbox_id, name, created_at, ready_at, failed_at)
+           VALUES (${wasReady}, ${orgC}, ${wasReadySbx}, ${wasReady}, now() - interval '1 hour', now() - interval '50 minutes', now() - interval '2 minutes')`;
+  const justFailed = brw('leak_new');
+  const justFailedSbx = await makeSandbox(pg, { orgId: orgC, templateId }, { state: 'running' });
+  await insert(justFailed, 5, justFailedSbx);
+
+  const cleaned = await service.cleanFailedStarts();
+  expect(cleaned).toContain(leaked);
+  expect(cleaned).toContain(leakedTag);
+  expect(cleaned).not.toContain(wasReady);
+  expect(cleaned).not.toContain(justFailed);
+  const sbx = await pg`SELECT id, state FROM sandboxes WHERE id IN (${leakedSbx}, ${leakedTagSbx}, ${wasReadySbx}, ${justFailedSbx})`;
+  expect(Object.fromEntries(sbx.map((r: any) => [r.id, r.state]))).toEqual({
+    [leakedSbx]: 'deleted', [leakedTagSbx]: 'deleted', [wasReadySbx]: 'running', [justFailedSbx]: 'running',
+  });
+  // Nothing left to do: the next pass finds neither.
+  const again = await service.cleanFailedStarts();
+  expect(again).not.toContain(leaked);
+  expect(again).not.toContain(leakedTag);
+}, 30_000);
+
+dbTest('a browser the orphan reaper marks deleted records browser.deleted, once', async () => {
+  bootState = 'running';
+  const made = await call(orgA, 'POST', '/v1/browsers', { name: 'events-orphan' });
+  expect(made.status).toBe(201);
+  const id = made.body.id;
+  // Its sandbox was deleted through the sandbox API, longer ago than the reaper's grace.
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() - make_interval(secs => ${service.ORPHAN_GRACE_MS / 1000 + 60})
+            WHERE id = ${made.body.sandbox_id}`;
+  expect(await service.reapOrphanedBrowsers()).toContain(id);
+  expect(await service.reapOrphanedBrowsers()).not.toContain(id);
+  expect((await eventsOf(orgA, id)).map((e) => [e.seq, e.type, e.status])).toEqual([
+    [1, 'browser.created', 'starting'], [2, 'browser.ready', 'running'], [3, 'browser.deleted', 'deleted'],
+  ]);
 }, 30_000);
 
 dbTest('the prune drains more than one batch in one run', async () => {
