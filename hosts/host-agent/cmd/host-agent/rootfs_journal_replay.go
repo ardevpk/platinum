@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -33,6 +34,7 @@ import (
 // fixes something: review of #3947). Reproduced offline in
 // TestJournalReplayBeforeTheWriteKeepsTheDisk: written first, the new file reads
 // 0 bytes and e2fsck exits 4; replayed first, it is whole and the check clean.
+// TestJournalReplayOpensACrashStateDisk: a home bitmap older than its descriptor.
 
 // ext4NeedsRecovery reads an ext4 image's superblock: whether its journal still
 // has to be replayed (INCOMPAT_RECOVER).
@@ -57,34 +59,57 @@ const ext4IncompatRecover = 0x0004
 var errNotExt4 = errors.New("not an ext4 image")
 
 // journalReplayArgs is the replay command for one image (the tests run the same).
+// -n opens the image without verifying its checksums: a guest killed mid-writeback
+// leaves a home bitmap whose descriptor checksum belongs to the journaled copy,
+// and without -n debugfs refuses to open it ("Block bitmap checksum does not
+// match bitmap") and exits 0 with nothing replayed, though the journal holds the
+// matching pair (review of #3947). Journal block checksums are still checked.
 func journalReplayArgs(path string) []string {
-	return []string{"debugfs", "-w", "-R", "journal_run", path}
+	return []string{"debugfs", "-n", "-w", "-R", "journal_run", path}
 }
 
-// replayJournalRun replays one image's journal (a var so tests stand in for debugfs).
-// debugfs exits 0 whether or not a command worked: the caller reads the flag back.
-var replayJournalRun = func(path string) error {
+// replayJournalRun replays one image's journal and returns debugfs's output (a var
+// so tests stand in for debugfs). debugfs exits 0 whether or not the replay
+// worked: the caller reads the superblock back.
+var replayJournalRun = func(path string) (string, error) {
 	t := guestFS(path, journalReplayArgs(path)...)
 	t.Timeout = time.Minute
-	if out, err := t.combinedOutput(); err != nil {
-		return fmt.Errorf("%w: %s", err, truncateBytes(out, 300))
-	}
-	return nil
+	out, err := t.combinedOutput()
+	return truncateBytes(out, 300), err
 }
 
 // replayJournalBeforeOfflineWrite replays the journal of an image about to be
-// written offline, when it has one to replay. A replay that did not clear the
-// flag fails the boot: writing anyway is what corrupts the disk, and a failed
-// disk-only resume puts the kept disk back for a retry (pause.go).
+// written offline, when it has one to replay. It fails the boot unless the
+// replay left the superblock without needs_recovery and in a clean state (a
+// recovery that hit a bad journal block clears the flag but marks the state not
+// clean): writing anyway is what corrupts the disk, and a failed disk-only
+// resume puts the kept disk back. A replay that wrote past the end of the image
+// (a journal naming blocks beyond the filesystem) is cut back to the image's
+// size, so the guest's disk does not grow.
 func replayJournalBeforeOfflineWrite(sandboxID, path string) error {
 	need, err := ext4NeedsRecovery(path)
 	if err != nil || !need {
 		return nil
 	}
+	before, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
 	t0 := time.Now()
-	rerr := replayJournalRun(path)
-	if still, serr := ext4NeedsRecovery(path); rerr != nil || serr != nil || still {
-		err := fmt.Errorf("the rootfs journal could not be replayed before the boot env write (%v %v); not booting a disk the write would corrupt", rerr, serr)
+	out, rerr := replayJournalRun(path)
+	if after, serr := os.Stat(path); serr == nil && after.Size() > before.Size() {
+		if terr := os.Truncate(path, before.Size()); terr != nil {
+			return fmt.Errorf("the rootfs journal replay grew %s from %d to %d bytes and it could not be cut back: %w", path, before.Size(), after.Size(), terr)
+		}
+		log.Printf("[host-agent] %s: the rootfs journal named blocks past the end of the disk; the replay grew it from %d to %d bytes, cut back", sandboxID, before.Size(), after.Size())
+	}
+	sb, serr := readExt4Superblock(path)
+	if rerr != nil || serr != nil || sb.needsRecovery() || !sb.clean() {
+		state := "unreadable"
+		if serr == nil {
+			state = fmt.Sprintf("needs_recovery=%v clean=%v", sb.needsRecovery(), sb.clean())
+		}
+		err := fmt.Errorf("the rootfs journal could not be replayed before the boot env write (%s; replay error %v; debugfs: %s); not booting a disk the write would corrupt", state, rerr, strings.TrimSpace(out))
 		log.Printf("[host-agent] %s: %v", sandboxID, err)
 		captureErr(err, "rootfs-journal-replay", map[string]string{"sandboxId": sandboxID})
 		return err

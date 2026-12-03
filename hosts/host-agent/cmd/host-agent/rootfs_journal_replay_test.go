@@ -18,6 +18,7 @@ func writeSuperblock(t *testing.T, magic uint16, incompat uint32) string {
 	p := filepath.Join(t.TempDir(), "img")
 	b := make([]byte, 4096)
 	binary.LittleEndian.PutUint16(b[1024+0x38:], magic)
+	binary.LittleEndian.PutUint16(b[1024+0x3A:], 1) // s_state VALID_FS
 	binary.LittleEndian.PutUint32(b[1024+0x60:], incompat)
 	if err := os.WriteFile(p, b, 0o644); err != nil {
 		t.Fatal(err)
@@ -41,13 +42,16 @@ func TestReplayRunsOnlyWhenTheJournalNeedsItAndAFailedReplayStopsTheBoot(t *test
 	prev := replayJournalRun
 	t.Cleanup(func() { replayJournalRun = prev })
 	calls := 0
-	clear := func(path string) error {
+	edit := func(path string, f func(b []byte) []byte) (string, error) {
 		calls++
 		b, _ := os.ReadFile(path)
-		binary.LittleEndian.PutUint32(b[1024+0x60:], binary.LittleEndian.Uint32(b[1024+0x60:])&^ext4IncompatRecover)
-		return os.WriteFile(path, b, 0o644)
+		return "", os.WriteFile(path, f(b), 0o644)
 	}
-	replayJournalRun = clear
+	clearFlag := func(b []byte) []byte {
+		binary.LittleEndian.PutUint32(b[1024+0x60:], binary.LittleEndian.Uint32(b[1024+0x60:])&^ext4IncompatRecover)
+		return b
+	}
+	replayJournalRun = func(path string) (string, error) { return edit(path, clearFlag) }
 	if err := replayJournalBeforeOfflineWrite("sbx_test", writeSuperblock(t, 0xEF53, 0x2c2)); err != nil || calls != 0 {
 		t.Fatalf("a clean image: err=%v calls=%d", err, calls)
 	}
@@ -55,13 +59,43 @@ func TestReplayRunsOnlyWhenTheJournalNeedsItAndAFailedReplayStopsTheBoot(t *test
 	if err := replayJournalBeforeOfflineWrite("sbx_test", dirty); err != nil || calls != 1 {
 		t.Fatalf("a dirty image: err=%v calls=%d", err, calls)
 	}
-	if need, _ := ext4NeedsRecovery(dirty); need {
-		t.Fatal("still needs recovery after the replay")
+	// A replay that leaves the flag set (debugfs exits 0 either way) stops the boot, naming debugfs's reason.
+	replayJournalRun = func(string) (string, error) { return "journal_run: Filesystem not open", nil }
+	err := replayJournalBeforeOfflineWrite("sbx_test", writeSuperblock(t, 0xEF53, 0x2c2|ext4IncompatRecover))
+	if err == nil || !strings.Contains(err.Error(), "Filesystem not open") {
+		t.Fatalf("a replay that did not clear needs_recovery: err=%v", err)
 	}
-	// A replay that leaves the flag set (debugfs exits 0 either way) stops the boot.
-	replayJournalRun = func(string) error { return nil }
+	// A recovery that hit a bad journal block clears the flag but marks the state not clean: stop.
+	replayJournalRun = func(path string) (string, error) {
+		return edit(path, func(b []byte) []byte { b = clearFlag(b); binary.LittleEndian.PutUint16(b[1024+0x3A:], 0); return b })
+	}
 	if err := replayJournalBeforeOfflineWrite("sbx_test", writeSuperblock(t, 0xEF53, 0x2c2|ext4IncompatRecover)); err == nil {
-		t.Fatal("a replay that did not clear needs_recovery let the write go ahead")
+		t.Fatal("a replay that left the filesystem not clean let the write go ahead")
+	}
+}
+
+// A journal naming blocks past the end of the filesystem makes the replay write past the end
+// of the image; the image is cut back to its size so the guest's disk does not grow.
+func TestReplayThatGrowsTheImageIsCutBack(t *testing.T) {
+	prev := replayJournalRun
+	t.Cleanup(func() { replayJournalRun = prev })
+	img := writeSuperblock(t, 0xEF53, 0x2c2|ext4IncompatRecover)
+	replayJournalRun = func(path string) (string, error) {
+		b, _ := os.ReadFile(path)
+		binary.LittleEndian.PutUint32(b[1024+0x60:], binary.LittleEndian.Uint32(b[1024+0x60:])&^ext4IncompatRecover)
+		if err := os.WriteFile(path, b, 0o644); err != nil {
+			return "", err
+		}
+		f, _ := os.OpenFile(path, os.O_WRONLY, 0)
+		defer f.Close()
+		_, err := f.WriteAt([]byte("x"), 1<<30) // a block a gigabyte past the end
+		return "", err
+	}
+	if err := replayJournalBeforeOfflineWrite("sbx_test", img); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(img); st.Size() != 4096 {
+		t.Fatalf("the image is %d bytes after the replay, want 4096", st.Size())
 	}
 }
 
@@ -176,5 +210,89 @@ func TestPrepareBootEnvReplaysTheJournalBeforeWriting(t *testing.T) {
 	env := strings.Index(body, "writeEnvIntoOverlay(")
 	if replay < 0 || ca < 0 || env < 0 || replay > ca || replay > env {
 		t.Fatalf("replay at %d must precede the CA write (%d) and the env write (%d)", replay, ca, env)
+	}
+}
+
+
+// The crash state a guest killed mid-writeback leaves: the group descriptor already carries the
+// checksum of the journaled block bitmap, the home bitmap is the older one. Plain debugfs -w
+// refuses to open it and replays nothing; journalReplayArgs (-n) replays it, and the env write
+// that follows leaves a clean filesystem (review of #3947).
+func TestJournalReplayOpensACrashStateDisk(t *testing.T) {
+	for _, tool := range []string{"mkfs.ext4", "debugfs", "e2fsck", "dumpe2fs"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+	if out, _ := exec.Command("debugfs", "-R", "help", "/dev/null").CombinedOutput(); !strings.Contains(string(out), "journal_run") {
+		t.Skip("debugfs has no journal commands")
+	}
+	dir := t.TempDir()
+	run := func(stdin, name string, args ...string) string {
+		c := exec.Command(name, args...)
+		c.Dir = dir
+		if stdin != "" {
+			c.Stdin = strings.NewReader(stdin)
+		}
+		out, _ := c.CombinedOutput()
+		return string(out)
+	}
+	num := func(out, re string) int {
+		m := regexp.MustCompile(re).FindStringSubmatch(out)
+		if m == nil {
+			t.Fatalf("no %q in %q", re, out)
+		}
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	for name, body := range map[string]string{"a.env": "A=1\n", "b.env": strings.Repeat("B=2\n", 3000)} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	img := filepath.Join(dir, "crash.img")
+	run("", "mkfs.ext4", "-q", "-F", "-O", "has_journal,metadata_csum", img, "64M")
+	run("", "debugfs", "-w", "-R", "mkdir /etc", img)
+	run("write a.env /etc/a\n", "debugfs", "-w", "-f", "-", img)
+	bbm := num(run("", "dumpe2fs", img), `Block bitmap at (\d+)`)
+	raw := func() []byte { b, err := os.ReadFile(img); if err != nil { t.Fatal(err) }; return b }
+	oldBitmap := append([]byte(nil), raw()[bbm*4096:(bbm+1)*4096]...)
+	run("write b.env /etc/b\n", "debugfs", "-w", "-f", "-", img) // allocates blocks: new bitmap and descriptor
+	// The journal holds the new descriptor block (1) and the new bitmap; at home the bitmap goes back.
+	cur := raw()
+	txn := append(append([]byte(nil), cur[1*4096:2*4096]...), cur[bbm*4096:(bbm+1)*4096]...)
+	if err := os.WriteFile(filepath.Join(dir, "txn.bin"), txn, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(fmt.Sprintf("jo\njw -b 1,%d txn.bin\njc\n", bbm), "debugfs", "-w", "-f", "-", img)
+	f, err := os.OpenFile(img, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(oldBitmap, int64(bbm)*4096); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if need, _ := ext4NeedsRecovery(img); !need {
+		t.Fatal("setup: no journal to replay")
+	}
+	plain := filepath.Join(dir, "plain.img")
+	if err := os.WriteFile(plain, raw(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := run("", "debugfs", "-w", "-R", "journal_run", plain)
+	if need, _ := ext4NeedsRecovery(plain); !need {
+		t.Fatalf("plain debugfs -w replayed the crash state (it refused it in the review): %s", out)
+	}
+	args := journalReplayArgs(img)
+	out = run("", args[0], args[1:]...)
+	sb, err := readExt4Superblock(img)
+	if err != nil || sb.needsRecovery() || !sb.clean() {
+		t.Fatalf("journalReplayArgs on the crash state: err=%v needs_recovery=%v clean=%v: %s", err, sb.needsRecovery(), sb.clean(), out)
+	}
+	run("rm /etc/a\nwrite b.env /etc/pt-env\n", "debugfs", "-w", "-f", "-", img)
+	if c := exec.Command("e2fsck", "-fn", img); c.Run() != nil {
+		o, _ := exec.Command("e2fsck", "-fn", img).CombinedOutput()
+		t.Fatalf("after replay and write the filesystem is not clean: %s", o)
 	}
 }
