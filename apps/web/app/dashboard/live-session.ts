@@ -22,11 +22,13 @@ export const PROBE_MS = 2500;
 export const REREAD_MS = [1500, 5000];
 
 /** The CDP methods only the dashboard's address bar sends (openTab, navigate, history, reload), over the
- *  owner's own CDP URL. A live link's viewer never calls them, and its scope (apps/api liveScope.ts)
- *  refuses the ones that open or move a page, so a link holder cannot navigate the browser. */
+ *  owner's own CDP URL (SessionDeps.owner, ownerChannel). A live link's viewer never calls them, and its
+ *  scope (apps/api liveScope.ts) refuses the ones that open or move a page, so a link holder cannot
+ *  navigate the browser. Reload is in a control link's scope and stays on the view's own socket. */
 export const OWNER_METHODS = ['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload'] as const;
 
-export type LiveState = 'idle' | 'connecting' | 'live' | 'closed';
+/** `empty`: connected, and the browser has no page to show (no tab open, or only Chromium's own pages). */
+export type LiveState = 'idle' | 'connecting' | 'live' | 'empty' | 'closed';
 export type Row = Entry & { k: number };
 export type LiveSnapshot = {
   state: LiveState; note: string; tabs: Tab[]; watched: string | null; switching: boolean;
@@ -44,6 +46,10 @@ export type SocketLike = {
   onerror: ((ev?: unknown) => void) | null;
 };
 
+/** A command on the owner's own CDP connection, on the page `targetId` (attached for the call) or the
+ *  browser when null. `run` gets a `send` for that page and may send several commands in order. */
+export type OwnerChannel = <T>(targetId: string | null, run: (send: (method: string, params?: object) => Promise<Msg>) => Promise<T>) => Promise<T>;
+
 export type SessionDeps = {
   /** Opens the socket (`(url) => new WebSocket(url)` in a browser). */
   open: (url: string) => SocketLike;
@@ -57,6 +63,9 @@ export type SessionDeps = {
   onClear?: () => void;
   /** The socket is open (a live page asks what its link is here). */
   onOpen?: () => void;
+  /** The owner's own CDP connection, for OWNER_METHODS (the dashboard; a live page has none). Without
+   *  it they go on the view's socket, which a live link refuses. */
+  owner?: OwnerChannel;
   /** Whether to keep showing the agent's tab (read on every tab event). */
   following: () => boolean;
   now?: () => number;
@@ -126,9 +135,11 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       send('Page.stopScreencast', {}, sess.sid);
       send('Target.detachFromTarget', { sessionId: sess.sid });
     }
+    const had = want;
     if (want) own.delete(want);
     sess.sid = null; want = targetId; own.add(targetId);
-    deps.onChange({ watched: targetId, switching: true });
+    // From no page to one: not empty any more, live once it paints.
+    deps.onChange({ watched: targetId, switching: true, ...(had ? {} : { state: 'connecting' as const }) });
     clear();
     send('Target.attachToTarget', { targetId, flatten: true }, undefined, (r) => {
       const sid = r.result?.sessionId as string | undefined;
@@ -140,20 +151,24 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, sid, (s) => { if (s.result?.data && sid === sess.sid) deps.onFrame(s.result.data, sid); });
     });
   };
-  const openTab = (url = 'about:blank'): Promise<string | null> => new Promise((resolve) => {
-    if (ws.readyState !== 1) return resolve(null);
-    send('Target.createTarget', { url }, undefined, (r) => {
+  // OWNER_METHODS: on the owner's connection when there is one (a live link refuses them), else here.
+  const ownerCall = <T>(targetId: string | null, run: (send: (method: string, params?: object) => Promise<Msg>) => Promise<T>): Promise<T> =>
+    deps.owner ? deps.owner(targetId, run)
+      : run((method, params) => new Promise((resolve) => (ws.readyState === 1 ? send(method, params, targetId ? sess.sid ?? undefined : undefined, resolve) : resolve({ error: { message: 'not connected' } }))));
+  const openTab = (url = 'about:blank'): Promise<string | null> => {
+    if (ws.readyState !== 1) return Promise.resolve(null);
+    return ownerCall(null, (owner) => owner('Target.createTarget', { url })).then((r) => {
       const id = r.result?.targetId as string | undefined;
-      if (!id) { deps.onChange({ note: `could not open a tab: ${r.error?.message ?? 'refused'}` }); return resolve(null); }
-      watch(id);
-      resolve(id);
-    });
-  });
+      if (!id) { deps.onChange({ note: `could not open a tab: ${r.error?.message ?? 'refused'}` }); return null; }
+      if (!closed) watch(id);
+      return id;
+    }, (e) => { deps.onChange({ note: `could not open a tab: ${e?.message ?? e}` }); return null; });
+  };
   const followAgent = () => {
     if (!ready) return;
     const a = agentOf(map.values());
     if (a) watch(a.id);
-    else { want = null; sess.sid = null; deps.onChange({ watched: null, state: 'connecting', note: 'no open page' }); clear(); }
+    else { want = null; sess.sid = null; deps.onChange({ watched: null, state: 'empty', note: '', switching: false }); clear(); }
   };
 
   // Dates each page open before the view connected by its navigation start, clamped to before
@@ -262,24 +277,23 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     navigate(input) {
       const url = normalizeAddress(input);
       if (!url) return Promise.resolve(false);
-      const sid = sess.sid;
-      if (!sid) return openTab(url).then((id) => !!id);
-      return new Promise((resolve) => {
-        send('Page.navigate', { url }, sid, (r) => {
-          const why = r.error?.message || r.result?.errorText;
-          if (why) deps.onChange({ note: `could not open ${url}: ${why}` });
-          resolve(!why);
-        });
-      });
+      const target = want;
+      if (!sess.sid || !target) return openTab(url).then((id) => !!id);
+      return ownerCall(target, (owner) => owner('Page.navigate', { url })).then((r) => {
+        const why = r.error?.message || r.result?.errorText;
+        if (why) deps.onChange({ note: `could not open ${url}: ${why}` });
+        return !why;
+      }, (e) => { deps.onChange({ note: `could not open ${url}: ${e?.message ?? e}` }); return false; });
     },
     history(delta) {
-      const sid = sess.sid;
-      if (!sid) return;
-      send('Page.getNavigationHistory', {}, sid, (r) => {
+      const target = want;
+      if (!sess.sid || !target) return;
+      void ownerCall(target, async (owner) => {
+        const r = await owner('Page.getNavigationHistory', {});
         const at = r.result?.currentIndex, entries = r.result?.entries;
         const to = typeof at === 'number' && Array.isArray(entries) ? entries[at + delta] : undefined;
-        if (to && sid === sess.sid) send('Page.navigateToHistoryEntry', { entryId: to.id }, sid);
-      });
+        if (to && target === want) await owner('Page.navigateToHistoryEntry', { entryId: to.id });
+      }).catch(() => {});
     },
     reload() {
       if (sess.sid) send('Page.reload', {}, sess.sid);
@@ -301,6 +315,71 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       cbs.clear();
       try { ws.close(); } catch { /* already closed */ }
     },
+  };
+}
+
+// ── the owner's connection: what a live link may not send ─────────────────
+
+export const OWNER_CALL_MS = 10_000;
+
+/**
+ * The owner's own CDP connection for OWNER_METHODS, opened per call and closed after it: the
+ * dashboard's view watches and drives over a control live link, which may not open or move a page
+ * (apps/api liveScope.ts). `mint` gives the browser's CDP URL (a credential, held here and in the
+ * socket only, never rendered or logged), minted again when the last has under 30 s left. A call on
+ * a page attaches to it flat first. A call that has no answer in OWNER_CALL_MS fails.
+ */
+export function ownerChannel(mint: () => Promise<{ url: string; exp?: string | null }>, open: (url: string) => SocketLike,
+  opts: { now?: () => number; setTimeout?: (fn: () => void, ms: number) => unknown } = {}): OwnerChannel {
+  const now = opts.now ?? Date.now;
+  const later = opts.setTimeout ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  let secret: { url: string; exp?: string | null } | null = null;
+  const fresh = async () => {
+    if (!secret || (secret.exp && new Date(secret.exp).getTime() - now() < 30_000)) secret = await mint();
+    return secret.url;
+  };
+  return async (targetId, run) => {
+    const ws = open(await fresh());
+    let seq = 0, done = false;
+    const cbs = new Map<number, (m: Msg) => void>();
+    const finish = () => {
+      done = true;
+      for (const f of cbs.values()) f({ error: { message: 'disconnected' } });
+      cbs.clear();
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      try { ws.close(); } catch { /* already closed */ }
+    };
+    const raw = (method: string, params?: object, sessionId?: string) => new Promise<Msg>((resolve) => {
+      if (done || ws.readyState !== 1) return resolve({ error: { message: 'not connected' } });
+      const id = ++seq;
+      cbs.set(id, resolve);
+      ws.send(JSON.stringify({ id, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
+    });
+    ws.onmessage = (ev) => {
+      let m: Msg;
+      try { m = JSON.parse(String(ev.data)); } catch { return; }
+      if (m.id && cbs.has(m.id)) { const f = cbs.get(m.id)!; cbs.delete(m.id); f(m); }
+    };
+    ws.onclose = () => { if (!done) finish(); };
+    ws.onerror = () => {};
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onclose = () => { reject(new Error('could not connect')); if (!done) finish(); };
+        later(() => reject(new Error('timed out')), OWNER_CALL_MS);
+      });
+      ws.onclose = () => { if (!done) finish(); };
+      let sid: string | undefined;
+      if (targetId) {
+        const a = await raw('Target.attachToTarget', { targetId, flatten: true });
+        sid = a.result?.sessionId;
+        if (!sid) throw new Error(a.error?.message ?? 'could not attach to the tab');
+      }
+      return await Promise.race([
+        run((method, params) => raw(method, params, sid)),
+        new Promise<never>((_, reject) => later(() => reject(new Error('timed out')), OWNER_CALL_MS)),
+      ]);
+    } finally { finish(); }
   };
 }
 

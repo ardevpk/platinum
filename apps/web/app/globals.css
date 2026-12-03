@@ -1520,6 +1520,17 @@ html.pt-boot-light body { background: #ffffff; }
 .brw-takeover { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 6px;
   padding: 6px 12px; border-radius: 999px; background: rgba(9,9,11,.82); color: #fafafa; font-size: 12px; pointer-events: none;
   box-shadow: 0 0 0 1px rgba(167,139,250,.5); }
+/* No page to show (or a blank one): where to go, in the screen itself. */
+.brw-open { width: min(440px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 6px; padding: 16px 18px; text-align: left;
+  background: #0a0a0a; border: 1px solid #27272a; box-shadow: 0 20px 60px rgba(0,0,0,.5); cursor: default; }
+.brw-open-title { font-size: 14px; font-weight: 500; color: #fafafa; }
+.brw-open-sub { font-size: 12px; color: #a1a1aa; }
+.brw-open-row { display: flex; gap: 8px; margin-top: 6px; }
+.brw-open-input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; background: #111113; border: 1px solid #3f3f46; outline: none;
+  color: #e4e4e7; font: inherit; font-size: 13px; }
+.brw-open-input::placeholder { color: #71717a; }
+.brw-open-input:focus { border-color: #a78bfa; box-shadow: 0 0 0 3px rgba(167,139,250,.25); }
+.brw-open-err { font-size: 12px; color: #fca5a5; overflow-wrap: anywhere; }
 .brw-win-foot { display: flex; align-items: center; gap: 14px; padding: 8px 12px; border-top: 1px solid #18181b; font-size: 11px; color: #71717a; }
 .brw-win .brw-canvas { aspect-ratio: auto; object-fit: fill; }
 /* top toasts */

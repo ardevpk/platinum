@@ -7,7 +7,7 @@
 // under 30 s left.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { openLiveSession, type LiveSession, type LiveSnapshot, type SocketLike } from './live-session';
+import { openLiveSession, ownerChannel, type LiveSession, type LiveSnapshot, type OwnerChannel, type SocketLike } from './live-session';
 
 export type Mint = () => Promise<{ url: string; exp?: string | null }>;
 export type LiveView = LiveSnapshot & {
@@ -51,6 +51,9 @@ export function useLiveView(opts: {
   /** Connected while true (the browser runs). */
   active: boolean;
   mint: Mint;
+  /** The browser's own CDP URL, for opening a tab, going to an address and history (live-session.ts
+   *  OWNER_METHODS, ownerChannel), which a live link refuses. The dashboard has one; the live page does not. */
+  ownerMint?: Mint;
   onPlatinum?: (method: string, params: any) => void;
   /** The socket opened: `call` reaches it (a live page asks Platinum.getLiveInfo). */
   onOpen?: (call: LiveSession['call']) => void;
@@ -65,6 +68,13 @@ export function useLiveView(opts: {
   const genRef = useRef(0);                            // bumps on every start/stop: a stale start gives up
   const optsRef = useRef(opts);
   optsRef.current = opts;
+  // One owner's connection per browser; its URL is minted only when a call needs it.
+  const ownerRef = useRef<OwnerChannel | null>(null);
+  const ownerKey = useRef<string | null>(null);
+  if (ownerKey.current !== opts.key) {
+    ownerKey.current = opts.key;
+    ownerRef.current = opts.ownerMint ? ownerChannel(() => optsRef.current.ownerMint!(), (u) => new WebSocket(u) as unknown as SocketLike) : null;
+  }
   followRef.current = follow;
 
   const patch = useCallback((p: Partial<LiveSnapshot>) => setSnap((s) => ({ ...s, ...p })), []);
@@ -99,6 +109,7 @@ export function useLiveView(opts: {
         onChange: (p) => { if (sessionRef.current === session) patch(p); },
         onClear: clear,
         following: () => followRef.current,
+        owner: ownerRef.current ?? undefined,
         onPlatinum: (m, p) => optsRef.current.onPlatinum?.(m, p),
         onOpen: () => optsRef.current.onOpen?.((method, params) => session.call(method, params)),
         // A frame decoded after the view moved to another tab is dropped, never painted.
