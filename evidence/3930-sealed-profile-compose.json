@@ -1,0 +1,172 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sealed-profile-compose",
+  "pr": 3930,
+  "commit": "eaffba9fb66f7a754c3ff692c0028de6d2104ef7",
+  "claim": "A browser from a sealed profile keeps the seal: save-profile into an exportable profile and cdp_access full both answer 403, so 0 of 2 sealed values reach a download, down from 2 of 2.",
+  "metrics": [
+    {
+      "name": "sealed values in an exportable profile's download after save-profile from a sealed profile's browser",
+      "unit": "values",
+      "before": 2,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "scratch probe sealedProbe.measure.int.test.ts (the fakes of browsers.sealedCompose.int.test.ts plus one measuring test that prints the counts) copied into two trees and run with bun test: the base b34944dcf (gh/main merged with #3911 #3912 #3914, this change absent) and eaffba9fb66f. Before: save-profile answered 200 and the download held both secret values; after: 403 profile_sealed and 0 values."
+    },
+    {
+      "name": "the same, after the sealed source profile was deleted",
+      "unit": "values",
+      "before": 2,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "scratch probe sealedProbe.measure.int.test.ts (the fakes of browsers.sealedCompose.int.test.ts plus one measuring test that prints the counts) copied into two trees and run with bun test: the base b34944dcf (gh/main merged with #3911 #3912 #3914, this change absent) and eaffba9fb66f. Same run, after DELETE of the source profile. Before: 200 and 2 values; after: 403 profile_sealed and 0, decided by the sandbox tag."
+    },
+    {
+      "name": "sandboxes made for a create from a sealed profile with cdp_access full",
+      "unit": "sandboxes",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "scratch probe sealedProbe.measure.int.test.ts (the fakes of browsers.sealedCompose.int.test.ts plus one measuring test that prints the counts) copied into two trees and run with bun test: the base b34944dcf (gh/main merged with #3911 #3912 #3914, this change absent) and eaffba9fb66f. Before: 201 with cdp_access full and one sandbox create sent; after: 403 profile_sealed and no sandbox create. A default create answered cdp_access full before, restricted after."
+    },
+    {
+      "name": "giga browsers.sealed_full_cdp_refused passing against a local API",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=(scratch targets.json, target local) python3 -I giga.py run --target local --check browsers.sealed_full_cdp_refused, API from bun src/server.ts (NODE_ENV=development) on the same database. Before: API at b34944dcf with only the check copied in, run 20261203T013854-b72cea FAIL (503 browser_template_unavailable: the create went past the seal). After: run 20261203T014201-8db7fa PASS at eaffba9fb66f."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.sealedCompose.int.test.ts::a browser started from a sealed profile cannot save into an exportable profile, so the sealed state is never downloaded",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/api/browsers.sealedCompose.int.test.ts: 8 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the save-profile check removed it fails (save answered 200); with the create's sandbox tag removed it fails the same way; at the base b34944dcf 5 of the 8 tests fail."
+    },
+    {
+      "id": "apps/api/src/api/browsers.sealedCompose.int.test.ts::the seal is the tag the create put on the sandbox: deleting the sealed profile first does not free the browser",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/api/browsers.sealedCompose.int.test.ts: 8 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Fails with the check removed, and with startedFromSealedProfile swapped for a save-time lookup of the source profile's exportable flag: after the delete the save answered 200 (1 of 8 failed, only this one)."
+    },
+    {
+      "id": "apps/api/src/api/browsers.sealedCompose.int.test.ts::a sealed profile with an explicit cdp_access full is refused with 403 profile_sealed before any sandbox exists",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/api/browsers.sealedCompose.int.test.ts: 8 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the refusal removed the create answered 201 and sent a sandbox create; only this test of the 8 failed."
+    },
+    {
+      "id": "apps/api/src/api/browsers.sealedCompose.int.test.ts::a sealed profile's browser has restricted CDP by default: the filter goes in and is proven before the profile loads",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/api/browsers.sealedCompose.int.test.ts and src/api/browsers.tenancy.int.test.ts: 8 and 7 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the restricted default removed this test fails (cdp_access full, no filter written), and so does the tenancy test's load-and-save, which now expects restricted."
+    },
+    {
+      "id": "apps/api/src/api/browsers.sealedCompose.int.test.ts (saving into a sealed target allowed; later cdp-url, rotate and resume leave the restriction; an exportable profile unchanged)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/api/browsers.sealedCompose.int.test.ts: 8 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.browserSealedTag.int.test.ts (3 tests: caller create cannot set the tag, the service's tag is stored only as sent, PATCH cannot strip or set it)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/api/sandboxes.browserSealedTag.int.test.ts: 3 pass, 0 fail (real sandboxes route and create)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At the base b34944dcf 0 of 3 pass. With the key dropped from stripReservedMetadata the caller-create test fails; with serviceMetadataOf not carrying it the service and PATCH tests fail."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.reserved-metadata.test.ts and apps/api/src/api/sandboxes.copy-markers.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.reserved-metadata.test.ts (8 pass) and src/api/sandboxes.copy-markers.test.ts (4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each reverted piece fails its unit test: strip removed, the reserved test; channel removed, the service-channel test; UNCARRIED entry removed, the copy test."
+    },
+    {
+      "id": "verify/giga/checks_browsers_sealed.py::browsers.sealed_full_cdp_refused",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -I giga.py run --target local --check browsers.sealed_full_cdp_refused against bun src/server.ts at eaffba9fb66f: PASS, run 20261203T014201-8db7fa",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against an API at b34944dcf with only the check copied in (run 20261203T013854-b72cea): FAIL, the create answered 503 browser_template_unavailable instead of 403 profile_sealed."
+    },
+    {
+      "id": "affected suites: browsers.tenancy.int (7), browsers.int (27), restrictedCdp.int (4), residentialSession.profile.int (2), orphans.int (4), vol/convert.int (31), browsers.regioncreate (4), browsers unit files (6 files, 79)",
+      "kind": "integration",
+      "command": "cd apps/api && one bun test process per file on the same database: 23 files, 0 failures",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts + browser-cdp-access.test.ts, packages/cli/test/browser-tenancy.test.ts + browser-cdp-access.test.ts, packages/sdk-py/tests/test_unit.py + test_browser_cdp_access.py",
+      "kind": "unit",
+      "command": "sdk-ts: bun test 107 pass; cli: bun test 6 pass; sdk-py: python -m pytest -q 157 passed",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "eaffba9fb66f7a754c3ff692c0028de6d2104ef7",
+      "result": "pass",
+      "detail": "browsers.sealed_full_cdp_refused PASS on a local API at this commit (run 20261203T014201-8db7fa): a create from a sealed profile with cdp_access full answered 403 profile_sealed with no state in the body, and no browser carried the run's tag.",
+      "source": "verify/giga/giga.py run --target local --check browsers.sealed_full_cdp_refused, API from bun src/server.ts (NODE_ENV=development) on a throwaway Postgres 18 with every migration applied"
+    },
+    {
+      "kind": "ci",
+      "commit": "eaffba9fb66f7a754c3ff692c0028de6d2104ef7",
+      "result": "pass",
+      "detail": "Local run at this commit: tsc --noEmit clean in apps/api, packages/sdk-ts and packages/cli; emit-openapi --check passes; sdk-ts gen and sdk-py gen.sh (pinned generators) leave no drift; verify/giga unit discovery 1065 tests OK; apps/api unit suite 8512 pass across 754 files; 1 vol sweep test (sweepIncremental, no code in this diff) times out at 600 s on this box, alone too, and the same at the base b34944dcf.",
+      "source": "bunx tsc --noEmit; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; python3 unittest discover verify/giga; find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | bash scripts/test-files.sh, bun 1.4.2"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "This composition exists only once #3911, #3912 and #3914 are merged; Development serves main, which has none of them yet."
+    },
+    {
+      "what": "giga browsers.sealed_compose (heavy) on the lane",
+      "why": "It starts a browser from a sealed profile, which needs a browser host and template; none runs locally. The lane runs it on the PR head once the PR is gated."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run: the PR is a draft carrying three unmerged PRs. The change adds one indexed read of the browser's sandbox metadata to save-profile and no work to any other path."
+    },
+    {
+      "what": "save-profile format full (#3923)",
+      "why": "#3923 is not on this base. The check runs first in saveProfile, before any format dispatch; #3923 has to keep it ahead of its saveFullProfile branch when it merges."
+    }
+  ],
+  "rollback": "Revert this PR's fix commit on main and promote the revert through staging and prod. No migration: browser_profile_sealed is a jsonb key in sandboxes.metadata that a reverted build ignores, and browsers created meanwhile keep restricted CDP, fixed at create.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3930",
+    "https://github.com/kortix-ai/platinum/pull/3911",
+    "https://github.com/kortix-ai/platinum/pull/3912",
+    "https://github.com/kortix-ai/platinum/pull/3914",
+    "apps/api/src/browsers/profiles.ts",
+    "apps/api/src/browsers/service.ts",
+    "apps/api/src/api/sandboxes.ts",
+    "apps/api/src/api/browsers.sealedCompose.int.test.ts",
+    "apps/api/src/api/sandboxes.browserSealedTag.int.test.ts",
+    "verify/giga/checks_browsers_sealed.py",
+    "docs/browsers.md"
+  ]
+}

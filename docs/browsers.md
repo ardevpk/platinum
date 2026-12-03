@@ -459,7 +459,7 @@ A browser started from a sealed profile stays sealed for its whole life:
 - Its CDP is restricted, so a holder of its CDP URL cannot read its cookies or stored site data. CDP URLs minted later, after a rotate or a resume, are restricted too.
 - `save-profile` writes it only into a sealed profile. Saving it into an exportable profile fails with `403 profile_sealed`, so its state never reaches a download. This still holds after the sealed profile is deleted. The audit log records each refusal.
 
-So the API never hands out a sealed profile's state: not as a download, not over CDP, and not through another profile.
+So the browsers API never hands out a sealed profile's state: not as a download, not over CDP, and not through another profile.
 
 What sealing does not stop:
 
