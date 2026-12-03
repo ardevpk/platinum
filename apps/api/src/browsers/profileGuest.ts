@@ -31,10 +31,20 @@ const MAX_ORIGINS = 400;
 
 function fail(msg) { process.stdout.write(JSON.stringify({ ok: false, error: msg }) + '\n'); process.exit(1); }
 
+// A load can start while Chromium is still starting (a restored browser's create loads the
+// profile right after the restore, not after waiting for Chromium): it asks every POLL_MS until
+// WAIT_MS. A capture finds Chromium running and asks once.
+const POLL_MS = 50;
+const WAIT_MS = mode === 'load' ? 60000 : 0;
+
 async function connect() {
   let version;
-  try { version = await (await fetch('http://127.0.0.1:9222/json/version')).json(); }
-  catch { fail('Chromium is not answering on its DevTools endpoint'); }
+  const end = Date.now() + WAIT_MS;
+  for (;;) {
+    try { version = await (await fetch('http://127.0.0.1:' + (process.env.PT_PROFILE_CDP_PORT || 9222) + '/json/version')).json(); break; }
+    catch { if (Date.now() >= end) fail('Chromium is not answering on its DevTools endpoint'); }
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
   const ws = new WebSocket(version.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('cannot open the DevTools connection')); });
   let seq = 0;

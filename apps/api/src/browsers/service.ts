@@ -484,16 +484,19 @@ async function initialize(
     // says so in `exposed`. Only a create whose hold ran out needs the call here.
     const exposed = res.status === 201 && Array.isArray(res.body?.exposed)
       && res.body.exposed.some((x: any) => x?.port === BROWSER_PORT);
-    // A browser restored from the template's image (headless, no proxy to set up, no profile to
-    // load) is handed out once its sandbox runs and its CDP proxy listens: its Chromium starts as
+    // A browser restored from the template's image (no proxy to set up) is handed out once its
+    // sandbox runs and its CDP proxy listens: its Chromium starts as
     // the restore ends, and the proxy holds a client's upgrade until Chromium answers and the
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
     // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
+    // A profile loads below on the restored path too: its script waits for Chromium inside the
+    // guest (profileGuest.ts connect), so writing the state and starting the script overlap
+    // Chromium's start instead of following it, and the create still answers only once loaded.
     const sid = sandboxId;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && !input.prepare && !proxy && !restricted && await proxyListening(sid);
+      && !proxy && !restricted && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
     } else {

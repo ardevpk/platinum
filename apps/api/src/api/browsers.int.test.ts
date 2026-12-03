@@ -845,6 +845,20 @@ dbTest('save-profile captures a running browser; a create with the profile loads
   expect(b.failed_at).not.toBeNull();
   loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
 
+  // Restored from the template image, a create with a profile does not wait for Chromium first:
+  // the load (whose script waits for Chromium in the guest) runs at once, and the create answers
+  // once it is in.
+  via = 'restore'; cdpUp = false; listening = true; probes = 0; guestCalls.length = 0;
+  loadAnswer = '{"ok":true,"cookies":2,"origins":1}';
+  try {
+    const t0 = Date.now();
+    const warm = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-signed-in', profile_id: pid });
+    expect(warm.status).toBe(201);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(guestCalls.map((g) => g.op)).toEqual(['write', 'load']);
+    await call(orgA, 'DELETE', `/v1/browsers/${warm.body.id}`);
+  } finally { via = 'cold-boot'; cdpUp = true; listening = true; loadAnswer = '{"ok":true,"cookies":0,"origins":0}'; }
+
   // Deleting the profile leaves the browsers started from it alone.
   expect((await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`)).status).toBe(200);
   expect((await call(orgA, 'GET', `/v1/browsers/${started.body.id}`)).body.status).toBe('running');
