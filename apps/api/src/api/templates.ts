@@ -1280,8 +1280,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
       base_image:     imageRefZ,
       steps:          specSteps.default([]),
-      // TEMPLATE_CMD_MAX for global templates too: the build writes it as one Dockerfile line.
-      entrypoint:     templateCmd.optional(),
+      entrypoint:     entrypointFor(auth).optional(),
       ready_cmd:      templateCmd.optional(),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
@@ -1309,6 +1308,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Lowercased — see /from-image comment. podman image tags reject uppercase.
     const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
+    scopedEntrypoint(scope.orgId, body.entrypoint);
     const tplDirName = templateDirName(scope.orgId, body.name);
     const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     const admission = await admitBaseTemplateBuild(auth, {

@@ -15,7 +15,7 @@ import {
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
-import { TEMPLATE_ENTRYPOINT_MAX_GLOBAL } from '../api/templateSpecSteps';
+import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes } from '../api/templateSpecSteps';
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
 
@@ -335,10 +335,12 @@ test('the template is captured held before Chromium, with the builder env, never
   // The headful template is not captured: its supervisor has no hold.
   expect(HEADFUL_TEMPLATE_BUILD).not.toHaveProperty('capture');
   expect(HEADFUL_SUPERVISOR).not.toContain('PT_BROWSER_CAPTURE');
-  // Both still fit a global template's entrypoint cap (both templates are global).
+  // Both still fit a global template's entrypoint cap (both templates are global), as a
+  // from-image build takes it and as a from-spec build's Dockerfile line.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) {
     expect(b.global).toBe(true);
     expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+    expect(specCmdLineBytes(b.entrypoint)).toBeLessThanOrEqual(SPEC_LINE_MAX_BYTES);
   }
 });
 
