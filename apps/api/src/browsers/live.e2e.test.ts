@@ -345,7 +345,8 @@ test.skipIf(!chrome)('a handoff hides what the person submits from the agent\'s 
     person.close();
     const seen = agent.events.splice(0);
     const post = seen.find((e) => e.method === 'Network.requestWillBeSent' && e.params?.request?.method === 'POST');
-    console.log(`[live e2e] handoff ${block}: agent saw ${seen.length} events, the POST ${post ? 'with its body blanked' : 'not at all'}; secret in them: ${JSON.stringify(seen).includes(secret)}`);
+    const body = post ? (post.params.request.postData ? 'with its body' : 'with its body blanked') : 'not at all';
+    console.log(`[live e2e] handoff ${block}: agent saw ${seen.length} events, the POST ${body}; secret in them: ${JSON.stringify(seen).includes(secret)}`);
     expect(post?.params.request.url).toBe(`${SITE()}done`);
     expect(post?.params.request.postData).toBe('');
     expect(JSON.stringify(seen)).not.toContain(secret);
