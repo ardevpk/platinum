@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
   DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
-  buildCreateBody, curlFor, fieldCount, residentialNote, startSeconds, type CreateForm,
+  buildCreateBody, curlFor, fieldCount, regionChoices, residentialNote, startSeconds, type CreateForm,
 } from '../app/dashboard/browser-create';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -28,14 +28,14 @@ const FULL: Partial<CreateForm> = {
   name: 'checkout-bot', profileId: 'bpf_01', display: 'headful',
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
-  idle: '15', webBotAuth: true,
+  region: 'eu-west', idle: '15', webBotAuth: true,
 };
 
 test('a form left at its defaults asks for nothing: the body is {}', () => {
   assert.deepEqual(body({}), {});
   assert.deepEqual(body({ ...DEFAULT_FORM }), {});
   // Blank text and whitespace are "not set".
-  assert.deepEqual(body({ name: '   ', profileId: '' }), {});
+  assert.deepEqual(body({ name: '   ', profileId: '', region: ' ' }), {});
 });
 
 test('each option alone sets exactly its field', () => {
@@ -54,6 +54,7 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ identity: 'custom', fpTimezone: 'Asia/Tokyo' }), { fingerprint: { timezone: 'Asia/Tokyo' } });
   assert.deepEqual(body({ identity: 'custom', fpLocale: 'ja-JP' }), { fingerprint: { locale: 'ja-JP' } });
   assert.deepEqual(body({ identity: 'custom', fpPlatform: 'mac' }), { fingerprint: { platform: 'mac' } });
+  assert.deepEqual(body({ region: 'eu-west' }), { region: 'eu-west' });
   assert.deepEqual(body({ idle: '5' }), { idle_timeout_minutes: 5 });
   assert.deepEqual(body({ idle: '15' }), { idle_timeout_minutes: 15 });
   assert.deepEqual(body({ idle: '60' }), { idle_timeout_minutes: 60 });
@@ -100,9 +101,9 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
     name: 'checkout-bot', profile_id: 'bpf_01', headful: true,
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
-    idle_timeout_minutes: 15, web_bot_auth: true,
+    region: 'eu-west', idle_timeout_minutes: 15, web_bot_auth: true,
   });
-  assert.equal(fieldCount(all), 7);
+  assert.equal(fieldCount(all), 8);
 });
 
 test('the checks refuse what the API would, and name the field', () => {
@@ -130,6 +131,7 @@ test('the checks refuse what the API would, and name the field', () => {
   refused({ identity: 'custom', fpLocale: 'DE' }, 'fpLocale', /BCP 47/);
   refused({ identity: 'custom', fpLocale: 'english' }, 'fpLocale', /BCP 47/);
   refused({ identity: 'custom', fpPlatform: 'beos' as never }, 'fpPlatform', /linux, windows, mac/);
+  refused({ region: 'r'.repeat(65) }, 'region', /region/);
   for (const bad of ['', ' ', '-1', '1.5', 'abc', String(IDLE_MAX + 1)]) {
     refused({ idle: 'custom', idleCustom: bad }, 'idleCustom', /whole minutes from 0 to 43200/);
   }
@@ -152,9 +154,6 @@ test('Copy as cURL: the same body, with the password read from the environment',
 // Create fields the API has (or is about to have, in open PRs) that the panel deliberately does not
 // offer yet. A field the API adds that is neither in the panel nor here fails the test below.
 const NOT_IN_PANEL_YET = new Set(['metadata', 'cdp_access', 'max_duration_minutes', 'on_expire']);
-// Never in the panel, by design: a browser runs where its template is (the global template is in
-// every region), as a sandbox does; a region picker only offered a way to pick wrong. The API keeps it.
-const NEVER_IN_PANEL = new Set(['region']);
 
 // The copies of the API's lists and limits must agree with apps/api. The panel never offers what the
 // API refuses (a field, platform or country it does not have), and every create field the API has is
@@ -169,11 +168,31 @@ test('the panel follows the API contract on main', () => {
   assert.deepEqual([...apiCountries].filter((c) => !(SUPPORTED_COUNTRIES as readonly string[]).includes(c)), [], 'every API country is offered by the panel');
 
   const api = read('../../api/src/api/browsers.ts');
-  const create = api.slice(api.indexOf('const CreateBody = z.object({'), api.indexOf('}).strict();', api.indexOf('const CreateBody')));
-  const createKeys = [...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
+  // CreateBody is `z.object({...}).strict()`, or built from one as `CreateFields.extend({...})`:
+  // its keys are then the base object's plus the ones the extend adds.
+  const objectSrc = (name: string) => {
+    const i = api.indexOf(`const ${name} = z.object({`);
+    return i < 0 ? '' : api.slice(i, api.indexOf('}).strict();', i));
+  };
+  const ext = /const CreateBody = (\w+)\.extend\(\{/.exec(api);
+  const create = objectSrc(ext ? ext[1] : 'CreateBody');
+  assert.ok(create, 'CreateBody, or the object it extends, is found in api/browsers.ts');
+  let extKeys: string[] = [];
+  if (ext) {
+    const open = ext.index + ext[0].length - 1;
+    let depth = 0, end = open;
+    for (let i = open; i < api.length; i++) {
+      if (api[i] === '{') depth++;
+      else if (api[i] === '}' && --depth === 0) { end = i; break; }
+    }
+    let inner = api.slice(open + 1, end), prev = '';
+    while (inner !== prev) { prev = inner; inner = inner.replace(/\([^()]*\)|\{[^{}]*\}|\[[^[\]]*\]/g, ''); }
+    extKeys = [...inner.matchAll(/(\w+)\s*:/g)].map((m) => m[1]);
+  }
+  const createKeys = [...new Set([...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).concat(extKeys))].sort();
   const panelKeys = Object.keys(body(FULL)).sort();
   assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
-  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k) && !NEVER_IN_PANEL.has(k)), [],
+  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k)), [],
     'every CreateBody field is settable from the panel or named in NOT_IN_PANEL_YET');
   assert.match(create, new RegExp(`idle_timeout_minutes: z\\.number\\(\\)\\.int\\(\\)\\.min\\(0\\)\\.max\\(${IDLE_MAX}\\)`));
   const fpBody = api.slice(api.indexOf('const FingerprintBody'), api.indexOf('}).strict()]);'));
@@ -262,4 +281,21 @@ test('a start reads in tenths of a second', () => {
   assert.equal(startSeconds(0), '0.0 s');
   assert.equal(startSeconds(1260), '1.3 s');
   assert.equal(startSeconds(-5), '0.0 s');
+});
+
+// Region works as a sandbox template's does: the organization's own regions, and a choice only when
+// it has more than one. Never a fixed list, never a "let the platform choose" entry.
+test('region choices are the organization\'s own regions, labelled, and nothing else', () => {
+  assert.deepEqual(regionChoices(undefined), []);
+  assert.deepEqual(regionChoices([]), []);
+  assert.deepEqual(regionChoices([{ region: 'eu-west', label: 'Europe (Amsterdam)' }, { region: 'us-east', label: 'us-east' }, { label: 'no key' }, { region: '' }]),
+    [['eu-west', 'Europe (Amsterdam) (eu-west)'], ['us-east', 'us-east']]);
+});
+
+test('the panel offers Region only for more than one region, with the default first and no fixed list', () => {
+  const src = read('../app/dashboard/BrowsersTab.tsx');
+  assert.match(src, /regionChoices\(regions\)\.length > 1 && h\(PanelSection, \{ title: 'Region' \}/);
+  assert.match(src, /\[\['', 'Default region'\], \.\.\.regionChoices\(regions\)\]/);
+  assert.doesNotMatch(src, /Let the platform choose/);
+  assert.doesNotMatch(src, /'us-east'|'eu-west'/);
 });

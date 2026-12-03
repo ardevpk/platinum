@@ -2,7 +2,7 @@
 
 The Browsers tab's "New browser" opens a side panel with every option POST /v1/browsers takes: name, saved
 profile, display, network (direct, the managed residential proxy, your own proxy), identity (fingerprint),
-idle timeout and request signing (no region: a browser runs where its template is). It used to open a modal with a name and a profile only. The panel's
+region, idle timeout and request signing. It used to open a modal with a name and a profile only. The panel's
 section names, and the request fields its body builder (app/dashboard/browser-create.ts) sets, survive
 minification as literals in the /dashboard JavaScript. This check reads the served /dashboard the way a browser
 does: it answers 200, its scripts carry every marker, and none carries the old modal's hint. A rollback fails it.
