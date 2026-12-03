@@ -1733,7 +1733,7 @@ export interface components {
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -5028,7 +5028,7 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
                         residential_proxy?: boolean | {
                             country?: string;
                             bypass?: string[];
@@ -7286,7 +7286,7 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
                     residential_proxy?: boolean | {
                         country?: string;
                         bypass?: string[];
