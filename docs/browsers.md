@@ -219,7 +219,7 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 | Status | Meaning |
 |---|---|
-| `starting` | Being created. |
+| `starting` | Being created, or created and Chromium has not answered yet. |
 | `running` | Ready for connections. |
 | `unresponsive` | Running but not answering. It restarts on its own within about a minute. |
 | `pausing` | Pause in progress. |
@@ -229,6 +229,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 | `deleted` | Deleted. |
 
 `last_error` is set when the status is `failed` or `unresponsive`.
+
+A create can return a browser before its Chromium answers. Until Chromium first answers, for up to 90 seconds, `get` shows `starting`. Connect anyway: `cdp-url` works, and a connection waits for Chromium. Once Chromium has answered, or after those 90 seconds, a browser that does not answer shows as `unresponsive`.
 
 A browser whose sandbox is deleted through the sandbox API shows as `deleted`. About 10 minutes later it leaves `list` and its `total`. `get` still returns it by id, with `last_error` naming the cause.
 

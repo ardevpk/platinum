@@ -60,6 +60,11 @@ const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browse
 /** How long a caller waits before asking again after NOT_ANSWERING. */
 const NOT_ANSWERING_RETRY_S = 5;
 
+/** A browser handed out before Chromium first answered (a restored create) whose Chromium has
+ *  not answered yet: inside the create's own Chromium wait it is still starting, not stuck. */
+const stillStarting = (b: Row, now: number) =>
+  !b.chromiumAnsweredAt && !!b.readyAt && now - b.readyAt.getTime() < CDP_READY_TIMEOUT_MS;
+
 /** The one place status is decided: the browser's own markers first, then its sandbox's
  *  state, then (when the caller asked the guest) whether Chromium answers. */
 function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { status: BrowserStatus; lastError: string | null } {
@@ -73,7 +78,11 @@ function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { 
   // The sandbox deleted behind the browser's back takes the profile with it.
   if (!sbx || sbx.deletedAt || sbx.state === 'deleted') return { status: 'deleted', lastError: b.lastError };
   switch (sbx.state) {
-    case 'running': return cdpAnswers ? { status: 'running', lastError: null } : { status: 'unresponsive', lastError: NOT_ANSWERING };
+    case 'running':
+      if (cdpAnswers) return { status: 'running', lastError: null };
+      // Nothing restarted: Chromium is still coming up. Once it has answered, or the wait is
+      // over, a Chromium that does not answer is unresponsive.
+      return stillStarting(b, now) ? { status: 'starting', lastError: null } : { status: 'unresponsive', lastError: NOT_ANSWERING };
     case 'stopping': case 'archiving': return { status: 'pausing', lastError: null };
     case 'stopped': case 'archived': return { status: 'paused', lastError: null };
     case 'failed-start': return { status: 'failed', lastError: b.lastError ?? 'the browser sandbox failed to start' };
@@ -86,8 +95,9 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId, headful: kindOfTemplate(sbx?.template) === 'headful',
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
-    // Its maximum run time (limits.ts): when a running browser is paused, or deleted, by it.
-    ...lifetimeView(sbx, status),
+    // Its maximum run time (limits.ts): when a running browser is paused, or deleted, by it. A
+    // handed-out browser whose Chromium is still starting runs, so its clock does too.
+    ...lifetimeView(sbx, status === 'starting' && b.readyAt ? 'running' : status),
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
@@ -106,13 +116,23 @@ async function cdpAnswering(sandboxId: string): Promise<boolean> {
   catch { return false; }
 }
 
+/** Chromium answered: from now on a probe that gets no answer means `unresponsive` (deriveStatus).
+ *  Written once per browser; a later answer finds it set. */
+async function markAnswered(id: string): Promise<void> {
+  await db.update(browsers).set({ chromiumAnsweredAt: new Date() })
+    .where(and(eq(browsers.id, id), isNull(browsers.chromiumAnsweredAt)));
+}
+
 /** The view a single read returns: a browser whose sandbox runs is asked whether Chromium
  *  answers (one exec into the guest), so a dead server shows as `unresponsive`, not `running`.
  *  A list never asks: one exec per row would make it slow. */
 async function checkedView(b: Row, sbx: Sbx) {
   const v = view(b, sbx);
   if (v.status !== 'running' || !b.sandboxId) return v;
-  return await cdpAnswering(b.sandboxId) ? v : view(b, sbx, false);
+  if (!await cdpAnswering(b.sandboxId)) return view(b, sbx, false);
+  // Best effort: a read is never failed by it.
+  if (!b.chromiumAnsweredAt) await markAnswered(b.id).catch(() => {});
+  return v;
 }
 
 async function load(auth: AuthCtx, id: string): Promise<{ row: Row; sbx: Sbx }> {
@@ -489,13 +509,15 @@ async function initialize(
     // the restore ends, and the proxy holds a client's upgrade until Chromium answers and the
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
     // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
-    // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
+    // runs, unawaited; its answer marks Chromium answered, until which a read shows `starting`
+    // (deriveStatus). Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
       && !input.prepare && !proxy && !restricted && await proxyListening(sid);
     if (restored) {
-      void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
+      void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS)
+        .then((r) => cdpProbeOk(r) ? markAnswered(id) : undefined).catch(() => {});
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
@@ -519,8 +541,10 @@ async function initialize(
     // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
+    // Every create but a restored one has seen Chromium answer by now. A restored one's mark is
+    // its unawaited probe's, never overwritten here.
     const now = new Date();
-    await db.update(browsers).set({ readyAt: now, updatedAt: now })
+    await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored ? {} : { chromiumAnsweredAt: now }) })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
   } catch (e) {
     if (e instanceof BrowserError) throw e;
@@ -602,7 +626,8 @@ async function startSigner(sandboxId: string, token: string): Promise<void> {
 async function replay(auth: AuthCtx, b: Row) {
   const { row, sbx } = await load(auth, b.id);
   const v = await checkedView(row, sbx);
-  if (v.status === 'starting') throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is still running; retry shortly');
+  // Starting after it was handed out (Chromium not answering yet) is a made browser: a URL works.
+  if (v.status === 'starting' && !row.readyAt) throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is still running; retry shortly');
   if (!row.readyAt && v.status === 'failed') {
     await failAndClean(auth, row.id, v.last_error ?? INTERRUPTED);
     throw initFailed(v.last_error ?? INTERRUPTED);
@@ -671,6 +696,8 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   } catch (e) {
     throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
   }
+  // Chromium answered: a browser paused before its first answer has one now.
+  if (!row.chromiumAnsweredAt) await markAnswered(id).catch(() => {});
   return withCdp(await loadView(auth, id), await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
 
@@ -687,7 +714,10 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   }
   const { status, last_error } = await checkedView(row, sbx);
   if (status === 'unresponsive') throw new BrowserError(503, 'browser_not_ready', last_error!, NOT_ANSWERING_RETRY_S);
-  if (!['running', 'paused', 'pausing', 'resuming'].includes(status)) {
+  // Starting after the create handed it out: Chromium is still coming up, and the guest's CDP
+  // proxy holds a client's upgrade until it answers (guest/cdp-proxy.cjs), so the URL works.
+  const handedOut = status === 'starting' && !!row.readyAt;
+  if (!handedOut && !['running', 'paused', 'pausing', 'resuming'].includes(status)) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${status}`);
   }
   return mintCdp(auth, sid, ttlS);

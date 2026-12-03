@@ -26,8 +26,12 @@ export const browsers = pgTable('browsers', {
   // Per actor, like POST /v1/sandboxes: two keys of one org never collide.
   idempotencyKey: text('idempotency_key'),
   actorKey: text('actor_key'),
-  // Set once CDP first answered. Null with no failure = still starting.
+  // Set once the create handed the browser out. Null with no failure = still starting.
   readyAt: timestamp('ready_at', { withTimezone: true }),
+  // Set once Chromium answered on its CDP endpoint. A create that waits for Chromium sets it with
+  // ready_at; a restored create hands the browser out first (browsers/service.ts), and a probe
+  // that gets an answer sets it later. Until then the browser reads `starting`, not `unresponsive`.
+  chromiumAnsweredAt: timestamp('chromium_answered_at', { withTimezone: true }),
   failedAt: timestamp('failed_at', { withTimezone: true }),
   lastError: text('last_error'),
   // Web Bot Auth (browsers/webBotAuth.ts): sha256 hex of the token the guest's

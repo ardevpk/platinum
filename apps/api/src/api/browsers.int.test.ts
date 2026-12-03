@@ -271,6 +271,93 @@ dbTest('a browser restored from the template image is handed out without waiting
   } finally { via = 'cold-boot'; cdpUp = true; listening = true; }
 });
 
+// The mark the create's unawaited probe, or a read's probe, writes once Chromium answers.
+const answeredAt = async (id: string) =>
+  (await pg`SELECT chromium_answered_at FROM browsers WHERE id = ${id}`)[0]?.chromium_answered_at ?? null;
+
+dbTest('a restored browser whose Chromium has not answered yet reads starting and mints a CDP URL; once it answered, a dead one is unresponsive', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    // Handed out before Chromium answers, and Chromium is still coming up: nothing restarted.
+    via = 'restore'; cdpUp = false;
+    const idem = `warm-starting-${Date.now()}`;
+    const create = async () => {
+      const res = await appAs(orgA).request('/v1/browsers', {
+        method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': idem }, body: JSON.stringify({ name: 'warm-starting' }),
+      });
+      return { status: res.status, body: await res.json() as any };
+    };
+    const made = await create();
+    expect(made.status).toBe(201);
+    expect(made.body.status).toBe('running');
+    const id = made.body.id;
+    await Bun.sleep(50);   // the create's unawaited probe got no answer
+    expect(await answeredAt(id)).toBeNull();
+
+    const early = await call(orgA, 'GET', `/v1/browsers/${id}`);
+    expect(early.status).toBe(200);
+    expect(early.body.status).toBe('starting');
+    expect(early.body.last_error).toBeNull();
+    // The guest's proxy holds the client until Chromium answers, so the URL is minted now.
+    const mint = await call(orgA, 'POST', `/v1/browsers/${id}/cdp-url`, {});
+    expect(mint.status).toBe(200);
+    expect(mint.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
+    // The same create again is the made browser with a URL, not "still running".
+    const again = await create();
+    expect(again.status).toBe(200);
+    expect(again.body.id).toBe(id);
+    expect(again.body.status).toBe('starting');
+    expect(again.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
+    // A list never asks the guest: it shows the browser running.
+    const listed = await call(orgA, 'GET', '/v1/browsers?limit=200');
+    expect(listed.body.rows.find((r: any) => r.id === id).status).toBe('running');
+
+    // Chromium answers once: the read marks it.
+    cdpUp = true;
+    const up = await call(orgA, 'GET', `/v1/browsers/${id}`);
+    expect(up.body.status).toBe('running');
+    expect(await answeredAt(id)).not.toBeNull();
+
+    // From then on, a Chromium that stops answering is unresponsive, as before.
+    cdpUp = false;
+    const down = await call(orgA, 'GET', `/v1/browsers/${id}`);
+    expect(down.body.status).toBe('unresponsive');
+    expect(down.body.last_error).toContain('Chromium is not answering');
+    const refused = await call(orgA, 'POST', `/v1/browsers/${id}/cdp-url`, {});
+    expect(refused.status).toBe(503);
+    expect(refused.body.code).toBe('browser_not_ready');
+    await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+  } finally { via = 'cold-boot'; cdpUp = true; }
+}, 20_000);
+
+dbTest('a restored browser: the create\'s own probe marks Chromium answered, and a Chromium silent past the create\'s wait is unresponsive', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    // The unawaited probe gets an answer: a later silence is a dead Chromium, not a starting one.
+    via = 'restore'; cdpUp = true;
+    const answered = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-answered' });
+    expect(answered.status).toBe(201);
+    for (let i = 0; i < 100 && !await answeredAt(answered.body.id); i++) await Bun.sleep(20);
+    expect(await answeredAt(answered.body.id)).not.toBeNull();
+    cdpUp = false;
+    const dead = await call(orgA, 'GET', `/v1/browsers/${answered.body.id}`);
+    expect(dead.body.status).toBe('unresponsive');
+
+    // Never answered, but handed out longer ago than a create waits for Chromium: unresponsive.
+    const silent = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-silent' });
+    expect(silent.status).toBe(201);
+    await Bun.sleep(50);
+    expect(await answeredAt(silent.body.id)).toBeNull();
+    await pg`UPDATE browsers SET ready_at = now() - interval '91 seconds' WHERE id = ${silent.body.id}`;
+    const stuck = await call(orgA, 'GET', `/v1/browsers/${silent.body.id}`);
+    expect(stuck.body.status).toBe('unresponsive');
+    expect((await call(orgA, 'POST', `/v1/browsers/${silent.body.id}/cdp-url`, {})).status).toBe(503);
+    for (const b of [answered, silent]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
+  } finally { via = 'cold-boot'; cdpUp = true; }
+}, 20_000);
+
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);
   await pg`UPDATE templates SET state = 'building' WHERE id = ${templateId}`;
