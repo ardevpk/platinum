@@ -2,11 +2,39 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "browser-hide-runtime-enable",
  "pr": 3980,
- "commit": "71a96b555960",
- "claim": "With Playwright or Puppeteer attached, 20 console.debug calls of a 200k-element array now take 1 ms instead of 547-566 ms, and Fingerprint and iphey no longer detect the client.",
+ "commit": "9361a312d8f7",
+ "claim": "With Playwright or Puppeteer attached behind the managed proxy, 20 console.debug calls of a 200k-element array take 0 ms instead of 540-559 ms, and Fingerprint and iphey no longer detect the client.",
  "metrics": [
   {
-   "name": "20 console.debug calls of a 200k-element array in a page, Playwright connectOverCDP attached (Runtime enabled), p50",
+   "name": "20 console.debug calls of a 200k-element array in a page, Playwright attached, managed residential proxy (US), p50",
+   "unit": "ms",
+   "before": 559,
+   "after": 0,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/98499df0-7e3b-4fe7-9668-953686a05ed0/scratchpad/e2e-cdp/timing.mjs m2 orig pw 7 (the browser's cdp_url, original guest proxy) and m2 hide pw 7 (this commit's cdp-proxy.cjs on port 3001), Dev browser brw_01M8Z0D9BF1M6113SPW12XEGGS created with proxy type managed, country US"
+  },
+  {
+   "name": "the same probe, Puppeteer attached, managed residential proxy (US), p50",
+   "unit": "ms",
+   "before": 540,
+   "after": 0,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/98499df0-7e3b-4fe7-9668-953686a05ed0/scratchpad/e2e-cdp/timing.mjs m2 orig pp 7 and m2 hide pp 7, the same browser"
+  },
+  {
+   "name": "the same probe with a client that never enables Runtime (no-client baseline), managed residential proxy, p50",
+   "unit": "ms",
+   "after": 0,
+   "n": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/98499df0-7e3b-4fe7-9668-953686a05ed0/scratchpad/e2e-cdp/timing.mjs m2 hide raw 7"
+  },
+  {
+   "name": "20 console.debug calls of a 200k-element array, Playwright connectOverCDP attached (Runtime on), no proxy, p50",
    "unit": "ms",
    "before": 566,
    "after": 1,
@@ -16,7 +44,7 @@
    "source": "before: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs a orig pw 7 (the browser's cdp_url, original guest proxy); after: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs c hide pw 7 (this commit's cdp-proxy.cjs on port 3001 via an exposed port). 7 fresh pages on 127.0.0.1:8765/plain in Dev browsers brw_01M8YNEEYY4M70HS267EV82680 (a) and brw_01M8YS278TQC8EHC2EAPYC54FV (c)"
   },
   {
-   "name": "the same probe, Puppeteer connect attached, p50",
+   "name": "the same probe, Puppeteer connect attached, no proxy, p50",
    "unit": "ms",
    "before": 547,
    "after": 1,
@@ -26,7 +54,7 @@
    "source": "before: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs a orig pp 7; after: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs c hide pp 7 (same browsers and pages)"
   },
   {
-   "name": "the same probe with a client that never enables Runtime (the no-client baseline), p50",
+   "name": "the same probe with a client that never enables Runtime (the no-client baseline), no proxy, p50",
    "unit": "ms",
    "after": 1,
    "n": 7,
@@ -83,6 +111,30 @@
    "without_change": "against the original cdp-proxy.cjs 6 of the 8 hiding cases fail: Runtime.enable reached the scripted Chromium and no executionContextCreated was told"
   },
   {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts: setContent message, binding stand-ins, session-matched answers, the 1009 cap, console_events from the create-written file",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts (14 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against the proxy at 49f0429d3 all 5 fail: no console message for setContent, no stand-in script, the client's id 2000000001 answer taken (none in 1.5 s), no 1009 for a 300 MiB frame, Runtime.enable hidden with the marker file present"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.e2e.test.ts: Playwright setContent, a frame's setContent, an exposed function called while parsing, console cost (real Chromium 159)",
+   "kind": "e2e",
+   "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome PT_TEST_PLAYWRIGHT=(playwright-core 1.65.2 index.mjs) bun test src/browsers/guest/cdp-proxy.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against the proxy at 49f0429d3 page.setContent timed out after 5000 ms, and the inline script's call to the client's binding never arrived"
+  },
+  {
+   "id": "apps/api/src/browsers/restrictedCdp.int.test.ts: console_events written into the guest before the answer (cold boot and restore); a failed write fails the create",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/browsers/restrictedCdp.int.test.ts (8 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "before the marker the create wrote no console-events file (0 marker steps, expected 1) and a failed write could not fail it"
+  },
+  {
    "id": "apps/api/src/browsers/guest/cdp-proxy.e2e.test.ts: a client's Runtime.enable costs the page nothing, and its contexts follow the page (real Chromium 159)",
    "kind": "e2e",
    "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/cdp-proxy.e2e.test.ts",
@@ -131,6 +183,13 @@
   }
  ],
  "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "9361a312d8f7",
+   "detail": "This commit's cdp-proxy.cjs (sha256 6a98d040eea8961c) in a Dev browser behind the managed residential proxy (US exit), beside the real proxy: Playwright setContent 44-235 ms, frame.setContent 164 ms, exposed function called by an inline script while parsing (Playwright and Puppeteer), core smoke 15/15; Fingerprint demo Not detected, iphey hasCDP false, deviceandbrowserinfo isBot false; original proxy Yes and true.",
+   "source": "/tmp/claude-1000/-work-dev-platinum-dev/98499df0-7e3b-4fe7-9668-953686a05ed0/scratchpad/e2e-cdp/check.mjs, smoke2.mjs, timing.mjs and sites.mjs against brw_01M8Z0D9BF1M6113SPW12XEGGS",
+   "result": "pass"
+  },
   {
    "kind": "live-dev",
    "commit": "71a96b555960",
