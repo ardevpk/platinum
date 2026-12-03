@@ -584,8 +584,23 @@ dbTest('a profile\'s timezone stays with its exit: a failed lookup keeps the zon
     expect(first).toMatchObject({ zone: z1, shown: z1 });
     expect(first.page).toEqual(fingerprintFor(pid, { country: 'US', timezone: z1 }));
     const [row] = await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`;
-    expect(row.exit_zones).toEqual({ US: { ip: '198.51.100.30', tz: z1 } });
-    // Rate limited: the same exit keeps its zone, not New York.
+    expect(row.exit_zones).toEqual({ 'managed:US': { ip: '198.51.100.30', tz: z1 } });
+    // The memory is the managed US session's. A managed run that names no country, exiting in the
+    // US elsewhere, has no session to remember; a custom proxy exiting in the US has its own.
+    // Neither touches the managed US session's zone (the reviewer's sequence: ip1 Chicago, then a
+    // no-country run on ip2 Denver, then a rate-limited US run kept Denver).
+    for (const [proxy, ip] of [[{ type: 'managed' }, '198.51.100.40'], [{ server: 'http://p.example:3128', country: 'US' }, '198.51.100.41']] as const) {
+      guestCalls.length = 0; calls.length = 0;
+      proxyAnswer = ok(ip, z2);
+      const other = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy });
+      expect(other.status).toBe(201);
+      expect(other.body.proxy.timezone).toBe(z2);
+      await call(orgA, 'DELETE', `/v1/browsers/${other.body.id}`);
+    }
+    const [sessions] = await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`;
+    expect(Object.keys(sessions.exit_zones).sort()).toEqual([expect.stringMatching(/^custom:[0-9a-f]{16}:US$/), 'managed:US']);
+    expect(sessions.exit_zones['managed:US']).toEqual({ ip: '198.51.100.30', tz: z1 });
+    // Rate limited: the same exit keeps its zone, not New York, nor the other runs' zone.
     expect(await create(RATE_LIMITED)).toMatchObject({ zone: z1, shown: z1 });
     // The same IP placed outside the proxy's country: still the zone this exit had.
     expect(await create(ok('198.51.100.30', 'America/Toronto', 'CA'))).toMatchObject({ zone: z1, shown: z1 });

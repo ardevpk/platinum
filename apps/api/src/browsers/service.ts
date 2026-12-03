@@ -7,6 +7,7 @@
 // top: the template pin, waiting until Chromium's CDP endpoint answers, the
 // CDP URL, and a status read off the sandbox's state.
 
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
@@ -437,15 +438,27 @@ const validZone = (tz: unknown): tz is string => {
   try { checkFingerprintInput({ timezone: tz }); return true; } catch { return false; }
 };
 
-/** The zone each proxy country's exit last had for a profile's browsers (browser_profiles
- *  exit_zones), entries that are not a zone left out. Null when there are none or the read fails. */
+/** The proxy session a profile's exit belongs to, which keys its remembered zone. A managed exit
+ *  is kept per (org, profile, requested country) (residentialGrants.ts); a custom proxy is its type,
+ *  host and port (hashed, never its credentials) and requested country. Not the country the exit
+ *  lands in: a run that names no country, or another proxy, exiting in the same country would
+ *  otherwise overwrite this session's zone. */
+function exitSessionKey(proxy: ResolvedProxy, country: string): string {
+  if (proxy.type === 'managed') return `managed:${country}`;
+  const where = createHash('sha256').update(`${proxy.upstream.host.toLowerCase()}:${proxy.upstream.port}`).digest('hex').slice(0, 16);
+  return `custom:${where}:${country}`;
+}
+
+/** The zone each proxy session's exit last had for a profile's browsers (browser_profiles
+ *  exit_zones, keyed by exitSessionKey), entries that are not a zone left out. Null when there are
+ *  none or the read fails. */
 async function profileExitZones(auth: AuthCtx, profileId: string): Promise<Record<string, ExitZone> | null> {
   try {
     const [r] = await dbGlobal.select({ zones: browserProfiles.exitZones }).from(browserProfiles)
       .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId))).limit(1);
     const out: Record<string, ExitZone> = {};
-    for (const [cc, z] of Object.entries(r?.zones ?? {})) {
-      if (z && typeof z.ip === 'string' && validZone(z.tz)) out[cc] = { ip: z.ip, tz: z.tz };
+    for (const [key, z] of Object.entries(r?.zones ?? {})) {
+      if (z && typeof z.ip === 'string' && validZone(z.tz)) out[key] = { ip: z.ip, tz: z.tz };
     }
     return Object.keys(out).length ? out : null;
   } catch (e) {
@@ -456,10 +469,10 @@ async function profileExitZones(auth: AuthCtx, profileId: string): Promise<Recor
 
 /** Remembers the zone a profile's exit had, for its next browser whose lookup fails. A failed
  *  write costs only that memory, never the create. */
-async function rememberExitZone(auth: AuthCtx, profileId: string, country: string, exit: ExitZone): Promise<void> {
+async function rememberExitZone(auth: AuthCtx, profileId: string, session: string, exit: ExitZone): Promise<void> {
   try {
     await dbGlobal.update(browserProfiles)
-      .set({ exitZones: sql`coalesce(${browserProfiles.exitZones}, '{}'::jsonb) || ${JSON.stringify({ [country]: exit })}::jsonb` })
+      .set({ exitZones: sql`coalesce(${browserProfiles.exitZones}, '{}'::jsonb) || ${JSON.stringify({ [session]: exit })}::jsonb` })
       .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId)));
   } catch (e) {
     console.warn('[browsers] remembering a profile\'s exit zone:', (e as Error).message);
@@ -535,17 +548,19 @@ async function initialize(
     // The zone moves only on the lookup's word: with none (a failed lookup, or a zone outside the
     // country), a profile keeps the zone its exit last had (exit_zones; the same IP when the lookup
     // gave one), anyone else the zone it was drawn with. Same IP, cookies and a new zone is a strong
-    // bot signal. No follow where nothing can move: a proxy country of one zone (or one the
+    // bot signal. The memory is per proxy session (exitSessionKey), so only a proxy that names a
+    // country has one. No follow where nothing can move: a proxy country of one zone (or one the
     // fingerprint does not know) settles the identity at create.
     const canMove = !proxyCountry || countryZones(proxyCountry).length > 1;
-    const exitZones = fp && proxy && !placeNamed && canMove && input.profileId ? await profileExitZones(auth, input.profileId) : null;
-    const seen: { exit?: ExitZone & { country: string } } = {};
+    const exitKey = proxy && proxyCountry ? exitSessionKey(proxy, proxyCountry) : null;
+    const exitZones = fp && !placeNamed && canMove && input.profileId && exitKey ? await profileExitZones(auth, input.profileId) : null;
+    const seen: { exit?: ExitZone } = {};
     const follow: Follow | undefined = fp && !placeNamed && canMove
       ? (geo, lookup) => {
         if (!geo.country || !SUPPORTED_COUNTRIES.includes(geo.country)) return null;
         const found = lookup?.country === geo.country && geo.timezone && lookup.timezone === geo.timezone ? geo.timezone : null;
-        if (found && lookup?.ip) seen.exit = { country: geo.country, ip: lookup.ip, tz: found };
-        const kept = exitZones?.[geo.country];
+        if (found && lookup?.ip && exitKey) seen.exit = { ip: lookup.ip, tz: found };
+        const kept = exitKey ? exitZones?.[exitKey] : undefined;
         const zone = found ?? (kept && (!lookup?.ip || lookup.ip === kept.ip) ? kept.tz : null);
         const next = draw({ ...fpIn, country: geo.country, ...(zone ? { timezone: zone } : {}) });
         // Nothing changes: no redraw, and Chromium keeps the identity it started with.
@@ -612,9 +627,9 @@ async function initialize(
         if (proxy) {
           await setUpProxy(auth, id, sid, proxy, fp, follow, placeNamed);
           const exit = seen.exit;
-          const kept = exit && exitZones?.[exit.country];
-          if (exit && input.profileId && !(kept && kept.ip === exit.ip && kept.tz === exit.tz)) {
-            await rememberExitZone(auth, input.profileId, exit.country, { ip: exit.ip, tz: exit.tz });
+          const kept = exitKey ? exitZones?.[exitKey] : undefined;
+          if (exit && exitKey && input.profileId && !(kept && kept.ip === exit.ip && kept.tz === exit.tz)) {
+            await rememberExitZone(auth, input.profileId, exitKey, exit);
           }
         }
       });

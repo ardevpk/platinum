@@ -15,6 +15,7 @@
 // and stays SYNCHRONOUS — the scheduler hot path is unchanged.
 import { configuredPublicApiUrl } from './publicUrl';
 import { DATACENTER_COUNTRIES, DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
+import { SUPPORTED_COUNTRIES } from './browsers/fingerprint';
 import { cfgJson, K } from './config';
 import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 
@@ -114,9 +115,12 @@ export function egressCountryForRegion(publicRegion: string | null | undefined, 
   if (!publicRegion) return null;
   const R = getRegions();
   if (!Object.hasOwn(R, publicRegion)) return null;
-  // Admin-edited JSON: only two letters count as an override.
+  // Admin-edited JSON: only a country the browser fingerprint supports counts as an override. A
+  // write naming another is refused (config.ts validatePlacementRegions), but a stored value is never
+  // judged at load, so one that is not usable here is skipped and the hosts decide.
   const set = R[publicRegion]?.egress_country;
-  if (typeof set === 'string' && /^[A-Za-z]{2}$/.test(set.trim())) return set.trim().toUpperCase();
+  const override = typeof set === 'string' ? set.trim().toUpperCase() : '';
+  if (SUPPORTED_COUNTRIES.includes(override)) return override;
   const dcs = R[publicRegion]?.datacenters;
   if (!Array.isArray(dcs) || !dcs.length) return null;
   const here = hosts.filter((h) => dcs.includes(h.region));

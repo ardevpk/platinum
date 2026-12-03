@@ -93,4 +93,10 @@ test('a placement.regions write refuses an egress_country the browser fingerprin
   // A region without one, and the code default, are fine.
   expect(validatePlacementRegions({ lab: { label: 'Lab', datacenters: ['lab'] } })).toBeNull();
   expect(validatePlacementRegions(DEFAULT_REGIONS)).toBeNull();
+  // On write only: a stored value that stops being supported must not fail the load, which would
+  // throw the whole region map back to its default for every placement.
+  const { REGISTRY, K, configValidationError } = realConfig;
+  expect(configValidationError(REGISTRY[K.REGIONS], map('UK'))).toBeNull();
+  regionMap = map('UK');
+  expect(egressCountryForRegion('eu-west', [{ region: 'eu-west', zone: 'nl-ams-2' }])).toBe('NL');
 });

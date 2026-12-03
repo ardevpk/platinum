@@ -677,9 +677,10 @@ name a `country`, `timezone` or `locale`, the fingerprint is placed where the ad
   country a lookup through the proxy finds. The timezone is the exit's: the zone the lookup
   finds, when it is in that country. A `US` proxy whose exit is in New York presents
   `America/New_York`. Without such a zone (the lookup fails, or places the exit outside the
-  country), the timezone does not move: a browser from a saved profile keeps the zone its exit
-  last had, and any other browser keeps the zone it was drawn in. The create answer's
-  `proxy.timezone` is the zone the page runs in.
+  country), the timezone does not move: a browser from a saved profile, behind a proxy that names
+  a `country`, keeps the zone that proxy's exit last had for the profile, and any other browser
+  keeps the zone it was drawn in. The create answer's `proxy.timezone` is the zone the page runs
+  in.
 - With no proxy, only the timezone moves. The browser takes the main timezone of the country
   its region's hosts are in, since it reaches the internet from their address, and keeps US
   English languages. For `us-east` that is `America/New_York`. When a region's hosts are in more
