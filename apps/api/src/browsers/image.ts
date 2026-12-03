@@ -85,7 +85,10 @@ const APP_LOG = '/var/log/pt-app.log';
  * autoplay with sound (as before), and fake capture devices, so enumerateDevices lists the
  * microphone, camera and speaker any desktop has (unlabelled until a page is granted them, which
  * a headless browser never is). The window, screen, languages and UA come from the fingerprint
- * (FINGERPRINT_FLAGS).
+ * (FINGERPRINT_FLAGS). And --disable-infobars: Chrome for Testing shows its "only for automated
+ * testing" bar above every page, headless too, which no Chrome a person uses has. The page read
+ * it as 56 px less viewport for the same window (outerHeight - innerHeight 143 against Chrome's
+ * 87; Dev, headless and headful, 2026-12-03).
  *
  * --no-sandbox stays: the browser runs as the image's unprivileged user, and Chromium's own
  * sandbox needs unprivileged user namespaces, which this change has not proven in our guest
@@ -110,7 +113,7 @@ export const CHROMIUM_FLAGS = [
   '--disable-prompt-on-repost', '--disable-renderer-backgrounding', '--disable-search-engine-choice-screen',
   '--enable-features=WebMCPTesting,DevToolsWebMCPSupport',
   '--enable-use-zoom-for-dsf=false', '--export-tagged-pdf', '--force-color-profile=srgb',
-  '--hide-crash-restore-bubble', '--hide-scrollbars', '--metrics-recording-only', '--no-default-browser-check',
+  '--disable-infobars', '--hide-crash-restore-bubble', '--hide-scrollbars', '--metrics-recording-only', '--no-default-browser-check',
   '--no-first-run', '--no-sandbox', '--no-service-autorun', '--ozone-platform=headless', '--password-store=basic',
   '--silent-debugger-extension-api', '--unsafely-disable-devtools-self-xss-warnings', '--use-angle=swiftshader',
   '--use-gl=angle', '--use-mock-keychain',
