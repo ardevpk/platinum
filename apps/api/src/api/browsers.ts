@@ -15,9 +15,10 @@ import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
+import { MetadataBody, metadataFilter } from '../browsers/metadata';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
-  getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
+  getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
 
 // The browser's fingerprint (browsers/fingerprint.ts): who the browser says it is, drawn from
@@ -43,6 +44,8 @@ const CreateBody = z.object({
   headful: z.boolean().optional(),
   // Sign every request the browser sends (browsers/webBotAuth.ts).
   web_bot_auth: z.boolean().optional(),
+  // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
+  metadata: MetadataBody.optional(),
 }).strict();
 
 const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
@@ -123,6 +126,11 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/', async (c) => {
+    // metadata[key]=value (browsers/metadata.ts): exact, every pair. Each listBrowsers below runs
+    // with it, and a region asked for its share of the list is sent the same query string.
+    const filter = metadataFilter(c.req.queries());
+    if ('error' in filter) return c.json({ error: filter.error, code: 'bad_request' }, 400);
+    const listBrowsers = (auth: AuthCtx, limit: number, offset: number) => listBrowsersMatching(auth, limit, offset, filter.match);
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
     return c.json(await listBrowsers(c.get('auth'), limit, offset));
