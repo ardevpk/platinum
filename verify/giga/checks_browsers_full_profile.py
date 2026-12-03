@@ -1,5 +1,12 @@
 """Full browser profiles: the whole Chromium profile directory, saved as sealed versions.
 
+`browsers.full_profile_archive` makes no sandbox. A full profile takes two uploads of a small
+user-data-dir archive as versions 1 and 2, lists both, downloads each byte for byte (before and
+after a rollback to 1), refuses an archive with a path outside the directory and a gzip one as
+archive_invalid without adding a version, refuses its storage state (profile_format_mismatch), and
+a sealed full profile refuses its archive with profile_sealed, to the run's key and the target's
+operator credential. Delete removes both profiles.
+
 `browsers.full_profile` signs in on one browser the way a web app does (a cookie, localStorage and
 an IndexedDB record on one origin), saves the browser into a full profile, starts a second browser
 from that profile, and reads all three back there. The page is served inside the guest by CDP's
@@ -8,12 +15,105 @@ around it: the save restarted Chromium and says so, the version list, the archiv
 zstd stream of the size and digest the profile reports), a rollback refused for a version that is
 not kept, a gzip upload refused as archive_invalid, and the profile gone after delete.
 """
+import base64
 import hashlib
 import json
 import os
 
-from checks_browsers import _create_running, browsers_on, failure_metric
-from core import Fail, check
+from checks_browsers import _create_running, _operator_key, browsers_on, failure_metric
+from core import Fail, Skip, check
+
+# Small user-data-dirs (Local State, Last Version 155.0.8059.84, Default/Cookies, an IndexedDB
+# log) as `tar -C <dir> -cf - . | zstd` writes them, built by apps/api/src/test/profileArchiveFixture.ts;
+# TRAVERSAL adds ../../etc/cron.d/giga.
+_ARCHIVE_A = base64.b64decode(
+    "KLUv/WAAG30JADIOLSNQa5sDiEzgtgR/Zs0I1XFfP8See7SZp0kLbSJpFP+NmdmhDMkl/LUN+Cj7aswppnm6oR9lGkevXFmsXq9u7YIhxgS3bFcNJJp+6MZR8ABew2kkS/EtQJCROjqLgWL5u6J2FCAkWIvd/9/F5/EYncimaABf0Svz/o0d0ImgPkgxeovSSAQigIA6coAQg4A8JUv2m2xrSXZ8UZGehwAXpfkn9GL0SE553uTPu7Z5dsvs/j+VBjAgQAORzFQHBVQ/tO9PddG5YUxV7HgAzsQGBoGVjQWdVHoEAvohMHjADbRd1QEjwTXhAF8gXW1jVILcO5CmDUAClA2oqmXM5lmACzoZ8aoao86RG2CdYFb1pJlVgTkpMJVHxgPeRhsLjEnNUwck36k3GCZjGZ/KEA==")
+_ARCHIVE_B = base64.b64decode(
+    "KLUv/WAAG30JADIOLSNQa5sDiEzgtgR/Zs0I1XFfP8See7SZp0kLbSJpFP+NmdmhDMkl/LUN+Cj7aswppnm6oR9lGkevXFmsXq9u7YIhxgS3bFcNJJp+6MZRwAC8htNIluJbgCAjdXQWA8Xyd0XtKEBIsBa7/7+Lz+MxOpFN0QC+olfm/Rs7oBNBfZBi9BalkQhEAAF15AAhBgF5SpbsN9nWkuz4oiI9DwEuSvNP6MXokZzyvMmfd23z7JbZ/X8qDTAgQAORzFQHBVQ/tO9PddG5YUxV7HgAzsQGBoGVjQWdVHoEAvohMHjADbRd1QEjwTXhAF8gXW1jVILcO5CmDUAClA2oqmXM5lmACzoZ8aoao86RG2CdYFb1pJlVgTkpMJVHxgPeRhsLjEnNUwck36k3GCZjGZ/KEA==")
+_ARCHIVE_TRAVERSAL = base64.b64decode(
+    "KLUv/WAAH1UKAIJPMCNAaawD78qL2kzjLcaIBS79ffTlokBaFcgLUZOkbsNxDGOMDA3G+D3Qs5xdRNmsZsK1u1ZSLOkzfmK0yFlD3GKcCCrAaBkH2itXErzfr2OcSJjzwDHCvAQODmxAZ0EgKaLmk2RUKDihpQDR2pnZBCGEGAcYa/f/dzNiPAU8aFMWoK/st5v/1osITRIaqDm9Ze3j4QgwSDgtRMkYHFeKJHxOuLVE4XwToaLXxGWt/irfnBjaSt+c/HrXWN+Ou93/69o2IEADkczUNv0rcD0V1l2jl2xAqogwTnrM1cWwo8vsmKrY8QCegQ0MDCsbCzqp9AgE9ENg8IAbaDtVB0SC64QDfEF3dY1RiQ7fgTRtABKgbEBUTcY2yQJc0MmIp6qx6gByA5ATzOqYNLMqMCcFpvLIeMDbaGOBMal56oDkO/UGw2Qs41MZAg==")
+_ZSTD = {"Content-Type": "application/zstd"}
+
+
+def _upload(ctx, pid, data):
+    return ctx.req("PUT", f"/v1/browsers/profiles/{pid}/archive", data=data, headers=_ZSTD, retry_503=False)
+
+
+def _download(ctx, pid, headers=None):
+    return ctx.req("GET", f"/v1/browsers/profiles/{pid}/archive", raw=True, retry_503=False, headers=headers)
+
+
+@check("browsers.full_profile_archive", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_full_profile_archive(ctx):
+    """A full profile keeps uploaded archives as versions, returns each byte for byte, rolls back, refuses a bad archive, and stays sealed."""
+    with browsers_on(ctx, template=False), failure_metric(ctx):
+        _full_profile_archive(ctx)
+
+
+def _full_profile_archive(ctx):
+    tag = os.urandom(4).hex()
+    made = []
+    try:
+        code, p, _ = ctx.req("POST", "/v1/browsers/profiles", {"name": f"giga-{tag}-archive", "format": "full"})
+        if code != 201 or not isinstance(p, dict) or p.get("format") != "full" or p.get("archive") is not None:
+            raise Fail(f"create a full profile -> {code}: {str(p)[:200]}")
+        pid = p["id"]
+        made.append(pid)
+        for n, data in ((1, _ARCHIVE_A), (2, _ARCHIVE_B)):
+            code, up, _ = _upload(ctx, pid, data)
+            if code == 503 and isinstance(up, dict) and up.get("code") == "profile_storage_unavailable":
+                raise Skip("this target has no object storage for full profiles")
+            a = (up or {}).get("archive") or {} if isinstance(up, dict) else {}
+            if code != 200 or a.get("version") != n or a.get("bytes") != len(data) or a.get("sha256") != hashlib.sha256(data).hexdigest() \
+                    or a.get("chromium_version") != "155.0.8059.84" or a.get("source") != "upload":
+                raise Fail(f"upload {n} -> {code}: {str(up)[:200]}")
+        code, v, _ = ctx.req("GET", f"/v1/browsers/profiles/{pid}/versions")
+        if code != 200 or v.get("current") != 2 or [x.get("version") for x in v.get("versions", [])] != [2, 1]:
+            raise Fail(f"versions -> {code}: {str(v)[:200]}")
+        if any(k in json.dumps(v) for k in ('"dek"', '"kid"', ".ptpa")):
+            raise Fail("a versions read shows a storage key or a sealed data key")
+        code, raw, _ = _download(ctx, pid)
+        if code != 200 or raw != _ARCHIVE_B:
+            raise Fail(f"download of version 2 -> {code}: not the bytes uploaded")
+        code, r, _ = ctx.req("POST", f"/v1/browsers/profiles/{pid}/rollback", {"version": 1})
+        if code != 200 or ((r or {}).get("archive") or {}).get("version") != 1:
+            raise Fail(f"rollback to 1 -> {code}: {str(r)[:200]}")
+        code, raw, _ = _download(ctx, pid)
+        if code != 200 or raw != _ARCHIVE_A:
+            raise Fail(f"download after the rollback -> {code}: not version 1's bytes")
+        for what, data in (("a path outside the directory", _ARCHIVE_TRAVERSAL), ("gzip", b"\x1f\x8b\x08\x00not a profile")):
+            code, r, _ = _upload(ctx, pid, data)
+            if code != 400 or not isinstance(r, dict) or r.get("code") != "archive_invalid":
+                raise Fail(f"an archive with {what} -> {code}: {str(r)[:160]}")
+        code, v, _ = ctx.req("GET", f"/v1/browsers/profiles/{pid}/versions")
+        if [x.get("version") for x in v.get("versions", [])] != [2, 1] or v.get("current") != 1:
+            raise Fail(f"a refused archive changed the versions: {str(v)[:200]}")
+        code, r, _ = ctx.req("GET", f"/v1/browsers/profiles/{pid}/state", retry_503=False)
+        if code != 409 or r.get("code") != "profile_format_mismatch":
+            raise Fail(f"the storage state of a full profile -> {code}: {str(r)[:160]}")
+
+        code, sp, _ = ctx.req("POST", "/v1/browsers/profiles", {"name": f"giga-{tag}-sealed-full", "format": "full", "exportable": False})
+        if code != 201:
+            raise Fail(f"create a sealed full profile -> {code}: {str(sp)[:200]}")
+        made.append(sp["id"])
+        if _upload(ctx, sp["id"], _ARCHIVE_A)[0] != 200:
+            raise Fail("upload into a sealed full profile refused")
+        whom = [("the run's key", None)]
+        op = _operator_key(ctx)
+        if op:
+            whom.append(("the operator credential", {"Authorization": f"Bearer {op}"}))
+        for who, headers in whom:
+            code, raw, _ = _download(ctx, sp["id"], headers)
+            body = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            if code != 403 or "profile_sealed" not in body or raw == _ARCHIVE_A:
+                raise Fail(f"download of a sealed full profile with {who} -> {code}")
+    finally:
+        for pid in made:
+            ctx.req("DELETE", f"/v1/browsers/profiles/{pid}")
+    for pid in made:
+        if ctx.req("GET", f"/v1/browsers/profiles/{pid}")[0] != 404:
+            raise Fail("a deleted full profile still reads")
+
 
 ORIGIN = "https://full-profile.giga.example"
 

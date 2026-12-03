@@ -5,6 +5,8 @@ process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
 import { describe, expect, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
   ArchiveError, PRUNED, archiveAad, archiveLimits, checkedPath, compareChromiumVersions, decryptStream, encryptStream,
@@ -209,4 +211,11 @@ test('limits: defaults, and each one configurable', () => {
   expect(archiveLimits({})).toEqual({ maxArchiveBytes: 256 << 20, maxUnpackedBytes: 1024 << 20, maxEntries: 200_000, versionsKept: 3 });
   expect(archiveLimits({ PT_BROWSER_PROFILE_ARCHIVE_MAX_BYTES: '1000', PT_BROWSER_PROFILE_UNPACKED_MAX_BYTES: '2000', PT_BROWSER_PROFILE_VERSIONS: '5', PT_BROWSER_PROFILE_MAX_ENTRIES: 'x' }))
     .toEqual({ maxArchiveBytes: 1000, maxUnpackedBytes: 2000, maxEntries: 200_000, versionsKept: 5 });
+});
+
+test('the archives the giga check uploads are what it says: two usable profiles and one with a path outside', async () => {
+  const src = readFileSync(join(import.meta.dir, '../../../../verify/giga/checks_browsers_full_profile.py'), 'utf8');
+  const blob = (name: string) => Buffer.from(new RegExp(`${name} = base64\\.b64decode\\(\\s*"([A-Za-z0-9+/=]+)"\\)`).exec(src)![1], 'base64');
+  for (const name of ['_ARCHIVE_A', '_ARCHIVE_B']) expect((await inspectArchive([blob(name)], LIMITS)).chromiumVersion).toBe('155.0.8059.84');
+  expect((await refusal(blob('_ARCHIVE_TRAVERSAL'))).message).toMatch(/leaves the profile directory/);
 });
