@@ -91,6 +91,70 @@ function ptStealth(fp, inWorker) {
     getter(NP, 'downlink', (orig) => function () { orig.call(this); return fp.network.downlink; });
   }
 
+  if (!inWorker) webShare();
+  // navigator.share and canShare: Chrome has them on Windows and macOS, never on Linux, the
+  // build the guest runs, so a Windows or macOS user agent without them is a tell (creepjs
+  // counts it "like headless"). Under such a user agent they are here, in secure windows only
+  // (Chrome's [SecureContext]), each failing as Chrome's does before its share sheet: a wrong
+  // receiver, the frame's permissions policy, a share in progress, no known field or a bad URL,
+  // no user gesture. With a gesture the sheet opens and its user dismisses it (AbortError).
+  function webShare() {
+    const N = g.Navigator && g.Navigator.prototype, nav = g.navigator;
+    const ua = N && Object.getOwnPropertyDescriptor(N, 'userAgent');
+    if (!ua || 'share' in N || !g.isSecureContext || !/Windows NT|Macintosh/.test(Reflect.apply(ua.get, nav, []))) return;
+    // What a call needs, read now: nothing the page swaps later (a URL or setTimeout of its own)
+    // sees a call of ours.
+    const P = g.Promise, DE = g.DOMException, TE = g.TypeError, U = g.URL, later = g.setTimeout, rnd = Math.random, doc = g.document, loc = g.location;
+    const get = (C, k) => { const d = C && Object.getOwnPropertyDescriptor(C.prototype, k); return d && d.get; };
+    const activation = get(g.Navigator, 'userActivation'), active = get(g.UserActivation, 'isActive');
+    const base = get(g.Node, 'baseURI'), top = g.top;
+    // The policy's default allowlist ('self'): Linux Chromium's own policy has no web-share to ask.
+    const allowed = () => { try { return top === g || top.location.origin === loc.origin; } catch { return false; } };
+    const isNav = (o) => { try { Reflect.apply(ua.get, o, []); return true; } catch { return false; } };
+    const fail = (m, op = 'share') => `Failed to execute '${op}' on 'Navigator': ${m}`;
+    const NOT_DATA = "The provided value is not of type 'ShareData'.";
+    // Chrome's CanShareInternal: '' when shareable, else the TypeError's text. Members are read
+    // as WebIDL reads a dictionary, in name order.
+    const why = (d) => {
+      if (d == null) d = {};
+      if (typeof d !== 'object' && typeof d !== 'function') return NOT_DATA;
+      const files = d.files, text = d.text, title = d.title, url = d.url;
+      if (text === undefined && title === undefined && url === undefined && !(files && files.length)) {
+        return 'No known share data fields supplied. If using only new fields (other than title, text and url), you must feature-detect them first.';
+      }
+      if (url !== undefined) {
+        let u = null; try { u = new U(String(url), Reflect.apply(base, doc, [])); } catch { /* invalid */ }
+        if (!u || !/^https?:$/.test(u.protocol) && u.protocol !== loc.protocol) return 'Invalid URL';
+      }
+      return '';
+    };
+    let busy = false;
+    const fns = {
+      share(...a) {
+        const data = a[0];
+        if (!isNav(this)) return P.reject(new TE(fail('Illegal invocation')));
+        if (!allowed()) return P.reject(new DE(fail('Permission denied'), 'NotAllowedError'));
+        if (busy) return P.reject(new DE(fail('An earlier share has not yet completed.'), 'InvalidStateError'));
+        const w = why(data);
+        if (w) return P.reject(new TE(fail(w)));
+        if (!Reflect.apply(active, Reflect.apply(activation, nav, []), [])) return P.reject(new DE(fail('Must be handling a user gesture to perform a share request.'), 'NotAllowedError'));
+        busy = true;
+        return new P((_, reject) => later(() => { busy = false; reject(new DE('Share canceled', 'AbortError')); }, 1500 + rnd() * 2500));
+      },
+      canShare(...a) {
+        const data = a[0];
+        if (!isNav(this)) throw new TE('Illegal invocation');
+        const w = why(data);
+        if (w === NOT_DATA) throw new TE(fail(w, 'canShare'));
+        return !w;
+      },
+    };
+    for (const k of ['canShare', 'share']) {
+      native.set(fns[k], `function ${k}() { [native code] }`);
+      Object.defineProperty(N, k, { value: fns[k], writable: true, enumerable: true, configurable: true });
+    }
+  }
+
   // Speech voices: the guest has no speech service, so Chromium lists none; a desktop Chrome
   // lists its network voices at least. Voices of our own are SpeechSynthesisVoice objects whose
   // getters answer from here; Chromium's own (should it ever have some) pass through.
