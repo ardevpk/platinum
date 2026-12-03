@@ -206,7 +206,20 @@ test.skipIf(!chrome)('load-profile, state: a running browser\'s cookies and loca
   const empty = guest(stateScript(b.port), 'capture', b.dir);
   expect(empty.state).toEqual({ cookies: [], origins: [] });
   watcher.close();
-  console.log(`[profile-load-e2e] ${JSON.stringify({ mode: 'state', replace_ms: replaceMs, cookies: r.cookies, cleared_origins: r.cleared })}`);
+
+  // Why it clears first: the create's load (into a fresh browser) only adds, so into a running browser
+  // signed in as bob it would leave bob's cookies and localStorage beside alice's.
+  const m = await browser('state-merge');
+  await signIn(m.port, 'bob', [ONE, TWO]);
+  writeFileSync(file, JSON.stringify(captured.state), { mode: 0o600 });
+  expect(guest(stateScript(m.port), 'load', file).ok).toBe(true);
+  const merged = guest(stateScript(m.port), 'capture', m.dir).state;
+  const bobLeft = (st: any) => st.cookies.filter((x: any) => x.name === 'pt_bob_only' || x.value === 'bob').length
+    + st.origins.filter((o: any) => o.localStorage.some((i: any) => i.name === 'pt_bob_only')).length;
+  expect(bobLeft(merged)).toBeGreaterThan(0);
+  expect(bobLeft(after.state)).toBe(0);
+  console.log(`[profile-load-e2e] ${JSON.stringify({ mode: 'state', replace_ms: replaceMs, cookies: r.cookies, cleared_origins: r.cleared,
+    bob_items_left_after_load: bobLeft(merged), bob_items_left_after_replace: bobLeft(after.state) })}`);
 }, 120_000);
 
 test.skipIf(!chrome)('load-profile, full: alice\'s whole profile directory replaces a running browser\'s, Chromium restarts on it and its CDP clients are closed', async () => {
