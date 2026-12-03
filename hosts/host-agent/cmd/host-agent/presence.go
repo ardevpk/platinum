@@ -182,6 +182,8 @@ func scanDiskUsage() diskUsageSnapshot {
 // "snapshot-template warm-base-256 missing meta".
 type snapshotTemplateEntry struct {
 	Name string `json:"name"`
+	// PageCacheKept: baked with the guest page cache kept (pageCacheKeptFile).
+	PageCacheKept bool `json:"pageCacheKept,omitempty"`
 }
 
 func scanSnapshotTemplates() []snapshotTemplateEntry {
@@ -202,7 +204,8 @@ func scanSnapshotTemplates() []snapshotTemplateEntry {
 		if _, err := os.Stat(filepath.Join(dir, e.Name(), "meta.json")); err != nil {
 			continue
 		}
-		out = append(out, snapshotTemplateEntry{Name: e.Name()})
+		_, kerr := os.Stat(filepath.Join(dir, e.Name(), pageCacheKeptFile))
+		out = append(out, snapshotTemplateEntry{Name: e.Name(), PageCacheKept: kerr == nil})
 	}
 	return out
 }

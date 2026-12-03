@@ -1269,6 +1269,10 @@ func volRefreshCapability() {
 // until the next full beat.
 func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
+	// Not a volume field, but it rides with volV on purpose: the control plane
+	// drops templatePageCacheV from a beat that carries volV without it
+	// (api/hosts.ts), so every beat that sends volV must send it too.
+	body["templatePageCacheV"] = templatePageCacheV
 	if volCapable.Load() {
 		body["volPrewarmV"] = volPrewarmV
 		body["volChunkV"] = vold.VolChunkV

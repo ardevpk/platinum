@@ -3,7 +3,7 @@
 // keepsPageCache), so a restored browser's first Chromium start reads none of them from its disk.
 
 import { expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD } from './image';
@@ -31,22 +31,31 @@ test('the builder reads Chromium in after its warm-up is dead and before it says
   expect(BROWSER_TEMPLATE_BUILD.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
 });
 
-test('the read takes every top-level file of the install, past its directories, and nothing under them', () => {
+test('the read takes every top-level file of the install and node, past its directories, and nothing under them', () => {
+  // Both paths point into a temp dir: the real ones would read a whole binary on a machine that has it.
   const d = mkdtempSync(join(tmpdir(), 'chromium-install-'));
-  const install = join(d, 'opt-chrome');
-  mkdirSync(join(install, 'locales'), { recursive: true });
-  mkdirSync(join(install, 'WidevineCdm'));
-  writeFileSync(join(install, 'chromium'), 'BINARY\n');
-  writeFileSync(join(install, 'resources.pak'), 'PAK\n');
-  writeFileSync(join(install, 'icudtl.dat'), 'ICU\n');
-  writeFileSync(join(install, 'locales', 'de.pak'), 'LOCALE\n');
-  writeFileSync(join(install, 'WidevineCdm', 'manifest.json'), 'WIDEVINE\n');
-  const out = join(d, 'read');
-  const line = READ.replace('/opt/chrome-for-testing', install).replace('>/dev/null', `>${out}`);
-  const r = Bun.spawnSync(['sh', '-c', `${line}; echo next`]);
-  // A directory in the glob is an error for cat, which goes on to the next file; the hold goes on too.
-  expect(r.stdout.toString()).toBe('next\n');
-  const got = readFileSync(out, 'utf8');
-  for (const want of ['BINARY', 'PAK', 'ICU']) expect(got).toContain(want);
-  for (const not of ['LOCALE', 'WIDEVINE']) expect(got).not.toContain(not);
+  try {
+    const install = join(d, 'opt-chrome');
+    const node = join(d, 'node');
+    mkdirSync(join(install, 'locales'), { recursive: true });
+    mkdirSync(join(install, 'WidevineCdm'));
+    writeFileSync(join(install, 'chromium'), 'BINARY\n');
+    writeFileSync(join(install, 'resources.pak'), 'PAK\n');
+    writeFileSync(join(install, 'icudtl.dat'), 'ICU\n');
+    writeFileSync(join(install, 'locales', 'de.pak'), 'LOCALE\n');
+    writeFileSync(join(install, 'WidevineCdm', 'manifest.json'), 'WIDEVINE\n');
+    writeFileSync(node, 'NODE\n');
+    const out = join(d, 'read');
+    const line = READ.replace('/opt/chrome-for-testing', install).replace('/usr/local/bin/node', node).replace('>/dev/null', `>${out}`);
+    expect(line).not.toContain('/opt/chrome-for-testing');
+    expect(line).not.toContain('/usr/local/bin/node');
+    const r = Bun.spawnSync(['sh', '-c', `${line}; echo next`]);
+    // A directory in the glob is an error for cat, which goes on to the next file; the hold goes on too.
+    expect(r.stdout.toString()).toBe('next\n');
+    const got = readFileSync(out, 'utf8');
+    for (const want of ['BINARY', 'PAK', 'ICU', 'NODE']) expect(got).toContain(want);
+    for (const not of ['LOCALE', 'WIDEVINE']) expect(got).not.toContain(not);
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
 });

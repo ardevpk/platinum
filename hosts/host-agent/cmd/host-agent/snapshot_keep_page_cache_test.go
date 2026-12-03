@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -70,5 +72,82 @@ func TestSnapshotTemplateTakesItsPrepFromThePayload(t *testing.T) {
 	}
 	if !strings.Contains(c, "var p templateSnapshotReq") || !strings.Contains(c, "snapshotTemplate(p.SandboxID, p.TemplateName, p.KeepPageCache)") {
 		t.Fatal("template.snapshot no longer decodes templateSnapshotReq and passes KeepPageCache to snapshotTemplate")
+	}
+}
+
+// The control plane re-bakes, once, a browser snapshot that a host advertising
+// templatePageCacheV reports without the mark (seedBaker.ts rebakeForPageCache):
+// one an older agent baked with the cache dropped. So the mark must reach the
+// heartbeat, and so must the capability, on every beat.
+
+func TestScanSnapshotTemplatesReportsThePageCacheMark(t *testing.T) {
+	old := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = old })
+	mk := func(name string, meta, mark bool) {
+		d := filepath.Join(dataRoot, "snapshot-templates", name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if meta {
+			if err := os.WriteFile(filepath.Join(d, "meta.json"), []byte("{}"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if mark {
+			if err := markPageCacheKept(d); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mk("stateful-kept", true, true)
+	mk("stateful-dropped", true, false)
+	mk("stateful-mid-build", false, true) // no meta.json yet: not a snapshot
+
+	got := map[string]bool{}
+	for _, e := range scanSnapshotTemplates() {
+		got[e.Name] = e.PageCacheKept
+	}
+	if len(got) != 2 || !got["stateful-kept"] || got["stateful-dropped"] {
+		t.Fatalf("scan = %v, want stateful-kept marked and stateful-dropped not, nothing else", got)
+	}
+	// On the wire an unmarked entry is exactly what an older agent sent.
+	b, _ := json.Marshal(snapshotTemplateEntry{Name: "stateful-dropped"})
+	if string(b) != `{"name":"stateful-dropped"}` {
+		t.Fatalf("unmarked entry marshals as %s", b)
+	}
+	b, _ = json.Marshal(snapshotTemplateEntry{Name: "stateful-kept", PageCacheKept: true})
+	if string(b) != `{"name":"stateful-kept","pageCacheKept":true}` {
+		t.Fatalf("marked entry marshals as %s", b)
+	}
+}
+
+func TestEveryBeatAdvertisesTemplatePageCacheV(t *testing.T) {
+	// volBeatFields is what every beat calls, the short ones too (the snapshot
+	// orphan sweep's probe, the secret republish); a volV beat without the field
+	// drops the capability on the control plane.
+	body := map[string]any{}
+	volBeatFields(body)
+	if body["templatePageCacheV"] != templatePageCacheV || templatePageCacheV < 1 {
+		t.Fatalf("templatePageCacheV = %v, want %d", body["templatePageCacheV"], templatePageCacheV)
+	}
+	if _, ok := body["volV"]; !ok {
+		t.Fatal("volBeatFields no longer sends volV, which the control plane's drop rule keys on")
+	}
+	for _, f := range []string{"main.go", "snapshot_orphan_sweep.go", "secretlease.go"} {
+		if !strings.Contains(stripComments(srcOf(t, f)), "volBeatFields(body)") {
+			t.Fatalf("%s builds a heartbeat without volBeatFields(body)", f)
+		}
+	}
+}
+
+func TestSnapshotTemplateMarksAKeptCacheBeforeMetaJSON(t *testing.T) {
+	body := stripComments(funcBody(t, srcOf(t, "snapshot.go"), "func snapshotTemplate("))
+	mark, meta := strings.Index(body, "markPageCacheKept(snapDir)"), strings.Index(body, `"meta.json"`)
+	if mark < 0 || meta < 0 || mark > meta {
+		t.Fatal("snapshotTemplate must write the page-cache mark before meta.json, which makes the snapshot visible")
+	}
+	if !strings.Contains(body[:mark], "if keepPageCache {") {
+		t.Fatal("the page-cache mark must be written only for a keepPageCache snapshot")
 	}
 }

@@ -667,6 +667,82 @@ export function templateSnapshotPayload(
   };
 }
 
+// keepPageCache only works on a host agent that knows it. A control plane that
+// ships first has its browser snapshots baked by old agents, cache dropped, and
+// presence is by name, so nothing would re-bake them after the hosts roll. A host
+// that advertises templatePageCacheV marks what it bakes with the cache kept
+// (snapshotTemplates[].pageCacheKept), so a browser snapshot it reports without
+// the mark was baked before it rolled. rebakeForPageCache drops that snapshot on
+// that host (template.drop_snapshot, as invalidateStatefulSnapshot does
+// fleet-wide) and the maintain loop bakes it again. Once per snapshot per host:
+// a drop with reason 'page_cache' already in host_commands, or one made by this
+// process, ends it, so a host that never marks cannot turn it into a loop.
+
+/** One host's snapshot inventory as the maintain loop reads it from hosts.metadata. */
+export type HostSnapshots = { names: Set<string>; kept: Set<string>; pageCacheV: number };
+
+export function hostSnapshotsFrom(snaps: unknown, pageCacheV: unknown): HostSnapshots {
+  const arr = (typeof snaps === 'string' ? JSON.parse(snaps) : snaps ?? []) as any[];
+  const list = Array.isArray(arr) ? arr : [];
+  const v = Number(pageCacheV ?? 0); // jsonb arrives as 1 or as its text "1"
+  return {
+    names: new Set(list.map((s) => s?.name).filter(Boolean)),
+    kept: new Set(list.filter((s) => s?.pageCacheKept === true).map((s) => s.name)),
+    pageCacheV: Number.isFinite(v) ? v : 0,
+  };
+}
+
+/** A browser snapshot this host baked with the cache dropped, on a host that now keeps it. */
+export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null }, inv?: HostSnapshots): boolean {
+  return !!inv && inv.pageCacheV >= 1 && keepsPageCache(cfg)
+    && inv.names.has(cfg.snapshotName) && !inv.kept.has(cfg.snapshotName);
+}
+
+const PAGE_CACHE_DROP_REASON = 'page_cache';
+/** host|snapshot this process dropped for its page cache, or found dropped once already. */
+const pageCacheRebaked = new Set<string>();
+/** Dropped and not baked again yet: an unmarked report of it (a beat scanned before the drop) is stale. */
+const pageCacheAwaiting = new Set<string>();
+
+/** Drop a browser snapshot baked with the cache dropped so the maintain loop bakes it again.
+ *  True when it dropped it; the caller then leaves the host for the next tick. */
+export async function rebakeForPageCache(
+  hostId: string,
+  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
+  inv?: HostSnapshots,
+): Promise<boolean> {
+  if (!needsPageCacheRebake(cfg, inv)) return false;
+  const k = `${hostId}|${cfg.snapshotName}`;
+  if (pageCacheRebaked.has(k)) return false;
+  pageCacheRebaked.add(k);
+  const prior = await db.execute(sql`
+    SELECT 1 FROM ${hostCommands}
+     WHERE host_id = ${hostId} AND op = 'template.drop_snapshot'
+       AND payload->>'name' = ${cfg.snapshotName} AND payload->>'reason' = ${PAGE_CACHE_DROP_REASON}
+     LIMIT 1`);
+  if ((prior as any[]).length) return false;
+  await enqueueHostCommand({
+    hostId, sandboxId: null,
+    op: 'template.drop_snapshot',
+    payload: { name: cfg.snapshotName, reason: PAGE_CACHE_DROP_REASON },
+  });
+  // Out of the host's inventory at once, so a create there cold-boots until the
+  // new image is baked instead of restoring the one being dropped.
+  await db.execute(sql`
+    UPDATE ${hosts}
+       SET metadata = jsonb_set(metadata, '{snapshotTemplates}', COALESCE((
+             SELECT jsonb_agg(s) FROM jsonb_array_elements(metadata->'snapshotTemplates') s
+              WHERE s->>'name' <> ${cfg.snapshotName}), '[]'::jsonb))
+     WHERE id = ${hostId} AND jsonb_typeof(metadata->'snapshotTemplates') = 'array'`);
+  snapshotsBuiltPerHost.delete(k);
+  lastBuildFailure.delete(k);
+  buildFailCount.delete(k);
+  pageCacheAwaiting.add(k);
+  inv!.names.delete(cfg.snapshotName);
+  console.log(`[seed-baker] ${cfg.snapshotName}@${hostId}: baked with the page cache dropped (before the host rolled) — dropped, re-baking once`);
+  return true;
+}
+
 // Build a snapshot template by cold-booting a builder VM on a SPECIFIC host,
 // snapshotting it (lands at /var/platinum/data/snapshot-templates/<name>/ on that
 // host), killing the builder. Returns true on success.
@@ -959,19 +1035,21 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // snapshot built at :18, session at :26 cold-booted on the very host that
   // had it). We KNOW the build just completed on this host — record it now;
   // the periodic scan remains the reconciler for deletions/external changes.
+  // With the page-cache mark the host's result reports (keptPageCache), as its
+  // scan will: an entry recorded without it would read as a snapshot baked with
+  // the cache dropped (rebakeForPageCache). Replaces an entry of the same name.
+  const [snapRes] = await db.execute(sql`SELECT result->>'keptPageCache' AS kept FROM ${hostCommands} WHERE id = ${snapCmd} LIMIT 1`)
+    .catch(() => []) as any[];
+  const entry = snapRes?.kept === 'true' ? { name: cfg.snapshotName, pageCacheKept: true } : { name: cfg.snapshotName };
   await db.execute(sql`
     UPDATE ${hosts}
        SET metadata = jsonb_set(
              COALESCE(metadata, '{}'::jsonb), '{snapshotTemplates}',
-             COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
-               || jsonb_build_array(jsonb_build_object('name', ${cfg.snapshotName}::text)),
+             COALESCE((SELECT jsonb_agg(s) FROM jsonb_array_elements(COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)) s
+                        WHERE s->>'name' <> ${cfg.snapshotName}), '[]'::jsonb)
+               || jsonb_build_array(${JSON.stringify(entry)}::jsonb),
              true)
      WHERE id = ${placement.hostId}
-       AND NOT EXISTS (
-         SELECT 1 FROM jsonb_array_elements(
-                  COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)) s
-          WHERE s->>'name' = ${cfg.snapshotName}
-       )
   `).catch((e: any) => console.warn(`[seed-baker] presence update for ${cfg.snapshotName}@${placement.hostId}: ${e?.message}`));
   return true;
   } finally {
@@ -1004,7 +1082,8 @@ async function maintainOnce(): Promise<void> {
   // host nothing else would touch. The cordon has to mean the same thing to
   // every producer of work, not just to customer placement.
   const readyHosts = await db.execute(sql`
-    SELECT id, pool, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps
+    SELECT id, pool, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps,
+           metadata->'templatePageCacheV' AS page_cache_v
       FROM ${hosts}
      WHERE state = 'ready'
        AND COALESCE(metadata->>'cordoned', '') <> 'true'
@@ -1015,9 +1094,11 @@ async function maintainOnce(): Promise<void> {
   if (!hostIds.length) return;
   const hostSnaps = new Map<string, Set<string>>();
   const poolOfHost = (readyHosts as any[]).map((r) => ({ id: r.id as string, pool: (r.pool ?? null) as string | null }));
+  const hostInv = new Map<string, HostSnapshots>();
   for (const r of readyHosts as any[]) {
-    const arr = typeof r.snaps === 'string' ? JSON.parse(r.snaps) : (r.snaps ?? []);
-    hostSnaps.set(r.id, new Set((arr as any[]).map((s) => s?.name).filter(Boolean)));
+    const inv = hostSnapshotsFrom(r.snaps, r.page_cache_v);
+    hostInv.set(r.id, inv);
+    hostSnaps.set(r.id, inv.names);
   }
 
   // Resolve dynamic (prefix-based) pools to their current ready template before
@@ -1051,10 +1132,15 @@ async function maintainOnce(): Promise<void> {
       // concurrent-clones crawl of 2026-06-11).
       await Promise.all(cfgHostIds.map(async (hostId) => {
         const k = `${hostId}|${cfg.snapshotName}`;
+        // A browser snapshot baked with its page cache dropped is dropped here
+        // and baked again on a later tick (rebakeForPageCache).
+        if (await rebakeForPageCache(hostId, cfg, hostInv.get(hostId))) return;
         // Trust the host's reported inventory: if it already carries this
         // snapshot (heartbeat scan or event-driven completion update), don't
-        // re-bake it — adopt into the in-memory cache and move on.
-        if (!snapshotsBuiltPerHost.get(k) && hostSnaps.get(hostId)?.has(cfg.snapshotName)) {
+        // re-bake it — adopt into the in-memory cache and move on. Not an
+        // unmarked report of one dropped for its page cache: that beat predates the drop.
+        const staleReport = pageCacheAwaiting.has(k) && !hostInv.get(hostId)?.kept.has(cfg.snapshotName);
+        if (!snapshotsBuiltPerHost.get(k) && !staleReport && hostSnaps.get(hostId)?.has(cfg.snapshotName)) {
           snapshotsBuiltPerHost.set(k, true);
         }
         if (snapshotsBuiltPerHost.get(k)) return;
@@ -1072,7 +1158,7 @@ async function maintainOnce(): Promise<void> {
           await acquireBuilderSlot();
           try {
             const ok = await buildSnapshotTemplate(cfg, hostId);
-            if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); }
+            if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); pageCacheAwaiting.delete(k); }
             else    { lastBuildFailure.set(k, Date.now()); buildFailCount.set(k, fails + 1); }
           } finally { releaseBuilderSlot(); }
         } finally { releaseOrg(); }

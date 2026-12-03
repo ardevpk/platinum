@@ -8,7 +8,9 @@
 // host to keep it (keepPageCache) for the browser templates, and only for them.
 
 import { describe, expect, test } from 'bun:test';
-import { keepsPageCache, snapshotConfigForTemplate, statefulCfgFor, templateSnapshotPayload } from './seedBaker';
+import {
+  hostSnapshotsFrom, keepsPageCache, needsPageCacheRebake, snapshotConfigForTemplate, statefulCfgFor, templateSnapshotPayload,
+} from './seedBaker';
 import { BROWSER_KINDS, BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, HEADFUL_TEMPLATE } from './browsers/image';
 
 const row = (name: string, orgId: string | null) => ({
@@ -46,6 +48,23 @@ describe('template.snapshot keepPageCache', () => {
       // Exactly the old keys: a host that predates the field sees no change.
       expect(templateSnapshotPayload(cfg, 'sbx_builder')).toEqual({ sandboxId: 'sbx_builder', templateName: cfg.snapshotName });
     }
+  });
+
+  test('only a browser snapshot without the mark, on a host with templatePageCacheV, needs a re-bake', () => {
+    const b = statefulCfgFor(row(BROWSER_TEMPLATE, null));
+    const o = statefulCfgFor(row('pt-base', null));
+    const snaps = [{ name: b.snapshotName }, { name: o.snapshotName }];
+    // As the heartbeat stores it: jsonb arrives parsed or as text, and an older host has no capability.
+    for (const [s, v] of [[snaps, 1], [JSON.stringify(snaps), '1']] as const) {
+      const inv = hostSnapshotsFrom(s, v);
+      expect(inv.pageCacheV).toBe(1);
+      expect(needsPageCacheRebake(b, inv)).toBe(true);
+      expect(needsPageCacheRebake(o, inv)).toBe(false);
+    }
+    expect(needsPageCacheRebake(b, hostSnapshotsFrom(snaps, null))).toBe(false);
+    expect(needsPageCacheRebake(b, hostSnapshotsFrom([{ name: b.snapshotName, pageCacheKept: true }], 1))).toBe(false);
+    expect(needsPageCacheRebake(b, hostSnapshotsFrom([], 1))).toBe(false);
+    expect(needsPageCacheRebake(b, undefined)).toBe(false);
   });
 
   test('the bake sends templateSnapshotPayload', async () => {

@@ -803,6 +803,14 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache bool) (_ any
 		return nil, fmt.Errorf("copy rootfs to template: %w: %s", cerr, out)
 	}
 
+	// Before meta.json, which makes the snapshot visible (scanSnapshotTemplates):
+	// the heartbeat never reports a kept-cache image without its mark.
+	if keepPageCache {
+		if werr := markPageCacheKept(snapDir); werr != nil {
+			log.Printf("[host-agent] snapshot-template %s: page-cache mark not written (%v); the control plane re-bakes it once", templateName, werr)
+		}
+	}
+
 	// Write meta so future restores know the snapshot's guest IP/MAC.
 	meta := snapshotMeta{
 		Name: templateName, GuestIP: v.ip, GuestMac: v.mac,
@@ -1528,6 +1536,21 @@ func stripSnapshotFSDevices(cfgPath string) (bool, error) {
 // unique bytes ~30-40 % by giving KSM more zero pages to dedup across clones.
 func prepGuestForSnapshot(sandboxID string) {
 	_ = guestSendRaw(sandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
+}
+
+// templatePageCacheV is advertised on every heartbeat (volBeatFields): this agent
+// honours keepPageCache and marks the snapshots it baked that way. The control
+// plane re-bakes, once, a browser template snapshot that a host with it reports
+// without the mark: one an older agent baked with the cache dropped
+// (seedBaker.ts rebakeForPageCache).
+const templatePageCacheV = 1
+
+// pageCacheKeptFile, in a snapshot-template dir, marks an image taken with the
+// guest page cache kept (keepPageCache). scanSnapshotTemplates reports it.
+const pageCacheKeptFile = "page-cache-kept"
+
+func markPageCacheKept(snapDir string) error {
+	return os.WriteFile(filepath.Join(snapDir, pageCacheKeptFile), nil, 0o644)
 }
 
 // templateSnapshotReq is the template.snapshot command's payload (seedBaker.ts
