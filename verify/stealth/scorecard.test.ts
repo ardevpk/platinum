@@ -25,8 +25,15 @@ describe('sannysoft', () => {
   test('failed or warn rows fail and are named', () => {
     const r = parseSannysoft(fx('sannysoft-fail'));
     expect(r.verdict).toBe('FAIL');
-    expect(r.signals.length).toBe(4);
+    expect(r.signals.filter((x) => !x.startsWith('unmasked: ')).length).toBe(4);
     expect(r.signals.join(' ')).toContain('User Agent');
+  });
+  test('a browser whose stealth layer never applied is flagged unmasked', () => {
+    // The fixture is Chromium with no fingerprint: its own HeadlessChrome UA and SwiftShader renderer.
+    const r = parseSannysoft(fx('sannysoft-fail'));
+    expect(r.signals.slice(0, 2)).toEqual(['unmasked: HeadlessChrome UA', 'unmasked: SwiftShader WebGL renderer']);
+    expect(r.metrics?.unmasked).toBe(1);
+    expect(parseSannysoft(fx('sannysoft-pass')).metrics?.unmasked).toBe(0);
   });
   test('no table yet is no verdict', () => {
     expect(parseSannysoft({ text: '', extra: [] }).verdict).toBeNull();

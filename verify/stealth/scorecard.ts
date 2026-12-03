@@ -193,6 +193,11 @@ export async function runConfig(api: Api, cfg: Config, o: { runId: string; check
     }
     res.score = score(res.checks);
     res.passed = res.checks.filter((c) => c.verdict === 'PASS').length;
+    const unmasked = res.checks.find((c) => c.id === 'sannysoft')?.attempts.flatMap((a) => a.signals.filter((x) => x.startsWith('unmasked: ')));
+    if (unmasked?.length) {
+      (res.notes ??= []).push(`stealth layer missing on this browser (${[...new Set(unmasked.map((x) => x.slice(10)))].join(', ')}): scored as measured, but a product failure, not a detector change`);
+      log(`${cfg.id}: ${res.notes!.at(-1)}`);
+    }
   } catch (e) {
     res.error = msg(e);
     log(`${cfg.id}: ERROR ${res.error}`);
@@ -234,7 +239,7 @@ export function markdown(run: { runId: string; api: string; at: string; results:
   const errs = rs.filter((r) => r.error);
   if (errs.length) { out.push('Configs that could not run:', ''); for (const r of errs) out.push(`- \`${r.config.id}\`: ${esc(r.error!)}`); out.push(''); }
   const noted = rs.filter((r) => r.notes?.length);
-  if (noted.length) { out.push('Reliability notes (not camouflage fails):', ''); for (const r of noted) out.push(`- \`${r.config.id}\`: ${esc(r.notes!.join('; '))}`); out.push(''); }
+  if (noted.length) { out.push('Notes (connection fixes are not scored; a missing stealth layer is):', ''); for (const r of noted) out.push(`- \`${r.config.id}\`: ${esc(r.notes!.join('; '))}`); out.push(''); }
   const retried = rs.filter((r) => !r.error && r.createErrors?.length);
   if (retried.length) { out.push('Creates that failed once, then worked:', ''); for (const r of retried) out.push(`- \`${r.config.id}\`: ${esc(r.createErrors!.join('; '))}`); out.push(''); }
   for (const r of rs.filter((x) => !x.error)) {

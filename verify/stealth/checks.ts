@@ -81,7 +81,8 @@ type Row = { name: string; cells: { t: string; c: string }[]; trc: string };
 
 /**
  * bot.sannysoft.com. PASS: the result table rendered (20+ rows) and no cell or row carries the
- * `failed` or `warn` class. Signals: each failed/warn row and its value.
+ * `failed` or `warn` class. Signals: `unmasked: ...` when Chromium's own identity shows (see below),
+ * then each failed/warn row and its value.
  */
 export function parseSannysoft(c: Capture): Parsed {
   const rows = (Array.isArray(c.extra) ? c.extra : []) as Row[];
@@ -91,7 +92,13 @@ export function parseSannysoft(c: Capture): Parsed {
     const cls = `${r.cells.map((x) => x.c).join(' ')} ${r.trc ?? ''}`;
     if (/\b(failed|warn)\b/.test(cls)) bad.push(`${r.name.replace(/\s+/g, ' ')}=${(r.cells.at(-1)?.t ?? '').slice(0, 60)} (${/\bfailed\b/.test(cls) ? 'failed' : 'warn'})`);
   }
-  return { verdict: bad.length ? 'FAIL' : 'PASS', signals: bad, metrics: { failed_or_warn: bad.length } };
+  // A browser whose stealth layer never applied (an intermittent product failure, not a detector
+  // change): Chromium's own HeadlessChrome UA or SwiftShader renderer shows through. Flagged so a
+  // score drop from it reads as that, in the runner's notes.
+  const unmasked: string[] = [];
+  if (rows.some((r) => r.cells.some((x) => /HeadlessChrome\//.test(x.t)))) unmasked.push('HeadlessChrome UA');
+  if (/SwiftShader/i.test(rows.find((r) => /^WebGL Renderer/.test(r.name))?.cells[0]?.t ?? '')) unmasked.push('SwiftShader WebGL renderer');
+  return { verdict: bad.length ? 'FAIL' : 'PASS', signals: [...unmasked.map((u) => `unmasked: ${u}`), ...bad], metrics: { failed_or_warn: bad.length, unmasked: unmasked.length ? 1 : 0 } };
 }
 
 /**
