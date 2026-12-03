@@ -128,7 +128,7 @@ function browserErrorText(e: unknown, browserId?: string): string {
       return `The browser image is still being built on this server (503). Wait a minute and create again. ${e.message}`;
     }
     if (e.code === 'browser_init_failed') {
-      return `Chromium did not become ready, and Platinum cleaned the browser up (502). Create it again; `
+      return `Chromium did not become ready, and Platinum cleaned the browser up (500). Create it again; `
         + `if it keeps failing, the browser service is degraded. ${e.message}`;
     }
     if (e instanceof PlatinumTimeoutError) {
