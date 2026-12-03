@@ -89,7 +89,7 @@ import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
-import { startBrowserOrphanReaper } from './browsers/service';
+import { startBrowserOrphanReaper, startBrowserTemplateKeeper } from './browsers/service';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -137,6 +137,7 @@ import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { isHomeRegion } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
@@ -3574,6 +3575,11 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
+// Every browser kind's current template (browsers/service.ts): built at boot and checked every
+// 10 minutes while Browsers are on, so no create waits for a build. The home region's leader
+// only: the template catalogue is global, and a build stamps its host's region on the row,
+// which every create that names no region inherits.
+startBrowserTemplateKeeper(() => isHomeRegion() && regionLeader.isLeader());
 // Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.
