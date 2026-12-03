@@ -776,3 +776,120 @@ dbTest('a spawn failure and a label refusal record the repository id', async () 
   const f = await pg`SELECT repo, repo_id, job_id FROM runner_spawn_failures WHERE org_id = ${org}`;
   expect(f.map((r) => [r.repo, r.repo_id])).toEqual([['acme/web', '12']]);
 }, 30_000);
+
+// ── the warm pool (runners/warmPool.ts) ────────────────────────────────────
+
+const { setSlotProbeForTest } = await import('./warmPool');
+
+/** Runs `fn` with runners.warm_pool asking `n` warm VMs of LABEL for this org (and `slots` free host slots), then puts it back. */
+async function withWarmPool(n: number, slots: number, fn: () => Promise<void>, extra: Record<string, unknown> = {}) {
+  const prev = cfgJson<Record<string, unknown>>(K.RUNNERS_WARM_POOL);
+  await setConfig(K.RUNNERS_WARM_POOL, { on: true, orgs: { [org]: { [LABEL]: n } }, ...extra }, 'controller.int.test');
+  await loadConfig();
+  setSlotProbeForTest(async () => slots);
+  try { await fn(); } finally {
+    setSlotProbeForTest(null);
+    await setConfig(K.RUNNERS_WARM_POOL, prev, 'controller.int.test');
+    await loadConfig();
+  }
+}
+/** A job of the repository that ran `minutesAgo`: its pool is active. */
+async function ran(repo = 'acme/api', minutesAgo = 1) {
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, conclusion, created_at, completed_at)
+           VALUES (${org}, ${++jobId}, 500, ${repo}, 'test', ${LABEL}, 'completed', 'success',
+                   now() - make_interval(mins => ${minutesAgo}), now() - make_interval(mins => ${minutesAgo}))`;
+}
+const live = async () => (await vms()).filter((r: any) => ['creating', 'booting', 'idle', 'busy'].includes(r.state));
+
+dbTest('the warm pool keeps ready runners in an active pool, and none for an unlisted org', async () => {
+  await ran('acme/api', 5);
+  // Not listed: nothing starts without a queued job.
+  await pass();
+  expect((await vms()).length).toBe(0);
+  await withWarmPool(2, 10, async () => {
+    await pass();
+    const rows = await vms();
+    expect(rows.length).toBe(2);
+    expect(rows.every((r: any) => r.state === 'idle' && r.spawn_why === 'warm' && r.repo === 'acme/api')).toBe(true);
+    // Registered and fed their JIT config, like any runner.
+    expect(names().sort()).toEqual(rows.map((r: any) => r.runner_name).sort());
+    for (const r of rows) expect(stdin.get(r.sandbox_id)).toBe(`jit-for-${r.runner_name}\n`);
+    // Full: the next pass starts nothing and reaps nothing.
+    await pass();
+    expect((await vms()).map((r: any) => r.state)).toEqual(['idle', 'idle']);
+  });
+  // Off again: they are surplus, and go as a clean end.
+  await pass();
+  expect((await vms()).map((r: any) => [r.state, r.reason])).toEqual([['done', 'warm VM no longer wanted'], ['done', 'warm VM no longer wanted']]);
+  expect(registered.size).toBe(0);
+}, 30_000);
+
+dbTest('a quiet pool (no job in activeMinutes) keeps no warm VM', async () => {
+  await ran('acme/api', 90);
+  await withWarmPool(2, 10, async () => {
+    await pass();
+    expect((await vms()).length).toBe(0);
+  }, { activeMinutes: 60 });
+}, 30_000);
+
+dbTest('a queued job takes a warm VM, and the pool is refilled; queued jobs come first', async () => {
+  await ran();
+  await withWarmPool(1, 10, async () => {
+    await pass();
+    const [warm] = await vms();
+    expect(warm).toMatchObject({ state: 'idle', spawn_why: 'warm' });
+    // A job arrives: the warm VM covers it (no VM of its own), and GitHub gives it to that runner.
+    const [job] = await queue();
+    await pass();
+    expect((await vms()).length).toBe(2);
+    await setJob(job!, 'in_progress', warm.runner_name);
+    await pass();
+    let rows = await vms();
+    expect(rows[0]).toMatchObject({ sandbox_id: warm.sandbox_id, state: 'busy', job_id: String(job) });
+    expect(rows.slice(1).map((r: any) => [r.state, r.spawn_why])).toEqual([['idle', 'warm']]);
+    // Three more queued with a cap of 3 live VMs (one busy, one warm): the one VM left to start is the jobs'.
+    await withRunnerConfig('', { maxRunners: 3 }, async () => {
+      await queue(3);
+      await pass();
+      rows = await live();
+      expect(rows.map((r: any) => r.spawn_why)).toEqual(['warm', 'warm', 'pass']);
+    });
+  });
+}, 30_000);
+
+dbTest('a warm refill starts only while the hosts keep reserveSlots free, and never spills to the general fleet', async () => {
+  await ran();
+  // Two free slots, one kept: one of the two wanted.
+  await withWarmPool(2, 2, async () => {
+    await pass();
+    expect((await vms()).length).toBe(1);
+  }, { reserveSlots: 1 });
+  await pg`UPDATE runner_vms SET state = 'done' WHERE org_id = ${org}`;
+  // Granted a dedicated pool: a warm VM asks for it with no fallback; a queued job's VM still falls back.
+  await withRunnerConfig('fast', { pools: ['fast'] }, async () => {
+    await withWarmPool(1, 10, async () => {
+      calls.length = 0;
+      await pass();
+      await queue(2);
+      await pass();
+      // The warm VM; then, two jobs queued: one VM of their own (the warm one covers the other), and a warm refill.
+      expect(createBodies().map((b: any) => [b.pool, b.pool_fallback])).toEqual([['fast', 'none'], ['fast', 'any'], ['fast', 'none']]);
+    });
+  });
+}, 30_000);
+
+dbTest('a warm VM waits idleMinutes, not the 10-minute idle TTL, then is replaced', async () => {
+  await ran();
+  await withWarmPool(1, 10, async () => {
+    await pass();
+    const [vm] = await vms();
+    await pg`UPDATE runner_vms SET ready_at = now() - interval '15 minutes' WHERE sandbox_id = ${vm.sandbox_id}`;
+    await pass();
+    expect((await vms()).map((r: any) => r.state)).toEqual(['idle']);
+    await pg`UPDATE runner_vms SET ready_at = now() - interval '31 minutes' WHERE sandbox_id = ${vm.sandbox_id}`;
+    await pass();
+    const rows = await vms();
+    expect(rows[0]).toMatchObject({ sandbox_id: vm.sandbox_id, state: 'done', reason: 'idle past TTL' });
+    expect(rows[1]).toMatchObject({ state: 'idle', spawn_why: 'warm' });
+  }, { idleMinutes: 30 });
+}, 30_000);
