@@ -70,7 +70,10 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const pid = c.req.param('id');
     const parsed = PatchBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const res = await answer(c, () => profiles.updateProfile(c.get('auth'), pid, parsed.data));
+    // A seal also seals this region's running browsers started from the profile: how many, or
+    // `failed` (the seal stands, and the leader's pass retries the browsers).
+    const res = await answer(c, () => profiles.updateProfile(c.get('auth'), pid, parsed.data,
+      (n) => c.header('x-pt-browsers-sealed', n === null ? 'failed' : String(n))));
     // The fields asked for (never the tags' values), a seal by name, a refusal by its code.
     const meta: Record<string, unknown> = { fields: Object.keys(parsed.data).sort() };
     if (parsed.data.exportable !== undefined) meta.exportable = parsed.data.exportable;

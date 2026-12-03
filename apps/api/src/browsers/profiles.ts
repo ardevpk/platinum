@@ -187,7 +187,11 @@ export async function getProfile(auth: AuthCtx, id: string): Promise<ProfileView
  * trigger refuses it for any other writer too. Only `false` is ever written, so
  * a seal racing this update can never be undone by it.
  */
-export async function updateProfile(auth: AuthCtx, id: string, patch: { exportable?: boolean; metadata?: Metadata }): Promise<ProfileView> {
+export async function updateProfile(
+  auth: AuthCtx, id: string, patch: { exportable?: boolean; metadata?: Metadata },
+  /** Told, when this call sealed the profile, how many of this region's running browsers it sealed (null: tagging failed). */
+  onBrowsersSealed?: (count: number | null) => void,
+): Promise<ProfileView> {
   const row = await load(auth, id);
   if (patch.exportable === true && !row.exportable) throw sealedForGood();
   const set: Partial<Row> = { updatedAt: new Date() };
@@ -201,8 +205,9 @@ export async function updateProfile(auth: AuthCtx, id: string, patch: { exportab
   // This region's at once; every region's leader pass catches the rest. A failure here leaves the seal
   // itself in place, and the pass retries.
   if (row.exportable && !r.exportable) {
-    await tagSealedBrowsers({ profileIds: [r.id] })
-      .catch((e) => console.warn(`[browsers] profile ${r.id} sealed; tagging its browsers failed: ${(e as Error).message}`));
+    const count = await tagSealedBrowsers({ profileIds: [r.id], orgIds: [r.orgId] }).then((t) => t.tagged.length)
+      .catch((e) => { console.warn(`[browsers] profile ${r.id} sealed; tagging its browsers failed: ${(e as Error).message}`); return null; });
+    onBrowsersSealed?.(count);
   }
   return view(r);
 }

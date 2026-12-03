@@ -21,12 +21,16 @@
 //
 // Two callers. updateProfile tags at once, when a profile is sealed, the browsers
 // of this region started from it. And each region's leader runs a pass at
-// startup and every SEAL_TAG_INTERVAL_MS for good: browsers are regional, so it
-// is the only way a seal served by another region's control plane reaches this
-// region's browsers, and it catches a create served by a node of the previous
-// release during a rollout. A pass reads the live browsers' sandboxes (through
-// the browsers table, so never every sandbox) and one global query per page for
-// their profiles; it is bounded, idempotent, and writes only rows that lack the tag.
+// startup and every SEAL_TAG_INTERVAL_MS for good (sealedTagPass): browsers are
+// regional, so it is the only way a seal served by another region's control
+// plane reaches this region's browsers, and it catches a create served by a
+// node of the previous release during a rollout. The pass is driven by the
+// sealed profiles (tagRecentlySealed), with a full sweep as a rare safety net;
+// both are bounded and idempotent, and write only rows that lack the tag.
+//
+// A browser whose sandbox names no profile (one created before browser_profile_id
+// was recorded) cannot be traced to its profile and is never tagged; the docs
+// say to recreate it.
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -71,13 +75,23 @@ const reportCopies = (copies: PriorCopies[]) => {
   }
 };
 
+type TagOpts = {
+  /** Only browsers started from these profiles. */
+  profileIds?: string[];
+  /** Only browsers of these organizations (the profiles' own, when driven by profiles). */
+  orgIds?: string[];
+  pageSize?: number;
+  maxPages?: number;
+  /** Sandbox id to go on after (a sweep's persistent cursor); from the start when absent. */
+  after?: string;
+};
+
 /**
  * Tag the live browser sandboxes of this region whose profile is sealed (and in the same
- * organization) and which lack browser_profile_sealed. `profileIds`: only browsers started from
- * those. Returns the sandboxes it tagged, and whether it looked at every candidate (false when it
- * stopped at its page bound; the next pass goes on).
+ * organization) and which lack browser_profile_sealed. Returns the sandboxes it tagged, whether it
+ * looked at every candidate (false when it stopped at its page bound), and the sandbox id it got to.
  */
-export async function tagSealedBrowsers(opts: { profileIds?: string[]; pageSize?: number; maxPages?: number } = {}): Promise<{ tagged: string[]; done: boolean; copies: PriorCopies[] }> {
+export async function tagSealedBrowsers(opts: TagOpts = {}): Promise<{ tagged: string[]; done: boolean; cursor: string; copies: PriorCopies[] }> {
   const r = await tagPages(opts);
   // What the newly sealed left behind before the tag, logged for an operator, never deleted.
   const copies = await priorCopiesOf(r.tagged);
@@ -85,27 +99,30 @@ export async function tagSealedBrowsers(opts: { profileIds?: string[]; pageSize?
   return { ...r, copies };
 }
 
-async function tagPages(opts: { profileIds?: string[]; pageSize?: number; maxPages?: number }): Promise<{ tagged: string[]; done: boolean }> {
+async function tagPages(opts: TagOpts): Promise<{ tagged: string[]; done: boolean; cursor: string }> {
   const pageSize = opts.pageSize ?? PAGE;
   const maxPages = opts.maxPages ?? MAX_PAGES;
-  if (opts.profileIds && opts.profileIds.length === 0) return { tagged: [], done: true };
-  const only = opts.profileIds ? sql`AND s.metadata ->> 'browser_profile_id' IN (${list(opts.profileIds)})` : sql``;
+  let cursor = opts.after ?? '';
+  if (opts.profileIds?.length === 0 || opts.orgIds?.length === 0) return { tagged: [], done: true, cursor };
+  const onlyProfiles = opts.profileIds ? sql`AND s.metadata ->> 'browser_profile_id' IN (${list(opts.profileIds)})` : sql``;
+  // The org filter rides on browsers_org_created_idx, so a pass driven by profiles reads only those orgs' browsers.
+  const onlyOrgs = opts.orgIds ? sql`AND b.org_id IN (${list(opts.orgIds)})` : sql``;
   const tagged: string[] = [];
-  let cursor = '';
   for (let page = 0; page < maxPages; page++) {
-    // Every browser's sandbox, live and untagged, that names a profile: the browsers table is small
-    // and its sandbox_id is unique-indexed, so this never walks the sandboxes table.
+    // Live browsers' sandboxes, live and untagged, that name a profile. Deleted browsers are left out:
+    // a browser is marked deleted only once its sandbox is.
     const rows = Array.from(await db.execute(sql`
       SELECT s.id, s.org_id, s.metadata ->> 'browser_profile_id' AS profile_id
         FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
-       WHERE s.deleted_at IS NULL AND s.state <> 'deleted'
+       WHERE b.deleted_at IS NULL ${onlyOrgs}
+         AND s.deleted_at IS NULL AND s.state <> 'deleted'
          AND s.metadata ->> 'browser_profile_id' IS NOT NULL
          AND coalesce(s.metadata ->> 'browser_profile_sealed', '') <> 'true'
-         ${only}
+         ${onlyProfiles}
          AND s.id > ${cursor}::text
        ORDER BY s.id
        LIMIT ${pageSize}`) as unknown as Candidate[]);
-    if (!rows.length) return { tagged, done: true };
+    if (!rows.length) return { tagged, done: true, cursor };
     cursor = rows[rows.length - 1].id;
     const profileIds = [...new Set(rows.map((r) => r.profile_id))];
     // Profiles are global (db/ownership.ts): which of these are sealed, and whose.
@@ -122,9 +139,88 @@ async function tagPages(opts: { profileIds?: string[]; pageSize?: number; maxPag
       for (const id of done) noteSandboxSealed(id);
       tagged.push(...done);
     }
-    if (rows.length < pageSize) return { tagged, done: true };
+    if (rows.length < pageSize) return { tagged, done: true, cursor };
+  }
+  return { tagged, done: false, cursor };
+}
+
+// ── the leader's pass ───────────────────────────────────────────────────────
+//
+// Driven by the profiles, not the sandboxes: the global table is walked by (updated_at, id) for
+// sealed profiles, from a watermark this process keeps, and each page's browsers are tagged by
+// profile id within those profiles' organizations. A seal writes updated_at, so a seal served by
+// any region's control plane shows up here within one pass, however many other browsers the
+// region runs. At the end of the table the watermark steps back SEALED_LAG_MS, so a seal whose
+// updated_at came from a clock behind ours, or whose transaction committed late, is still read.
+// A new leader starts from the beginning: one walk of every sealed profile, then only new ones.
+//
+// A full sweep of the region's browser sandboxes runs every SWEEP_EVERY passes as a safety net,
+// with a cursor kept across passes and reset only when it reaches the end, so it gets through any
+// number of candidates in the end.
+
+const SEALED_PROFILE_PAGE = 500;
+const SEALED_PROFILE_PAGES = 10;
+export const SEALED_LAG_MS = 10 * 60_000;
+/** One full sweep every SWEEP_EVERY passes: every 6 hours at the 5-minute interval. */
+const SWEEP_EVERY = 72;
+
+// `at` is Postgres's own text for the timestamp, microseconds included: a JS Date would round them
+// off, put the watermark before the page's last row, and read that page again on every pass.
+type Watermark = { at: string; id: string };
+const EPOCH: Watermark = { at: '1970-01-01 00:00:00+00', id: '' };
+let watermark: Watermark = EPOCH;
+let sweepCursor = '';
+let passes = 0;
+
+/** Back to a fresh leader's start (tests). */
+export function resetSealTagCursors(): void { watermark = EPOCH; sweepCursor = ''; passes = 0; }
+
+type PassBounds = { profilePage?: number; profilePages?: number; pageSize?: number; maxPages?: number };
+
+/** Sealed profiles past the watermark, page by page; each page's browsers tagged by profile id. */
+export async function tagRecentlySealed(b: PassBounds = {}): Promise<{ tagged: string[]; done: boolean }> {
+  const profilePage = b.profilePage ?? SEALED_PROFILE_PAGE;
+  const tagged: string[] = [];
+  for (let page = 0; page < (b.profilePages ?? SEALED_PROFILE_PAGES); page++) {
+    const rows = await dbGlobal.select({ id: browserProfiles.id, orgId: browserProfiles.orgId, updatedAt: sql<string>`${browserProfiles.updatedAt}::text` })
+      .from(browserProfiles)
+      .where(and(eq(browserProfiles.exportable, false),
+        sql`(${browserProfiles.updatedAt}, ${browserProfiles.id}) > (${watermark.at}::timestamptz, ${watermark.id}::text)`))
+      .orderBy(browserProfiles.updatedAt, browserProfiles.id).limit(profilePage);
+    if (rows.length) {
+      const r = await tagSealedBrowsers({
+        profileIds: rows.map((p) => p.id), orgIds: [...new Set(rows.map((p) => p.orgId))], pageSize: b.pageSize, maxPages: b.maxPages,
+      });
+      tagged.push(...r.tagged);
+      // Their browsers outran this pass's bound: the same page again next pass (the tagged drop out).
+      if (!r.done) return { tagged, done: false };
+      const last = rows[rows.length - 1];
+      watermark = { at: last.updatedAt, id: last.id };
+    }
+    if (rows.length < profilePage) {
+      // The end: next pass reads the last SEALED_LAG_MS again, for late commits and slow clocks.
+      const [back] = Array.from(await dbGlobal.execute(sql`
+        SELECT greatest(${watermark.at}::timestamptz - make_interval(secs => ${SEALED_LAG_MS / 1000}::int), 'epoch'::timestamptz)::text AS at`) as unknown as { at: string }[]);
+      watermark = { at: back.at, id: '' };
+      return { tagged, done: true };
+    }
   }
   return { tagged, done: false };
+}
+
+/** The safety net: every live browser sandbox, from a cursor kept across calls, reset only at the end. */
+export async function sweepSealedBrowsers(b: PassBounds = {}): Promise<{ tagged: string[]; done: boolean }> {
+  const r = await tagSealedBrowsers({ after: sweepCursor, pageSize: b.pageSize, maxPages: b.maxPages });
+  sweepCursor = r.done ? '' : r.cursor;
+  return { tagged: r.tagged, done: r.done };
+}
+
+/** One leader pass: recently sealed profiles, and every SWEEP_EVERY passes the sweep too. */
+export async function sealedTagPass(b: PassBounds = {}): Promise<{ tagged: string[]; swept: boolean }> {
+  const recent = await tagRecentlySealed(b);
+  const swept = passes++ % SWEEP_EVERY === 0;
+  const sweep = swept ? await sweepSealedBrowsers(b) : { tagged: [] as string[] };
+  return { tagged: [...recent.tagged, ...sweep.tagged], swept };
 }
 
 let started = false;
@@ -136,9 +232,9 @@ export function startSealedBrowserTagger(isLeader: () => boolean): void {
   const pass = () => {
     if (!isLeader() || running) return;
     running = true;
-    tagSealedBrowsers()
-      .then(({ tagged, done }) => {
-        if (tagged.length) console.log(`[browsers] tagged ${tagged.length} browser sandbox(es) whose profile is sealed${done ? '' : '; more next pass'}`);
+    sealedTagPass()
+      .then(({ tagged, swept }) => {
+        if (tagged.length) console.log(`[browsers] tagged ${tagged.length} browser sandbox(es) whose profile is sealed${swept ? ' (with the full sweep)' : ''}`);
       })
       .catch((e: any) => console.warn(`[browsers] sealed-profile tagging failed: ${e?.message ?? e}`))
       .finally(() => { running = false; });

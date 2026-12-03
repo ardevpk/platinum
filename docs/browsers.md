@@ -470,14 +470,14 @@ A browser started from a sealed profile stays sealed for its whole life:
 
 So the API never hands out a sealed profile's state: not as a download, not over CDP, not through another profile, and not from the browser's disk.
 
-Sealing a profile also seals the browsers already running from it, within five minutes: their saves go only into sealed profiles, and their sandboxes refuse disk and code access. Their CDP mode cannot change after create. A browser started before its profile was sealed, or before sealed profiles' browsers got restricted CDP, keeps the mode it was created with, so a holder of its CDP URL may still read its cookies. To restrict it, `save-profile` it into the sealed profile if you want to keep what it collected, delete it, and create it again from the sealed profile.
+Sealing a profile also seals the browsers already running from it, within five minutes: their saves go only into sealed profiles, and their sandboxes refuse disk and code access. The answer to the seal (`update` with `exportable: false`) carries a header, `x-pt-browsers-sealed`, with how many it sealed at once; the rest follow within the five minutes. A browser whose sandbox does not record the profile it started from (`GET /v1/sandboxes/:sandbox_id` shows no `browser_profile_id` in its metadata, as for browsers created before Platinum recorded it) cannot be traced to its profile and is not sealed this way: recreate it. Their CDP mode cannot change after create. A browser started before its profile was sealed, or before sealed profiles' browsers got restricted CDP, keeps the mode it was created with, so a holder of its CDP URL may still read its cookies. To restrict it, `save-profile` it into the sealed profile if you want to keep what it collected, delete it, and create it again from the sealed profile.
 
 Copies of such a browser's sandbox made before the seal reached it are not sealed: forks and clones, snapshots, backups. Its snapshots can no longer become a template, and its own restore, clone and restore-from-backup are refused, but a fork or clone made earlier is an ordinary sandbox. Delete those.
 
 What sealing does not stop:
 
 - A page script reads what the page itself can, such as cookies that are not httpOnly and `localStorage`. An agent that drives the browser acts as the signed-in user. See [Restricted CDP](#restricted-cdp).
-- A browser started before its profile was sealed keeps its CDP mode until you recreate it, and forks or clones made of its sandbox before then stay readable (above).
+- A browser started before its profile was sealed keeps its CDP mode until you recreate it, and forks or clones made of its sandbox before then stay readable. A browser whose sandbox names no `browser_profile_id` is not sealed at all (above).
 - Keeping the cookie jar from a CDP client rests on the restricted CDP filter. It lists the methods it allows, so a method Chromium adds later is refused until Platinum lists it. See [Restricted CDP](#restricted-cdp) for what it refuses.
 
 ## Tag browsers and profiles

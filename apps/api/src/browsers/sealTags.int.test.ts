@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { tagSealedBrowsers } from './sealTags';
+import { resetSealTagCursors, sealedTagPass, sweepSealedBrowsers, tagRecentlySealed, tagSealedBrowsers } from './sealTags';
 import { startedFromSealedProfile } from './service';
 import { refuseSaveFromSealed, updateProfile } from './profiles';
 
@@ -22,13 +22,13 @@ const profile = async (orgId: string, exportable: boolean) => {
   return id;
 };
 /** A browser and its sandbox, the sandbox's metadata as its create left it. */
-const browser = async (orgId: string, meta: Record<string, unknown>, o: { deleted?: boolean } = {}) => {
+const browser = async (orgId: string, meta: Record<string, unknown>, o: { deleted?: boolean; browserDeleted?: boolean } = {}) => {
   const bid = `brw_${ulid()}`;
   const sid = await makeSandbox(pg, { orgId, templateId }, { state: o.deleted ? 'deleted' : 'running' });
   await pg`UPDATE sandboxes SET metadata = ${pg.json({ browser_id: bid, team: 'kept', ...meta })},
                                 deleted_at = ${o.deleted ? new Date() : null} WHERE id = ${sid}`;
-  await pg`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, created_at, updated_at)
-           VALUES (${bid}, ${orgId}, ${sid}, now(), now(), now())`;
+  await pg`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, deleted_at, created_at, updated_at)
+           VALUES (${bid}, ${orgId}, ${sid}, now(), ${o.browserDeleted ? new Date() : null}, now(), now())`;
   return { bid, sid };
 };
 const meta = async (sid: string) => (await pg`SELECT metadata FROM sandboxes WHERE id = ${sid}`)[0].metadata as Record<string, unknown>;
@@ -196,6 +196,79 @@ dbTest('the save refusal is one helper, and every save* function in profiles.ts 
     const firstRead = Math.min(...['getBrowser(', 'execInvm(', 'captureCmd', 'archiveCaptureCmd'].map((k) => body.indexOf(k)).filter((i) => i >= 0));
     expect([m[1], helper >= 0 && helper < firstRead]).toEqual([m[1], true]);
   }
+}, 60_000);
+
+// The leader's pass is driven by sealed profiles, so how many other browser sandboxes the region
+// runs does not matter: a seal served elsewhere (here, a direct UPDATE: no seal-time tagging ran)
+// reaches a browser that sorts after more candidates than one pass of the sandbox walk reads.
+dbTest('the leader\'s pass tags a late seal behind more than a pass of other candidates, within two passes', async () => {
+  resetSealTagCursors();
+  // Ten live, untagged browsers of exportable profiles: candidates of any sandbox walk, never tagged.
+  for (let i = 0; i < 10; i++) await browser(orgB, { browser_profile_id: await profile(orgB, true) });
+  const lateProfile = await profile(orgA, true);
+  const late = await browser(orgA, { browser_profile_id: lateProfile });
+  // Sealed by another region's control plane: only the global row changes.
+  await pg`UPDATE browser_profiles SET exportable = false, updated_at = now() WHERE id = ${lateProfile}`;
+  const bounds = { pageSize: 2, maxPages: 2, profilePage: 50, profilePages: 4 };
+  let passes = 0;
+  while ((await meta(late.sid)).browser_profile_sealed !== true && passes < 2) { await sealedTagPass(bounds); passes++; }
+  expect((await meta(late.sid)).browser_profile_sealed).toBe(true);
+  expect(passes).toBeLessThanOrEqual(2);
+  // Caught up, a later seal is read from the watermark on (its trailing window), not from the start.
+  const later = await profile(orgA, true);
+  const laterB = await browser(orgA, { browser_profile_id: later });
+  await pg`UPDATE browser_profiles SET exportable = false, updated_at = now() WHERE id = ${later}`;
+  expect((await tagRecentlySealed(bounds)).tagged).toEqual([laterB.sid]);
+}, 60_000);
+
+dbTest('the full sweep keeps its cursor across passes and gets through every candidate in the end', async () => {
+  resetSealTagCursors();
+  // Sealed long ago, behind any watermark: only the sweep can find their browsers.
+  const old = await profile(orgB, true);
+  await pg`UPDATE browser_profiles SET exportable = false, updated_at = now() - interval '30 days' WHERE id = ${old}`;
+  await tagRecentlySealed({ profilePage: 1000 });
+  const behind = [];
+  for (let i = 0; i < 3; i++) behind.push((await browser(orgB, { browser_profile_id: old })).sid);
+  const candidates = (await pg`SELECT count(*)::int AS n FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+    WHERE b.deleted_at IS NULL AND s.deleted_at IS NULL AND s.metadata ->> 'browser_profile_id' IS NOT NULL
+      AND coalesce(s.metadata ->> 'browser_profile_sealed', '') <> 'true'`)[0].n as number;
+  expect(candidates).toBeGreaterThan(4);
+  // Two candidates a call: the three, which sort last, are reached only if the cursor is kept.
+  let calls = 0;
+  for (;;) {
+    const r = await sweepSealedBrowsers({ pageSize: 2, maxPages: 1 });
+    calls++;
+    if (r.done || calls > candidates) break;
+  }
+  for (const s of behind) expect((await meta(s)).browser_profile_sealed).toBe(true);
+  expect(calls).toBeLessThanOrEqual(Math.ceil(candidates / 2) + 1);
+}, 60_000);
+
+dbTest('a deleted browser\'s row is never read: its sandbox is gone or going', async () => {
+  const pid = await profile(orgA, false);
+  const b = await browser(orgA, { browser_profile_id: pid }, { browserDeleted: true });
+  expect((await tagSealedBrowsers({ profileIds: [pid] })).tagged).toEqual([]);
+  expect((await meta(b.sid)).browser_profile_sealed).toBeUndefined();
+}, 60_000);
+
+dbTest('the seal\'s answer says how many running browsers it sealed in this region', async () => {
+  const { Hono } = await import('hono');
+  const { browserProfilesRoute } = await import('../api/browserProfiles');
+  const app = new Hono<any>();
+  app.use('*', async (c, next) => { c.set('auth', { orgId: orgA, role: 'org', apiKeyId: null }); await next(); });
+  app.route('/v1/browsers', browserProfilesRoute);
+  const patch = (pid: string, body: unknown) => app.request(`/v1/browsers/profiles/${pid}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const pid = await profile(orgA, true);
+  await browser(orgA, { browser_profile_id: pid });
+  await browser(orgA, { browser_profile_id: pid });
+  const sealed = await patch(pid, { exportable: false });
+  expect(sealed.status).toBe(200);
+  expect(sealed.headers.get('x-pt-browsers-sealed')).toBe('2');
+  // Not a seal (already sealed, or only metadata): no such header.
+  expect((await patch(pid, { exportable: false })).headers.get('x-pt-browsers-sealed')).toBeNull();
+  expect((await patch(pid, { metadata: { owner: 'u1' } })).headers.get('x-pt-browsers-sealed')).toBeNull();
 }, 60_000);
 
 dbTest('wiring: every region leader runs the pass from server.ts', () => {
