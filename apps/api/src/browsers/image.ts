@@ -268,6 +268,16 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
 `;
 
+/**
+ * A Chromium restart the create asks for (proxy.ts applyLaunch, RESTART_CHROMIUM_CMD) writes this
+ * before it kills Chromium, and the supervisor starts the next one at once instead of after its
+ * one-second pause. The pause is there for a Chromium that exits by itself, so one that cannot
+ * start does not spin; a restart the create asked for paid it on every managed-proxy create
+ * (Dev, 2026-12-03: 1.33 s from the launch files written to the new Chromium, 1.0 s of it the
+ * pause). Read once and removed. Root's run directory: the browser user cannot write it.
+ */
+export const RESTART_NOW_FILE = `${RUN_DIR}/restart`;
+
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
 const X_SOCKETS = '/tmp/.X11-unix';
@@ -416,8 +426,9 @@ const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, '
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
  * which a headless CDP browser needs). Two things run as the image's unprivileged user, and one as root:
  *
- * - Chromium, restarted within a second of exiting. What is left of an earlier one is killed
- *   and its profile lock removed first. Open tabs are lost either way.
+ * - Chromium, restarted within a second of exiting, at once when the create asked for the restart
+ *   (RESTART_NOW_FILE). What is left of an earlier one is killed and its profile lock removed
+ *   first. Open tabs are lost either way.
  * - The CDP proxy (CDP_PROXY_JS), restarted on its own: it holds no state, so its restart
  *   costs no tab.
  * - For a browser created with web_bot_auth, once the create has written its config: the
@@ -502,7 +513,7 @@ ${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROW
   wait $c
   echo "[pt-browser] Chromium exited ($?); starting it again"
   kill $w 2>/dev/null
-  sleep 1
+  rm $R/restart 2>/dev/null || sleep 1
 done`;
 }
 
@@ -665,7 +676,7 @@ export function writeRestrictedPolicyCmd(): string[] {
  *  proof finds the policy not in force kills Chromium, and the supervisor starts it again (within
  *  a second) with the policy in place. The CDP proxy proves the policy again for the new one. */
 export const RESTART_CHROMIUM_CMD: string[] = ['sh', '-c',
-  'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; exit 0'];
+  `: >${RESTART_NOW_FILE} 2>/dev/null; ` + 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; exit 0'];
 
 /** For a create with cdp_access "restricted", once the filter and the policy are written: the
  *  browser's proof, from inside the guest. First Chromium itself, on its own DevTools port: a hidden

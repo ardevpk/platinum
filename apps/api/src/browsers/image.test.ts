@@ -6,14 +6,14 @@
 // proxy it writes against a stand-in for Chromium's DevTools endpoint.
 
 import { afterAll, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import {
   BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
-  cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
+  RESTART_CHROMIUM_CMD, RESTART_NOW_FILE, cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
@@ -442,4 +442,38 @@ test.skipIf(bashMajor < 4)('a held guest waits through the builder env and start
   // A probe of a browser that is not held (no FIFO) neither blocks nor fails.
   const none = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'absent'));
   expect(Bun.spawnSync(['sh', '-c', `${none}; true`]).exitCode).toBe(0);
+});
+
+// ── a restart the create asks for ───────────────────────────────────────────
+
+/** What the supervisor does once a Chromium has exited, on a run directory under `d`. */
+function afterExit(supervisor: string, d: string): string {
+  const lines = supervisor.split('\n');
+  const at = lines.findIndex((l) => l.includes('Chromium exited ($?); starting it again'));
+  expect(at).toBeGreaterThan(0);
+  expect(lines[at + 1]).toBe('  kill $w 2>/dev/null');
+  expect(lines[at + 3]).toBe('done');
+  return `R=${d}\n${lines[at + 2]}`;
+}
+
+test('a restart the create asks for starts the next Chromium at once; one that exits by itself waits a second', () => {
+  expect(RESTART_NOW_FILE).toBe('/run/pt-browser/restart');
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const d = mkdtempSync(join(tmpdir(), 'browser-restart-'));
+    const step = afterExit(sup, d);
+    // Asked for: no pause, and the mark is used up.
+    writeFileSync(join(d, 'restart'), '');
+    let t = performance.now();
+    expect(Bun.spawnSync(['sh', '-c', step]).exitCode).toBe(0);
+    expect(performance.now() - t).toBeLessThan(500);
+    expect(existsSync(join(d, 'restart'))).toBe(false);
+    // Not asked for (a crash, the watch's restart): the pause stays, so a Chromium that cannot start does not spin.
+    t = performance.now();
+    expect(Bun.spawnSync(['sh', '-c', step]).exitCode).toBe(0);
+    expect(performance.now() - t).toBeGreaterThanOrEqual(950);
+  }
+  // The restricted-CDP restart marks it before it kills, as the proxy's does (proxy.test.ts).
+  const cmd = RESTART_CHROMIUM_CMD[2];
+  expect(cmd).toStartWith(`: >${RESTART_NOW_FILE} 2>/dev/null; `);
+  expect(cmd.indexOf(RESTART_NOW_FILE)).toBeLessThan(cmd.indexOf('kill -9'));
 });

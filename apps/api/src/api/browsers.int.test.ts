@@ -553,6 +553,11 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
   expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
   expect(probes[0].argv!.join(' ')).toContain('probe direct');
+  // Chromium restarts on the launch settings once, and the supervisor is told to start the next one
+  // at once rather than after its crash pause (image.ts RESTART_NOW_FILE).
+  const restarts = guestCalls.filter((g) => g.op === 'sh' && g.argv![2].includes('kill -9'));
+  expect(restarts).toHaveLength(1);
+  expect(restarts[0].argv![2]).toStartWith(': >/run/pt-browser/restart 2>/dev/null; ');
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
 
