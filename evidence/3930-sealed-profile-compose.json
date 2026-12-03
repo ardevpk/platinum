@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "sealed-profile-compose",
   "pr": 3930,
-  "commit": "a5e934d85ea07625001eab6f408f2929cc10ae4a",
+  "commit": "643842726c2029d677ca2c462d89f86beb0623c6",
   "claim": "A sealed profile's browser keeps the seal: exportable save-profile, cdp_access full and 36 sandbox disk, copy and code calls answer 403; 0 of 2 sealed values reach a download, from 2.",
   "metrics": [
     {
@@ -85,6 +85,15 @@
       "n": 4,
       "where": "local",
       "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/api/sandboxes.sealedGate.int.test.ts, test 1. Before: with the two table rows removed (the gate as reviewed at 9dc4776bd), POST /agent/upgrade and GET /logs reached their routes for both keys; after, at a5e934d85ea0: 403 profile_sealed for all 4."
+    },
+    {
+      "name": "a seal served elsewhere reaching its browser behind more than one pass of other candidates, within two passes",
+      "unit": "browsers",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/browsers/sealTags.int.test.ts, the late-seal test (10 exportable-profile browsers ahead of it, a sandbox walk of 4 a pass, the seal written straight to the global row). Before: with the pass walking sandboxes from the start each time (as at f5703349c), still untagged after 2 passes; after, at 643842726c20: tagged in the first pass."
     }
   ],
   "tests": [
@@ -167,17 +176,17 @@
       "fails_without_change": false
     },
     {
-      "id": "apps/api/src/browsers/sealTags.int.test.ts (7 tests: exact rows, idempotent; bounded pages; seal-time tagging; gated at once; prior copies reported; one save helper ahead of every save*; leader wiring)",
+      "id": "apps/api/src/browsers/sealTags.int.test.ts (11 tests: exact rows; pages; seal-time; gated at once; copies; one save helper; late seal within 2 passes; sweep cursor kept; deleted browsers skipped; seal header; wiring)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/browsers/sealTags.int.test.ts: 7 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/sealed_compose_test (a throwaway Postgres 18 database, every migration of both lanes applied) bun test src/browsers/sealTags.int.test.ts: 11 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Each part reverted fails a test: org match, exportable filter, deleted skip, already-tagged skip, the write, the seal-time call, the cache notice, the copies report, saveProfile not using the helper, the server.ts wiring."
+      "without_change": "Each part reverted fails a test: org match, exportable filter, deleted skips, tagged skip, the write, seal-time call, cache notice, copies report, save helper, profile-driven pass, kept sweep cursor, the header, the wiring."
     },
     {
       "id": "verify/giga/checks_browsers_sealed.py::browsers.sealed_full_cdp_refused",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -I giga.py run --target local --check browsers.sealed_full_cdp_refused against bun src/server.ts at a5e934d85ea0: PASS, run 20261203T031151-79926a (and at eaffba9fb66f, run 20261203T014201-8db7fa)",
+      "command": "cd verify/giga && python3 -I giga.py run --target local --check browsers.sealed_full_cdp_refused against bun src/server.ts at 643842726c20: PASS, run 20261203T033533-b8e829 (and at eaffba9fb66f, run 20261203T014201-8db7fa)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Against an API at b34944dcf with only the check copied in (run 20261203T013854-b72cea): FAIL, the create answered 503 browser_template_unavailable instead of 403 profile_sealed."
@@ -185,7 +194,7 @@
     {
       "id": "affected suites: 155 int files that mount the sandbox or volume routes or touch browsers, and the full apps/api unit suite",
       "kind": "integration",
-      "command": "int: 166 files that mount the sandbox, volume or template routes or touch browsers, scripts/test-files.sh on cloned databases, 1497 pass, 0 fail (expose.egress's read pin taught the sealed-tag boolean); unit: 754 files, 8532 pass, 0 fail (the vol sweepIncremental file left out: it times out at 600 s here, the same at the base b34944dcf)",
+      "command": "int: 166 files, scripts/test-files.sh on cloned databases, 1501 pass, 0 fail; unit: 754 files, 8532 pass, 0 fail (vol sweepIncremental left out: it times out at 600 s here, the same at the base b34944dcf)",
       "result": "pass",
       "fails_without_change": false
     },
@@ -200,16 +209,16 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "a5e934d85ea07625001eab6f408f2929cc10ae4a",
+      "commit": "643842726c2029d677ca2c462d89f86beb0623c6",
       "result": "pass",
-      "detail": "browsers.sealed_full_cdp_refused PASS on a local API at this commit (run 20261203T031151-79926a): a create from a sealed profile with cdp_access full answered 403 profile_sealed with no state in the body, and no browser carried the run's tag.",
+      "detail": "browsers.sealed_full_cdp_refused PASS on a local API at this commit (run 20261203T033533-b8e829): a create from a sealed profile with cdp_access full answered 403 profile_sealed with no state in the body, and no browser carried the run's tag.",
       "source": "verify/giga/giga.py run --target local --check browsers.sealed_full_cdp_refused, API from bun src/server.ts (NODE_ENV=development) on a throwaway Postgres 18 with every migration applied"
     },
     {
       "kind": "ci",
-      "commit": "a5e934d85ea07625001eab6f408f2929cc10ae4a",
+      "commit": "643842726c2029d677ca2c462d89f86beb0623c6",
       "result": "pass",
-      "detail": "Local run at this commit: tsc --noEmit clean in apps/api and packages/sdk-ts; emit-openapi --check passes; sdk-ts and sdk-py regenerate with no drift; int: 166 files that mount the sandbox, volume or template routes or touch browsers, scripts/test-files.sh on cloned databases, 1497 pass, 0 fail (expose.egress's read pin taught the sealed-tag boolean); unit: 754 files, 8532 pass, 0 fail (the vol sweepIncremental file left out: it times out at 600 s here, the same at the base b34944dcf).",
+      "detail": "Local run at this commit: tsc --noEmit clean in apps/api; emit-openapi --check passes; sdk-ts and sdk-py regenerate with no drift; int 166 files 1501 pass 0 fail; unit 754 files 8532 pass 0 fail (vol sweepIncremental left out, times out at 600 s here and at the base b34944dcf); giga unit 1065 OK.",
       "source": "bunx tsc --noEmit; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; scripts/test-files.sh for the int and unit lists, bun 1.4.2"
     }
   ],
@@ -232,11 +241,15 @@
     },
     {
       "what": "tagging across regions on a multi-region deployment",
-      "why": "One local database stands for both the global and the regional ones. A seal served by one region's control plane tags that region's browsers at once; another region's leader pass tags its own within 5 minutes, not measured here."
+      "why": "One local database stands for both the global and the regional ones. The pass reads sealed profiles from the global table by updated_at, so another region's leader tags its own browsers within one 5-minute pass; not measured across two real regions."
     },
     {
       "what": "save-profile format full (#3923) from a sealed browser into an exportable profile",
       "why": "saveFullProfile is not on this base. It must call refuseSaveFromSealed first; the source guard over profiles.ts fails until it does, and the PR body gives the exact resolution."
+    },
+    {
+      "what": "the leader pass on a region with production-sized browser and profile tables",
+      "why": "Measured with test bounds only. Each pass reads sealed profiles past its watermark (500 a page, 10 pages) and those orgs' live browsers through the org index; the 6-hourly sweep reads 10,000 sandboxes a run from a kept cursor."
     }
   ],
   "rollback": "Revert this PR's commits on main and promote the revert through staging and prod. No migration: browser_profile_sealed is a jsonb key in sandboxes.metadata that a reverted build ignores, and browsers created meanwhile keep restricted CDP, fixed at create.",
