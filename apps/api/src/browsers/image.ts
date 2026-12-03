@@ -153,8 +153,9 @@ export const HEADFUL_FINGERPRINT_FLAGS = FINGERPRINT_IDENTITY_FLAGS.join(' ');
 const guestFile = (name: string) => readFileSync(join(import.meta.dir, 'guest', name), 'utf8');
 const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
 const STEALTH_JS = guestFile('stealth.cjs');
-/** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). The
- *  template's entrypoint is capped at 16384 characters and holds about 15200 already. */
+/** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). A
+ *  global template's entrypoint is capped at 65536 characters (templateSpecSteps.ts
+ *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL); with this file in it (61344 as base64) it would be over. */
 export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
 
 /** How the watch asks: Browser.getVersion over a fresh WebSocket through BROWSER_PORT, what a
@@ -298,9 +299,10 @@ done) &
 done) &
 `;
 
-/** The guest files go into the template's entrypoint, which templates.ts caps at 16384
- *  characters: as JavaScript without comments or whitespace (the same code), all in one JSON
- *  object, brotli-compressed and base64, which the image's node unpacks into the run directory. */
+/** The guest files go into the template's entrypoint, which the templates routes cap at 65536
+ *  characters for a global template (templateSpecSteps.ts TEMPLATE_ENTRYPOINT_MAX_GLOBAL): as
+ *  JavaScript without comments or whitespace (the same code), all in one JSON object,
+ *  brotli-compressed and base64, which the image's node unpacks into the run directory. */
 // `minify` is a Transpiler option bun-types does not list yet.
 type TranspilerOpts = ConstructorParameters<typeof Bun.Transpiler>[0];
 const minifier = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: false } } as TranspilerOpts);

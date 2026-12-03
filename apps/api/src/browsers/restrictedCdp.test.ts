@@ -7,7 +7,7 @@ import {
   BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, HEADFUL_SUPERVISOR,
   HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, RESTRICTED_POLICY_FILE, guestFiles, restrictedCdpProbeCmd, restrictedPolicy,
 } from './image';
-import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
+import { TEMPLATE_ENTRYPOINT_MAX_GLOBAL } from '../api/templateSpecSteps';
 
 test('the proxy in the template reads the filter where the create writes it, and the env the create sets', () => {
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
@@ -32,8 +32,9 @@ test('a restricted browser\'s Chromium starts on about:blank, never its New Tab 
 });
 
 test('the filter is too large for the template entrypoint, which still fits without it', () => {
-  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
-  expect(BROWSER_TEMPLATE_BUILD.entrypoint.length + Buffer.from(CDP_FILTER_JS).toString('base64').length).toBeGreaterThan(TEMPLATE_CMD_MAX);
+  // A global template's cap: the browser templates are global (BROWSER_TEMPLATE_BUILD.global).
+  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+  expect(BROWSER_TEMPLATE_BUILD.entrypoint.length + Buffer.from(CDP_FILTER_JS).toString('base64').length).toBeGreaterThan(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
 });
 
 test('the proof runs node on the script as one argument, never through a shell\'s parsing of it', () => {

@@ -8,6 +8,32 @@ import { z } from 'zod';
 export const TEMPLATE_CMD_MAX = 16_384;
 export const templateCmd = z.string().max(TEMPLATE_CMD_MAX, `at most ${TEMPLATE_CMD_MAX} characters`);
 
+// A GLOBAL template's entrypoint (org_id NULL: made by a platform admin or the
+// control plane, such as the browser recipes in browsers/image.ts, whose guest
+// programs ride in it) may be longer. Nothing past the API bounds it lower: the
+// templates column is text, the host hands it to the image build as one
+// argument (host-agent templates.go buildTemplateFromImage), and the build
+// writes it into /sbin/pt-app as `exec sh -c "<entrypoint>"`
+// (template-from-docker.sh), one argument of one exec in the guest. Linux holds
+// one argument to MAX_ARG_STRLEN, 131072 bytes. Tenant templates keep
+// TEMPLATE_CMD_MAX. from-spec keeps it for everyone: its build also writes the
+// entrypoint as one Dockerfile line (CMD ["sh", "-c", ...]), and the Dockerfile
+// parser refuses a line over 65535 bytes.
+export const TEMPLATE_ENTRYPOINT_MAX_GLOBAL = 65_536;
+const templateEntrypointGlobal = z.string().max(TEMPLATE_ENTRYPOINT_MAX_GLOBAL, `at most ${TEMPLATE_ENTRYPOINT_MAX_GLOBAL} characters`);
+/** The entrypoint field of a route that can make or edit a global template (from-image,
+ *  from-build, PATCH). Only a platform admin can make a template global or edit one: anyone
+ *  else's is templateCmd, exactly as before. An admin's is read as any string (the /v1 body cap
+ *  bounds it) and held to its template's bound by scopedEntrypoint once the route knows the
+ *  scope, so an admin's tenant template gets the same 400 as anyone's. */
+export const entrypointFor = (auth: { role: string }) => (auth.role === 'admin' ? z.string() : templateCmd);
+/** An entrypoint over its template's bound: TEMPLATE_CMD_MAX for a tenant template (orgId set),
+ *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL for a global one. Throws the ZodError the route's body parse
+ *  would, which the route's onError answers 400. */
+export function scopedEntrypoint(orgId: string | null, entrypoint: string | null | undefined): void {
+  z.object({ entrypoint: (orgId === null ? templateEntrypointGlobal : templateCmd).nullish() }).parse({ entrypoint });
+}
+
 // A template's version string. PATCH held it to 64; from-image and from-spec
 // took any length (only the 8 MiB /v1 body cap bounded it). Longest on prod: 19.
 export const TEMPLATE_VERSION_MAX = 64;

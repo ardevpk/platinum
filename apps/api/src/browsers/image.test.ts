@@ -15,7 +15,7 @@ import {
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
-import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
+import { TEMPLATE_ENTRYPOINT_MAX_GLOBAL } from '../api/templateSpecSteps';
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
 
@@ -335,8 +335,11 @@ test('the template is captured held before Chromium, with the builder env, never
   // The headful template is not captured: its supervisor has no hold.
   expect(HEADFUL_TEMPLATE_BUILD).not.toHaveProperty('capture');
   expect(HEADFUL_SUPERVISOR).not.toContain('PT_BROWSER_CAPTURE');
-  // Both still fit the template entrypoint cap.
-  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
+  // Both still fit a global template's entrypoint cap (both templates are global).
+  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) {
+    expect(b.global).toBe(true);
+    expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+  }
 });
 
 test('a released guest takes its fingerprint from the create env, each value literal', () => {
