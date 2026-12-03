@@ -236,6 +236,7 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.',
       },
       archive: { anyOf: [ref('BrowserProfileArchive'), { type: 'null' }], description: 'A full profile\'s current version; null for a state profile or before the first save.' },
+      chromium_restarted: { type: 'boolean', description: 'Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.' },
       cookie_count: { type: 'integer' },
       origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
       state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
@@ -1890,9 +1891,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
-  'POST /v1/browsers/{id}/save-profile': {
-    '200': { allOf: [ref('BrowserProfile'), { type: 'object', properties: { chromium_restarted: { type: 'boolean', description: 'true after a full save: Chromium was closed and started again.' } } }] },
-  },
+  'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
   'GET /v1/browsers/profiles': {
     '200': {

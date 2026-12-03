@@ -605,6 +605,10 @@
             ],
             "description": "A full profile's current version; null for a state profile or before the first save."
           },
+          "chromium_restarted": {
+            "type": "boolean",
+            "description": "Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed."
+          },
           "cookie_count": {
             "type": "integer"
           },
@@ -11424,20 +11428,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/BrowserProfile"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "chromium_restarted": {
-                          "type": "boolean",
-                          "description": "true after a full save: Chromium was closed and started again."
-                        }
-                      }
-                    }
-                  ]
+                  "$ref": "#/components/schemas/BrowserProfile"
                 }
               }
             }

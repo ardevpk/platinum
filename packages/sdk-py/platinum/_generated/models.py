@@ -1496,6 +1496,7 @@ class BrowserProfile(BaseModel):
     name: str
     format: Format = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
     archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
+    chromium_restarted: bool | None = Field(None, description='Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.')
     cookie_count: int
     origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
     state_bytes: int = Field(..., description='Size of the stored state JSON.')

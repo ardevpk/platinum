@@ -1814,6 +1814,8 @@ export interface components {
             format: "state" | "full";
             /** @description A full profile's current version; null for a state profile or before the first save. */
             archive: components["schemas"]["BrowserProfileArchive"] | null;
+            /** @description Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed. */
+            chromium_restarted?: boolean;
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
             origins: string[];
@@ -7126,10 +7128,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["BrowserProfile"] & {
-                        /** @description true after a full save: Chromium was closed and started again. */
-                        chromium_restarted?: boolean;
-                    };
+                    "application/json": components["schemas"]["BrowserProfile"];
                 };
             };
             /** @description Unauthorized */
