@@ -30,6 +30,8 @@ import { K, cfgString, orgMaxRunners, orgVolumesEnabled, runnersOn, volumesAvail
 import { normalizePool } from '../hostPools';
 import { readTextCapped } from '../jsonBodyCap';
 import { scopedSandboxIds } from '../sandboxScope';
+import { servedHere } from '../crossRegionProxy';
+import { normalizeToPublicRegion } from '../regions';
 import { parseSandboxVolumes } from '../vol/mounts';
 import { expiresAtFor, expiresAtJson, stampExpiry, ttlRefusal, TTL_MAX_S } from '../sandboxTtl';
 import { DENY_OUT_MAX, readyRunnerTemplates, runnerNetwork } from './image';
@@ -267,6 +269,14 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
     if (dropped) reseed(c, body);
     return inner();
   }
+  // A create for a region another control plane serves is forwarded as sent
+  // (regionalCreate.ts): that region's create runs this wrapper on it, makes the
+  // copies there and stamps its own row.
+  const asked = typeof body.region === 'string' ? normalizeToPublicRegion(body.region) : null;
+  if (asked && !servedHere(asked)) {
+    if (dropped) reseed(c, body);
+    return inner();
+  }
   const ttlBad = ttlRefusal(body.ttl_seconds);
   if (ttlBad) return c.json({ error: ttlBad, code: 'invalid_ttl', max: TTL_MAX_S }, 400);
 
@@ -306,14 +316,17 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   } else {
     await bindCaches(auth.orgId, leaseIds, id).catch((e: any) => console.warn(`[runners] ${id}: binding cache copies failed: ${e?.message ?? e}`));
   }
-  for (let i = 0; i < STAMP_ATTEMPTS && !expiresAt; i++) {
-    try { expiresAt = await stampExpiry(auth.orgId, id, expiresAtFor(ttlSeconds, t0)); break; }
+  let stamped = false;
+  for (let i = 0; i < STAMP_ATTEMPTS; i++) {
+    try { expiresAt = await stampExpiry(auth.orgId, id, expiresAtFor(ttlSeconds, t0)); stamped = true; break; }
     catch (e: any) {
       console.warn(`[ttl] ${id}: stamping expires_at failed (attempt ${i + 1}): ${e?.message ?? e}`);
       if (i + 1 < STAMP_ATTEMPTS) await Bun.sleep(200 * (i + 1));
     }
   }
-  if (!expiresAt && !out.replayed) {
+  // No row here (a create another region answered, or one already deleted): its own answer stands.
+  if (stamped && !expiresAt && typeof out.expires_at === 'string') expiresAt = new Date(out.expires_at);
+  if (!stamped && !out.replayed) {
     // A sandbox that asked for a lifetime never outlives it: one whose stamp did not land is removed.
     await failClosed(auth, id);
     return c.json({ error: 'the sandbox was created but its lifetime could not be recorded, so it was deleted; retry', code: 'ttl_unavailable', sandbox_id: id }, 503);
