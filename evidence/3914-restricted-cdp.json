@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "restricted-cdp",
   "pr": 3914,
-  "commit": "6b26fa4995b31ba0ed03e0f0287251d3b0ad87af",
+  "commit": "280c59de6763fa8af64e130344c4fd4371791e6c",
   "claim": "A cdp_access restricted browser returns no credential to 13 of 13 CDP export attempts and serves no client until Chromium is proven to enforce its managed policy.",
   "metrics": [
     {
@@ -97,12 +97,12 @@
       "without_change": "one fix reverted at a time: resource-body checks 1 fail, navigation events 2, drop check 1; round 1: re-judging 2, destination checks 3, Fetch check 2, history check 2, download pin 1."
     },
     {
-      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts (6 tests: step order with the policy write, restored guest restarted and proven, policy still out of force fails, default, failure cleanup, previous template 503)",
+      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts (6 tests: step order with the policy write and the port exposed last, restored guest restarted and proven, policy still out of force fails, default, failure cleanup, previous template 503)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=<throwaway postgres:16, bun run db:migrate> bun 1.4.2 test src/browsers/restrictedCdp.int.test.ts at 6b26fa499: 6 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=<throwaway postgres:16, bun run db:migrate> bun 1.4.2 test src/browsers/restrictedCdp.int.test.ts at 280c59de6: 6 pass, 0 fail; src/api/browsers.int.test.ts 24 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the create's policy write and Chromium restart removed: 3 of 6 fail (step order, the restored guest, the policy still out of force)."
+      "without_change": "with the create's policy write and Chromium restart removed: 3 of 6 fail; with the CDP port exposed at the sandbox create again: 2 of 6 fail (the port must be exposed only after the proof)."
     },
     {
       "id": "apps/api/src/browsers/restrictedCdp.test.ts (5 tests: proxy reads the create's path and env, about:blank start, the managed policy written before Chromium, filter outside the capped entrypoint, the proof's argv)",
@@ -138,9 +138,9 @@
     },
     {
       "kind": "ci",
-      "commit": "6b26fa4995b31ba0ed03e0f0287251d3b0ad87af",
+      "commit": "280c59de6763fa8af64e130344c4fd4371791e6c",
       "result": "pass",
-      "detail": "Local run at this commit: apps/api tsc clean; browsers unit 82, restricted e2e 12, policy e2e 7 (mount namespace), guest e2e 1, restrictedCdp.int 6 pass; on the pinned image's CfT 155 a guest without the create's env ends proven after one restart (1.3 s), and the review chains return nothing.",
+      "detail": "Local run at this commit: apps/api tsc clean; browsers unit 82, restricted e2e 12, policy e2e 7 (mount namespace), guest e2e 1, restrictedCdp.int 6 and browsers.int 24 pass; on the pinned image's CfT 155 a guest without the create's env ends proven after one restart (1.3 s), and the review chains return nothing.",
       "source": "bun x tsc --noEmit -p .; bun 1.4.2 test as in tests[]; docker run of the pinned onkernel/chromium-headless digest with BROWSER_SUPERVISOR and the create's guest commands"
     }
   ],

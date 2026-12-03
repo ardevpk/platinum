@@ -434,7 +434,10 @@ async function initialize(
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,
-      expose: [{ port: BROWSER_PORT, public: false }],
+      // A restricted browser's CDP port is exposed only once its filter is in and proven (the
+      // mint at the end exposes it): a guest restored without the create's env serves full CDP
+      // until the filter is written, and no URL can reach it before then.
+      expose: restricted ? undefined : [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,
       wait: true,
@@ -475,7 +478,7 @@ async function initialize(
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
-        if (!exposed) {
+        if (!exposed && !restricted) {
           const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
