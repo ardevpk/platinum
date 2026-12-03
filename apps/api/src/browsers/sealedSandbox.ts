@@ -12,9 +12,16 @@
 // A browser is known as such by its sandbox's metadata.browser_id, which only the service writes
 // (api/sandboxes.ts serviceMetadataOf), so any other sandbox costs nothing here. Its seal is its row's
 // sealed_at, or (marked here the first time it is asked) the profile its sandbox started from
-// (metadata.browser_profile_id) having been sealed since: a profile sealed in another region marks
-// that region's browsers when their sandbox is next asked for. A seal is never undone, so a sealed
-// answer is kept for good in this process; an unsealed one is never kept.
+// (metadata.browser_profile_id) having been sealed since. That profile is read from this region's
+// copy of browser_profiles, so a profile sealed in another region reaches this region's browsers
+// after the replication lag (longer while the subscription stalls); this region's own seals mark at
+// once (profiles.ts markBrowsersOf). A seal is never undone, so a sealed answer is kept for good in
+// this process; an unsealed one is kept only on the narrow expose read, for UNSEALED_TTL_MS.
+//
+// A mark is not retroactive: what the sandbox API did in a browser's sandbox before it was marked
+// (a process started, a file written, an SSH key, an exposure) stays. Every call that reaches the
+// guest records the browser as touched (sandbox_touched_at), and a sealed profile never loads into a
+// touched browser. A browser created from a sealed profile is marked before its sandbox exists.
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -84,37 +91,60 @@ export function sealedExposeRefusal(body: { port?: unknown; public?: unknown; pr
 }
 
 const sealedSandboxes = new Set<string>();
+/** Browsers' sandboxes this process has seen touched (sandbox_touched_at set): never written again. */
+const touchedSandboxes = new Set<string>();
 /** Without the row's metadata (the narrow re-expose read, about 10 a second on prod), an unsealed
  *  answer is kept for this long, so a re-expose costs no read; a later seal is honoured after it. */
 const UNSEALED_TTL_MS = 5_000;
 const unsealedUntil = new Map<string, number>();
+const keep = <T>(set: Set<T>, v: T) => { if (set.size >= 100_000) set.clear(); set.add(v); };
 
-/** Whether this sandbox runs a browser that holds a sealed profile's state. `metadata`: the sandbox
- *  row's, already read by the caller (a sandbox that is no browser's then costs nothing); left out,
- *  one read here, and an unsealed answer is kept UNSEALED_TTL_MS. */
-export async function browserSandboxSealed(sandboxId: string, metadata?: unknown): Promise<boolean> {
+/**
+ * Whether this sandbox runs a browser that holds a sealed profile's state. `metadata`: the sandbox
+ * row's, already read by the caller (a sandbox that is no browser's then costs nothing); left out,
+ * one read here, and an unsealed answer is kept UNSEALED_TTL_MS.
+ *
+ * The browser is found by the id its sandbox was created with (metadata.browser_id, which the create
+ * writes, while the browser's row, marked or not, already exists), so its sandbox is covered from its
+ * first moment, before the create answers and the row records it; else by the sandbox the row records.
+ *
+ * `touch`: the caller is about to let a call reach the guest (sealedRouteFor, an expose of another
+ * port). An unsealed browser is recorded as touched (browsers.sandbox_touched_at) in the same statement
+ * that checks it is still unsealed, so a seal and a touch never both win: a sealed profile never loads
+ * into a browser something else already reached (profiles.ts).
+ */
+export async function browserSandboxSealed(sandboxId: string, metadata?: unknown, opts: { touch?: boolean } = {}): Promise<boolean> {
   if (sealedSandboxes.has(sandboxId)) return true;
   if (metadata !== undefined && !(metadata && typeof metadata === 'object' && typeof (metadata as Record<string, unknown>).browser_id === 'string')) return false;
-  if (metadata === undefined && (unsealedUntil.get(sandboxId) ?? 0) > Date.now()) return false;
+  if (metadata === undefined && !opts.touch && (unsealedUntil.get(sandboxId) ?? 0) > Date.now()) return false;
   const rows = await db.execute(sql`
     SELECT b.id, b.sealed_at IS NOT NULL AS marked, COALESCE(p.exportable, true) AS exportable
-      FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+      FROM sandboxes s
+      JOIN browsers b ON b.org_id = s.org_id AND (b.id = s.metadata ->> 'browser_id' OR b.sandbox_id = s.id)
       LEFT JOIN browser_profiles p ON p.id = s.metadata ->> 'browser_profile_id' AND p.org_id = b.org_id
-     WHERE b.sandbox_id = ${sandboxId}
+     WHERE s.id = ${sandboxId}
+     ORDER BY (b.id = s.metadata ->> 'browser_id') DESC NULLS LAST
      LIMIT 1`) as unknown as { id: string; marked: boolean; exportable: boolean }[];
   const r = rows[0];
-  if (!r || (!r.marked && r.exportable)) {
-    if (metadata === undefined) {
-      if (unsealedUntil.size >= 100_000) unsealedUntil.clear();
-      unsealedUntil.set(sandboxId, Date.now() + UNSEALED_TTL_MS);
-    }
-    return false;
+  if (r && (r.marked || !r.exportable)) {
+    // Its profile was sealed after it started: marked now, for good.
+    if (!r.marked) await db.execute(sql`UPDATE browsers SET sealed_at = COALESCE(sealed_at, now()) WHERE id = ${r.id}`);
+    keep(sealedSandboxes, sandboxId);
+    return true;
   }
-  // Its profile was sealed after it started: marked now, for good.
-  if (!r.marked) await db.execute(sql`UPDATE browsers SET sealed_at = COALESCE(sealed_at, now()) WHERE id = ${r.id}`);
-  if (sealedSandboxes.size >= 100_000) sealedSandboxes.clear();
-  sealedSandboxes.add(sandboxId);
-  return true;
+  if (r && opts.touch && !touchedSandboxes.has(sandboxId)) {
+    const touched = await db.execute(sql`
+      UPDATE browsers SET sandbox_touched_at = COALESCE(sandbox_touched_at, now()) WHERE id = ${r.id} AND sealed_at IS NULL
+      RETURNING id`) as unknown as { id: string }[];
+    // Sealed between the read and the touch: refused.
+    if (!touched.length) { keep(sealedSandboxes, sandboxId); return true; }
+    keep(touchedSandboxes, sandboxId);
+  }
+  if (metadata === undefined && !opts.touch) {
+    if (unsealedUntil.size >= 100_000) unsealedUntil.clear();
+    unsealedUntil.set(sandboxId, Date.now() + UNSEALED_TTL_MS);
+  }
+  return false;
 }
 
 /** A browser was just marked sealed: this process refuses its sandbox's routes at once. */

@@ -101,9 +101,9 @@ const SERVICE: [string, string, unknown?][] = [
   ['GET', '/metrics'],
 ];
 
-async function browserSandbox(n: number, sealed: boolean): Promise<string> {
+async function browserSandbox(n: number, sealed: boolean, profile = PROFILE): Promise<string> {
   const made = await internalRequest<any>(authOf('full'), 'POST', '/', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }, undefined,
-    { browser_id: BRW(n), browser_profile_id: PROFILE });
+    { browser_id: BRW(n), browser_profile_id: profile });
   expect(made.status).toBe(201);
   const id = made.body.id as string;
   await pg!`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, sealed_at)
@@ -206,6 +206,39 @@ dbTest('no template from a snapshot of a sealed browser\'s sandbox', async () =>
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ snapshot_id: sid, name: `sealed-${sid.slice(-8).toLowerCase()}` }),
   });
   expect(sealedAnswer({ status: res.status, body: await res.json() })).toBe(true);
+}, 60_000);
+
+dbTest('during the create (the browser row marked, not yet naming its sandbox), the sandbox is already refused', async () => {
+  const made = await internalRequest<any>(authOf('full'), 'POST', '/', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }, undefined,
+    { browser_id: BRW(4), browser_profile_id: PROFILE });
+  expect(made.status).toBe(201);
+  const id = made.body.id as string;
+  // As createBrowser leaves it while the sandbox create runs: marked, sandbox_id not yet recorded.
+  await pg!`INSERT INTO browsers (id, org_id, sealed_at) VALUES (${BRW(4)}, ${ORG}, now())`;
+  await pg!`UPDATE sandboxes SET state = 'running', internal_ip = '10.200.0.10' WHERE id = ${id}`;
+  for (const [method, path, b] of [['GET', `/files?path=${encodeURIComponent(COOKIES)}`], ['POST', '/snapshot', {}], ['POST', '/processes', { cmd: ['sleep', '600'] }], ['POST', '/exec', { cmd: ['true'] }]] as [string, string, unknown?][]) {
+    const r = await req('full', method, `/v1/sandboxes/${id}${path}`, b);
+    expect([`${method} ${path}`, r.status, r.body?.code]).toEqual([`${method} ${path}`, 403, 'profile_sealed']);
+  }
+  await pg!`UPDATE sandboxes SET state = 'stopped', internal_ip = NULL WHERE id = ${id}`;
+}, 60_000);
+
+dbTest('a call the gate lets reach an unsealed browser\'s guest records it as touched; the service\'s own calls do not', async () => {
+  // A profile no other test seals.
+  const own = `bpf_${ulid()}`;
+  await pg!`INSERT INTO browser_profiles (id, org_id, name) VALUES (${own}, ${ORG}, 'sealed-browser-touch')`;
+  const fresh = await browserSandbox(5, false, own);
+  const touchedAt = async () => (await pg!`SELECT sandbox_touched_at FROM browsers WHERE id = ${BRW(5)}`)[0].sandbox_touched_at;
+  for (const [method, path, b] of [['GET', ''], ['POST', '/expose', { port: 3000, public: false }], ['DELETE', '/expose/3000'], ['POST', '/pause', {}], ['GET', '/metrics']] as [string, string, unknown?][]) {
+    await req('full', method, `/v1/sandboxes/${fresh}${path}`, b);
+  }
+  expect(await touchedAt()).toBeNull();
+  await req('full', 'POST', `/v1/sandboxes/${fresh}/exec`, { cmd: ['true'] });
+  expect(await touchedAt()).not.toBeNull();
+  // An exposure of another port touches too (it would reach Chromium's own DevTools port).
+  const other = await browserSandbox(6, false, own);
+  await req('full', 'POST', `/v1/sandboxes/${other}/expose`, { port: 9222 });
+  expect((await pg!`SELECT sandbox_touched_at FROM browsers WHERE id = ${BRW(6)}`)[0].sandbox_touched_at).not.toBeNull();
 }, 60_000);
 
 dbTest('what the browsers service sends, and the reads, still pass on a sealed browser\'s sandbox; delete last', async () => {

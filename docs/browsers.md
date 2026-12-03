@@ -731,6 +731,8 @@ Reads show a sealed profile with `exportable: false`.
 
 Sealing stops downloads through the API, directly, through another profile, or through the browser's sandbox. A browser is marked when it starts from a sealed profile, when it saves into one, and when its profile is sealed while it runs. A marked browser never saves into an exportable profile, and its sandbox refuses every call that reads its disk. Code that drives such a browser can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
 
+A browser started from a sealed profile is marked before its sandbox exists. A mark that comes later does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed. A profile sealed in another region marks this region's browsers after replication, usually within seconds.
+
 ## Tag browsers and profiles
 
 Tag a browser or a profile with `metadata` to tie it to your own records. A platform that runs all its users under one organization can tag each row with the user's id. Then it lists one user's browsers and profiles with a filter.

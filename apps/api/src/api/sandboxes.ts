@@ -4217,7 +4217,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const what = sealedRouteFor(c.req.method, gatePathOf(c));
     if (!what) return next();
     const { sbx, id } = await loadSbxCached(c);
-    if (!sbx || !(await browserSandboxSealed(id, sbx.metadata))) return next();
+    if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next();
     const refusal = sealedRefusal(what);
     await discardUnreadBody(c.req.raw);
     await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
@@ -12556,7 +12556,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // and nothing else (Chromium's own DevTools port would hand out its cookies). After the org-scoped read.
     // The browser's own port, privately, is never asked about (the browsers service re-exposes it).
     const sealed = sealedExposeRefusal(body);
-    if (sealed && await browserSandboxSealed(id)) {
+    if (sealed && await browserSandboxSealed(id, undefined, { touch: true })) {
       await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: sealed.body.code, what: 'expose' } });
       return c.json(sealed.body, sealed.status);
     }
