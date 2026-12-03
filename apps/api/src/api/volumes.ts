@@ -1815,7 +1815,7 @@ async function sealedVolumeGate(c: any, next: () => Promise<void>) {
   const auth = c.get('auth') as AuthCtx;
   const [sbx] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes)
     .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
-  if (!sbx || !(await browserSandboxSealed(id, sbx.metadata))) return next(); // the route's own answer
+  if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next(); // the route's own answer
   const refusal = sealedRefusal(what);
   await audit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
   return c.json(refusal.body, refusal.status);
