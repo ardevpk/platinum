@@ -8,7 +8,9 @@ import {
   CHECKS, checkVerdict, parseBotd, parseBrowserscan, parseCfChallenge, parseCreepjs, parseDabi, parseFpdemo,
   parseIphey, parsePixelscan, parseSannysoft, parseTurnstile, score, type Attempt, type Capture,
 } from './checks.ts';
-import { scrub } from './api.ts';
+import { Api, readKey, scrub } from './api.ts';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { CONFIGS, HEADLINE, cell, markdown, selectConfigs, type ConfigResult } from './scorecard.ts';
 
 const fx = (name: string): Capture => JSON.parse(readFileSync(join(import.meta.dir, 'fixtures', `${name}.json`), 'utf8'));
@@ -201,6 +203,18 @@ describe('configs and report', () => {
     expect(md).toContain('| sannysoft | PASS (2nd) | ERR |');
     expect(md).toContain('| **Score** | **50** (1/2) | **n/a** |');
     expect(md).toContain('402 residential_proxy_requires_payment');
+  });
+  test('the key comes from a file or an env var, never empty; the API must be https', () => {
+    const f = join(mkdtempSync(join(tmpdir(), 'camo-')), 'k');
+    writeFileSync(f, '  k-file-value\n');
+    expect(readKey({ keyFile: f })).toBe('k-file-value');
+    process.env.CAMO_TEST_KEY = 'k-env-value';
+    expect(readKey({ keyEnv: 'CAMO_TEST_KEY' })).toBe('k-env-value');
+    process.env.CAMO_TEST_KEY = ' ';
+    expect(() => readKey({ keyEnv: 'CAMO_TEST_KEY' })).toThrow(/empty/);
+    expect(() => readKey({})).toThrow(/--key-file/);
+    expect(() => new Api('http://api-dev.platinum.dev', 'k')).toThrow(/https/);
+    expect(new Api('https://api-dev.platinum.dev/', 'k').base).toBe('https://api-dev.platinum.dev');
   });
   test('a cdp_url or proxy credential never survives into a message', () => {
     expect(scrub('connect wss://h.example/cdp?token=abc failed')).toBe('connect <ws-url> failed');
