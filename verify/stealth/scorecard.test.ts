@@ -11,7 +11,8 @@ import {
 import { Api, readKey, scrub } from './api.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { CONFIGS, HEADLINE, cell, configFor, markdown, selectConfigs, type ConfigResult } from './scorecard.ts';
+import { CONFIGS, HEADLINE, cell, configFor, markdown, selectConfigs, visit, type ConfigResult } from './scorecard.ts';
+import type { Driver } from './drivers.ts';
 
 const fx = (name: string): Capture => JSON.parse(readFileSync(join(import.meta.dir, 'fixtures', `${name}.json`), 'utf8'));
 
@@ -227,5 +228,51 @@ describe('configs and report', () => {
   test('a cdp_url or proxy credential never survives into a message', () => {
     expect(scrub('connect wss://h.example/cdp?token=abc failed')).toBe('connect <ws-url> failed');
     expect(scrub('proxy http://user:pw@host:1 down')).toBe('proxy http://<cred>@host:1 down');
+  });
+});
+
+describe('managed Turnstile: one click, then a token', () => {
+  const managed = CHECKS.find((c) => c.id === 'cf_turnstile_managed')!;
+  // A fake page: the token appears only after a click on the widget (what every browser sees).
+  const fake = (widget: boolean, autoToken = false) => {
+    let clicks = 0;
+    const d: Driver = {
+      notes: [],
+      async open() {
+        return {
+          nav: { status: 200 },
+          async capture() { return { text: 'Managed challenge', extra: [clicks || autoToken ? 512 : 0] }; },
+          async clickTurnstile() { if (widget) clicks++; return widget; },
+          async screenshot() {},
+          async close() {},
+        };
+      },
+      async disconnect() {},
+    };
+    return { d, clicks: () => clicks };
+  };
+  const quick = { ...managed, minMs: 5, clickAfterMs: 20, maxMs: 2_500 };
+  const base = join(mkdtempSync(join(tmpdir(), 'camo-v-')), 'v');
+  test('the v1 check clicks after 8 s and is the only one that clicks', () => {
+    expect(CHECKS.filter((c) => c.clickAfterMs !== undefined).map((c) => [c.id, c.clickAfterMs])).toEqual([['cf_turnstile_managed', 8_000]]);
+  });
+  test('no token until the click, a token after it: PASS, clicked once', async () => {
+    const f = fake(true);
+    const a = await visit(f.d, quick, base);
+    expect(a.verdict).toBe('PASS');
+    expect(a.clicked).toBe(true);
+    expect(f.clicks()).toBe(1);
+  });
+  test('a token before the click passes without clicking', async () => {
+    const f = fake(true, true);
+    const a = await visit(f.d, quick, base);
+    expect(a.verdict).toBe('PASS');
+    expect(f.clicks()).toBe(0);
+    expect(a.signals).toEqual(['passed before the click']);
+  });
+  test('no widget to click: FAIL, said so', async () => {
+    const a = await visit(fake(false).d, quick, base);
+    expect(a.verdict).toBe('FAIL');
+    expect(a.signals).toContain('no widget to click');
   });
 });

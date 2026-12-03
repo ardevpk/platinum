@@ -42,6 +42,12 @@ export interface Check {
   failIsFinal: boolean;
   /** Runs in the page (Playwright main world, or a raw CDP isolated world): DOM reads only. */
   extract?: () => unknown;
+  /**
+   * Click the Turnstile checkbox once if the check has not passed this long after the visit began.
+   * The managed widget waits for a click on every browser, a stock headful Chrome with no CDP
+   * included, so a no-click empty token is not a camouflage fail; failing after a click is.
+   */
+  clickAfterMs?: number;
   parse: (c: Capture) => Parsed;
 }
 
@@ -226,9 +232,10 @@ export function parseIphey(c: Capture): Parsed {
 }
 
 /**
- * Cloudflare Turnstile on peet.ws (non-interactive or managed widget), never clicked.
- * PASS: some `cf-turnstile-response` field holds a non-empty token. FAIL is not final: the token
- * may still arrive, so the runner polls to maxMs. Signals: the token lengths seen.
+ * Cloudflare Turnstile on peet.ws, never clicked (non-interactive widget) or clicked once on its
+ * checkbox (managed widget, `clickAfterMs`). PASS: some `cf-turnstile-response` field holds a
+ * non-empty token. FAIL is not final: the token may still arrive, so the runner polls to maxMs.
+ * Signals: the token lengths seen.
  */
 export function parseTurnstile(c: Capture): Parsed {
   const lens = Array.isArray(c.extra) ? (c.extra as number[]) : [];
@@ -238,9 +245,10 @@ export function parseTurnstile(c: Capture): Parsed {
 }
 
 /**
- * Cloudflare's challenge page in front of scrapingcourse.com. PASS: the page reads `You bypassed
- * the Cloudflare challenge` (the site's own English text, whatever the challenge's language).
- * A first-load 403 is the challenge itself, not a fail. FAIL is not final until maxMs.
+ * Cloudflare's challenge page in front of scrapingcourse.com. PASS: the FINAL page text reads `You
+ * bypassed the Cloudflare challenge` (the site's own English text, whatever the challenge's
+ * language). The first response is Cloudflare's challenge with status 403 for every browser,
+ * passes included, so the status is never read. FAIL is not final until maxMs.
  * Signals: the title the page is stuck on.
  */
 export function parseCfChallenge(c: Capture): Parsed {
@@ -261,13 +269,13 @@ export const CHECKS: Check[] = [
   { id: 'fpdemo', label: 'fingerprint.com demo', url: 'https://demo.fingerprint.com/playground', minMs: 15_000, maxMs: 35_000, failIsFinal: true, parse: parseFpdemo },
   { id: 'iphey', label: 'iphey', url: 'https://iphey.com/', minMs: 25_000, maxMs: 50_000, failIsFinal: true, parse: parseIphey },
   { id: 'cf_turnstile_ni', label: 'CF Turnstile non-interactive', url: 'https://peet.ws/turnstile-test/non-interactive.html', minMs: 3_000, maxMs: 25_000, failIsFinal: false, extract: turnstileTokenLens, parse: parseTurnstile },
-  { id: 'cf_turnstile_managed', label: 'CF Turnstile managed', url: 'https://peet.ws/turnstile-test/managed.html', minMs: 3_000, maxMs: 25_000, failIsFinal: false, extract: turnstileTokenLens, parse: parseTurnstile },
+  { id: 'cf_turnstile_managed', label: 'CF Turnstile managed (1 click)', url: 'https://peet.ws/turnstile-test/managed.html', minMs: 3_000, maxMs: 35_000, failIsFinal: false, clickAfterMs: 8_000, extract: turnstileTokenLens, parse: parseTurnstile },
   { id: 'cf_challenge', label: 'CF challenge (scrapingcourse)', url: 'https://www.scrapingcourse.com/cloudflare-challenge', minMs: 3_000, maxMs: 30_000, failIsFinal: false, parse: parseCfChallenge },
 ];
 
 // ---------- score ----------
 
-export interface Attempt { verdict: Verdict; signals: string[]; metrics?: Record<string, number>; noVerdict?: boolean; error?: string; ms: number; status?: number | null }
+export interface Attempt { verdict: Verdict; signals: string[]; metrics?: Record<string, number>; noVerdict?: boolean; error?: string; ms: number; status?: number | null; clicked?: boolean }
 export interface CheckResult { id: string; label: string; attempts: Attempt[]; verdict: Verdict }
 
 /** A check passes when any of its tries passed: a flaky first load (one CF 403) is not a fail. */

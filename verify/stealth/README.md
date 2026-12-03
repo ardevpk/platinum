@@ -94,8 +94,13 @@ verdict by the check's time limit is `FAIL (no verdict)`. A config that could no
 | `fpdemo` | demo.fingerprint.com/playground | Bot, VPN, Browser Tampering, Developer Tools and Virtual Machine all `Not detected`. Proxy Detection and the suspect score are reported only |
 | `iphey` | iphey.com | `Your Digital Identity Looks Trustworthy` |
 | `cf_turnstile_ni` | peet.ws Turnstile, non-interactive | A `cf-turnstile-response` token within 25 s, no click |
-| `cf_turnstile_managed` | peet.ws Turnstile, managed | The same, for the managed widget |
-| `cf_challenge` | scrapingcourse.com/cloudflare-challenge | `You bypassed the Cloudflare challenge` within 30 s |
+| `cf_turnstile_managed` | peet.ws Turnstile, managed | A token after **one** human-like click on the checkbox (8 s in), within 35 s. The managed widget waits for a click on every browser, a stock headful Chrome without CDP included, so an unclicked empty token is not a camouflage fail |
+| `cf_challenge` | scrapingcourse.com/cloudflare-challenge | The final page text reads `You bypassed the Cloudflare challenge` within 30 s. The first response is Cloudflare's 403 challenge for every browser, so its status is never read |
+
+**Reliability notes** are listed apart from the score. About 1 in 4 fresh Development browsers
+(2026-12-03) has an initial tab with an empty URL that hangs Playwright's `connectOverCDP`. When
+the connect times out, the runner opens `about:blank` over raw CDP, closes the url-`''` tabs,
+reconnects, and notes it.
 
 Signals are each detector's own words for what flagged (for example `hasInconsistentTimingResolution`,
 `Developer Tools: Yes`, `Timezone spoofed`). They are listed per config under the table.

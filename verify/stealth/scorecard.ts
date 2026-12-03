@@ -60,6 +60,8 @@ export interface ConfigResult {
   error?: string;
   /** Each create that failed before the one that worked (or before giving up). */
   createErrors?: string[];
+  /** Reliability notes that are not camouflage verdicts (the blank-tab connect workaround). */
+  notes?: string[];
   checks: CheckResult[];
   score: number | null;
   passed: number;
@@ -83,6 +85,7 @@ export async function visit(driver: Driver, check: Check, base: string): Promise
   try { v = await withTimeout(driver.open(check.url), 90_000, 'open'); }
   catch (e) { return { verdict: 'FAIL', signals: [`could not open: ${msg(e)}`], noVerdict: true, error: msg(e), ms: Date.now() - t0 }; }
   let cap: any = null; let parsed: ReturnType<Check['parse']> | null = null; let readErr: string | undefined;
+  let clicked: boolean | undefined;
   try {
     await sleep(check.minMs);
     for (;;) {
@@ -93,12 +96,16 @@ export async function visit(driver: Driver, check: Check, base: string): Promise
         if (parsed.verdict === 'PASS' || (parsed.verdict === 'FAIL' && check.failIsFinal)) break;
       } catch (e) { readErr = msg(e); }
       if (Date.now() - t0 >= check.maxMs) break;
-      await sleep(2000);
+      if (check.clickAfterMs !== undefined && clicked === undefined && Date.now() - t0 >= check.clickAfterMs) {
+        clicked = await withTimeout(v.clickTurnstile(), 20_000, 'click').catch(() => false);
+        continue;
+      }
+      await sleep(check.clickAfterMs !== undefined ? 1000 : 2000);
     }
     await v.screenshot(`${base}.png`);
   } finally {
     writeFileSync(`${base}.txt`, cap?.text ?? '');
-    writeFileSync(`${base}.json`, JSON.stringify({ check: check.id, url: check.url, nav: v.nav, title: cap?.title, finalUrl: cap?.finalUrl, extra: cap?.extra, parsed, readErr, ms: Date.now() - t0 }, null, 1));
+    writeFileSync(`${base}.json`, JSON.stringify({ check: check.id, url: check.url, nav: v.nav, title: cap?.title, finalUrl: cap?.finalUrl, extra: cap?.extra, parsed, readErr, clicked, ms: Date.now() - t0 }, null, 1));
     await withTimeout(v.close(), 15_000, 'close').catch(() => {});
   }
   const ms = Date.now() - t0;
@@ -106,7 +113,9 @@ export async function visit(driver: Driver, check: Check, base: string): Promise
     const why = readErr ?? v.nav.error ?? `no verdict in ${Math.round(check.maxMs / 1000)} s`;
     return { verdict: 'FAIL', signals: [`no verdict: ${why}`], noVerdict: true, ...(readErr || v.nav.error ? { error: readErr ?? v.nav.error } : {}), ms, status: v.nav.status };
   }
-  return { verdict: parsed.verdict, signals: parsed.signals, ...(parsed.metrics ? { metrics: parsed.metrics } : {}), ms, status: v.nav.status };
+  const signals = check.clickAfterMs === undefined ? parsed.signals
+    : [...parsed.signals, ...(clicked === false ? ['no widget to click'] : clicked ? [] : ['passed before the click'])];
+  return { verdict: parsed.verdict, signals, ...(parsed.metrics ? { metrics: parsed.metrics } : {}), ms, status: v.nav.status, ...(clicked !== undefined ? { clicked } : {}) };
 }
 
 // ---------- one config ----------
@@ -152,7 +161,8 @@ export async function runConfig(api: Api, cfg: Config, o: { runId: string; check
     }
     if (!row) throw new Error(res.createErrors!.join('; '));
     res.browser = { id: row.id, proxy: row.proxy ? { country: row.proxy.country ?? null, timezone: row.proxy.timezone ?? null } : null };
-    driver = await withTimeout(driverFor(cfg.client, row.cdp_url!), 120_000, 'connect');
+    driver = await withTimeout(driverFor(cfg.client, row.cdp_url!), 150_000, 'connect');
+    if (driver.notes.length) { res.notes = [...driver.notes]; log(`${cfg.id}: ${driver.notes.join('; ')}`); }
     for (const check of o.checks) {
       const attempts: Attempt[] = [];
       for (let t = 1; t <= o.tries; t++) {
@@ -206,6 +216,8 @@ export function markdown(run: { runId: string; api: string; at: string; results:
   out.push(`| page loads | ${rs.map((r) => String(r.pageLoads)).join(' | ')} |`, '');
   const errs = rs.filter((r) => r.error);
   if (errs.length) { out.push('Configs that could not run:', ''); for (const r of errs) out.push(`- \`${r.config.id}\`: ${esc(r.error!)}`); out.push(''); }
+  const noted = rs.filter((r) => r.notes?.length);
+  if (noted.length) { out.push('Reliability notes (not camouflage fails):', ''); for (const r of noted) out.push(`- \`${r.config.id}\`: ${esc(r.notes!.join('; '))}`); out.push(''); }
   const retried = rs.filter((r) => !r.error && r.createErrors?.length);
   if (retried.length) { out.push('Creates that failed once, then worked:', ''); for (const r of retried) out.push(`- \`${r.config.id}\`: ${esc(r.createErrors!.join('; '))}`); out.push(''); }
   for (const r of rs.filter((x) => !x.error)) {
@@ -300,7 +312,7 @@ async function main() {
     run_id: runId, api: api.base, at, tries, headline: HEADLINE, existing_browser: existing?.id ?? null,
     headline_score: results.find((r) => r.config.id === HEADLINE)?.score ?? null,
     checks: checks.map((c) => ({ id: c.id, label: c.label, url: c.url })),
-    configs: results.map((r) => ({ ...r.config, browser_id: r.browser?.id, proxy: r.browser?.proxy ?? null, error: r.error, create_errors: r.createErrors ?? [], score: r.score, passed: r.passed, page_loads: r.pageLoads, ms: r.ms, checks: r.checks })),
+    configs: results.map((r) => ({ ...r.config, browser_id: r.browser?.id, proxy: r.browser?.proxy ?? null, error: r.error, create_errors: r.createErrors ?? [], notes: r.notes ?? [], score: r.score, passed: r.passed, page_loads: r.pageLoads, ms: r.ms, checks: r.checks })),
     cleanup_ok: cleanOk,
   };
   writeFileSync(join(out, 'score.json'), JSON.stringify(json, null, 1));
