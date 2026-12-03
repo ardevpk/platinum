@@ -86,10 +86,15 @@ Job variables (in `.gitlab-ci.yml`):
 build:
   variables:
     PLATINUM_RUNNER_SIZE: 8vcpu
-    PLATINUM_RUNNER_CACHES: "web-node:/root/.npm:20,web-docker:/var/lib/docker:50"
+    PLATINUM_RUNNER_CACHES: "web-node:/ci-cache/npm:20"
+    npm_config_cache: /ci-cache/npm
   script:
     - npm ci && npm run build
 ```
+
+A cache path cannot be under `/bin` `/boot` `/dev` `/etc` `/lib` `/lib64` `/proc`
+`/root` `/run` `/sbin` `/sys` `/usr` or `/var` (the API mounts no volume there):
+mount it elsewhere and point the tool at it, as `npm_config_cache` does above.
 
 The TTL is a hard lifetime: the VM is deleted at it even if cleanup never ran
 (a crashed runner host), so nothing is left running or billed.

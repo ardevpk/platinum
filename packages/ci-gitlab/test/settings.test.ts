@@ -28,12 +28,12 @@ describe('settings', () => {
     const s = loadSettings({
       ...base, PLATINUM_MAX_SIZE: '8vcpu',
       CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '8', CUSTOM_ENV_PLATINUM_RUNNER_IMAGE: 'ubuntu-2204',
-      CUSTOM_ENV_PLATINUM_RUNNER_CACHES: '{project}-npm:/root/.npm:20, docker:/var/lib/docker',
+      CUSTOM_ENV_PLATINUM_RUNNER_CACHES: '{project}-npm:/ci-cache/npm:20, docker:/opt/docker-cache',
       CUSTOM_ENV_PLATINUM_RUNNER_TTL: '2h',
     });
     expect(s.size).toBe('8vcpu');
     expect(s.image).toBe('ubuntu-2204');
-    expect(s.caches).toEqual([{ tag: 'grp-app-npm', path: '/root/.npm', size_gb: 20 }, { tag: 'docker', path: '/var/lib/docker' }]);
+    expect(s.caches).toEqual([{ tag: 'grp-app-npm', path: '/ci-cache/npm', size_gb: 20 }, { tag: 'docker', path: '/opt/docker-cache' }]);
     expect(s.ttlSeconds).toBe(7200);
     expect(() => loadSettings({ ...base, PLATINUM_MAX_SIZE: '4vcpu', CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '16vcpu' })).toThrow(/ceiling/);
   });
@@ -78,6 +78,10 @@ describe('settings', () => {
     expect(() => parseCaches('a:/x/../etc', 'x', 'p')).toThrow(/absolute/);
     expect(() => parseCaches('a:/x,a:/y', 'x', 'p')).toThrow(/twice/);
     expect(() => parseCaches('a:/x:0', 'x', 'p')).toThrow(/range/);
+    // The API mounts no volume under the system dirs (vol/paths.ts): refused here first.
+    expect(() => parseCaches('a:/root/.npm', 'x', 'p')).toThrow(/under \/root/);
+    expect(() => parseCaches('a:/var/lib/docker', 'x', 'p')).toThrow(/under \/var/);
+    expect(parseCaches('a:/variable/x', 'x', 'p')).toEqual([{ tag: 'a', path: '/variable/x' }]);
     expect(() => loadSettings({ ...base, PLATINUM_CACHE_PROMOTE: 'sometimes' })).toThrow(ConfigError);
     expect(() => loadSettings({ ...base, CUSTOM_ENV_CI_JOB_ID: '' })).toThrow(/CI_JOB_ID/);
   });

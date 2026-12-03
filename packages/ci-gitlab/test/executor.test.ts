@@ -74,19 +74,19 @@ describe('lifecycle', () => {
 
   test('a passing job: create with the runner shorthand, run each stage, promote caches on finish', async () => {
     setup();
-    const e = env({ CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '4vcpu', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: '{project}-deps:/root/.cache:10', CUSTOM_ENV_CI_JOB_TIMEOUT: '600' });
+    const e = env({ CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '4vcpu', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: '{project}-deps:/ci-cache/deps:10', CUSTOM_ENV_CI_JOB_TIMEOUT: '600' });
     expect(await prepareStage(ctx(e))).toBe(0);
 
     const create = api.callsTo('POST', /^\/v1\/sandboxes$/);
     expect(create).toHaveLength(1);
     expect(create[0]!.body).toEqual({
       name: 'gitlab-job-42',
-      runner: { size: '4vcpu', image: 'ubuntu-2404', ttl_seconds: 1500, caches: [{ tag: 'group-app-deps', path: '/root/.cache', size_gb: 10 }] },
+      runner: { size: '4vcpu', image: 'ubuntu-2404', ttl_seconds: 1500, caches: [{ tag: 'group-app-deps', path: '/ci-cache/deps', size_gb: 10 }] },
     });
     expect(create[0]!.headers['idempotency-key']).toStartWith(`gitlab-${jobKey}-`);
     expect(create[0]!.headers.authorization).toBe('Bearer pt_test_key');
     expect(existsSync(join(api.vmRoot, 'builds'))).toBe(true);   // the prepare script ran
-    expect(err).toContain('cache group-app-deps mounted at /root/.cache');
+    expect(err).toContain('cache group-app-deps mounted at /ci-cache/deps');
 
     const st = readState(join(dir, 'state'), jobKey)!;
     expect(st.sandbox_id).toBe('sbx_1');

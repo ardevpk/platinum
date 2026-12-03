@@ -19,6 +19,9 @@ export type RunnerSize = (typeof SIZES)[number];
 export const IMAGES = ['ubuntu-2404', 'ubuntu-2204'] as const;
 export type RunnerImage = (typeof IMAGES)[number];
 
+/** Guest directories no volume (so no cache) may be mounted in: the API's vol/paths.ts BLOCKED_GUEST_PREFIXES. */
+const PROTECTED_GUEST_DIRS = ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/root', '/run', '/sbin', '/sys', '/usr', '/var'];
+
 export type CacheSpec = { tag: string; path: string; size_gb?: number };
 export type PromotePolicy = 'always' | 'protected' | 'never';
 
@@ -116,6 +119,11 @@ export function parseCaches(v: string, what: string, projectSlug: string): Cache
     if (!CACHE_TAG_RE.test(tag)) throw new ConfigError(`${what}: cache tag '${tag}' must be 1-128 of [A-Za-z0-9._-]`);
     if (!path.startsWith('/') || path.split('/').includes('..') || path === '/') {
       throw new ConfigError(`${what}: cache path '${path}' must be an absolute path below /`);
+    }
+    const blocked = PROTECTED_GUEST_DIRS.find((d) => path === d || path.startsWith(d + '/'));
+    if (blocked) {
+      throw new ConfigError(`${what}: cache path '${path}' is under ${blocked}, where the API mounts no volume; ` +
+        `use a path such as /ci-cache/npm and point the tool at it (npm_config_cache, GOMODCACHE, ...)`);
     }
     if (size_gb !== undefined && (size_gb < 1 || size_gb > 1000)) {
       throw new ConfigError(`${what}: cache size ${size_gb} GB is out of range (1-1000)`);
