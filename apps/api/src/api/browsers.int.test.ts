@@ -246,7 +246,7 @@ dbTest('a browser restored from the template image is handed out without waiting
   bootState = 'running';
   try {
     // Restored: once its proxy listens, which holds a client until Chromium answers, the create
-    // does not wait on the probe. The probe still runs, unawaited.
+    // answers, and no CDP probe runs in the guest beside the Chromium that is starting.
     via = 'restore'; cdpUp = false; probes = 0; listens = 0;
     const warm = await call(orgA, 'POST', '/v1/browsers', { name: 'warm' });
     expect(warm.status).toBe(201);
@@ -254,7 +254,7 @@ dbTest('a browser restored from the template image is handed out without waiting
     expect(warm.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
     expect(listens).toBe(1);
     await Bun.sleep(50);
-    expect(probes).toBe(1);
+    expect(probes).toBe(0);
     // Restored, but its proxy does not listen: the create waits for Chromium as a cold one does.
     via = 'restore'; cdpUp = true; probes = 0; listens = 0; listening = false;
     const slow = await call(orgA, 'POST', '/v1/browsers', { name: 'slow' });

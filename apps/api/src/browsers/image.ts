@@ -173,6 +173,12 @@ const LOG_CAP_BYTES = 16 * 1024 * 1024;
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
 /** The proxy, by its command line and the browser user only: no other process can be named. */
 const KILL_PROXY = `pkill -9 -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'`;
+/** Every Chromium process, by its name, before the supervisor starts one. Each name is read with the
+ *  shell's own `read`, not `$(cat ...)`: that forked a `cat` per process, about 90 in a restored
+ *  guest, and the restored browser's Chromium started 320 ms (p50, Dev 2026-12-03) after its CDP
+ *  proxy for nothing but that scan. A process that exits mid-scan leaves no name and is skipped. */
+export const KILL_CHROMIUM = 'for d in /proc/[0-9]*; do pc=; { read -r pc <"$d/comm"; } 2>/dev/null; '
+  + 'case "$pc" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done';
 
 /**
  * The watch beside one Chromium (argv: its pid; or `logs`, the app log's cap), run as root by bash: a long-lived process the
@@ -455,9 +461,7 @@ ${capture ? CAPTURE_HOLD : ''}${WRITE_RESTRICTED_POLICY}${display ? HEADFUL_DISP
   sleep 0.5
 done) &
 while :; do
-  for d in /proc/[0-9]*; do
-    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
-  done
+  ${KILL_CHROMIUM}
   rm -f ${PROFILE_DIR}/Singleton*
   if [ -f $L/upstream.json ] && ! kill -0 "$fw" 2>/dev/null; then
     (while :; do

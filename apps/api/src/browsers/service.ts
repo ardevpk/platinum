@@ -488,15 +488,16 @@ async function initialize(
     // load) is handed out once its sandbox runs and its CDP proxy listens: its Chromium starts as
     // the restore ends, and the proxy holds a client's upgrade until Chromium answers and the
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
-    // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
-    // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
-    // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
+    // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). No CDP probe runs
+    // beside it: its answer was never read, and a second node in the guest, holding an upgrade on
+    // the proxy, took CPU from the Chromium that is starting (its first answer 48-73 ms later, p50,
+    // Dev guests with a warm page cache, 2026-12-03). Anything else, or a restored guest whose proxy
+    // does not listen in time, waits for Chromium as before. A restricted browser waits too: its
+    // filter goes in first.
     const sid = sandboxId;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
       && !input.prepare && !proxy && !restricted && await proxyListening(sid);
-    if (restored) {
-      void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
-    } else {
+    if (!restored) {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
           const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import {
   BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
-  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
+  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, KILL_CHROMIUM,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
@@ -337,6 +337,33 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(HEADFUL_SUPERVISOR).not.toContain('PT_BROWSER_CAPTURE');
   // Both still fit the template entrypoint cap.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
+});
+
+test('the supervisor clears old Chromium processes by name without a fork per process', () => {
+  // Both supervisors run the scan before every Chromium start, the first one included, and no
+  // longer fork a `cat` for each /proc entry (about 90 in a restored guest: 320 ms on Dev).
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const loop = sup.slice(sup.indexOf('\nwhile :; do\n') + 1);
+    expect(loop).toStartWith(`while :; do\n  ${KILL_CHROMIUM}\n`);
+    expect(loop).not.toContain('$(cat "$d/comm"');
+  }
+  expect(KILL_CHROMIUM).not.toContain('$(');
+  // On a fake /proc, in every shell at hand: Chromium's processes are killed, nothing else is, and
+  // an entry whose name cannot be read (the process exited) is skipped quietly, never killed under
+  // the name read before it.
+  const d = mkdtempSync(join(tmpdir(), 'browser-kill-'));
+  const procs: Record<string, string | null> = { 101: 'chromium', 102: null, 103: 'node', 104: 'chrome_crashpad', 105: 'chromium-browse', 106: 'xchromium' };
+  for (const [pid, name] of Object.entries(procs)) {
+    Bun.spawnSync(['mkdir', '-p', join(d, pid)]);
+    if (name !== null) writeFileSync(join(d, pid, 'comm'), `${name}\n`);
+  }
+  const script = KILL_CHROMIUM.replace('/proc/[0-9]*', `${d}/[0-9]*`).replace('"${d#/proc/}"', `"\${d#${d}/}"`).replace('kill -9', 'echo');
+  for (const sh of ['sh', 'bash', 'dash'].filter((x) => Bun.which(x))) {
+    const r = Bun.spawnSync([sh, '-c', script]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.toString().trim().split('\n')).toEqual(['101', '104', '105']);
+    expect(r.stderr.toString()).toBe('');
+  }
 });
 
 test('a released guest takes its fingerprint from the create env, each value literal', () => {
