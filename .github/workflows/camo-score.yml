@@ -15,15 +15,14 @@ name: Browser camouflage scorecard (Development)
 # residential proxy. No existing secret fits: Development's PT_SMOKE_TOKEN is read-only
 # (sandboxes:read; rpo-drill run 41897671320 got 403 insufficient_scope on a write), and
 # PT_ADMIN_TOKEN is the control plane's super-admin bypass, far too broad for a job that drives
-# third-party sites. Operator step: add PT_CAMO_SCORE_TOKEN (such a key) to the Development
-# environment, then add the nightly schedule below:
-#
-#   schedule:
-#     - cron: '15 5 * * *'
+# third-party sites. PT_CAMO_SCORE_TOKEN (such a key, Dev org, expires 2027-03-03) is set in the
+# Development environment, so the nightly schedule below is on.
 #
 # Residential bandwidth is billed: the headline config is about 11-22 page loads a run.
 
 on:
+  schedule:
+    - cron: '15 5 * * *'
   workflow_dispatch:
     inputs:
       configs:
