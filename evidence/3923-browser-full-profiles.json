@@ -188,7 +188,7 @@
     "apps/api/src/browsers/profileArchiveGuest.ts",
     "apps/api/src/browsers/profileArchiveStore.ts",
     "apps/api/src/browsers/profiles.ts",
-    "apps/api/drizzle/migrations/0221_browser_full_profiles.sql",
+    "apps/api/drizzle/migrations/0220_browser_full_profiles.sql",
     "apps/api/src/api/browsers.fullprofiles.int.test.ts",
     "apps/api/src/browsers/guest/fullProfile.e2e.test.ts",
     "verify/giga/checks_browsers_full_profile.py",

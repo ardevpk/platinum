@@ -270,6 +270,7 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 | `saveProfile(id, profileId, { format: 'full', serviceWorkerCache? })` / `profiles.create(name, { format: 'full' })` | A [full profile](../browsers.md#full-profiles): the whole Chromium profile directory, saved as versions. A full save restarts the browser's Chromium |
 | `profiles.uploadArchive(id, bytes)` / `profiles.downloadArchive(id)` / `profiles.versions(id)` / `profiles.rollback(id, version)` | A full profile's tar.zst in and out, its kept versions, and rollback |
 | `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |
+| `signingKeys.create({ name?, signature_agent?, private_key? })` / `signingKeys.list()` / `signingKeys.get(id)` / `signingKeys.rotate(id, { overlap_seconds? })` / `signingKeys.delete(id)` | Manage your organization's [Web Bot Auth keys](../browsers.md#web-bot-auth); `create({ web_bot_auth: { key_id } })` signs with one |
 
 ## Templates
 
