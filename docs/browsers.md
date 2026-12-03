@@ -555,6 +555,7 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
+| `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |

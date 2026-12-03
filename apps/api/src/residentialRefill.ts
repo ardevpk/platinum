@@ -12,9 +12,17 @@
 // it cannot: the pool is empty (auto top-up off, or its payment failing), or the
 // account already bought residential.monthly_cap_gb this UTC month.
 //
-// Moving traffic spends nothing; IPRoyal's auto top-up is what buys. The cap is
-// read from IPRoyal's own order list, so it covers every environment and region
-// that shares the account, with no state here.
+// Moving traffic spends nothing; IPRoyal's auto top-up is what buys. This cap
+// is read from IPRoyal's own order list, so it covers every environment and
+// region that shares the account, with no state here. It is the IPRoyal half of
+// residential.monthly_cap_gb; the other half is this deployment's metered
+// residential bytes, every provider together (residentialBudget.ts).
+//
+// A capped refill or an empty pool leaves the sub-user to drain, and an empty
+// sub-user answers 407. That is a refusal, not an outage: residentialHealth.ts
+// reads the sub-user's balance on a 407 (iproyalSubUserGb) and marks IPRoyal
+// exhausted, which refuses its sessions instead of moving them to the next
+// provider (unless residential.failover_past_cap).
 //
 // https://docs.iproyal.com/proxies/residential/api (amounts in GB):
 // GET /me, GET /residential-subusers?search=, POST /residential-subusers/:hash/give-traffic,
@@ -59,6 +67,20 @@ async function boughtThisMonth(now: Date): Promise<number> {
 }
 
 const gb3 = (n: number) => Math.floor(n * 1000) / 1000;
+
+/** A sub-user at or below this many GB is empty: what its 407 means. */
+export const IPROYAL_EMPTY_GB = 0.001;
+
+/** GB left in this deployment's sub-user (IPROYAL_PROXY_USERNAME). Throws when the
+ *  API token or the username is not set, or the API fails: the caller cannot tell. */
+export async function iproyalSubUserGb(): Promise<number> {
+  const username = process.env.IPROYAL_PROXY_USERNAME;
+  if (!process.env.IPROYAL_API_TOKEN || !username) throw new Error('IPRoyal API not configured');
+  const subs = await iproyal<{ data: SubUser[] }>('GET', `/residential-subusers?search=${encodeURIComponent(username)}&per_page=50`);
+  const sub = subs.data.find((u) => u.username === username);
+  if (!sub) throw new Error(`IPRoyal has no sub-user named ${username}`);
+  return Number(sub.traffic_available);
+}
 
 type RefillResult =
   | { outcome: 'off' | 'full' }
@@ -110,9 +132,9 @@ function report(r: RefillResult, keepGb: number, capGb: number): void {
   if (r.outcome !== 'capped' && r.outcome !== 'pool_empty') { paged = null; return; }
   const msg = r.outcome === 'capped'
     ? `residential proxy: the IPRoyal account bought ${r.boughtGb} GB this month, at residential.monthly_cap_gb (${capGb}); `
-      + 'no more traffic moves into the sub-user, and residential connections fail once it is empty'
+      + 'no more traffic moves into the sub-user, and its sessions are refused once it is empty (no failover to another provider)'
     : `residential proxy: the IPRoyal pool is empty and the sub-user holds ${r.subUserGb} of ${keepGb} GB; `
-      + 'check the IPRoyal auto top-up and its payment method';
+      + 'check the IPRoyal auto top-up and its payment method. Its sessions are refused once the sub-user is empty';
   page(r.outcome, msg);
 }
 

@@ -14,7 +14,10 @@ from core import Fail, check
 KNOWN_PROVIDERS = {"iproyal", "brightdata", "massive"}
 # What a caller tries to set: no provider's name, so a provider the control plane records is never read as it.
 PICK = "giga-caller-pick"
-REFUSED = {(400, "residential_proxy_unavailable"), (402, "residential_proxy_requires_payment")}
+# The documented refusals (apps/api/src/residentialProxy.ts): no provider, an org that has not paid, and the
+# deployment at its residential spend ceiling (residential.monthly_cap_gb, residentialBudget.ts).
+REFUSED = {(400, "residential_proxy_unavailable"), (402, "residential_proxy_requires_payment"),
+           (503, "residential_proxy_budget_exhausted")}
 # The proxied echo, and one in the sandbox's bypass list that answers from the host's own address.
 PROXIED, DIRECT = "https://api.ipify.org", "https://checkip.amazonaws.com"
 _FETCH = ("(command -v curl >/dev/null && curl -s -m 20 {u}) || "

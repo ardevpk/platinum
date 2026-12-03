@@ -25,7 +25,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
@@ -742,13 +742,13 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // service sets it through serviceMetadataOf below. browser_profile_id is the
 // saved profile that browser started from, and picks its residential session
 // (residentialGrants.ts browserProfileOf): a caller's would put a sandbox on
-// another profile's exit IP. residentialProvider is the residential provider a
-// sandbox's grants come from, which keeps it there while that provider is
-// healthy: a caller's would pick the provider the operator chooses.
+// another profile's exit IP. residentialProvider (and residentialProviderMovedAt)
+// is the residential provider a sandbox's grants come from, which keeps it
+// there: a caller's would pick the provider the operator chooses.
 // browser_isp_claim is the static ISP IP claim a browser's sandbox leaves through
 // (ispPool.ts ispGrantUrls): a caller's would put a sandbox on another browser's IP.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, browser_isp_claim: _bic, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, browser_isp_claim: _bic, ...rest } = m;
   return rest;
 }
 
@@ -2222,11 +2222,11 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * is that browser's saved profile, which keys its residential session
  * (residentialGrants.ts browserProfileOf); a copy is no browser and gets its
  * own. `probationProbe` marks a host-probation probe, which probation.ts
- * evaluates and removes. `residentialProvider` is the provider the source's
- * residential grants come from (residentialGrants.ts); a copy has its own
- * session and gets its provider on its own first grant. `browser_isp_claim` is
- * the static ISP IP a browser's sandbox leaves through (ispPool.ts); a copy is
- * no browser and holds no IP.
+ * evaluates and removes. `residentialProvider` (and `residentialProviderMovedAt`)
+ * is the provider the source's residential grants come from (residentialGrants.ts);
+ * a copy has its own session and gets its provider on its own first grant.
+ * `browser_isp_claim` is the static ISP IP a browser's sandbox leaves through
+ * (ispPool.ts); a copy is no browser and holds no IP.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2246,7 +2246,7 @@ const UNCARRIED_METADATA = new Set([
   'restart', 'heals', 'healExhaustedAt',
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
-  'residentialProvider', 'browser_isp_claim',
+  'residentialProvider', 'residentialProviderMovedAt', 'browser_isp_claim',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -4511,6 +4511,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (netPolicy?.residential && !(await residentialProxyPaidFor(auth.orgId))) {
       const e = new ResidentialProxyRequiresPayment();
       return c.json({ error: e.message, code: e.code }, 402);
+    }
+    // The deployment's residential spend ceiling (residentialBudget.ts): at it,
+    // every grant is refused, so a new residential sandbox would only fail its
+    // web connections. Same place as the payment rule, for the same reasons.
+    // Not a browser's sandbox on a static ISP IP: that rides the residential
+    // channel, but is paid per IP and metered apart (ispPool.ts).
+    if (netPolicy?.residential && !serviceMeta?.browser_isp_claim) {
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
 
     // ── org secrets, attached in the same request that creates the box ───────
@@ -12494,6 +12503,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const e = new ResidentialProxyRequiresPayment();
         return c.json({ error: e.message, code: e.code }, 402);
       }
+      const ispSandbox = !!(sbx?.metadata as Record<string, unknown> | null | undefined)?.browser_isp_claim;
+      const e = ispSandbox ? null : await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
     const res = await applyNetworkPolicy(c, id, policy);
     if (!res.ok) return res.response;

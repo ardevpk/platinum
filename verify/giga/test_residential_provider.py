@@ -80,7 +80,8 @@ class ResidentialProviderRecorded(unittest.TestCase):
             c.residential_provider_recorded(Target(same_ip=True))
 
     def test_a_documented_refusal_still_checks_the_caller_value_on_a_plain_sandbox(self):
-        for refusal in [(400, {"code": "residential_proxy_unavailable"}, 1), (402, {"code": "residential_proxy_requires_payment"}, 1)]:
+        for refusal in [(400, {"code": "residential_proxy_unavailable"}, 1), (402, {"code": "residential_proxy_requires_payment"}, 1),
+                        (503, {"code": "residential_proxy_budget_exhausted"}, 1)]:
             t = Target(residential=False, refusal=refusal)
             c.residential_provider_recorded(t)
             self.assertEqual(len(t.bodies), 2)

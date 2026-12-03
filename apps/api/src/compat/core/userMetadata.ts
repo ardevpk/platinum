@@ -39,6 +39,7 @@ const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'clonedFrom',
   'residentialProvider', // the residential provider a grant came from (residentialGrants.ts)
   'browser_isp_claim',   // the static ISP IP claim a browser's sandbox leaves through (ispPool.ts)
+  'residentialProviderMovedAt',
 ]);
 
 /** The caller's metadata as Dict[str, str]: platform keys dropped, any

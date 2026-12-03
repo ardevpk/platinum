@@ -11,9 +11,9 @@ import net from 'node:net';
 import {
   chooseResidentialProvider, configuredResidentialProviders, PROVIDERS, RESIDENTIAL_PROVIDER_NAMES,
   ResidentialProxyUnavailable, residentialProviderOrder, residentialProviderUrl, residentialProxyConfigured,
-  residentialProxyUrl, residentialSessionId, residentialSessionKey,
+  residentialProxyUrl, residentialSessionId, residentialSessionKey, RESIDENTIAL_MOVE_HOLD_MS,
 } from './residentialProxy';
-import { COOLDOWN_MS, probeResidentialProviders, probeResidentialProxy, ResidentialHealth, type ProbeResult } from './residentialHealth';
+import { COOLDOWN_MS, MOVE_AFTER_MS, probeResidentialProviders, probeResidentialProxy, ResidentialHealth, type ProbeResult } from './residentialHealth';
 import { residentialGrantFor, residentialProviderOf } from './residentialGrants';
 import { callerMetadata } from './compat/core/userMetadata';
 
@@ -172,82 +172,160 @@ describe('the provider list', () => {
   });
 });
 
-describe('which provider a sandbox gets', () => {
+describe('which provider a session gets', () => {
   const order = ['brightdata', 'iproyal', 'massive'];
   const all = () => true;
   const without = (...down: string[]) => (n: string) => !down.includes(n);
+  const pick = (c: Parameters<typeof chooseResidentialProvider>[0]) => {
+    const d = chooseResidentialProvider(c);
+    return d === null ? null : 'refused' in d ? `refused:${d.provider}` : d.provider;
+  };
 
-  test('the first healthy provider in order', () => {
-    expect(chooseResidentialProvider({ order, healthy: all })).toBe('brightdata');
-    expect(chooseResidentialProvider({ order, healthy: without('brightdata') })).toBe('iproyal');
-    expect(chooseResidentialProvider({ order, healthy: without('brightdata', 'iproyal') })).toBe('massive');
-    expect(chooseResidentialProvider({ order: [], healthy: all })).toBeNull();
+  test('a first grant: the first healthy provider in order', () => {
+    expect(pick({ order, healthy: all })).toBe('brightdata');
+    expect(pick({ order, healthy: without('brightdata') })).toBe('iproyal');
+    expect(pick({ order, healthy: without('brightdata', 'iproyal') })).toBe('massive');
+    expect(pick({ order: [], healthy: all })).toBeNull();
   });
 
-  test('a sandbox keeps the provider it has while that provider is healthy', () => {
-    expect(chooseResidentialProvider({ order, current: 'iproyal', healthy: all })).toBe('iproyal');
-    expect(chooseResidentialProvider({ order, current: 'massive', healthy: without('brightdata') })).toBe('massive');
-    // Unhealthy: it moves to the first healthy one.
-    expect(chooseResidentialProvider({ order, current: 'iproyal', healthy: without('iproyal') })).toBe('brightdata');
-    // Its provider no longer listed or configured: the order decides.
-    expect(chooseResidentialProvider({ order: ['brightdata'], current: 'iproyal', healthy: all })).toBe('brightdata');
+  test('a session keeps the provider it has unless that provider is DOWN, not merely in a cooldown', () => {
+    expect(pick({ order, current: 'iproyal', healthy: all })).toBe('iproyal');
+    expect(pick({ order, current: 'massive', healthy: without('brightdata') })).toBe('massive');
+    // In a cooldown but not down (one bad pass, or another node's view): it stays.
+    expect(pick({ order, current: 'iproyal', healthy: without('iproyal'), down: () => false })).toBe('iproyal');
+    // Down: it moves to the first healthy one, and says it moved.
+    expect(chooseResidentialProvider({ order, current: 'iproyal', healthy: without('iproyal'), down: (n) => n === 'iproyal' }))
+      .toEqual({ provider: 'brightdata', moved: true });
+    // Down with nowhere healthy to go: it stays (health never refuses).
+    expect(pick({ order, current: 'iproyal', healthy: () => false })).toBe('iproyal');
+    // Its provider no longer listed or configured: a first grant.
+    expect(pick({ order: ['brightdata'], current: 'iproyal', healthy: all })).toBe('brightdata');
   });
 
-  test('the operator\'s per-org provider wins while configured and healthy, and only then', () => {
-    expect(chooseResidentialProvider({ order, current: 'brightdata', preferred: 'massive', healthy: all })).toBe('massive');
-    expect(chooseResidentialProvider({ order, current: 'iproyal', preferred: 'massive', healthy: without('massive') })).toBe('iproyal');
-    expect(chooseResidentialProvider({ order: ['brightdata', 'iproyal'], preferred: 'massive', healthy: all })).toBe('brightdata');
+  test('a session that moved does not move again within the hold, whatever this node sees', () => {
+    const now = 10 * RESIDENTIAL_MOVE_HOLD_MS;
+    const downBd = { healthy: without('brightdata'), down: (n: string) => n === 'brightdata' };
+    expect(pick({ order, current: 'brightdata', movedAt: now - RESIDENTIAL_MOVE_HOLD_MS + 1, now, ...downBd })).toBe('brightdata');
+    expect(pick({ order, current: 'brightdata', movedAt: now - RESIDENTIAL_MOVE_HOLD_MS, now, ...downBd })).toBe('iproyal');
   });
 
-  test('nothing healthy: health is ignored, it never refuses', () => {
+  test('the operator\'s per-org provider picks a session\'s FIRST provider only', () => {
+    expect(pick({ order, preferred: 'massive', healthy: all })).toBe('massive');
+    expect(pick({ order, preferred: 'massive', healthy: without('massive') })).toBe('brightdata');
+    expect(pick({ order: ['brightdata', 'iproyal'], preferred: 'massive', healthy: all })).toBe('brightdata');
+    // A session that has a provider keeps it: the override neither moves it nor pulls it back.
+    expect(pick({ order, current: 'brightdata', preferred: 'massive', healthy: all })).toBe('brightdata');
+    expect(pick({ order, current: 'iproyal', preferred: 'massive', healthy: without('massive') })).toBe('iproyal');
+  });
+
+  test('nothing healthy on a first grant: health is ignored', () => {
     const none = () => false;
-    expect(chooseResidentialProvider({ order, healthy: none })).toBe('brightdata');
-    expect(chooseResidentialProvider({ order, current: 'massive', healthy: none })).toBe('massive');
-    expect(chooseResidentialProvider({ order, current: 'massive', preferred: 'iproyal', healthy: none })).toBe('iproyal');
+    expect(pick({ order, healthy: none })).toBe('brightdata');
+    expect(pick({ order, preferred: 'iproyal', healthy: none })).toBe('iproyal');
+  });
+
+  test('an EXHAUSTED provider refuses its sessions instead of moving them to the next provider', () => {
+    const out = (n: string) => n === 'iproyal';
+    // A session on it: refused, not moved, even with every other provider healthy.
+    expect(chooseResidentialProvider({ order, current: 'iproyal', healthy: all, exhausted: out }))
+      .toEqual({ refused: 'residential_provider_exhausted', provider: 'iproyal' });
+    // A first grant whose turn lands on it (the provider ahead of it down): refused too.
+    expect(pick({ order, healthy: without('brightdata'), exhausted: out })).toBe('refused:iproyal');
+    // A first grant whose turn does not reach it: unaffected.
+    expect(pick({ order, healthy: all, exhausted: out })).toBe('brightdata');
+    // residential.failover_past_cap: skipped like a down provider.
+    expect(chooseResidentialProvider({ order, current: 'iproyal', healthy: all, exhausted: out, failoverPastCap: true }))
+      .toEqual({ provider: 'brightdata', moved: true });
+    expect(pick({ order, healthy: without('brightdata'), exhausted: out, failoverPastCap: true })).toBe('massive');
+    // Past the cap but nowhere else to go: still refused.
+    expect(pick({ order: ['iproyal'], current: 'iproyal', healthy: all, exhausted: out, failoverPastCap: true })).toBe('refused:iproyal');
   });
 });
 
 describe('failover and stickiness over time', () => {
-  test('an unhealthy provider is skipped for the cooldown and comes back after it; a sandbox that moved stays where it went', () => {
+  test('a provider DOWN moves a session once; it stays where it went when the provider recovers; new sessions go back', () => {
     process.env.RESIDENTIAL_PROXY_PROVIDERS = 'brightdata,iproyal';
     let now = 1_000_000;
     const health = new ResidentialHealth(COOLDOWN_MS, () => now);
     const row = { id: 'sbx_a', orgId: 'org_none', metadata: {} as Record<string, unknown> };
     const refresh = () => {
-      const g = residentialGrantFor(row, 'us', health.healthy);
-      row.metadata = { ...row.metadata, residentialProvider: g.provider }; // what residentialGrants records
-      return g;
+      const g = residentialGrantFor(row, 'us', health, undefined, { now });
+      if ('refused' in g) throw new Error('refused');
+      // What residentialGrants records on the row.
+      row.metadata = { ...row.metadata, residentialProvider: g.provider, ...(g.moved ? { residentialProviderMovedAt: now } : {}) };
+      return g.url;
     };
-    const fresh = () => residentialGrantFor({ id: 'sbx_new', orgId: 'org_none', metadata: {} }, 'us', health.healthy).provider;
+    const fresh = () => {
+      const g = residentialGrantFor({ id: 'sbx_new', orgId: 'org_none', metadata: {} }, 'us', health, undefined, { now });
+      return 'refused' in g ? 'refused' : g.provider;
+    };
 
     const first = refresh();
-    expect(first.provider).toBe('brightdata');
-    // Grant refreshes every 5 minutes while healthy: the same provider, the same URL.
-    for (let i = 0; i < 12; i++) { now += 5 * 60_000; expect(refresh()).toEqual(first); }
+    expect(first).toContain('brd.superproxy.io');
+    // Grant refreshes every 5 minutes while healthy: the same URL.
+    for (let i = 0; i < 12; i++) { now += 5 * 60_000; expect(refresh()).toBe(first); }
 
+    // One failed pass: a cooldown for NEW sessions, no move for this one.
     health.markFailed('brightdata');
-    expect(health.healthy('brightdata')).toBe(false);
-    const moved = refresh();
-    expect(moved.provider).toBe('iproyal');
+    expect([health.healthy('brightdata'), health.down('brightdata')]).toEqual([false, false]);
+    expect(refresh()).toBe(first);
     expect(fresh()).toBe('iproyal');
+    // Still failing a pass later: down, and the session moves once.
+    now += MOVE_AFTER_MS;
+    health.markFailed('brightdata');
+    expect(health.down('brightdata')).toBe(true);
+    const moved = refresh();
+    expect(moved).toContain('geo.iproyal.com');
 
+    // Skipped for exactly COOLDOWN_MS after its last failed pass.
     now += COOLDOWN_MS - 1;
     expect(health.healthy('brightdata')).toBe(false);
     expect(fresh()).toBe('iproyal');
     now += 1;
     expect(health.healthy('brightdata')).toBe(true);
     expect(health.skipped()).toEqual({});
-    // Back for new sandboxes; the one that moved does not jump back.
+    // Back for new sessions; the one that moved does not jump back.
     expect(fresh()).toBe('brightdata');
-    for (let i = 0; i < 12; i++) { now += 5 * 60_000; expect(refresh()).toEqual(moved); }
+    for (let i = 0; i < 12; i++) { now += 5 * 60_000; expect(refresh()).toBe(moved); }
   });
 
-  test('a failure during the cooldown restarts it', () => {
+  test('two nodes that disagree on health never bounce a session: 24 refreshes alternating between them move it once', () => {
+    process.env.RESIDENTIAL_PROXY_PROVIDERS = 'brightdata,iproyal';
+    let now = 5_000_000;
+    // Node A sees Bright Data down for good; node B sees iproyal fail one pass in three.
+    const a = new ResidentialHealth(COOLDOWN_MS, () => now);
+    const b = new ResidentialHealth(COOLDOWN_MS, () => now);
+    const row = { id: 'sbx_two', orgId: 'org_none', metadata: {} as Record<string, unknown> };
+    const providers: string[] = [];
+    const first = residentialGrantFor(row, 'us', b, undefined, { now });
+    if ('refused' in first) throw new Error('refused');
+    row.metadata = { residentialProvider: first.provider };
+    providers.push(first.provider);
+    for (let i = 0; i < 24; i++) {
+      now += 5 * 60_000;
+      a.markFailed('brightdata');
+      if (i % 3 === 0) b.markFailed('iproyal'); else b.markOk('iproyal');
+      const node = i % 2 === 0 ? a : b;
+      const g = residentialGrantFor(row, 'us', node, undefined, { now });
+      if ('refused' in g) throw new Error('refused');
+      row.metadata = { ...row.metadata, residentialProvider: g.provider, ...(g.moved ? { residentialProviderMovedAt: now } : {}) };
+      providers.push(g.provider);
+    }
+    const changes = providers.filter((p, i) => i > 0 && p !== providers[i - 1]).length;
+    console.log(`[metric] provider_changes: ${changes} over 24 refreshes alternating between two disagreeing nodes`);
+    expect(providers[0]).toBe('brightdata');
+    expect(changes).toBe(1);
+  });
+
+  test('a failure during the cooldown restarts it; a success ends the failure run, not the cooldown', () => {
     let now = 0;
     const health = new ResidentialHealth(COOLDOWN_MS, () => now);
     health.markFailed('massive');
     now += COOLDOWN_MS / 2;
     health.markFailed('massive');
+    expect(health.down('massive')).toBe(true);
+    health.markOk('massive');
+    expect([health.healthy('massive'), health.down('massive')]).toEqual([false, false]);
     now += COOLDOWN_MS / 2;
     expect(health.healthy('massive')).toBe(false);
     expect(health.skipped()).toEqual({ massive: COOLDOWN_MS * 1.5 });
@@ -258,15 +336,17 @@ describe('failover and stickiness over time', () => {
 
 describe('the probe pass', () => {
   type Seen = { probes: string[]; logs: string[]; pages: string[] };
-  const deps = (health: ResidentialHealth, answers: Record<string, ProbeResult[]>, seen: Seen) => ({
+  const deps = (health: ResidentialHealth, answers: Record<string, ProbeResult[]>, seen: Seen,
+    exhausted: (name: string, failure: string) => Promise<string | null> = async () => null) => ({
     health,
     probe: async (url: string) => {
       const name = Object.keys(answers).find((n) => url.includes(n === 'brightdata' ? 'superproxy' : n === 'massive' ? 'joinmassive' : 'iproyal'))!;
       seen.probes.push(name);
       return answers[name]!.shift() ?? { ok: true as const };
     },
+    exhausted,
     log: (l: string) => { seen.logs.push(l); },
-    page: (l: string) => { seen.pages.push(l); },
+    page: (l: string, key: string) => { seen.pages.push(`${key} ${l}`); },
   });
 
   test('one configured provider: no probe at all', async () => {
@@ -286,6 +366,7 @@ describe('the probe pass', () => {
     expect(seen.probes.sort()).toEqual(['brightdata', 'brightdata', 'iproyal', 'iproyal']);
     expect([health.healthy('brightdata'), health.healthy('iproyal')]).toEqual([false, true]);
     expect(seen.pages.length).toBe(1);
+    expect(seen.pages[0]).toContain('residential.provider_unhealthy.brightdata');
     expect(seen.pages[0]).toContain('brightdata: CONNECT answered 407');
 
     // Still failing a minute later: the cooldown restarts, logged, not paged again.
@@ -294,6 +375,25 @@ describe('the probe pass', () => {
     expect(seen.pages.length).toBe(1);
     expect(seen.logs.length).toBe(2);
     expect(health.skipped()).toEqual({ brightdata: 60_000 + COOLDOWN_MS });
+  });
+
+  test('a capped IPRoyal (407 and an empty sub-user) is EXHAUSTED, not unhealthy, and pages once; a 200 clears it', async () => {
+    process.env.RESIDENTIAL_PROXY_PROVIDERS = 'iproyal,brightdata';
+    const health = new ResidentialHealth();
+    const seen: Seen = { probes: [], logs: [], pages: [] };
+    const fail = { ok: false as const, reason: 'CONNECT answered 407' };
+    const asked: string[] = [];
+    const empty = async (name: string, failure: string) => { asked.push(`${name} ${failure}`); return name === 'iproyal' ? 'the sub-user holds 0 GB' : null; };
+    await probeResidentialProviders(deps(health, { iproyal: [fail, fail], brightdata: [] }, seen, empty));
+    expect(asked).toEqual(['iproyal CONNECT answered 407']);
+    expect([health.healthy('iproyal'), health.down('iproyal'), health.exhausted('iproyal')]).toEqual([true, false, true]);
+    expect(seen.pages.length).toBe(1);
+    expect(seen.pages[0]).toContain('residential.provider_exhausted.iproyal');
+    await probeResidentialProviders(deps(health, { iproyal: [fail, fail], brightdata: [] }, seen, empty));
+    expect(seen.pages.length).toBe(1);
+    // The refill moved traffic again: the next 200 clears it.
+    await probeResidentialProviders(deps(health, { iproyal: [], brightdata: [] }, seen, empty));
+    expect(health.exhausted('iproyal')).toBe(false);
   });
 });
 
@@ -375,6 +475,7 @@ describe('credentials stay out of errors and logs', () => {
     await probeResidentialProviders({
       health: new ResidentialHealth(),
       probe: async (url) => { urls.push(url); return probeResidentialProxy('http://u:p@127.0.0.1:1', 'x:443', 500); },
+      exhausted: async () => null,
       log: (l) => lines.push(l),
       page: (l) => lines.push(l),
     });
@@ -388,6 +489,19 @@ describe('credentials stay out of errors and logs', () => {
   });
 });
 
+describe('apps/api/.env.example', () => {
+  // A local copy of the example must configure no provider: configured() counts
+  // any non-blank value as set, so a filled-in stand-in would list every
+  // provider and send a local sandbox's grant to a URL built from it.
+  test('a copy configures no residential provider', async () => {
+    const text = await Bun.file(new URL('../.env.example', import.meta.url).pathname).text();
+    for (const k of [...ENV, 'IPROYAL_API_TOKEN']) {
+      const set = text.split('\n').filter((l) => new RegExp(`^\\s*${k}\\s*=\\s*\\S`).test(l));
+      expect(set, k).toEqual([]);
+    }
+  });
+});
+
 describe('the provider record', () => {
   test('read from the row only as a non-empty string', () => {
     expect(residentialProviderOf({ metadata: { residentialProvider: 'brightdata' } })).toBe('brightdata');
@@ -397,6 +511,6 @@ describe('the provider record', () => {
   });
 
   test('vendor APIs do not echo it as the caller\'s metadata', () => {
-    expect(callerMetadata({ team: 'growth', residentialProvider: 'iproyal' })).toEqual({ team: 'growth' });
+    expect(callerMetadata({ team: 'growth', residentialProvider: 'iproyal', residentialProviderMovedAt: '2026-12-03T00:00:00.000Z' })).toEqual({ team: 'growth' });
   });
 });
