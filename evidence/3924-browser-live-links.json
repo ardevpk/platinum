@@ -2,26 +2,26 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-live-links",
   "pr": 3924,
-  "commit": "caa9c3a200245dca88800f16bb4df5e00beac83c",
-  "claim": "A live link reaches 12 (view) or 22 (control) of 677 CDP methods, a moved tab is refused 4 of 4 without client discovery, and a handoff refuses 5 of 5 agent actions.",
+  "commit": "f43bf72c383cefe1e94098d63eb2a6d29d8b904b",
+  "claim": "A live link reaches 11 (view) or 21 (control) of 677 CDP methods, a moved tab is refused 4 of 4 even when discovery is turned off with an escape, and a handoff refuses 5 of 5 agent actions.",
   "metrics": [
     {
       "name": "CDP methods the credential handed to a viewer can send (Chromium 1255 protocol)",
       "unit": "methods",
       "before": 677,
-      "after": 12,
+      "after": 11,
       "n": 677,
       "where": "local",
-      "source": "cd apps/api && bun test src/browsers/live.e2e.test.ts (bun 1.4.2, Chromium 1255 from /opt/pt/ms-playwright) prints 'CDP methods (domains) reachable: full 677 (59), restricted 313 (23), control 22 (5), view 12 (4)' from the browser's /json/protocol at 9faeed721, the same in 3 runs before the #3914 merge and once after it; before = the full CDP URL, the only credential the dashboard's viewer had; after = a view link"
+      "source": "cd apps/api && bun test src/browsers/live.e2e.test.ts (bun 1.4.2, Chromium 1255) prints 'CDP methods (domains) reachable: full 677 (59), restricted 313 (23), control 21 (5), view 11 (4)' at f43bf72c3; Target.setDiscoverTargets left both scopes in round 3 (the relay answers it); before = the full CDP URL, the dashboard viewer's credential before this PR; after = a view link"
     },
     {
       "name": "CDP methods a control live link can send (Chromium 1255 protocol)",
       "unit": "methods",
       "before": 677,
-      "after": 22,
+      "after": 21,
       "n": 677,
       "where": "local",
-      "source": "the same e2e run and line as the row above: 'control 22 (5)'; a control link adds Input, bring to front, reload, getNavigationHistory and dialogs to the view set, and no Runtime, Network, Storage, DOM, navigation or history navigation (Page.navigateToHistoryEntry left the scope in review, 23 before)"
+      "source": "the same e2e run and line as the row above: 'control 21 (5)'; Page.navigateToHistoryEntry left the scope in review round 1 and Target.setDiscoverTargets in round 3 (answered by the relay)"
     },
     {
       "name": "acting or reading attempts (input, script, cookies, network, navigation) accepted through a viewer's credential",
@@ -99,39 +99,57 @@
       "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'restricted browser, policy not proven: view 503, control 503, agent 503; a WebSocket client opened: false' (the harness prepares the edge leg with the real prepareGuestWebSocket before the 101); with the policy written and proven, the first live link connected in 121-123 ms and its screencast and clicks went through (2 runs in a private mount namespace)"
     },
     {
+      "name": "link commands accepted on a moved tab after an escaped Target.setDiscoverTargets off (liveprobe4)",
+      "unit": "commands",
+      "before": 4,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at f43bf72c3 prints 'liveprobe4, escaped setDiscoverTargets off: tab moved to chrome://newtab/; 4/4 refused after' (3 runs); with the method back in the view scope and the relay recognising it by text search, as at c0009f7f0: the escaped off reaches Chromium, 0 of 4 are refused and the tab ends on file:///etc/os-release"
+    },
+    {
+      "name": "answers to a pre-handoff Runtime.evaluate that carried the code typed during a block-all handoff",
+      "unit": "answers",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at f43bf72c3 prints 'block all: the agent's earlier evaluate answered an error (the answer is withheld...); code in its events: false' (3 runs); with answers passing under block all, the evaluate resolved with the code"
+    },
+    {
       "name": "headless browser template entrypoint length (cap TEMPLATE_CMD_MAX 16384); the change adds nothing to the guest",
       "unit": "chars",
       "before": 15800,
       "after": 15800,
       "n": 1,
       "where": "local",
-      "source": "bun -e 'import { BROWSER_TEMPLATE_BUILD } from apps/api/src/browsers/image; console.log(BROWSER_TEMPLATE_BUILD.entrypoint.length)' at caa9c3a20 prints 15800; image.ts is byte-identical to #3914's head 6cf8eb2a5 (git diff --stat empty)"
+      "source": "bun -e 'import { BROWSER_TEMPLATE_BUILD } from apps/api/src/browsers/image; console.log(BROWSER_TEMPLATE_BUILD.entrypoint.length)' at f43bf72c3 prints 15800; image.ts is byte-identical to #3914's head 6cf8eb2a5 (git diff --stat empty)"
     }
   ],
   "tests": [
     {
-      "id": "apps/api/src/browsers/live.e2e.test.ts (11 tests: view and control links, agent gate, protocol reach, gate probe, no history, Network hidden, liveprobe, block-all eyes, a restricted browser with its policy proven, and one never proven: 503)",
+      "id": "apps/api/src/browsers/live.e2e.test.ts (13 tests: links, agent gate, protocol reach, gate probe, history, Network hidden, liveprobe and liveprobe4, block-all eyes and withheld answers, restricted browser proven and unproven)",
       "kind": "e2e",
-      "command": "cd apps/api && bun test src/browsers/live.e2e.test.ts (bun 1.4.2, Chromium 1255): 11 pass, 0 fail at 9faeed721; the restricted tests also with the real policy proof (private mount namespace, PT_TEST_POLICY_DIR, -t 'restricted browser'): 2 pass, 2 runs",
+      "command": "cd apps/api && bun test src/browsers/live.e2e.test.ts (bun 1.4.2, Chromium 1255): 13 pass, 0 fail, 3 runs at f43bf72c3; the restricted tests also with the real policy proof (private mount namespace, -t 'restricted browser')",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "each fix reverted alone fails its tests: forward-unread gate (gate probe), old control scope (history), unwrapped agent client (Network, block all), public-only page rule (8 of 11), no relay discovery (liveprobe), no relay ack, block all as before"
+      "without_change": "each fix reverted alone fails its tests; round 3: the escaped discovery-off bypass restored (scope + text search) puts the tab on file://; answers passing under block all leak the code; URLs kept leak it in navigatedWithinDocument"
     },
     {
-      "id": "apps/api/src/browsers/liveScope.test.ts (14 tests: scopes, chrome:// sessions, history, handoff gates and tunnels, Chromium-only texts, block-all releases, agent events blanked, block-all page-state events only, token scope, viewer methods, a live link's page on any host)",
+      "id": "apps/api/src/browsers/liveScope.test.ts (15 tests: scopes, sessions, history, handoff gates, Chromium-only texts, releases, agent events, block-all events and stripped URLs, every escaped spelling judged as the plain one, token, viewer methods, page rule)",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/liveScope.test.ts: 14 pass, 0 fail",
+      "command": "cd apps/api && bun test src/browsers/liveScope.test.ts: 15 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "reverted alone: forward-unread gate fails 2; no tunnel refusal 1; overrides kept 1; gateEvent identity 1; old control scope 1; public-only page rule 1; block all passing every event 1"
+      "without_change": "reverted alone each fix fails a test; round 3: setDiscoverTargets back in scope fails 2, URLs kept fails 1; rounds 1 and 2 as before"
     },
     {
-      "id": "apps/api/src/browsers/liveRelay.test.ts (16 tests: relay filtering, agent gate, unreadable texts, agent events, live links not held, moved tabs, the relay's own discovery and the client's, liveprobe without discovery, discovery refused or silent, block-all frames acked and events dropped)",
+      "id": "apps/api/src/browsers/liveRelay.test.ts (19 tests: relay filtering, agent gate, discovery and liveprobe4's escaped off, escaped Platinum calls and own answers, block-all frames, events, withheld and stripped answers, and the rest)",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/liveRelay.test.ts: 16 pass, 0 fail",
+      "command": "cd apps/api && bun test src/browsers/liveRelay.test.ts: 19 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "without the relay's own discovery 2 tests fail (no setDiscoverTargets sent, no close on silence); without its acks or with block all passing events, the block-all test fails; the round-1 reverts fail as before"
+      "without_change": "round 3 reverted alone: text-search discovery, text-search Platinum calls, text-search own answers and passing answers each fail a test; rounds 1 and 2 as before"
     },
     {
       "id": "apps/api/src/browsers/live.revoke.test.ts (1 test: a revoke on a regional control plane writes token_revocations through dbGlobal and closes this process's sockets)",
@@ -140,6 +158,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with the insert back on db (c59b4bb7), the regional handle throws 'permission denied for table token_revocations', as the replica does: 0 pass 1 fail"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-filter.test.ts::relay: Chromium messages are judged parsed (#3914's guest relay, swept in round 3)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/cdp-filter.test.ts: 39 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the relay's text prefilters back (NEEDLES search and the \"entries\" search), an escaped cookie event passes uncut, an escaped move to file:// is missed and an escaped history answer is not read"
     },
     {
       "id": "apps/api/src/api/browserLive.int.test.ts (7 tests: TTL and bounds, org scoping, the upgrade's token checks, revoke by id and by rotate, the handoff's life, timeout and audit, cross-process propagation by the poll)",
@@ -174,7 +200,7 @@
       "without_change": "the same run against an API at #3914's head with only the check copied in (run 20261202T203304-976269): FAIL, live-url mode -> 404 no such route"
     },
     {
-      "id": "regressions at caa9c3a20 (after merging #3914 at 6cf8eb2a5): apps/api src/browsers, src/browsers/guest (#3914's cdp-filter, restricted e2e, restricted-policy e2e), src/api/browser* int, sandboxProxy*, db/ownership and openapi tests; apps/web docs and live tests",
+      "id": "regressions at f43bf72c3 (after merging #3914 at 6cf8eb2a5): apps/api src/browsers, src/browsers/guest (#3914's cdp-filter, restricted e2e, restricted-policy e2e), src/api/browser* int, sandboxProxy*, db/ownership and openapi tests; apps/web docs and live tests",
       "kind": "unit",
       "command": "bun test per file in apps/api, bun 1.4.2, throwaway Postgres 18 (48 files, 0 fail; restricted.e2e with playwright-core 1.65.1); restricted-policy.e2e 7, restricted.e2e 12 and live.e2e -t 'restricted browser' 2 also in a private mount namespace with PT_TEST_POLICY_DIR; 4 apps/web files (13 pass)",
       "result": "pass",
@@ -184,9 +210,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "caa9c3a200245dca88800f16bb4df5e00beac83c",
+      "commit": "f43bf72c383cefe1e94098d63eb2a6d29d8b904b",
       "result": "pass",
-      "detail": "Local run at this commit (#3914 at 6cf8eb2a5 merged; its round 2 at 41c46c821): apps/api tsc clean; emit-openapi --check up to date; 48 affected API files 0 fail, #3914's policy suites with the real proof in a private mount namespace; each review fix of rounds 1 and 2 reverted alone fails its tests (10 reverts, 21 test-file runs, all failing).",
+      "detail": "Local run at this commit (#3914 at 6cf8eb2a5 merged): apps/api tsc clean; emit-openapi --check up to date; 48 affected API files 0 fail; #3914's policy suites with the real proof in a private mount namespace; 18 reverts of the review fixes of rounds 1 to 3, each alone, all fail their tests.",
       "source": "bun x tsc --noEmit -p tsconfig.json in apps/api and packages/sdk-ts; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; a script that reverts one fix at a time, runs its test files and restores the file"
     },
     {
@@ -211,7 +237,7 @@
     },
     {
       "what": "what an agent still sees during a handoff",
-      "why": "Under block input every page event (script may read the page). Under block all: URLs, titles, frame and target events, and answers to commands sent before the handoff began. docs/browsers.md says so."
+      "why": "Under block input every page event and answer (script may read the page). Under block all: frame and target events with URLs cut to origin and path and titles blank. docs/browsers.md says so."
     },
     {
       "what": "dynamic test giga browsers.live_links (heavy) on the lane",
