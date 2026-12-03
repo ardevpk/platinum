@@ -782,14 +782,15 @@ Reads show a sealed profile with `exportable: false`.
 | Call | On a sealed profile |
 |---|---|
 | `create` with `profile_id` | Loads the state, as for any profile. The browser is marked as holding a sealed profile's state, for good. |
-| `save-profile`, `upload` | Replace the state, as for any profile. |
-| `create` with `persist: true`, `load-profile` | Save at every stop, and load into a running browser, as for any profile. |
-| `save-profile` from a browser created from a sealed profile, or given one by `load-profile` | Saves only into a sealed profile. Into an exportable one it fails with `409 profile_sealed`, and the audit log records the refusal. |
+| `save-profile`, `upload` | Replace the state, as for any profile. A `save-profile` marks the browser too. |
+| `create` with `persist: true`, `load-profile` | Save at every stop, and load into a running browser, as for any profile. Both mark the browser. |
+| `save-profile` from a marked browser | Saves only into a sealed profile. Into an exportable one it fails with `409 profile_sealed`, and the audit log records the refusal. |
+| The sandbox API on a marked browser's sandbox | Exec, files, terminal, processes, environment, snapshots, fork, clone, backups, volumes, and any expose but the browser's own CDP port fail with `403 profile_sealed` for every API key, an admin key included. Each refusal is audited. Reads, pause, resume and delete still work. |
 | `download` | Fails with `403 profile_sealed` for every API key. The audit log records each refusal. |
 | `update` with `exportable: true` | Fails with `409 profile_sealed`. A sealed profile stays sealed. |
 | `delete` | Deletes the profile and its state. |
 
-Sealing stops downloads through the API, directly or through another profile: a browser started from a sealed profile never saves into an exportable one. Code that drives such a browser can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
+Sealing stops downloads through the API, directly, through another profile, or through the browser's sandbox. A browser is marked when it starts from a sealed profile, when it saves into one, and when its profile is sealed while it runs. A marked browser never saves into an exportable profile, and its sandbox refuses every call that reads its disk. Code that drives such a browser can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
 
 ### Full profiles
 
@@ -1290,7 +1291,7 @@ Errors use the standard `{ error, code }` shape.
 | `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
 | `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
-| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state, or read it through the sandbox of a browser that holds it. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
 | `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, save-profile, or load-profile. |
 | `profile_in_use` | 409 | A `persist` browser, named by `browser_id`, holds the profile. Another `persist` create or another browser's save-profile cannot write it until that browser is deleted. |

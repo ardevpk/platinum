@@ -14,10 +14,11 @@
 //   - export: a profile made or marked non-exportable (`exportable: false`, a
 //     "sealed profile" to the API) still loads, saves and uploads, but its
 //     state never leaves through a download, whoever asks. The mark is one way.
-//     A browser that holds a sealed profile's state (created from one, or given
-//     one by load-profile) is marked too (browsers.sealed_at, never cleared) and
-//     saves only into sealed profiles, so that state is never copied into an
-//     exportable profile and downloaded from there;
+//     A browser that holds a sealed profile's state is marked too (browsers.sealed_at,
+//     never cleared): one created from it, given it by load-profile, saved into
+//     a sealed profile, or whose profile is sealed later. It saves only into
+//     sealed profiles, and its sandbox refuses every route that reads its disk
+//     (sealedSandbox.ts), so that state is never copied out and downloaded;
 //   - full profiles (`format: "full"`): the whole Chromium user-data-dir instead
 //     of a storageState, kept as sealed tar.zst versions in object storage
 //     (profileArchive.ts, profileArchiveStore.ts), captured and loaded by
@@ -59,6 +60,7 @@ import { archiveObjectKey, profileArchiveStore, type ProfileArchiveStore } from 
 import { archiveCaptureCmd, archiveLoadCmd, archiveWipeCmd, releaseHoldCmd } from './profileArchiveGuest';
 import { CDP_PROBE_EXEC_SLACK_MS, cdpProbeCmd, cdpProbeOk } from './image';
 import { BrowserError, STARTING_STALE_MS, getBrowser } from './service';
+import { browserSandboxSealed, noteSealedSandbox } from './sealedSandbox';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
 
@@ -254,17 +256,35 @@ export async function releaseProfileLease(auth: AuthCtx, id: string): Promise<Pr
 const sealedBrowser = () => new BrowserError(409, PROFILE_SEALED,
   'this browser holds a sealed profile\'s state (exportable: false): it saves only into sealed profiles, so that state is never downloaded');
 
-/** A browser that holds a sealed profile's state saves only into a sealed profile. Read by browser id
- *  alone (ids are unique): an admin key reaches every org's browsers and must not slip past. */
-async function refuseSealedInto(row: Row, browserId: string): Promise<void> {
-  if (!row.exportable) return;
-  const [mark] = await db.select({ sealedAt: browsers.sealedAt }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
-  if (mark?.sealedAt) throw sealedBrowser();
+/** Whether a browser holds a sealed profile's state: marked, or started from a profile sealed since
+ *  (marked then). By id alone (ids are unique): an admin key reaches every org's browsers. */
+async function browserSealed(browserId: string): Promise<boolean> {
+  const [b] = await db.select({ sealedAt: browsers.sealedAt, sandboxId: browsers.sandboxId }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
+  if (!b) return false;
+  return !!b.sealedAt || (!!b.sandboxId && await browserSandboxSealed(b.sandboxId));
 }
 
-/** Mark a browser as holding a sealed profile's state, for good. */
+/** A browser that holds a sealed profile's state saves only into a sealed profile. */
+async function refuseSealedInto(row: Row, browserId: string): Promise<void> {
+  if (row.exportable && await browserSealed(browserId)) throw sealedBrowser();
+}
+
+/** Mark a browser as holding a sealed profile's state, for good. Only for a browser known to be the
+ *  caller's (or the service's own). */
 async function markSealed(browserId: string): Promise<void> {
-  await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` }).where(eq(browsers.id, browserId));
+  const rows = await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` })
+    .where(eq(browsers.id, browserId)).returning({ sandboxId: browsers.sandboxId });
+  for (const r of rows) noteSealedSandbox(r.sandboxId);
+}
+
+/** Mark this region's live browsers started from a profile that was just sealed. */
+async function markBrowsersOf(row: Row): Promise<void> {
+  const rows = await db.execute(sql`
+    UPDATE browsers b SET sealed_at = now() FROM sandboxes s
+     WHERE s.id = b.sandbox_id AND b.org_id = ${row.orgId} AND b.sealed_at IS NULL AND b.deleted_at IS NULL
+       AND (b.profile_id = ${row.id} OR s.metadata ->> 'browser_profile_id' = ${row.id})
+    RETURNING b.sandbox_id`) as unknown as { sandbox_id: string | null }[];
+  for (const r of rows) noteSealedSandbox(r.sandbox_id);
 }
 
 /** The code a call answers that needs the other kind of profile (format state or full). */
@@ -321,6 +341,9 @@ export async function updateProfile(auth: AuthCtx, id: string, patch: { exportab
   const [r] = await dbGlobal.update(browserProfiles).set(set).where(eq(browserProfiles.id, row.id)).returning();
   // Deleted between the read and the write.
   if (!r) throw notFound();
+  // Sealed: this region's live browsers started from it hold its state, and are marked now. Another
+  // region's are marked when their sandbox or a save next asks (sealedSandbox.ts browserSandboxSealed).
+  if (patch.exportable === false && row.exportable) await markBrowsersOf(row);
   return view(r);
 }
 
