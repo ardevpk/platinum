@@ -865,6 +865,37 @@ dbTest('save-profile captures a running browser; a create with the profile loads
 
 // Web Bot Auth (browsers/webBotAuth.ts): the create option, the token the guest gets, and the
 // sign route that token opens, for as long as the browser lives.
+dbTest('solve_captchas: the create writes the solver into the guest, root\'s, and says so; refused with web_bot_auth or fingerprint false', async () => {
+  const { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS } = await import('../browsers/image');
+  await setFlag(true);
+  bootState = 'running';
+  guestCalls.length = 0;
+  const plain = await call(orgA, 'POST', '/v1/browsers', {});
+  expect(plain.status).toBe(201);
+  expect(plain.body.solve_captchas).toBe(false);
+  expect(guestCalls.some((g) => g.path?.startsWith(CAPTCHA_SOLVER_FILE))).toBe(false);
+
+  guestCalls.length = 0;
+  const made = await call(orgA, 'POST', '/v1/browsers', { solve_captchas: true });
+  expect(made.status).toBe(201);
+  expect(made.body.solve_captchas).toBe(true);
+  // Written beside the file it becomes, then moved into place: the proxy never loads half of one.
+  const write = guestCalls.find((g) => g.op === 'write' && g.path === `${CAPTCHA_SOLVER_FILE}.new`)!;
+  expect(write.sandboxId).toBe(made.body.sandbox_id);
+  expect(write.body).toBe(CAPTCHA_SOLVER_JS);
+  expect(write.mode).toBe(0o644);
+  const moved = guestCalls.slice(guestCalls.indexOf(write)).find((g) => g.op === 'sh' && g.argv![2].includes(`mv -f ${CAPTCHA_SOLVER_FILE}.new ${CAPTCHA_SOLVER_FILE}`));
+  expect(moved?.argv![2]).toContain(`chown root:root ${CAPTCHA_SOLVER_FILE}.new`);
+
+  for (const body of [{ solve_captchas: true, web_bot_auth: true }, { solve_captchas: true, fingerprint: false }]) {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', body);
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('bad_request');
+    expect(calls).toEqual([]);
+  }
+}, 30_000);
+
 dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that signs until the browser is deleted', async () => {
   const { webBotAuthRoute } = await import('../browsers/webBotAuth');
   const { WBA_CONFIG } = await import('../browsers/image');

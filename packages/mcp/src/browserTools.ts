@@ -885,7 +885,7 @@ export function registerBrowserTools(
       + 'without a click, then clicks the checkbox with human-like mouse movement, up to 3 times. Use it only when the user asked you to get '
       + 'past CAPTCHAs on this site: sites\' terms may forbid automated solving (Amazon\'s do), and the user is responsible for using it where allowed. '
       + 'Refused on a browser created with web_bot_auth. reCAPTCHA, hCaptcha and GeeTest are not solved: hand them to a person in the live view. '
-      + 'A headful browser passes the Cloudflare challenge where a headless one is refused. Returns ok, kind, ms and clicks; never the token. ' + capWake,
+      + 'Headless and headful browsers both pass; from a datacenter IP the widget and the challenge page usually need the click. Returns ok, kind, ms and clicks; never the token. ' + capWake,
     inputSchema: {
       browser_id: browserId, tab_id: tabId.optional(),
       // At most 55 s: the hosted /mcp endpoint answers when the call ends, and its server closes a
@@ -933,7 +933,7 @@ export function registerBrowserTools(
         `url: ${r.w.url}`, `title: ${r.w.title || '(none)'}`,
       ];
       if (!res.ok && widgetText) lines.push(`widget says: ${JSON.stringify(clip(widgetText, 160))}`);
-      if (!res.ok && kind !== 'none') lines.push(`[next: ${LIVE_VIEW}. A headless browser rarely passes the Cloudflare challenge; a headful one (browser_create headful: true) does]`);
+      if (!res.ok && kind !== 'none') lines.push(`[next: ${LIVE_VIEW}]`);
       return out(notes, lines, {
         browser_id, tab_id: r.page.targetId, url: r.w.url, title: r.w.title,
         ok: res.ok, kind, ms: res.ms, clicks: res.clicks, widget_text: widgetText,

@@ -160,7 +160,7 @@ function startInjector() {
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
-      if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params);
+      if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params, msg.sessionId);
     };
     ws.onopen = async () => {
       injector.ws = ws;
@@ -175,7 +175,7 @@ function startInjector() {
 
   /** Everything for one target, sent in one go (a session runs its commands in order), the
    *  release last. A command a target type does not have answers an error, which is ignored. */
-  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }) {
+  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }, parent) {
     const q = (method, params) => send(ws, method, params, s);
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
     const all = [];
@@ -199,7 +199,19 @@ function startInjector() {
     }
     if (waitingForDebugger) all.push(q('Runtime.runIfWaitingForDebugger'));
     Promise.all(all).catch(() => {});
+    if (t.type === 'iframe') captchaSolver()?.watch({ send: (m, p, x) => send(ws, m, p, x), page: parent, frame: s, target: t, log }).catch(() => {});
   }
+}
+
+// solve_captchas (guest/captcha-solver.cjs): the create writes the solver beside the launch
+// settings, and every out-of-process frame is offered to it. Without the file, nothing.
+const SOLVER_FILE = process.env.PT_CAPTCHA_SOLVER_FILE || '/var/lib/pt-browser-launch/captcha-solver.cjs';
+let solver;
+function captchaSolver() {
+  if (!solver && require('fs').existsSync(SOLVER_FILE)) {
+    try { solver = require(SOLVER_FILE); } catch (e) { log('the CAPTCHA solver does not load:', e.message); solver = { watch: async () => {} }; }
+  }
+  return solver;
 }
 
 // ── clients ─────────────────────────────────────────────────────────────────

@@ -101,6 +101,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
 | `web_bot_auth: { key_id }` | Signs under one of your organization's own keys instead. See [Web Bot Auth](#web-bot-auth). |
 | `web_bot_auth` | `true` signs every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the platform's key. Keys are published at `/.well-known/http-message-signatures-directory`. `400 web_bot_auth_unavailable` when the installation has no key. |
+| `solve_captchas` | `true`: the browser clicks Cloudflare Turnstile and challenge checkboxes itself. See [Let the browser solve it](#let-the-browser-solve-it). Default `false`. |
 | `metadata` | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](#tag-browsers-and-profiles). CLI: `--metadata key=value`, repeatable. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
@@ -845,6 +846,8 @@ while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives a
 
 A site can still show a CAPTCHA. Detect it first. Then hand it to a person, or solve it where the site allows.
 
+Cloudflare's managed Turnstile widget and its challenge page often ask for one click, even from a person's own Chrome. That depends mostly on the IP address. From a datacenter address, they ask almost every time. Through the [managed residential proxy](#use-a-proxy), the challenge page usually passes by itself: 24 of 25 first loads on Dev, about 12 seconds each, headless. One click passes the rest, headless or headful.
+
 ### Detect a challenge
 
 The [MCP server](agents.md#drive-a-browser) tool `browser_captcha_detect` names each challenge on a tab. It finds Cloudflare Turnstile, the Cloudflare challenge page, reCAPTCHA, hCaptcha and GeeTest. Each one has a `kind`, a `state`, the origin of its frame, and its box on screen. The state is `unsolved`, `solved` or `unknown`. The tool clicks nothing and runs no script in the page. While a challenge is unsolved, the agent should stop clicking and typing on the page.
@@ -873,13 +876,32 @@ A person can solve the challenge in the browser's live view. Open the dashboard,
 
 - Solving is off by default. Grant the `solve` group to turn it on: `pt mcp start --permissions read,exec,write,solve`.
 - On the hosted MCP endpoint, add `?permissions=read,exec,write,solve` to the `/mcp` URL.
-- Use a [headful browser](#headful-browsers). The Cloudflare challenge page refuses headless Chromium, however it clicks.
+- Headless and headful browsers both pass. On Dev, headless with no proxy: the managed Turnstile widget 10 of 10, and the challenge page 10 of 10, with one click each.
 - It does not solve reCAPTCHA, hCaptcha or GeeTest. Hand those to a person.
 - `timeout_s` sets how long it tries, from 5 to 55 seconds. The default is 45.
 
+### Let the browser solve it
+
+Create the browser with `solve_captchas: true`. The browser then clicks the checkbox of a Cloudflare Turnstile widget or challenge page by itself. It works with any client, Playwright or Puppeteer, and when no client is connected. Your code just waits for the page.
+
+```ts
+const browser = await client.browsers.create({ solve_captchas: true, proxy: { type: "managed" } });
+```
+```bash
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"solve_captchas": true, "proxy": {"type": "managed"}}'
+```
+
+- For each widget, it waits 3 seconds for a pass without a click. Then it moves the mouse to the checkbox the way a hand does and clicks. It tries up to three times, 8 seconds apart.
+- It runs no script in the page and never reads the token. The page gets ordinary mouse events, as from a person's mouse.
+- It does not solve reCAPTCHA, hCaptcha or GeeTest.
+- The create's answer says `"solve_captchas": true`. The setting is fixed at create.
+- `400` with `web_bot_auth: true`, or with `fingerprint: false`.
+- On Dev, with a Playwright client that never clicks: the managed Turnstile widget and the challenge page passed in every try, headless and headful, with and without the managed proxy.
+
 ### Web Bot Auth browsers never solve
 
-A browser created with `web_bot_auth: true` tells every site it is an automated agent. Solving a CAPTCHA there would evade the site's choice to challenge agents. So `browser_captcha_solve` refuses such a browser. Hand its challenges to a person instead. Keep identified agents and solving in separate browsers.
+A browser created with `web_bot_auth: true` tells every site it is an automated agent. Solving a CAPTCHA there would evade the site's choice to challenge agents. So `browser_captcha_solve` refuses such a browser, and a create with both `web_bot_auth` and `solve_captchas` is refused. Hand its challenges to a person instead. Keep identified agents and solving in separate browsers.
 
 ### Site terms
 

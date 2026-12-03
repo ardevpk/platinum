@@ -1,0 +1,122 @@
+// The guest's CAPTCHA click (captcha-solver.cjs) on a fake CDP session and a fake clock: which frames
+// it acts on, when it clicks, where, along what path, and when it stops.
+
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { CAPTCHA_SOLVER_FILE, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, guestFiles } from '../image';
+
+const { watch, path, readWidget } = require('./captcha-solver.cjs');
+
+const CHALLENGE = 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/light/fbE/new/normal/auto/';
+const FRAME_BOX = { x: 40, y: 250, w: 300, h: 65 };
+const CHECKBOX = { x: 16, y: 20, w: 24, h: 24 };
+const model = (b: typeof FRAME_BOX) => ({ border: [b.x, b.y, b.x + b.w, b.y, b.x + b.w, b.y + b.h, b.x, b.y + b.h], width: b.w, height: b.h });
+const widgetDoc = (state: 'checkbox' | 'verifying' | 'success') => ({
+  nodeType: 9, nodeName: '#document', children: [{ nodeType: 1, nodeName: 'HTML', children: [{ nodeType: 1, nodeName: 'BODY', children: [{
+    nodeType: 1, nodeName: 'DIV', shadowRoots: [{ nodeType: 11, nodeName: '#document-fragment', children: [
+      { nodeType: 1, nodeName: 'DIV', attributes: ['style', state === 'checkbox' ? '' : 'display: none'], children: [
+        { nodeType: 1, nodeName: 'INPUT', backendNodeId: 77, attributes: ['type', 'checkbox'] },
+        { nodeType: 3, nodeName: '#text', nodeValue: 'Verify you are human' }] },
+      { nodeType: 1, nodeName: 'DIV', attributes: ['style', state === 'verifying' ? '' : 'display: none'], children: [{ nodeType: 3, nodeName: '#text', nodeValue: 'Verifying...' }] },
+      { nodeType: 1, nodeName: 'DIV', attributes: ['style', state === 'success' ? '' : 'display: none'], children: [{ nodeType: 3, nodeName: '#text', nodeValue: 'Success!' }] },
+    ] }] }] }] }],
+});
+
+/** A page with one frame. `state(clicks, t)` is what the widget shows; `url(t)` the frame's URL. */
+function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying' | 'success'; url?: (t: number) => string; pageIsFrame?: boolean }) {
+  let t = 0, clicks = 0;
+  const sent: { method: string; params: any; session?: string; t: number }[] = [];
+  const send = async (method: string, params: any = {}, session?: string): Promise<any> => {
+    sent.push({ method, params, session, t });
+    switch (method) {
+      case 'Page.getFrameTree': return { frameTree: { frame: { id: 'P', ...(o.pageIsFrame ? { parentId: 'X' } : {}) } } };
+      case 'Target.getTargetInfo': return { targetInfo: { targetId: 'F', type: 'iframe', url: (o.url ?? (() => CHALLENGE))(t) } };
+      case 'DOM.getDocument': return { root: widgetDoc(o.state(clicks, t)) };
+      case 'DOM.getFrameOwner': return { backendNodeId: 5 };
+      case 'DOM.getBoxModel': return { model: model(params.backendNodeId === 5 ? FRAME_BOX : CHECKBOX) };
+      case 'Page.getLayoutMetrics': return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 } };
+      case 'Input.dispatchMouseEvent': if (params.type === 'mouseReleased') clicks++; return {};
+      default: return {};
+    }
+  };
+  const run = () => watch({ send, page: 'PS', frame: 'FS', target: { targetId: 'F', type: 'iframe', url: '', parentFrameId: 'P' },
+    sleep: async (ms: number) => { t += ms; }, now: () => t });
+  return { run, sent, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent') };
+}
+
+test('an interactive widget: after the wait for a pass without a click, one click on its checkbox, along a path, in the page', async () => {
+  const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox') });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+  const ev = f.input();
+  expect(ev.every((e) => e.session === 'PS')).toBe(true);
+  const moves = ev.filter((e) => e.params.type === 'mouseMoved');
+  const press = ev.find((e) => e.params.type === 'mousePressed')!, release = ev.find((e) => e.params.type === 'mouseReleased')!;
+  expect(moves.length).toBeGreaterThanOrEqual(10);
+  // The press lands on the checkbox: the frame's box in the page plus the checkbox's box in the frame.
+  const cx = FRAME_BOX.x + CHECKBOX.x, cy = FRAME_BOX.y + CHECKBOX.y;
+  for (const e of [press, release]) {
+    expect(e.params.x).toBeGreaterThan(cx); expect(e.params.x).toBeLessThan(cx + CHECKBOX.w);
+    expect(e.params.y).toBeGreaterThan(cy); expect(e.params.y).toBeLessThan(cy + CHECKBOX.h);
+  }
+  expect(press.params).toMatchObject({ button: 'left', buttons: 1, clickCount: 1 });
+  expect(release.params).toMatchObject({ button: 'left', buttons: 0, clickCount: 1 });
+  // It came from elsewhere, ended where it presses, pressed after a rest, and held the button.
+  expect(Math.hypot(moves[0].params.x - press.params.x, moves[0].params.y - press.params.y)).toBeGreaterThan(50);
+  expect(moves.at(-1)!.params).toMatchObject({ x: press.params.x, y: press.params.y });
+  expect(press.t - moves.at(-1)!.t).toBeGreaterThanOrEqual(90);
+  expect(release.t - press.t).toBeGreaterThanOrEqual(60);
+  expect(press.t).toBeGreaterThanOrEqual(3000);
+});
+
+test('a frame attached before its first navigation (no URL yet) is followed until it is the challenge', async () => {
+  const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), url: (t) => (t < 2500 ? '' : CHALLENGE) });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+});
+
+test('a widget that passes on its own is never clicked', async () => {
+  const f = fake({ state: (_, t) => (t < 5000 ? 'verifying' : 'success') });
+  expect(await f.run()).toEqual({ clicks: 0, why: 'passed' });
+  expect(f.input()).toEqual([]);
+});
+
+test('any other frame: no DOM read and no input', async () => {
+  const f = fake({ state: () => 'checkbox', url: () => 'https://ads.example/frame.html' });
+  expect(await f.run()).toEqual({ clicks: 0, why: 'not a challenge frame' });
+  expect(f.sent.filter((s) => /^(DOM|Input)\./.test(s.method))).toEqual([]);
+});
+
+test('a frame inside another site\'s frame (attached through a frame\'s session, not a page\'s) is left alone', async () => {
+  const f = fake({ state: () => 'checkbox', pageIsFrame: true });
+  expect(await f.run()).toEqual({ clicks: 0, why: 'not in a page' });
+  expect(f.input()).toEqual([]);
+});
+
+test('a widget that keeps asking: three clicks, eight seconds apart at least, then it gives up', async () => {
+  const f = fake({ state: () => 'checkbox' });
+  expect(await f.run()).toEqual({ clicks: 3, why: 'gave up' });
+  const presses = f.input().filter((e) => e.params.type === 'mousePressed').map((e) => e.t);
+  expect(presses.length).toBe(3);
+  for (let i = 1; i < presses.length; i++) expect(presses[i] - presses[i - 1]).toBeGreaterThanOrEqual(8000);
+});
+
+test('path: ends on the target, bows away from the straight line, and takes a Fitts-like time', () => {
+  for (let s = 1; s <= 20; s++) {
+    let x = s; const rnd = () => ((x = (x * 16807) % 2147483647) / 2147483647);
+    const p = path({ x: 900, y: 600 }, { x: 70, y: 280 }, 24, rnd);
+    expect(p.at(-1)).toMatchObject({ x: 70, y: 280 });
+    const ms = p.reduce((a: number, b: { dt: number }) => a + b.dt, 0);
+    expect(ms).toBeGreaterThan(300); expect(ms).toBeLessThan(1300);
+    expect(p.length).toBeGreaterThanOrEqual(10);
+  }
+});
+
+test('readWidget: the checkbox through the closed shadow root, and only the visible text', () => {
+  expect(readWidget(widgetDoc('checkbox'))).toMatchObject({ checkbox: { backendNodeId: 77 }, text: 'Verify you are human' });
+  expect(readWidget(widgetDoc('success'))).toEqual({ checkbox: null, text: 'Success!' });
+});
+
+test('the solver is not in the template (the create writes it), and the proxy loads it from where the create writes it', () => {
+  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(Object.keys(guestFiles(b.entrypoint))).not.toContain('captcha-solver.cjs');
+  expect(readFileSync(join(import.meta.dir, 'cdp-proxy.cjs'), 'utf8')).toContain(`'${CAPTCHA_SOLVER_FILE}'`);
+});

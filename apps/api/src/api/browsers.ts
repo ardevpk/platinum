@@ -51,6 +51,8 @@ const CreateFields = z.object({
   headful: z.boolean().optional(),
   // Sign every request the browser sends (browsers/webBotAuth.ts); widened below to take an org key.
   web_bot_auth: z.boolean().optional(),
+  // The browser clicks Cloudflare Turnstile and challenge checkboxes itself (browsers/guest/captcha-solver.cjs).
+  solve_captchas: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
 }).strict();

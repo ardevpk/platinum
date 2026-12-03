@@ -30,7 +30,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -460,6 +460,8 @@ type CreateInput = {
   web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** The browser clicks Cloudflare Turnstile and challenge checkboxes itself (guest/captcha-solver.cjs). */
+  solve_captchas?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
@@ -485,12 +487,20 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     try { checkFingerprintInput(input.fingerprint); }
     catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
   }
+  // A browser that says it is an agent does not get past the challenges a site sets for agents;
+  // and the solver runs on the fingerprint's CDP session in the guest, which a browser without one has not.
+  if (input.solve_captchas && input.web_bot_auth) {
+    throw new BrowserError(400, 'bad_request', 'solve_captchas cannot be combined with web_bot_auth: a browser that identifies itself as an agent does not solve the CAPTCHAs sites show agents');
+  }
+  if (input.solve_captchas && input.fingerprint === false) {
+    throw new BrowserError(400, 'bad_request', 'solve_captchas needs the fingerprint: it cannot be combined with fingerprint: false');
+  }
   if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  // A proxy, request signing and restricted CDP all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
+  // A proxy, request signing, restricted CDP and the CAPTCHA solver all need the current recipe's guest.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
@@ -632,6 +642,7 @@ async function initialize(
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
     }
+    if (input.solve_captchas) await installSolver(auth, id, sandboxId);
     // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
@@ -649,7 +660,27 @@ async function initialize(
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', solve_captchas: !!input.solve_captchas };
+}
+
+// solve_captchas: the solver goes into the guest as a temporary file moved into place (root's, in
+// the launch directory only root writes to), so the CDP proxy never loads half of one; the proxy
+// offers it each frame from then on (guest/cdp-proxy.cjs). On the root disk, so a browser that
+// resumes cold keeps it. A create that asked for it fails rather than hand out a browser without it.
+async function installSolver(auth: AuthCtx, id: string, sandboxId: string): Promise<void> {
+  const tmp = `${CAPTCHA_SOLVER_FILE}.new`;
+  let ok = false;
+  try {
+    const r0 = await execInvm(sandboxId, ['sh', '-c', `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`], 15_000);
+    if ((r0?.exit_code ?? 1) !== 0) throw new Error('no launch directory');
+    await writeFile(sandboxId, tmp, Buffer.from(CAPTCHA_SOLVER_JS), 0o644, 15_000);
+    const r = await execInvm(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CAPTCHA_SOLVER_FILE}`], 15_000);
+    ok = (r?.exit_code ?? 1) === 0;
+  } catch { /* reported below */ }
+  if (ok) return;
+  const why = 'the CAPTCHA solver could not be written into the browser';
+  await failAndClean(auth, id, why);
+  throw initFailed(why);
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */

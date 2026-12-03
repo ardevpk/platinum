@@ -156,6 +156,10 @@ const STEALTH_JS = guestFile('stealth.cjs');
 /** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). The
  *  template's entrypoint is capped at 16384 characters and holds about 15200 already. */
 export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
+/** Not in the template either: the create of a browser with solve_captchas writes it here, root's,
+ *  and the CDP proxy loads it from here (guest/captcha-solver.cjs). */
+export const CAPTCHA_SOLVER_FILE = `${LAUNCH_DIR}/captcha-solver.cjs`;
+export const CAPTCHA_SOLVER_JS = guestFile('captcha-solver.cjs');
 
 /** How the watch asks: Browser.getVersion over a fresh WebSocket through BROWSER_PORT, what a
  *  client asks. websocat is in the image: a static binary, a few ms of CPU per ask. */
