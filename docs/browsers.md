@@ -468,6 +468,8 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorizatio
 
 Saving needs a `running` browser and replaces what the profile held. The response shows the cookie count and origins, never the values.
 
+A save keeps the `localStorage` of up to 400 sites. It looks first at the sites open in a tab, in a tab's history, or in the browser's storage on disk, then at the sites the browser has cookies for. A site whose tab closed in the few seconds before the save can be missed, so wait a few seconds after closing it.
+
 ### Start a browser from a profile
 
 Pass `profile_id` to `create`. The state is loaded before `create` returns, so the first page you open is signed in.
@@ -513,6 +515,8 @@ curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorizati
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
 ```
 
+An uploaded state can hold `localStorage` for up to 400 sites. A state with more is refused with `400 bad_request`.
+
 Downloading needs an API key with `browsers:write`. The CLI writes the file with mode `0600`. No key can download a [sealed profile](#sealed-profiles).
 
 ### Manage profiles
@@ -522,7 +526,7 @@ List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profil
 | A profile holds | A profile does not hold |
 |---|---|
 | Cookies, including `httpOnly` and session cookies | Partitioned cookies |
-| `localStorage` for each site that has any | `sessionStorage`, IndexedDB, service workers, cache, history |
+| `localStorage` for up to 400 sites that have any | `sessionStorage`, IndexedDB, service workers, cache, history |
 
 ### Sealed profiles
 
@@ -795,7 +799,7 @@ Errors use the standard `{ error, code }` shape.
 
 | Code | Status | Meaning |
 |---|---|---|
-| `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
+| `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState` or has `localStorage` for more than 400 sites. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
 | `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
@@ -833,6 +837,7 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Maximum run time | 1 to 10080 minutes in one go, or none |
 | Idle timeout | 0 (never) to 43200 minutes |
 | Saved profile size | 4 MiB of state JSON |
+| Sites with `localStorage` in a saved profile | 400 |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Metadata filter keys per `list` | 5 |
