@@ -1,6 +1,7 @@
 // What the CDP proxy (cdp-proxy.cjs) runs in every page, frame and worker of the browser before
 // any of its own script, for the parts of a fingerprint that no Chromium switch or CDP override
-// reaches: navigator.deviceMemory, the unmasked WebGL vendor and renderer, and the speech voices.
+// reaches: navigator.deviceMemory and navigator.platform, the unmasked WebGL vendor and renderer,
+// and the speech voices.
 // Everything else is native (switches, Emulation.*), and is better for it: a property redefined
 // here is something a careful page can find; one Chromium itself reports is not.
 //
@@ -68,6 +69,11 @@ function ptStealth(fp, inWorker) {
   // navigator.deviceMemory: the native getter first, so a wrong receiver throws its own TypeError.
   const nav = inWorker ? g.WorkerNavigator : g.Navigator;
   if (fp.deviceMemory) getter(nav && nav.prototype, 'deviceMemory', (orig) => function () { orig.call(this); return fp.deviceMemory; });
+  // navigator.platform the same way. Emulation.setUserAgentOverride's platform reaches only the
+  // page's first renderer: after a cross-site navigation (a new renderer) and in every worker,
+  // Chromium answers its own build's "Linux x86_64" under a Windows or macOS user agent. Given
+  // only for those (scriptFor): a Linux fingerprint's is Chromium's own everywhere.
+  if (fp.platform) getter(nav && nav.prototype, 'platform', (orig) => function () { orig.call(this); return fp.platform; });
 
   // WebGL: only the two unmasked strings (WEBGL_debug_renderer_info). The guest renders with
   // SwiftShader, whose name every detector knows; its limits and pixels are left as they are.
@@ -156,4 +162,11 @@ function ptStealth(fp, inWorker) {
     }
   }
 }
-if (typeof module !== 'undefined') module.exports = { ptStealth };
+
+/** The init script for one kind of global (what cdp-proxy.cjs injects): the fingerprint's
+ *  values only, as JSON. The platform only when it is not the guest's own (Linux). */
+const scriptFor = (f, inWorker) => `(${ptStealth.toString()})(${JSON.stringify({
+  deviceMemory: f?.deviceMemory, webgl: f?.webgl, voices: f?.voices, network: f?.network,
+  platform: f && f.platform !== 'linux' ? f.navigatorPlatform : undefined,
+})}, ${inWorker});`;
+if (typeof module !== 'undefined') module.exports = { ptStealth, scriptFor };

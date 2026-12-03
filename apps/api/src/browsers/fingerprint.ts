@@ -117,6 +117,8 @@ const NETWORK_VOICES: { name: string; lang: string }[] = [
   ['Google 普通话（中国大陆）', 'zh-CN'], ['Google 粤語（香港）', 'zh-HK'], ['Google 國語（臺灣）', 'zh-TW'],
 ].map(([name, lang]) => ({ name, lang }));
 const LOCAL_VOICES: Record<Platform, { name: string; lang: string }[]> = {
+  // None: Chrome on Linux reads the OS's voices (speech-dispatcher) only when started with
+  // --enable-speech-dispatcher (Chromium content/browser/speech/tts_linux.cc), which a desktop's is not.
   linux: [],
   windows: [['Microsoft David - English (United States)', 'en-US'], ['Microsoft Mark - English (United States)', 'en-US'],
     ['Microsoft Zira - English (United States)', 'en-US']].map(([name, lang]) => ({ name, lang })),

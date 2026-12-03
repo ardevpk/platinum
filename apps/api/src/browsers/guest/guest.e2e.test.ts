@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../image';
-import { fingerprintEnv, fingerprintFor } from '../fingerprint';
+import { type Fingerprint, fingerprintEnv, fingerprintFor } from '../fingerprint';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -23,8 +23,9 @@ function findChrome(): string | null {
 const chrome = findChrome();
 const PORT = 41000 + Math.floor(Math.random() * 2000);
 const procs: { kill: (s?: number) => void }[] = [];
-const profile = mkdtempSync(join(tmpdir(), 'pt-guest-test-'));
-afterAll(() => { for (const p of procs) p.kill(9); rmSync(profile, { recursive: true, force: true }); });
+const profiles: string[] = [];
+afterAll(() => { for (const p of procs) p.kill(9); for (const d of profiles) rmSync(d, { recursive: true, force: true }); });
+const chromeVersion = () => /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
 
 async function cdp(url: string) {
   const w = new WebSocket(url);
@@ -35,6 +36,24 @@ async function cdp(url: string) {
     const i = ++id; pend.set(i, (x) => r(x.result ?? x)); w.send(JSON.stringify({ id: i, method, params, sessionId }));
   });
   return { send, close: () => w.close() };
+}
+
+/** Chromium with the guest's switches and the fingerprint's env, the CDP proxy (on `port`, Chromium
+ *  on the next) in front of it, and a client of the proxy once it answers. */
+async function launch(fp: Fingerprint, port: number) {
+  const profile = mkdtempSync(join(tmpdir(), 'pt-guest-test-'));
+  profiles.push(profile);
+  const env = { ...process.env, ...fingerprintEnv(fp) } as Record<string, string>;
+  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
+    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+  procs.push(Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env, stdout: 'ignore', stderr: 'ignore' }));
+  procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+    env: { ...env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1' }, stdout: 'ignore', stderr: 'inherit',
+  }));
+  let c: Awaited<ReturnType<typeof cdp>> | null = null;
+  for (let i = 0; i < 100 && !c; i++) { await Bun.sleep(100); c = await cdp(`ws://127.0.0.1:${port}/`).catch(() => null); }
+  expect(c).not.toBeNull();
+  return c!;
 }
 
 const PROBE = `(async () => {
@@ -68,28 +87,18 @@ const PROBE = `(async () => {
 })()`;
 
 test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page and its worker, and no CDP', async () => {
-  const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
-  const fp = fingerprintFor('e2e', { country: 'DE' }, version);
-  const env = { ...process.env, ...fingerprintEnv(fp) } as Record<string, string>;
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${PORT + 1}`
-    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
-  procs.push(Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env, stdout: 'ignore', stderr: 'ignore' }));
-  procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-    env: { ...env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(PORT + 1), PT_PROXY_HOST: '127.0.0.1' }, stdout: 'ignore', stderr: 'inherit',
-  }));
-  let c: Awaited<ReturnType<typeof cdp>> | null = null;
-  for (let i = 0; i < 100 && !c; i++) { await Bun.sleep(100); c = await cdp(`ws://127.0.0.1:${PORT}/`).catch(() => null); }
-  expect(c).not.toBeNull();
+  const fp = fingerprintFor('e2e', { country: 'DE' }, chromeVersion());
+  const c = await launch(fp, PORT);
   // A page of its own origin, as any site (a data: URL is opaque and may not start a blob Worker).
   const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
   procs.push({ kill: () => site.stop(true) });
-  const { targetId } = await c!.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
-  const { sessionId } = await c!.send('Target.attachToTarget', { targetId, flatten: true });
-  await c!.send('Runtime.enable', {}, sessionId);
-  const res = await c!.send('Runtime.evaluate', { expression: PROBE, awaitPromise: true, returnByValue: true }, sessionId);
+  const { targetId } = await c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+  await c.send('Runtime.enable', {}, sessionId);
+  const res = await c.send('Runtime.evaluate', { expression: PROBE, awaitPromise: true, returnByValue: true }, sessionId);
   expect(res.exceptionDetails).toBeUndefined();
   const r = res.result.value;
-  c!.close();
+  c.close();
 
   expect(r.hit).toBe(0);
   expect(r.worker.h).toBe(0);
@@ -115,4 +124,51 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   expect(r.symbols).toBe(0);
   // console.table goes out as a log: a table of a large object costs no more than its log.
   expect(r.tableMs).toBeLessThan(10 * Math.max(r.logMs, 0.1));
+}, 30_000);
+
+// What a global reports: navigator.platform and its getter's source text (a worker's own
+// WorkerNavigator's). What follows it sends the result back.
+const PLATFORM_OF = 'const ptPlatform=()=>({p:navigator.platform,t:Function.prototype.toString.call('
+  + 'Object.getOwnPropertyDescriptor(self.WorkerNavigator?WorkerNavigator.prototype:Navigator.prototype,"platform").get)});';
+const PLATFORM_PROBE = `(async () => {
+  ${PLATFORM_OF}
+  const src =(reply) => URL.createObjectURL(new Blob([${JSON.stringify(PLATFORM_OF)} + reply], { type: 'text/javascript' }));
+  const dedicated = await new Promise((res) => { const w = new Worker(src('postMessage(ptPlatform())')); w.onmessage = (e) => res(e.data); });
+  const shared = await new Promise((res) => { const w = new SharedWorker(src('onconnect=(e)=>e.ports[0].postMessage(ptPlatform())')); w.port.onmessage = (e) => res(e.data); });
+  const reg = await navigator.serviceWorker.register('/sw.js');
+  const service = await new Promise((res) => { navigator.serviceWorker.onmessage = (e) => res(e.data); (reg.installing || reg.waiting || reg.active).postMessage(0); });
+  return { host: location.hostname, page: ptPlatform(), dedicated, shared, service };
+})()`;
+
+test.skipIf(!chrome)('navigator.platform is the fingerprint\'s after a cross-site navigation, in the page and every kind of worker', async () => {
+  const fp = fingerprintFor('e2e-windows', { country: 'US', platform: 'windows' }, chromeVersion());
+  expect(fp.navigatorPlatform).toBe('Win32');
+  const c = await launch(fp, PORT + 2);
+  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (q) => new URL(q.url).pathname === '/sw.js'
+    ? new Response(PLATFORM_OF + 'onmessage=(e)=>e.source.postMessage(ptPlatform())', { headers: { 'content-type': 'text/javascript' } })
+    : new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
+  procs.push({ kill: () => site.stop(true) });
+  const { targetId } = await c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+  await c.send('Runtime.enable', {}, sessionId);
+  const evaluate = async (expression: string) => {
+    const res = await c.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    expect(res.exceptionDetails).toBeUndefined();
+    return res.result.value;
+  };
+  const first = await evaluate('navigator.platform');
+  // 127.0.0.1 and localhost are two sites: the page goes on in a renderer of its own, which
+  // Emulation.setUserAgentOverride's platform does not reach.
+  await c.send('Page.navigate', { url: `http://localhost:${site.port}/` }, sessionId);
+  let host = null;
+  for (let i = 0; i < 100 && host !== 'localhost'; i++) {
+    await Bun.sleep(100);
+    host = (await c.send('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.hostname', returnByValue: true }, sessionId)).result?.value;
+  }
+  const r = await evaluate(PLATFORM_PROBE);
+  c.close();
+
+  expect(first).toBe('Win32');
+  const native = { p: 'Win32', t: 'function get platform() { [native code] }' };
+  expect(r).toEqual({ host: 'localhost', page: native, dedicated: native, shared: native, service: native });
 }, 30_000);

@@ -79,13 +79,14 @@ const builds: string[] = [];
 mock.module('../api/templates', () => {
   const { Hono: H } = require('hono');
   return {
-    templatesRoute: new H().post('/from-image', async (c: any) => {
+    // The headless template builds from a spec (image.ts BROWSER_KINDS), the headful one from its image.
+    templatesRoute: ['/from-spec', '/from-image'].reduce((app, route) => app.post(route, async (c: any) => {
       const body = await c.req.json();
       const id = await makeTemplate(pg);
       await pg`UPDATE templates SET name = ${body.name}, org_id = NULL, state = 'building' WHERE id = ${id}`;
       builds.push(id);
       return c.json({ id, state: 'building' }, 202);
-    }),
+    }), new H()),
   };
 });
 

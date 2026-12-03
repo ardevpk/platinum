@@ -19,6 +19,7 @@ import type { AuthCtx } from '../auth';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeHost, makeCreditAccount, cleanupOrg } from '../test/factories';
 import { templatesRoute } from './templates';
+import { BROWSER_KINDS } from '../browsers/image';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '';
@@ -111,4 +112,35 @@ dbTest('from-image still reads the captureCondition spelling', async () => {
   expect(r.status).toBe(202);
   const t = await row(r.body.id ?? r.body.template_id);
   expect(t.capture_condition).toEqual(CONDITION);
+});
+
+// The browser templates go through these routes too (browsers/service.ts buildTemplate posts each
+// kind's build to its route). The headless one is a spec build: its condition must arrive under
+// the one name from-spec reads, and its font step reach the host. Built here as this org's (a
+// global build is the operator's), from the very bodies the operator path sends.
+const templateOf = async (id: string) => {
+  const [t] = await pg!`SELECT capture, capture_condition, capture_env, entrypoint, image FROM templates WHERE id = ${id}`;
+  const [hc] = await pg!`SELECT op, payload FROM host_commands WHERE payload->>'templateId' = ${id}`;
+  return { t, hc };
+};
+
+dbTest('the headless browser template reaches its row and its host command whole through from-spec', async () => {
+  const { route, build: { global: _, ...build } } = BROWSER_KINDS.headless;
+  const r = await post(route, { ...build, name: 'capture-browser-headless' });
+  expect(r.status).toBe(202);
+  const { t, hc } = await templateOf(r.body.id);
+  expect([t.capture, t.capture_condition, t.capture_env]).toEqual(['stateful', build.capture_condition, build.capture_env]);
+  expect([t.image, t.entrypoint]).toEqual([build.base_image, build.entrypoint]);
+  expect(hc.op).toBe('template.build_from_spec');
+  expect([hc.payload.baseImage, hc.payload.steps, hc.payload.entrypoint]).toEqual([build.base_image, build.steps, build.entrypoint]);
+});
+
+dbTest('the headful browser template still builds from its image', async () => {
+  const { route, build: { global: _, ...build } } = BROWSER_KINDS.headful;
+  const r = await post(route, { ...build, name: 'capture-browser-headful' });
+  expect(r.status).toBe(202);
+  const { t, hc } = await templateOf(r.body.id);
+  expect([t.capture, t.capture_condition, t.image, t.entrypoint]).toEqual(['none', null, build.image, build.entrypoint]);
+  expect(hc.op).toBe('template.build_from_image');
+  expect([hc.payload.image, hc.payload.entrypoint]).toEqual([build.image, build.entrypoint]);
 });

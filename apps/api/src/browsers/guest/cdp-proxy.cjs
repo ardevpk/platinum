@@ -89,12 +89,7 @@ let fp = loadFp();
 
 // Beside this file, found from the path node was given (the guest ships this file minified, and
 // a minified module has no directory name of its own).
-const { ptStealth } = require(path.join(path.dirname(process.argv[1]), 'stealth.cjs'));
-
-/** The init script for one kind of global: the fingerprint's values only, as JSON. */
-const scriptFor = (f, inWorker) => `(${ptStealth.toString()})(${JSON.stringify({
-  deviceMemory: f?.deviceMemory, webgl: f?.webgl, voices: f?.voices, network: f?.network,
-})}, ${inWorker});`;
+const { scriptFor } = require(path.join(path.dirname(process.argv[1]), 'stealth.cjs'));
 
 /** Chrome's GREASE brand list for a major version (its user-agent utils; the same function as
  *  fingerprint.ts chromeBrands, which a test holds to this one). */

@@ -11,11 +11,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import {
-  BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
-  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
+  BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
+  DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
-import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
+import { TEMPLATE_CMD_MAX, specSteps } from '../api/templateSpecSteps';
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
 
@@ -41,11 +41,33 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
 });
 
 test('the guest starts Chromium as the unprivileged user and nothing of the image entrypoint', () => {
-  expect(BROWSER_TEMPLATE_BUILD.image).toContain('@sha256:');
+  expect(BROWSER_TEMPLATE_BUILD.base_image).toContain('@sha256:');
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/chromium.flags) ');
   expect(guestFiles(BROWSER_SUPERVISOR)['chromium.flags']).toStartWith('--headless=new --remote-debugging-port=9222 ');
   expect(BROWSER_SUPERVISOR).not.toContain('--remote-allow-origins');
   expect(BROWSER_SUPERVISOR).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
+});
+
+test('the headless template is the pinned image with the headful image\'s fonts installed by its build, not at boot', () => {
+  // A spec build, whose one step the templates route takes as it is; the headful one stays an image build.
+  expect([BROWSER_KINDS.headless.route, BROWSER_KINDS.headful.route]).toEqual(['/from-spec', '/from-image']);
+  expect<unknown>(specSteps.parse(BROWSER_TEMPLATE_BUILD.steps)).toEqual(BROWSER_TEMPLATE_BUILD.steps);
+  expect(BROWSER_TEMPLATE_BUILD).not.toHaveProperty('image');
+  expect(HEADFUL_TEMPLATE_BUILD).not.toHaveProperty('steps');
+  // from-spec reads the capture condition by this name alone: under the other, the template
+  // would be captured the moment its builder booted.
+  expect(BROWSER_TEMPLATE_BUILD).not.toHaveProperty('captureCondition');
+  // Every package once, the four the headless image already has among them, on one RUN line.
+  expect(new Set(DESKTOP_FONT_PACKAGES).size).toBe(32);
+  for (const p of ['fonts-noto-cjk', 'fonts-noto-color-emoji', 'fonts-noto-mono', 'fonts-nanum'] as const) expect(DESKTOP_FONT_PACKAGES).toContain(p);
+  const [step] = BROWSER_TEMPLATE_BUILD.steps;
+  expect(step.op).toBe('run');
+  expect(step.cmd).not.toContain('\n');
+  expect(step.cmd).toContain(`apt-get install -y --no-install-recommends ${DESKTOP_FONT_PACKAGES.join(' ')} && `);
+  // The fetched packages and lists go (the image's apt keeps every package it fetches), then fc-cache.
+  expect(step.cmd).toEndWith(' && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f');
+  // Nothing is fetched at boot, and the entrypoint holds no font package.
+  expect(BROWSER_TEMPLATE_BUILD.entrypoint).not.toMatch(/apt-get|fonts-/);
 });
 
 /** The watch script as the supervisor writes it into the guest. */
@@ -314,7 +336,7 @@ const exited = (p: ReturnType<typeof Bun.spawn>, ms: number) =>
 test('the template is captured held before Chromium, with the builder env, never with a running Chromium', () => {
   expect(BROWSER_TEMPLATE_BUILD.capture).toBe('stateful');
   expect(BROWSER_TEMPLATE_BUILD.capture_env).toEqual({ PT_BROWSER_CAPTURE: '1' });
-  expect(BROWSER_TEMPLATE_BUILD.captureCondition.cmd).toBe('test -f /run/pt-browser/warm');
+  expect(BROWSER_TEMPLATE_BUILD.capture_condition.cmd).toBe('test -f /run/pt-browser/warm');
   const hold = BROWSER_SUPERVISOR.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
   const ready = BROWSER_SUPERVISOR.indexOf(': >/run/pt-browser/warm');
   const killAll = BROWSER_SUPERVISOR.indexOf('kill -9', hold);

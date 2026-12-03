@@ -16,8 +16,34 @@ const BROWSER_IMAGE = 'docker.io/onkernel/chromium-headless@sha256:3d8e0ae1995b0
 
 /** The headful variant's image: the same upstream commit (af957dc) as BROWSER_IMAGE, so the same
  *  Chromium build, plus an X server (Xvfb), a window manager (openbox) and a desktop's font set
- *  (about thirty font packages against the headless image's four). amd64 only. */
+ *  (DESKTOP_FONT_PACKAGES, which the headless template installs too). amd64 only. */
 const HEADFUL_IMAGE = 'docker.io/onkernel/chromium-headful@sha256:de0a4992b546f880ce13a1aa58235be11b9e1185133fde5ec790b8fad0de0559';
+
+/** The headful image's font packages, as its Dockerfile installs them (read off the image's
+ *  history at the pin). The headless image has four of them (Noto CJK, emoji and mono, Nanum), so
+ *  its Chromium found 7 of 60 common families where the headful one found 51, and fingerprinters
+ *  saw it: no fonts at all, or "masking detected", on headless alone. */
+export const DESKTOP_FONT_PACKAGES = [
+  'fonts-liberation', 'fonts-liberation2', 'fonts-noto-cjk', 'fonts-noto-color-emoji', 'fonts-noto-core', 'fonts-noto-mono',
+  'fonts-nanum', 'fonts-dejavu-core', 'fonts-dejavu-extra', 'fonts-freefont-ttf', 'fonts-ubuntu', 'fonts-opensymbol',
+  'fonts-roboto', 'fonts-croscore', 'fonts-smc-chilanka', 'fonts-hosny-amiri', 'fonts-indic', 'fonts-kacst', 'fonts-kacst-one',
+  'fonts-khmeros-core', 'fonts-lao', 'fonts-lklug-sinhala', 'fonts-sil-abyssinica', 'fonts-sil-padauk', 'fonts-thai-tlwg',
+  'fonts-tibetan-machine', 'fonts-sarai', 'fonts-urw-base35', 'fonts-crosextra-carlito', 'fonts-crosextra-caladea',
+  'fonts-lato', 'fonts-font-awesome',
+] as const;
+
+/** The headless template's one build step: those fonts from Ubuntu's archive (the image is Ubuntu
+ *  22.04), then fc-cache as the headful image runs it. The image keeps every package apt fetches
+ *  (its apt config), so they and the lists are removed: the template grows by the fonts alone
+ *  (163 MB unpacked) and the build by about 80 s (a dev box). With it, the pinned headless image's fonts
+ *  (files and families, as fc-list names them) are the headful image's, and its Chromium finds
+ *  the same 51 of 60 (2026-12-03). In the build, not the entrypoint: nothing is fetched at boot,
+ *  and the entrypoint's cap (TEMPLATE_CMD_MAX) is not touched. */
+const DESKTOP_FONTS_STEP = {
+  op: 'run',
+  cmd: `export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y --no-install-recommends ${
+    DESKTOP_FONT_PACKAGES.join(' ')} && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f`,
+} as const;
 
 /** A browser is headless (the default) or headful: a real Chromium window on a virtual display. */
 export type BrowserKind = 'headless' | 'headful';
@@ -488,9 +514,13 @@ export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, HEADFUL_FINGERPRINT_
  *  (infra/scripts/template-from-docker.sh), so the script goes in escaped for double quotes. */
 export const forDoubleQuotes = (s: string) => s.replace(/[\\"$`]/g, '\\$&');
 
-/** Everything that goes into the template. Any change to it is a new template (below). */
+/** Everything that goes into the template. Any change to it is a new template (below). A spec
+ *  build (POST /v1/templates/from-spec): the pinned image and one step on it, the desktop's fonts
+ *  (DESKTOP_FONTS_STEP). The host hands the entrypoint to the same template-from-docker.sh as an
+ *  image build. That route reads the capture condition as capture_condition only. */
 const BROWSER_RECIPE = {
-  image: BROWSER_IMAGE,
+  base_image: BROWSER_IMAGE,
+  steps: [DESKTOP_FONTS_STEP],
   entrypoint: forDoubleQuotes(BROWSER_SUPERVISOR),
   default_cpu: BROWSER_SANDBOX.cpu,
   default_ram_mb: BROWSER_SANDBOX.ram_mb,
@@ -500,7 +530,7 @@ const BROWSER_RECIPE = {
   // before the CDP proxy and Chromium (CAPTURE_HOLD); a create restores it instead of booting.
   // The headful template stays a cold boot.
   capture: 'stateful',
-  captureCondition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
+  capture_condition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
   capture_env: { [CAPTURE_ENV]: '1' },
 } as const;
 
@@ -529,11 +559,12 @@ export function envFor(templateName: string): Record<string, string> | undefined
 export const BROWSER_TEMPLATE = `${BROWSER_TEMPLATE_PREFIXES[0]}${BROWSER_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
   createHash('sha256').update(JSON.stringify(BROWSER_RECIPE)).digest('hex').slice(0, 8)}`;
 
-/** Body for POST /v1/templates/from-image (global, admin only). */
+/** Body for POST /v1/templates/from-spec (global, admin only). */
 export const BROWSER_TEMPLATE_BUILD = { global: true, name: BROWSER_TEMPLATE, ...BROWSER_RECIPE } as const;
 
-/** The headful template: its own image and supervisor, the same sandbox shape. Bigger than the
- *  headless one by the image (2.67 GB unpacked against 2.21 GB). */
+/** The headful template: its own image and supervisor, the same sandbox shape, built from the
+ *  image as it is (POST /v1/templates/from-image). Bigger than the headless one: 2.67 GB
+ *  unpacked against 2.21 GB and its 163 MB of fonts. */
 const HEADFUL_RECIPE = {
   image: HEADFUL_IMAGE,
   entrypoint: forDoubleQuotes(HEADFUL_SUPERVISOR),
@@ -554,10 +585,10 @@ export const HEADFUL_TEMPLATE = `${HEADFUL_TEMPLATE_PREFIXES[0]}${HEADFUL_IMAGE.
 export const HEADFUL_TEMPLATE_BUILD = { global: true, name: HEADFUL_TEMPLATE, ...HEADFUL_RECIPE } as const;
 
 /** Everything a create of one kind needs: the template it runs on, the names an earlier recipe
- *  of that kind had, the build body, and the sandbox size. */
+ *  of that kind had, the build body and the templates route it goes to, and the sandbox size. */
 export const BROWSER_KINDS = {
-  headless: { template: BROWSER_TEMPLATE, prefixes: BROWSER_TEMPLATE_PREFIXES, build: BROWSER_TEMPLATE_BUILD, sandbox: BROWSER_SANDBOX },
-  headful: { template: HEADFUL_TEMPLATE, prefixes: HEADFUL_TEMPLATE_PREFIXES, build: HEADFUL_TEMPLATE_BUILD, sandbox: HEADFUL_SANDBOX },
+  headless: { template: BROWSER_TEMPLATE, prefixes: BROWSER_TEMPLATE_PREFIXES, build: BROWSER_TEMPLATE_BUILD, route: '/from-spec', sandbox: BROWSER_SANDBOX },
+  headful: { template: HEADFUL_TEMPLATE, prefixes: HEADFUL_TEMPLATE_PREFIXES, build: HEADFUL_TEMPLATE_BUILD, route: '/from-image', sandbox: HEADFUL_SANDBOX },
 } as const satisfies Record<BrowserKind, unknown>;
 
 /** The kind a browser is, read off its sandbox's template name. */

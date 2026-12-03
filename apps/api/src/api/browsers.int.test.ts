@@ -37,9 +37,9 @@ let cdpUp = true;
 let probes = 0;
 let listening = true;
 let listens = 0;
-// The template builds the browsers module started: each lands a `building` row
-// of its name, as the real route does.
-const builds: { body: any; id: string }[] = [];
+// The template builds the browsers module started, with the templates route each
+// went to: each lands a `building` row of its name, as the real route does.
+const builds: { route: string; body: any; id: string }[] = [];
 
 // The sandbox layer as the browsers module sees it: create lands a row with the
 // private port-3000 exposure the real create writes; delete tombstones it.
@@ -122,15 +122,14 @@ mock.module('../invmAgent', () => ({
 }));
 mock.module('../api/templates', () => {
   const { Hono: H } = require('hono');
-  return {
-    templatesRoute: new H().post('/from-image', async (c: any) => {
-      const body = await c.req.json();
-      const id = await makeTemplate(pg);
-      await pg`UPDATE templates SET name = ${body.name}, org_id = NULL, state = 'building' WHERE id = ${id}`;
-      builds.push({ body, id });
-      return c.json({ id, state: 'building' }, 202);
-    }),
+  const build = (route: string) => async (c: any) => {
+    const body = await c.req.json();
+    const id = await makeTemplate(pg);
+    await pg`UPDATE templates SET name = ${body.name}, org_id = NULL, state = 'building' WHERE id = ${id}`;
+    builds.push({ route, body, id });
+    return c.json({ id, state: 'building' }, 202);
   };
+  return { templatesRoute: new H().post('/from-image', build('/from-image')).post('/from-spec', build('/from-spec')) };
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
@@ -632,7 +631,7 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
       expect(c.body.envVars.CHROME_USER_DATA_DIR).toBe('/var/lib/platinum-browser/profile');
     }
     // Once: the first build's row stops the second create from starting another.
-    expect(builds.map((b) => b.body)).toEqual([BROWSER_TEMPLATE_BUILD]);
+    expect(builds.map((b) => [b.route, b.body])).toEqual([['/from-spec', BROWSER_TEMPLATE_BUILD]]);
 
     // A failed build is not retried at once; one older than the retry interval is.
     await pg`UPDATE templates SET state = 'failed' WHERE id = ${builds[0].id}`;
@@ -699,7 +698,7 @@ dbTest('the operator builds the headful template with {"headful": true}, once', 
     expect((await asAdmin({ headful: 'yes' })).status).toBe(400);
     const first = await asAdmin({ headful: true });
     expect(first.status).toBe(202);
-    expect(builds.map((b) => b.body)).toEqual([HEADFUL_TEMPLATE_BUILD]);
+    expect(builds.map((b) => [b.route, b.body])).toEqual([['/from-image', HEADFUL_TEMPLATE_BUILD]]);
     const again = await asAdmin({ headful: true });
     expect(again.body).toMatchObject({ name: HEADFUL_TEMPLATE, state: 'building' });
     // No body is the headless template, as before: already there, nothing built.
