@@ -43,6 +43,11 @@ mock.module('../compat/core/dispatch', () => ({
       return { status: 201, body: { id, state: 'running', via: 'cold-boot', exposed: [{ port: 3000, public: false }] } };
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
+    if (method === 'POST' && (path.endsWith('/pause') || path.endsWith('/resume'))) {
+      const stop = path.endsWith('/pause');
+      await pg`UPDATE sandboxes SET state = ${stop ? 'stopped' : 'running'} WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: { state: stop ? 'stopped' : 'running' } };
+    }
     if (method === 'DELETE' && !path.includes('/expose/')) {
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
@@ -255,6 +260,55 @@ dbTest('a browser created from a sealed profile never saves into an exportable o
   expect((await call(orgA, 'DELETE', `/v1/browsers/profiles/${sealed}`)).status).toBe(200);
   expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: open })).body.code).toBe('profile_sealed');
   for (const x of [b, plain]) await call(orgA, 'DELETE', `/v1/browsers/${x.body.id}`);
+}, 30_000);
+
+dbTest('a browser comes to hold sealed state later, and is marked: its profile sealed after it started, or a save into a sealed profile', async () => {
+  const open = (await newProfile('later-open')).id;
+  const target = (await newProfile('later-target')).id;
+  // (a) Started from an exportable profile, which is then sealed: marked at the seal.
+  expect((await call(orgA, 'PUT', `/v1/browsers/profiles/${open}/state`, PW_STATE)).status).toBe(200);
+  const a = await call(orgA, 'POST', '/v1/browsers', { name: 'later-a', profile_id: open });
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${a.body.id}`)[0].sealed_at).toBeNull();
+  expect((await call(orgA, 'PATCH', `/v1/browsers/profiles/${open}`, { exportable: false })).status).toBe(200);
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${a.body.id}`)[0].sealed_at).not.toBeNull();
+  guestState = PW_STATE;
+  expect((await call(orgA, 'POST', `/v1/browsers/${a.body.id}/save-profile`, { profile_id: target })).body.code).toBe('profile_sealed');
+  // A seal that reached this region's browsers only through the profile (another region sealed it): the
+  // save itself finds it, marks the browser, and refuses.
+  const a2 = await call(orgA, 'POST', '/v1/browsers', { name: 'later-a2', profile_id: target });
+  const other = (await newProfile('later-other')).id;
+  await pg`UPDATE browser_profiles SET exportable = false WHERE id = ${target}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${a2.body.id}/save-profile`, { profile_id: other })).body.code).toBe('profile_sealed');
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${a2.body.id}`)[0].sealed_at).not.toBeNull();
+
+  // (b) A browser with no profile signs in, then saves into a sealed profile: marked from then on.
+  const sealed = (await newProfile('later-sealed', { exportable: false })).id;
+  const b = await call(orgA, 'POST', '/v1/browsers', { name: 'later-b' });
+  expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: other })).status).toBe(200);
+  expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: sealed })).status).toBe(200);
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${b.body.id}`)[0].sealed_at).not.toBeNull();
+  expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: other })).body.code).toBe('profile_sealed');
+  // Another org's caller cannot mark a browser it does not own by naming it.
+  const theirs = (await call(orgB, 'POST', '/v1/browsers/profiles', { name: 'later-theirs', exportable: false })).body.id;
+  const c = await call(orgA, 'POST', '/v1/browsers', { name: 'later-c' });
+  expect((await call(orgB, 'POST', `/v1/browsers/${c.body.id}/save-profile`, { profile_id: theirs })).status).toBe(404);
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${c.body.id}`)[0].sealed_at).toBeNull();
+  for (const x of [a, a2, b, c]) await call(orgA, 'DELETE', `/v1/browsers/${x.body.id}`);
+}, 30_000);
+
+dbTest('a sealed browser still works through /v1/browsers: create, CDP URL, save into its sealed profile, pause and resume', async () => {
+  const sealed = (await newProfile('works-sealed', { exportable: false })).id;
+  expect((await call(orgA, 'PUT', `/v1/browsers/profiles/${sealed}/state`, PW_STATE)).status).toBe(200);
+  const b = await call(orgA, 'POST', '/v1/browsers', { name: 'works', profile_id: sealed });
+  expect([b.status, b.body.status]).toEqual([201, 'running']);
+  expect(b.body.cdp_url).toMatch(/^wss?:/);
+  const url = await call(orgA, 'POST', `/v1/browsers/${b.body.id}/cdp-url`, {});
+  expect([url.status, typeof url.body.cdp_url]).toEqual([200, 'string']);
+  guestState = PW_STATE;
+  expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: sealed })).status).toBe(200);
+  expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/pause`)).body.status).toBe('paused');
+  expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/resume`)).status).toBe(200);
+  expect((await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`)).status).toBe(200);
 }, 30_000);
 
 dbTest('a sealed profile can never be unsealed, by the API or by a direct UPDATE; its owner can still delete it', async () => {

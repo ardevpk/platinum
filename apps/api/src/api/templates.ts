@@ -2157,6 +2157,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ('deny' in scope) return scope.deny;
     const [snap] = await db.select().from(snapshots).where(eq(snapshots.id, body.snapshot_id)).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
+    // A snapshot of a sealed browser's sandbox holds that profile's state (browsers/sealedSandbox.ts).
+    const { browserSandboxSealed, sealedRefusal } = await import('../browsers/sealedSandbox');
+    if (snap.sandboxId && await browserSandboxSealed(snap.sandboxId)) {
+      const refusal = sealedRefusal('making a template from its snapshot');
+      return c.json(refusal.body, refusal.status);
+    }
     // The snapshot's manifest_key is the on-disk path; rootfs lives next to it.
     const tplId = `tpl_${ulid()}`;
     const rootfsPath = (snap as any).manifestKey ?? `/var/platinum/data/snapshots/${snap.sandboxId}/${snap.id}/rootfs-template.ext4`;

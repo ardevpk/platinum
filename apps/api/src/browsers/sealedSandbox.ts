@@ -1,0 +1,123 @@
+// A browser that holds a sealed profile's state (browsers.sealed_at, browsers/profiles.ts) runs in a
+// sandbox whose disk holds that state: Chromium's profile directory, cookies included. The browsers
+// API never hands it out, so the sandbox API must not either: every sandbox route that reads,
+// writes or copies its disk, or runs code in it, is refused for that sandbox, whatever the key (an
+// org admin key and the operator's token included), as a sealed profile's download is.
+//
+// What stays open is what the browsers service itself sends through the sandbox route (service.ts
+// sbxCall): reads, pause and resume, stop and start, delete, and the private exposure of the
+// browser's own CDP port. Its guest steps (the profile's load and save, the CDP filter, probes) go
+// to the guest agent directly (invmAgent.ts), never through these routes.
+//
+// A browser is known as such by its sandbox's metadata.browser_id, which only the service writes
+// (api/sandboxes.ts serviceMetadataOf), so any other sandbox costs nothing here. Its seal is its row's
+// sealed_at, or (marked here the first time it is asked) the profile its sandbox started from
+// (metadata.browser_profile_id) having been sealed since: a profile sealed in another region marks
+// that region's browsers when their sandbox is next asked for. A seal is never undone, so a sealed
+// answer is kept for good in this process; an unsealed one is never kept.
+
+import { sql } from 'drizzle-orm';
+import { db } from '../db/client';
+
+/** The browser's own CDP port (image.ts BROWSER_PORT). */
+const BROWSER_CDP_PORT = 3000;
+export const PROFILE_SEALED_CODE = 'profile_sealed';
+
+interface SealedRoute {
+  /** Matched against the path after the router's mount prefix, `/:id/...`. */
+  test: RegExp;
+  /** Only these methods; every method when absent. */
+  methods?: ReadonlyArray<string>;
+  /** What the caller tried, in words, for the error. */
+  what: string;
+}
+
+// Every route here reads, writes or copies the disk, or runs code in the guest. Not here, and so
+// open: GET /:id and the list, the control-plane reads (metrics, usage, events, network, children),
+// pause, resume, stop, start, restart, archive, resize, migrate, delete, the network policy, and
+// expose, which is checked on its body (sealedExposeRefusal): the browser's own CDP port must stay.
+const SEALED_ROUTES: ReadonlyArray<SealedRoute> = [
+  { test: /^\/[^/]+\/(exec|run-code)$/, what: 'running a command' },
+  { test: /^\/[^/]+\/processes(\/|$)/, what: 'running a process' },
+  { test: /^\/[^/]+\/schedules(\/|$)/, what: 'scheduling a process' },
+  { test: /^\/[^/]+\/terminal(\/|$)/, what: 'an interactive terminal' },
+  { test: /^\/[^/]+\/files(\/|$)/, what: 'filesystem access' },
+  { test: /^\/[^/]+\/ssh-keys$/, what: 'installing SSH keys' },
+  // The env reaches every process the guest starts after it (LD_PRELOAD, NODE_OPTIONS): code, in effect.
+  { test: /^\/[^/]+\/env$/, what: 'changing the environment' },
+  { test: /^\/[^/]+\/snapshots?(\/|$)/, what: 'snapshots' },
+  { test: /^\/[^/]+\/restore$/, what: 'restoring a snapshot onto it' },
+  { test: /^\/[^/]+\/(fork|clone)$/, what: 'copying it (fork or clone)' },
+  { test: /^\/[^/]+\/(backup|restore-from-backup)$/, what: 'backups' },
+  // Operator routes: a guest-staged binary run as PID 1, a guest file read.
+  { test: /^\/[^/]+\/agent\/upgrade$/, what: 'upgrading the guest agent' },
+  { test: /^\/[^/]+\/logs$/, what: 'reading its log files' },
+  // The volume routes (api/volumes.ts): attach, detach, commit, pull, and the layout.
+  { test: /^\/[^/]+\/volumes(\/|$)/, methods: ['POST', 'PUT', 'PATCH', 'DELETE'], what: 'attaching volumes' },
+  { test: /^\/[^/]+\/layout$/, what: 'mounting volumes' },
+];
+
+/** What a request to a sealed browser's sandbox would do, in words, or null when the route stays open. */
+export function sealedRouteFor(method: string, path: string): string | null {
+  const m = method.toUpperCase();
+  for (const r of SEALED_ROUTES) if (r.test.test(path) && (!r.methods || r.methods.includes(m))) return r.what;
+  return null;
+}
+
+export function sealedRefusal(what: string): { status: 403; body: { error: string; code: typeof PROFILE_SEALED_CODE } } {
+  return {
+    status: 403,
+    body: {
+      error: `this sandbox runs a browser that holds a sealed profile's state (exportable: false): ${what} is refused for every key, `
+        + 'so that state never leaves it. Use /v1/browsers for this browser.',
+      code: PROFILE_SEALED_CODE,
+    },
+  };
+}
+
+/** POST /:id/expose on a sealed browser's sandbox: only the browser's own CDP port, privately, over
+ *  http, as the browsers service asks for it. Anything else (Chromium's own DevTools port) is refused. */
+export function sealedExposeRefusal(body: { port?: unknown; public?: unknown; protocol?: unknown; direct?: unknown; proxy_protocol?: unknown }) {
+  const own = body.port === BROWSER_CDP_PORT && body.public !== true
+    && (body.protocol === undefined || body.protocol === 'http') && body.direct !== true && body.proxy_protocol === undefined;
+  return own ? null : sealedRefusal('exposing a port other than the browser\'s own CDP port, privately');
+}
+
+const sealedSandboxes = new Set<string>();
+/** Without the row's metadata (the narrow re-expose read, about 10 a second on prod), an unsealed
+ *  answer is kept for this long, so a re-expose costs no read; a later seal is honoured after it. */
+const UNSEALED_TTL_MS = 5_000;
+const unsealedUntil = new Map<string, number>();
+
+/** Whether this sandbox runs a browser that holds a sealed profile's state. `metadata`: the sandbox
+ *  row's, already read by the caller (a sandbox that is no browser's then costs nothing); left out,
+ *  one read here, and an unsealed answer is kept UNSEALED_TTL_MS. */
+export async function browserSandboxSealed(sandboxId: string, metadata?: unknown): Promise<boolean> {
+  if (sealedSandboxes.has(sandboxId)) return true;
+  if (metadata !== undefined && !(metadata && typeof metadata === 'object' && typeof (metadata as Record<string, unknown>).browser_id === 'string')) return false;
+  if (metadata === undefined && (unsealedUntil.get(sandboxId) ?? 0) > Date.now()) return false;
+  const rows = await db.execute(sql`
+    SELECT b.id, b.sealed_at IS NOT NULL AS marked, COALESCE(p.exportable, true) AS exportable
+      FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+      LEFT JOIN browser_profiles p ON p.id = s.metadata ->> 'browser_profile_id' AND p.org_id = b.org_id
+     WHERE b.sandbox_id = ${sandboxId}
+     LIMIT 1`) as unknown as { id: string; marked: boolean; exportable: boolean }[];
+  const r = rows[0];
+  if (!r || (!r.marked && r.exportable)) {
+    if (metadata === undefined) {
+      if (unsealedUntil.size >= 100_000) unsealedUntil.clear();
+      unsealedUntil.set(sandboxId, Date.now() + UNSEALED_TTL_MS);
+    }
+    return false;
+  }
+  // Its profile was sealed after it started: marked now, for good.
+  if (!r.marked) await db.execute(sql`UPDATE browsers SET sealed_at = COALESCE(sealed_at, now()) WHERE id = ${r.id}`);
+  if (sealedSandboxes.size >= 100_000) sealedSandboxes.clear();
+  sealedSandboxes.add(sandboxId);
+  return true;
+}
+
+/** A browser was just marked sealed: this process refuses its sandbox's routes at once. */
+export function noteSealedSandbox(sandboxId: string | null | undefined): void {
+  if (sandboxId) { sealedSandboxes.add(sandboxId); unsealedUntil.delete(sandboxId); }
+}
