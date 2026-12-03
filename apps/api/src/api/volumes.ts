@@ -26,6 +26,7 @@ import { wakeHost } from '../commandWake';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
 import { runtimeRefusal } from '../runtimeGate';
+import { isSealedSandbox, sealedRefusal, sealedRouteFor } from '../sealedSandboxGate';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, apiPath, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
@@ -1805,7 +1806,25 @@ async function runtimeVolumeGate(c: any, next: () => Promise<void>) {
   return next();
 }
 
+// A sealed browser's sandbox (sealedSandboxGate.ts) takes no volume: attach, detach, commit, pull and
+// PTXP's layout are refused for every key. Before the other gates, which may 404 first otherwise.
+async function sealedVolumeGate(c: any, next: () => Promise<void>) {
+  const id = c.req.param('id');
+  const path = c.req.path.slice(c.req.path.indexOf('/' + id));
+  const gate = sealedRouteFor(c.req.method, path);
+  if (!gate) return next();
+  const auth = c.get('auth') as AuthCtx;
+  const [sbx] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes)
+    .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  if (!sbx || !isSealedSandbox(sbx.metadata)) return next(); // the route's own answer
+  const refusal = sealedRefusal(gate.what);
+  return c.json(refusal.body, refusal.status);
+}
+
 export const sandboxVolumesRoute = new Hono<Env>()
+  .use('/:id/volumes', sealedVolumeGate)
+  .use('/:id/volumes/*', sealedVolumeGate)
+  .use('/:id/layout', sealedVolumeGate)
   .use('/:id/volumes', volumeGate)
   .use('/:id/volumes/*', volumeGate)
   .use('/:id/volumes', runtimeVolumeGate)

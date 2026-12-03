@@ -32,6 +32,7 @@ import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInput
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { BROWSER_PROFILE_SEALED } from '../sealedSandboxGate';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -329,8 +330,9 @@ const PROFILE_SEALED = 'profile_sealed';
 const sealedFullCdp = () => new BrowserError(403, PROFILE_SEALED,
   'this profile is sealed (exportable: false): a browser started from it has cdp_access "restricted", '
   + 'because a full CDP URL reads every cookie; leave cdp_access out or ask for "restricted"');
-/** Reserved sandbox metadata (sandboxes.ts stripReservedMetadata): the browser started from a sealed profile. */
-export const BROWSER_PROFILE_SEALED = 'browser_profile_sealed';
+/** Reserved sandbox metadata (sandboxes.ts stripReservedMetadata): the browser started from a sealed profile.
+ *  The sandbox routes refuse disk and code access on a sandbox that carries it (sealedSandboxGate.ts). */
+export { BROWSER_PROFILE_SEALED };
 
 type CreateInput = {
   name?: string; idle_timeout_minutes?: number; region?: string;

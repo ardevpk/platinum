@@ -174,7 +174,7 @@ What it cannot stop:
 - A page script reads what the page itself can. `document.cookie` returns the cookies that are not httpOnly. `localStorage` and tokens kept in the page are readable too.
 - While it holds the URL, the agent acts as the signed-in user. It can browse, buy and send as them.
 - A site that shows its own session cookie in a page gives it away.
-- An API key with access to the browser's sandbox controls it fully. Keep API keys away from the agent; give it the CDP URL only.
+- An API key with access to the browser's sandbox controls it fully. Keep API keys away from the agent; give it the CDP URL only. A browser started from a [sealed profile](#sealed-profiles) is the exception: its sandbox refuses that access to every key.
 
 So the guarantee is narrow: httpOnly cookies and stored credentials cannot be exported through CDP. Restricted CDP does not stop an agent from misusing a session it is driving.
 
@@ -458,15 +458,14 @@ A browser started from a sealed profile stays sealed for its whole life:
 
 - Its CDP is restricted, so a holder of its CDP URL cannot read its cookies or stored site data. CDP URLs minted later, after a rotate or a resume, are restricted too.
 - `save-profile` writes it only into a sealed profile. Saving it into an exportable profile fails with `403 profile_sealed`, so its state never reaches a download. This still holds after the sealed profile is deleted. The audit log records each refusal.
+- Its sandbox (the browser's `sandbox_id`) is sealed too. The [sandbox API](sandboxes.md) refuses every call that reads, writes or copies its disk, or runs code in it, with `403 profile_sealed`, for every API key, an admin key included. That covers files, commands, processes, schedules, the terminal, SSH keys, its environment, snapshots and restores, fork, clone, backups, volumes, and exposing any port other than the browser's own CDP port, privately. The E2B and Daytona compatible APIs refuse the same calls. Reads, pause, resume, stop, start and delete still work.
 
-So the browsers API never hands out a sealed profile's state: not as a download, not over CDP, and not through another profile.
+So the API never hands out a sealed profile's state: not as a download, not over CDP, not through another profile, and not from the browser's disk.
 
 What sealing does not stop:
 
 - A page script reads what the page itself can, such as cookies that are not httpOnly and `localStorage`. An agent that drives the browser acts as the signed-in user. See [Restricted CDP](#restricted-cdp).
-- A key that can read files or run commands in the browser's sandbox can read the profile directory on its disk. That is any key with `sandboxes:read` (file reads), `sandboxes:write` (commands, files and the terminal), a `sandbox:<id>` scope naming that sandbox, or `*`. The browser's `sandbox_id` names its sandbox.
-
-If you run browsers for your own users, give the agents that drive them [API keys](api-keys.md#scope-a-key) scoped to `browsers` only. Keep sandbox access for your own back end.
+- Keeping the cookie jar from a CDP client rests on the restricted CDP filter. It lists the methods it allows, so a method Chromium adds later is refused until Platinum lists it. See [Restricted CDP](#restricted-cdp) for what it refuses.
 
 ## Tag browsers and profiles
 
@@ -643,8 +642,7 @@ A saved profile is a credential too. Its session cookies can sign in without a p
 - Profiles are stored encrypted.
 - Every save, upload, and download is recorded in the [audit log](audit.md).
 - A `browsers:read` key sees profile metadata only. Downloading the state needs `browsers:write`.
-- No key can download a [sealed profile](#sealed-profiles), an admin key included. Its browsers have restricted CDP and save only into sealed profiles.
-- A key with sandbox access can read a browser's files, profile included. Give agents keys scoped to `browsers` only.
+- No key can download a [sealed profile](#sealed-profiles), an admin key included. Its browsers have restricted CDP, save only into sealed profiles, and their sandboxes refuse file, command and copy access to every key.
 - Keep downloaded state files out of source control.
 
 ## Errors
@@ -656,7 +654,7 @@ Errors use the standard `{ error, code }` shape.
 | `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
 | `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
-| `profile_sealed` | 403 | The profile is sealed. No key can download its state. Also: a create from a sealed profile asked for `cdp_access: "full"`, or a browser started from a sealed profile was saved into an exportable profile. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state. Also: a create from a sealed profile asked for `cdp_access: "full"`, a browser started from a sealed profile was saved into an exportable profile, or a sandbox call would read, copy or run code in such a browser's sandbox. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
 | `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |

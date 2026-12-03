@@ -3933,8 +3933,12 @@ const server = Bun.serve(scopeServe({
       {
         const { sandboxes } = await import('./db/schema');
         const { eq } = await import('drizzle-orm');
+        const { sql } = await import('drizzle-orm');
+        const { BROWSER_PROFILE_SEALED } = await import('./sealedSandboxGate');
+        // Only the sealed-browser tag of the metadata (terminalPreflight), not the whole column.
         const [row] = await db.select({
           orgId: sandboxes.orgId, state: sandboxes.state, runtime: sandboxes.runtime, deletedAt: sandboxes.deletedAt,
+          sealed: sql<boolean>`coalesce(${sandboxes.metadata} ->> ${sql.raw(`'${BROWSER_PROFILE_SEALED}'`)} = 'true', false)`,
         }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
         const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
         if (refused) return refused;

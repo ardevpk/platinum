@@ -212,7 +212,7 @@ class BrowserProfile(BaseModel):
     saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
     created_at: str
     updated_at: str
-    exportable: bool = Field(..., description="false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. A browser started from it has cdp_access restricted, and saves only into sealed profiles, even after this profile is deleted. A key that can read files or run commands in that browser's sandbox (sandboxes:read or sandboxes:write, sandbox:<id>, or *) can still read its profile directory.")
+    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. A browser started from it has cdp_access restricted, and saves only into sealed profiles, even after this profile is deleted; its sandbox refuses file, command, copy and volume access, and any exposure but its own CDP port, with 403 profile_sealed for every key.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
 
 

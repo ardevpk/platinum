@@ -20,6 +20,7 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE } from '../browsers/image';
+import { sealedExposeRefusal, sealedRouteFor } from '../sealedSandboxGate';
 
 // Profiles are encrypted under secrets.ts's key.
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -287,6 +288,27 @@ dbTest('later CDP URLs of a sealed profile\'s browser (cdp-url, rotate, resume) 
     'DELETE /:sbx/expose/3000', 'POST /:sbx/pause', 'POST /:sbx/resume',
   ]);
   await call('DELETE', `/v1/browsers/${browser.id}`);
+}, 30_000);
+
+dbTest('a sealed browser\'s whole life asks the sandbox route only for what the sandbox seal leaves open', async () => {
+  reset();
+  const { browser } = await sealedBrowser('whole-life');
+  const sealedTarget = await newProfile('whole-life-sealed', { exportable: false });
+  expect((await call('POST', `/v1/browsers/${browser.id}/save-profile`, { profile_id: sealedTarget })).status).toBe(200);
+  expect((await call('POST', `/v1/browsers/${browser.id}/pause`)).status).toBe(200);
+  expect((await call('POST', `/v1/browsers/${browser.id}/resume`)).status).toBe(200);
+  expect((await call('POST', `/v1/browsers/${browser.id}/cdp-url`, { rotate: true })).status).toBe(200);
+  expect((await call('DELETE', `/v1/browsers/${browser.id}`)).status).toBe(200);
+  // Every sandbox call the service made: none is one the seal refuses (sealedSandboxGate.ts), and
+  // api/sandboxes.sealedGate.int.test.ts sends these same calls to the real route for a sealed sandbox.
+  const refused = calls.filter((c) => c.path !== '/' && (sealedRouteFor(c.method, c.path)
+    || (c.method === 'POST' && c.path.endsWith('/expose') && sealedExposeRefusal(c.body))));
+  expect(refused).toEqual([]);
+  expect([...new Set(calls.map((c) => `${c.method} ${c.path.replace(browser.sandbox_id, ':sbx')}`))].sort()).toEqual([
+    'DELETE /:sbx', 'DELETE /:sbx/expose/3000', 'POST /', 'POST /:sbx/pause', 'POST /:sbx/resume',
+  ]);
+  // The guest steps (profile load and save, CDP filter and probes) went to the guest agent, not a route.
+  expect(guest.some((g) => g.op === 'capture') && guest.some((g) => g.op === 'load') && guest.some((g) => g.op === 'filter-write')).toBe(true);
 }, 30_000);
 
 // ── unsealed profiles are unchanged ─────────────────────────────────────────

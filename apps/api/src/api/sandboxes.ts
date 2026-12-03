@@ -159,7 +159,8 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestSharesFromCaps, sharedfsServed } from '../vol/sharedfs';
-import { drainBeforeRefusal } from '../drainBody';
+import { discardUnreadBody, drainBeforeRefusal } from '../drainBody';
+import { BROWSER_PROFILE_SEALED, isSealedSandbox, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../sealedSandboxGate';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
@@ -2985,6 +2986,22 @@ export async function sandboxLiteRowById(auth: AuthCtx, id: string): Promise<San
   return row;
 }
 
+// Whether a sandbox carries the sealed-browser tag (sealedSandboxGate.ts), by id. The create writes
+// it in its own insert and nothing adds or removes it later, so either answer holds for the
+// sandbox's life: kept per process (bounded), so the re-expose path (about 10 a second on prod)
+// reads it once per sandbox rather than once per call. Ask only after an org-scoped read found the row.
+const sealedById = new Map<string, boolean>();
+async function sandboxSealed(id: string): Promise<boolean> {
+  const hit = sealedById.get(id);
+  if (hit !== undefined) return hit;
+  const key = sqlExpr.raw(`'${BROWSER_PROFILE_SEALED}'`);
+  const [r] = await db.select({ sealed: sqlExpr<boolean>`coalesce(${sandboxes.metadata} ->> ${key} = 'true', false)` })
+    .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  const sealed = r?.sealed === true;
+  if (sealedById.size >= 100_000) sealedById.clear();
+  sealedById.set(id, sealed);
+  return sealed;
+}
 async function sandboxRunningRowById(auth: AuthCtx, id: string): Promise<RunningSandboxRow | undefined> {
   if (!canPrepare()) {
     const [row] = await db.select(RUNNING_SANDBOX_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
@@ -4210,6 +4227,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const refusal = runtimeRefusal(path, sbx.runtime);
     if (refusal) return c.json(refusal.body, refusal.status);
     return next();
+  })
+
+  // Sealed browsers (sealedSandboxGate.ts): on a sandbox whose browser started from a sealed
+  // profile, every route that reads, writes or copies its disk, or runs code in it, is refused for
+  // every key, an admin key included. The in-process dispatcher mounts this router, so the compat
+  // planes meet it too. Same row read as the gate above (loadSbxCached), and only on those paths.
+  .use('/:id/*', async (c, next) => {
+    const gate = sealedRouteFor(c.req.method, gatePathOf(c));
+    if (!gate) return next();
+    const { sbx } = await loadSbxCached(c);
+    // A missing row is the route's own 404, as above.
+    if (!sbx || !isSealedSandbox(sbx.metadata)) return next();
+    const refusal = sealedRefusal(gate.what);
+    await discardUnreadBody(c.req.raw);
+    return c.json(refusal.body, refusal.status);
   })
 
   .post('/', async (c) => {
@@ -12524,6 +12556,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // database egress).
     const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A sealed browser's sandbox (sealedSandboxGate.ts) publishes its own CDP port, privately, and
+    // nothing else. Asked after the org-scoped read above, so it never answers for another org's row.
+    if (await sandboxSealed(id)) {
+      const sealed = sealedExposeRefusal(body);
+      if (sealed) return c.json(sealed.body, sealed.status);
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
     // celld's internal listener on a cell is never published. The runtime is
     // read only for those two ports, so the narrow row every re-expose reads

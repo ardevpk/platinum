@@ -6,7 +6,8 @@ through the API, from the browsers started from it either.
 anything is made: no browser carries the run's tag afterwards.
 
 `browsers.sealed_compose` starts a browser from a sealed profile holding a cookie. Its create answers
-`cdp_access: "restricted"`. save-profile into a new exportable profile is refused with 403
+`cdp_access: "restricted"`, and its sandbox refuses a file read of the profile, a command and a fork
+with 403 profile_sealed. save-profile into a new exportable profile is refused with 403
 profile_sealed and leaves that profile empty; save-profile into a sealed profile answers 200. The
 sealed profile is then deleted, and save-profile into an exportable profile is still refused: the
 seal is the tag the create put on the browser's sandbox, not a lookup of the profile.
@@ -102,6 +103,15 @@ def _sealed_compose(ctx):
             raise Fail(f"create from a sealed profile -> {code}: {str(b.get('code') if isinstance(b, dict) else b)[:120]}")
         if b.get("cdp_access") != "restricted":
             raise Fail(f"a sealed profile's browser was created with cdp_access {b.get('cdp_access')!r}, want restricted")
+        # Its sandbox is sealed too: no file read of the profile, no command, no copy, for the run's key.
+        sid = b.get("sandbox_id")
+        for method, path, body in (("GET", f"/v1/sandboxes/{sid}/files?path=/var/lib/platinum-browser/profile/Default/Cookies", None),
+                                   ("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": ["ls", "/var/lib/platinum-browser/profile"]}),
+                                   ("POST", f"/v1/sandboxes/{sid}/fork", {})):
+            code, r, _ = ctx.req(method, path, body, retry_503=False)
+            if code != 403 or not isinstance(r, dict) or r.get("code") != "profile_sealed":
+                raise Fail(f"{method} {path.split('?')[0]} on a sealed browser's sandbox -> {code}: {str(r)[:160]}")
+        ctx.metric("sealed_sandbox_calls_refused", 3)
         code, cdp, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"rotate": True})
         if code != 200 or not str(cdp.get("cdp_url", "")).startswith(("ws://", "wss://")):
             raise Fail(f"rotate the CDP URL -> {code}: {str(cdp)[:160]}")
