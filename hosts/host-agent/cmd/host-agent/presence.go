@@ -204,6 +204,12 @@ func scanSnapshotTemplates() []snapshotTemplateEntry {
 		if _, err := os.Stat(filepath.Join(dir, e.Name(), "meta.json")); err != nil {
 			continue
 		}
+		// And every file a restore opens (restoreClone checks the same list): a
+		// dir that lost one is not listed, so the control plane neither routes
+		// restores to it (each would end in a cold boot) nor counts it as baked.
+		if checkSnapshotTemplateFiles(filepath.Join(dir, e.Name()), e.Name()) != nil {
+			continue
+		}
 		_, kerr := os.Stat(filepath.Join(dir, e.Name(), pageCacheKeptFile))
 		out = append(out, snapshotTemplateEntry{Name: e.Name(), PageCacheKept: kerr == nil})
 	}

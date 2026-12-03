@@ -84,13 +84,14 @@ func TestScanSnapshotTemplatesReportsThePageCacheMark(t *testing.T) {
 	old := dataRoot
 	dataRoot = t.TempDir()
 	t.Cleanup(func() { dataRoot = old })
-	mk := func(name string, meta, mark bool) {
+	complete := []string{"meta.json", "config.json", "state.json", "memory-ranges", "rootfs-template.ext4"}
+	mk := func(name string, files []string, mark bool) {
 		d := filepath.Join(dataRoot, "snapshot-templates", name)
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if meta {
-			if err := os.WriteFile(filepath.Join(d, "meta.json"), []byte("{}"), 0o644); err != nil {
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(d, f), []byte("{}"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -100,16 +101,30 @@ func TestScanSnapshotTemplatesReportsThePageCacheMark(t *testing.T) {
 			}
 		}
 	}
-	mk("stateful-kept", true, true)
-	mk("stateful-dropped", true, false)
-	mk("stateful-mid-build", false, true) // no meta.json yet: not a snapshot
+	without := func(f string) []string {
+		var out []string
+		for _, c := range complete {
+			if c != f {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	mk("stateful-kept", complete, true)
+	mk("stateful-dropped", complete, false)
+	mk("stateful-mid-build", without("meta.json"), true) // no meta.json yet: not a snapshot
+	// meta.json there, but a file a restore opens is gone: listed, every create on
+	// this host would restore into a cold boot, and nothing would bake it again.
+	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs-template.ext4"} {
+		mk("stateful-no-"+f, without(f), true)
+	}
 
 	got := map[string]bool{}
 	for _, e := range scanSnapshotTemplates() {
 		got[e.Name] = e.PageCacheKept
 	}
 	if len(got) != 2 || !got["stateful-kept"] || got["stateful-dropped"] {
-		t.Fatalf("scan = %v, want stateful-kept marked and stateful-dropped not, nothing else", got)
+		t.Fatalf("scan = %v, want only the two complete snapshots, stateful-kept marked and stateful-dropped not", got)
 	}
 	// On the wire an unmarked entry is exactly what an older agent sent.
 	b, _ := json.Marshal(snapshotTemplateEntry{Name: "stateful-dropped"})

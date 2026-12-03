@@ -680,11 +680,14 @@ export function templateSnapshotPayload(
 //     they have until this host's re-bake lands.
 //  2. On a later tick, at least PAGE_CACHE_DROP_GAP_MS on and once no restore of
 //     it is pending or running on that host (or PAGE_CACHE_DROP_MAX_WAIT_MS has
-//     passed), it takes it out of the inventory again (a beat may have put it
-//     back: the host still has it) and sends template.drop_snapshot with reason
-//     'page_cache'; the maintain loop then bakes it. A restore that still races
-//     the drop fails on a missing snapshot file, and that falls back to a cold
-//     boot (restoreColdFallback.ts).
+//     passed), it sends template.drop_snapshot with reason 'page_cache'; the
+//     maintain loop then bakes it. Until the re-baked (marked) image is reported,
+//     every tick takes an unmarked entry of it out of the inventory again: the
+//     host lists it until the drop, and a beat scanned before the drop after.
+//     A restore that still races the drop fails on a missing snapshot file, and
+//     that falls back to a cold boot (restoreColdFallback.ts). The host's report
+//     of the marked image releases the snapshot for the next host, whether or
+//     not this process saw the bake succeed.
 //
 // Only the current recipes' templates (image.ts BROWSER_KINDS): an earlier
 // recipe's stays warm-eligible for a while (statefulWarmEligible) but is being
@@ -731,6 +734,9 @@ const pageCacheRemovedAt = new Map<string, number>();
 const pageCacheDropped = new Set<string>();
 /** snapshot → the one host of this region re-baking it. */
 const pageCacheHolder = new Map<string, string>();
+/** host|snapshot held by another host's earlier-control-plane drop: not asked again before this time. */
+const pageCacheBlockedUntil = new Map<string, number>();
+export const PAGE_CACHE_BLOCKED_RECHECK_MS = 60_000;
 
 /** What the maintain loop does with one host's copy of a snapshot this tick: 'skip' the
  *  host, 'bake' it (and never adopt its reported entry), or 'none' (no page-cache business). */
@@ -747,6 +753,9 @@ export async function pageCacheRebakeStep(
   const k = `${hostId}|${name}`;
   const removedAt = pageCacheRemovedAt.get(k);
   if (removedAt !== undefined) {
+    // Out of the inventory on every tick of the wait: the host still has it, so its
+    // next beat lists it again and creates would go on restoring it there.
+    if (inv?.names.has(name) && !inv.kept.has(name)) await removeFromHostInventory(hostId, name, inv);
     if (now - removedAt < PAGE_CACHE_DROP_GAP_MS) return 'skip';
     if (now - removedAt < PAGE_CACHE_DROP_MAX_WAIT_MS && await restorePendingOn(hostId, name)) return 'skip';
     pageCacheRemovedAt.delete(k);
@@ -760,10 +769,23 @@ export async function pageCacheRebakeStep(
     console.log(`[seed-baker] ${name}@${hostId}: baked with the page cache dropped — dropped, re-baking once`);
     return 'bake';
   }
-  if (pageCacheDropped.has(k)) return inv?.kept.has(name) ? 'none' : 'bake';
+  if (pageCacheDropped.has(k)) {
+    if (!inv?.kept.has(name)) {
+      // Dropped and not re-baked: an unmarked entry is a beat that predates the drop.
+      if (inv?.names.has(name)) await removeFromHostInventory(hostId, name, inv);
+      return 'bake';
+    }
+    // The host reports the re-baked image, whether or not this process saw that bake
+    // succeed (a bake slower than its wait, or one an earlier leader ran): release the
+    // snapshot for the next host.
+    notePageCacheBaked(hostId, name);
+    return 'none';
+  }
   if (!needsPageCacheRebake(cfg, inv) || pageCacheStarted.has(k)) return 'none';
   const holder = pageCacheHolder.get(name);
   if (holder !== undefined && holder !== hostId && readyHostIds.includes(holder)) return 'none';
+  // Held by another host's earlier-control-plane drop: look again at most once a minute.
+  if ((pageCacheBlockedUntil.get(k) ?? 0) > now) return 'none';
   // Claimed before the first await, so two hosts of one tick (Promise.all) cannot both start.
   pageCacheHolder.set(name, hostId);
   pageCacheStarted.add(k);
@@ -783,6 +805,7 @@ export async function pageCacheRebakeStep(
   if (drops.some((d) => d.host_id !== hostId && !d.rebaked && readyHostIds.includes(d.host_id))) {
     pageCacheHolder.delete(name);
     pageCacheStarted.delete(k);
+    pageCacheBlockedUntil.set(k, now + PAGE_CACHE_BLOCKED_RECHECK_MS);
     return 'none';
   }
   await removeFromHostInventory(hostId, name, inv);
@@ -816,14 +839,16 @@ async function restorePendingOn(hostId: string, name: string): Promise<boolean> 
   return rows.length > 0;
 }
 
+/** Takes the host's unmarked entry of this snapshot out of its inventory. A marked one
+ *  (the re-baked image, written in between) stays. */
 async function removeFromHostInventory(hostId: string, name: string, inv?: HostSnapshots): Promise<void> {
   await db.execute(sql`
     UPDATE ${hosts}
        SET metadata = jsonb_set(metadata, '{snapshotTemplates}', COALESCE((
              SELECT jsonb_agg(s) FROM jsonb_array_elements(metadata->'snapshotTemplates') s
-              WHERE s->>'name' <> ${name}), '[]'::jsonb))
+              WHERE s->>'name' <> ${name} OR s->>'pageCacheKept' = 'true'), '[]'::jsonb))
      WHERE id = ${hostId} AND jsonb_typeof(metadata->'snapshotTemplates') = 'array'`);
-  inv?.names.delete(name);
+  if (!inv?.kept.has(name)) inv?.names.delete(name);
 }
 
 // Build a snapshot template by cold-booting a builder VM on a SPECIFIC host,

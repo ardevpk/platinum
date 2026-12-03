@@ -12,7 +12,8 @@ import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import {
-  hostSnapshotsFrom, notePageCacheBaked, pageCacheRebakeStep, PAGE_CACHE_DROP_GAP_MS, PAGE_CACHE_DROP_MAX_WAIT_MS, statefulCfgFor,
+  hostSnapshotsFrom, notePageCacheBaked, pageCacheRebakeStep, PAGE_CACHE_BLOCKED_RECHECK_MS, PAGE_CACHE_DROP_GAP_MS,
+  PAGE_CACHE_DROP_MAX_WAIT_MS, statefulCfgFor,
 } from './seedBaker';
 import { BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, HEADFUL_TEMPLATE } from './browsers/image';
 
@@ -28,6 +29,7 @@ const cfg = (id: string, name: string, orgId: string | null = null) => statefulC
 const rolled = cfg('tpl_pcint_rolled', BROWSER_TEMPLATE);
 const earlier = cfg('tpl_pcint_earlier', HEADFUL_TEMPLATE);
 const busy = cfg('tpl_pcint_busy', BROWSER_TEMPLATE);
+const slow = cfg('tpl_pcint_slow', BROWSER_TEMPLATE);
 const marked = cfg('tpl_pcint_marked', BROWSER_TEMPLATE);
 const other = cfg('tpl_pcint_other', 'pt-base');
 const previous = cfg('tpl_pcint_previous', `${BROWSER_TEMPLATE_PREFIXES[0]}3d8e0ae1-00000000`);
@@ -95,9 +97,14 @@ describe('pageCacheRebakeStep', () => {
     expect(await names(second)).toContain(n);
     expect(await drops(first)).toEqual([]); // no drop in the tick that took it out
 
+    // The host still has it, so a beat lists it again: every tick of the wait takes it out again.
+    await putBack(first, { name: n });
     expect(await step(first, rolled, t + 1_000)).toBe('skip'); // inside the gap
+    expect(await names(first)).not.toContain(n);
     await restore(first, n, 'in_progress');
+    await putBack(first, { name: n });
     expect(await step(first, rolled, t + PAGE_CACHE_DROP_GAP_MS + 1)).toBe('skip'); // a restore of it is running there
+    expect(await names(first)).not.toContain(n);
     expect(await drops(first)).toEqual([]);
     await pg!`UPDATE host_commands SET status = 'done' WHERE host_id = ${first} AND op = 'sandbox.restore_clone'`;
     await putBack(first, { name: n }); // the host still had it, so a beat put it back
@@ -105,9 +112,11 @@ describe('pageCacheRebakeStep', () => {
     expect(await drops(first)).toEqual([{ name: n, reason: 'page_cache' }]);
     expect(await names(first)).not.toContain(n);
 
-    // A beat scanned before the drop: still 'bake', never adopted; the other host still waits.
+    // A beat scanned before the drop: still 'bake', never adopted, out of the inventory again;
+    // the other host still waits.
     await putBack(first, { name: n });
     expect(await step(first, rolled, t + 60_000)).toBe('bake');
+    expect(await names(first)).not.toContain(n);
     expect(await step(second, rolled, t + 60_000)).toBe('none');
     expect((await drops(first)).length).toBe(1);
 
@@ -117,6 +126,23 @@ describe('pageCacheRebakeStep', () => {
     expect(await step(first, rolled, t + 70_000)).toBe('none');
     expect(await step(second, rolled, t + 70_000)).toBe('skip');
     expect(await names(second)).not.toContain(n);
+  });
+
+  dbTest('a re-bake this process never saw succeed still releases the snapshot once the host reports it marked', async () => {
+    // The bake's wait timed out (or another leader ran it): no notePageCacheBaked here.
+    const n = slow.snapshotName;
+    await host(H('a'), capable([{ name: n }]));
+    await host(H('b'), capable([{ name: n }]));
+    const t = 1_500_000;
+    expect(await step(H('a'), slow, t)).toBe('skip');
+    expect(await step(H('a'), slow, t + PAGE_CACHE_DROP_GAP_MS)).toBe('bake');
+    expect(await step(H('b'), slow, t + PAGE_CACHE_DROP_GAP_MS)).toBe('none');
+    // The bake failed as far as this process knows; later the host lists the re-baked image.
+    await pg!`UPDATE hosts SET metadata = jsonb_set(metadata, '{snapshotTemplates}', ${pg!.json([{ name: n, pageCacheKept: true }] as any)}::jsonb) WHERE id = ${H('a')}`;
+    expect(await step(H('a'), slow, t + 300_000)).toBe('none');
+    expect(await names(H('a'))).toEqual([n]); // the marked entry is never taken out
+    expect(await step(H('b'), slow, t + 300_000)).toBe('skip');
+    expect(await names(H('b'))).not.toContain(n);
   });
 
   dbTest('the drop waits for restores at most PAGE_CACHE_DROP_MAX_WAIT_MS', async () => {
@@ -155,7 +181,10 @@ describe('pageCacheRebakeStep', () => {
     expect(await step(H('e'), marked, 4_000_000)).toBe('none');
     expect(await names(H('e'))).toContain(n);
     await putBack(H('f'), { name: n, pageCacheKept: true });
-    expect(await step(H('e'), marked, 4_000_001)).toBe('skip');
+    // Blocked: it looks again at most once a minute.
+    expect(await step(H('e'), marked, 4_000_000 + PAGE_CACHE_BLOCKED_RECHECK_MS - 1)).toBe('none');
+    expect(await names(H('e'))).toContain(n);
+    expect(await step(H('e'), marked, 4_000_000 + PAGE_CACHE_BLOCKED_RECHECK_MS)).toBe('skip');
     expect(await names(H('e'))).not.toContain(n);
   });
 
