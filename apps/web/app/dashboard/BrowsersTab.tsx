@@ -670,19 +670,6 @@ function SaveProfileModal({ api, ui, browser, onClose }) {
 // form → body mapping and its checks live in browser-create.ts (pure, tested);
 // this is only the controls. docs/browsers.md describes each option.
 
-// The regions a browser can run in (GET /v1/regions: [{ region, label }]); empty while
-// they load or if the call fails, which leaves only "let the platform choose".
-function useRegions(api) {
-  const [regions, setRegions] = useState([]);
-  useEffect(() => {
-    let cancelled = false;
-    api.get('/v1/regions', { quiet: true })
-      .then((r) => { if (!cancelled) setRegions(Array.isArray(r) ? r : []); }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [api]);
-  return regions;
-}
-
 // The per-GiB prices the residential proxy bills now (GET /v1/browsers/limits `prices`, read from
 // the API's pricing config); null while they load or if the read fails, which leaves the note
 // without a number.
@@ -702,7 +689,7 @@ const NB_LABEL = {
   name: 'Name', profileId: 'Saved profile', managedCountry: 'Exit country', proxyServer: 'Proxy server',
   proxyUsername: 'Proxy username', proxyPassword: 'Proxy password', proxyCountry: 'Proxy country',
   fpCountry: 'Identity country', fpTimezone: 'Timezone', fpLocale: 'Locale', fpPlatform: 'Platform',
-  region: 'Region', idle: 'Idle timeout', idleCustom: 'Idle timeout in minutes',
+  idle: 'Idle timeout', idleCustom: 'Idle timeout in minutes',
 };
 const PLATFORM_LABEL = { linux: 'Linux (default, the browser’s real OS)', windows: 'Windows', mac: 'macOS' };
 
@@ -717,7 +704,6 @@ const Note = ({ children }) => h('p', { className: 'text-[12px] text-zinc-500 mt
 function NewBrowserPanel({ api, ui, onClose, onCreated }) {
   const { Drawer, Field, toast } = ui;
   const profiles = useProfiles(api);
-  const regions = useRegions(api);
   const prices = useGibPrices(api);
   const [form, setForm] = useState(() => ({ ...DEFAULT_FORM }));
   const [busy, setBusy] = useState(false);
@@ -842,10 +828,6 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
             field('Timezone (optional)', text('fpTimezone', { placeholder: 'Europe/Berlin' })),
             field('Locale (optional)', text('fpLocale', { placeholder: 'de-DE' }))),
           field('Platform', select('fpPlatform', PLATFORMS.map((p) => [p, PLATFORM_LABEL[p] || p]))))),
-
-      h(PanelSection, { title: 'Region' },
-        field('Run in', select('region', [['', 'Let the platform choose'],
-          ...regions.map((r) => [r.region, r.label && r.label !== r.region ? `${r.label} (${r.region})` : r.region])]))),
 
       h(PanelSection, { title: 'Idle timeout' },
         field('Pause when idle', select('idle', [['never', 'Never (default)'], ...IDLE_PRESETS.map((m) => [m, `After ${m} minutes`]), ['custom', 'Custom']]),

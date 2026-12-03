@@ -28,14 +28,14 @@ const FULL: Partial<CreateForm> = {
   name: 'checkout-bot', profileId: 'bpf_01', display: 'headful',
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
-  region: 'eu-west', idle: '15', webBotAuth: true,
+  idle: '15', webBotAuth: true,
 };
 
 test('a form left at its defaults asks for nothing: the body is {}', () => {
   assert.deepEqual(body({}), {});
   assert.deepEqual(body({ ...DEFAULT_FORM }), {});
   // Blank text and whitespace are "not set".
-  assert.deepEqual(body({ name: '   ', profileId: '', region: ' ' }), {});
+  assert.deepEqual(body({ name: '   ', profileId: '' }), {});
 });
 
 test('each option alone sets exactly its field', () => {
@@ -54,7 +54,6 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ identity: 'custom', fpTimezone: 'Asia/Tokyo' }), { fingerprint: { timezone: 'Asia/Tokyo' } });
   assert.deepEqual(body({ identity: 'custom', fpLocale: 'ja-JP' }), { fingerprint: { locale: 'ja-JP' } });
   assert.deepEqual(body({ identity: 'custom', fpPlatform: 'mac' }), { fingerprint: { platform: 'mac' } });
-  assert.deepEqual(body({ region: 'eu-west' }), { region: 'eu-west' });
   assert.deepEqual(body({ idle: '5' }), { idle_timeout_minutes: 5 });
   assert.deepEqual(body({ idle: '15' }), { idle_timeout_minutes: 15 });
   assert.deepEqual(body({ idle: '60' }), { idle_timeout_minutes: 60 });
@@ -101,9 +100,9 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
     name: 'checkout-bot', profile_id: 'bpf_01', headful: true,
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
-    region: 'eu-west', idle_timeout_minutes: 15, web_bot_auth: true,
+    idle_timeout_minutes: 15, web_bot_auth: true,
   });
-  assert.equal(fieldCount(all), 8);
+  assert.equal(fieldCount(all), 7);
 });
 
 test('the checks refuse what the API would, and name the field', () => {
@@ -131,7 +130,6 @@ test('the checks refuse what the API would, and name the field', () => {
   refused({ identity: 'custom', fpLocale: 'DE' }, 'fpLocale', /BCP 47/);
   refused({ identity: 'custom', fpLocale: 'english' }, 'fpLocale', /BCP 47/);
   refused({ identity: 'custom', fpPlatform: 'beos' as never }, 'fpPlatform', /linux, windows, mac/);
-  refused({ region: 'r'.repeat(65) }, 'region', /region/);
   for (const bad of ['', ' ', '-1', '1.5', 'abc', String(IDLE_MAX + 1)]) {
     refused({ idle: 'custom', idleCustom: bad }, 'idleCustom', /whole minutes from 0 to 43200/);
   }
@@ -154,6 +152,9 @@ test('Copy as cURL: the same body, with the password read from the environment',
 // Create fields the API has (or is about to have, in open PRs) that the panel deliberately does not
 // offer yet. A field the API adds that is neither in the panel nor here fails the test below.
 const NOT_IN_PANEL_YET = new Set(['metadata', 'cdp_access', 'max_duration_minutes', 'on_expire']);
+// Never in the panel, by design: a browser runs where its template is (the global template is in
+// every region), as a sandbox does; a region picker only offered a way to pick wrong. The API keeps it.
+const NEVER_IN_PANEL = new Set(['region']);
 
 // The copies of the API's lists and limits must agree with apps/api. The panel never offers what the
 // API refuses (a field, platform or country it does not have), and every create field the API has is
@@ -172,7 +173,7 @@ test('the panel follows the API contract on main', () => {
   const createKeys = [...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
   const panelKeys = Object.keys(body(FULL)).sort();
   assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
-  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k)), [],
+  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k) && !NEVER_IN_PANEL.has(k)), [],
     'every CreateBody field is settable from the panel or named in NOT_IN_PANEL_YET');
   assert.match(create, new RegExp(`idle_timeout_minutes: z\\.number\\(\\)\\.int\\(\\)\\.min\\(0\\)\\.max\\(${IDLE_MAX}\\)`));
   const fpBody = api.slice(api.indexOf('const FingerprintBody'), api.indexOf('}).strict()]);'));

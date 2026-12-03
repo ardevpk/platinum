@@ -78,8 +78,6 @@ export type CreateForm = {
   fpTimezone: string;
   fpLocale: string;
   fpPlatform: Platform;
-  /** A region from GET /v1/regions, or '' to let the platform choose. */
-  region: string;
   idle: Idle;
   /** Minutes, used when idle is 'custom'. */
   idleCustom: string;
@@ -101,7 +99,6 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   fpTimezone: '',
   fpLocale: '',
   fpPlatform: 'linux',
-  region: '',
   idle: 'never',
   idleCustom: '',
   webBotAuth: false,
@@ -116,7 +113,6 @@ export type ProxyBody =
 export type CreateBody = {
   name?: string;
   idle_timeout_minutes?: number;
-  region?: string;
   profile_id?: string;
   fingerprint?: FingerprintBody;
   proxy?: ProxyBody;
@@ -216,9 +212,6 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
     if (Object.keys(fp).length) body.fingerprint = fp;
   }
 
-  const region = f.region.trim();
-  if (region.length > 64) return fail('region', 'Region: not a known region.');
-  if (region) body.region = region;
 
   if (f.idle === 'custom') {
     const raw = f.idleCustom.trim();
