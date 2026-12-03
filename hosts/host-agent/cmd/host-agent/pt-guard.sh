@@ -91,17 +91,23 @@
 #              window the trigger is avg10's again, counted from zero.
 #   weak       a pick not worth slowing is never slowed, paused or killed: one
 #              holding no more than HOG_HIGH and growing under 64 MiB a second
-#              (pt-hog would not hold it back: a status probe or the CDP proxy
-#              paging itself in, a fresh command), or any pick under the
-#              "again" rule below. Only the marked rule above may take a tab
-#              for it. In a browser guest, where that finds none, the biggest
-#              process is judged the same way, and when no tab in its tree
-#              holds more than HOG_HIGH, or its tabs together hold less than it
-#              does, the one of its tabs the kernel ranks highest goes anyway:
-#              losing a tab is what the browser marks it for, losing the proxy
-#              drops every client. With no tab at all, nothing is done that
-#              round (e2e 2026-12-03: "slowed node, which holds 0.0 GB", the
-#              probe exited, and 8 tabs held a 2 GB browser stalled for minutes).
+#              (pt-hog would not hold it back: a status probe paging itself
+#              in, a fresh command), any pick under the "again" rule below,
+#              and in a browser guest the browser's own frame however big or
+#              fast (see protected: the CDP proxy and the Chromium browser
+#              process). The marked rule above may take a tab for it, and the
+#              group rule below still weighs it against its group (but not
+#              under "again", as before). In a browser guest, where the marked
+#              rule finds none, the biggest process is judged the same way;
+#              when no tab in its tree holds more than HOG_HIGH, or its tabs
+#              together hold less than it does, the one of its tabs the kernel
+#              ranks highest goes anyway, and failing that the tab the kernel
+#              ranks highest in the box: losing a tab is what the browser marks
+#              it for, losing the proxy drops every client and losing the
+#              browser process the session. With no tab at all, nothing is
+#              done that round (e2e 2026-12-03: "slowed node, which holds 0.0
+#              GB", the probe exited, and 8 tabs held a 2 GB browser stalled
+#              for minutes).
 #   group      but when one process group (a command and what it started in
 #              the background) holds at least twice the pick, resident and
 #              swapped together, the group is the hog: many middling processes
@@ -370,6 +376,39 @@ spared() {
 	return 1
 }
 
+# protected <pid>: in a browser guest, the browser's own frame, never slowed,
+# paused or killed (see weak): the Chromium browser process, the outermost
+# chromium (its parent is the supervisor, where a renderer's or a utility's is
+# another chromium; losing it loses the session), and the CDP proxy, a node the
+# supervisor's loop runs as the browser's user (parent a shell, uid not root;
+# losing it drops every client). The API's probes and a user's exec run as
+# root, so they are never protected. Read from /proc only: on a Dev browser the
+# proxy was node, parent sh, uid 1000, the browser process chromium, parent the
+# supervisor's sh, and a probe node, parent invm-agent, uid 0 (2026-12-03).
+protected() {
+	[ -n "$BROWSER" ] || return 1
+	pc=
+	read -r pc 2>/dev/null < "$R/proc/$1/comm" || return 1
+	l=
+	read -r l 2>/dev/null < "$R/proc/$1/stat" || return 1
+	l=${l##*) }
+	l=${l#* }
+	pp=${l%% *}
+	qc=
+	read -r qc 2>/dev/null < "$R/proc/$pp/comm"
+	case "$pc" in
+	chromium*|chrome*)
+		case "$qc" in chromium*|chrome*) return 1 ;; esac
+		return 0 ;;
+	node)
+		pu=0
+		while read -r k v _; do [ "$k" = Uid: ] && pu=$v; done 2>/dev/null < "$R/proc/$1/status"
+		[ "${pu:-0}" != 0 ] || return 1
+		case "$qc" in sh|dash|bash) return 0 ;; esac ;;
+	esac
+	return 1
+}
+
 # rss <pid>: its resident bytes (statm's second field, 4 KiB pages).
 rss() {
 	r=0
@@ -630,6 +669,7 @@ group_procs() {
 			c=
 			read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
 			spared "$c" && continue
+			protected "$p" && continue
 			pgid_of "$p"
 			[ "$PG" = "$1" ] && echo "$p"
 		done < "$f"
@@ -843,13 +883,15 @@ while :; do
 	if [ -z "$mstate" ] && [ "$mon" -ge "$MEM_ON_SECS" ]; then
 		set -- $(pick_hog)
 		pk="$*" bg=${5:-0}
-		# WEAK (see weak above): after a hog went with the pressure still on,
-		# any pick not growing as a hog does (64 MiB in a second); and one
-		# that holds no more than pt-hog's ceiling and grows slower, which
-		# the ceiling would not hold back (a status probe or the CDP proxy
-		# paging itself in).
+		# WEAK (see weak above): in a browser guest, the browser's own frame
+		# (protected), however big or fast; after a hog went with the pressure
+		# still on, any pick not growing as a hog does (64 MiB in a second);
+		# and one that holds no more than pt-hog's ceiling and grows slower,
+		# which the ceiling would not hold back (a status probe paging itself
+		# in).
 		weak=
-		if [ "${4:-0}" -lt 67108864 ]; then
+		if [ "${pk%% *}" -gt 1 ] && protected "${pk%% *}"; then weak=protected
+		elif [ "${4:-0}" -lt 67108864 ]; then
 			if [ -n "$again" ]; then weak=again
 			elif [ "${3:-0}" -le "$HOG_HIGH" ]; then weak=small; fi
 		fi
@@ -862,11 +904,16 @@ while :; do
 		# hold the stall.
 		[ "${pk%% *}" -gt 1 ] && set -- $(tab_of "${pk%% *}")
 		# A browser guest's weak pick with no tab of its own: the biggest
-		# process is judged instead, and failing that its top tab goes,
-		# however small (see weak above).
+		# process is judged instead, failing that its top tab goes however
+		# small, and failing that the tab the kernel ranks highest (the
+		# biggest may be the protected proxy, whose tree holds none).
 		if [ "${1:-0}" -le 1 ] && [ -n "$weak" ] && [ -n "$BROWSER" ] && [ "$bg" -gt 1 ]; then
 			[ "$bg" != "${pk%% *}" ] && set -- $(tab_of "$bg")
 			[ "${1:-0}" -le 1 ] && set -- $(tab_of "$bg" marked_top)
+			if [ "${1:-0}" -le 1 ]; then
+				set -- $(marked_top 1)
+				[ "${1:-0}" -gt 1 ] && set -- "$1" "$2" "$3" "$1" "$2"
+			fi
 		fi
 		if [ "${1:-0}" -gt 1 ]; then
 			killp KILL "$1"
@@ -882,10 +929,12 @@ while :; do
 			[ -n "$mtot" ] && [ -n "$mcs" ] && shed="w $mtot:$mcs"
 		fi
 		set -- $pk
-		# A weak pick is never slowed, paused or killed, nor weighed against a
-		# group: pt-hog would not hold it back, and what fills the box is
-		# elsewhere (or, after a hog went, beyond the guard's reach).
-		[ -n "$weak" ] && set -- 0
+		# After a hog went, nothing else is slowed for a pressure the guard
+		# cannot reach, not even a group (as before). A small or protected
+		# pick is still weighed against its group below (40 CLIs of 50 MiB
+		# each fill a box with every one of them small), and is only never
+		# slowed itself.
+		[ "$weak" = again ] && set -- 0
 		if [ "$tab" = 0 ] && [ "${1:-0}" -gt 1 ]; then
 			# GROUP: many middling processes of one command (a script that
 			# started 40 CLIs in the background, prod 2026-11-28) fill the box
@@ -925,7 +974,7 @@ while :; do
 			mstate=throttled mt=0
 			tell "the box is short of memory (stalled ${m}% for ${mon}s); slowed $hog, which hold $(gb "$gbytes") together, so the shell and agent stay responsive."
 			lasthog=pg:$gpg
-		elif [ "$tab" = 0 ] && [ "${1:-0}" -gt 1 ]; then
+		elif [ "$tab" = 0 ] && [ -z "$weak" ] && [ "${1:-0}" -gt 1 ]; then
 			echo "$HOG_HIGH" > "$CG/pt-hog/memory.high" 2>/dev/null
 			echo "$1" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
 			hog="$2 (pid $1)"
@@ -959,7 +1008,7 @@ while :; do
 			# Still growing elsewhere in the work: that one is a hog too.
 			set -- $(pick_hog)
 			# (64 MiB in a second: a reader filling page cache is not one.)
-			if [ "${1:-0}" -gt 1 ] && [ "${4:-0}" -ge 67108864 ]; then
+			if [ "${1:-0}" -gt 1 ] && [ "${4:-0}" -ge 67108864 ] && ! protected "$1"; then
 				echo "$1" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
 				hog="$hog and $2 (pid $1)"
 			fi
