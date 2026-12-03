@@ -7019,7 +7019,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const lines = Object.entries(body.envVars)
         .filter(([k]) => ENV_KEY_RE.test(k))
         .map(([k, v]) => `${k}=${encEnvValue(v as string)}`).join('\n') + '\n';
-      await writeFile(sbxId, '/etc/pt-env', new TextEncoder().encode(lines), 0o644)
+      // Replaced atomically (the agent's replace_file: a temp file, then rename): the host wrote
+      // this file a moment ago and a restored browser's guest reads it now; a truncate-then-write
+      // gave that reader a torn file, and about 1 browser in 8 ran with no fingerprint (e2e
+      // 2026-12-03). A guest agent without replace_file gets the plain write, as before.
+      const envBytes = new TextEncoder().encode(lines);
+      await writeFileStream(sbxId, '/etc/pt-env', new Blob([envBytes]).stream(), envBytes.byteLength, 0o644, 120000, undefined, {}, { atomic: true })
+        .catch(() => writeFile(sbxId, '/etc/pt-env', envBytes, 0o644))
         .catch((e) => console.warn('[restore /etc/pt-env write]', sbxId, e?.message ?? e));
       fireForget('pt-apply-env-restore',
         execInvm(sbxId, ['/sbin/pt-apply-env'], 5000)

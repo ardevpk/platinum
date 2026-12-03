@@ -341,7 +341,11 @@ test('the template is captured held before Chromium, with the builder env, never
 
 test('a released guest takes its fingerprint from the create env, each value literal', () => {
   // The builder's env has no fingerprint; the proxy and Chromium read it from their env.
-  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('export "$l"'))!;
+  // The export reads the snapshot the hold checked (ENV_COMPLETE_WAIT), through a here-document:
+  // its expansion of $pt_env is never expanded again, so a value stays literal.
+  const all = BROWSER_SUPERVISOR.split('\n');
+  const at = all.findIndex((l) => l.includes('export "$l"'));
+  const line = `pt_env=$(cat /etc/pt-env)\n${all.slice(at, at + 3).join('\n')}`;
   const d = mkdtempSync(join(tmpdir(), 'browser-env-'));
   const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   writeFileSync(join(d, 'pt-env'), [

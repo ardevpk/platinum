@@ -498,6 +498,8 @@ export function fingerprintEnv(fp: Fingerprint): Record<string, string> {
     // Chromium's headless --screen-info: the screen and its work area's insets.
     PT_BROWSER_SCREEN: `{0,0 ${fp.screen.width}x${fp.screen.height} workAreaTop=${fp.workArea.top} workAreaBottom=${fp.workArea.bottom}}`,
     PT_BROWSER_WINDOW: `${fp.window.width},${fp.window.height}`,
+    // Where a maximized window sits: the left edge, below the work area's top (a taskbar or menu bar).
+    PT_BROWSER_WINDOW_POS: `0,${fp.workArea.top}`,
     PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'),
   };
 }
