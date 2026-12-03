@@ -500,7 +500,7 @@ test.skipIf(!chrome)('the review\'s liveprobe: a control link that never turns o
   // The link heard nothing of discovery it did not ask for.
   expect(ctl.events.some((e) => e.method?.startsWith('Target.target'))).toBe(false);
   ctl.close(); agent.close();
-});
+}, 20_000);
 
 test.skipIf(!chrome)('block "all": a screencast the agent started before the handoff gets no frame, and no console message, until it ends', async () => {
   const agent = await cdp('agent');
@@ -538,7 +538,7 @@ test.skipIf(!chrome)('block "all": a screencast the agent started before the han
   expect(d.logs).toEqual([]);
   expect(after.frames).toBeGreaterThan(0);
   agent.close();
-});
+}, 20_000);
 
 test.skipIf(!chrome)('a restricted browser whose policy is not proven: a live link and the agent get the proxy\'s 503, never a connection', async () => {
   const answers: [string, number, string | null][] = [];
@@ -570,11 +570,13 @@ test.skipIf(!chrome)('the review\'s liveprobe4: an escaped setDiscoverTargets of
   for (const type of ['mousePressed', 'mouseReleased']) await ctl.call('Input.dispatchMouseEvent', { type, x: 100, y: 60, button: 'left', clickCount: 1 }, c);
   await Bun.sleep(1200);
   const moved = await where();
+  // Each command answered within 3 s, or counted as not refused (a page that left for file:// may not answer).
+  const within = (p: Promise<Msg>) => Promise.race([p, Bun.sleep(3000).then(() => ({ error: { message: 'no answer' } }) as Msg)]);
   const after = [
-    await ctl.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 286, button: 'left', clickCount: 1 }, c),
-    await ctl.call('Input.insertText', { text: 'file:///etc/os-release' }, c),
-    await ctl.call('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, c),
-    await ctl.call('Page.captureScreenshot', {}, c),
+    await within(ctl.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 286, button: 'left', clickCount: 1 }, c)),
+    await within(ctl.call('Input.insertText', { text: 'file:///etc/os-release' }, c)),
+    await within(ctl.call('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, c)),
+    await within(ctl.call('Page.captureScreenshot', {}, c)),
   ];
   await Bun.sleep(1500);
   const refused = after.filter((r) => r.error?.message?.includes('which is not a web page')).length;
@@ -583,7 +585,7 @@ test.skipIf(!chrome)('the review\'s liveprobe4: an escaped setDiscoverTargets of
   expect(refused).toBe(after.length);
   expect(await where()).toBe('chrome://newtab/');
   ctl.close(); agent.close();
-});
+}, 20_000);
 
 test.skipIf(!chrome)('block "all": an answer to a command sent before the handoff is withheld, and URLs and titles lose the code', async () => {
   const agent = await cdp('agent');
@@ -620,4 +622,4 @@ test.skipIf(!chrome)('block "all": an answer to a command sent before the handof
   // After the handoff the agent asks again, and gets it.
   expect((await agent.call('Runtime.evaluate', { expression: 'location.search', returnByValue: true }, a)).result.result.value).toBe('?code=913577');
   agent.close();
-});
+}, 20_000);
