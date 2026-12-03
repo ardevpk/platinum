@@ -49,10 +49,14 @@ export class BrowserError extends Error {
   constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
-const initFailed = (why: string) => new BrowserError(502, 'browser_init_failed', `browser failed to start: ${why}`);
+// The browser API never answers 502 or 504: the edge in front of the API (Cloudflare) swaps those
+// bodies for its own page, so a client read 'error code: 502' instead of the code and the reason
+// (Dev 2026-12-03, a create with an unreachable proxy). A failure on our side is a 500 with its code.
+const initFailed = (why: string) => new BrowserError(500, 'browser_init_failed', `browser failed to start: ${why}`);
 // A sandbox-layer refusal (quota, credits, limits) reaches the caller with its own status and code.
 const passthrough = (res: { status: number; body: any }) =>
-  new BrowserError(res.status, String(res.body?.code ?? 'sandbox_error'), String(res.body?.error ?? `sandbox request failed (${res.status})`));
+  new BrowserError(res.status === 502 || res.status === 504 ? 500 : res.status, String(res.body?.code ?? 'sandbox_error'),
+    String(res.body?.error ?? `sandbox request failed (${res.status})`));
 
 /** Why a browser is `unresponsive`: its sandbox runs, Chromium does not answer. */
 const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browser restarts by itself '
@@ -251,6 +255,13 @@ async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
     const waitMs = Math.min(CDP_PROBE_WAIT_MS, Math.max(1000, deadline - Date.now()));
     try { if (cdpProbeOk(await execInvm(sandboxId, cdpProbeCmd(waitMs / 1000), waitMs + CDP_PROBE_EXEC_SLACK_MS))) return; }
     catch { /* guest not answering yet */ }
+    // A sandbox that is gone or no longer running will not answer: say so now, not after the
+    // whole wait (a browser deleted mid-create held its create 90 s, then the edge cut it: e2e
+    // 2026-12-03, 3 of 3).
+    const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes)
+      .where(eq(sandboxes.id, sandboxId)).limit(1);
+    if (!s || s.deletedAt || s.state === 'deleted') throw new Error('the browser sandbox was deleted');
+    if (s.state !== 'running') throw new Error(`the browser sandbox is ${s.state}`);
     if (Date.now() >= deadline) throw new Error('Chromium did not answer on its CDP endpoint in time');
     await Bun.sleep(CDP_PROBE_INTERVAL_MS);
   }
@@ -576,7 +587,7 @@ async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: '
   const why = step === 'write' ? 'the restricted CDP filter could not be written into the browser'
     : 'the browser\'s CDP could not be proven restricted';
   await failAndClean(auth, id, why);
-  throw new BrowserError(502, 'browser_cdp_restrict_failed', why);
+  throw new BrowserError(500, 'browser_cdp_restrict_failed', why);
 }
 
 /** Wait for the in-guest signer to intercept before Chromium's first request. */
@@ -594,7 +605,7 @@ async function startSigner(sandboxId: string, token: string): Promise<void> {
     const r = await execInvm(sandboxId, wbaReadyCmd(WBA_READY_WAIT_S), WBA_READY_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
     ok = (r?.exit_code ?? 1) === 0;
   } catch { /* reported below */ }
-  if (!ok) throw new BrowserError(502, 'browser_web_bot_auth_failed', 'request signing could not be started in the browser');
+  if (!ok) throw new BrowserError(500, 'browser_web_bot_auth_failed', 'request signing could not be started in the browser');
 }
 
 // Same key again: the same browser with a fresh URL, the same failure, or
@@ -669,7 +680,14 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   try {
     await waitReady(sid, res.status === 200 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS);
   } catch (e) {
-    throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
+    // Its machine did not come back (failed-start): the browser is failed, not 'still running'.
+    const now = await loadView(auth, id).catch(() => null);
+    if (now?.status === 'failed') {
+      throw new BrowserError(500, 'browser_failed', `the browser failed while resuming (${(e as Error).message}). `
+        + 'Delete it and create a new one; a saved profile keeps its logins.');
+    }
+    throw new BrowserError(500, 'browser_not_ready', `browser resumed but is not ready yet: ${(e as Error).message}. `
+      + 'It stays running; call get and connect when it is running.');
   }
   return withCdp(await loadView(auth, id), await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
@@ -696,13 +714,15 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
 export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: string; status: 'deleted' }> {
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
   if (!row) throw notFound();
-  // Always sweep the sandboxes, even for a browser already marked deleted: a
-  // repeated DELETE is how a leftover sandbox gets removed.
-  await deleteSandboxes(auth, row);
+  // Marked first, then swept: a create in flight then finds the browser deleted (its own checks
+  // answer 404 'deleted while it was starting' and clean up) instead of waiting on a sandbox that
+  // is gone. Always sweep, even for a browser already marked deleted: a repeated DELETE is how a
+  // leftover sandbox gets removed, so a sweep that fails here is retried by the next DELETE.
   if (!row.deletedAt) {
     const now = new Date();
     await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
   }
+  await deleteSandboxes(auth, row);
   return { id, status: 'deleted' };
 }
 

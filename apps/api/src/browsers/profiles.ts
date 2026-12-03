@@ -240,7 +240,7 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
     // An unreachable guest or a reply over the RPC frame cap: the profile is left as it was.
     answer = { ok: false, error: (e as Error).message };
   }
-  if (!answer.ok) throw new BrowserError(502, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
+  if (!answer.ok) throw new BrowserError(500, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
   return store(row, state, json);
 }
@@ -267,7 +267,7 @@ export async function profileLoader(auth: AuthCtx, profileId: string): Promise<(
     }
     if (!answer.ok) {
       await deletePath(sandboxId, path).catch(() => {});
-      throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
+      throw new BrowserError(500, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
     }
   };
 }

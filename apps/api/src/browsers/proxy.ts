@@ -319,7 +319,7 @@ export async function applyProxy(
       await deletePath(sandboxId, tmp).catch(() => {});
       const why = String(answer.error ?? 'the proxy check failed').slice(0, 300);
       if (answer.code === 'proxy_auth_failed') throw new BrowserError(400, 'proxy_auth_failed', `proxy: ${why}`);
-      throw new BrowserError(502, 'proxy_unreachable', `proxy: ${why}`);
+      throw new BrowserError(500, 'proxy_unreachable', `proxy: ${why}`);
     }
   } else {
     // The host re-originates both requests through the residential exit (EXIT_CHECK_URL says
@@ -332,7 +332,7 @@ export async function applyProxy(
       const second = await run(EXIT_CHECK_URL);
       if (!answered(second)) {
         const why = second.ok ? '' : ` (${String(second.error ?? 'no answer').slice(0, 300)})`;
-        throw new BrowserError(502, 'proxy_exit_unreachable',
+        throw new BrowserError(500, 'proxy_exit_unreachable',
           `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. Create the browser again for a new exit`);
       }
     }

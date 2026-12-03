@@ -34,6 +34,7 @@ const moreTemplates: string[] = [];
 // What the in-guest CDP probe answers, and how often it was asked; whether a restored guest's
 // CDP proxy listens, and how often that was asked.
 let cdpUp = true;
+let resumeState = 'running';
 let probes = 0;
 let listening = true;
 let listens = 0;
@@ -62,6 +63,11 @@ mock.module('../compat/core/dispatch', () => ({
       return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
+    // A resume lands the sandbox in `resumeState` (failed-start: its machine did not come back).
+    if (method === 'POST' && path.endsWith('/resume')) {
+      await pg`UPDATE sandboxes SET state = ${resumeState} WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: { state: resumeState } };
+    }
     if (method === 'DELETE' && !path.includes('/expose/')) {
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
@@ -290,7 +296,7 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   bootState = 'failed-start';
   calls.length = 0;
   const r = await call(orgA, 'POST', '/v1/browsers', {});
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('browser_init_failed');
 
   const created = calls.find((c) => c.method === 'POST' && c.path === '/')!;
@@ -594,7 +600,7 @@ dbTest('a managed proxy whose exit answers nothing fails the create with proxy_e
   proxyAnswer = '{"ok":true,"status":0,"body":null}';
   exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit', proxy: { type: 'managed', country: 'us' } });
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('proxy_exit_unreachable');
   expect(r.body.error).toContain('residential exit carries no connection');
   expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
@@ -837,7 +843,7 @@ dbTest('save-profile captures a running browser; a create with the profile loads
   loadAnswer = '{"ok":false,"error":"could not open a page of https://app.example.com"}';
   calls.length = 0;
   const failed = await call(orgA, 'POST', '/v1/browsers', { name: 'load-fails', profile_id: pid });
-  expect(failed.status).toBe(502);
+  expect(failed.status).toBe(500);
   expect(failed.body.code).toBe('browser_profile_load_failed');
   const sid = lastSandbox;
   expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
@@ -911,7 +917,7 @@ dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that
     wbaReady = false;
     calls.length = 0;
     const failed = await call(orgA, 'POST', '/v1/browsers', { web_bot_auth: true });
-    expect(failed.status).toBe(502);
+    expect(failed.status).toBe(500);
     expect(failed.body.code).toBe('browser_web_bot_auth_failed');
     const sid = lastSandbox;
     expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
@@ -922,3 +928,42 @@ dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that
     if (prev === undefined) delete process.env.PT_WEB_BOT_AUTH_KEYS; else process.env.PT_WEB_BOT_AUTH_KEYS = prev;
   }
 }, 30_000);
+
+// Deleted while the create waits for Chromium: the create answers 404 at once (the CDP wait sees
+// its sandbox gone), not after the whole 90 s wait the edge cut off (e2e 2026-12-03, 3 of 3).
+dbTest('a browser deleted while its create waits for Chromium answers 404 at once', async () => {
+  cdpUp = false;
+  try {
+    const t0 = Date.now();
+    const pending = call(orgA, 'POST', '/v1/browsers', { name: 'deleted-mid-create' });
+    let id: string | undefined;
+    for (let i = 0; i < 100 && !id; i++) {
+      const [row] = await pg`SELECT id FROM browsers WHERE org_id = ${orgA} AND name = 'deleted-mid-create' AND sandbox_id IS NOT NULL AND deleted_at IS NULL`;
+      id = row?.id;
+      if (!id) await Bun.sleep(50);
+    }
+    expect(id).toBeDefined();
+    expect((await call(orgA, 'DELETE', `/v1/browsers/${id}`)).status).toBe(200);
+    const r = await pending;
+    expect([r.status, r.body.code]).toEqual([404, 'not_found']);
+    expect(Date.now() - t0).toBeLessThan(15_000);
+  } finally { cdpUp = true; }
+}, 30_000);
+
+// A resume whose machine does not come back: 500 browser_failed (readable through the edge, which
+// swaps 502/504 bodies), and the browser reads failed, not 'still running'.
+dbTest('a resume whose sandbox fails to start answers browser_failed and the browser reads failed', async () => {
+  const made = await call(orgA, 'POST', '/v1/browsers', { name: 'resume-fails' });
+  expect(made.status).toBe(201);
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${made.body.sandbox_id}`;
+  resumeState = 'failed-start';
+  try {
+    const r = await call(orgA, 'POST', `/v1/browsers/${made.body.id}/resume`);
+    expect([r.status, r.body.code]).toEqual([500, 'browser_failed']);
+    expect(r.body.error).toContain('Delete it and create a new one');
+    expect((await call(orgA, 'GET', `/v1/browsers/${made.body.id}`)).body.status).toBe('failed');
+  } finally {
+    resumeState = 'running';
+    await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
+  }
+}, 120_000);

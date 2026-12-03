@@ -166,7 +166,7 @@ test('a managed lookup that fails, through an exit that answers elsewhere, start
   }
 });
 
-test('a managed exit that answers neither request fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
+test('a managed exit that answers neither request fails with 500 proxy_exit_unreachable, before Chromium restarts', async () => {
   const cases: [Answer, Answer, string][] = [
     [say(NO_ANSWER), say(NO_ANSWER), 'answered through it.'],
     [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), '(cannot connect (ENOTFOUND))'],
@@ -177,7 +177,7 @@ test('a managed exit that answers neither request fails with 502 proxy_exit_unre
     const e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x);
     expect(e).toBeInstanceOf(BrowserError);
     const b = e as BrowserError;
-    expect([b.status, b.code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect([b.status, b.code]).toEqual([500, 'proxy_exit_unreachable']);
     expect(b.message).toContain('neither ipinfo.io nor www.cloudflare.com answered through it');
     expect(b.message).toContain(why);
     expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);

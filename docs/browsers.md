@@ -811,14 +811,15 @@ Errors use the standard `{ error, code }` shape.
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
 | `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
-| `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
-| `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
-| `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
-| `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
-| `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
-| `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
+| `proxy_unreachable` | 500 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
+| `proxy_exit_unreachable` | 500 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
+| `browser_init_failed` | 500 | The browser did not become ready. Nothing is left behind; create again. |
+| `browser_profile_load_failed` | 500 | The profile could not be loaded into the new browser. Nothing is left behind. |
+| `browser_profile_save_failed` | 500 | The browser's state could not be read. The profile is unchanged. |
+| `browser_cdp_restrict_failed` | 500 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
-| `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
+| `browser_not_ready` | 500 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
+| `browser_failed` | 500 | `resume` could not bring the browser back: it is `failed`. Delete it and create a new one; a saved profile keeps its logins. |
 | `browser_template_unavailable` | 503 | Browsers are still being set up. Retry after `Retry-After` seconds. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
