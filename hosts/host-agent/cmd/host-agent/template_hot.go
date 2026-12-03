@@ -52,9 +52,10 @@ import (
 // Bounds. A list holds at most 65,536 pages (CH's HOT_MAX_PAGES; 512 KiB on
 // disk), PT_TEMPLATE_HOT_MAX_PAGES lowers it. The record window is the restore
 // to its "prefault done": after that every data page is resident and nothing
-// faults, so a longer window records nothing more. One recording at a time per
-// image, at most templateHotMaxAttempts per image per host (counted on disk, so
-// an agent restart does not reset it), and the collector gives up after
+// faults, so a longer window records nothing more. Only from a warm image
+// (templateHotWarmFrac). One recording at a time per image, at most
+// templateHotMaxAttempts per image per host (counted on disk, so an agent
+// restart does not reset it), and the collector gives up after
 // PT_TEMPLATE_HOT_RECORD_WAIT_S. A host whose CH lacks 0012 never asks.
 //
 // Invalidation. The list is named by the image's identity (templateHotIdentity:
@@ -104,11 +105,22 @@ func templateHotRecordWait() time.Duration {
 	return 120 * time.Second
 }
 
+// templateHotWarmFrac: an image less resident than this is not recorded from.
+// A recording made while the image is cold is short and it is kept for good:
+// the guest waits on the disk, the prefault sweep overtakes it, and few of its
+// pages fault. uffd_restore_bench (infra/ch/bench): a 20,000-page wake set
+// recorded 4,528 pages from a cold image against 18,276 warm, and the replay of
+// the short list took 187 ms against 73 ms for the warm one (225 ms without).
+// The bake warms the image (warmOneSnapshot) and so does a restore of a cold
+// one (#3946), so a later restore records instead.
+const templateHotWarmFrac = 0.8
+
 // Seams for tests.
 var (
 	templateHotPoll           = 250 * time.Millisecond
 	templateHotStartCollector = func(r *templateHotRecording) { go r.collect() }
 	chHasTemplateHotRecord    = func() bool { return chBinaryHas(chBinary, templateHotRecordFile) }
+	templateHotResidency      = templateImageResident
 )
 
 // isTemplateSnapDir: snapDir is a template capture (snapshot-templates/<name>),
@@ -252,6 +264,10 @@ func templateHotPrepareTemplate(sandboxID, snapDir, cloneSnapDir, jailDir string
 	}
 	if !chHasTemplateHotRecord() {
 		return templateHotStep{Why: "ch cannot record"}
+	}
+	// Before the slot and the attempt: a cold image is skipped, not failed.
+	if r := templateHotResidency(snapDir); r >= 0 && r < templateHotWarmFrac {
+		return templateHotStep{Why: "image cold"}
 	}
 	templateHotInFlight.Lock()
 	defer templateHotInFlight.Unlock()

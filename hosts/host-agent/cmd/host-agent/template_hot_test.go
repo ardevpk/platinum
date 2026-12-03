@@ -19,14 +19,15 @@ type templateHotFixture struct {
 
 func newTemplateHotFixture(t *testing.T) *templateHotFixture {
 	t.Helper()
-	prevRoot, prevStart, prevCH, prevPoll := dataRoot, templateHotStartCollector, chHasTemplateHotRecord, templateHotPoll
+	prevRoot, prevStart, prevCH, prevPoll, prevRes := dataRoot, templateHotStartCollector, chHasTemplateHotRecord, templateHotPoll, templateHotResidency
 	dataRoot = t.TempDir()
 	f := &templateHotFixture{t: t, snapDir: filepath.Join(dataRoot, "snapshot-templates", "browser-headless-v7")}
 	templateHotStartCollector = func(r *templateHotRecording) { f.started = append(f.started, r) }
 	chHasTemplateHotRecord = func() bool { return true }
 	templateHotPoll = time.Millisecond
+	templateHotResidency = func(string) float64 { return 1 }
 	t.Cleanup(func() {
-		dataRoot, templateHotStartCollector, chHasTemplateHotRecord, templateHotPoll = prevRoot, prevStart, prevCH, prevPoll
+		dataRoot, templateHotStartCollector, chHasTemplateHotRecord, templateHotPoll, templateHotResidency = prevRoot, prevStart, prevCH, prevPoll, prevRes
 		templateHotInFlight.Lock()
 		templateHotInFlight.m = map[string]bool{}
 		templateHotInFlight.Unlock()
@@ -370,6 +371,31 @@ func TestTemplateHotLeavesOtherRestoresAlone(t *testing.T) {
 			t.Fatalf("replay needs only 0008/0010: %v", step)
 		}
 	})
+	t.Run("a cold image is not recorded from and spends no attempt", func(t *testing.T) {
+		f := newTemplateHotFixture(t)
+		templateHotResidency = func(string) float64 { return 0.3 }
+		step, jail := f.clone("sbx_cold")
+		if step.Mode != "" || step.Why != "image cold" {
+			t.Fatalf("cold image: %v, want none(image cold)", step)
+		}
+		if _, err := os.Stat(filepath.Join(jail, "snap", templateHotRecordFile)); err == nil {
+			t.Fatal("a record request from a cold image")
+		}
+		if _, err := os.Stat(templateHotAttemptsPath(f.snapDir, f.id())); err == nil {
+			t.Fatal("a cold image must not spend the image's attempts")
+		}
+		templateHotResidency = func(string) float64 { return 0.95 }
+		if step, _ := f.clone("sbx_warm"); step.Mode != "record" {
+			t.Fatalf("the same image once warm: %v, want record", step)
+		}
+	})
+	t.Run("an image whose residency cannot be measured still records", func(t *testing.T) {
+		f := newTemplateHotFixture(t)
+		templateHotResidency = func(string) float64 { return -1 }
+		if step, _ := f.clone("sbx_unknown"); step.Mode != "record" {
+			t.Fatalf("unmeasured residency: %v, want record", step)
+		}
+	})
 	t.Run("a torn list is dropped and recorded again", func(t *testing.T) {
 		f := newTemplateHotFixture(t)
 		torn := encodeHotPages([]uint64{0x1000, 0x2000})[:20]
@@ -426,17 +452,18 @@ func TestCHBinaryHasRereadsASwappedBinary(t *testing.T) {
 }
 
 // The hook sits in the restore after the clone's snap dir has its symlinks and
-// before CH is spawned: CH reads memory-hot and opens memory-hot.record as the
-// restore begins.
+// before CH is started: CH reads memory-hot and opens memory-hot.record as the
+// restore begins. Right before the start, so a warm of the template image placed
+// after the symlinks (#3946) runs first and a recording sees the image warm.
 func TestRestoreCloneHandsCHTheTemplateListBeforeTheSpawn(t *testing.T) {
 	body := funcBody(t, readSource(t, "snapshot.go"), "func restoreCloneFrom(")
 	hook := strings.Index(body, "templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)")
 	links := strings.Index(body, `os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f))`)
-	spawn := strings.Index(body, `"--restore", "source_url=file://" + cloneSnapDir`)
+	spawn := strings.Index(body, "startCH(sandboxID, cpu, ramMb, args,")
 	if hook < 0 || links < 0 || spawn < 0 {
-		t.Fatalf("restoreCloneFrom: hook %d, symlinks %d, spawn %d", hook, links, spawn)
+		t.Fatalf("restoreCloneFrom: hook %d, symlinks %d, CH start %d", hook, links, spawn)
 	}
 	if !(links < hook && hook < spawn) {
-		t.Fatalf("templateHotPrepare must run after the snap dir symlinks and before the --restore spawn (symlinks %d, hook %d, spawn %d)", links, hook, spawn)
+		t.Fatalf("templateHotPrepare must run after the snap dir symlinks and before CH starts (symlinks %d, hook %d, CH start %d)", links, hook, spawn)
 	}
 }
