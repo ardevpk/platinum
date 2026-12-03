@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-live-links",
   "pr": 3924,
-  "commit": "9faeed7214d1f9d3385fda52b5f31ec118a1e7bc",
+  "commit": "caa9c3a200245dca88800f16bb4df5e00beac83c",
   "claim": "A live link reaches 12 (view) or 22 (control) of 677 CDP methods, a moved tab is refused 4 of 4 without client discovery, and a handoff refuses 5 of 5 agent actions.",
   "metrics": [
     {
@@ -105,7 +105,7 @@
       "after": 15800,
       "n": 1,
       "where": "local",
-      "source": "bun -e 'import { BROWSER_TEMPLATE_BUILD } from apps/api/src/browsers/image; console.log(BROWSER_TEMPLATE_BUILD.entrypoint.length)' at 9faeed721 prints 15800; image.ts is byte-identical to #3914's head 41c46c821 (git diff --stat empty)"
+      "source": "bun -e 'import { BROWSER_TEMPLATE_BUILD } from apps/api/src/browsers/image; console.log(BROWSER_TEMPLATE_BUILD.entrypoint.length)' at caa9c3a20 prints 15800; image.ts is byte-identical to #3914's head 6cf8eb2a5 (git diff --stat empty)"
     }
   ],
   "tests": [
@@ -174,7 +174,7 @@
       "without_change": "the same run against an API at #3914's head with only the check copied in (run 20261202T203304-976269): FAIL, live-url mode -> 404 no such route"
     },
     {
-      "id": "regressions at 9faeed721 (after merging #3914 at 41c46c821): apps/api src/browsers, src/browsers/guest (#3914's cdp-filter, restricted e2e, restricted-policy e2e), src/api/browser* int, sandboxProxy*, db/ownership and openapi tests; apps/web docs and live tests",
+      "id": "regressions at caa9c3a20 (after merging #3914 at 6cf8eb2a5): apps/api src/browsers, src/browsers/guest (#3914's cdp-filter, restricted e2e, restricted-policy e2e), src/api/browser* int, sandboxProxy*, db/ownership and openapi tests; apps/web docs and live tests",
       "kind": "unit",
       "command": "bun test per file in apps/api, bun 1.4.2, throwaway Postgres 18 (48 files, 0 fail; restricted.e2e with playwright-core 1.65.1); restricted-policy.e2e 7, restricted.e2e 12 and live.e2e -t 'restricted browser' 2 also in a private mount namespace with PT_TEST_POLICY_DIR; 4 apps/web files (13 pass)",
       "result": "pass",
@@ -184,9 +184,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "9faeed7214d1f9d3385fda52b5f31ec118a1e7bc",
+      "commit": "caa9c3a200245dca88800f16bb4df5e00beac83c",
       "result": "pass",
-      "detail": "Local run at this commit (#3914 at 41c46c821 merged): apps/api tsc clean; emit-openapi --check up to date; 48 affected API files 0 fail, #3914's policy suites with the real proof in a private mount namespace; each review fix of rounds 1 and 2 reverted alone fails its tests (10 reverts, 21 test-file runs, all failing).",
+      "detail": "Local run at this commit (#3914 at 6cf8eb2a5 merged; its round 2 at 41c46c821): apps/api tsc clean; emit-openapi --check up to date; 48 affected API files 0 fail, #3914's policy suites with the real proof in a private mount namespace; each review fix of rounds 1 and 2 reverted alone fails its tests (10 reverts, 21 test-file runs, all failing).",
       "source": "bun x tsc --noEmit -p tsconfig.json in apps/api and packages/sdk-ts; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; a script that reverts one fix at a time, runs its test files and restores the file"
     },
     {
