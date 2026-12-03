@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-full-profiles",
   "pr": 3923,
-  "commit": "35756c8ceae58a40e77691443886a1a2c81d55d0",
+  "commit": "a6edb1a6463e5b22ad0bb038c49707a82daaacba",
   "claim": "A full browser profile carries 4 of 4 login stores into a fresh Chromium (cookie, localStorage, IndexedDB, saved password); a storage-state profile carries 2 of 4.",
   "metrics": [
     {
@@ -13,6 +13,24 @@
       "n": 6,
       "where": "local",
       "source": "cd apps/api && bun test src/browsers/guest/fullProfile.e2e.test.ts: real Chromium 159.0.8154.6 under a supervisor-like loop with the guest's CHROMIUM_FLAGS and scripts. Stores: a persistent httpOnly cookie (/me signs in), localStorage, an IndexedDB record, a saved password (a Login Data row opening with the v10 key). Before: storage-state capture and load (profileGuest.ts) keep cookie and localStorage. After: archive-capture, ArchiveInspector, seal, archive-load into a fresh browser keep all 4. 6 runs, same result."
+    },
+    {
+      "name": "crafted archives the checker accepted (the reviewer's 5 tar-differential cases and 2 zstd bombs)",
+      "unit": "archives of 7",
+      "before": 7,
+      "after": 0,
+      "n": 7,
+      "where": "local",
+      "source": "bun insp.ts over review-b/out/{dirsize,symsize,paxthenL,global,sparse,bomb27,bomb3}.tar.zst: inspectArchive at the reviewed head accepted all 7; at this commit each is refused as archive_invalid (directory with a size, symbolic link, both a pax path and a GNU long name, global pax header, pax key GNU.sparse.name, window over 8 MiB)."
+    },
+    {
+      "name": "memory held by 4 open uploads of a 27 KB zstd --long=27 archive (tar plus 900 MB of zeros)",
+      "unit": "MiB",
+      "before": 536,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "bun rss.ts bomb27.tar.zst 4: RSS growth with 4 ArchiveInspectors fed all but the last 16 bytes and held 8 s. Before: 536 MiB and 2363 ms CPU each (cpu.ts). After: the first write is refused (window over 8 MiB) after 4 ms of CPU, so nothing is held."
     },
     {
       "name": "IndexedDB record read back in a fresh sandbox of the pinned browser image after a round trip",
@@ -59,17 +77,17 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/browsers.fullprofiles.int.test.ts (8 tests: versions, rollback and erase, sealed full profile, capture and load, downgrade refusal, upload checks, formats, no storage, concurrent saves)",
+      "id": "apps/api/src/api/browsers.fullprofiles.int.test.ts (10 tests: versions and erase, sealed, capture and load, downgrade, upload checks, formats, no storage, concurrent saves, capture release, per-org cap)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_fullprof bun test src/api/browsers.fullprofiles.int.test.ts: 8 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_fullprof bun test src/api/browsers.fullprofiles.int.test.ts: 10 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "In a worktree at c0282ed1e with the new pure modules, schema, migration and this test copied in but profiles.ts and the routes left as #3912 has them: 0 pass, 8 fail. The format create answers 400 (Unrecognized key \"format\"), PUT /archive and GET /versions answer 404."
+      "without_change": "In a worktree at c0282ed1e with the new pure modules, schema, migration and this test copied in but profiles.ts and the routes as #3912 has them: 0 pass, 8 fail (format create 400, PUT /archive and /versions 404). The 2 review tests and the load-args check failed before the review fix (7 pass, 3 fail): no release exec, no 429, no maxEntries."
     },
     {
       "id": "verify/giga/checks_browsers_full_profile.py::browsers.full_profile_archive",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.full_profile_archive against bun src/server.ts at 1d53b823a with a moto S3 endpoint: PASS, runs 20261202T204050-7b6e51 and 20261203T004033-91d6f7",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.full_profile_archive against bun src/server.ts at 1d53b823a with a moto S3 endpoint: PASS, runs 20261202T204050-7b6e51, 20261203T004033-91d6f7 and 20261203T014141-49eedf (after the review fix)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "The same run against an API at c0282ed1e with only the check copied in (run 20261202T204253-7f6c95): FAIL, create a full profile -> 400 body: Unrecognized key \"format\"."
@@ -77,14 +95,23 @@
     {
       "id": "apps/api/src/browsers/guest/fullProfile.e2e.test.ts",
       "kind": "e2e",
-      "command": "cd apps/api && bun test src/browsers/guest/fullProfile.e2e.test.ts: 1 pass, 6 runs",
+      "command": "cd apps/api && bun test src/browsers/guest/fullProfile.e2e.test.ts: 1 pass, 9 runs (3 after the review fix)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "With verifyTree(fresh) commented out of the guest load, an archive holding a symbolic link Default/evil staged past the checker loaded: expect(refusedLink.ok).toBe(false) received true."
     },
     {
-      "id": "apps/api/src/browsers/profileArchive.test.ts (path traversal, links, device files, size caps, pruning list, downgrade refusal, seal round trip and AAD, the giga check's embedded archives)",
+      "id": "apps/api/src/browsers/profileArchive.test.ts (traversal, links, devices, caps, pruning, downgrade, seal and AAD, the giga archives, the 5 tar differentials, window and padding bombs)",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/profileArchive.test.ts: 16 pass, 0 fail",
+      "command": "cd apps/api && bun test src/browsers/profileArchive.test.ts: 25 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before the review fix: 16 pass, 9 fail; the five GNU tar differential cases (a)-(e), the trailing-slash file and second long name, the window over 8 MiB, the padding cap, and the Singleton link were accepted."
+    },
+    {
+      "id": "apps/api/src/browsers/profileArchiveGuest.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/profileArchiveGuest.test.ts: 1 pass (real processes named like a stopped supervisor and a running capture: the release continues one and ends the other)",
       "result": "pass",
       "fails_without_change": false
     },
@@ -113,17 +140,17 @@
     },
     {
       "kind": "giga",
-      "commit": "35756c8ceae58a40e77691443886a1a2c81d55d0",
+      "commit": "a6edb1a6463e5b22ad0bb038c49707a82daaacba",
       "result": "pass",
-      "detail": "browsers.full_profile_archive PASS on a local API (run 20261203T004033-91d6f7). Versions 1 and 2 kept and downloaded byte for byte, rollback, traversal and gzip refused with no version added, state refused on a full profile, and a sealed full profile refused its archive to the run's key and the operator credential. Objects went through Bun's S3 client to a moto endpoint and were gone after delete.",
+      "detail": "browsers.full_profile_archive PASS on a local API (run 20261203T014141-49eedf, after the review fix). Versions 1 and 2 kept and downloaded byte for byte, rollback, traversal and gzip refused with no version added, state refused on a full profile, and a sealed full profile refused its archive to the run's key and the operator credential. Objects went through Bun's S3 client to a moto endpoint and were gone after delete.",
       "source": "verify/giga/giga.py run --target local --check browsers.full_profile_archive, API from bun src/server.ts on Postgres 18 with every migration and PT_S3_* pointed at moto_server"
     },
     {
       "kind": "ci",
-      "commit": "fc8cc57dcf74568526f348a031aa5f19d0b248bb",
+      "commit": "a6edb1a6463e5b22ad0bb038c49707a82daaacba",
       "result": "pass",
-      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api and packages/sdk-ts; emit-openapi --check passes; sdk-ts and sdk-py regenerate with no drift; sdk-ts 107 and sdk-py 156 unit tests pass. Pairwise merge-tree with every open browser branch and gh/main a2b70cdfe: hand-written files clean; only _journal.json and generated files conflict, with #3914, #3921, #3922 and #3924.",
-      "source": "bun x tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; git merge-tree --write-tree --name-only feat/browser-full-profiles against each open browser branch and gh/main"
+      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api; browsers.int 24, tenancy 7, image 18, metadataFanout 1 pass. Pairwise merge-tree with every open browser branch and gh/main 67773114f: hand-written files clean; only _journal.json and generated files conflict, with #3914, #3921, #3922 and #3924.",
+      "source": "bun x tsc --noEmit -p .; bun test of each file; git merge-tree --write-tree --name-only HEAD against each open browser branch and gh/main"
     }
   ],
   "not_measured": [
