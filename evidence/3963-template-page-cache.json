@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "template-page-cache",
   "pr": 3963,
-  "commit": "42b1895614cf130744d049c6cfd719036c8165e6",
+  "commit": "13e107318a80556ab1332791f855dd862ba0e033",
   "claim": "A browser template's image keeps the guest page cache with Chromium's files, so a restored browser stops reading ~196 MB from disk: before, 6.8 s p50 to first CDP with 10 creates on a host.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "cd hosts/host-agent && go test ./cmd/host-agent -run TestPrepTemplateGuestKeepPageCacheSyncsAndNeverDrops -v on 42b1895614cf: the prep seams record 'drop' on the old path (no keepPageCache, what snapshotTemplate always ran on 8629758883b5) and only 'sync' with keepPageCache=true."
+      "source": "cd hosts/host-agent && go test ./cmd/host-agent -run TestPrepTemplateGuestKeepPageCacheSyncsAndNeverDrops -v on 13e107318a80: the prep seams record 'drop' on the old path (no keepPageCache, what snapshotTemplate always ran on 8629758883b5) and only 'sync' with keepPageCache=true."
     },
     {
       "name": "first CDP answer after the create returned, 10 browser creates at once on one host, p50",
@@ -75,7 +75,7 @@
       "after": 15868,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && bun -e \"const m=await import('./src/browsers/image.ts'); console.log(m.BROWSER_TEMPLATE_BUILD.entrypoint.length, m.BROWSER_TEMPLATE)\" on 8629758883b5 and 42b1895614cf (browser-3d8e0ae1-a0a26d48); the cap is TEMPLATE_CMD_MAX 16384."
+      "source": "cd apps/api && bun -e \"const m=await import('./src/browsers/image.ts'); console.log(m.BROWSER_TEMPLATE_BUILD.entrypoint.length, m.BROWSER_TEMPLATE)\" on 8629758883b5 and 13e107318a80 (browser-3d8e0ae1-a0a26d48); the cap is TEMPLATE_CMD_MAX 16384."
     }
   ],
   "tests": [
@@ -124,7 +124,15 @@
       "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestScanSnapshotTemplatesReportsThePageCacheMark -count=1",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With scanSnapshotTemplates not reading the page-cache-kept file, the test failed: scan = map[stateful-dropped:false stateful-kept:false]."
+      "without_change": "With scanSnapshotTemplates not reading the page-cache-kept file, the test failed: scan = map[stateful-dropped:false stateful-kept:false]. With the scan back to meta.json alone, it listed the four dirs that had each lost a file a restore opens."
+    },
+    {
+      "id": "apps/api/src/seedBaker.pagecache.int.test.ts::a re-bake this process never saw succeed still releases the snapshot once the host reports it marked",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/seedBaker.pagecache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the release on the host's marked report, the test failed: the other host stayed 'none' behind a claim only a bake this process saw succeed could release."
     },
     {
       "id": "hosts/host-agent/cmd/host-agent/snapshot_keep_page_cache_test.go::TestEveryBeatAdvertisesTemplatePageCacheV",
@@ -148,7 +156,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/seedBaker.pagecache.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the one-host-per-snapshot check removed from pageCacheRebakeStep, the test failed: both hosts of one tick started (skip, skip), so both stopped serving the image at once."
+      "without_change": "With the one-host-per-snapshot check removed from pageCacheRebakeStep, the test failed: both hosts of one tick started (skip, skip), so both stopped serving the image at once. Without the removal on each waiting tick, it failed too: a beat's re-added entry stayed in the inventory."
     },
     {
       "id": "apps/api/src/seedBaker.pagecache.int.test.ts::earlier recipes, a marked image, a non-browser template, an org template and a host without the capability are left alone",
