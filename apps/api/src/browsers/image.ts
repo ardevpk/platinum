@@ -243,9 +243,11 @@ const POLICY_FILE = '/etc/chromium/policies/managed/policy.json';
  *  proxy when there is one (e2e 2026-12-03). New tabs open about:blank, Chromium's own CDP default.
  *  AllowFileSelectionDialogs false: a file input clicked without interception opened a GTK dialog in a
  *  headful browser that nothing (CDP, the screencast, the live view) could see, holding X focus until
- *  its tab closed; an intercepted file chooser (Playwright's, Puppeteer's) works as before. Every edit
+ *  its tab closed; an intercepted file chooser (Playwright's, Puppeteer's) works as before.
+ *  SpellcheckEnabled false: Chromium fetched a 452 KB dictionary at start, through the residential
+ *  exit when there is one, with the exit IP in the URL (e2e 2026-12-03). Every edit
  *  is idempotent: a cold boot runs it again on the same file. */
-export const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i -e '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' -e 's#"NewTabPageLocation": *"[^"]*"#"NewTabPageLocation": "about:blank"#' ${POLICY_FILE} && { grep -q '"AllowFileSelectionDialogs"' ${POLICY_FILE} || sed -i '0,/^{/s//{\\n  "AllowFileSelectionDialogs": false,/' ${POLICY_FILE}; }`;
+export const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i -e '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' -e 's#"NewTabPageLocation": *"[^"]*"#"NewTabPageLocation": "about:blank"#' ${POLICY_FILE} && { grep -q '"AllowFileSelectionDialogs"' ${POLICY_FILE} || sed -i '0,/^{/s//{\\n  "AllowFileSelectionDialogs": false,\\n  "SpellcheckEnabled": false,/' ${POLICY_FILE}; }`;
 
 /** Restricted CDP's enforcing layer inside Chromium: a managed policy the supervisor writes before
  *  Chromium starts, for a browser whose env names the mode (CDP_ACCESS_ENV). Its URLBlocklist

@@ -116,7 +116,7 @@ test('the image\'s policy stops blocking notifications and geolocation, and stay
   const f = join(dir, 'policy.json');
   writeFileSync(f, '{\n  "PasswordManagerEnabled": false,\n  "DefaultNotificationsSetting": 2,\n  "DefaultGeolocationSetting": 2,\n  "TranslateEnabled": false\n}\n');
   expect(Bun.spawnSync(['sh', '-c', line.replaceAll('/etc/chromium/policies/managed/policy.json', f)]).exitCode).toBe(0);
-  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ AllowFileSelectionDialogs: false, PasswordManagerEnabled: false, TranslateEnabled: false });
+  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ AllowFileSelectionDialogs: false, SpellcheckEnabled: false, PasswordManagerEnabled: false, TranslateEnabled: false });
 });
 
 test('the image\'s proxy CA leaves the system bundle and nothing else is dropped', () => {
@@ -436,6 +436,7 @@ test('the boot policy edit: permissions at their defaults, new tabs blank, no fi
     const p = JSON.parse(readFileSync(f, 'utf8'));
     expect(p.NewTabPageLocation).toBe('about:blank');
     expect(p.AllowFileSelectionDialogs).toBe(false);
+    expect(p.SpellcheckEnabled).toBe(false);
     expect(p.DefaultNotificationsSetting).toBeUndefined();
     expect(p.DefaultGeolocationSetting).toBeUndefined();
     expect(p.PasswordManagerEnabled).toBe(false);
