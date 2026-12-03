@@ -65,6 +65,16 @@ function ptStealth(fp, inWorker) {
     Object.defineProperty(proto, prop, { ...d, value: fn });
   };
 
+  /** The drawn network as Chromium shows it to a page (network_state_notifier.cc): the RTT in
+   *  50 ms steps up to 3 s, the downlink in 50 kbit/s steps up to 10 Mbit/s, and the effective
+   *  type of the RTT (net/nqe: 272 ms and up is 3g, 1420 2g, 2010 slow-2g). The native effective
+   *  type is the guest's own estimate: 3g through a slow exit, beside a 4g RTT of 100 ms (Dev,
+   *  residential, 2026-12-03). */
+  function netInfo({ rtt, downlink }) {
+    return { rtt: Math.min(Math.round(rtt / 50) * 50, 3000), downlink: Math.min(Math.round(downlink * 20) / 20, 10),
+      effectiveType: rtt < 272 ? '4g' : rtt < 1420 ? '3g' : rtt < 2010 ? '2g' : 'slow-2g' };
+  }
+
   // navigator.deviceMemory: the native getter first, so a wrong receiver throws its own TypeError.
   const nav = inWorker ? g.WorkerNavigator : g.Navigator;
   if (fp.deviceMemory) getter(nav && nav.prototype, 'deviceMemory', (orig) => function () { orig.call(this); return fp.deviceMemory; });
@@ -85,11 +95,13 @@ function ptStealth(fp, inWorker) {
 
   // navigator.connection: headless Chromium has no network quality estimate (rtt 0). A CDP
   // override of it does not outlive a renderer swap, so it is set here, in pages and workers.
+  if (fp.network) fp = { ...fp, network: netInfo(fp.network) };
   if (fp.network && g.NetworkInformation) {
     const NP = g.NetworkInformation.prototype;
     getter(NP, 'rtt', (orig) => function () { orig.call(this); return fp.network.rtt; });
     getter(NP, 'downlink', (orig) => function () { orig.call(this); return fp.network.downlink; });
   }
+  if (fp.network && g.NetworkInformation) getter(g.NetworkInformation.prototype, 'effectiveType', (orig) => function () { orig.call(this); return fp.network.effectiveType; });
 
   // Speech voices: the guest has no speech service, so Chromium lists none; a desktop Chrome
   // lists its network voices at least. Voices of our own are SpeechSynthesisVoice objects whose

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import {
   BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
-  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
+  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
@@ -302,6 +302,28 @@ test('headful Chromium draws a maximized X11 window with WebGL, and keeps every 
   expect(HEADFUL_EXPANDED).not.toContain('--window-size=');
   expect(HEADFUL_EXPANDED).not.toContain('--screen-info=');
   expect(HEADFUL_EXPANDED).toContain('"--user-agent=$PT_BROWSER_UA"');
+});
+
+test('headful openbox keeps a top bar out of the maximized window: the image config plus margins, else the image config', () => {
+  const display = guestFiles(HEADFUL_SUPERVISOR)['display.sh'];
+  const line = display.split('\n').find((l) => l.startsWith('ob='))!;
+  expect(line).toContain('/etc/xdg/openbox/rc.xml');
+  expect(display).toContain('openbox --sm-disable $ob\n');
+  const run = (rc: string | null) => {
+    const d = mkdtempSync(join(tmpdir(), 'openbox-'));
+    if (rc !== null) writeFileSync(join(d, 'rc.xml'), rc);
+    const r = Bun.spawnSync(['sh', '-c', `R=${d}\n${line.replace('/etc/xdg/openbox/rc.xml', join(d, 'rc.xml'))}\necho "ob=$ob"`]);
+    const out = r.stdout.toString().trim();
+    return { ob: out.slice(out.lastIndexOf('ob=') + 3), xml: rc === null ? '' : readFileSync(join(d, 'openbox.xml'), 'utf8'), d };
+  };
+  // The image's config, shaped as the pinned one: its own sections kept, the margins added last.
+  const image = '<?xml version="1.0"?>\n<openbox_config xmlns="http://openbox.org/3.4/rc">\n  <theme><name>kernel-light</name></theme>\n  <mouse/>\n</openbox_config>\n';
+  const ok = run(image);
+  expect(ok.ob).toBe(`--config-file ${ok.d}/openbox.xml`);
+  expect(ok.xml).toBe(image.replace('</openbox_config>', '<margins><top>32</top></margins></openbox_config>'));
+  expect(HEADFUL_WORK_AREA).toEqual({ top: 32, bottom: 0 });
+  // No config in the image: openbox reads its own, as before.
+  expect(run(null).ob).toBe('');
 });
 
 test('a headful template never serves a headless create, nor the other way round', () => {

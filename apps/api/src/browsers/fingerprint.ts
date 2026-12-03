@@ -66,7 +66,8 @@ export type Fingerprint = {
   hardwareConcurrency: number;
   deviceMemory: number;
   webgl: { vendor: string; renderer: string };
-  /** navigator.connection.rtt (ms, a multiple of 25 like Chrome's) and downlink (Mbit/s). */
+  /** The network's RTT (ms) and downlink (Mbit/s) behind navigator.connection, which a page reads
+   *  as Chromium rounds them, with the effective type of that RTT (guest/stealth.cjs netInfo). */
   network: { rtt: number; downlink: number };
   /** speechSynthesis.getVoices(): what Chrome on this platform lists with no speech service of
    *  the guest's own (its network voices, plus the OS's local ones). */
