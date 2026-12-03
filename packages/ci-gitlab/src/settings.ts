@@ -35,6 +35,13 @@ export type Settings = {
   caches: CacheSpec[];
   ttlSeconds: number;
   region: string | null;
+  /**
+   * Template mode: create a plain sandbox from this template (sized like a
+   * runner) instead of using the runner shorthand. For a custom image; no
+   * named caches.
+   */
+  template: string | null;
+  pool: string | null;
   promote: PromotePolicy;
   /** URL of the gitlab-runner helper binary (artifacts, caches); null = do not install. */
   helperUrl: string | null;
@@ -202,6 +209,11 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
     : TTL_DEFAULT;
   ttl = Math.max(TTL_MIN, Math.min(TTL_MAX, Math.floor(ttl)));
 
+  const template = pick(env, 'PLATINUM_TEMPLATE') ?? null;
+  if (template && caches.length) {
+    throw new ConfigError('PLATINUM_TEMPLATE runs plain sandboxes, which have no named caches: unset PLATINUM_RUNNER_CACHES (or set it to none)');
+  }
+
   const promoteRaw = (pick(env, 'PLATINUM_CACHE_PROMOTE') ?? 'always').toLowerCase();
   if (promoteRaw !== 'always' && promoteRaw !== 'protected' && promoteRaw !== 'never') {
     throw new ConfigError(`PLATINUM_CACHE_PROMOTE: '${promoteRaw}' must be always, protected or never`);
@@ -224,6 +236,8 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
     apiUrl, apiKey, idToken, idTokenSource,
     size, image, caches, ttlSeconds: ttl,
     region: pick(env, 'PLATINUM_REGION') ?? null,
+    template,
+    pool: pick(env, 'PLATINUM_POOL') ?? null,
     promote: promoteRaw,
     helperUrl,
     startDocker: pick(env, 'PLATINUM_START_DOCKER') !== '0',
@@ -236,6 +250,12 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
     buildsDir: pick(env, 'PLATINUM_BUILDS_DIR') ?? '/builds',
     cacheDir: pick(env, 'PLATINUM_CACHE_DIR') ?? '/cache',
   };
+}
+
+/** A runner size's VM shape, as runners/labels.ts sizeFor defines it. */
+export function shapeFor(size: RunnerSize): { cpu: number; ram_mb: number; disk_gb: number } {
+  const vcpu = Number(size.replace('vcpu', ''));
+  return { cpu: vcpu, ram_mb: vcpu * 4096, disk_gb: Math.ceil((11 + Math.min(14 * (vcpu / 2), 150) + 3) * 1.05) };
 }
 
 /**

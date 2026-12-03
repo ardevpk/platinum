@@ -227,6 +227,18 @@ describe('prepare', () => {
     await expect(prepareStage(ctx({ ...noKey, CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt-abc' }))).rejects.toThrow(/OIDC exchange failed/);
   });
 
+  test('template mode: a plain sandbox shaped like the runner size, no caches', async () => {
+    setup();
+    await prepareStage(ctx(env({ PLATINUM_TEMPLATE: 'tpl_custom', PLATINUM_POOL: 'iolab', CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '4vcpu' })));
+    expect(api.callsTo('POST', /^\/v1\/sandboxes$/)[0]!.body).toEqual({
+      name: 'gitlab-job-42', template: 'tpl_custom', cpu: 4, ram_mb: 16384, disk_gb: 45,
+      ttl_seconds: 3600, auto_stop_minutes: 0, pool: 'iolab', pool_fallback: 'any',
+    });
+    await cleanupStage(ctx(env({ PLATINUM_TEMPLATE: 'tpl_custom' })));
+    expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)).toHaveLength(1);
+    await expect(prepareStage(ctx(env({ PLATINUM_TEMPLATE: 't', PLATINUM_RUNNER_CACHES: 'a:/a' })))).rejects.toThrow(/no named caches/);
+  });
+
   test('follows the sandbox origin only when it is safe', async () => {
     setup({ apiUrlInResponse: 'https://evil.example' });
     await prepareStage(ctx(env()));

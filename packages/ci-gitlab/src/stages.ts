@@ -17,7 +17,7 @@
 
 import { readFileSync } from 'node:fs';
 import { ApiError, PlatinumApi, TransportError, pinnableOrigin, type FetchFn } from './api.ts';
-import { ConfigError, loadSettings, type Env, type Settings } from './settings.ts';
+import { ConfigError, loadSettings, shapeFor, type Env, type Settings } from './settings.ts';
 import { newState, readState, removeState, updateState, writeState, type JobState } from './state.ts';
 
 export const DRIVER_VERSION = '0.1.0';
@@ -132,15 +132,27 @@ async function authenticate(ctx: Ctx, s: Settings, deadline: number): Promise<{ 
 // ── prepare ────────────────────────────────────────────────────────────
 
 export function createBody(s: Settings): Record<string, unknown> {
+  const name = `gitlab-job-${s.jobId}`.slice(0, 63);
+  const placement = {
+    ...(s.region ? { region: s.region } : {}),
+    ...(s.pool ? { pool: s.pool, pool_fallback: 'any' } : {}),
+  };
+  if (s.template) {
+    return {
+      name, template: s.template, ...shapeFor(s.size),
+      ttl_seconds: s.ttlSeconds, auto_stop_minutes: 0,
+      ...placement,
+    };
+  }
   return {
-    name: `gitlab-job-${s.jobId}`.slice(0, 63),
+    name,
     runner: {
       size: s.size,
       image: s.image,
       ttl_seconds: s.ttlSeconds,
       ...(s.caches.length ? { caches: s.caches } : {}),
     },
-    ...(s.region ? { region: s.region } : {}),
+    ...placement,
   };
 }
 
