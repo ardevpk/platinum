@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "template-page-cache",
   "pr": 3963,
-  "commit": "72f91064cc939bceecd566645b722e3a8fabb261",
+  "commit": "42b1895614cf130744d049c6cfd719036c8165e6",
   "claim": "A browser template's image keeps the guest page cache with Chromium's files, so a restored browser stops reading ~196 MB from disk: before, 6.8 s p50 to first CDP with 10 creates on a host.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "cd hosts/host-agent && go test ./cmd/host-agent -run TestPrepTemplateGuestKeepPageCacheSyncsAndNeverDrops -v on 72f91064cc93: the prep seams record 'drop' on the old path (no keepPageCache, what snapshotTemplate always ran on 8629758883b5) and only 'sync' with keepPageCache=true."
+      "source": "cd hosts/host-agent && go test ./cmd/host-agent -run TestPrepTemplateGuestKeepPageCacheSyncsAndNeverDrops -v on 42b1895614cf: the prep seams record 'drop' on the old path (no keepPageCache, what snapshotTemplate always ran on 8629758883b5) and only 'sync' with keepPageCache=true."
     },
     {
       "name": "first CDP answer after the create returned, 10 browser creates at once on one host, p50",
@@ -75,7 +75,7 @@
       "after": 15868,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && bun -e \"const m=await import('./src/browsers/image.ts'); console.log(m.BROWSER_TEMPLATE_BUILD.entrypoint.length, m.BROWSER_TEMPLATE)\" on 8629758883b5 and 72f91064cc93 (browser-3d8e0ae1-a0a26d48); the cap is TEMPLATE_CMD_MAX 16384."
+      "source": "cd apps/api && bun -e \"const m=await import('./src/browsers/image.ts'); console.log(m.BROWSER_TEMPLATE_BUILD.entrypoint.length, m.BROWSER_TEMPLATE)\" on 8629758883b5 and 42b1895614cf (browser-3d8e0ae1-a0a26d48); the cap is TEMPLATE_CMD_MAX 16384."
     }
   ],
   "tests": [
@@ -143,12 +143,36 @@
       "without_change": "With api/hosts.ts from 5a051da99 (before this change), all 3 tests failed: the schema stripped templatePageCacheV and pageCacheKept from the beat."
     },
     {
-      "id": "apps/api/src/seedBaker.pagecache.int.test.ts::a browser snapshot without the mark on a capable host is dropped there, once, and leaves the inventory",
+      "id": "apps/api/src/seedBaker.pagecache.int.test.ts::one host at a time: out of the inventory first, dropped once its restores are done, then the next host",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/seedBaker.pagecache.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With needsPageCacheRebake returning false (no re-bake, the behaviour before this change), the test failed: rebakeForPageCache returned false and no template.drop_snapshot was enqueued."
+      "without_change": "With the one-host-per-snapshot check removed from pageCacheRebakeStep, the test failed: both hosts of one tick started (skip, skip), so both stopped serving the image at once."
+    },
+    {
+      "id": "apps/api/src/seedBaker.pagecache.int.test.ts::earlier recipes, a marked image, a non-browser template, an org template and a host without the capability are left alone",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/seedBaker.pagecache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With needsPageCacheRebake matching every browser prefix (keepsPageCache) instead of the current recipes' templates, the test failed: an earlier recipe's snapshot was taken out of service for a re-bake."
+    },
+    {
+      "id": "apps/api/src/restoreColdFallback.test.ts::a restore whose snapshot template was dropped under it falls back to a cold boot, and only that",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/restoreColdFallback.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With restoreColdFallback.ts from 14275a9e8, the test failed: a restore that found its snapshot template gone (missing meta, memory-ranges, rootfs) did not qualify for the cold boot and would end in failed-start."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_keep_page_cache_test.go::TestRestoreCloneOfAMissingTemplateFailsBeforeAJail",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestRestoreCloneOfAMissingTemplateFailsBeforeAJail -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without checkSnapshotTemplateFiles, a template missing memory-ranges went on into restoreCloneFrom and failed later at the rootfs reflink, not with the missing-file message."
     },
     {
       "id": "apps/api/src/browsers/image.test.ts",
