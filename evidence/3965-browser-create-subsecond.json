@@ -24,6 +24,15 @@
       "source": "same ab.mjs runs, client clock (sandbox create, the CP's listening check, then a client's first CDP): before arm also fires the CP's unawaited cdpProbeCmd(15) exec after the listening check (main's restored path), after arm does not (this commit). before 2505-2762, after 2372-2718."
     },
     {
+      "name": "one Chromium kill scan right after a browser's first CDP answer (where a proxy create restarts Chromium)",
+      "unit": "ms",
+      "before": 180,
+      "after": 4.5,
+      "n": 12,
+      "where": "dev",
+      "source": "scratchpad e2e-par/fast/restartcost.mjs, 2026-12-03 19:50 UTC: 3 browsers via POST /v1/browsers, first Browser.getVersion, then in the guest (~100 processes) the old $(cat comm) loop and KILL_CHROMIUM, kill replaced by a no-op, alternated 4 times each: old 137-298, new 3-26. A restart runs the scan twice."
+    },
+    {
       "name": "Chromium DevTools ready after the CDP proxy spawn in a restored guest with a warm page cache",
       "unit": "ms",
       "before": 612,
@@ -68,6 +77,15 @@
       "n": 9,
       "where": "dev",
       "source": "same measure.mjs runs: the WebSocket opens 1860 ms (p50) after the create answers, as the proxy holds it until Chromium and the fingerprint session answer; getVersion answers 23 ms after open."
+    },
+    {
+      "name": "headless browser template entrypoint length (cap TEMPLATE_CMD_MAX 16384)",
+      "unit": "chars",
+      "before": 15800,
+      "after": 15670,
+      "n": 1,
+      "where": "local",
+      "source": "bun 1.4.2: BROWSER_TEMPLATE_BUILD.entrypoint.length at 862975888 (main) 15800, 79e6b0246 15815, 1cc566aae 15670; headful 15395, 15410, 15407. The capture hold calls the supervisor's kc function instead of its own loop."
     }
   ],
   "tests": [
@@ -80,6 +98,14 @@
       "without_change": "with image.ts reverted to gh/main (the constant kept, the supervisor loop unchanged): this test fails, 18 pass 1 fail: the loop does not start with KILL_CHROMIUM and still forks $(cat \"$d/comm\")."
     },
     {
+      "id": "apps/api/src/browsers/image.test.ts: every Chromium kill loop reads each name with the shell; the supervisors parse in sh, bash and dash; proxy.test.ts: the proxy setup restarts Chromium with the shared scan",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test src/browsers/image.test.ts (21 pass) src/browsers/proxy.test.ts (17 pass) at 1cc566aae",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the capture hold's loop put back as $(cat \"$d/comm\"): 1 fail; RESTART_CHROMIUM_CMD put back: 1 fail (toEqual); proxy.ts RESTART_CHROMIUM put back: 1 fail (toBe). Each loop reverted alone."
+    },
+    {
       "id": "apps/api/src/api/browsers.int.test.ts: a browser restored from the template image is handed out without waiting for Chromium; a cold boot waits",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun 1.4.2 test src/api/browsers.int.test.ts: 28 pass, 0 fail",
@@ -90,7 +116,7 @@
     {
       "id": "verify/giga/checks_browsers_start.py::browsers.restored_start",
       "kind": "giga",
-      "command": "python3 -I giga.py run --target dev --check browsers.restored_start: on Dev at 862975888 SKIP as designed (supervisor_scan=fork, proxy_to_chromium_spawn_ms=320, run 20261203T190719-32897d); its guest script on the 10 restored guests of this commit's recipe gave 10-190 ms, all under GAP_MAX_MS 250 (main's 300-420); the PR lane runs it on this head",
+      "command": "python3 -I giga.py run --target dev --check browsers.restored_start: on Dev at 862975888 SKIP as designed (supervisor_scan=fork, proxy_to_chromium_spawn_ms=320, run 20261203T190719-32897d); its guest script on the 10 restored guests of this commit's recipe gave 10-190 ms, all under GAP_MAX_MS 400 (raised from 250 in 1cc566aae) (main's 300-420); the PR lane runs it on this head",
       "result": "pass",
       "fails_without_change": false
     },
@@ -123,6 +149,13 @@
       "result": "pass",
       "detail": "Local at this commit: apps/api tsc --noEmit clean; image.test 19/19; browsers.int 28/28; restrictedCdp.int 6/6; browsers.tenancy.int 7/7; limits.int 13/13; orphans.int 4/4; verify/giga unittest discover 1077 OK.",
       "source": "bun 1.4.2 (/opt/pt/mise/installs/bun/1.4.2), Postgres at 127.0.0.1:55433, python3 -m unittest"
+    },
+    {
+      "kind": "ci",
+      "commit": "1cc566aae9ce29706c94ed7b53c5d6529d46bd64",
+      "result": "pass",
+      "detail": "Local at this commit: apps/api tsc --noEmit clean; image.test 21/21; proxy.test 17/17; restrictedCdp.test 5/5; browsers.int 28/28; restrictedCdp.int 6/6; browsers.tenancy.int 7/7; limits.int 13/13; orphans.int 4/4; verify/giga unittest discover 1077 OK.",
+      "source": "bun 1.4.2, Postgres at 127.0.0.1:55433, python3 -m unittest"
     }
   ],
   "not_measured": [
