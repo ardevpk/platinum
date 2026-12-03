@@ -156,7 +156,7 @@ class Type1(Enum):
 
 class BrowserProxy1(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -174,7 +174,7 @@ class Type2(Enum):
 
 class BrowserProxy2(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -184,7 +184,7 @@ class BrowserProxy2(BaseModel):
 
 
 class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
-    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.')
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.')
 
 
 class BrowserCdpUrl(BaseModel):
@@ -249,6 +249,55 @@ class BrowserStorageState(BaseModel):
     """
     cookies: list[Cookie] | None = None
     origins: list[Origin] | None = None
+
+
+class Kty(Enum):
+    OKP = 'OKP'
+
+
+class Crv(Enum):
+    Ed25519 = 'Ed25519'
+
+
+class BrowserSigningKeyJwk(BaseModel):
+    """
+    A public key as a JWK, as the key directory lists it.
+    """
+    kty: Kty
+    crv: Crv
+    x: str = Field(..., description='base64url public key.')
+    kid: str = Field(..., description='Its thumbprint.')
+
+
+class BrowserSigningKeySource(Enum):
+    generated = 'generated'
+    uploaded = 'uploaded'
+
+
+class BrowserSigningKeyStatus(Enum):
+    """
+    `retiring`: rotated, still published and signing until retires_at. `retired`: neither.
+    """
+    active = 'active'
+    retiring = 'retiring'
+    retired = 'retired'
+
+
+class BrowserSigningKey(BaseModel):
+    """
+    An organization's own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform's key. Reads show the public key only; the private key is stored sealed and never returned.
+    """
+    id: str = Field(..., description="The key's JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.")
+    name: str | None
+    public_key: BrowserSigningKeyJwk
+    source: BrowserSigningKeySource
+    signature_agent: str = Field(..., description="The Signature-Agent its signatures carry: Platinum's directory for the organization, or the directory URL given at create.")
+    directory_url: str = Field(..., description="Where Platinum serves this key's signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: proxy your /.well-known/http-message-signatures-directory to it.")
+    status: BrowserSigningKeyStatus
+    replaces: str | None = Field(..., description='The key this one rotated.')
+    replaced_by: str | None = Field(..., description='The key that rotated this one.')
+    retires_at: AwareDatetime | None
+    created_at: AwareDatetime
 
 
 class Object(Enum):
@@ -1474,6 +1523,14 @@ class BrowserCostBreakdown(BaseModel):
     residential: float
 
 
+class BrowserPrices(BaseModel):
+    """
+    What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration.
+    """
+    residential_gib_usd: float = Field(..., description='Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.')
+    egress_gib_usd: float = Field(..., description='Per GiB the browser sends to the internet.')
+
+
 class BrowserSize(BaseModel):
     """
     The sandbox every browser runs in.
@@ -1500,6 +1557,7 @@ class Browser(BaseModel):
     usage: dict[str, Any] | None = Field(None, description='On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. null when the usage read failed or another region forwarded the request.')
     region: str | None
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
@@ -1668,3 +1726,4 @@ class BrowserLimits(BaseModel):
     pool: BrowserPoolUse
     default_idle_timeout_minutes: int = Field(..., description="The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never.")
     max_duration_minutes_max: int = Field(..., description='The largest max_duration_minutes a create takes.')
+    prices: BrowserPrices

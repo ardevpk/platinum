@@ -20,6 +20,22 @@ export interface paths {
         patch: operations["patchV1BrowsersProfilesId"];
         trace?: never;
     };
+    "/v1/browsers/signing-keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersSigningkeysId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersSigningkeysId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}": {
         parameters: {
             query?: never;
@@ -366,6 +382,22 @@ export interface paths {
         get: operations["getV1BrowsersProfilesIdState"];
         put: operations["putV1BrowsersProfilesIdState"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/signing-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersSigningkeys"];
+        put?: never;
+        post: operations["postV1BrowsersSigningkeys"];
         delete?: never;
         options?: never;
         head?: never;
@@ -994,6 +1026,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patchV1SandboxesIdEnv"];
+        trace?: never;
+    };
+    "/v1/browsers/signing-keys/{id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersSigningkeysIdRotate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/browsers/{id}/cdp-url": {
@@ -1705,6 +1753,8 @@ export interface components {
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
+            /** @description The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing. */
+            web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
             last_error: string | null;
@@ -1733,7 +1783,7 @@ export interface components {
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -1810,6 +1860,45 @@ export interface components {
                     value: string;
                 }[];
             }[];
+        };
+        /** @description A public key as a JWK, as the key directory lists it. */
+        BrowserSigningKeyJwk: {
+            /** @enum {string} */
+            kty: "OKP";
+            /** @enum {string} */
+            crv: "Ed25519";
+            /** @description base64url public key. */
+            x: string;
+            /** @description Its thumbprint. */
+            kid: string;
+        };
+        /** @enum {string} */
+        BrowserSigningKeySource: "generated" | "uploaded";
+        /**
+         * @description `retiring`: rotated, still published and signing until retires_at. `retired`: neither.
+         * @enum {string}
+         */
+        BrowserSigningKeyStatus: "active" | "retiring" | "retired";
+        /** @description An organization's own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform's key. Reads show the public key only; the private key is stored sealed and never returned. */
+        BrowserSigningKey: {
+            /** @description The key's JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes. */
+            id: string;
+            name: string | null;
+            public_key: components["schemas"]["BrowserSigningKeyJwk"];
+            source: components["schemas"]["BrowserSigningKeySource"];
+            /** @description The Signature-Agent its signatures carry: Platinum's directory for the organization, or the directory URL given at create. */
+            signature_agent: string;
+            /** @description Where Platinum serves this key's signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: proxy your /.well-known/http-message-signatures-directory to it. */
+            directory_url: string;
+            status: components["schemas"]["BrowserSigningKeyStatus"];
+            /** @description The key this one rotated. */
+            replaces: string | null;
+            /** @description The key that rotated this one. */
+            replaced_by: string | null;
+            /** Format: date-time */
+            retires_at: string | null;
+            /** Format: date-time */
+            created_at: string;
         };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
@@ -3026,6 +3115,14 @@ export interface components {
             default_idle_timeout_minutes: number;
             /** @description The largest max_duration_minutes a create takes. */
             max_duration_minutes_max: number;
+            prices: components["schemas"]["BrowserPrices"];
+        };
+        /** @description What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration. */
+        BrowserPrices: {
+            /** @description Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress. */
+            residential_gib_usd: number;
+            /** @description Per GiB the browser sends to the internet. */
+            egress_gib_usd: number;
         };
         /** @description The sandbox every browser runs in. */
         BrowserSize: {
@@ -3143,6 +3240,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersSigningkeysId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersSigningkeysId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -4559,6 +4718,7 @@ export interface operations {
                 };
                 limit?: number;
                 offset?: number;
+                regions?: string;
             };
             header?: never;
             path?: never;
@@ -4576,6 +4736,15 @@ export interface operations {
                         rows: components["schemas"]["Browser"][];
                         total: number;
                         has_more: boolean;
+                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
+                        regions?: {
+                            /** @description The other regions asked, besides the one that served the request. */
+                            asked: string[];
+                            unavailable: {
+                                region: string;
+                                error: string;
+                            }[];
+                        };
                     };
                 };
             };
@@ -4646,10 +4815,13 @@ export interface operations {
                      */
                     headful?: boolean;
                     /**
-                     * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.
+                     * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. true signs under the platform's key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization's own keys. An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.
                      * @default false
                      */
-                    web_bot_auth?: boolean;
+                    web_bot_auth?: boolean | {
+                        /** @description One of your organization's signing keys (GET /v1/browsers/signing-keys). */
+                        key_id: string;
+                    };
                     /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it. */
                     metadata?: {
                         [key: string]: string;
@@ -4817,6 +4989,79 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersSigningkeys: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserSigningKey"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersSigningkeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /** @description Your own directory URL (https, no query). Omitted: Platinum hosts a directory for your organization. */
+                    signature_agent?: string;
+                    /** @description Upload your own Ed25519 private key: PKCS#8 PEM, or a JWK with kty OKP, crv Ed25519 and d. Omitted: Platinum generates one. Stored sealed and never returned. Any other kind of key is refused with 400 unsupported_key_type. */
+                    private_key?: string | {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserSigningKey"];
                 };
             };
             /** @description Unauthorized */
@@ -5028,7 +5273,7 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
                         residential_proxy?: boolean | {
                             country?: string;
                             bypass?: string[];
@@ -6862,6 +7107,49 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersSigningkeysIdRotate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description How long the old key stays published and signing beside the new one.
+                     * @default 86400
+                     */
+                    overlap_seconds?: number;
+                    /** @description The new key, as for create. Omitted: Platinum generates one. */
+                    private_key?: string | {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersIdCdpurl: {
         parameters: {
             query?: never;
@@ -7286,7 +7574,7 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
                     residential_proxy?: boolean | {
                         country?: string;
                         bypass?: string[];

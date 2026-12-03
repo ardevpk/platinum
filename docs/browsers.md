@@ -99,13 +99,14 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
+| `web_bot_auth: { key_id }` | Signs under one of your organization's own keys instead. See [Web Bot Auth](#web-bot-auth). |
 | `web_bot_auth` | `true` signs every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the platform's key. Keys are published at `/.well-known/http-message-signatures-directory`. `400 web_bot_auth_unavailable` when the installation has no key. |
 | `metadata` | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](#tag-browsers-and-profiles). CLI: `--metadata key=value`, repeatable. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
 ### Headful browsers
 
-With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price; the display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
+With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
 
 ```ts
 const browser = await client.browsers.create({ headful: true });
@@ -116,6 +117,14 @@ browser = client.browsers.create(headful=True)
 ```bash
 pt browser create --headful
 ```
+
+### Browser images
+
+Every browser starts from a prebuilt image that all organizations share, one per kind: headless and headful. You never build or set one up. Platinum builds both images by itself in its home region when a release starts, and checks them every 10 minutes. Every region uses those images.
+
+While an image is built for the first time, a create of that kind answers `503 browser_template_unavailable` with `Retry-After: 60`. Retry after that delay. After a release that changes an image, creates keep starting on the previous image until the new one is ready. A create with `proxy` or `web_bot_auth` needs the new image, so it gets the same `503` until then. If a build fails, the `503` says so, and the build is retried automatically, waiting longer after each failure.
+
+On a self-hosted deployment, an operator can start a build at once with `POST /v1/browsers/template` on the home region (admin only; send `{"headful": true}` for the headful image). This is optional.
 
 ## Connect
 
@@ -214,6 +223,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 `get` checks that the browser answers right now. `list` does not, so a browser that `get` reports as `unresponsive` can show as `running` in `list`.
+
+An organization enabled for several [regions](regions.md) sees the browsers of all of them in one `list`, newest first, and can `get`, `pause`, `resume`, `delete` or mint a CDP URL for any of them through the same API entry point. If a region does not answer, `list` still returns, without that region's browsers, and names it in `regions.unavailable`. Calls by id still reach browsers in the regions that answer.
 
 ### Browser statuses
 
@@ -371,6 +382,7 @@ curl "$PT_API_URL/v1/browsers/limits" -H "Authorization: Bearer $PT_TOKEN"
 | `available` | Browsers that fit now, beside your other sandboxes. |
 | `pool` | `used` and `cap` of vCPU, memory and disk. |
 | `default_idle_timeout_minutes` | What a create without `idle_timeout_minutes` gets. |
+| `prices` | Dollars per GiB, as billed now: `residential_gib_usd` through the managed proxy (both directions), on top of `egress_gib_usd` for bytes sent. |
 
 A browser is a sandbox of 2 vCPU, 2048 MB and 10 GB. Your sandboxes share the same pool. Both counts are for the region that answers.
 
@@ -788,6 +800,159 @@ A saved profile is a credential too. Its session cookies can sign in without a p
 - No key can download a [sealed profile](#sealed-profiles), an admin key included.
 - Keep downloaded state files out of source control.
 
+## Web Bot Auth
+
+A browser can sign every http(s) request it sends. Sites whose bot manager verifies signed agents, such as Cloudflare, can then recognize your agent. The signature is an [HTTP Message Signature](https://www.rfc-editor.org/rfc/rfc9421) in the [Web Bot Auth](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/) profile.
+
+- `web_bot_auth: true` signs under the platform's key.
+- `web_bot_auth: { "key_id": "..." }` signs under one of your organization's own keys.
+
+Use your own key to keep your own reputation. A shared key gives every customer one identity. Cloudflare can [revoke every bot an organization owns](https://developers.cloudflare.com/bots/concepts/bot/signed-agents/policy/) after repeated violations.
+
+### Create a signing key
+
+Platinum generates an Ed25519 key for you. The private key is stored encrypted and is never returned.
+
+```ts
+const key = await client.browsers.signingKeys.create({ name: "checkout-agent" });
+console.log(key.id, key.signature_agent);
+```
+```python
+key = client.browsers.signing_keys.create(name="checkout-agent")
+print(key["id"], key["signature_agent"])
+```
+```bash
+pt browser signing-key create --name checkout-agent
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/signing-keys" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "checkout-agent"}'
+```
+
+To bring your own key, upload its private key as PKCS#8 PEM or as a JWK. Only Ed25519 keys are accepted. Any other type fails with `400 unsupported_key_type`.
+
+```ts
+import { readFile } from "node:fs/promises";
+
+const own = await client.browsers.signingKeys.create({ private_key: await readFile("key.pem", "utf8") });
+```
+```python
+with open("key.pem") as f:
+    own = client.browsers.signing_keys.create(private_key=f.read())
+```
+```bash
+# Make a key with: openssl genpkey -algorithm ed25519 -out key.pem
+pt browser signing-key create --private-key-file key.pem
+```
+```curl
+jq -n --rawfile k key.pem '{private_key: $k}' | curl -X POST "$PT_API_URL/v1/browsers/signing-keys" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" --data-binary @-
+```
+
+A key reads back with its public key only.
+
+| Field | Meaning |
+|---|---|
+| `id` | The key's JWK thumbprint ([RFC 7638](https://www.rfc-editor.org/rfc/rfc7638)). Sites see it as `keyid`. |
+| `public_key` | The public key as a JWK. |
+| `source` | `generated` or `uploaded`. |
+| `signature_agent` | The URL each signature names in its `Signature-Agent` header. |
+| `directory_url` | Where Platinum serves this key's signed key directory. |
+| `status` | `active`, then `retiring` after a rotation, then `retired` when the overlap ends. |
+| `replaces`, `replaced_by`, `retires_at` | The rotation this key is part of. |
+
+List keys with `signingKeys.list` and read one with `signingKeys.get` (`pt browser signing-key list | get`). Reads need `browsers:read`. Creating, rotating, and deleting need `browsers:write`. Each create, rotation, and delete is recorded in the [audit log](audit.md).
+
+### Sign with your key
+
+Pass the key's `id` as `web_bot_auth.key_id`. A key that is not your organization's fails with `404 signing_key_not_found`.
+
+```ts
+const browser = await client.browsers.create({ web_bot_auth: { key_id: key.id } });
+```
+```python
+browser = client.browsers.create(web_bot_auth={"key_id": key["id"]})
+```
+```bash
+pt browser create --web-bot-auth-key "$KEY_ID"
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"web_bot_auth": {"key_id": "'$KEY_ID'"}}'
+```
+
+`get` shows the key as `web_bot_auth_key_id`. The private key never enters the browser. The browser asks Platinum for one signature per site, good for one minute. If signing fails, that request goes out unsigned.
+
+Each request carries three headers.
+
+```http
+Signature-Agent: "https://api.platinum.dev/v1/web-bot-auth/directories/wbd_..."
+Signature-Input: sig1=("@authority" "signature-agent");created=1764700000;keyid="...";alg="ed25519";expires=1764700060;nonce="...";tag="web-bot-auth"
+Signature: sig1=:...:
+```
+
+This is the form [Cloudflare's verifier](https://developers.cloudflare.com/bots/reference/bot-verification/web-bot-auth/) accepts.
+
+- The key is Ed25519, the key type Cloudflare verifies.
+- `Signature-Agent` is a quoted string. Cloudflare refuses the dictionary form of newer drafts.
+- `keyid` is the key's JWK thumbprint, and `tag` is `web-bot-auth`.
+- `expires` is one minute after `created`. Cloudflare keeps no nonce list, so a short life limits replay.
+
+### Key directories
+
+By default, a key names your organization's directory on Platinum, at `/v1/web-bot-auth/directories/<id>`. It is a JSON Web Key Set of your organization's keys, and no one else's. Its media type is `application/http-message-signatures-directory+json`. Each key signs the response, as the draft recommends. Verifiers that follow the draft fetch the directory from the `Signature-Agent` URL.
+
+To use your own domain, pass `signature_agent` when you create the key. Then serve the directory at `/.well-known/http-message-signatures-directory` on that host. You can proxy that path to the key's `directory_url`. Pass the body and the `Content-Type`, `Content-Digest`, `Signature-Input`, and `Signature` headers through unchanged. Platinum signs that response for your host, so a key Platinum generated works too.
+
+### Register with Cloudflare
+
+Cloudflare verifies the agents in its [signed agents](https://developers.cloudflare.com/bots/concepts/bot/signed-agents/) program. It requires the key directory at `/.well-known/http-message-signatures-directory` on your host. So register a key that has your own `signature_agent`.
+
+1. Create a key with `signature_agent` on your host, and serve its directory there.
+2. In the Cloudflare dashboard, go to **Manage Account** > **Configurations** > **Bot Submission Form**.
+3. For **Verification Method**, choose **Request Signature**.
+4. For **Validation Instructions**, enter your key directory URL, then submit.
+5. Follow the request under **BotBase** > **Submission history**.
+
+[Cloudflare's Web Bot Auth guide](https://developers.cloudflare.com/bots/reference/bot-verification/web-bot-auth/) has the full steps. A signed agent must follow Cloudflare's [policy](https://developers.cloudflare.com/bots/concepts/bot/signed-agents/policy/).
+
+### Rotate a key
+
+Rotation adds a new key beside the old one, with the same `signature_agent`. Both stay published, and both sign, for `overlap_seconds`. The default is one day. A browser keeps signing with the key it was created with. When the overlap ends, the old key leaves the directory. Its browsers then sign with the newest key.
+
+```ts
+const next = await client.browsers.signingKeys.rotate(key.id, { overlap_seconds: 86400 });
+```
+```python
+next_key = client.browsers.signing_keys.rotate(key["id"], overlap_seconds=86400)
+```
+```bash
+pt browser signing-key rotate "$KEY_ID" --overlap 86400
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/signing-keys/$KEY_ID/rotate" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"overlap_seconds": 86400}'
+```
+
+Pass `private_key` to rotate to a key you bring. A key rotates once; rotate its newest successor next. After a leak, rotate with `overlap_seconds: 0`. Verifiers may then miss the new key until their cached directory expires.
+
+### Delete a key
+
+Deleting a key removes it and its stored private key. Within 30 seconds, its browsers move to the newest key of its rotation. With no key left, they send requests unsigned.
+
+```ts
+await client.browsers.signingKeys.delete(key.id);
+```
+```python
+client.browsers.signing_keys.delete(key["id"])
+```
+```bash
+pt browser signing-key rm "$KEY_ID"
+```
+```curl
+curl -X DELETE "$PT_API_URL/v1/browsers/signing-keys/$KEY_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
 ## Errors
 
 Errors use the standard `{ error, code }` shape.
@@ -808,7 +973,15 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
+| `unsupported_key_type` | 400 | An uploaded signing key is not Ed25519. |
+| `web_bot_auth_unavailable` | 400 | `web_bot_auth: true` on an installation with no platform key. |
+| `signing_key_not_found` | 404 | No such signing key in your organization. |
+| `signing_key_exists` | 409 | That key is already one of your organization's signing keys. |
+| `signing_key_rotated` | 409 | The key was already rotated. Rotate its newest successor. |
+| `signing_key_retired` | 409 | The key's overlap ended. Create the browser with its successor. |
+| `signing_key_limit` | 409 | Your organization holds 20 signing keys. Delete a retired one first. |
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
+| `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
@@ -817,7 +990,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
-| `browser_template_unavailable` | 503 | Browsers are still being set up. Retry after `Retry-After` seconds. |
+| `browser_template_unavailable` | 503 | The [browser image](#browser-images) is still being built, which takes a few minutes, or its build failed and is being retried. Retry after `Retry-After` seconds. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 
@@ -830,6 +1003,7 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | CDP URL lifetime | 60 to 86400 seconds, default 3600 |
 | Maximum run time | 1 to 10080 minutes in one go, or none |
 | Idle timeout | 0 (never) to 43200 minutes |
+| Signing keys per organization | 20, retired keys included |
 | Saved profile size | 4 MiB of state JSON |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
