@@ -120,9 +120,9 @@
     },
     {
       "kind": "ci",
-      "commit": "35756c8ceae58a40e77691443886a1a2c81d55d0",
+      "commit": "fc8cc57dcf74568526f348a031aa5f19d0b248bb",
       "result": "pass",
-      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api, packages/sdk-ts and packages/cli; emit-openapi --check passes; sdk-ts and sdk-py regenerate with no drift. Pairwise merge-tree with every open browser branch and gh/main: hand-written files clean. Only _journal.json and generated files conflict, with #3914, #3921 and #3922.",
+      "detail": "Local runs at this commit: tsc --noEmit clean in apps/api and packages/sdk-ts; emit-openapi --check passes; sdk-ts and sdk-py regenerate with no drift; sdk-ts 107 and sdk-py 156 unit tests pass. Pairwise merge-tree with every open browser branch and gh/main a2b70cdfe: hand-written files clean; only _journal.json and generated files conflict, with #3914, #3921, #3922 and #3924.",
       "source": "bun x tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; git merge-tree --write-tree --name-only feat/browser-full-profiles against each open browser branch and gh/main"
     }
   ],
