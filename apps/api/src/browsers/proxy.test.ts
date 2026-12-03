@@ -194,6 +194,11 @@ test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer p
   expect(probed).toEqual([['/var/lib/pt-browser-launch/upstream.json', GEO_LOOKUP_URL]]);
 });
 
+test('the proxy setup restarts Chromium with the shared scan, no fork per process', () => {
+  // image.test.ts holds KILL_CHROMIUM to one read per /proc entry; a copy here could fork again.
+  expect(RESTART_CHROMIUM).toBe(`${KILL_CHROMIUM}; true`);
+});
+
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json');
   expect(BROWSER_SUPERVISOR).toContain('env $e HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
@@ -418,8 +423,3 @@ test('the CDP proxy applies a launch fingerprint over the create one, read again
     expect(locales.at(-1)).toBe('de-DE');
   } finally { proxy.kill(); chrome.stop(true); }
 }, 20_000);
-
-test('the proxy setup restarts Chromium with the shared scan, no fork per process', () => {
-  // image.test.ts holds KILL_CHROMIUM to one read per /proc entry; a copy here could fork again.
-  expect(RESTART_CHROMIUM).toBe(`${KILL_CHROMIUM}; true`);
-});
