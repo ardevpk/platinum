@@ -21,6 +21,13 @@ export interface RegionDef {
    *  inert. Set it per region once a second region has its own bucket, so the
    *  create path can refuse a placement the host could not materialize. */
   bucket?: string;
+  /** ISO 3166-1 alpha-2: the country an IP lookup places this region's hosts' public addresses
+   *  in, which is where a sandbox with no proxy appears to be. A browser with no proxy and no
+   *  place of its own presents this country's languages and timezone (browsers/service.ts), so
+   *  they agree with its address. Optional: absent, the default below for the same region key
+   *  (regions.ts egressCountryForRegion). Set it per deployment when a region's hosts sit in
+   *  another country than the default says. */
+  egress_country?: string;
 }
 
 // Launch set — the public-region PRESETS. A caller picks a preset (eu-west now,
@@ -34,7 +41,10 @@ export interface RegionDef {
 // and stays HIDDEN by GET /v1/regions until a US host joins: it's the ready-to-arm
 // preset for the EU→US expansion. Edit LIVE in prod via app_config (K.REGIONS),
 // not here — this is only the code default / safety fallback.
+// egress_country: eu-west is FR, where the Development hosts egress (Scaleway Paris, measured
+// 2026-12-03: pixelscan placed a browser's address in Paris). A deployment whose eu-west hosts
+// sit elsewhere (Scaleway nl-ams is the Netherlands) sets its own in the live map.
 export const DEFAULT_REGIONS: Record<string, RegionDef> = {
-  'eu-west': { label: 'EU West', datacenters: ['eu-west', 'fr-par', 'nl-ams'] },
-  'us-east': { label: 'US East', datacenters: ['us-east'] },
+  'eu-west': { label: 'EU West', datacenters: ['eu-west', 'fr-par', 'nl-ams'], egress_country: 'FR' },
+  'us-east': { label: 'US East', datacenters: ['us-east'], egress_country: 'US' },
 };

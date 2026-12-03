@@ -398,7 +398,9 @@ export function countryPlace(country: string): { timezone: string; locale: strin
   return { timezone, locale: COUNTRIES[cc].languages[0] };
 }
 
-/** Without a country: a US desktop, the most common one there is. */
+/** Without a country: a US desktop, the most common one there is. A create that names no place
+ *  passes the proxy's country, or with no proxy its region's (service.ts); a profile's browser
+ *  with no proxy keeps this one. */
 const DEFAULT_COUNTRY = 'US';
 
 // Intl knows every IANA zone and link (UTC, Asia/Calcutta); the charset keeps the value a plain word.

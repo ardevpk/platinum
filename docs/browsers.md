@@ -648,7 +648,7 @@ otherwise. So every browser you start from one profile is the same machine.
 
 | Field | Meaning |
 |---|---|
-| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. Default: the proxy's `country` when you give one, else the country a lookup through the proxy finds. Either must be in this list; otherwise `US`. |
+| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. Default: see [Where the browser appears to be](#where-the-browser-appears-to-be). A default outside this list is `US`. |
 | `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
 | `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
 | `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
@@ -668,7 +668,23 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 
 Pass `"fingerprint": false` if your client applies a fingerprint of its own.
 
-With a [proxy](#use-a-proxy), the fingerprint's `country` defaults to the proxy's `country` when you give one. While the fingerprint is on, it alone sets the timezone and languages; with `"fingerprint": false` they follow the proxy's exit.
+### Where the browser appears to be
+
+A site compares the browser's timezone and languages with where its IP address is. Unless you
+name a `country`, `timezone` or `locale`, the fingerprint is placed where the address is:
+
+- Behind a [proxy](#use-a-proxy), in the proxy's `country` when you give one, else in the
+  country a lookup through the proxy finds. The timezone is the exit's: the zone the lookup
+  finds, when it is in that country. A `US` proxy whose exit is in New York presents
+  `America/New_York`. When the lookup does not answer, the timezone is the country's main zone.
+  The create answer's `proxy.timezone` is the zone the page runs in.
+- With no proxy, in the country an IP lookup places the browser's region's hosts in, since the
+  browser reaches the internet from their address. For `us-east` that is the United States.
+- A browser started from a saved profile with no proxy is a US desktop, in every region. So a
+  profile is the same machine wherever its browser runs. Name a `country` to place it.
+
+A fingerprint that names a place keeps it, behind any proxy and in any region. With
+`"fingerprint": false`, the timezone and languages follow the proxy's exit.
 
 While the fingerprint is on, `console.table` reaches your client as a `console.log` message. And
 while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives as its
@@ -720,7 +736,7 @@ Some sites' terms forbid automated CAPTCHA solving. For example, Amazon's Condit
 
 ## Use a proxy
 
-Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. That is the `country` you pass, else the exit country a lookup through the proxy finds. With the [fingerprint](#fingerprint) on, a country outside its list presents as `US`. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
+Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's country: `navigator.language`, `Intl` formats, and `Accept-Language` follow it. That is the `country` you pass, else the exit country a lookup through the proxy finds. Its timezone is the exit's, as the lookup finds it inside that country. See [Where the browser appears to be](#where-the-browser-appears-to-be). With the [fingerprint](#fingerprint) on, a country outside its list presents as `US`. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
 
 Bring your own HTTP, HTTPS, or SOCKS5 proxy:
 
@@ -748,11 +764,11 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 | `type` | `custom` (the default when `server` is given) or `managed`. |
 | `server` | `http://`, `https://`, or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`, not both. |
 | `username`, `password` | At most 255 bytes each. |
-| `country` | ISO 3166-1 alpha-2, such as `US`. The United Kingdom is `GB`; `UK` is refused. For your own proxy, it sets only the timezone and languages; your proxy picks the exit. Without it, they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
+| `country` | ISO 3166-1 alpha-2, such as `US`. The United Kingdom is `GB`; `UK` is refused. For your own proxy, it sets only the languages and the country the timezone is in; your proxy picks the exit. Without it, they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. Either way, the timezone is the exit's zone in that country. |
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
-With the managed proxy, a failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, and its timezone and languages follow the `country` you pass. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
+With the managed proxy, a failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, its languages follow the `country` you pass, and its timezone is that country's main zone. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
 
 Notes:
 

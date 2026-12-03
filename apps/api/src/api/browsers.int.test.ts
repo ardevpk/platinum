@@ -503,6 +503,130 @@ dbTest('a fingerprint that names its place keeps it behind a proxy that exits el
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
 
+const DE_LOOKUP = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+const fpOf = (b64: string) => JSON.parse(Buffer.from(b64.trim(), 'base64').toString());
+const createEnv = () => calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars;
+const launched = (suffix: string) => guestCalls.find((g) => g.op === 'write' && g.path?.endsWith(suffix));
+
+// Pixelscan ("timezone spoofed"), Fingerprint ("VPN") and iphey ("location") all flagged this: a
+// proxy with a country put the page in a zone drawn at random for that country (America/Los_Angeles)
+// while the create answered the exit's (America/New_York). The identity now follows the exit.
+dbTest('a proxy with a country: the identity takes the exit\'s timezone inside that country, managed or custom', async () => {
+  await setFlag(true);
+  try {
+    // New York is also the US's main zone, the answer with no lookup at all; Denver and Chicago
+    // prove the lookup's zone is the one taken.
+    for (const [proxy, zone] of [
+      [{ type: 'managed', country: 'US' }, 'America/New_York'],
+      [{ type: 'managed', country: 'us' }, 'America/Denver'],
+      [{ server: 'http://p.example:3128', country: 'US' }, 'America/Chicago'],
+    ] as const) {
+      bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+      proxyAnswer = JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.21', country: 'US', timezone: zone } });
+      const r = await call(orgA, 'POST', '/v1/browsers', { proxy });
+      expect(r.status).toBe(201);
+      expect(r.body.proxy).toMatchObject({ country: 'US', timezone: zone, locale: 'en-US' });
+      // Drawn in the proxy's country at create, then drawn again at the exit before it is handed out.
+      expect(fpOf(createEnv().PT_BROWSER_FP)).toEqual(fingerprintFor(r.body.id, { country: 'US' }));
+      const followed = fpOf(launched('/pt-browser-launch/fp')!.body!);
+      expect(followed.timezone).toBe(zone);
+      expect(followed).toEqual(fingerprintFor(r.body.id, { country: 'US', timezone: zone }));
+      // Chromium's own env and switches say the same as the CDP proxy's fingerprint.
+      expect(launched('/env')!.body!.trim()).toBe(`TZ=${zone} LANG=en_US.UTF-8`);
+      expect(launched('/flags')!.body!.trim()).toEndWith('--disable-quic --lang=en-US --accept-lang=en-US,en');
+      await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    }
+  } finally {
+    proxyAnswer = DE_LOOKUP;
+  }
+}, 40_000);
+
+dbTest('a caller who names a country or a timezone keeps it behind a proxy with a country, and in any region', async () => {
+  await setFlag(true);
+  try {
+    proxyAnswer = JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.21', country: 'US', timezone: 'America/New_York' } });
+    for (const [fingerprint, tz] of [[{ country: 'CA' }, null], [{ timezone: 'America/Los_Angeles' }, 'America/Los_Angeles']] as const) {
+      bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+      const r = await call(orgA, 'POST', '/v1/browsers', { fingerprint, proxy: { type: 'managed', country: 'US' } });
+      expect(r.status).toBe(201);
+      expect(fpOf(createEnv().PT_BROWSER_FP)).toEqual(fingerprintFor(r.body.id, fingerprint));
+      if (tz) expect(createEnv().PT_BROWSER_TZ).toBe(tz);
+      // Nothing redrawn at the exit: the launch carries the proxy's switches only.
+      expect(launched('/pt-browser-launch/fp')).toBeUndefined();
+      expect(launched('/env')!.body!.trim()).toBe('');
+      await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    }
+    // No proxy: the caller's country wins over the region's.
+    calls.length = 0;
+    const de = await call(orgA, 'POST', '/v1/browsers', { region: 'eu-west', fingerprint: { country: 'DE' } });
+    expect(de.status).toBe(201);
+    expect(createEnv().PT_BROWSER_TZ).toBe('Europe/Berlin');
+    expect(createEnv().PT_BROWSER_LANG).toBe('de-DE');
+    await call(orgA, 'DELETE', `/v1/browsers/${de.body.id}`);
+  } finally {
+    proxyAnswer = DE_LOOKUP;
+  }
+}, 40_000);
+
+// With no proxy a browser leaves from its host's address, in its region's country (eu-west is
+// Scaleway Paris on Development). A US desktop there read as spoofed to the same three sites.
+dbTest('with no proxy, a browser presents the country its region reaches the internet from', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  try {
+    // The region asked for, and with none the template's, as the sandbox create resolves it
+    // (nl-ams is a datacenter of eu-west).
+    for (const [body, templateRegion] of [[{ region: 'eu-west' }, null], [{}, 'eu-west'], [{}, 'nl-ams']] as const) {
+      await pg`UPDATE templates SET region = ${templateRegion} WHERE id = ${templateId}`;
+      calls.length = 0;
+      const r = await call(orgA, 'POST', '/v1/browsers', body);
+      expect(r.status).toBe(201);
+      const env = createEnv();
+      expect(env.PT_BROWSER_TZ).toBe('Europe/Paris');
+      expect(env.PT_BROWSER_LANG).toBe('fr-FR');
+      expect(env.PT_BROWSER_ACCEPT_LANG).toBe('fr-FR,fr,en-US,en');
+      expect(fpOf(env.PT_BROWSER_FP)).toEqual(fingerprintFor(r.body.id, { country: 'FR' }));
+      // Set at create, in the env: no other sandbox call is made for it.
+      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /']);
+      await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    }
+    // No region anywhere (a single-region install with an unpinned template): the US default.
+    await pg`UPDATE templates SET region = NULL WHERE id = ${templateId}`;
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(fpOf(createEnv().PT_BROWSER_FP)).toEqual(fingerprintFor(r.body.id));
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    await pg`UPDATE templates SET region = NULL WHERE id = ${templateId}`;
+  }
+}, 40_000);
+
+dbTest('a profile\'s browser is the same machine in every region: with no proxy it keeps the US default', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'region-stable' });
+  const made: string[] = [];
+  try {
+    const seen: any[] = [];
+    for (const [body, templateRegion] of [[{ region: 'eu-west' }, null], [{}, 'eu-west'], [{}, null]] as const) {
+      await pg`UPDATE templates SET region = ${templateRegion} WHERE id = ${templateId}`;
+      calls.length = 0;
+      const r = await call(orgA, 'POST', '/v1/browsers', { ...body, profile_id: pid });
+      expect(r.status).toBe(201);
+      made.push(r.body.id);
+      seen.push(fpOf(createEnv().PT_BROWSER_FP));
+    }
+    // Seeded by the profile, placed nowhere but the default: every browser of it is one machine.
+    for (const fp of seen) expect(fp).toEqual(fingerprintFor(pid));
+    expect(seen[0].timezone).toMatch(/^America\//);
+  } finally {
+    await pg`UPDATE templates SET region = NULL WHERE id = ${templateId}`;
+    for (const id of made) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    // The saved-profile tests below count this org's profiles.
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+  }
+}, 40_000);
+
 dbTest('a proxy that refuses the password fails the create with proxy_auth_failed and cleans up', async () => {
   await setFlag(true);
   bootState = 'running'; guestCalls.length = 0; calls.length = 0;

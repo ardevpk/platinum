@@ -22,7 +22,8 @@ import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
 import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
 import { browserUsage, usageWanted } from './usage';
-import { publicRegionForDatacenter } from '../regions';
+import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
+import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
@@ -137,10 +138,13 @@ const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, qu
 
 // ── template ────────────────────────────────────────────────────────────────
 
+/** The template a create runs on. Its region is the one a create that names none inherits. */
+type BrowserTemplate = { id: string; name: string; region: string | null };
+
 // Each kind (image.ts BROWSER_KINDS) has its own template and its own earlier recipes; the
 // prefixes do not overlap, so one kind's template never serves the other's create.
 async function currentTemplate(kind: BrowserKind) {
-  const [t] = await db.select({ id: templates.id, state: templates.state }).from(templates)
+  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -149,8 +153,8 @@ async function currentTemplate(kind: BrowserKind) {
 // The newest ready template of an earlier recipe of this kind (the name carries the recipe,
 // image.ts), the image before this one included. The current one is not ready
 // when this is asked, so any ready browser template of the kind is an older one.
-async function previousTemplate(kind: BrowserKind): Promise<{ id: string; name: string } | null> {
-  const [t] = await db.select({ id: templates.id, name: templates.name }).from(templates)
+async function previousTemplate(kind: BrowserKind): Promise<BrowserTemplate | null> {
+  const [t] = await db.select({ id: templates.id, name: templates.name, region: templates.region }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.state, 'ready'), or(...BROWSER_KINDS[kind].prefixes.map((p) => like(templates.name, `${p}%`)))))
     .orderBy(desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -186,10 +190,10 @@ function startUpgradeBuild(kind: BrowserKind): void {
 // template and the route that builds it.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
-async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<{ id: string; name: string }> {
+async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<BrowserTemplate> {
   const name = BROWSER_KINDS[kind].template;
   const t = await currentTemplate(kind);
-  if (t?.state === 'ready') return { id: t.id, name };
+  if (t?.state === 'ready') return { id: t.id, name, region: t.region };
   const previous = await previousTemplate(kind);
   if (previous) {
     if (!t) startUpgradeBuild(kind);
@@ -406,8 +410,8 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // with its own code; the browser is cleaned up either way.
 // With a fingerprint the timezone and languages are the fingerprint's (every layer of it agrees),
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
-// that named no place, on a proxy whose country was not known before the check, is drawn again
-// for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
+// that named no place is drawn again for the exit's country and timezone (`follow`), so the whole
+// identity says where the exit is: the proxy's country when it gives one, the lookup's zone in it.
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
   follow?: (geo: Geo) => Fingerprint | null,
@@ -419,7 +423,7 @@ async function setUpProxy(
 }
 
 async function initialize(
-  auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
+  auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
 ) {
   let sandboxId: string | null = null;
@@ -429,10 +433,24 @@ async function initialize(
     // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
-    // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
+    // A fingerprint that names no place (no country, timezone or locale) is put where the page
+    // will see its address: behind a proxy, in the proxy's country, then redrawn for the exit's
+    // country and timezone once the check finds them (`follow`, below); with no proxy, in the
+    // country the browser's region reaches the internet from (regions.ts egressCountryForRegion).
+    // A profile's browser with no proxy keeps the US default: a profile stores no country, and the
+    // machine it signed in as must not change with the region a browser of it lands in.
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
-    const proxyCountry = proxy?.country?.toUpperCase();
-    if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
+    const placeNamed = !!(fpIn.country || fpIn.timezone || fpIn.locale);
+    const supported = (cc: string | null | undefined) => (cc && SUPPORTED_COUNTRIES.includes(cc) ? cc : undefined);
+    if (!placeNamed) {
+      // The region the sandbox create lands in: the one asked for, else the template's, else this
+      // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
+      const country = proxy ? supported(proxy.country?.toUpperCase())
+        : input.profileId ? undefined
+          : supported(egressCountryForRegion(landingRegionFor(
+            normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION)));
+      if (country) fpIn.country = country;
+    }
     // Headful: the screen is the virtual display's and the window is maximized on it, so the
     // fingerprint says what the page will read (image.ts HEADFUL_SCREEN) rather than a drawn size.
     const draw = (fin: FingerprintInput): Fingerprint => {
@@ -445,8 +463,10 @@ async function initialize(
       } : drawn;
     };
     const fp = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null : draw(fpIn);
-    // No place named by the caller or known from the proxy: the exit's, once the check finds it.
-    const follow = fp && !fpIn.country && !fpIn.timezone && !fpIn.locale
+    // No place named by the caller: the exit's, once the check finds it. A proxy's country picks
+    // the country (geo.ts launchGeo keeps it over the lookup's), and the lookup the zone inside it,
+    // so a US proxy whose exit is in New York presents America/New_York, not a zone drawn for the US.
+    const follow = fp && !placeNamed
       ? (geo: Geo) => geo.country && SUPPORTED_COUNTRIES.includes(geo.country)
         ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
         : null

@@ -87,6 +87,22 @@ export function normalizeToPublicRegion(input: string | null | undefined): strin
 export const listRegions = () =>
   Object.entries(getRegions()).map(([key, d]) => ({ key, label: d.label, datacenters: d.datacenters }));
 
+/** The country a public region's sandboxes appear to be in when they use no proxy (RegionDef
+ *  egress_country): the live map's, else the code default's for the same key, since a live map
+ *  set for another field (api_origin) need not carry it. Upper case; null for no region, an
+ *  unknown one, or a value that is not two letters. */
+export function egressCountryForRegion(publicRegion: string | null | undefined): string | null {
+  if (!publicRegion) return null;
+  const R = getRegions();
+  // Admin-edited JSON: anything but a non-blank string counts as unset.
+  const own = (m: Record<string, RegionDef>) => {
+    const v = Object.hasOwn(m, publicRegion) ? m[publicRegion]?.egress_country : undefined;
+    return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+  };
+  const cc = (own(R) ?? own(DEFAULT_REGIONS))?.toUpperCase();
+  return cc && /^[A-Z]{2}$/.test(cc) ? cc : null;
+}
+
 /** The bucket a public region's hosts materialize from, or null when the map
  *  does not say (single-bucket deployment, or an unknown region). See
  *  RegionDef.bucket and templateResidency.ts. */
