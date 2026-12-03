@@ -30,7 +30,7 @@ test('every route that reads, writes or copies the disk, or runs code, is in the
     ['PATCH', 'env'], ['POST', 'snapshot'], ['GET', 'snapshots'], ['DELETE', 'snapshots/snap_1'], ['POST', 'restore'],
     ['POST', 'fork'], ['POST', 'clone'], ['POST', 'backup'], ['POST', 'restore-from-backup'],
     ['POST', 'volumes/data'], ['DELETE', 'volumes/data'], ['POST', 'volumes/data/commit'], ['POST', 'volumes/data/pull'],
-    ['POST', 'layout'],
+    ['POST', 'layout'], ['POST', 'agent/upgrade'], ['GET', 'logs'],
   ];
   expect(refused.filter(([m, p]) => !sealedRouteFor(m, `/${id}/${p}`)).map(([m, p]) => `${m} ${p}`)).toEqual([]);
 });
@@ -39,7 +39,7 @@ test('what the browsers service sends, and the control-plane reads, stay open', 
   const open: [string, string][] = [
     ['GET', ''], ['POST', 'pause'], ['POST', 'resume'], ['POST', 'stop'], ['POST', 'start'], ['POST', 'restart'],
     ['POST', 'archive'], ['DELETE', ''], ['POST', 'expose'], ['DELETE', 'expose/3000'], ['POST', 'expose/revoke'],
-    ['GET', 'logs'], ['GET', 'metrics'], ['GET', 'events'], ['GET', 'usage'], ['GET', 'network'], ['GET', 'children'],
+    ['GET', 'metrics'], ['GET', 'events'], ['GET', 'usage'], ['GET', 'network'], ['GET', 'children'],
     ['GET', 'volumes'], ['GET', 'volumes/data'], ['GET', 'agent'], ['POST', 'resize'],
   ];
   expect(open.filter(([m, p]) => sealedRouteFor(m, `/${id}${p ? '/' + p : ''}`)).map(([m, p]) => `${m} ${p}`)).toEqual([]);

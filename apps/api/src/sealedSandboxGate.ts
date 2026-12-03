@@ -3,11 +3,14 @@
 // included. The browsers API never hands that state out (browsers/profiles.ts),
 // so the sandbox API must not either. Its create tags the sandbox with
 // browser_profile_sealed, on the service channel no caller can write
-// (api/sandboxes.ts stripReservedMetadata, serviceMetadataOf), and every public
-// sandbox route that reads, writes or copies its disk, or runs code in it, is
-// refused here for that sandbox, whatever the key: an admin key included, as for
-// a sealed profile's download. There is no operator route that runs code in a
-// customer's sandbox to keep open.
+// (api/sandboxes.ts stripReservedMetadata, serviceMetadataOf), or
+// browsers/sealTags.ts adds it to a browser whose profile was sealed later, and
+// every sandbox route that reads, writes or copies its disk, or runs code in it,
+// is refused here for that sandbox, whatever the key: an admin key included, as
+// for a sealed profile's download. The operator routes are no exception: the
+// agent upgrade runs a binary staged in the guest as PID 1, and the logs route
+// reads a file off the guest's disk, so both are refused too; no operator route
+// that runs code in or reads files from a sealed sandbox is left open.
 //
 // What stays open is what the browsers service itself sends through the sandbox
 // route (browsers/service.ts sbxCall): reads, pause and resume, stop and start,
@@ -42,9 +45,9 @@ interface SealedRoute {
 }
 
 // Every route here reads, writes or copies the disk, or runs code in the guest.
-// Not here, and so open: GET /:id and the list, the control-plane reads (logs of
-// the platform's own supervisor file, metrics, events, usage, network, children,
-// agent), pause, resume, stop, start, restart, archive (a stop that keeps the
+// Not here, and so open: GET /:id and the list, the control-plane reads (metrics
+// and usage from the host's samples, events, network, children, the agent's
+// version), pause, resume, stop, start, restart, archive (a stop that keeps the
 // disk in place for the same sandbox), resize, recreate, migrate, delete, the
 // network and egress policy, secrets bindings, sandbox keys (a key confined to
 // this sandbox reaches only what stays open), and expose, which is checked
@@ -62,6 +65,9 @@ export const SEALED_ROUTES: ReadonlyArray<SealedRoute> = [
   { test: /^\/[^/]+\/restore$/,                  what: 'restoring a snapshot onto it' },
   { test: /^\/[^/]+\/(fork|clone)$/,             what: 'copying it (fork or clone)' },
   { test: /^\/[^/]+\/(backup|restore-from-backup)$/, what: 'backups' },
+  // Operator routes (api/sandboxAgent.ts, sandboxLogs.ts): a guest-staged binary run as PID 1, a guest file read.
+  { test: /^\/[^/]+\/agent\/upgrade$/,           what: 'upgrading the guest agent' },
+  { test: /^\/[^/]+\/logs$/,                     what: 'reading its log files' },
   // The volume routes (api/volumes.ts sandboxVolumesRoute): attach, detach, commit, pull, and PTXP's layout.
   { test: /^\/[^/]+\/volumes(\/|$)/, methods: ['POST', 'PUT', 'PATCH', 'DELETE'], what: 'attaching volumes' },
   { test: /^\/[^/]+\/layout$/,                   what: 'mounting volumes' },

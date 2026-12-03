@@ -102,8 +102,9 @@ dbTest('a re-expose reads the narrow row and two metadata keys, never the lite r
     // Not the lite row: env_var_keys, metadata and the rest of it.
     expect(s).not.toContain('"env_var_keys"');
     expect(s).not.toContain('"env_vars"');
-    // Not the whole metadata object: only ->'exposures' and ->'revoked_generations'.
-    expect(s.replace(/"metadata" -> '(exposures|revoked_generations)'/g, '')).not.toContain('"metadata"');
+    // Not the whole metadata object: only ->'exposures' and ->'revoked_generations', and the
+    // sealed-browser tag as one boolean (sealedSandboxGate.ts, read while the box is untagged).
+    expect(s.replace(/"metadata" -> '(exposures|revoked_generations)'|"metadata" ->> 'browser_profile_sealed'/g, '')).not.toContain('"metadata"');
   }
   expect(reads.some((s) => s.includes(`"metadata" -> 'exposures'`))).toBe(true);
   expect(reads.some((s) => /select "id", "state", "internal_ip", "deleted_at" from "sandboxes"/.test(s))).toBe(true);

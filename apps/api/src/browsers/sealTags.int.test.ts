@@ -11,7 +11,7 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { tagSealedBrowsers } from './sealTags';
 import { startedFromSealedProfile } from './service';
-import { updateProfile } from './profiles';
+import { refuseSaveFromSealed, updateProfile } from './profiles';
 
 const pg = intPg(2);
 let orgA = '', orgB = '', templateId = '';
@@ -135,6 +135,8 @@ dbTest('once tagged, the sandbox seal applies to it at once in this process: exe
   const { sandboxesRoute } = await import('../api/sandboxes');
   const pid = await profile(orgA, true);
   const b = await browser(orgA, { browser_profile_id: pid });
+  // Stopped: an untagged sandbox's routes then answer their own 409 without queueing guest work.
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${b.sid}`;
   const app = new Hono<any>();
   app.use('*', async (c, next) => { c.set('auth', { orgId: orgA, role: 'org', apiKeyId: 'key_tag', scopes: ['*'] }); await next(); });
   app.route('/v1/sandboxes', sandboxesRoute);
@@ -147,10 +149,53 @@ dbTest('once tagged, the sandbox seal applies to it at once in this process: exe
     expect((await call(path, body)).code).not.toBe('profile_sealed');
   }
   await updateProfile({ orgId: orgA, role: 'org', apiKeyId: null } as any, pid, { exportable: false });
-  // Past the route's one-second row cache; the expose answer is told at once (noteSandboxSealed).
-  await Bun.sleep(1100);
-  expect(await call('/expose', { port: 8080 })).toEqual({ status: 403, code: 'profile_sealed' });
+  // At once, inside the route's one-second row cache that still holds the untagged row: the tagging
+  // drops it (noteSandboxSealed), and the expose check never kept the absent tag.
   expect(await call('/exec', { cmd: ['true'] })).toEqual({ status: 403, code: 'profile_sealed' });
+  expect(await call('/expose', { port: 8080 })).toEqual({ status: 403, code: 'profile_sealed' });
+}, 60_000);
+
+dbTest('the copies a newly sealed sandbox left before the tag are reported, never deleted', async () => {
+  const pid = await profile(orgA, false);
+  const b = await browser(orgA, { browser_profile_id: pid });
+  const clean = await browser(orgA, { browser_profile_id: pid });
+  // A snapshot, a fork and a backup, all made while it was not sealed.
+  await pg`INSERT INTO snapshots (id, sandbox_id, manifest_key, manifest_signature, size_bytes, unique_bytes)
+           VALUES (${`snap_${ulid()}`}, ${b.sid}, 'm', 'unsigned-v1', 1, 1)`;
+  const fork = await makeSandbox(pg, { orgId: orgA, templateId }, { state: 'stopped' });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ forkedFrom: b.sid })} WHERE id = ${fork}`;
+  await pg`UPDATE sandboxes SET backup_s3_key = 'local/backups/x.tar' WHERE id = ${b.sid}`;
+
+  const r = await tagSealedBrowsers({ profileIds: [pid] });
+  expect(r.tagged.sort()).toEqual([b.sid, clean.sid].sort());
+  expect(r.copies).toEqual([{ sandboxId: b.sid, snapshots: 1, children: [fork], backup: true }]);
+  // Reported only: the fork, the snapshot and the backup are all still there.
+  expect((await pg`SELECT deleted_at FROM sandboxes WHERE id = ${fork}`)[0].deleted_at).toBeNull();
+  expect((await pg`SELECT count(*)::int AS n FROM snapshots WHERE sandbox_id = ${b.sid}`)[0].n).toBe(1);
+  expect((await pg`SELECT backup_s3_key FROM sandboxes WHERE id = ${b.sid}`)[0].backup_s3_key).toBe('local/backups/x.tar');
+  await pg`DELETE FROM snapshots WHERE sandbox_id = ${b.sid}`;
+}, 60_000);
+
+dbTest('the save refusal is one helper, and every save* function in profiles.ts calls it before it reads the browser', async () => {
+  const sealed = await profile(orgA, false);
+  const b = await browser(orgA, { browser_profile_id: sealed, browser_profile_sealed: true });
+  const auth = { orgId: orgA, role: 'org', apiKeyId: null } as any;
+  // As saveProfile and a full-profile save (#3923's saveFullProfile) call it: exportable target refused.
+  let err: any = null;
+  try { await refuseSaveFromSealed(auth, b.bid, { exportable: true }); } catch (e) { err = e; }
+  expect([err?.status, err?.code]).toEqual([403, 'profile_sealed']);
+  await refuseSaveFromSealed(auth, b.bid, { exportable: false });
+  // Any merge order with a new save path stays safe: each save* function calls the helper before
+  // it reads the browser or the guest.
+  const src = readFileSync(new URL('./profiles.ts', import.meta.url), 'utf8');
+  const saves = [...src.matchAll(/async function (save\w*)\(/g)];
+  expect(saves.length).toBeGreaterThanOrEqual(1);
+  for (const m of saves) {
+    const body = src.slice(m.index!, src.indexOf('\n}\n', m.index!));
+    const helper = body.indexOf('refuseSaveFromSealed(');
+    const firstRead = Math.min(...['getBrowser(', 'execInvm(', 'captureCmd', 'archiveCaptureCmd'].map((k) => body.indexOf(k)).filter((i) => i >= 0));
+    expect([m[1], helper >= 0 && helper < firstRead]).toEqual([m[1], true]);
+  }
 }, 60_000);
 
 dbTest('wiring: every region leader runs the pass from server.ts', () => {

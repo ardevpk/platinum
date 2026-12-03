@@ -93,6 +93,9 @@ const REFUSED: [string, string, unknown?, string?][] = [
   ['POST', '/volumes/data/commit', {}],
   ['POST', '/volumes/data/pull', {}],
   ['POST', '/layout', { work: { size_gb: 10 } }],
+  // Operator routes: a guest-staged binary run as PID 1, and a guest file read.
+  ['POST', '/agent/upgrade', { path: '/var/lib/platinum-browser/downloads/agent', sha256: 'a'.repeat(64) }],
+  ['GET', '/logs'],
 ];
 // What the browsers service sends through the sandbox route for a browser (browsers/service.ts
 // sbxCall; browsers.sealedCompose.int.test.ts asserts it sends nothing else), and the reads.
@@ -177,6 +180,49 @@ dbTest('running, an untagged sandbox runs the command; the sealed one refuses th
   } finally {
     await pg!`UPDATE sandboxes SET state = 'stopped', internal_ip = NULL WHERE id IN ${pg!([SEALED, OPEN])}`;
   }
+}, 60_000);
+
+dbTest('a tag that arrives after an expose read is honoured by the next expose: an absent tag is never cached', async () => {
+  // A browser sandbox whose tag comes later (browsers/sealTags.ts, from any control plane).
+  const late = await internalRequest<any>(authOf('full'), 'POST', '/', body(), undefined, { browser_id: BRW(3), browser_profile_id: PROFILE });
+  expect(late.status).toBe(201);
+  const id = late.body.id as string;
+  await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+  for (const b of [{ port: 3000, public: true }, { port: 3000, protocol: 'tcp' }]) {
+    expect(sealedAnswer(await req('full', 'POST', `/v1/sandboxes/${id}/expose`, b))).toBe(false);
+  }
+  // Tagged by another process: nothing in this one was told.
+  await pg!`UPDATE sandboxes SET metadata = metadata || '{"browser_profile_sealed": true}'::jsonb WHERE id = ${id}`;
+  for (const b of [{ port: 3000, public: true }, { port: 3000, protocol: 'tcp' }, { port: 8080 }]) {
+    expect(sealedAnswer(await req('full', 'POST', `/v1/sandboxes/${id}/expose`, b))).toBe(true);
+  }
+}, 60_000);
+
+dbTest('an admin cannot make a template from a snapshot of a sealed browser\'s sandbox; from an untagged one it can', async () => {
+  const { templatesRoute } = await import('./templates');
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', authOf('admin')); await next(); });
+  app.route('/v1/templates', templatesRoute);
+  const snap = async (sandboxId: string) => {
+    const sid = `snap_${sandboxId.slice(-10)}_${Date.now().toString(36)}`;
+    await pg!`INSERT INTO snapshots (id, sandbox_id, manifest_key, manifest_signature, size_bytes, unique_bytes)
+              VALUES (${sid}, ${sandboxId}, ${`/var/platinum/data/snapshots/${sandboxId}/${sid}/rootfs-template.ext4`}, 'unsigned-v1', 1, 1)`;
+    return sid;
+  };
+  const make = async (snapshotId: string) => {
+    const res = await app.request('/v1/templates/from-snapshot', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ snapshot_id: snapshotId, name: `sealed-gate-${snapshotId.slice(-12).toLowerCase()}` }),
+    });
+    return { status: res.status, body: await res.json() as any };
+  };
+  const sealed = await make(await snap(SEALED));
+  expect(sealedAnswer(sealed)).toBe(true);
+  const open = await make(await snap(OPEN));
+  expect(open.status).toBe(201);
+  await pg!`DELETE FROM templates WHERE id = ${open.body.id}`;
+  // The refused one made no template: only the test's own template is left in the org.
+  expect((await pg!`SELECT id FROM templates WHERE org_id = ${ORG}`).map((r: any) => r.id)).toEqual([TPL]);
 }, 60_000);
 
 dbTest('what the browsers service sends, and the reads, still pass on a sealed browser\'s sandbox; delete last', async () => {

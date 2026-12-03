@@ -466,16 +466,18 @@ A browser started from a sealed profile stays sealed for its whole life:
 
 - Its CDP is restricted, so a holder of its CDP URL cannot read its cookies or stored site data. CDP URLs minted later, after a rotate or a resume, are restricted too.
 - `save-profile` writes it only into a sealed profile. Saving it into an exportable profile fails with `403 profile_sealed`, so its state never reaches a download. This still holds after the sealed profile is deleted. The audit log records each refusal.
-- Its sandbox (the browser's `sandbox_id`) is sealed too. The [sandbox API](sandboxes.md) refuses every call that reads, writes or copies its disk, or runs code in it, with `403 profile_sealed`, for every API key, an admin key included. That covers files, commands, processes, schedules, the terminal, SSH keys, its environment, snapshots and restores, fork, clone, backups, volumes, and exposing any port other than the browser's own CDP port, privately. The E2B and Daytona compatible APIs refuse the same calls. Reads, pause, resume, stop, start and delete still work.
+- Its sandbox (the browser's `sandbox_id`) is sealed too. The [sandbox API](sandboxes.md) refuses every call that reads, writes or copies its disk, or runs code in it, with `403 profile_sealed`, for every API key, an admin key included. That covers files, commands, processes, schedules, the terminal, SSH keys, its environment, its log files, the guest agent's upgrade, snapshots and restores, fork, clone, backups, volumes, and exposing any port other than the browser's own CDP port, privately. The E2B and Daytona compatible APIs refuse the same calls. Reads, pause, resume, stop, start and delete still work.
 
 So the API never hands out a sealed profile's state: not as a download, not over CDP, not through another profile, and not from the browser's disk.
 
 Sealing a profile also seals the browsers already running from it, within five minutes: their saves go only into sealed profiles, and their sandboxes refuse disk and code access. Their CDP mode cannot change after create. A browser started before its profile was sealed, or before sealed profiles' browsers got restricted CDP, keeps the mode it was created with, so a holder of its CDP URL may still read its cookies. To restrict it, `save-profile` it into the sealed profile if you want to keep what it collected, delete it, and create it again from the sealed profile.
 
+Copies of such a browser's sandbox made before the seal reached it are not sealed: forks and clones, snapshots, backups. Its snapshots can no longer become a template, and its own restore, clone and restore-from-backup are refused, but a fork or clone made earlier is an ordinary sandbox. Delete those.
+
 What sealing does not stop:
 
 - A page script reads what the page itself can, such as cookies that are not httpOnly and `localStorage`. An agent that drives the browser acts as the signed-in user. See [Restricted CDP](#restricted-cdp).
-- A browser started before its profile was sealed keeps its CDP mode until you recreate it (above).
+- A browser started before its profile was sealed keeps its CDP mode until you recreate it, and forks or clones made of its sandbox before then stay readable (above).
 - Keeping the cookie jar from a CDP client rests on the restricted CDP filter. It lists the methods it allows, so a method Chromium adds later is refused until Platinum lists it. See [Restricted CDP](#restricted-cdp) for what it refuses.
 
 ## Tag browsers and profiles

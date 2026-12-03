@@ -241,13 +241,22 @@ function guestAnswer(r: { ok?: boolean; exit_code?: number; stdout?: string; err
   return { ok: false, error: r.error ? `the browser could not run the step (${r.error})` : `the step exited ${r.exit_code ?? 'without a status'}` };
 }
 
+/**
+ * Every way of saving a browser into a profile calls this first, before it reads the browser: a
+ * browser started from a sealed profile never saves into an exportable one, which would hand the
+ * sealed state to the next download. Decided by the tag on the browser's sandbox (its create, or
+ * sealTags.ts), so deleting the sealed profile first changes nothing. A save of another format
+ * (a full profile's archive) calls it the same way; the source guard in sealTags.int.test.ts
+ * checks that every save* function here does.
+ */
+export async function refuseSaveFromSealed(auth: AuthCtx, browserId: string, target: { exportable: boolean }): Promise<void> {
+  if (target.exportable && await startedFromSealedProfile(auth, browserId)) throw sealedSource();
+}
+
 /** Capture the running browser's cookies and localStorage into the profile. */
 export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string): Promise<ProfileView> {
   const row = await load(auth, profileId);
-  // First, before any way of saving is chosen: a browser started from a sealed profile never saves
-  // into an exportable one, which would hand the sealed state to the next download. Decided by the
-  // tag its create put on its sandbox, so deleting the sealed profile first changes nothing.
-  if (row.exportable && await startedFromSealedProfile(auth, browserId)) throw sealedSource();
+  await refuseSaveFromSealed(auth, browserId, row);
   const b = await getBrowser(auth, browserId);
   if (b.status !== 'running' || !b.sandbox_id) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);

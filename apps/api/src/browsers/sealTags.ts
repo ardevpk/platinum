@@ -13,7 +13,11 @@
 //
 // Restricted CDP cannot follow: the mode is the guest's env and filter, set at
 // create (service.ts restrictCdp). Such a browser keeps its CDP mode until it is
-// recreated, and docs/browsers.md says so.
+// recreated, and docs/browsers.md says so. Nor can copies made before the tag: a
+// snapshot, a fork or clone, a backup. They are reported, never deleted: each
+// newly tagged sandbox's copies go to the log (copiesOf), a snapshot of it no
+// longer becomes a template (api/templates.ts from-snapshot), and its own
+// restore, clone and restore-from-backup routes are refused by the gate.
 //
 // Two callers. updateProfile tags at once, when a profile is sealed, the browsers
 // of this region started from it. And each region's leader runs a pass at
@@ -39,13 +43,49 @@ type Candidate = { id: string; org_id: string; profile_id: string };
 /** `x, y, z` as one bind parameter each, for an IN list. */
 const list = (xs: string[]) => sql.join(xs.map((x) => sql`${x}::text`), sql`, `);
 
+/** What a newly tagged sandbox already left behind before the tag: never sealed, so reported. */
+export type PriorCopies = { sandboxId: string; snapshots: number; children: string[]; backup: boolean };
+
+/** The snapshots, live copies (forks, clones, children) and backup of these sandboxes, where any exist. */
+export async function priorCopiesOf(ids: string[]): Promise<PriorCopies[]> {
+  if (!ids.length) return [];
+  const rows = Array.from(await db.execute(sql`
+    SELECT s.id,
+           (SELECT count(*)::int FROM snapshots n WHERE n.sandbox_id = s.id) AS snapshots,
+           coalesce((SELECT array_agg(c.id ORDER BY c.id) FROM sandboxes c
+                      WHERE c.deleted_at IS NULL AND c.id <> s.id
+                        AND (c.parent_id = s.id OR c.forked_from_id = s.id
+                             OR c.metadata ->> 'forkedFrom' = s.id OR c.metadata ->> 'clonedFrom' = s.id)), '{}'::text[]) AS children,
+           (s.backup_s3_key IS NOT NULL) AS backup
+      FROM sandboxes s
+     WHERE s.id IN (${list(ids)})
+     ORDER BY s.id`) as unknown as { id: string; snapshots: number; children: string[]; backup: boolean }[]);
+  return rows.filter((r) => r.snapshots > 0 || r.children.length > 0 || r.backup)
+    .map((r) => ({ sandboxId: r.id, snapshots: r.snapshots, children: r.children, backup: r.backup }));
+}
+
+const reportCopies = (copies: PriorCopies[]) => {
+  for (const c of copies) {
+    console.warn(`[browsers] sandbox ${c.sandboxId} was just sealed; copies made before that are not: `
+      + `${c.snapshots} snapshot(s), live copies [${c.children.join(', ')}], backup ${c.backup ? 'yes' : 'no'}`);
+  }
+};
+
 /**
  * Tag the live browser sandboxes of this region whose profile is sealed (and in the same
  * organization) and which lack browser_profile_sealed. `profileIds`: only browsers started from
  * those. Returns the sandboxes it tagged, and whether it looked at every candidate (false when it
  * stopped at its page bound; the next pass goes on).
  */
-export async function tagSealedBrowsers(opts: { profileIds?: string[]; pageSize?: number; maxPages?: number } = {}): Promise<{ tagged: string[]; done: boolean }> {
+export async function tagSealedBrowsers(opts: { profileIds?: string[]; pageSize?: number; maxPages?: number } = {}): Promise<{ tagged: string[]; done: boolean; copies: PriorCopies[] }> {
+  const r = await tagPages(opts);
+  // What the newly sealed left behind before the tag, logged for an operator, never deleted.
+  const copies = await priorCopiesOf(r.tagged);
+  reportCopies(copies);
+  return { ...r, copies };
+}
+
+async function tagPages(opts: { profileIds?: string[]; pageSize?: number; maxPages?: number }): Promise<{ tagged: string[]; done: boolean }> {
   const pageSize = opts.pageSize ?? PAGE;
   const maxPages = opts.maxPages ?? MAX_PAGES;
   if (opts.profileIds && opts.profileIds.length === 0) return { tagged: [], done: true };
