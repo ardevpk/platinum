@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `browsers.create(profile_id=..., persist=True)` makes the browser save itself into the profile at every stop (pause,
+  delete, the idle timeout, `max_duration_minutes`), as the profile's one writer. `browsers.load_profile(browser_id,
+  profile_id)` loads a profile into a running browser, replacing what it stores. `browsers.delete` waits as long as
+  `pause`, since a persist browser saves first. The async client has the same.
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.

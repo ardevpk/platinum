@@ -1,0 +1,514 @@
+// Persist profiles and load-profile through /v1/browsers against real Postgres: the writer lease
+// (concurrent creates, kept while paused, released on delete and on a failed create, a gone holder
+// cleared), the save on every stop the API makes (pause, delete, the idle timeout, max_duration
+// pause and delete), a failed or slow save that never keeps a browser running, a resume that keeps
+// the lease, and load-profile into a running browser (state replaces, full restarts Chromium) with
+// its error codes. The sandbox layer is faked at internalRequest; the guest at its exec and file
+// calls; the object store is the in-memory one. The stop claim, the host command it enqueues, the
+// reconciler's idle sweep and the expiry sweep are real.
+//
+// Installs module mocks: run in its own process (scripts/test-isolated.sh does).
+
+import { expect, beforeAll, afterAll, beforeEach, mock } from 'bun:test';
+import { Hono } from 'hono';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { makeOrg, makeTemplate, makeSandbox, makeHost, cleanupOrg } from '../test/factories';
+import { BROWSER_TEMPLATE } from '../browsers/image';
+import { profileArchive } from '../test/profileArchiveFixture';
+
+process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
+
+const pg = intPg();
+let templateId = '';
+let hostId = '';
+
+// One ordered log of what reached the sandbox layer and the guest, to check a save ran before its stop.
+const log: string[] = [];
+const real = { dispatch: await import('../compat/core/dispatch'), invm: await import('../invmAgent') };
+
+mock.module('../compat/core/dispatch', () => ({
+  ...real.dispatch,
+  internalRequestRaw: async () => { throw new Error('unused'); },
+  internalRequest: async (auth: any, method: string, path: string, body?: any, _q?: any, service?: any) => {
+    if (method === 'POST' && path === '/') {
+      const id = await makeSandbox(pg, { orgId: auth.orgId, templateId, hostId }, { state: 'running' });
+      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb, started_at = now(), auto_stop_minutes = ${body.auto_stop_minutes ?? 0},
+                 metadata = ${pg.json({ ...(body.metadata ?? {}), ...(service ?? {}), exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
+               WHERE id = ${id}`;
+      log.push(`create ${id}`);
+      return { status: 201, body: { id, state: 'running', via: 'cold-boot', exposed: [{ port: 3000, public: false }] } };
+    }
+    if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
+    if (method === 'POST' && path.endsWith('/pause')) {
+      const sid = path.slice(1, -'/pause'.length);
+      log.push(`pause ${sid}`);
+      await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sid}`;
+      return { status: 200, body: { state: 'stopped' } };
+    }
+    if (method === 'POST' && path.endsWith('/resume')) {
+      const sid = path.slice(1, -'/resume'.length);
+      log.push(`resume ${sid}`);
+      await pg`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${sid}`;
+      return { status: 200, body: { state: 'running' } };
+    }
+    if (method === 'DELETE' && !path.includes('/expose/')) {
+      log.push(`delete ${path.slice(1)}`);
+      await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
+      return { status: 200, body: { ok: true } };
+    }
+    return { status: 404, body: { error: 'not faked', code: 'not_found' } };
+  },
+}));
+
+// The guest. capture answers `captured`; load and replace record the state file they were handed;
+// archive-capture writes `captureArchive`; archive-load answers `loadAnswer`.
+const guestFs = new Map<string, Uint8Array>();
+const loaded: { sandboxId: string; mode: string; state: any }[] = [];
+const COOKIE = (name: string) => ({ name, value: 'v', domain: 'app.example', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' });
+let captured: any = { cookies: [COOKIE('sid')], origins: [{ origin: 'https://app.example', localStorage: [{ name: 'k', value: 'v' }] }] };
+let captureFails: string | null = null;
+let captureDelayMs = 0;
+let captureArchive: Uint8Array = profileArchive();
+let loadAnswer: Record<string, unknown> = { ok: true, chromium_version: '155.0.8059.84' };
+const answer = (o: unknown, ok = true) => ({ ok: true, exit_code: ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
+mock.module('../invmAgent', () => ({
+  ...real.invm,
+  execInvm: async (sandboxId: string, cmd: string[]) => {
+    if (cmd[0] === 'node' && cmd[3] === 'capture') {
+      log.push(`capture ${sandboxId}`);
+      // As a capture over 30 s does (invmAgent.ts execHeartbeat): the exec refreshes the sandbox's activity.
+      await pg`UPDATE sandboxes SET last_activity_at = now() WHERE id = ${sandboxId}`;
+      if (captureDelayMs) await Bun.sleep(captureDelayMs);
+      return captureFails ? answer({ ok: false, error: captureFails }, false) : answer({ ok: true, state: captured });
+    }
+    if (cmd[0] === 'node' && (cmd[3] === 'load' || cmd[3] === 'replace')) {
+      const state = JSON.parse(Buffer.from(guestFs.get(`${sandboxId}:${cmd[4]}`)!).toString('utf8'));
+      guestFs.delete(`${sandboxId}:${cmd[4]}`);
+      loaded.push({ sandboxId, mode: cmd[3], state });
+      log.push(`${cmd[3]} ${sandboxId}`);
+      return answer({ ok: true, cookies: state.cookies.length, origins: state.origins.length, ...(cmd[3] === 'replace' ? { cleared: 3, dir: cmd[5] } : {}) });
+    }
+    if (cmd[0] === 'node' && cmd[3] === 'archive-capture') {
+      const args = JSON.parse(cmd[4]);
+      log.push(`archive-capture ${sandboxId}`);
+      if (captureDelayMs) await Bun.sleep(captureDelayMs);
+      if (captureFails) return answer({ ok: false, error: captureFails }, false);
+      guestFs.set(`${sandboxId}:${args.out}`, captureArchive);
+      return answer({ ok: true, path: args.out, bytes: captureArchive.length, unpacked_bytes: 1, chromium_version: '155.0.8059.84' });
+    }
+    if (cmd[0] === 'node' && cmd[3] === 'archive-load') { log.push(`archive-load ${sandboxId}`); return answer(loadAnswer, loadAnswer.ok === true); }
+    if (cmd[0] === 'mkdir' || (cmd[0] === 'sh' && cmd[2]?.includes('kill -CONT'))) return { ok: true, exit_code: 0, stdout: '' };
+    if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) return { ok: true, exit_code: 0, stdout: '' };
+    // Every other exec is the CDP probe: Chromium answers.
+    log.push(`probe ${sandboxId}`);
+    return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/155.0.8059.84"}\n' };
+  },
+  readFileStream: async (sandboxId: string, path: string) => {
+    const b = guestFs.get(`${sandboxId}:${path}`);
+    if (!b) throw new Error(`no such file: ${path}`);
+    return { size: b.length, mode: 0o600, returned: b.length, eof: true, body: new Response(b).body, stream: new Response(b).body };
+  },
+  writeFile: async (sandboxId: string, path: string, body: Uint8Array) => { guestFs.set(`${sandboxId}:${path}`, Buffer.from(body)); },
+  deletePath: async (sandboxId: string, path: string) => { guestFs.delete(`${sandboxId}:${path}`); return { ok: true }; },
+}));
+
+const { browsersRoute, browsersGate } = await import('./browsers');
+const { K, __setConfigValueForTest } = await import('../config');
+const { setProfileArchiveStoreForTests, memoryArchiveStore } = await import('../browsers/profileArchiveStore');
+const { reapExpiredBrowsers } = await import('../browsers/expiry');
+const { __persistTest } = await import('../browsers/persist');
+const { enforceIdleStop } = await import('../reconciler');
+const { flushAudit } = await import('../audit');
+
+function appAs(orgId: string) {
+  const app = new Hono<any>();
+  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'org' }); await next(); });
+  app.use('/v1/browsers/*', browsersGate);
+  app.use('/v1/browsers', browsersGate);
+  app.route('/v1/browsers', browsersRoute);
+  return app;
+}
+async function call(orgId: string, method: string, path: string, body?: unknown) {
+  const res = await appAs(orgId).request(path, { method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  return { status: res.status, body: await res.json().catch(() => null) as any };
+}
+const holderOf = async (pid: string) => (await pg`SELECT persist_browser_id FROM browser_profiles WHERE id = ${pid}`)[0]?.persist_browser_id ?? null;
+const browserRow = async (id: string) => (await pg`SELECT * FROM browsers WHERE id = ${id}`)[0];
+const sandboxOf = async (id: string) => (await pg`SELECT s.* FROM sandboxes s JOIN browsers b ON b.sandbox_id = s.id WHERE b.id = ${id}`)[0];
+const ops = (sid: string) => log.filter((l) => l.endsWith(` ${sid}`)).map((l) => l.split(' ')[0]);
+const newProfile = async (org: string, name: string, format?: 'full') =>
+  (await call(org, 'POST', '/v1/browsers/profiles', { name, ...(format ? { format } : {}) })).body.id as string;
+const STATE = { cookies: [COOKIE('stored')], origins: [] };
+
+let org = '', org2 = '';
+let store = memoryArchiveStore();
+beforeAll(async () => {
+  if (!DB_READY) return;
+  org = await makeOrg(pg);
+  org2 = await makeOrg(pg);
+  templateId = await makeTemplate(pg);
+  await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL, state = 'ready' WHERE id = ${templateId}`;
+  hostId = await makeHost(pg);
+  __setConfigValueForTest(K.BROWSERS_ENABLED, true);
+});
+beforeEach(() => {
+  store = memoryArchiveStore();
+  setProfileArchiveStoreForTests(store);
+  log.length = 0;
+  loaded.length = 0;
+  captureFails = null;
+  captureDelayMs = 0;
+  captureArchive = profileArchive();
+  loadAnswer = { ok: true, chromium_version: '155.0.8059.84' };
+  captured = { cookies: [COOKIE('sid')], origins: [{ origin: 'https://app.example', localStorage: [{ name: 'k', value: 'v' }] }] };
+  __persistTest.budgetMs = 240_000;
+});
+afterAll(async () => {
+  setProfileArchiveStoreForTests(undefined);
+  if (!DB_READY) return;
+  __setConfigValueForTest(K.BROWSERS_ENABLED, undefined);
+  for (const o of [org, org2]) {
+    await pg`DELETE FROM browsers WHERE org_id = ${o}`;
+    await pg`DELETE FROM browser_profiles WHERE org_id = ${o}`;
+    await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${o}`;
+    await cleanupOrg(pg, o);
+  }
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  await pg.end();
+});
+
+// ── persist: true ───────────────────────────────────────────────────────────
+
+dbTest('persist needs a profile; the create takes the profile\'s writer lease and reads show it', async () => {
+  const noProfile = await call(org, 'POST', '/v1/browsers', { persist: true });
+  expect([noProfile.status, noProfile.body.code]).toEqual([400, 'bad_request']);
+  expect(noProfile.body.error).toMatch(/persist: needs profile_id/);
+  const unknown = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: 'bpf_nope' });
+  expect([unknown.status, unknown.body.code]).toEqual([404, 'not_found']);
+  // Another org's profile is unknown here.
+  const theirs = await newProfile(org2, 'theirs');
+  expect((await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: theirs })).status).toBe(404);
+
+  const pid = await newProfile(org, 'lease-basic');
+  const b = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid });
+  expect(b.status).toBe(201);
+  expect(b.body).toMatchObject({ profile_id: pid, persist: true, last_persist_at: null, last_persist_error: null });
+  expect(await holderOf(pid)).toBe(b.body.id);
+  // Without persist: today's create, which records where it started and holds nothing.
+  const plain = await call(org, 'POST', '/v1/browsers', { profile_id: pid });
+  expect(plain.body).toMatchObject({ profile_id: pid, persist: false });
+  const none = await call(org, 'POST', '/v1/browsers', {});
+  expect(none.body).toMatchObject({ profile_id: null, persist: false });
+  expect(await holderOf(pid)).toBe(b.body.id);
+  for (const id of [b.body.id, plain.body.id, none.body.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
+  expect(await holderOf(pid)).toBeNull();
+});
+
+dbTest('one writer: of concurrent persist creates exactly one wins; the rest are 409 profile_in_use naming it', async () => {
+  const pid = await newProfile(org, 'lease-race');
+  const tries = await Promise.all(Array.from({ length: 6 }, (_, i) => call(org, 'POST', '/v1/browsers', { name: `race-${i}`, persist: true, profile_id: pid })));
+  const won = tries.filter((t) => t.status === 201);
+  const lost = tries.filter((t) => t.status === 409);
+  expect(won.length).toBe(1);
+  expect(lost.length).toBe(5);
+  const holder = won[0].body.id;
+  for (const l of lost) expect(l.body).toMatchObject({ code: 'profile_in_use', browser_id: holder });
+  expect(lost[0].body.error).toContain(holder);
+  expect(await holderOf(pid)).toBe(holder);
+  // The refused creates left no browser row and made no sandbox.
+  const rows = await pg`SELECT id FROM browsers WHERE org_id = ${org} AND name LIKE 'race-%' AND deleted_at IS NULL`;
+  expect(rows.map((r: any) => r.id)).toEqual([holder]);
+  expect(log.filter((l) => l.startsWith('create ')).length).toBe(1);
+  await call(org, 'DELETE', `/v1/browsers/${holder}`);
+});
+
+dbTest('a paused holder keeps the lease; its delete releases it; a non-holder\'s save-profile is 409, the holder\'s is not', async () => {
+  const pid = await newProfile(org, 'lease-life');
+  const holder = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body.id;
+  const reader = (await call(org, 'POST', '/v1/browsers', { profile_id: pid })).body.id;
+  // A browser that only reads the profile may never write it.
+  const refused = await call(org, 'POST', `/v1/browsers/${reader}/save-profile`, { profile_id: pid });
+  expect(refused).toMatchObject({ status: 409, body: { code: 'profile_in_use', browser_id: holder } });
+  expect(ops((await browserRow(reader)).sandbox_id)).not.toContain('capture');
+  // The holder may save explicitly into its own profile.
+  expect((await call(org, 'POST', `/v1/browsers/${holder}/save-profile`, { profile_id: pid })).status).toBe(200);
+
+  expect((await call(org, 'POST', `/v1/browsers/${holder}/pause`)).body.status).toBe('paused');
+  expect(await holderOf(pid)).toBe(holder);
+  const second = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid });
+  expect(second).toMatchObject({ status: 409, body: { code: 'profile_in_use', browser_id: holder } });
+
+  expect((await call(org, 'DELETE', `/v1/browsers/${holder}`)).status).toBe(200);
+  expect(await holderOf(pid)).toBeNull();
+  const next = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid });
+  expect(next.status).toBe(201);
+  expect(await holderOf(pid)).toBe(next.body.id);
+  for (const id of [reader, next.body.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
+});
+
+dbTest('a create that fails gives the lease back; a holder that is provably gone is cleared by the next persist create', async () => {
+  const pid = await newProfile(org, 'lease-fail', 'full');
+  const upload = await appAs(org).request(`/v1/browsers/profiles/${pid}/archive`, { method: 'PUT', headers: { 'content-type': 'application/zstd' }, body: profileArchive() });
+  expect(upload.status).toBe(200);
+  loadAnswer = { ok: false, error: 'tar exited 2' };
+  const failed = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid, name: 'fails' });
+  expect([failed.status, failed.body.code]).toEqual([502, 'browser_profile_load_failed']);
+  expect(await holderOf(pid)).toBeNull();
+  loadAnswer = { ok: true, chromium_version: '155.0.8059.84' };
+
+  // A holder whose release never ran (a control plane that died mid-delete): its row says deleted.
+  const stale = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body.id;
+  await pg`UPDATE browsers SET deleted_at = now() WHERE id = ${stale}`;
+  expect(await holderOf(pid)).toBe(stale);
+  const fresh = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid });
+  expect(fresh.status).toBe(201);
+  expect(await holderOf(pid)).toBe(fresh.body.id);
+  // A live holder is never cleared.
+  expect((await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body).toMatchObject({ code: 'profile_in_use', browser_id: fresh.body.id });
+  await call(org, 'DELETE', `/v1/browsers/${fresh.body.id}`);
+});
+
+// ── the save at every stop ──────────────────────────────────────────────────
+
+dbTest('pause saves first, then pauses; a resumed persist browser keeps its lease and saves again; delete saves a running one and releases', async () => {
+  const pid = await newProfile(org, 'stops-explicit');
+  const b = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  const sid = b.sandbox_id;
+  log.length = 0;
+  const paused = await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  expect(paused.body).toMatchObject({ status: 'paused', last_persist_error: null });
+  expect(paused.body.last_persist_at).not.toBeNull();
+  expect(ops(sid)).toEqual(['capture', 'pause']);
+  const p1 = (await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body;
+  expect(p1).toMatchObject({ format: 'state', cookie_count: 1, origins: ['https://app.example'] });
+
+  // Resumed: still the holder, and its next stop saves the newer state.
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/resume`)).status).toBe(200);
+  expect(await holderOf(pid)).toBe(b.id);
+  captured = { cookies: [COOKIE('a'), COOKIE('b')], origins: [] };
+  log.length = 0;
+  await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  expect(ops(sid)).toEqual(['capture', 'pause']);
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body).toMatchObject({ cookie_count: 2, origins: [] });
+
+  // Deleted while paused: it saved when it paused, so nothing runs in the guest.
+  log.length = 0;
+  expect((await call(org, 'DELETE', `/v1/browsers/${b.id}`)).status).toBe(200);
+  expect(ops(sid)).toEqual(['delete']);
+  expect(await holderOf(pid)).toBeNull();
+
+  // Deleted while running: saved, then deleted.
+  const r = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  captured = { cookies: [COOKIE('c'), COOKIE('d'), COOKIE('e')], origins: [] };
+  log.length = 0;
+  expect((await call(org, 'DELETE', `/v1/browsers/${r.id}`)).status).toBe(200);
+  expect(ops(r.sandbox_id)).toEqual(['capture', 'delete']);
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body.cookie_count).toBe(3);
+  expect(await holderOf(pid)).toBeNull();
+  // A browser without persist never saves at its stops.
+  const plain = (await call(org, 'POST', '/v1/browsers', { profile_id: pid })).body;
+  log.length = 0;
+  await call(org, 'POST', `/v1/browsers/${plain.id}/pause`);
+  await call(org, 'DELETE', `/v1/browsers/${plain.id}`);
+  expect(ops(plain.sandbox_id)).toEqual(['pause', 'delete']);
+  await flushAudit();
+  const audits = await pg`SELECT status, metadata FROM audit_events WHERE action = 'browser.save_profile' AND resource_id = ${pid} AND actor_type = 'system'`;
+  expect(audits.length).toBe(3);
+  expect(audits.every((a: any) => a.status === 'ok' && a.metadata.persist === true)).toBe(true);
+});
+
+dbTest('the idle timeout: the reconciler leaves a persist browser to the browsers sweep, which saves it, then stops it', async () => {
+  const pid = await newProfile(org, 'stops-idle');
+  const p = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid, idle_timeout_minutes: 1 })).body;
+  const plain = (await call(org, 'POST', '/v1/browsers', { idle_timeout_minutes: 1 })).body;
+  for (const sid of [p.sandbox_id, plain.sandbox_id]) {
+    await pg`UPDATE sandboxes SET last_activity_at = now() - interval '10 minutes', started_at = now() - interval '10 minutes',
+               created_at = now() - interval '10 minutes' WHERE id = ${sid}`;
+  }
+  log.length = 0;
+  await enforceIdleStop();
+  // The reconciler stopped the plain browser and left the persist one running.
+  expect((await sandboxOf(plain.id)).state).toBe('stopping');
+  expect((await sandboxOf(p.id)).state).toBe('running');
+  expect(ops(p.sandbox_id)).toEqual([]);
+
+  const pass = await reapExpiredBrowsers();
+  expect(pass.persisting).toContain(p.id);
+  await __persistTest.settle();
+  expect(ops(p.sandbox_id)).toEqual(['capture']);
+  const s = await sandboxOf(p.id);
+  expect(s.state).toBe('stopping');
+  const cmds = await pg`SELECT op FROM host_commands WHERE sandbox_id = ${p.sandbox_id}`;
+  expect(cmds.map((c: any) => c.op)).toEqual(['sandbox.stop']);
+  expect((await browserRow(p.id)).last_persist_at).not.toBeNull();
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body.cookie_count).toBe(1);
+  // The save's own guest exec refreshes last_activity_at (invmAgent.ts execHeartbeat): the stop still happens.
+  // A second pass finds nothing: the claim moved it.
+  expect((await reapExpiredBrowsers()).persisting ?? []).not.toContain(p.id);
+  for (const id of [p.id, plain.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
+});
+
+dbTest('max_duration: on_expire pause saves then stops; on_expire delete saves then deletes and releases the lease', async () => {
+  const expire = async (sid: string) => pg`UPDATE sandboxes SET started_at = now() - interval '5 minutes',
+      metadata = jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(floor(EXTRACT(EPOCH FROM now() - interval '5 minutes') * 1000)::bigint))
+    WHERE id = ${sid}`;
+  const pidPause = await newProfile(org, 'stops-expire-pause');
+  const pidDelete = await newProfile(org, 'stops-expire-delete');
+  const a = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pidPause, max_duration_minutes: 1 })).body;
+  const d = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pidDelete, max_duration_minutes: 1, on_expire: 'delete' })).body;
+  await expire(a.sandbox_id);
+  await expire(d.sandbox_id);
+  log.length = 0;
+  const pass = await reapExpiredBrowsers();
+  expect(pass.persisting).toEqual(expect.arrayContaining([a.id, d.id]));
+  await __persistTest.settle();
+  expect(ops(a.sandbox_id)).toEqual(['capture']);
+  expect((await sandboxOf(a.id)).state).toBe('stopping');
+  expect(await holderOf(pidPause)).toBe(a.id);
+  expect(ops(d.sandbox_id)).toEqual(['capture', 'delete']);
+  expect((await call(org, 'GET', `/v1/browsers/${d.id}`)).body.status).toBe('deleted');
+  expect(await holderOf(pidDelete)).toBeNull();
+  for (const pid of [pidPause, pidDelete]) expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body.cookie_count).toBe(1);
+  await call(org, 'DELETE', `/v1/browsers/${a.id}`);
+});
+
+dbTest('a full profile: the stop saves a new version and does not wait for Chromium to come back', async () => {
+  const pid = await newProfile(org, 'stops-full', 'full');
+  const b = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  log.length = 0;
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/pause`)).body.status).toBe('paused');
+  // The copy, then the pause: no CDP probe waiting for Chromium in between.
+  expect(ops(b.sandbox_id)).toEqual(['archive-capture', 'pause']);
+  const prof = (await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body;
+  expect(prof).toMatchObject({ format: 'full', archive: { version: 1, source: 'capture', browser_id: b.id } });
+  expect(store.objects.size).toBe(1);
+  await call(org, 'POST', `/v1/browsers/${b.id}/resume`);
+  log.length = 0;
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+  expect(ops(b.sandbox_id)).toEqual(['archive-capture', 'delete']);
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body.archive.version).toBe(2);
+});
+
+dbTest('a failed save never keeps a browser running: the stop happens and the browser says why; the profile keeps its last good save', async () => {
+  const pid = await newProfile(org, 'stops-fail');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${pid}/state`, STATE)).status).toBe(200);
+  const b = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  captureFails = 'Chromium is not answering on its DevTools endpoint';
+  const paused = await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  expect(paused.status).toBe(200);
+  expect(paused.body).toMatchObject({ status: 'paused', last_persist_at: null, last_persist_error: { code: 'browser_profile_save_failed' } });
+  expect(paused.body.last_persist_error.message).toMatch(/not answering/);
+  expect(paused.body.last_persist_error.at).toMatch(/^\d{4}-/);
+  // The profile still holds what it held.
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body.cookie_count).toBe(1);
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}/state`)).body.cookies[0].name).toBe('stored');
+
+  // A save that succeeds clears the error.
+  await call(org, 'POST', `/v1/browsers/${b.id}/resume`);
+  captureFails = null;
+  const ok = await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  expect(ok.body.last_persist_error).toBeNull();
+  expect(ok.body.last_persist_at).not.toBeNull();
+
+  // A save slower than its budget: the pause goes on at the budget, and says so.
+  await call(org, 'POST', `/v1/browsers/${b.id}/resume`);
+  __persistTest.budgetMs = 300;
+  captureDelayMs = 2_000;
+  const t0 = Date.now();
+  const slow = await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  expect(Date.now() - t0).toBeLessThan(1_500);
+  expect(slow.body).toMatchObject({ status: 'paused', last_persist_error: { code: 'browser_profile_save_failed' } });
+  expect(slow.body.last_persist_error.message).toMatch(/did not finish within 0 s/);
+  await Bun.sleep(2_000);
+
+  // A delete whose save fails still deletes and releases.
+  await call(org, 'POST', `/v1/browsers/${b.id}/resume`);
+  captureDelayMs = 0;
+  captureFails = 'the guest is gone';
+  expect((await call(org, 'DELETE', `/v1/browsers/${b.id}`)).status).toBe(200);
+  expect((await call(org, 'GET', `/v1/browsers/${b.id}`)).body.status).toBe('deleted');
+  expect(await holderOf(pid)).toBeNull();
+  // A deleted profile: the next stop's save fails with not_found, and the stop still happens.
+  const pid2 = await newProfile(org, 'stops-gone');
+  const g = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid2 })).body;
+  captureFails = null;
+  await call(org, 'DELETE', `/v1/browsers/profiles/${pid2}`);
+  const after = await call(org, 'POST', `/v1/browsers/${g.id}/pause`);
+  expect(after.body).toMatchObject({ status: 'paused', last_persist_error: { code: 'not_found' } });
+  await call(org, 'DELETE', `/v1/browsers/${g.id}`);
+});
+
+// ── load-profile ────────────────────────────────────────────────────────────
+
+dbTest('load-profile, state: the profile replaces the running browser\'s cookies and localStorage, no Chromium restart', async () => {
+  const pid = await newProfile(org, 'load-state');
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${pid}/state`, STATE)).status).toBe(200);
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: pid });
+  expect(r.status).toBe(200);
+  expect(r.body).toMatchObject({ id: pid, format: 'state', cookie_count: 1, origins: [], chromium_restarted: false });
+  expect(loaded).toEqual([{ sandboxId: b.sandbox_id, mode: 'replace', state: STATE }]);
+  // The state file never stays in the guest.
+  expect([...guestFs.keys()].filter((k) => k.startsWith(b.sandbox_id))).toEqual([]);
+  // An empty profile clears the browser.
+  const empty = await newProfile(org, 'load-empty');
+  const e = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: empty });
+  expect(e.body).toMatchObject({ cookie_count: 0, chromium_restarted: false });
+  expect(loaded[1]).toMatchObject({ mode: 'replace', state: { cookies: [], origins: [] } });
+  await flushAudit();
+  const audits = await pg`SELECT status, metadata FROM audit_events WHERE action = 'browser.load_profile' AND resource_id = ${pid}`;
+  expect([...audits]).toEqual([{ status: 'ok', metadata: { browser_id: b.id } }]);
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+dbTest('load-profile, full: the archive replaces the running browser\'s profile directory through the create\'s load, which restarts Chromium', async () => {
+  const pid = await newProfile(org, 'load-full', 'full');
+  const archive = profileArchive();
+  expect((await appAs(org).request(`/v1/browsers/profiles/${pid}/archive`, { method: 'PUT', headers: { 'content-type': 'application/zstd' }, body: archive })).status).toBe(200);
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  log.length = 0;
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: pid });
+  expect(r.status).toBe(200);
+  expect(r.body).toMatchObject({ id: pid, format: 'full', archive: { version: 1 }, chromium_restarted: true });
+  // Unpacked and swapped in, then Chromium answered again before the call returned.
+  const seq = ops(b.sandbox_id);
+  expect(seq).toContain('archive-load');
+  expect(seq.lastIndexOf('probe')).toBeGreaterThan(seq.indexOf('archive-load'));
+  // Format refusals are full profiles' own: a newer Chromium, no storage.
+  loadAnswer = { ok: false, code: 'profile_chromium_newer', error: 'this profile was written by Chromium 155.0.8059.84, newer than this browser\'s Chromium 154.0.1.0' };
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: pid })).body.code).toBe('profile_chromium_newer');
+  setProfileArchiveStoreForTests(null);
+  const noStore = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: pid });
+  expect([noStore.status, noStore.body.code]).toEqual([503, 'profile_storage_unavailable']);
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+dbTest('load-profile refusals: unknown profile 404, a browser not running 409, a persist browser and another profile 409; its own profile loads', async () => {
+  const mine = await newProfile(org, 'load-mine');
+  const other = await newProfile(org, 'load-other');
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: 'bpf_nope' })).status).toBe(404);
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, {})).body.code).toBe('bad_request');
+  expect((await call(org, 'POST', `/v1/browsers/brw_nope/load-profile`, { profile_id: mine })).status).toBe(404);
+  expect((await call(org2, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: mine })).status).toBe(404);
+  await call(org, 'POST', `/v1/browsers/${b.id}/pause`);
+  const notRunning = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: mine });
+  expect([notRunning.status, notRunning.body.code]).toEqual([409, 'browser_not_running']);
+
+  const p = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: mine })).body;
+  const mismatch = await call(org, 'POST', `/v1/browsers/${p.id}/load-profile`, { profile_id: other });
+  expect([mismatch.status, mismatch.body.code]).toEqual([409, 'persist_profile_mismatch']);
+  expect(mismatch.body.error).toContain(mine);
+  expect(loaded).toEqual([]);
+  // Its own profile loads, and it keeps writing to it.
+  expect((await call(org, 'POST', `/v1/browsers/${p.id}/load-profile`, { profile_id: mine })).status).toBe(200);
+  expect(await holderOf(mine)).toBe(p.id);
+  // A profile another persist browser holds still loads into a browser that only reads it.
+  const reader = (await call(org, 'POST', '/v1/browsers', {})).body;
+  expect((await call(org, 'POST', `/v1/browsers/${reader.id}/load-profile`, { profile_id: mine })).status).toBe(200);
+  expect(await holderOf(mine)).toBe(p.id);
+  for (const id of [b.id, p.id, reader.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
+});

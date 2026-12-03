@@ -38,6 +38,8 @@ const CreateFields = z.object({
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  // Save into profile_id at every stop the API makes, as the profile's one writer (browsers/persist.ts).
+  persist: z.boolean().optional(),
   // "restricted": CDP clients can drive pages but not read cookies (browsers/guest/cdp-filter.cjs).
   cdp_access: z.enum(['full', 'restricted']).optional(),
   fingerprint: FingerprintBody.optional(),
@@ -71,7 +73,7 @@ const bad = (c: any, e: z.ZodError) =>
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
 function refusal(c: any, e: BrowserError) {
   if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
-  return c.json({ error: e.message, code: e.code }, e.status as any);
+  return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
 }
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
@@ -84,8 +86,8 @@ async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
 const on = (id: string | null, ok: boolean) =>
   ({ resourceType: 'browser', resourceId: id, status: ok ? 'ok' as const : 'error' as const });
 
-// Create and resume wait for Chromium (up to ~3.5 min), longer than the
-// server's idle timeout would hold a silent connection.
+// Create and resume wait for Chromium (up to ~3.5 min), and a persist browser's pause or delete
+// waits for its save: longer than the server's idle timeout would hold a silent connection.
 async function held<T>(c: any, fn: () => Promise<T>): Promise<T> {
   const restore = suspendServerIdleTimeout(c.env, c.req.raw);
   try { return await fn(); } finally { restore(false); }
@@ -111,6 +113,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    if (parsed.data.persist && !parsed.data.profile_id) {
+      return c.json({ error: 'persist: needs profile_id, the profile the browser saves into', code: 'bad_request' }, 400);
+    }
     // A browser's row lives in its sandbox's region (db/ownership.ts), so a create that names a
     // region this control plane does not serve goes there whole, with the caller's own
     // credential, before anything is made here. The in-process sandbox create cannot forward it:
@@ -190,9 +195,11 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
 
+  // A persist browser saves into its profile before it pauses or is deleted (browsers/persist.ts):
+  // up to a few minutes for a large full profile, so both are held like a create.
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');
-    const res = await answer(c, () => pauseBrowser(c.get('auth'), id));
+    const res = await held(c, () => answer(c, () => pauseBrowser(c.get('auth'), id)));
     await audit(c, 'browser.pause', on(id, res.status < 400));
     return res;
   })
@@ -216,7 +223,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .delete('/:id', async (c) => {
     const id = c.req.param('id');
-    const res = await answer(c, () => deleteBrowser(c.get('auth'), id));
+    const res = await held(c, () => answer(c, () => deleteBrowser(c.get('auth'), id)));
     await audit(c, 'browser.delete', on(id, res.status < 400));
     return res;
   });

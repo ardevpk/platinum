@@ -51,6 +51,15 @@ export const browsers = pgTable('browsers', {
   proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // The saved profile the create started from (browser_profiles.id), null without one. With
+  // `persist`, every stop the API makes saves the browser into it first (browsers/persist.ts), and
+  // the profile's persist_browser_id names this browser until it is deleted. The outcome of the
+  // last such save: `last_persist_at` when one succeeded, `last_persist_error` ({ code, message, at })
+  // when the latest one failed, cleared by the next success.
+  profileId: text('profile_id'),
+  persist: boolean('persist').notNull().default(false),
+  lastPersistAt: timestamp('last_persist_at', { withTimezone: true }),
+  lastPersistError: jsonb('last_persist_error').$type<{ code: string; message: string; at: string }>(),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -89,6 +98,10 @@ export const browserProfiles = pgTable('browser_profiles', {
   archiveSeq: integer('archive_seq').notNull().default(0),
   archiveVersion: integer('archive_version'),
   archives: jsonb('archives').$type<import('./profileArchive').ArchiveVersion[]>().notNull().default(sql`'[]'::jsonb`),
+  // The one browser that writes this profile back at its stops (a create with `persist: true`),
+  // null when none. Taken with a conditional update, so two persist creates never both hold it;
+  // released when that browser is deleted or its create fails (browsers/profiles.ts).
+  persistBrowserId: text('persist_browser_id'),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

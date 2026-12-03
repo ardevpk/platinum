@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
+  saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
+  loads a profile into a running browser, replacing what it stores.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
   hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
 - `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with

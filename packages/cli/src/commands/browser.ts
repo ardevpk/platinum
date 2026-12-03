@@ -67,6 +67,7 @@ const create = defineCommand({
     'cdp-access': { type: 'string', description: 'restricted: CDP clients drive pages but cannot read cookies (default full)' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
+    persist: { type: 'boolean', description: 'With --browser-profile: save into the profile at every pause, delete, idle timeout and max-duration stop; the profile\'s one writer until deleted' },
     'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
     'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
@@ -81,6 +82,10 @@ const create = defineCommand({
     if (metadata) body.metadata = metadata;
     if (args.name) body.name = args.name;
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
+    if (args.persist) {
+      if (!body.profile_id) throw new CliError('--persist needs --browser-profile: the profile the browser saves into');
+      body.persist = true;
+    }
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
     if (args['max-duration'] !== undefined) body.max_duration_minutes = Number(args['max-duration']);
     if (args['on-expire'] !== undefined) body.on_expire = args['on-expire'];
@@ -166,12 +171,12 @@ const PROFILE_COLS: Column[] = [
 const PROFILE_ID = { type: 'positional', required: true, description: 'Profile id (bpf_…)' } as const;
 
 /** What a save or upload stored: counts and origins, never a cookie value. */
-function printStored(ctx: { output: string }, p: any): void {
+function printStored(ctx: { output: string }, p: any, why: 'copy' | 'load' = 'copy'): void {
   if (ctx.output !== 'table') return render(p, ctx.output);
   if (p.format === 'full') {
     const a = p.archive ?? {};
     process.stdout.write(`${p.id}: full profile version ${a.version}, ${a.bytes} bytes (${a.files} files, Chromium ${termSafe(String(a.chromium_version))})\n`);
-    if (p.chromium_restarted) process.stdout.write('Chromium was restarted to copy the profile: its open tabs closed and CDP clients must reconnect.\n');
+    if (p.chromium_restarted) process.stdout.write(`Chromium was restarted to ${why} the profile: its open tabs closed and CDP clients must reconnect.\n`);
     return;
   }
   const origins = (p.origins ?? []).map(termSafe);
@@ -305,6 +310,15 @@ const saveProfile = defineCommand({
   }),
 });
 
+const loadProfile = defineCommand({
+  meta: { name: 'load-profile', description: 'Load a profile into a running browser, replacing its cookies + localStorage, or (a full profile) its whole profile directory.' },
+  args: { ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID },
+  run: handler(async (ctx, args) => {
+    const profileId = resourceIdSegment(args['profile-id'], 'profile id');
+    printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/load-profile`, { profile_id: profileId }), 'load');
+  }),
+});
+
 // ── signing keys: the organization's own Web Bot Auth keys (Ed25519) ──
 
 const KEY_COLS: Column[] = [
@@ -386,5 +400,5 @@ const signingKey = defineCommand({
 
 export const browserCommand = defineCommand({
   meta: { name: 'browser', description: 'Manage browsers (headless Chromium driven over CDP).' },
-  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, profile, 'signing-key': signingKey, rm, delete: rm },
+  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, 'load-profile': loadProfile, profile, 'signing-key': signingKey, rm, delete: rm },
 });

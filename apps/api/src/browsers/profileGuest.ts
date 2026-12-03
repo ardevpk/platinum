@@ -6,6 +6,10 @@
 //
 //   capture <user-data-dir>  prints {"ok":true,"state":{cookies,origins}}
 //   load <state-file>        reads and deletes the file, prints {"ok":true,"cookies":n,"origins":n}
+//   replace <state-file> <user-data-dir>
+//                            the same, into a running browser: every cookie and the localStorage
+//                            of every origin first cleared, so the browser holds the state and
+//                            nothing else of it; prints {"ok":true,"cookies":n,"origins":n,"cleared":n}
 //
 // Either prints {"ok":false,"error":"..."} and exits 1 on failure. Errors never
 // carry a cookie or storage value.
@@ -21,11 +25,13 @@
 // three places and keeps the origins that turn out to hold items: the open
 // tabs and frames, the cookie domains, and the origin keys of the profile's
 // localStorage database on disk (recent writes may not be on disk yet, which
-// the open tabs cover).
+// the open tabs cover). Replace clears the localStorage of those same origins
+// (Storage.clearDataForOrigin, no tab), so a capture right after it finds none
+// of what the browser held before.
 
 export const PROFILE_GUEST_SCRIPT = String.raw`
 const fs = require('fs');
-const [mode, arg] = process.argv.slice(1);
+const [mode, arg, arg2] = process.argv.slice(1);
 const CALL_MS = 15000;
 const MAX_ORIGINS = 400;
 
@@ -96,7 +102,7 @@ async function scratchTab(cdp) {
 
 const httpOrigin = (u) => { try { const x = new URL(u); return /^https?:$/.test(x.protocol) ? x.origin : null; } catch { return null; } };
 
-async function candidateOrigins(cdp, cookies, userDataDir) {
+async function candidateOrigins(cdp, cookies, userDataDir, limit = MAX_ORIGINS) {
   const out = new Set();
   const { targetInfos } = await cdp.send('Target.getTargets');
   for (const t of targetInfos) if (t.type === 'page' || t.type === 'iframe') { const o = httpOrigin(t.url); if (o) out.add(o); }
@@ -113,7 +119,7 @@ async function candidateOrigins(cdp, cookies, userDataDir) {
     try { text = fs.readFileSync(dir + '/' + f).toString('latin1'); } catch { continue; }
     for (const m of text.matchAll(/META:(https?:\/\/[A-Za-z0-9.\-\[\]:]+)/g)) { const o = httpOrigin(m[1]); if (o) out.add(o); }
   }
-  return [...out].slice(0, MAX_ORIGINS);
+  return [...out].slice(0, limit);
 }
 
 const READ_STORAGE = '(() => { const out = []; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); out.push({ name: k, value: localStorage.getItem(k) }); } return out; })()';
@@ -159,21 +165,48 @@ async function load(cdp, state) {
   return { cookies: cookies.length, origins };
 }
 
+// Every cookie, and the localStorage of every origin a capture would look at plus the state's own.
+// Origin data is cleared through a page's session (the browser's own session has no storage
+// partition to clear), from a blank tab that never navigates.
+async function clear(cdp, userDataDir, state) {
+  const { cookies } = await cdp.send('Storage.getCookies');
+  const origins = new Set(await candidateOrigins(cdp, cookies, userDataDir, Infinity));
+  for (const o of state.origins || []) { const h = httpOrigin(o.origin); if (h) origins.add(h); }
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', background: true });
+  try {
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    for (const origin of origins) await cdp.send('Storage.clearDataForOrigin', { origin, storageTypes: 'local_storage' }, sessionId);
+  } finally { await cdp.send('Target.closeTarget', { targetId }).catch(() => {}); }
+  await cdp.send('Storage.clearCookies');
+  return origins.size;
+}
+
+function readState(file) {
+  let text = null;
+  try { text = fs.readFileSync(file, 'utf8'); } catch {}
+  try { fs.unlinkSync(file); } catch {}
+  let state;
+  try { state = JSON.parse(text); } catch {}
+  if (!state || typeof state !== 'object') fail('the profile state could not be read');
+  return state;
+}
+
 (async () => {
   if (mode === 'capture') {
     const cdp = await connect();
     const state = await capture(cdp, arg);
     process.stdout.write(JSON.stringify({ ok: true, state }) + '\n');
   } else if (mode === 'load') {
-    let text = null;
-    try { text = fs.readFileSync(arg, 'utf8'); } catch {}
-    try { fs.unlinkSync(arg); } catch {}
-    let state;
-    try { state = JSON.parse(text); } catch {}
-    if (!state || typeof state !== 'object') fail('the profile state could not be read');
+    const state = readState(arg);
     const cdp = await connect();
     const r = await load(cdp, state);
     process.stdout.write(JSON.stringify({ ok: true, ...r }) + '\n');
+  } else if (mode === 'replace') {
+    const state = readState(arg);
+    const cdp = await connect();
+    const cleared = await clear(cdp, arg2, state);
+    const r = await load(cdp, state);
+    process.stdout.write(JSON.stringify({ ok: true, ...r, cleared }) + '\n');
   } else fail('unknown mode');
   process.exit(0);
 })().catch((e) => fail(String(e && e.message || e)));
@@ -184,3 +217,6 @@ export const captureCmd = (userDataDir: string): string[] => ['node', '-e', PROF
 
 /** argv for execInvm: load the state file (written just before, deleted by the script). */
 export const loadCmd = (statePath: string): string[] => ['node', '-e', PROFILE_GUEST_SCRIPT, 'load', statePath];
+
+/** argv for execInvm: clear the running browser's cookies and localStorage, then load the state file (as loadCmd). */
+export const replaceCmd = (statePath: string, userDataDir: string): string[] => ['node', '-e', PROFILE_GUEST_SCRIPT, 'replace', statePath, userDataDir];

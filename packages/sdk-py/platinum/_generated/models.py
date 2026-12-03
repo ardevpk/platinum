@@ -132,6 +132,15 @@ class Status(Enum):
     deleted = 'deleted'
 
 
+class LastPersistError(BaseModel):
+    """
+    Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.
+    """
+    code: str
+    message: str
+    at: str
+
+
 class Type(Enum):
     custom = 'custom'
     managed = 'managed'
@@ -1571,6 +1580,10 @@ class Browser(BaseModel):
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
     web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
+    profile_id: str | None = Field(None, description='The saved profile the browser was created from; null without one. load-profile does not change it.')
+    persist: bool | None = Field(None, description="Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it is the profile's one writer until it is deleted.")
+    last_persist_at: str | None = Field(None, description='When the last save at a stop succeeded; null before the first.')
+    last_persist_error: LastPersistError | None = Field(None, description='Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.')
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
     created_at: str
@@ -1592,7 +1605,7 @@ class BrowserProfile(BaseModel):
     name: str
     format: Format = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
     archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
-    chromium_restarted: bool | None = Field(None, description='Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.')
+    chromium_restarted: bool | None = Field(None, description='Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full profile), so open tabs closed and CDP connections dropped.')
     cookie_count: int
     origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
     state_bytes: int = Field(..., description='Size of the stored state JSON.')

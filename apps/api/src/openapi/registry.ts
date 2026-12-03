@@ -173,6 +173,13 @@ export const COMPONENTS: Record<string, JSON> = {
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
+      profile_id: { type: ['string', 'null'], description: 'The saved profile the browser was created from; null without one. load-profile does not change it.' },
+      persist: { type: 'boolean', description: 'Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it is the profile\'s one writer until it is deleted.' },
+      last_persist_at: { type: ['string', 'null'], description: 'When the last save at a stop succeeded; null before the first.' },
+      last_persist_error: {
+        description: 'Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.',
+        oneOf: [{ type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' }, at: { type: 'string' } }, required: ['code', 'message', 'at'] }, { type: 'null' }],
+      },
       last_error: { type: ['string', 'null'] },
       proxy: {
         oneOf: [ref('BrowserProxyView'), { type: 'null' }],
@@ -255,7 +262,7 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.',
       },
       archive: { anyOf: [ref('BrowserProfileArchive'), { type: 'null' }], description: 'A full profile\'s current version; null for a state profile or before the first save.' },
-      chromium_restarted: { type: 'boolean', description: 'Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.' },
+      chromium_restarted: { type: 'boolean', description: 'Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full profile), so open tabs closed and CDP connections dropped.' },
       cookie_count: { type: 'integer' },
       origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
       state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
@@ -1603,6 +1610,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      persist: {
+        type: 'boolean', default: false,
+        description: 'Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile\'s format, then stops it; a failed save is recorded in last_persist_error and never blocks the stop. '
+          + 'The browser is the profile\'s one writer until it is deleted: another persist create, or another browser\'s save-profile, into the profile answers 409 profile_in_use with the holder\'s browser_id. Creates without persist still start from it.',
+      },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
@@ -1666,6 +1678,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       format: { type: 'string', enum: ['state', 'full'], description: 'The profile\'s own format when left out. full closes and restarts the browser\'s Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.' },
       service_worker_cache: { type: 'boolean', default: false, description: 'Full only: keep the Cache API storage of service workers, which is left out by default.' },
     },
+    required: ['profile_id'],
+  },
+  'POST /v1/browsers/{id}/load-profile': {
+    type: 'object',
+    description: 'Load a profile into this running browser, replacing what it stores. A state profile (or one with nothing saved) replaces its cookies and localStorage, with no restart. '
+      + 'A full profile replaces its whole profile directory and restarts Chromium: open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. '
+      + '409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.',
+    properties: { profile_id: { type: 'string', description: 'The profile to load (bpf_…).' } },
     required: ['profile_id'],
   },
   'POST /v1/browsers/{id}/cdp-url': {
@@ -2072,6 +2092,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
+  'POST /v1/browsers/{id}/load-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
   'GET /v1/browsers/profiles': {
     '200': {

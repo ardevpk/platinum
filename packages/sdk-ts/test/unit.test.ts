@@ -1315,6 +1315,20 @@ test('full browser profiles: create full, save full, upload and download the arc
   await expect(dn.browsers.profiles.downloadArchive('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 
+test('persist and load-profile: create with persist sends it beside profile_id; loadProfile posts the profile id; both wait like a create', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'brw_1', status: 'running', cdp_url: 'wss://x', chromium_restarted: false }));
+  await dn.browsers.create({ profile_id: 'bpf_1', persist: true });
+  const loaded = await dn.browsers.loadProfile('brw_1', 'bpf_2');
+  await dn.browsers.delete('brw_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'POST /v1/browsers/brw_1/load-profile', 'DELETE /v1/browsers/brw_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ profile_id: 'bpf_1', persist: true });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ profile_id: 'bpf_2' });
+  expect(loaded.chromium_restarted).toBe(false);
+  await expect(dn.browsers.loadProfile('../x', 'bpf_1')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
 test('browser metadata and sealed profiles: tags on create, metadata[k]=v filters on list, seal by update', async () => {
   const { dn, calls } = client(() => json(200, { id: 'bpf_1', rows: [], total: 0, has_more: false }));
   await dn.browsers.create({ name: 'x', metadata: { owner: 'u1' } });

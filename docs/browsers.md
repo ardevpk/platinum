@@ -487,7 +487,55 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
 ```
 
-An unknown profile fails with `404` before any browser is made. If the state cannot be loaded, the create fails with `browser_profile_load_failed` and no browser is left behind. The state is loaded once at start. Later changes made by sites stay in that browser only.
+An unknown profile fails with `404` before any browser is made. If the state cannot be loaded, the create fails with `browser_profile_load_failed` and no browser is left behind. The state is loaded once at start. Later changes made by sites stay in that browser only, unless it [persists](#keep-a-profile-up-to-date).
+
+### Keep a profile up to date
+
+Pass `persist: true` with `profile_id`. Every stop the API makes saves the browser into the profile first, in the profile's format, then stops it: `pause`, `delete`, the idle timeout, and `max_duration_minutes`. The next browser started from the profile picks up where this one stopped.
+
+```ts
+const browser = await client.browsers.create({ profile_id: profile.id, persist: true });
+```
+```python
+browser = client.browsers.create(profile_id=profile["id"], persist=True)
+```
+```bash
+pt browser create --browser-profile bpf_01... --persist
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'", "persist": true}'
+```
+
+`persist` without `profile_id` fails with `400`. The browser is the profile's one writer until it is deleted, paused or not. Another `persist` create from the profile, or a `save-profile` into it from another browser, fails with `409 profile_in_use`, and the body's `browser_id` names the holder. Browsers created without `persist` still start from the profile and never write to it. Uploads and rollbacks still work; the holder's next stop replaces them.
+
+The stop always happens. A save that fails, or runs past save-profile's limits (60 s for a state, 120 s to copy a full profile and 120 s to store it), leaves the profile as it was. Reads show why in `last_persist_error` (`code`, `message`, `at`), and `last_persist_at` is the last save that succeeded. A crash, a lost host, or a stop the browsers API did not make (through the sandbox API, or at a spending limit) saves nothing: the profile keeps its last good save.
+
+A save adds to the stop. On Dev, through the managed proxy, it added about 1.7 s for a state of 32 cookies across 5 sites, and about 0.7 s to copy and move a 290 KB full profile before it is stored. Saving a full profile restarts Chromium, so a `persist` browser with a full profile comes back from a pause without its open tabs.
+
+### Load a profile into a running browser
+
+`load-profile` is the mirror of `save-profile`: it replaces what a running browser stores with the profile's content.
+
+```ts
+const loaded = await client.browsers.loadProfile(browser.id, profile.id);
+console.log(loaded.cookie_count, loaded.chromium_restarted);
+```
+```python
+loaded = client.browsers.load_profile(browser["id"], profile["id"])
+```
+```bash
+pt browser load-profile brw_01... bpf_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/load-profile" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
+```
+
+- A state profile replaces the browser's cookies and localStorage. Chromium keeps running and open tabs stay. A profile with nothing saved clears them.
+- A full profile replaces the browser's whole profile directory. Chromium restarts on it: open tabs close and CDP connections drop, and the response says `chromium_restarted: true`. Reconnect with the same CDP URL.
+
+The browser keeps its fingerprint and proxy exit, and `profile_id` still names the profile it was created from. A `persist` browser loads only its own profile (`409 persist_profile_mismatch`) and keeps saving into it. The response is the profile, as `save-profile` returns it.
 
 ### Upload or download a profile
 
@@ -556,6 +604,7 @@ Reads show a sealed profile with `exportable: false`.
 |---|---|
 | `create` with `profile_id` | Loads the state, as for any profile. |
 | `save-profile`, `upload` | Replace the state, as for any profile. |
+| `create` with `persist: true`, `load-profile` | Save at every stop, and load into a running browser, as for any profile. |
 | `download` | Fails with `403 profile_sealed` for every API key. The audit log records each refusal. |
 | `update` with `exportable: true` | Fails with `409 profile_sealed`. A sealed profile stays sealed. |
 | `delete` | Deletes the profile and its state. |
@@ -628,7 +677,7 @@ curl -X POST "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/rollback" -H "Authori
   -H "Content-Type: application/json" -d '{"version": 2}'
 ```
 
-Two browsers can save into one profile at the same time. Each save becomes its own version, and the last to finish is current. Nothing merges them. Save from one browser per profile at a time.
+Two browsers can save into one profile at the same time. Each save becomes its own version, and the last to finish is current. Nothing merges them. Save from one browser per profile at a time, or let one [persist](#keep-a-profile-up-to-date): it is then the profile's only writer.
 
 #### Upload or download a full profile
 
@@ -1063,7 +1112,9 @@ Errors use the standard `{ error, code }` shape.
 | `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
-| `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
+| `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, save-profile, or load-profile. |
+| `profile_in_use` | 409 | A `persist` browser, named by `browser_id`, holds the profile. Another `persist` create or another browser's save-profile cannot write it until that browser is deleted. |
+| `persist_profile_mismatch` | 409 | A `persist` browser loads only its own profile. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
@@ -1089,7 +1140,7 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
-| `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
+| `browser_profile_load_failed` | 502 | The profile could not be loaded. A create leaves nothing behind; after load-profile the browser keeps running with its storage possibly part replaced, so load again. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |

@@ -34,7 +34,7 @@ describe('browser lifecycle tools', () => {
     ]);
     const r = await call('browser_create', { name: 'b' });
     expect(r.isError).toBeFalsy();
-    expect(r.structuredContent).toEqual({ id: 'brw_1', name: 'b', status: 'running', region: 'fr-par', headful: false, idle_timeout_minutes: 15, last_error: null, created_at: '2026-11-18T00:00:00Z', proxy: null });
+    expect(r.structuredContent).toEqual({ id: 'brw_1', name: 'b', status: 'running', region: 'fr-par', headful: false, idle_timeout_minutes: 15, last_error: null, created_at: '2026-11-18T00:00:00Z', profile_id: null, persist: false, proxy: null });
     expect(r.text).toMatch(/bills while running/);
     const post = m.calls[0];
     expect(post.headers['idempotency-key']).toMatch(/^mcp-[0-9a-f-]{36}$/);
@@ -55,6 +55,41 @@ describe('browser lifecycle tools', () => {
     expect(JSON.stringify(r)).not.toContain('PROXY-PASS');
     const bad = await call('browser_create', { proxy: { type: 'managed', country: 'USA' } });
     expect(bad.isError).toBe(true);
+    await c.close();
+  });
+
+  it('browser_create with profile_id and persist passes both through and says where the browser saves', async () => {
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), profile_id: 'bpf_1', persist: true, cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const r = await call('browser_create', { profile_id: 'bpf_1', persist: true });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body).toEqual({ idle_timeout_minutes: 15, profile_id: 'bpf_1', persist: true });
+    expect(r.structuredContent).toMatchObject({ profile_id: 'bpf_1', persist: true });
+    expect((await call('browser_create', { profile_id: '../x' })).isError).toBe(true);
+    await c.close();
+  });
+
+  it('browser_load_profile loads a state in place, and says a full load restarted Chromium; a refusal reads as the API code', async () => {
+    let full = false;
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers/brw_1/load-profile', respond: () => ({ status: 200, json: full
+        ? { id: 'bpf_1', format: 'full', cookie_count: 0, origins: [], archive: { version: 3 }, chromium_restarted: true }
+        : { id: 'bpf_1', format: 'state', cookie_count: 2, origins: ['https://a.example'], archive: null, chromium_restarted: false } }) },
+      { method: 'POST', path: '/v1/browsers/brw_2/load-profile', respond: () => ({ status: 409, json: { error: 'this browser persists into profile bpf_9 (persist: true); it loads only that profile', code: 'persist_profile_mismatch' } }) },
+    ]);
+    const r = await call('browser_load_profile', { browser_id: 'brw_1', profile_id: 'bpf_1' });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body).toEqual({ profile_id: 'bpf_1' });
+    expect(r.structuredContent).toEqual({ browser_id: 'brw_1', profile_id: 'bpf_1', format: 'state', chromium_restarted: false, cookie_count: 2, origins: ['https://a.example'], archive_version: null });
+    expect(r.text).toContain('loaded profile bpf_1 into browser brw_1: 2 cookies, 1 origins');
+    full = true;
+    const f = await call('browser_load_profile', { browser_id: 'brw_1', profile_id: 'bpf_1' });
+    expect(f.structuredContent).toMatchObject({ format: 'full', chromium_restarted: true, archive_version: 3 });
+    expect(f.text).toContain('Chromium restarted');
+    const refused = await call('browser_load_profile', { browser_id: 'brw_2', profile_id: 'bpf_1' });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('persists into profile bpf_9');
     await c.close();
   });
 

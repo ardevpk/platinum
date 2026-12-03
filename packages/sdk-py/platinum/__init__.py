@@ -1315,9 +1315,14 @@ class _Browsers:
                cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
                web_bot_auth: Union[bool, dict[str, str], None] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+               metadata: Optional[Dict[str, str]] = None,
+               persist: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``persist=True`` (needs ``profile_id``): every stop (pause, delete, the idle timeout,
+        ``max_duration_minutes``) saves the browser into the profile first, and it is the
+        profile's one writer until it is deleted; another persist create on the profile answers
+        409 ``profile_in_use``.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
         browser presents, drawn from the profile (else the browser); ``False``: Chromium as it is.
 
@@ -1343,7 +1348,7 @@ class _Browsers:
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata, "persist": persist}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -1376,8 +1381,9 @@ class _Browsers:
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
 
     def delete(self, browser_id: str) -> dict[str, Any]:
-        """Deletes the profile permanently."""
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+        """Deletes the profile permanently. A ``persist`` browser saves into its profile first."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}", timeout=_browser_wait(self._c)))
 
     def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
                 rotate: Optional[bool] = None) -> dict[str, Any]:
@@ -1397,6 +1403,15 @@ class _Browsers:
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
             json=_compact({"profile_id": profile_id, "format": format, "service_worker_cache": service_worker_cache}),
             timeout=_browser_wait(self._c)))
+
+    def load_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
+        """Load a profile into this running browser, replacing what it stores: a state replaces its
+        cookies and localStorage; a full profile its whole profile directory, which restarts its
+        Chromium (``chromium_restarted``: open tabs close, CDP connections drop). A ``persist``
+        browser loads only its own profile. Answers with the profile's counts, not values."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/load-profile",
+            json={"profile_id": profile_id}, timeout=_browser_wait(self._c)))
 
 
 class _BrowserProfiles:

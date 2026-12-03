@@ -1015,6 +1015,14 @@ export interface Browser {
   web_bot_auth: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
+  /** The saved profile it was created from; null without one. */
+  profile_id?: string | null;
+  /** Created with `persist: true`: every stop saves it into `profile_id` first. */
+  persist?: boolean;
+  /** When the last save at a stop succeeded; null before the first. */
+  last_persist_at?: string | null;
+  /** Why the latest save at a stop failed (the stop happened anyway); null once one succeeds. */
+  last_persist_error?: { code: string; message: string; at: string } | null;
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   /** The browser's proxy, or null. Never carries its username or password. */
@@ -1124,6 +1132,10 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** With `profile_id`: every stop (pause, delete, the idle timeout, `max_duration_minutes`) saves
+   *  the browser into the profile first, and the browser is the profile's one writer until it is
+   *  deleted. Another persist create on the profile answers 409 `profile_in_use`. */
+  persist?: boolean;
   /** The desktop the browser presents, drawn from the profile (else the browser): the same
    *  machine every time for one profile. `country` picks languages and timezone (give your
    *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
@@ -1725,6 +1737,7 @@ export class Platinum {
       if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;
       if (opts?.on_expire !== undefined) body.on_expire = opts.on_expire;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.persist !== undefined) body.persist = opts.persist;
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
@@ -1751,9 +1764,10 @@ export class Platinum {
     /** POST /v1/browsers/:id/resume — returns once CDP is ready again, with a fresh `cdp_url`. */
     resume: async (id: string): Promise<BrowserWithCdp> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
-    /** DELETE /v1/browsers/:id — deletes the profile permanently. */
+    /** DELETE /v1/browsers/:id — deletes the profile permanently. A `persist` browser saves into its
+     *  profile first. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
-      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`, undefined, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** POST /v1/browsers/:id/cdp-url — mint a CDP URL. Works while paused
      *  (connecting then wakes the browser). */
     cdpUrl: async (id: string, opts?: BrowserCdpUrlOptions): Promise<BrowserCdpUrl> => {
@@ -1772,6 +1786,13 @@ export class Platinum {
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, body,
         { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
     },
+    /** POST /v1/browsers/:id/load-profile — load a profile into this running browser, replacing what
+     *  it stores: a state replaces its cookies and localStorage; a full profile its whole profile
+     *  directory, which restarts its Chromium (`chromium_restarted: true`: open tabs close, CDP
+     *  connections drop). A `persist` browser loads only its own profile. */
+    loadProfile: async (id: string, profileId: string): Promise<BrowserProfile & { chromium_restarted: boolean }> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/load-profile`, { profile_id: profileId },
+        { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {
       /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`.

@@ -1108,6 +1108,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/load-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLoadprofile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/pause": {
         parameters: {
             query?: never;
@@ -1805,6 +1821,18 @@ export interface components {
             web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
+            /** @description The saved profile the browser was created from; null without one. load-profile does not change it. */
+            profile_id?: string | null;
+            /** @description Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it is the profile's one writer until it is deleted. */
+            persist?: boolean;
+            /** @description When the last save at a stop succeeded; null before the first. */
+            last_persist_at?: string | null;
+            /** @description Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found. */
+            last_persist_error?: {
+                code: string;
+                message: string;
+                at: string;
+            } | null;
             last_error: string | null;
             /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
             proxy?: components["schemas"]["BrowserProxyView"] | null;
@@ -1877,7 +1905,7 @@ export interface components {
             format: "state" | "full";
             /** @description A full profile's current version; null for a state profile or before the first save. */
             archive: components["schemas"]["BrowserProfileArchive"] | null;
-            /** @description Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed. */
+            /** @description Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full profile), so open tabs closed and CDP connections dropped. */
             chromium_restarted?: boolean;
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
@@ -4855,6 +4883,11 @@ export interface operations {
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
                     /**
+                     * @description Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile's format, then stops it; a failed save is recorded in last_persist_error and never blocks the stop. The browser is the profile's one writer until it is deleted: another persist create, or another browser's save-profile, into the profile answers 409 profile_in_use with the holder's browser_id. Creates without persist still start from it.
+                     * @default false
+                     */
+                    persist?: boolean;
+                    /**
                      * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
                      * @default full
                      * @enum {string}
@@ -7387,6 +7420,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdLoadprofile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The profile to load (bpf_…). */
+                    profile_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
                 };
             };
             /** @description Unauthorized */

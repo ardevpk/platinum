@@ -495,6 +495,7 @@ export function registerBrowserTools(
   const { can, pool } = opts;
   const browserId = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid browser id')
     .describe('Browser id (brw_…), from browser_create or browser_list.');
+  const profileId = z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, 'invalid profile id');
   const tabId = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid tab id')
     .describe('Tab id, from browser_tab_list or browser_tab_new.');
   const timeoutMs = (def: number, max = 120_000) => z.number().int().min(100).max(max).default(def);
@@ -503,6 +504,8 @@ export function registerBrowserTools(
     id: z.string(), name: z.string().nullable(), status: z.string(), region: z.string().nullable(), headful: z.boolean(),
     idle_timeout_minutes: z.number().int().nullable(), last_error: z.string().nullable(),
     created_at: z.string().nullable(),
+    // The saved profile it started from, and whether it saves back into it at every stop.
+    profile_id: z.string().nullable(), persist: z.boolean(),
     // The proxy as the API reads it back: never its username or password.
     proxy: z.object({
       type: z.string(), server: z.string().nullable(), authenticated: z.boolean(), exit_ip: z.string().nullable(),
@@ -513,12 +516,14 @@ export function registerBrowserTools(
     id: b.id, name: b.name ?? null, status: String(b.status), region: b.region ?? null, headful: b.headful === true,
     idle_timeout_minutes: typeof b.idle_timeout_minutes === 'number' ? b.idle_timeout_minutes : null,
     last_error: b.last_error ?? null, created_at: b.created_at ?? null,
+    profile_id: b.profile_id ?? null, persist: b.persist === true,
     proxy: b.proxy ?? null,
   });
   const rowLine = (r: ReturnType<typeof row>) =>
     `${r.id}  ${r.status.padEnd(9)} ${(r.name ?? '-').padEnd(20)} ${r.region ?? ''}`
     + `${r.headful ? '  headful' : ''}`
     + `${r.idle_timeout_minutes ? `  pauses after ${r.idle_timeout_minutes}m idle` : '  never auto-pauses'}`
+    + `${r.persist ? `  saves into ${r.profile_id} at every stop` : ''}`
     + `${r.last_error ? `  error: ${r.last_error}` : ''}`;
 
   // browser_get's cost guardrails: the API's usage estimate and the maximum run time, as it reads them.
@@ -631,15 +636,19 @@ export function registerBrowserTools(
         + 'verify signed agents recognise it as an automated agent. It says the browser is automated: leave it off unless the user asks.'),
       cdp_access: z.enum(['full', 'restricted']).optional().describe('restricted: every CDP client of the browser, these tools '
         + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
+      profile_id: profileId.optional().describe('A saved profile (bpf_…) to start from, signed in: its cookies and localStorage, or its whole profile directory.'),
+      persist: z.boolean().optional().describe('With profile_id: every pause, delete, idle pause and maximum-run-time stop saves the browser into '
+        + 'the profile first, so the next browser from it starts where this one left off. One browser per profile may persist at a time '
+        + '(a second gets profile_in_use naming the first); omit it to only read the profile.'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, profile_id, persist }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, profile_id, persist, ...(country ? { fingerprint: { country } } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
@@ -773,6 +782,34 @@ export function registerBrowserTools(
         return out(['not found: already deleted'], [`deleted browser ${browser_id}`], { browser_id, deleted: true });
       }
       return fail(e, browser_id);
+    }
+  });
+
+  if (can('manage')) server.registerTool('browser_load_profile', {
+    title: 'Load profile into browser',
+    description: 'Load a saved profile into a running browser, replacing what it stores: a storage-state profile replaces its cookies and '
+      + 'localStorage (open tabs stay); a full profile replaces its whole profile directory and restarts Chromium (open tabs close). '
+      + 'The browser keeps its fingerprint and proxy exit. A browser created with persist loads only its own profile.',
+    inputSchema: { browser_id: browserId, profile_id: profileId.describe('The saved profile (bpf_…) to load.') },
+    outputSchema: {
+      browser_id: z.string(), profile_id: z.string(), format: z.string(), chromium_restarted: z.boolean(),
+      cookie_count: z.number().int(), origins: z.array(z.string()), archive_version: z.number().int().nullable(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  }, async ({ browser_id, profile_id }) => {
+    try {
+      const p = await client.browsers.loadProfile(browser_id, profile_id);
+      // Chromium restarted: the pooled CDP link is dead; the next page tool reconnects.
+      if (p.chromium_restarted) pool.forget(client, browser_id);
+      const r = {
+        browser_id, profile_id: p.id, format: p.format, chromium_restarted: p.chromium_restarted === true,
+        cookie_count: p.cookie_count, origins: p.origins ?? [], archive_version: p.archive?.version ?? null,
+      };
+      const what = r.format === 'full' ? `full profile version ${r.archive_version}` : `${r.cookie_count} cookies, ${r.origins.length} origins`;
+      return out(r.chromium_restarted ? ['Chromium restarted on the loaded profile: open tabs closed'] : [],
+        [`loaded profile ${r.profile_id} into browser ${browser_id}: ${what}`], r);
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
     }
   });
 

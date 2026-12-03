@@ -1,5 +1,5 @@
-// /v1/browsers/profiles and /v1/browsers/:id/save-profile: saved browser
-// profiles (browsers/profiles.ts). Mounted inside browsersRoute ahead of its
+// /v1/browsers/profiles, /v1/browsers/:id/save-profile and /v1/browsers/:id/load-profile: saved
+// browser profiles (browsers/profiles.ts). Mounted inside browsersRoute ahead of its
 // /:id routes, so it sits behind the same flags.browsers_enabled gate and
 // `profiles` is never read as a browser id. A full profile (format full) adds
 // /archive (a raw tar.zst up and down), /versions and /rollback.
@@ -39,6 +39,7 @@ const SaveBody = z.object({
   service_worker_cache: z.boolean().optional(),
 }).strict().refine((b) => b.service_worker_cache === undefined || b.format !== 'state', { message: 'service_worker_cache applies to format full' });
 const RollbackBody = z.object({ version: z.number().int().min(1) }).strict();
+const LoadBody = z.object({ profile_id: z.string().min(1).max(64) }).strict();
 
 const bad = (c: any, e: z.ZodError) =>
   c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
@@ -48,7 +49,7 @@ async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   catch (e) {
     if (e instanceof BrowserError) {
       if (e.retryAfterS) c.header('Retry-After', String(e.retryAfterS));
-      return c.json({ error: e.message, code: e.code }, e.status as any);
+      return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
     }
     throw e;
   }
@@ -156,6 +157,23 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (b?.format === 'full') { meta.format = 'full'; meta.version = b.archive?.version ?? null; }
     } else if (format) meta.format = format;
     await audit(c, 'browser.save_profile', { ...on(profile_id, res.status < 400), metadata: meta });
+    return res;
+  })
+
+  // The mirror of save-profile: the profile into a running browser, replacing what it stores. A full
+  // profile restarts its Chromium, so the call is held like a full save.
+  .post('/:id/load-profile', async (c) => {
+    const id = c.req.param('id');
+    const parsed = LoadBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return bad(c, parsed.error);
+    const { profile_id } = parsed.data;
+    const res = await held(c, () => answer(c, () => profiles.loadProfile(c.get('auth'), id, profile_id)));
+    const meta: Record<string, unknown> = { browser_id: id };
+    if (res.status < 400) {
+      const b = await res.clone().json().catch(() => null);
+      if (b?.chromium_restarted) { meta.format = 'full'; meta.version = b.archive?.version ?? null; }
+    } else meta.code = (await res.clone().json().catch(() => null))?.code ?? null;
+    await audit(c, 'browser.load_profile', { ...on(profile_id, res.status < 400), metadata: meta });
     return res;
   })
 

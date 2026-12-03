@@ -41,12 +41,13 @@ type Sbx = { state: string; deletedAt: Date | null; region: string | null; templ
   cpu?: number | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
-const STARTING_STALE_MS = 5 * 60_000;
+export const STARTING_STALE_MS = 5 * 60_000;
 const INTERRUPTED = 'browser creation was interrupted before Chromium was ready';
 export const DEFAULT_CDP_TTL_S = 3600;
 
 export class BrowserError extends Error {
-  constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
+  /** `extra`: fields the refusal's body carries beside `error` and `code` (profile_in_use's `browser_id`). */
+  constructor(public status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, string>) { super(message); }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
 const initFailed = (why: string) => new BrowserError(502, 'browser_init_failed', `browser failed to start: ${why}`);
@@ -94,6 +95,9 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
     metadata: metadataView(b.metadata),
+    // The profile it started from, and whether it saves back into it at every stop (persist.ts).
+    profile_id: b.profileId ?? null, persist: b.persist,
+    last_persist_at: b.lastPersistAt?.toISOString() ?? null, last_persist_error: b.lastPersistError ?? null,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
@@ -325,6 +329,15 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
     .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
   if (row) await deleteSandboxes(auth, row).catch((e) => console.warn('[browsers] cleanup', id, (e as Error).message));
+  // A create that failed never writes its profile: another persist create may take it now.
+  if (row?.persist) await releaseLease(row);
+}
+
+/** A persist browser that is gone (deleted, or its create failed) gives up its profile's writer lease. */
+async function releaseLease(b: Pick<Row, 'id' | 'profileId'>): Promise<void> {
+  if (!b.profileId) return;
+  const { releasePersistLease } = await import('./profiles');
+  await releasePersistLease(b.profileId, b.id).catch((e) => console.warn('[browsers] lease release', b.id, (e as Error).message));
 }
 
 // ── operations ──────────────────────────────────────────────────────────────
@@ -349,6 +362,8 @@ type CreateInput = {
   web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** With profileId: save into the profile at every stop the API makes, as its one writer (persist.ts). */
+  persist?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
@@ -387,7 +402,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    metadata: input.metadata ?? null,
+    metadata: input.metadata ?? null, profileId: input.profileId ?? null, persist: !!input.persist,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -397,6 +412,13 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     const winner = await prior();
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
+  }
+  // The profile's one writer: taken once the row exists (the lease names it), before any sandbox.
+  // Refused, the row goes as a refusal before any sandbox does, so a retry with the key tries again.
+  if (input.persist && input.profileId) {
+    const { takePersistLease } = await import('./profiles');
+    try { await takePersistLease(auth.orgId, input.profileId, id); }
+    catch (e) { await db.delete(browsers).where(eq(browsers.id, id)); throw e; }
   }
   return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null) };
 }
@@ -477,6 +499,7 @@ async function initialize(
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.
       await db.delete(browsers).where(eq(browsers.id, id));
+      if (input.persist) await releaseLease({ id, profileId: input.profileId ?? null });
       throw passthrough(res);
     }
     if (sandboxId) {
@@ -653,6 +676,8 @@ const touch = (id: string) => db.update(browsers).set({ updatedAt: new Date() })
 export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
+  // A persist browser saves into its profile first; a failed save is recorded and the pause goes on.
+  if (row.persist) await (await import('./persist')).saveBeforeStop(row);
   const res = await sbxCall(auth, 'POST', `/${row.sandboxId}/pause`, {}, { wait_for_state: 'stopped', wait_timeout_ms: 60_000 });
   if (res.status === 409 && res.body?.code === 'sandbox_not_running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
   if (res.status >= 400) throw passthrough(res);
@@ -701,6 +726,9 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
 export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: string; status: 'deleted' }> {
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
   if (!row) throw notFound();
+  // A running persist browser saves into its profile first (a paused one saved when it paused);
+  // a failed save is recorded and never blocks the delete.
+  if (row.persist && !row.deletedAt) await (await import('./persist')).saveBeforeStop(row);
   // Always sweep the sandboxes, even for a browser already marked deleted: a
   // repeated DELETE is how a leftover sandbox gets removed.
   await deleteSandboxes(auth, row);
@@ -708,6 +736,8 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
     const now = new Date();
     await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
   }
+  // Released on every DELETE, a repeated one too: that is how a release that failed is retried.
+  if (row.persist) await releaseLease(row);
   return { id, status: 'deleted' };
 }
 
@@ -741,9 +771,10 @@ export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> 
           AND COALESCE(s.deleted_at, b.updated_at) < ${cutoff.toISOString()}::timestamptz
         LIMIT ${ORPHAN_BATCH})
        AND browsers.deleted_at IS NULL
-    RETURNING browsers.id`) as unknown as { id: string }[];
+    RETURNING browsers.id, browsers.profile_id, browsers.persist`) as unknown as { id: string; profile_id: string | null; persist: boolean }[];
   const ids = Array.from(rows, (r) => r.id);
   if (ids.length) console.log(`[browsers] marked ${ids.length} browser(s) deleted whose sandbox was deleted`);
+  for (const r of rows) if (r.persist) await releaseLease({ id: r.id, profileId: r.profile_id });
   return ids;
 }
 
