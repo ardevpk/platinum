@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
-const READ = 'cat /opt/chrome-for-testing/* >/dev/null 2>&1';
+const READ = 'cat /opt/chrome-for-testing/* /usr/local/bin/node >/dev/null 2>&1';
 
 test('the builder reads Chromium in after its warm-up is dead and before it says it is ready', () => {
   const s = BROWSER_SUPERVISOR;

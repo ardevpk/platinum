@@ -354,7 +354,9 @@ const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
  *  binary (299 MB), its paks, ICU data and GPU libraries, 346 MB in all for 155.0.8059.84; not
  *  locales/ (50 MB, one pak per language) or WidevineCdm/. It runs once the warm-up's Chromium
  *  is dead and its memory is free again. */
-const READ_CHROMIUM = 'cat /opt/chrome-for-testing/* >/dev/null 2>&1';
+// node too (118 MB): the guest's CDP proxy is node, and a create waits for it to listen; cold, that
+// took 718 ms p50 of a 1.2 s create (Dev 2026-12-03, waterfall in #3965).
+const READ_CHROMIUM = 'cat /opt/chrome-for-testing/* /usr/local/bin/node >/dev/null 2>&1';
 
 /**
  * The capture builder never hands out its Chromium. A memory image is restored into every
