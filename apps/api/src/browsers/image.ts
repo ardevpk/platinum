@@ -8,7 +8,6 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
-import type { Fingerprint } from './fingerprint';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
 import { WBA_SIGNER_SCRIPT } from './webBotAuthGuest';
 
@@ -38,13 +37,6 @@ export const HEADFUL_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
 
 /** The headful browser's screen: what screen.width/height, colorDepth and devicePixelRatio read. */
 export const HEADFUL_SCREEN = { width: 1920, height: 1080, depth: 24, dpi: 96 } as const;
-/** A headful browser's fingerprint: the display's screen (HEADFUL_SCREEN), the drawn platform's
- *  work area (a GNOME top bar, a Windows taskbar, a macOS menu bar), which the window manager
- *  keeps free (WM_CONFIG), and the window maximized into it. */
-export function headfulFingerprint(fp: Fingerprint): Fingerprint {
-  const { width, height } = HEADFUL_SCREEN;
-  return { ...fp, screen: { width, height }, window: { width, height: height - fp.workArea.top - fp.workArea.bottom } };
-}
 
 /** Chromium's profile, on the sandbox root disk so a pause keeps it. The in-guest profile
  *  capture reads its localStorage database (profiles.ts). */
@@ -283,22 +275,6 @@ const X_SOCKETS = '/tmp/.X11-unix';
 const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && DISPLAY=${X_DISPLAY} xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`;
 
 /**
- * The window manager's config, root's in the run directory: the image's own, with the
- * fingerprint's work area (PT_BROWSER_SCREEN's workAreaTop and workAreaBottom) kept free as
- * openbox margins. openbox publishes it as _NET_WORKAREA, from which Chromium reads
- * screen.availTop and availHeight, and maximizes the window into it. With none the window covered
- * the screen: screen.availHeight === screen.height and outerHeight === screen.height, which no
- * desktop shows (creepjs counts both as "like headless": noTaskbar, hasVvpScreenRes). wm() writes
- * it as the display starts and again before each Chromium start, with openbox told to read it
- * again (bounded wait, 2 s), so a browser whose env arrives after its display is up gets it too.
- */
-const WM_CONFIG = `${RUN_DIR}/openbox.xml`;
-const WM_FN = `wm() { wt=$(echo "$PT_BROWSER_SCREEN" | sed -n 's/.*workAreaTop=\\([0-9]*\\).*/\\1/p') wb=$(echo "$PT_BROWSER_SCREEN" | sed -n 's/.*workAreaBottom=\\([0-9]*\\).*/\\1/p')
-  sed "s|</openbox_config>|<margins><top>\${wt:-0}</top><bottom>\${wb:-0}</bottom></margins></openbox_config>|" /etc/xdg/openbox/rc.xml >${WM_CONFIG}; }`;
-const APPLY_WM_CONFIG = `  wm; DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --reconfigure
-  n=0; until DISPLAY=${X_DISPLAY} xprop -root _NET_WORKAREA 2>/dev/null | grep -q "= 0, \${wt:-0}, " || [ $n -ge 20 ]; do sleep 0.1; n=$((n + 1)); done`;
-
-/**
  * The headful browser's display: Xvfb (a framebuffer X server: no GPU, no input devices, no
  * listening port, only its socket in the guest) and openbox, the window manager, so Chromium's
  * window is maximized and focused as on a desktop (with none, a page reads document.hasFocus()
@@ -308,8 +284,6 @@ const APPLY_WM_CONFIG = `  wm; DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --reco
  */
 const HEADFUL_DISPLAY = `X=${X_SOCKETS}
 rm -rf $X /tmp/.X1-lock; mkdir -m 1777 $X || exit 1
-${WM_FN}
-wm
 (while :; do
   ${AS_BROWSER} Xvfb ${X_DISPLAY} -screen 0 ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height}x${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp
   echo "[pt-browser] the display server exited ($?); starting it again"
@@ -318,7 +292,7 @@ wm
 done) &
 (while :; do
   until [ -S $X/X1 ]; do sleep 0.1; done
-  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable --config-file ${WM_CONFIG}
+  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable
   echo "[pt-browser] the window manager exited ($?); starting it again"
   sleep 0.5
 done) &
@@ -495,7 +469,7 @@ while :; do
   fi
   x=; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-${display ? `${WAIT_FOR_DISPLAY}\n${APPLY_WM_CONFIG}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) \${${CDP_ACCESS_ENV}:+about:blank} ${fingerprintFlags} $x &
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) \${${CDP_ACCESS_ENV}:+about:blank} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!

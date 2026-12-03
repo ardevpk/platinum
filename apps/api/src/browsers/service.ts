@@ -25,7 +25,7 @@ import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
-  BROWSER_KINDS, BROWSER_PORT, envFor, headfulFingerprint, kindOfTemplate, type BrowserKind,
+  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
@@ -433,12 +433,16 @@ async function initialize(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
     if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
-    // Headful: the screen is the virtual display's, its work area the platform's, and the window
-    // is maximized into it, so the fingerprint says what the page will read (image.ts
-    // headfulFingerprint) rather than a drawn size.
+    // Headful: the screen is the virtual display's and the window is maximized on it, so the
+    // fingerprint says what the page will read (image.ts HEADFUL_SCREEN) rather than a drawn size.
     const draw = (fin: FingerprintInput): Fingerprint => {
       const drawn = fingerprintFor(input.profileId ?? id, fin);
-      return kind === 'headful' ? headfulFingerprint(drawn) : drawn;
+      return kind === 'headful' ? {
+        ...drawn,
+        screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
+        workArea: { top: 0, bottom: 0 },
+        window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
+      } : drawn;
     };
     const fp = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null : draw(fpIn);
     // No place named by the caller or known from the proxy: the exit's, once the check finds it.
