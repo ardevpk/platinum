@@ -360,7 +360,7 @@ func TestRestoreRewritesApplyTheHostFlags(t *testing.T) {
 // --net or --disk argv that would skip them.
 func TestEveryFreshBootArgvCarriesTheRateLimits(t *testing.T) {
 	body := funcBody(t, srcOf(t, "main.go"), "func startVMAt(")
-	read := strings.Index(body, "rateLimits := vmRateLimitsFromEnv()")
+	read := strings.Index(body, "rateLimits := vmRateLimitsFor(sandboxID)")
 	disks := strings.Index(body, "diskArgs = withDiskRateLimits(diskArgs, rateLimits)")
 	scratch := strings.Index(body, "scratchDiskSpec(sandboxID, blkQueues)")
 	kmod := strings.Index(body, "guestKmodDiskSpec()")
@@ -405,7 +405,7 @@ func TestEveryFreshBootArgvCarriesTheRateLimits(t *testing.T) {
 		}
 	}
 	// Hot-plugged volume disks get the same per-disk opts as a cold boot.
-	if !strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volAddDisk("), "vmRateLimitsFromEnv()") ||
+	if !strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volAddDisk("), "vmRateLimitsFor(sandboxID)") ||
 		!strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volDiskConfig("), "diskRateLimiterJSON()") {
 		t.Error("volAddDisk hot-plugs a volume without the disk rate limit")
 	}

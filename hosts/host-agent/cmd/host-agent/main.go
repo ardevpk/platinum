@@ -2915,6 +2915,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// Scratch disk (scratch_disk.go): made or kept before the boot,
 			// attached by startVMAt, mounted at /scratch once the guest answers.
 			Scratch *scratchSpec `json:"scratch,omitempty"`
+			// "runner": a runner VM, whose disks get PT_VM_RUNNER_DISK_MULT
+			// times the host's limits (vm_ratelimit.go). Absent: an ordinary
+			// sandbox, and what an older control plane sends.
+			IOClass string `json:"ioClass,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// A redelivered create (agent restart, or past inflightCmds' grace)
@@ -2936,6 +2940,7 @@ func handle(ctx context.Context, c hostCommand) {
 			volCarryTake = volCarryReports(p.SandboxID)
 		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
+		noteIOClass(p.SandboxID, p.IOClass)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
 		// phases hold off so the booting guest's virtio-blk reads aren't starved off
@@ -3215,6 +3220,7 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		noteLiveResizeOptOut(p.SandboxID, false)
+		noteIOClass(p.SandboxID, "")
 		// Refuse before *any* destructive side effect. stopVM tears down a live
 		// VM and can remove its jaildir, so checking only before the final
 		// RemoveAll still lets delete interrupt a concurrent backup/create.
@@ -6150,11 +6156,16 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	}
 	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
 	// above and the NIC below, never on the module disk or the vsock. All off
-	// leaves every spec exactly as built.
-	rateLimits := vmRateLimitsFromEnv()
+	// leaves every spec exactly as built. A runner VM's disks get a multiple
+	// of the host's (vmRateLimitsFor).
+	rateLimits := vmRateLimitsFor(sandboxID)
 	if rateLimits.enabled() {
-		log.Printf("[host-agent] %s boot with rate limits: net=%d Mb/s each way, disk=%d MB/s %d IOPS each (0 = unlimited)",
-			sandboxID, rateLimits.NetMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)
+		class := ""
+		if isRunnerVM(sandboxID) {
+			class = " (runner VM)"
+		}
+		log.Printf("[host-agent] %s boot with rate limits%s: net=%d Mb/s each way, disk=%d MB/s %d IOPS each (0 = unlimited)",
+			sandboxID, class, rateLimits.NetMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)
 	}
 	diskArgs = withDiskRateLimits(diskArgs, rateLimits)
 	if spec := guestKmodDiskSpec(); spec != "" {

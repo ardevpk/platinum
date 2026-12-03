@@ -228,3 +228,100 @@ func applyVMRateLimitsToSnapConfig(c map[string]any, l vmRateLimits) bool {
 	}
 	return touched
 }
+
+// Runner VMs (Platinum Runners: one CI job per VM, thrown away after it) get
+// a larger disk allowance than other sandboxes on the same host. A CI job's
+// disk work comes in bursts the per-sandbox cap was not sized for: a checkout
+// writes the whole tree, a dependency install and a Docker build unpack
+// hundreds of MB to GB of small files. Measured on the rig (EPYC 4245P,
+// 4 vCPU / 8 GB guest, root disk as startVMAt builds it, n=3, medians):
+// extracting a 645 MB source tree with node_modules, copying it and syncing
+// took 10.0 s at the fleet profile's 200 MB/s and 10,000 IOPS, 1.7 s at 4x
+// those and 1.2 s with no limit; 4k random writes at queue depth 32 went from
+// 9,975 to 38,446 IOPS. CPU-bound work (a 400-file bun test run) did not
+// move. With no limit at all one guest could stall the host's disk for the
+// others (a 4k random-write run right after a 2 GB sequential one fell to
+// 2,687 IOPS), so the default is a multiple, not off.
+//
+//	PT_VM_RUNNER_DISK_MULT  multiplies PT_VM_DISK_MBPS and PT_VM_DISK_IOPS for
+//	                        runner VMs. Unset: 4. 1: the same caps as every
+//	                        other sandbox. 0: no disk limit for runner VMs.
+//
+// The NIC cap is unchanged. Only the control plane says a sandbox is a runner
+// VM (the create payload's ioClass, set for sandboxes the runner controller
+// made), never the guest. With the host's disk limits off this changes
+// nothing: a multiple of no limit is no limit.
+const (
+	envVMRunnerDiskMult     = "PT_VM_RUNNER_DISK_MULT"
+	vmRunnerDiskMultDefault = 4
+	vmRunnerDiskMultMax     = 1000
+
+	// ioClassRunner is the create payload's ioClass for a runner VM.
+	ioClassRunner = "runner"
+)
+
+// vmIOClass holds each sandbox's ioClass from its sandbox.create until its
+// delete. Absent: an ordinary sandbox.
+var vmIOClass sync.Map
+
+// noteIOClass records (or, for "", forgets) a sandbox's ioClass. A class this
+// agent does not know is treated as none.
+func noteIOClass(sandboxID, class string) {
+	if class == ioClassRunner {
+		vmIOClass.Store(sandboxID, class)
+		return
+	}
+	vmIOClass.Delete(sandboxID)
+}
+
+func isRunnerVM(sandboxID string) bool {
+	v, ok := vmIOClass.Load(sandboxID)
+	return ok && v == ioClassRunner
+}
+
+// vmRunnerDiskMult reads PT_VM_RUNNER_DISK_MULT. A value that is not a whole
+// number in 0..vmRunnerDiskMultMax keeps the host's caps (1), logged once.
+func vmRunnerDiskMult() uint64 {
+	raw := strings.TrimSpace(os.Getenv(envVMRunnerDiskMult))
+	if raw == "" {
+		return vmRunnerDiskMultDefault
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || v > vmRunnerDiskMultMax {
+		if _, seen := vmRateEnvWarned.LoadOrStore(envVMRunnerDiskMult+"="+raw, true); !seen {
+			log.Printf("[host-agent] %s=%q is not a whole number in 0..%d: runner VMs keep the host's disk limits", envVMRunnerDiskMult, raw, vmRunnerDiskMultMax)
+		}
+		return 1
+	}
+	return v
+}
+
+// forRunner is l with the disk caps scaled by mult (0: lifted). The NIC cap
+// is kept.
+func (l vmRateLimits) forRunner(mult uint64) vmRateLimits {
+	if mult == 0 {
+		l.DiskMBps, l.DiskIOPS = 0, 0
+		return l
+	}
+	// Both factors are bounded (vmRateEnv, vmRunnerDiskMultMax), so the
+	// product cannot overflow; it is held to the same ceiling as the flags.
+	scale := func(v, ceiling uint64) uint64 {
+		if v*mult > ceiling {
+			return ceiling
+		}
+		return v * mult
+	}
+	l.DiskMBps = scale(l.DiskMBps, vmRateMaxDiskMBps)
+	l.DiskIOPS = scale(l.DiskIOPS, vmRateMaxDiskIOPS)
+	return l
+}
+
+// vmRateLimitsFor is the limits one sandbox's devices get on this host: the
+// host's flags, scaled for a runner VM.
+func vmRateLimitsFor(sandboxID string) vmRateLimits {
+	l := vmRateLimitsFromEnv()
+	if isRunnerVM(sandboxID) {
+		return l.forRunner(vmRunnerDiskMult())
+	}
+	return l
+}
