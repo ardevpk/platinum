@@ -460,6 +460,8 @@ type CreateInput = {
   web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** Created from a sealed profile: the browser is marked (sealed_at) and saves only into sealed profiles. */
+  sealed?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
@@ -498,7 +500,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    metadata: input.metadata ?? null,
+    metadata: input.metadata ?? null, sealedAt: input.sealed ? new Date() : null,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,

@@ -128,8 +128,8 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
-      const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
+      const { sealed, prepare } = profile_id ? await profileLoader(auth, profile_id) : { sealed: false, prepare: undefined };
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare, sealed }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

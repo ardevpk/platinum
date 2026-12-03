@@ -220,6 +220,43 @@ dbTest('a sealed profile still loads into a create and takes save-profile', asyn
   for (const b of [started, next]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
 }, 30_000);
 
+dbTest('a browser created from a sealed profile never saves into an exportable one: no copy of the state to download', async () => {
+  const sealed = (await newProfile('taint-sealed', { exportable: false })).id;
+  expect((await call(orgA, 'PUT', `/v1/browsers/profiles/${sealed}/state`, PW_STATE)).status).toBe(200);
+  const open = (await newProfile('taint-open')).id;
+  const b = await call(orgA, 'POST', '/v1/browsers', { name: 'tainted', profile_id: sealed });
+  expect(b.status).toBe(201);
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${b.body.id}`)[0].sealed_at).not.toBeNull();
+
+  // The repro: save the sealed profile's browser into an exportable profile, then download that.
+  guestState = PW_STATE;
+  guestCalls.length = 0;
+  for (const as of [{}, { role: 'admin' }, { scopes: ['browsers:write'] }] as As[]) {
+    const r = await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: open }, as);
+    expect([r.status, r.body.code]).toEqual([409, 'profile_sealed']);
+  }
+  // Refused before the browser was touched; the exportable profile holds nothing.
+  expect(guestCalls.filter((g) => g.op === 'capture')).toEqual([]);
+  const down = await call(orgA, 'GET', `/v1/browsers/profiles/${open}/state`);
+  expect(down.body).toEqual({ cookies: [], origins: [] });
+  expect(JSON.stringify(down.body)).not.toContain('secret-');
+  await flushAudit();
+  const refusals = await pg`SELECT status, metadata FROM audit_events WHERE action = 'browser.save_profile' AND resource_id = ${open}`;
+  expect(refusals.length).toBe(3);
+  for (const r of refusals) expect(r).toMatchObject({ status: 'error', metadata: { browser_id: b.body.id, code: 'profile_sealed' } });
+
+  // Back into a sealed profile it still saves, and an untainted browser still saves into an exportable one.
+  expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: sealed })).status).toBe(200);
+  const plain = await call(orgA, 'POST', '/v1/browsers', { name: 'untainted', profile_id: open });
+  expect((await pg`SELECT sealed_at FROM browsers WHERE id = ${plain.body.id}`)[0].sealed_at).toBeNull();
+  const ok = await call(orgA, 'POST', `/v1/browsers/${plain.body.id}/save-profile`, { profile_id: open });
+  expect([ok.status, ok.body.cookie_count]).toEqual([200, 2]);
+  // Deleting the sealed profile does not unmark the browser: the mark is on the browser, not looked up.
+  expect((await call(orgA, 'DELETE', `/v1/browsers/profiles/${sealed}`)).status).toBe(200);
+  expect((await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: open })).body.code).toBe('profile_sealed');
+  for (const x of [b, plain]) await call(orgA, 'DELETE', `/v1/browsers/${x.body.id}`);
+}, 30_000);
+
 dbTest('a sealed profile can never be unsealed, by the API or by a direct UPDATE; its owner can still delete it', async () => {
   const pid = (await newProfile('seal-later')).id;
   // true on an exportable profile changes nothing.
