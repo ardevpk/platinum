@@ -1185,7 +1185,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
-| `browser_console_events_failed` | 502 | Console events could not be turned on in the new browser. Nothing is left behind. |
+| `browser_console_events_failed` | 500 | Console events could not be turned on in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
 | `browser_template_unavailable` | 503 | The [browser image](#browser-images) is still being built, which takes a few minutes, or its build failed and is being retried. Retry after `Retry-After` seconds. |

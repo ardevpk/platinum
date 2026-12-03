@@ -200,7 +200,8 @@ dbTest('console_events: a marker that cannot be written fails the create and del
   reset();
   markFails = true;
   const r = await call('POST', '/v1/browsers', { console_events: true });
-  expect(r.status).toBe(502);
+  // 500, not 502: Cloudflare in front of the API replaces a 502's body with its own page.
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('browser_console_events_failed');
   const [sbx] = await pg`SELECT state FROM sandboxes WHERE org_id = ${org} ORDER BY created_at DESC LIMIT 1`;
   expect(sbx.state).toBe('deleted');

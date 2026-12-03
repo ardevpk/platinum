@@ -668,7 +668,7 @@ async function markConsoleEvents(auth: AuthCtx, id: string, sandboxId: string): 
   if (ok) return;
   const why = 'console events could not be turned on in the browser';
   await failAndClean(auth, id, why);
-  throw new BrowserError(502, 'browser_console_events_failed', why);
+  throw new BrowserError(500, 'browser_console_events_failed', why);
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */
