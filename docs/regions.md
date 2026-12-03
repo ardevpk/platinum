@@ -75,7 +75,7 @@ Use the same dashboard, API entry point, and credentials for both regions. Selec
 
 Organizations enabled for multiple regions receive a combined sandbox list. The dashboard names regions that fail to respond. EU-only lists stay local.
 
-SDK sandbox handles use the returned `api_url` automatically. Raw WebSocket clients must connect to that origin. Templates must be available in the selected region.
+SDK sandbox handles use the returned `api_url` automatically. Raw WebSocket clients must connect to that origin. Templates must be available in the selected region. Platinum's own browser images are copied into every region by themselves, so a [browser](browsers.md) can start in any region.
 
 For build-context uploads, pass the same `region` to `/v1/templates/from-build/presign` and `/v1/templates/from-build`.
 
