@@ -1315,7 +1315,8 @@ class _Browsers:
                cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
                web_bot_auth: Union[bool, dict[str, str], None] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+               metadata: Optional[Dict[str, str]] = None,
+               console_events: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -1332,6 +1333,10 @@ class _Browsers:
         create with ``proxy_auth_failed``.
         ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
         (httpOnly included), request bodies or the browser's files. Default ``"full"``.
+        ``console_events=True``: CDP clients (Playwright, Puppeteer) get the page's console calls and
+        uncaught errors, and pages can tell a client is attached. Off by default: pages cannot tell,
+        ``page.on("pageerror")`` never fires and ``page.on("console")`` hears only Chrome's own log
+        entries. Fixed at create.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
         ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421) under the
@@ -1343,7 +1348,8 @@ class _Browsers:
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
+                           "console_events": console_events}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

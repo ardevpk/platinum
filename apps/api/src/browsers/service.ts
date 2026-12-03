@@ -28,7 +28,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -343,6 +343,9 @@ type CreateInput = {
   proxy?: ProxyRequest;
   /** "restricted": every CDP client goes through the guest's filter (guest/cdp-filter.cjs). */
   cdp_access?: CdpAccess;
+  /** CDP clients' Runtime domain reaches Chromium: they get the page's console calls and uncaught
+   *  errors, and pages can tell a client is attached (guest/cdp-proxy.cjs part 4). Off by default. */
+  console_events?: boolean;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
   /** With web_bot_auth: sign under this org key (signingKeys.ts keyForCreate) instead of the platform's. */
@@ -453,7 +456,9 @@ async function initialize(
       : undefined;
     const restricted = input.cdp_access === 'restricted';
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
-    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}) };
+    // console_events in the env as well, so every start and resume of the box keeps it.
+    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
+      ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}) };
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,
@@ -538,7 +543,7 @@ async function initialize(
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */

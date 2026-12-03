@@ -14,7 +14,8 @@
 //   - Overrides the CDP proxy sets on each target before it runs: the client hints that match the
 //     UA (brands, platform, versions), and the init script (stealthPatch.ts) for what no switch
 //     reaches: hardware, WebGL strings.
-//   - The CDP proxy hiding the client's own CDP use (Runtime.enable) from the page.
+//   - The CDP proxy answering a client's Runtime.enable itself, so no page can time the client's
+//     console use (guest/cdp-proxy.cjs part 4), unless the browser was created with console_events.
 
 import { createHash } from 'node:crypto';
 

@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, RESTRICTED_POLICY_FILE, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, RESTRICTED_POLICY_FILE, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -164,6 +164,26 @@ dbTest('full access, the default: nothing is written, no env, and the answer say
     expect(steps.some((s) => ['write', 'move', 'proof', 'expose'].includes(s.op))).toBe(false);
   }
   expect((await call('POST', '/v1/browsers', { cdp_access: 'open' })).status).toBe(400);
+});
+
+// console_events (guest/cdp-proxy.cjs part 4): in the sandbox env, which every start and resume
+// of the box keeps, and in the create's answer. Off by default; with restricted CDP, both.
+dbTest('console_events: off by default; true is in the sandbox env and the answer, beside restricted CDP too', async () => {
+  for (const [body, env, said] of [[{}, undefined, false], [{ console_events: false }, undefined, false], [{ console_events: true }, '1', true]] as const) {
+    reset();
+    const r = await call('POST', '/v1/browsers', body);
+    expect(r.status).toBe(201);
+    expect(r.body.console_events).toBe(said);
+    expect(creates[0].envVars[CONSOLE_EVENTS_ENV]).toBe(env);
+  }
+  reset();
+  via = 'restore';
+  const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted', console_events: true });
+  expect(r.status).toBe(201);
+  expect([r.body.cdp_access, r.body.console_events]).toEqual(['restricted', true]);
+  expect(creates[0].envVars).toMatchObject({ [CDP_ACCESS_ENV]: 'restricted', [CONSOLE_EVENTS_ENV]: '1' });
+  expect(steps.map((s) => s.op)).toContain('write');
+  expect((await call('POST', '/v1/browsers', { console_events: 'yes' })).status).toBe(400);
 });
 
 dbTest('restricted: a proof that gets the cookies, or a write that fails, fails the create and deletes its sandbox', async () => {

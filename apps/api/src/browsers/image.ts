@@ -60,6 +60,11 @@ export const LAUNCH_DIR = '/var/lib/pt-browser-launch';
  *  filter is in place. Nothing writes either after the create, so the mode never weakens. */
 export const CDP_FILTER_FILE = `${LAUNCH_DIR}/cdp-filter.cjs`;
 export const CDP_ACCESS_ENV = 'PT_BROWSER_CDP_ACCESS';
+/** In the env of a browser created with console_events (service.ts): its CDP proxy lets the
+ *  clients' Runtime domain reach Chromium, so they get the page's console calls and errors, and
+ *  pages can tell a client is attached (guest/cdp-proxy.cjs part 4). A PT_BROWSER_ name, so a
+ *  guest restored from the template's image exports it before the proxy starts (CAPTURE_HOLD). */
+export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
 /** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
 export const PROXY_FORWARDER_PORT = 18120;
 export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;
