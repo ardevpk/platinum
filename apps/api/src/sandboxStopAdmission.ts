@@ -4,6 +4,7 @@ import { policyFor, stopVisibilityTimeoutSql } from './hostCommandPolicy';
 import { ulid } from 'ulid';
 import { wakeHost } from './commandWake';
 import { forgetPreviewRoute } from './previewRouteCache';
+import { cdpExposedSql, cdpRevokeSql } from './browsers/cdpGrant';
 
 type StopState = 'running' | 'starting';
 
@@ -49,32 +50,51 @@ export async function claimAndEnqueueSandboxStop(
   if (args.extraWhere) conditions.push(args.extraWhere);
   const policy = policyFor('sandbox.stop');
   const commandId = `cmd_${ulid()}`;
+  // A browser's sandbox also has its CDP exposure moved to the next generation
+  // in the same claim (browsers/cdpGrant.ts): every CDP URL issued before the
+  // stop dies with it, and `cdp_revoked` says so. Any other sandbox's metadata
+  // is written back as it was.
   const rows = await database.execute(sql`
     WITH claimed AS (
       UPDATE ${sandboxes}
-         SET state = 'stopping'
+         SET state = 'stopping', ${cdpRevokeSql()}
        WHERE ${and(...conditions)!}
-      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb
+      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb, ${cdpExposedSql()} AS cdp_revoked
+    ), command AS (
+      INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+      SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
+             jsonb_build_object('sandboxId', c.id)
+               || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
+               || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
+               || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`},
+             'pending',
+             ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
+             ${policy.maxAttempts}
+        FROM claimed c
+      RETURNING id
     )
-    INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
-    SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
-           jsonb_build_object('sandboxId', c.id)
-             || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
-             || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
-             || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`},
-           'pending',
-           ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
-           ${policy.maxAttempts}
-      FROM claimed c
-    RETURNING id
-  `) as Array<{ id: string }>;
+    SELECT command.id AS id, claimed.cdp_revoked AS cdp_revoked FROM command, claimed
+  `) as Array<{ id: string; cdp_revoked?: boolean }>;
   const inserted = rows[0]?.id ?? null;
   if (inserted) {
     // The row says `stopping` from here on, so this process stops signing
     // `running` route hints for it at once, not up to a second later
     // (previewRouteCache.ts). Every stop path claims here.
     forgetPreviewRoute(args.sandboxId);
+    if (rows[0]?.cdp_revoked === true) closeRevokedCdpSockets(args.sandboxId);
     wakeHost(args.hostId);
   }
   return inserted;
+}
+
+/**
+ * A browser's earlier CDP URLs died with its stop claim: this process's open
+ * preview sockets on them are judged again and closed 1008 (sandboxProxy.ts
+ * forgetRoute), as after a rotate. Loaded on first use: the stop claim is
+ * imported by the reconciler and its tests, which have no preview proxy.
+ */
+function closeRevokedCdpSockets(sandboxId: string): void {
+  import('./sandboxProxy')
+    .then((m) => m.forgetRoute(sandboxId))
+    .catch((e: any) => console.warn(`[stop] ${sandboxId}: open CDP sockets not closed: ${e?.message ?? e}`));
 }

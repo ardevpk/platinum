@@ -234,11 +234,11 @@ A browser whose sandbox is deleted through the sandbox API shows as `deleted`. A
 
 ### When a browser runs out of memory
 
-A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
+A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs may be lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
 
 ## Pause and resume
 
-Pause a browser you are not using. Pausing closes every open CDP connection. `resume` returns once the browser is ready, with a fresh `cdp_url`.
+Pause a browser you are not using. Pausing closes every open CDP connection at once, and every CDP URL issued before the pause stops working. `resume` returns once the browser is ready, with a fresh `cdp_url`. An idle pause, a pause at `max_duration_minutes` and a delete close connections the same way.
 
 ```ts
 await client.browsers.pause(browser.id);
@@ -259,13 +259,13 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/pause" -H "Authorization: Bear
 curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-You can also skip `resume`. Connecting with a valid CDP URL wakes a paused browser.
+You can also skip `resume`. Connecting with a CDP URL minted after the pause wakes a paused browser. [`cdp-url`](#get-a-fresh-cdp-url) mints one while the browser is paused.
 
 ### Set an idle timeout
 
 By default a browser never pauses by itself. Set `idle_timeout_minutes` to pause it after that many idle minutes.
 
-The idle timer counts new connections, HTTP requests, and every message your client sends on an open CDP connection. Events the browser sends to your client do not count. A script that only listens, sending nothing for the whole timeout, still gets paused. Reconnect with a CDP URL to wake the browser.
+The idle timer counts new connections, HTTP requests, and every message your client sends on an open CDP connection. Events the browser sends to your client do not count. A script that only listens, sending nothing for the whole timeout, still gets paused. To wake the browser, mint a new CDP URL and connect with it.
 
 ### What a pause keeps
 

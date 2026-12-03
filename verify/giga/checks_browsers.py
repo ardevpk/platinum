@@ -2,7 +2,8 @@
 
 One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
 URL, be refused without the token, time a heavy page's load and a screenshot from inside the
-guest, pause, fail to wake it without the token, resume, rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
+guest, pause (closing a CDP connection held open, and killing the URL it was opened with), fail to wake
+it without the token or with that URL, resume, rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
 asserts the off contract instead: the routes answer 404 exactly like a route that does not exist.
 
 A second creates a browser, kills its Chromium inside it and waits for it to come back
@@ -241,13 +242,29 @@ def _lifecycle(ctx):
         ctx.metric("cdp_checked", edge)
         _page_speed(ctx, sid)
 
-        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
-        _want(code, b, "paused", "pause")
+        # A pause closes every open CDP connection at once, and kills every URL issued before it
+        # (docs/browsers.md, Pause and resume). It used to leave the socket open, every command
+        # timing out, for 65-120 s.
+        held = _Cdp(url) if edge else None
+        try:
+            if held and held.call("Browser.getVersion") is None:
+                raise Fail("a CDP connection opened for the pause did not answer before it")
+            code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+            _want(code, b, "paused", "pause")
+            if held:
+                held.call("Browser.getVersion", timeout=10)
+                if not held.closed:
+                    raise Fail("a CDP connection open before the pause is still open after it")
+        finally:
+            if held:
+                held.close()
         if edge:
             with contextlib.suppress(Fail):
                 _refused(_without_token(url))
+            if not _refused(url):
+                raise Fail("the CDP URL from before the pause still reaches the browser")
             code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
-            _want(code, b, "paused", "an unauthenticated request woke the browser: get")
+            _want(code, b, "paused", "a refused CDP request woke the browser: get")
 
         t0 = clock()
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=240)

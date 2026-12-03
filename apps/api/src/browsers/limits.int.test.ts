@@ -1,6 +1,6 @@
 // Browser cost guardrails against real Postgres: usage and its estimated cost on
 // GET /v1/browsers/:id, max_duration_minutes and expires_at, the expiry sweep, the org default
-// idle timeout, and the running count and limit. The sandbox layer is faked at its one entry
+// idle timeout, the running count and limit, and the CDP URLs a pause kills. The sandbox layer is faked at its one entry
 // point (internalRequest) and the in-guest CDP probe at execInvm, as api/browsers.int.test.ts
 // does; the browsers and sandboxes rows, billing_events, sandbox_egress_hourly, the stop claim
 // and the host command it enqueues are real.
@@ -36,6 +36,8 @@ let duringDelete: (() => Promise<void>) | null = null;
 let refuseDeleteOnce: string | null = null;
 // How long the faked create takes before it answers.
 let createDelayMs = 0;
+// How long Chromium takes to answer its first CDP probe (a resume that is slow to be ready).
+let probeDelayMs = 0;
 
 // The sandbox layer: a create lands a running row of the browser's size on our host, with the
 // caller's metadata and the private port-3000 exposure the real create writes; delete tombstones it.
@@ -64,6 +66,16 @@ mock.module('../compat/core/dispatch', () => ({
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
     }
+    if (method === 'POST' && path.endsWith('/pause')) {
+      // The real route's stop claim (api/sandboxes.ts POST /:id/pause), then the host's stop landing.
+      const sid = path.slice(1, -'/pause'.length);
+      const [row] = await pg`SELECT host_id FROM sandboxes WHERE id = ${sid}`;
+      if (!await claimAndEnqueueSandboxStop(db, { sandboxId: sid, hostId: row.host_id })) {
+        return { status: 409, body: { error: 'sandbox is not running', code: 'sandbox_not_running' } };
+      }
+      await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${sid}`;
+      return { status: 200, body: { id: sid, state: 'stopped' } };
+    }
     if (method === 'POST' && path.endsWith('/resume')) {
       // The real route's claim carries the clock restart (api/sandboxes.ts, lifetimeKey.ts clockRestartSql).
       await claimStart(path.slice(1, -'/resume'.length));
@@ -82,8 +94,11 @@ mock.module('../billing', () => ({
 }));
 mock.module('../invmAgent', () => ({
   ...real.invm,
-  // Every exec is the CDP probe, and Chromium answers.
-  execInvm: async () => ({ ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }),
+  // Every exec is the CDP probe, and Chromium answers (after probeDelayMs).
+  execInvm: async () => {
+    if (probeDelayMs) await Bun.sleep(probeDelayMs);
+    return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
+  },
 }));
 
 const { browsersRoute } = await import('../api/browsers');
@@ -96,6 +111,9 @@ const { flushAudit } = await import('../audit');
 const { db } = await import('../db/client');
 const { sql } = await import('drizzle-orm');
 const { clockRestartSql, notDeletingSql, browserDeleting } = await import('./lifetimeKey');
+const { claimAndEnqueueSandboxStop } = await import('../sandboxStopAdmission');
+const { previewTokenSecret } = await import('../hmac');
+const { verifyPreviewToken } = await import('../../../edge/src/previewToken');
 /** What the /start and /resume claims do to the row (api/sandboxes.ts), minus the state move. */
 async function claimStart(sandboxId: string) {
   await db.execute(sql`UPDATE sandboxes SET lifecycle_claimed_at = NOW(), ${clockRestartSql()} WHERE id = ${sandboxId}`);
@@ -123,11 +141,20 @@ const call = async (orgId: string, method: string, path: string, body?: unknown,
 };
 const sandboxOf = async (browserId: string) =>
   (await pg`SELECT s.* FROM sandboxes s JOIN browsers b ON b.sandbox_id = s.id WHERE b.id = ${browserId}`)[0];
+/** Whether a CDP URL still opens a connection, judged as the preview proxy judges one
+ *  (sandboxProxy.ts privatePortVerdict): port 3000 privately exposed, and the URL's token signed
+ *  for it at the exposure's current generation. */
+async function cdpUrlWorks(browserId: string, url: string): Promise<boolean> {
+  const sbx = await sandboxOf(browserId);
+  const e = sbx.metadata?.exposures?.['3000'];
+  if (!(sbx.exposed_ports ?? []).includes(3000) || e?.public !== false) return false;
+  return verifyPreviewToken(new URL(url).searchParams.get('t') ?? '', previewTokenSecret()!, sbx.id, 3000, e.generation);
+}
 
 const orgs: string[] = [];
 beforeAll(async () => {
   if (!DB_READY) return;
-  for (let i = 0; i < 7; i++) orgs.push(await makeOrg(pg));
+  for (let i = 0; i < 8; i++) orgs.push(await makeOrg(pg));
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL, state = 'ready' WHERE id = ${templateId}`;
   hostId = await makeHost(pg);
@@ -575,6 +602,65 @@ dbTest('the clock starts when the browser is ready, not when its create was call
     expect(r.body.expires_at).toBe(new Date(started + 30 * 60_000).toISOString());
   } finally { createDelayMs = 0; }
 }, 30_000);
+
+dbTest('a resume starts the clock again when the browser is ready, not when the resume was called', async () => {
+  const org = orgs[7];
+  const r = await call(org, 'POST', '/v1/browsers', { name: 'slow-resume', max_duration_minutes: 1 });
+  expect(r.status).toBe(201);
+  expect((await call(org, 'POST', `/v1/browsers/${r.body.id}/pause`)).body.status).toBe('paused');
+  // Chromium answers 1.5 s after the box runs again: that wait is not time the caller can use.
+  probeDelayMs = 1500;
+  const t0 = Date.now();
+  try {
+    const resumed = await call(org, 'POST', `/v1/browsers/${r.body.id}/resume`);
+    expect(resumed.status).toBe(200);
+    const started = (await sandboxOf(r.body.id)).metadata.browser_lifetime.started_ms as number;
+    console.log(`[metric] clock start after a resume that took 1.5 s to be ready: ${started - t0} ms after the resume call`);
+    expect(started).toBeGreaterThanOrEqual(t0 + 1400);
+    expect(resumed.body.expires_at).toBe(new Date(started + 60_000).toISOString());
+  } finally { probeDelayMs = 0; }
+}, 30_000);
+
+dbTest('a pause, from the API or at max_duration, kills every CDP URL issued before it; one minted while paused, and the resume\'s, work', async () => {
+  const org = orgs[7];
+  const r = await call(org, 'POST', '/v1/browsers', { name: 'cut-off', max_duration_minutes: 30 });
+  expect(r.status).toBe(201);
+  const id = r.body.id as string;
+  const created = r.body.cdp_url as string;
+  const rotatedTo = async () => (await sandboxOf(id)).metadata;
+  expect(await cdpUrlWorks(id, created)).toBe(true);
+  expect((await rotatedTo()).exposures['3000'].generation).toBe(0);
+  // Another URL minted while it runs dies with the same pause.
+  const minted = (await call(org, 'POST', `/v1/browsers/${id}/cdp-url`, { ttl_seconds: 600 })).body.cdp_url as string;
+  expect(await cdpUrlWorks(id, minted)).toBe(true);
+
+  // An API pause: the stop claim moves the CDP exposure on, exactly as a rotate would.
+  const paused = await call(org, 'POST', `/v1/browsers/${id}/pause`);
+  expect(paused.body.status).toBe('paused');
+  expect(await rotatedTo()).toMatchObject({ exposures: { 3000: { public: false, has_token: true, generation: 1 } }, revoked_generations: { 3000: 1 } });
+  expect(await cdpUrlWorks(id, created)).toBe(false);
+  expect(await cdpUrlWorks(id, minted)).toBe(false);
+  // A URL minted while paused works (connecting with it wakes the browser), and the resume's does.
+  const whilePaused = await call(org, 'POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect(whilePaused.status).toBe(200);
+  expect(await cdpUrlWorks(id, whilePaused.body.cdp_url)).toBe(true);
+  const resumed = await call(org, 'POST', `/v1/browsers/${id}/resume`);
+  expect(resumed.status).toBe(200);
+  expect(await cdpUrlWorks(id, resumed.body.cdp_url)).toBe(true);
+  expect(await cdpUrlWorks(id, created)).toBe(false);
+
+  // The expiry sweep's pause does the same.
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(${Date.now() - 31 * 60_000}::bigint))
+            WHERE id = ${(await sandboxOf(id)).id}`;
+  expect((await reapExpiredBrowsers()).paused).toContain(id);
+  expect(await rotatedTo()).toMatchObject({ exposures: { 3000: { generation: 2 } }, revoked_generations: { 3000: 2 } });
+  expect(await cdpUrlWorks(id, resumed.body.cdp_url)).toBe(false);
+  expect(await cdpUrlWorks(id, whilePaused.body.cdp_url)).toBe(false);
+  // Still exposed: a URL minted now works.
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${(await sandboxOf(id)).id}`;
+  const afterExpiry = await call(org, 'POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect(await cdpUrlWorks(id, afterExpiry.body.cdp_url)).toBe(true);
+}, 60_000);
 
 dbTest('a browser someone else deleted during the pass is neither counted nor audited as expired', async () => {
   const org = orgs[6];

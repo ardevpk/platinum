@@ -56,7 +56,7 @@ const passthrough = (res: { status: number; body: any }) =>
 
 /** Why a browser is `unresponsive`: its sandbox runs, Chromium does not answer. */
 const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browser restarts by itself '
-  + 'within a minute, without the tabs that were open; retry shortly.';
+  + 'within a minute, and the tabs that were open may be lost; retry shortly.';
 /** How long a caller waits before asking again after NOT_ANSWERING. */
 const NOT_ANSWERING_RETRY_S = 5;
 
@@ -648,6 +648,7 @@ const touch = (id: string) => db.update(browsers).set({ updatedAt: new Date() })
 export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
+  // The stop claim kills every CDP URL issued so far and closes the sockets they opened (cdpGrant.ts).
   const res = await sbxCall(auth, 'POST', `/${row.sandboxId}/pause`, {}, { wait_for_state: 'stopped', wait_timeout_ms: 60_000 });
   if (res.status === 409 && res.body?.code === 'sandbox_not_running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
   if (res.status >= 400) throw passthrough(res);
@@ -671,6 +672,11 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   } catch (e) {
     throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
   }
+  // A maximum run time counts from here, as on a create, not from the resume call: the start
+  // claim restarted it (lifetimeKey.ts clockRestartSql), but the wait for Chromium is no time to use.
+  if (sbx?.lifetime) await restartClock(sid);
+  // The URL is minted at the CDP exposure's current generation: the pause moved it on, and
+  // killed every URL from before (cdpGrant.ts).
   return withCdp(await loadView(auth, id), await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
 

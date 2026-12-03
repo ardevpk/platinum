@@ -406,6 +406,8 @@ dbTest('a browser whose Chromium stops answering reads unresponsive and refuses 
     const down = await call(orgA, 'GET', `/v1/browsers/${id}`);
     expect(down.body.status).toBe('unresponsive');
     expect(down.body.last_error).toContain('Chromium is not answering');
+    // A CDP proxy restart, or memory pressure that passes, keeps the tabs: they may be lost, not are.
+    expect(down.body.last_error).toContain('the tabs that were open may be lost');
 
     const mint = await call(orgA, 'POST', `/v1/browsers/${id}/cdp-url`, {});
     expect(mint.status).toBe(503);
