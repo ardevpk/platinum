@@ -56,6 +56,11 @@ import {
 } from './liveScope';
 
 const POLL_MS = 1000;
+/** After a tab was last seen on a page a link does not show, how long its frames and stills stay
+ *  held: they arrive after discovery reports the move back, and may still be of the hidden page. */
+let holdMs = 300;
+/** Commands whose answer is a picture or a copy of the page. */
+const IMAGE_METHODS = new Set(['Page.captureScreenshot', 'Page.printToPDF', 'Page.captureSnapshot', 'DOMSnapshot.captureSnapshot']);
 /** How long a live link waits for its own target discovery before it closes. */
 let discoveryStartMs = 10_000;
 /** A poll older than this is not trusted for a new connection: it reads again first. */
@@ -77,6 +82,10 @@ type LiveState = {
   /** The id of the relay's own Target.setDiscoverTargets, and its deadline. */
   discoverId?: number;
   discoverTimer?: ReturnType<typeof setTimeout>;
+  /** Image commands sent on (Page.captureScreenshot and the like): client id -> CDP session. */
+  stills: Map<number, string>;
+  /** Targets last seen on a page this link does not show, and until when their pictures are held. */
+  heldUntil: Map<string, number>;
 };
 /** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
  *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
@@ -236,7 +245,10 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
   if (link) {
     const sessions = new Map();
-    const live: LiveState = { link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false };
+    const live: LiveState = {
+      link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false,
+      stills: new Map(), heldUntil: new Map(),
+    };
     const own: Own = { next: -1, pending: new Set(), remap: new Map() };
     d.cdp = { live, own };
     d.wrapClient = (ws) => {
@@ -357,13 +369,23 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
         return 1;
       }
       // A frame of a page the link does not watch (a tab that moved to Chromium's own page, the DevTools
-      // port, or, for a drive link, a loopback or private address) is dropped and acked by the relay, so
-      // the stream goes on once the tab is back on a page the link watches.
+      // port, or, for a drive link, a loopback or private address), or one that comes within holdMs of
+      // its tab last being there, is dropped and acked by the relay, so the stream goes on once the tab
+      // is back on a page the link watches.
       const frame = screencastFrame(o);
-      const policy = POLICIES[live.link.m as LiveMode];
-      if (frame?.sessionId !== undefined && policy && !sessionShows(policy, live.sessions, live.st, frame.sessionId)) {
+      if (frame?.sessionId !== undefined && !liveShows(live, frame.sessionId)) {
         sendOwn(ws, own, 'Page.screencastFrameAck', { sessionId: frame.frame }, frame.sessionId);
         return 1;
+      }
+      // The answer to a still (Page.captureScreenshot): judged where its tab is now, not when it was
+      // asked, since the tab may have moved in between. One the link may not show is an error.
+      if (o !== undefined && o.method === undefined && Number.isSafeInteger(o.id) && live.stills.has(o.id)) {
+        const sid = live.stills.get(o.id)!;
+        live.stills.delete(o.id);
+        if (!liveShows(live, sid)) {
+          return ws.send(JSON.stringify({ id: o.id, ...(typeof o.sessionId === 'string' ? { sessionId: o.sessionId } : {}),
+            error: { code: -32000, message: 'the tab is on a page this live link does not show' } }));
+        }
       }
       // A drive link may step to a history entry it was shown: the answer that showed it is read here,
       // as the restricted filter's relay reads it (cdp-filter.cjs historyAnswer).
@@ -394,11 +416,31 @@ function discoveryEvent(live: LiveState, e: any): boolean | undefined {
   if ((e.method === 'Target.targetCreated' || e.method === 'Target.targetInfoChanged') && t && typeof t.targetId === 'string') {
     live.infos.set(t.targetId, t);
     live.st.targets.set(t.targetId, { type: t.type, url: t.url });
+    // Seen on a page this link does not show: its pictures are held until holdMs after the last sighting.
+    const isWeb = POLICIES[live.link.m as LiveMode]?.webTarget ?? filter.webTarget;
+    if (!isWeb({ type: t.type, url: t.url })) live.heldUntil.set(t.targetId, Date.now() + holdMs);
   } else if (e.method === 'Target.targetDestroyed' && typeof e.params?.targetId === 'string') {
     live.infos.delete(e.params.targetId);
     live.st.targets.delete(e.params.targetId);
   }
   return live.clientDiscovers;
+}
+
+/** Whether a link may see a picture of a session's page now: its policy watches the page (as
+ *  liveScope.ts sessionShows judges it), and the tab was not on a hidden page within holdMs. */
+function liveShows(live: LiveState, sessionId: string): boolean {
+  const policy = POLICIES[live.link.m as LiveMode];
+  if (!policy || !sessionShows(policy, live.sessions, live.st, sessionId)) {
+    const tid = live.sessions.get(sessionId)?.targetId;
+    if (tid !== undefined) live.heldUntil.set(tid, Date.now() + holdMs);
+    return false;
+  }
+  const tid = live.sessions.get(sessionId)?.targetId;
+  const until = tid !== undefined ? live.heldUntil.get(tid) : undefined;
+  if (until === undefined) return true;
+  if (Date.now() < until) return false;
+  live.heldUntil.delete(tid!);
+  return true;
 }
 
 /** The client's own Target.setDiscoverTargets (browser level, parsed), answered here: the relay's
@@ -443,6 +485,10 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
       return true;
     }
     const v = filter.command(t, tag.live.sessions, tag.live.st, policy);
+    if (v.forward !== undefined && IMAGE_METHODS.has(m?.method) && typeof m?.sessionId === 'string' && Number.isSafeInteger(m.id)) {
+      if (tag.live.stills.size >= 4096) tag.live.stills.delete(tag.live.stills.keys().next().value!);
+      tag.live.stills.set(m.id, m.sessionId);
+    }
     if (v.forward !== undefined) forwardSandboxProxyMessage(ws, v.forward);
     else try { ws.send(v.reply!); } catch { /* closed */ }
     return true;
@@ -494,7 +540,8 @@ export const _test = {
   gates, sockets, pollOnce, started, ended, revoked,
   markFresh() { lastPoll = Date.now(); },
   setDiscoveryStartMs(ms: number) { discoveryStartMs = ms; },
+  setHoldMs(ms: number) { holdMs = ms; },
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */
   setPolling(on: boolean) { pollingOn = on; },
-  reset() { gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; discoveryStartMs = 10_000; if (timer) { clearInterval(timer); timer = null; } },
+  reset() { gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; discoveryStartMs = 10_000; holdMs = 300; if (timer) { clearInterval(timer); timer = null; } },
 };

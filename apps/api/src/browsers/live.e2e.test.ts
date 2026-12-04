@@ -8,6 +8,7 @@
 
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedPolicy } from './image';
@@ -67,9 +68,21 @@ const CODE = `<title>code</title><input id=pw autofocus><script>onload=()=>pw.fo
 /** A form posted from a page whose own URL carries a code, to a redirect that carries another. */
 const OTP = `<title>otp</title><form method=post action=/redirect><input id=x name=x autofocus></form><script>onload=()=>x.focus()</script>`;
 const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE, '/otp': OTP };
+/** Pages a drive link watches flip between: their colour (a 1x1 still) and scroll offset (a frame's
+ *  metadata) say which page a picture is of. A is on R_HOST, a public-looking name that resolves to
+ *  127.0.0.1 (the by-name check shows it); B and the DevTools JSON are on 127.0.0.1 (hidden). */
+const pickPage = (u: URL) => {
+  const n = Number(u.searchParams.get('n') ?? 0), p = u.port;
+  const body = (bg: string, y: number, then: string) => `<style>html{background:${bg}}body{height:9000px;margin:0}</style><body><script>scrollTo(0,${y});${then}</script></body>`;
+  if (u.pathname === '/flipA') return `<title>A</title>${body('#00aa00', 777, n < 12 ? `setTimeout(()=>location.href='http://127.0.0.1:${p}/flipB?n=${n}',60)` : '')}`;
+  if (u.pathname === '/flipB') return `<title>B</title>${body('#ff0000', 1234, `setTimeout(()=>location.href='http://${R_HOST}:${p}/flipA?n=${n + 1}',60)`)}`;
+  if (u.pathname === '/toDevtools') return `<title>D</title>${body('#00aa00', 777, `setTimeout(()=>location.href='http://127.0.0.1:${u.searchParams.get('port')}/json/version',500)`)}`;
+  return null;
+};
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: (req) => new URL(req.url).pathname === '/redirect' ? new Response(null, { status: 302, headers: { location: '/landing?code=OAUTH-CODE-77' } })
+  fetch: (req) => pickPage(new URL(req.url)) ? new Response(pickPage(new URL(req.url)), { headers: { 'content-type': 'text/html' } })
+    : new URL(req.url).pathname === '/redirect' ? new Response(null, { status: 302, headers: { location: '/landing?code=OAUTH-CODE-77' } })
     : PAGES[new URL(req.url).pathname] ? new Response(PAGES[new URL(req.url).pathname], { headers: { 'content-type': 'text/html' } }) : new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
 <button onclick="document.title='clicked'">go</button><script>let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`, {
     headers: { 'content-type': 'text/html', 'set-cookie': `sid=${SESSION}; HttpOnly; Path=/` },
@@ -134,10 +147,10 @@ beforeAll(async () => {
   // The handoffs here are set by the tests, not read from a database.
   _test.setPolling(false);
   if (!chrome) return;
-  guests.full.port = await startGuest({}, [], '');
+  const mapped = [`--host-resolver-rules=MAP ${R_HOST} 127.0.0.1`];
+  guests.full.port = await startGuest({}, mapped, '');
   chromiumPort = guests.full.port + 1;
   const restricted = { PT_BROWSER_CDP_ACCESS: 'restricted' };
-  const mapped = [`--host-resolver-rules=MAP ${R_HOST} 127.0.0.1`];
   // Started before any policy is written, and never named in one: its proof fails for good.
   guests.unproven.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: FILTER }, mapped, 'about:blank');
   if (POLICY_DIR) {
@@ -768,4 +781,73 @@ test.skipIf(!chrome)('a drive link opens, moves and closes tabs on the web only;
   const agent = await cdp('agent');
   await agent.call('Target.closeTarget', { targetId: t });
   agent.close(); ctl.close(); drv.close();
+}, 30_000);
+
+/** The colour of a 1x1 PNG still (Page.captureScreenshot with a 1x1 clip): its one pixel, as #rrggbb. */
+function pixelOf(b64: string): string {
+  const png = Buffer.from(b64, 'base64');
+  const idat: Buffer[] = [];
+  for (let at = 8; at < png.length;) {
+    const len = png.readUInt32BE(at), type = png.toString('ascii', at + 4, at + 8);
+    if (type === 'IDAT') idat.push(png.subarray(at + 8, at + 8 + len));
+    at += 12 + len;
+  }
+  // One row of one pixel: the filter byte, then the pixel, unfiltered (no neighbour to predict from).
+  const row = inflateSync(Buffer.concat(idat));
+  return '#' + [row[1], row[2], row[3]].map((x) => x!.toString(16).padStart(2, '0')).join('');
+}
+
+/** A drive link watching `url` for `ms`: every frame's scroll offset, and the colour of a still asked every 25 ms. */
+async function watchDrive(url: string, ms: number) {
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  const t = (await drv.call('Target.createTarget', { url: 'about:blank' })).result.targetId as string;
+  const s = await attach(drv, t);
+  await drv.call('Page.startScreencast', { format: 'jpeg', quality: 30, maxWidth: 320, maxHeight: 200 }, s);
+  // The page goes there by itself (the agent's page, a redirect): the drive link's own navigation is checked by name too.
+  const agent = await cdp('agent');
+  const { result: { sessionId: a } } = await agent.call('Target.attachToTarget', { targetId: t, flatten: true });
+  await agent.call('Page.navigate', { url }, a);
+  const offsets: number[] = [], stills: string[] = [];
+  let refusedStills = 0;
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // Several in flight at once, as a viewer polling stills would have when the tab moves.
+    const shots = [0, 1, 2].map(() => drv.call('Page.captureScreenshot', { format: 'png', clip: { x: 5, y: 5, width: 1, height: 1, scale: 1 } }, s));
+    await Bun.sleep(25);
+    for (const e of drv.events.splice(0)) {
+      if (e.method === 'Page.screencastFrame' && e.sessionId === s) {
+        offsets.push(Math.round(e.params.metadata?.scrollOffsetY ?? -1));
+        void drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s);
+      }
+    }
+    for (const r of await Promise.all(shots)) if (r.result?.data) stills.push(pixelOf(r.result.data)); else refusedStills++;
+  }
+  await agent.call('Target.closeTarget', { targetId: t });
+  agent.close(); drv.close();
+  return { offsets, stills, refusedStills };
+}
+
+test.skipIf(!chrome)('a drive link gets no frame and no still of the DevTools JSON a page redirects to, whatever it asked before the move', async () => {
+  const w = await watchDrive(`http://${R_HOST}:${site.port}/toDevtools?port=${chromiumPort}`, 2500);
+  const json = w.stills.filter((c) => c === '#ffffff').length;
+  const afterA = w.offsets.slice(Math.max(0, w.offsets.indexOf(777)));
+  console.log(`[live e2e] drive, redirect to the DevTools JSON: stills ${w.stills.length} shown (${json} of the JSON), ${w.refusedStills} refused; `
+    + `frames ${w.offsets.length} (${afterA.filter((y) => y !== 777).length} not of the first page; offsets ${JSON.stringify([...new Set(w.offsets)])})`);
+  expect(w.stills.filter((c) => c === '#00aa00').length).toBeGreaterThan(0);   // it did watch the first page
+  expect(json).toBe(0);
+  expect(w.refusedStills).toBeGreaterThan(0);
+  expect(afterA.filter((y) => y !== 777).length).toBe(0);
+}, 30_000);
+
+test.skipIf(!chrome)('a tab flipping between a page a drive link shows and a loopback one every 60 ms: no loopback frame, no loopback still', async () => {
+  const w = await watchDrive(`http://${R_HOST}:${site.port}/flipA?n=0`, 3500);
+  const redStills = w.stills.filter((c) => c === '#ff0000').length;
+  const loopFrames = w.offsets.filter((y) => y === 1234).length;
+  console.log(`[live e2e] drive, flip every 60 ms: frames ${w.offsets.length} (${loopFrames} of loopback; offsets ${JSON.stringify([...new Set(w.offsets)])}), stills ${w.stills.length} (${redStills} of loopback), ${w.refusedStills} refused`);
+  expect(w.offsets.filter((y) => y === 777).length).toBeGreaterThan(0);   // frames of the shown page did come
+  expect(loopFrames).toBe(0);
+  expect(redStills).toBe(0);
+  // After the flipping stops on the shown page, it is shown again (the hold ends).
+  expect(w.stills.filter((c) => c === '#00aa00').length).toBeGreaterThan(0);
 }, 30_000);

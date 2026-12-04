@@ -437,9 +437,9 @@ The control plane checks every command on the link against its mode. The page's 
 |---|---|---|
 | `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
 | `control` | Also click, type, scroll, reload, and answer dialogs. Clicks follow the page's own links, back links included. | Run script, read cookies, storage or network traffic, open a URL or a history entry by itself, or act on a tab that has moved to one of Chromium's own pages, a `file://` page or Chromium's DevTools port. |
-| `drive` | Also open and close tabs, go to an address, step back or forward, and stop a load. | Run script in the browser's existing pages, or read cookies, storage or network traffic. Name anything but the public web, `data:` or `about:blank` as an address. Step to a history entry it was not shown, or close anything but a tab. Watch or act in a tab on a loopback or private address or Chromium's DevTools port. |
+| `drive` | Also open and close tabs, go to an address, step back or forward, and stop a load. | Run script in the browser's existing pages, or read cookies, storage or network traffic. Name anything but the public web, `data:` or `about:blank` as an address. Step to a history entry it was not shown, or close anything but a tab. Watch or act in a tab whose address names a loopback or private host, or Chromium's DevTools port. |
 
-A `drive` link checks an address by its name. A public page that redirects, or a public name that resolves to a private address, still takes the tab there. The link then shows that tab no frames and sends it no input. A `data:` page that a `drive` link opens runs its own script.
+A `drive` link judges every address by its name, as written. A public page can still redirect a tab to a private address. The link then shows that tab no frames and no stills, and sends it no input. It also holds that tab's frames and stills for 300 ms after the tab was last there. A public name that resolves to a private address is not caught: the link shows and drives that tab. This hiding is best effort, because it relies on Chromium reporting each move of a tab. A `data:` page that a `drive` link opens runs its own script.
 
 The dashboard's own viewer uses a `drive` link, so its tab strip and address bar work while you hold a handoff.
 

@@ -23,9 +23,12 @@
 //            address), a history step only by an entry this connection was shown by
 //            Page.getNavigationHistory, and only page tabs close. That check is by name: a public
 //            page that redirects, or a public name that resolves to a loopback address, still
-//            takes the tab there. So a drive link watches and acts only in a tab on the public web
-//            (driveTarget): a tab that lands on a loopback or private address or the DevTools port
-//            takes no command, and its screencast frames are dropped by the relay (liveRelay.ts).
+//            takes the tab there. So a drive link watches and acts only in a tab whose URL names a
+//            public host (driveTarget): a tab whose URL names a loopback or private host or the
+//            DevTools port takes no command, and the relay drops its frames and the answers to its
+//            stills, and holds both for a moment after it was last there (liveRelay.ts). This too
+//            is by name and best effort: a public name that resolves to a loopback address stays
+//            shown and drivable, and it relies on Chromium reporting each move of the tab.
 //            Still no Runtime, Network, Storage, DOM or cookie read: it cannot run script in the
 //            browser's existing pages, though a data: page it opens runs its own. The dashboard's
 //            own viewer holds one, so its tab strip and address bar work while its person holds a
@@ -121,10 +124,11 @@ export function liveTarget(t: Target | undefined): boolean {
 export const DRIVE_METHODS = [...CONTROL_METHODS, ...names(`
   Target.createTarget Target.closeTarget Page.navigate Page.navigateToHistoryEntry Page.stopLoading`)];
 
-/** A target a drive link may watch or act in: liveTarget's, but a page served over http(s) only on
- *  the public web (the restricted filter's publicHttp). A drive link can send a tab wherever a public
- *  page redirects, so it never shows or drives the guest's loopback services, a private network or
- *  the DevTools port, whatever name took the tab there. */
+/** A target a drive link may watch or act in: liveTarget's, but a page served over http(s) only when
+ *  its URL names a public host (the restricted filter's publicHttp). A drive link can send a tab
+ *  wherever a public page redirects, so a tab on a loopback or private address, or the DevTools port,
+ *  is not shown or driven. Judged by the URL as written: a public name that resolves to a loopback
+ *  address is shown. */
 export function driveTarget(t: Target | undefined): boolean {
   if (!liveTarget(t)) return false;
   if (t!.type === 'browser' || t!.url === '' || /^about:/i.test(t!.url!)) return true;
