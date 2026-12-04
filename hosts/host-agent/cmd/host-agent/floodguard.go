@@ -5,14 +5,18 @@ package main
 // connection sprays), not at bandwidth.
 //
 // A NIC bandwidth cap (PT_VM_NET_MBPS, vm_ratelimit.go) does little against a
-// flood: 64-byte packets under a 500 Mb/s cap are still about a million
-// packets a second. A flood is a packet rate, so this limits packet rates,
+// flood: under a 500 Mb/s cap a guest still sent about 300k 64-byte packets a
+// second on the rig (the cap would allow ~1M). A flood is a packet rate, so this limits packet rates,
 // per sandbox, from four host-agent env flags (/etc/platinum/host.env):
 //
 //	PT_VM_FLOOD_NEWCONN_PS  new connections/s a guest opens (tcp, udp, any protocol)
 //	PT_VM_FLOOD_SYN_PS      TCP SYN packets/s (SYN without ACK, retransmits included)
 //	PT_VM_FLOOD_UDP_PPS     UDP packets/s
 //	PT_VM_FLOOD_ICMP_PPS    ICMP packets/s (ICMPv6 neighbour discovery and MLD excluded)
+//	PT_VM_FLOOD_OTHER_PPS   packets/s that none of the kinds above see: every IP
+//	                        protocol other than TCP, UDP and ICMP (GRE, ESP, SCTP,
+//	                        raw protocols), and TCP/UDP/ICMP packets conntrack calls
+//	                        invalid (a RST, FIN or odd-flag flood with no connection)
 //	PT_VM_FLOOD_MODE        drop (default) | counter (observe: count what would be dropped, drop nothing)
 //
 // A new connection is the FIRST packet of a conntrack entry (not yet
@@ -23,6 +27,17 @@ package main
 // Each limit is a token bucket of rate R/s holding 2R packets (two seconds),
 // so a short legitimate burst, e.g. a package manager opening its connection
 // pool, passes whole.
+//
+// WHAT THIS DOES NOT BOUND (the NIC caps still do):
+//   - Volume of UDP or ICMP. The rules run after the host reassembles IP
+//     fragments (defrag, priority -400), so one 64 KB datagram the guest sends
+//     as ~45 fragments is ONE packet here and leaves the host as ~45 again. A
+//     UDP limit of R pps passes up to R x 64 KB/s; only PT_VM_NET_MBPS (or a TX
+//     cap) bounds UDP bandwidth.
+//   - Packets inside one tracked TCP connection (an ACK or PSH flood on one
+//     tuple that conntrack accepts as established). Each new tuple is a new
+//     connection and counts against PT_VM_FLOOD_NEWCONN_PS.
+// Raising a guest's TX cap therefore raises what it can flood, guard or not.
 //
 // Unset, empty or 0 is OFF. With every limit off the guard does not exist:
 // no table, no rule, nothing evaluated per packet. A table left by an earlier
@@ -79,6 +94,7 @@ const (
 	envFloodSyn     = "PT_VM_FLOOD_SYN_PS"
 	envFloodUDP     = "PT_VM_FLOOD_UDP_PPS"
 	envFloodICMP    = "PT_VM_FLOOD_ICMP_PPS"
+	envFloodOther   = "PT_VM_FLOOD_OTHER_PPS"
 	envFloodMode    = "PT_VM_FLOOD_MODE"
 
 	floodModeDrop    = "drop"
@@ -102,11 +118,12 @@ type floodLimits struct {
 	SynPS     uint64
 	UDPPPS    uint64
 	ICMPPPS   uint64
+	OtherPPS  uint64
 	Mode      string // floodModeDrop or floodModeCounter
 }
 
 func (l floodLimits) enabled() bool {
-	return l.NewConnPS > 0 || l.SynPS > 0 || l.UDPPPS > 0 || l.ICMPPPS > 0
+	return l.NewConnPS > 0 || l.SynPS > 0 || l.UDPPPS > 0 || l.ICMPPPS > 0 || l.OtherPPS > 0
 }
 
 // floodLimitsFromEnv reads the flags. Read at startup only: a change to
@@ -117,6 +134,7 @@ func floodLimitsFromEnv() floodLimits {
 		SynPS:     vmRateEnv(envFloodSyn, floodMaxRate),
 		UDPPPS:    vmRateEnv(envFloodUDP, floodMaxRate),
 		ICMPPPS:   vmRateEnv(envFloodICMP, floodMaxRate),
+		OtherPPS:  vmRateEnv(envFloodOther, floodMaxRate),
 	}
 	switch raw := strings.ToLower(strings.TrimSpace(os.Getenv(envFloodMode))); raw {
 	case "", floodModeDrop:
@@ -134,8 +152,9 @@ func floodLimitsFromEnv() floodLimits {
 
 // floodRule is one rule of the chain with the comment the self-heal compares
 // against. The comment carries the rate and mode, so a changed flag is a
-// changed comment and the chain is rebuilt.
-type floodRule struct{ comment, body string }
+// changed comment and the chain is rebuilt. set is the bucket set the rule
+// updates; two rules of one kind share it.
+type floodRule struct{ comment, body, set string }
 
 // floodRules is the chain's rule set, in order; nil when every limit is off.
 func floodRules(l floodLimits) []floodRule {
@@ -152,7 +171,8 @@ func floodRules(l floodLimits) []floodRule {
 	}
 	in := fmt.Sprintf(`iifname "%s"`, bridgeName)
 	var out []floodRule
-	add := func(kind string, rate uint64, fam, match string) {
+	// rule is the rule's name in its comment; kind names its bucket set.
+	add := func(rule, kind string, rate uint64, fam, match string) {
 		if rate == 0 {
 			return
 		}
@@ -162,22 +182,33 @@ func floodRules(l floodLimits) []floodRule {
 		}
 		set := kind + sfx
 		out = append(out, floodRule{
-			comment: fmt.Sprintf("ptf-%s-%d-%s-v1", set, rate, m),
+			comment: fmt.Sprintf("ptf-%s%s-%d-%s-v1", rule, sfx, rate, m),
+			set:     set,
 			body: fmt.Sprintf("%s %s update @%s { %s limit rate over %d/second burst %d packets } update @hit%s { %s } counter%s",
 				in, match, set, addr, rate, rate*floodBurstSeconds, sfx, addr, verdict),
 		})
 	}
 	for _, fam := range []string{"ip", "ip6"} {
 		nf := "meta nfproto ipv4"
-		icmp := "meta l4proto icmp"
+		icmp := nf + " meta l4proto icmp"
+		known := "{ tcp, udp, icmp }"
 		if fam == "ip6" {
-			nf = "meta nfproto ipv6"
-			icmp = "meta l4proto ipv6-icmp icmpv6 type != { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report }"
+			// Anti-spoof leaves :: and fe80::/10 open to every guest (neighbour
+			// discovery), so they do not name a sandbox: keyed on them, one
+			// guest could mint a fresh bucket per packet and fill the set, and
+			// a full set makes `update` fail, so the rule stops matching for
+			// every guest. They are never forwarded off the host.
+			nf = "meta nfproto ipv6 ip6 saddr != { ::, fe80::/10 }"
+			icmp = nf + " meta l4proto ipv6-icmp icmpv6 type != { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report }"
+			known = "{ tcp, udp, ipv6-icmp }"
 		}
-		add("nc", l.NewConnPS, fam, nf+" ct state new ct status & confirmed == 0")
-		add("syn", l.SynPS, fam, nf+" tcp flags & (syn | ack) == syn")
-		add("udp", l.UDPPPS, fam, nf+" meta l4proto udp")
-		add("icmp", l.ICMPPPS, fam, icmp)
+		add("nc", "nc", l.NewConnPS, fam, nf+" ct state new ct status & confirmed == 0")
+		add("syn", "syn", l.SynPS, fam, nf+" tcp flags & (syn | ack) == syn")
+		add("udp", "udp", l.UDPPPS, fam, nf+" meta l4proto udp")
+		add("icmp", "icmp", l.ICMPPPS, fam, icmp)
+		// Two rules, one bucket; a packet matches at most one of them.
+		add("oth", "oth", l.OtherPPS, fam, nf+" meta l4proto != "+known)
+		add("inv", "oth", l.OtherPPS, fam, nf+" meta l4proto "+known+" ct state invalid")
 	}
 	return out
 }
@@ -196,8 +227,7 @@ func floodNftScript(l floodLimits) string {
 	fmt.Fprintf(&b, "add table %s\ndelete table %s\nadd table %s\n", t, t, t)
 	sets := map[string]bool{}
 	for _, r := range rules {
-		// comment is ptf-<set>-<rate>-<mode>-v1
-		sets[strings.SplitN(r.comment, "-", 3)[1]] = true
+		sets[r.set] = true
 	}
 	names := make([]string, 0, len(sets))
 	for s := range sets {
@@ -329,8 +359,8 @@ func floodGuardStart() {
 		}
 		return
 	}
-	log.Printf("[floodguard] on, mode=%s: per sandbox newconn=%d/s syn=%d/s udp=%d pkt/s icmp=%d pkt/s (0 = no limit, burst %ds)",
-		l.Mode, l.NewConnPS, l.SynPS, l.UDPPPS, l.ICMPPPS, floodBurstSeconds)
+	log.Printf("[floodguard] on, mode=%s: per sandbox newconn=%d/s syn=%d/s udp=%d pkt/s icmp=%d pkt/s other=%d pkt/s (0 = no limit, burst %ds)",
+		l.Mode, l.NewConnPS, l.SynPS, l.UDPPPS, l.ICMPPPS, l.OtherPPS, floodBurstSeconds)
 	floodGuardReconcile()
 }
 

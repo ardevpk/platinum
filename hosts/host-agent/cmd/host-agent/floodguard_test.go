@@ -8,7 +8,7 @@ import (
 
 func setFloodEnv(t *testing.T, kv map[string]string) {
 	t.Helper()
-	for _, k := range []string{envFloodNewConn, envFloodSyn, envFloodUDP, envFloodICMP, envFloodMode} {
+	for _, k := range []string{envFloodNewConn, envFloodSyn, envFloodUDP, envFloodICMP, envFloodOther, envFloodMode} {
 		t.Setenv(k, kv[k])
 	}
 }
@@ -28,7 +28,7 @@ func TestFloodLimitsOffByDefault(t *testing.T) {
 }
 
 func TestFloodLimitsBadValuesAreOff(t *testing.T) {
-	setFloodEnv(t, map[string]string{envFloodUDP: "lots", envFloodSyn: "-5", envFloodICMP: "999999999999", envFloodNewConn: "0"})
+	setFloodEnv(t, map[string]string{envFloodUDP: "lots", envFloodSyn: "-5", envFloodICMP: "999999999999", envFloodNewConn: "0", envFloodOther: "1e3"})
 	if l := floodLimitsFromEnv(); l.enabled() {
 		t.Fatalf("invalid values must be off, got %+v", l)
 	}
@@ -75,6 +75,37 @@ func TestFloodRulesDrop(t *testing.T) {
 	}
 	if !strings.Contains(rules[7].body, "icmpv6 type != { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert") {
 		t.Errorf("icmp6 rule must leave neighbour discovery alone: %s", rules[7].body)
+	}
+	for _, r := range rules[4:] {
+		if !strings.Contains(r.body, "meta nfproto ipv6 ip6 saddr != { ::, fe80::/10 } ") {
+			t.Errorf("ipv6 rules must skip the unpinned sources :: and fe80::/10: %s", r.body)
+		}
+	}
+}
+
+func TestFloodRulesOther(t *testing.T) {
+	rules := floodRules(floodLimits{OtherPPS: 1000, Mode: floodModeDrop})
+	want := []struct{ comment, set, match string }{
+		{"ptf-oth4-1000-d-v1", "oth4", "meta l4proto != { tcp, udp, icmp } update @oth4"},
+		{"ptf-inv4-1000-d-v1", "oth4", "meta l4proto { tcp, udp, icmp } ct state invalid update @oth4"},
+		{"ptf-oth6-1000-d-v1", "oth6", "meta l4proto != { tcp, udp, ipv6-icmp } update @oth6"},
+		{"ptf-inv6-1000-d-v1", "oth6", "meta l4proto { tcp, udp, ipv6-icmp } ct state invalid update @oth6"},
+	}
+	if len(rules) != len(want) {
+		t.Fatalf("want %d rules, got %d", len(want), len(rules))
+	}
+	for i, w := range want {
+		if rules[i].comment != w.comment || rules[i].set != w.set || !strings.Contains(rules[i].body, w.match) {
+			t.Errorf("rule %d: got %+v want %+v", i, rules[i], w)
+		}
+	}
+	s := floodNftScript(floodLimits{OtherPPS: 1000, Mode: floodModeDrop})
+	if strings.Count(s, "add set inet pt_flood oth4 ") != 1 || strings.Contains(s, "inv4 {") {
+		t.Errorf("the two rules of a kind share one set:\n%s", s)
+	}
+	setFloodEnv(t, map[string]string{envFloodOther: "500"})
+	if l := floodLimitsFromEnv(); !l.enabled() || l.OtherPPS != 500 {
+		t.Errorf("PT_VM_FLOOD_OTHER_PPS alone must turn the guard on: %+v", l)
 	}
 }
 
