@@ -104,6 +104,11 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `metadata` | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](#tag-browsers-and-profiles). CLI: `--metadata key=value`, repeatable. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
+A create can take a while when the browser image is cold or the organization is busy. If your client gives up and disconnects before `create` answers:
+
+- Without an `Idempotency-Key`, the create stops and leaves nothing behind. The browser is deleted, so no browser runs, or is billed, that you never got the id of.
+- With an `Idempotency-Key`, the create keeps going. Send the create again with the same key to get the browser. Use a key when your client's timeout is shorter than a create can take.
+
 ### Headful browsers
 
 With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
