@@ -52,6 +52,7 @@ import {
   renderOAuthLoginHtml,
 } from './oauth';
 import { authRoute } from './api/auth';
+import { oidcRoute } from './oidc/routes';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
@@ -1661,6 +1662,9 @@ const PUBLIC_AUTH_PATHS = new Set([
   // Dev-only invite-email HTML preview (auth.ts self-guards on PT_PRODUCTION,
   // returning 404 in prod so the template markup can't be scraped).
   '/v1/auth/invite-email-preview',
+  // A CI job's OIDC token for a short-lived key: the token is the credential,
+  // verified in the handler (oidc/routes.ts).
+  '/v1/auth/oidc/exchange',
 ]);
 // Public GETs that vary by :id. Kept public so the login screen can render an
 // invite banner ("You were invited to <org> — sign in as <email>") BEFORE the
@@ -2189,6 +2193,7 @@ if (adminAllowlistEnabled()) {
   console.log('[admin-gate] IP allowlist NOT set (PT_ADMIN_IP_ALLOWLIST empty) — relying on role check only');
 }
 
+app.route('/v1/auth/oidc', oidcRoute);  // OIDC trusts + token exchange (oidc/routes.ts)
 app.route('/v1/auth', authRoute);
 // Discoverability aliases — top-level nouns (/v1/orgs, /v1/api-keys) 308 to
 // the canonical /v1/auth/orgs and /v1/auth/api-keys so SDK callers and

@@ -49,6 +49,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // served in its public key directory from any region. Through dbGlobal
   // (browsers/signingKeys.ts).
   'browser_signing_keys',
+  // OIDC trusts: which CI tokens may be exchanged for an org's short-lived
+  // API key. Global beside the api_keys the exchange mints, through dbGlobal
+  // (oidc/service.ts).
+  'oidc_trusts',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
