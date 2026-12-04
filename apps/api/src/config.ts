@@ -205,6 +205,17 @@ const TIER_NUMERIC_FIELDS = new Set([
 // documented dark-launch value {"apps": false}.
 const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'volOneSyncMode', 'scratchDisk', 'ptxp']);
 
+/** browsers.exit_regions: {"US": "us-east"}: each key an ISO 3166-1 alpha-2 code (upper case), each
+ *  value a region key. Whether the region exists is read at each create (the region map is live). */
+export function validateBrowserExitRegions(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an object such as {"US": "us-east"}, got ${JSON.stringify(v)}`;
+  for (const [country, region] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^[A-Z]{2}$/.test(country)) return `${JSON.stringify(country)}: a key must be a two-letter country code in upper case`;
+    if (typeof region !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(region)) return `${country}: the region must be a region key such as "us-east", got ${JSON.stringify(region)}`;
+  }
+  return null;
+}
+
 // Per-org decisions that are a boolean and nothing else, and only mean anything
 // on one org (never in a tier bundle). residentialProxy grants or refuses the
 // residential proxy regardless of payment (residentialGrants.ts); a number there
@@ -214,7 +225,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+// browserRegionNearExit places one org's managed-proxy browsers in the region
+// nearest their exit country, or never does (browserRegionNearExitOn).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'browserRegionNearExit']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -262,6 +275,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Browsers: one org's managed-proxy creates placed near their exit, browserRegionNearExitOn().
+  'browserRegionNearExit',
 ]);
 
 /**
@@ -1053,6 +1068,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
+  'browsers.region_near_exit': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: a POST /v1/browsers that names no region, no profile_id and a managed proxy with a country goes to the region browsers.exit_regions names for that country (browsers/regionNearExit.ts), when the org may use that region; every page round trip then crosses one ocean less (Dev 2026-12-04, eu-west guest, managed proxy: one round trip through a US exit p50 249 ms against 81 ms through a French one, and the first navigation to example.com p50 1.9 s against 0.55 s). The CDP URL is then that region\'s, so a client far from it pays its distance on every CDP command: turn it on for orgs whose clients run near their exits. A region that refuses (template not copied there yet, no capacity, not granted) is skipped for 60 s and the create is made here as before. Off by default. Per-org: limits.org_overrides[orgId].browserRegionNearExit = true turns one org on while this is off, false turns one org off.' },
+  'browsers.exit_regions': { type: 'json', default: { US: 'us-east', CA: 'us-east' }, validate: validateBrowserExitRegions, category: 'flags', description: 'Browsers: the region a managed-proxy create is placed in for each exit country, when browsers.region_near_exit is on for its org: {"<ISO 3166-1 alpha-2 country>": "<public region>"}, e.g. {"US": "us-east"}. A country not listed, or a region the org may not use, leaves the create where it lands today.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1564,6 +1581,8 @@ export const K = {
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
+  BROWSERS_REGION_NEAR_EXIT: 'browsers.region_near_exit',
+  BROWSERS_EXIT_REGIONS: 'browsers.exit_regions',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -2426,6 +2445,27 @@ export function browserIdleTimeoutDefault(orgId: string): number {
     else if (ok(fromTier)) minutes = fromTier;
   } catch { /* the global default */ }
   return Math.min(minutes, BROWSER_IDLE_TIMEOUT_MAX);
+}
+
+/**
+ * Browsers placed near their exit (browsers.region_near_exit) for one org: its
+ * browserRegionNearExit override, else the flag. Off by default everywhere. Never throws.
+ */
+export function browserRegionNearExitOn(orgId: string): boolean {
+  try {
+    const o = (cfgJson<Record<string, { browserRegionNearExit?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserRegionNearExit;
+    if (typeof o === 'boolean') return o;
+  } catch { /* the flag */ }
+  try { return cfgBool(K.BROWSERS_REGION_NEAR_EXIT); } catch { return false; }
+}
+
+/** The region browsers.exit_regions names for an exit country, or null. Never throws. */
+export function browserExitRegion(country: string): string | null {
+  try {
+    const map = cfgJson<Record<string, unknown>>(K.BROWSERS_EXIT_REGIONS);
+    const r = map && typeof map === 'object' ? map[country.toUpperCase()] : undefined;
+    return typeof r === 'string' && r ? r : null;
+  } catch { return null; }
 }
 
 /** Platinum Runners is switched on for this deployment (runners.enabled). Off: /v1/runners 404s and nothing new runs. */

@@ -367,7 +367,8 @@ export function servedHere(region: string | null | undefined): boolean {
  *  header the per-sandbox proxy uses, and the target authenticates the caller's
  *  own credential exactly as it would a direct call.
  */
-export async function forwardCreateToRegion(c: Context, origin: string): Promise<Response> {
+/** `body`: the JSON to send instead of the caller's own (browsers/regionNearExit.ts adds the region it chose). */
+export async function forwardCreateToRegion(c: Context, origin: string, body?: string): Promise<Response> {
   const url = new URL(c.req.raw.url);
   const headers = new Headers();
   c.req.raw.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) headers.set(k, v); });
@@ -375,7 +376,7 @@ export async function forwardCreateToRegion(c: Context, origin: string): Promise
   headers.set('content-type', 'application/json');
   headers.delete('content-length');       // a re-encoded JSON body may differ in length
   const upstream = await fetch(`${origin}${url.pathname}${url.search}`, {
-    method: 'POST', headers, body: await c.req.text(), redirect: 'manual',
+    method: 'POST', headers, body: body ?? await c.req.text(), redirect: 'manual',
     // Preserve wire bytes with their Content-Encoding. Bun otherwise decodes
     // the body but retains the header, so the caller tries to decode it twice.
     decompress: false,

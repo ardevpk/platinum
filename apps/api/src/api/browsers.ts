@@ -11,6 +11,7 @@ import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
 import { regionalCreate } from '../regionalCreate';
+import { placeNearExit } from '../browsers/regionNearExit';
 import type { AuthCtx } from '../auth';
 import { handoffField } from '../browsers/live';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
@@ -113,7 +114,8 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (idemKey && idemKeyInvalid(idemKey)) {
       return c.json({ error: `Idempotency-Key must be ${IDEM_KEY_MIN}-${IDEM_KEY_MAX} characters`, code: 'idempotency_key_invalid' }, 400);
     }
-    const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = CreateBody.safeParse(raw);
     if (!parsed.success) return bad(c, parsed.error);
     // A browser's row lives in its sandbox's region (db/ownership.ts), so a create that names a
     // region this control plane does not serve goes there whole, with the caller's own
@@ -123,6 +125,11 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (parsed.data.region) {
       const regional = await regionalCreate(c, parsed.data.region);
       if (regional) return regional;
+    } else {
+      // Naming no region, a managed-proxy create may go to the region nearest its exit
+      // (browsers/regionNearExit.ts; browsers.region_near_exit, off by default), the same way.
+      const near = await placeNearExit(c, auth, raw, parsed.data, idemKey);
+      if (near) return near;
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
