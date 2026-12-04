@@ -36,6 +36,7 @@ import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInput
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { waitForCdp } from './cdpWait';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -356,17 +357,12 @@ async function proxyListening(sandboxId: string): Promise<boolean> {
   } catch { return false; }
 }
 
-// Each probe waits inside the guest (cdpProbeCmd), never past the deadline, so
-// readiness is seen within one in-guest poll and the request stays inside its
-// budget. Only an exec that failed outright is retried after a pause.
+// cdpWait.ts: each probe waits inside the guest, never past the deadline, and says why no client
+// got through; a CDP proxy that holds every client is restarted once, and a browser that will not
+// answer fails with what the guest showed instead of after the whole deadline.
 async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
-  for (;;) {
-    const waitMs = Math.min(CDP_PROBE_WAIT_MS, Math.max(1000, deadline - Date.now()));
-    try { if (cdpProbeOk(await execInvm(sandboxId, cdpProbeCmd(waitMs / 1000), waitMs + CDP_PROBE_EXEC_SLACK_MS))) return; }
-    catch { /* guest not answering yet */ }
-    if (Date.now() >= deadline) throw new Error('Chromium did not answer on its CDP endpoint in time');
-    await Bun.sleep(CDP_PROBE_INTERVAL_MS);
-  }
+  await waitForCdp((cmd, timeoutMs) => execInvm(sandboxId, cmd, timeoutMs), deadline,
+    { log: (msg) => console.warn(`[browsers] ${sandboxId}: ${msg}`) });
 }
 
 /** Ready to hand out: the sandbox is running and Chromium answers. `answered` is the
