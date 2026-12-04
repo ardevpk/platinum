@@ -1,0 +1,122 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-region-near-exit",
+  "pr": 4070,
+  "commit": "32d2940edd34",
+  "claim": "A managed-proxy browser create can go to the org's region nearest its exit country: on Dev a US exit costs an eu-west browser 249 ms per round trip against 81 ms for a French exit.",
+  "rollback": "Leave browsers.region_near_exit off (the default) and unset limits.org_overrides[org].browserRegionNearExit; or revert this PR. Browsers already placed in another region stay there until deleted, as browsers created there by name do.",
+  "metrics": [
+    {
+      "name": "first navigation to example.com (DOMContentLoaded), eu-west guest, managed exit US",
+      "unit": "ms",
+      "before": 1898,
+      "n": 24,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country}}, Playwright connectOverCDP, goto example.com (domcontentloaded); per-arm p50 by scratchpad/boot-prod/exitan.py"
+    },
+    {
+      "name": "first navigation to example.com (DOMContentLoaded), eu-west guest, managed exit FR (the near-exit stand-in)",
+      "unit": "ms",
+      "before": 549,
+      "n": 20,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country}}, Playwright connectOverCDP, goto example.com (domcontentloaded); per-arm p50 by scratchpad/boot-prod/exitan.py"
+    },
+    {
+      "name": "first navigation to example.com (DOMContentLoaded), eu-west guest, managed exit DE",
+      "unit": "ms",
+      "before": 775,
+      "n": 23,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country}}, Playwright connectOverCDP, goto example.com (domcontentloaded); per-arm p50 by scratchpad/boot-prod/exitan.py"
+    },
+    {
+      "name": "one round trip through the exit (in-guest HTTPS GET of example.com, first byte minus TLS done), managed exit US",
+      "unit": "ms",
+      "before": 249,
+      "n": 75,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country}}, Playwright connectOverCDP, goto example.com (domcontentloaded); per-arm p50 by scratchpad/boot-prod/exitan.py; 3 GETs per browser by an in-guest node probe"
+    },
+    {
+      "name": "one round trip through the exit (in-guest HTTPS GET of example.com, first byte minus TLS done), managed exit FR",
+      "unit": "ms",
+      "before": 81,
+      "n": 69,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country}}, Playwright connectOverCDP, goto example.com (domcontentloaded); per-arm p50 by scratchpad/boot-prod/exitan.py; 3 GETs per browser by an in-guest node probe"
+    },
+    {
+      "name": "create to first navigation DOMContentLoaded, managed exit US",
+      "unit": "ms",
+      "before": 5174,
+      "n": 24,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country}}, Playwright connectOverCDP, goto example.com (domcontentloaded); per-arm p50 by scratchpad/boot-prod/exitan.py"
+    },
+    {
+      "name": "create to first navigation DOMContentLoaded, managed exit FR",
+      "unit": "ms",
+      "before": 3920,
+      "n": 20,
+      "where": "dev",
+      "source": "node scratchpad/boot-prod/exitbench.mjs exit-base.jsonl 20 US,FR,DE against https://api-dev.platinum.dev (Dev at e9d9643623b4), one create at a time from a box in France, 2026-12-04 22:07-22:22 UTC: POST /v1/browsers {proxy: {type: managed, country}}, Playwright connectOverCDP, goto example.com (domcontentloaded); per-arm p50 by scratchpad/boot-prod/exitan.py"
+    },
+    {
+      "name": "managed US creates naming no region forwarded to us-east with the flag on (route test)",
+      "unit": "count",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && mise exec bun@1.4.2 -- bun test src/api/browsers.nearexit.test.ts, test 'on: a managed US create naming no region goes whole to us-east': forwards recorded; before with api/browsers.ts from gh/main (2 pass, 2 fail), after at this commit (4 pass)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.nearexit.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/api/browsers.nearexit.test.ts (4 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With api/browsers.ts from gh/main: 2 pass, 2 fail; the managed US create was made here, never forwarded, and the refusal fallback test saw no hop."
+    },
+    {
+      "id": "apps/api/src/browsers/regionNearExit.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/regionNearExit.test.ts (7 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_region.py::browsers.region_near_exit",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json(dev: https://api-dev.platinum.dev, the Dev key) python3 verify/giga/giga.py run --target dev --check browsers.region_near_exit (6 runs, 6 pass, Dev at e9d9643623b4)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e9d9643623b4",
+      "result": "pass",
+      "detail": "Before side on Dev (one region, eu-west): browsers.region_near_exit 6 of 6 pass; every managed US create with no region landed in eu-west, answered CDP and committed its first navigation; the same create naming eu-west landed there.",
+      "source": "GIGA_TARGETS=targets.json(dev) python3 verify/giga/giga.py run --target dev --check browsers.region_near_exit, 6 runs 2026-12-04 22:27-22:29 UTC from a box in France"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "first navigation of a managed US browser placed in us-east",
+      "why": "Dev has one region (eu-west) and Production is read-only here. The expected 1.1-1.35 s p50 gain assumes a US guest reaches a US exit as an EU guest reaches an EU one. Measure with the flag on for one org granted us-east: exitbench US arm n=20, on and off interleaved."
+    },
+    {
+      "what": "CDP cost to a client far from the placed region",
+      "why": "Needs a second region. Every CDP command pays the client's round trip to the region; this is why the flag is per org."
+    },
+    {
+      "what": "pre-prod gate and lane run of browsers.region_near_exit on the PR head",
+      "why": "Run by the coordinator; this agent has read-only access to the bench."
+    }
+  ]
+}
