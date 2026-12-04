@@ -29,7 +29,7 @@
     {
       "id": "apps/api/src/compat/browsers (contractMore.test.ts with the four real SDKs and Playwright, routesMore.test.ts, kernel/browseruse/hyperbrowser/anchor map.test.ts, and #4053's files)",
       "kind": "unit",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 222 pass, 0 fail across 15 files at d38533807 (the 2 idleEnd.int tests skip there without a database; Playwright steps against Chromium 1255)",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 227 pass, 0 fail across 15 files at 477541ac7 (the 2 idleEnd.int tests skip there without a database; Playwright steps against Chromium 1255)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With createSession's soft-field fallback disabled (a vendor default the deployment does not serve is refused instead of dropped), contractMore.test.ts and routesMore.test.ts fail 13 of 35: every Browser Use create, every Anchor create, and the release and scope checks built on them."
@@ -45,10 +45,10 @@
     {
       "id": "apps/api/src/compat/browsers/routesMore.test.ts::Anchor profiles made from one session are capped where its end saves them",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/compat/browsers/routesMore.test.ts: 17 pass, 0 fail",
+      "command": "cd apps/api && bun test src/compat/browsers/routesMore.test.ts: 20 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the cap check disabled, the 21st POST /v1/profiles from one session is accepted and never saved at the session's end: 1 of 17 fails."
+      "without_change": "With the cap check disabled, the 21st POST /v1/profiles from one session is accepted and never saved at the session's end: 1 of 17 failed (before the 3 scope and charge tests were added)."
     },
     {
       "id": "verify/giga/checks_compat_browsers.py::compat.kernel_browseruse_hyperbrowser_anchor_sdk",
@@ -77,9 +77,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "d38533807fce",
+      "commit": "477541ac7b19",
       "result": "pass",
-      "detail": "Local at this commit: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 34 src/compat unit files ok one process per file under bun 1.4.2 (529 pass, 0 fail); idleEnd.int.test.ts 2 pass on its own migrated Postgres 18 database; destructivePaths.guard and billingWriteMode tests 17 pass; apps/web unit tests 629 pass, 0 fail; giga discovery ran 1103 tests OK at daed4928181e.",
+      "detail": "Local at this commit (with #4053's ca30710b6 merged: writes need browsers:write before any charge; page walks charged in mutating calls): apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 34 src/compat unit files ok one process per file under bun 1.4.2 (534 pass, 0 fail); idleEnd.int.test.ts 2 pass on its own migrated Postgres 18 database; destructivePaths.guard and billingWriteMode tests 17 pass; apps/web unit tests 629 pass, 0 fail at d38533807; giga discovery ran 1103 tests OK at daed4928181e.",
       "source": "bunx tsc --noEmit -p apps/api; scripts/test-files.sh over src/compat; DATABASE_URL=(own database) bun test src/compat/browsers/idleEnd.int.test.ts; bun test src/destructivePaths.guard.test.ts src/billingWriteMode.test.ts; cd apps/web && bun test test; cd verify/giga && python3 -m unittest discover -p 'test_*.py'"
     }
   ],
