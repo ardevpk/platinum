@@ -1,6 +1,6 @@
 {
-  "id": "49e27be1-073f-46e1-95d9-77cecdf230be",
-  "prevId": "abf7db90-67e1-4189-8f36-2ff06dd785d8",
+  "id": "4f674ffc-feef-4a8e-970c-d9adca5d78e3",
+  "prevId": "49e27be1-073f-46e1-95d9-77cecdf230be",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4663,6 +4663,24 @@
         },
         "persist_claim_at": {
           "name": "persist_claim_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sealed_at": {
+          "name": "sealed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sandbox_touched_at": {
+          "name": "sandbox_touched_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pristine_at": {
+          "name": "pristine_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -24178,6 +24196,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -24584,6 +24614,18 @@
         },
         "author_id": {
           "name": "author_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
           "type": "text",
           "primaryKey": false,
           "notNull": false

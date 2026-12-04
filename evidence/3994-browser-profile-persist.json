@@ -145,7 +145,7 @@
       "source": "pinned bun 1.4.2; bun test per file; python3 -I giga.py run --target local"
     }
   ],
-  "rollback": "Revert this PR on main and promote the revert. Migration 0222 is expand-only and stays: an older build never reads the new columns, and a leftover persist_browser_id is ignored by it.",
+  "rollback": "Revert this PR on main and promote the revert. Migrations 0226 and 0227 are expand-only and stay: an older build never reads the new columns, and a leftover persist_browser_id is ignored by it.",
   "not_measured": [
     {
       "what": "giga browsers.profile_persist (heavy) on the lane",
@@ -167,7 +167,7 @@
     "apps/api/src/browsers/persistSql.ts",
     "apps/api/src/browsers/profiles.ts",
     "apps/api/src/browsers/profileGuest.ts",
-    "apps/api/drizzle/migrations/0222_browser_profile_persist.sql",
+    "apps/api/drizzle/migrations/0226_browser_profile_persist.sql",
     "apps/api/src/api/browsers.persist.int.test.ts",
     "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
     "verify/giga/checks_browsers_persist.py"

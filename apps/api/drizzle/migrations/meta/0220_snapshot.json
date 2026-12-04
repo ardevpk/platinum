@@ -1,5 +1,5 @@
 {
-  "id": "abf7db90-67e1-4189-8f36-2ff06dd785d8",
+  "id": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "prevId": "1f579515-d487-4135-98d3-eb1625f893a7",
   "version": "7",
   "dialect": "postgresql",
@@ -4256,33 +4256,6 @@
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
-        },
-        "format": {
-          "name": "format",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'state'"
-        },
-        "archive_seq": {
-          "name": "archive_seq",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "archive_version": {
-          "name": "archive_version",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "archives": {
-          "name": "archives",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
         },
         "created_by": {
           "name": "created_by",
@@ -24135,6 +24108,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -24541,6 +24526,18 @@
         },
         "author_id": {
           "name": "author_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
           "type": "text",
           "primaryKey": false,
           "notNull": false

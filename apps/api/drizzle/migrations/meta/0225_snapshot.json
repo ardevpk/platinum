@@ -1,5 +1,5 @@
 {
-  "id": "4f674ffc-feef-4a8e-970c-d9adca5d78e3",
+  "id": "abf7db90-67e1-4189-8f36-2ff06dd785d8",
   "prevId": "55f79800-3d7b-432e-9271-4058f8130256",
   "version": "7",
   "dialect": "postgresql",
@@ -4284,12 +4284,6 @@
           "notNull": true,
           "default": "'[]'::jsonb"
         },
-        "persist_browser_id": {
-          "name": "persist_browser_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -4630,43 +4624,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "profile_id": {
-          "name": "profile_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist": {
-          "name": "persist",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "last_persist_at": {
-          "name": "last_persist_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_persist_error": {
-          "name": "last_persist_error",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist_claim": {
-          "name": "persist_claim",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist_claim_at": {
-          "name": "persist_claim_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "sealed_at": {
           "name": "sealed_at",
           "type": "timestamp with time zone",
@@ -4675,12 +4632,6 @@
         },
         "sandbox_touched_at": {
           "name": "sandbox_touched_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "pristine_at": {
-          "name": "pristine_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -24196,6 +24147,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -24602,6 +24565,18 @@
         },
         "author_id": {
           "name": "author_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
           "type": "text",
           "primaryKey": false,
           "notNull": false
