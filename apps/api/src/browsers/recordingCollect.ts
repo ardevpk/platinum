@@ -31,7 +31,7 @@ import { cfgNumber, K } from '../config';
 import { recordingStore, type RecordingStore } from './recordingStore';
 import { newDataKey, openDataKey, recordingAad, sealChunk, sealDataKey, sealedSize } from './recordingSeal';
 import {
-  CHUNK_RE, GUEST_ID_RE, HANDOFF_HOLD_MARGIN_MS, MAX_CHUNK_BYTES, PLACE_FILES_CMD, PREPARE_DIR_CMD, REC_CONFIG_FILE, REC_DIR, REC_JS,
+  CHUNK_RE, GUEST_ID_RE, HANDOFF_HOLD_MARGIN_MS, MAX_CHUNK_BYTES, MIN_CHUNK_BYTES, PLACE_FILES_CMD, PREPARE_DIR_CMD, REC_CONFIG_FILE, REC_DIR, REC_JS,
   REC_JS_FILE, RELEASE_PAUSE_HOLD_CMD, RECORDER_DEFAULTS, STAGE_DIR, chunkFile, guestDir, holdCmd, metaFile, parseMeta, readyCmd,
   recorderConfig, releaseCmd, stageReadCmd,
   type GuestMeta, type HoldReason, type RecorderSettings,
@@ -43,10 +43,13 @@ type Limits = { maxSegmentMs: number; maxSegmentBytes: number };
 
 export { MAX_CHUNK_BYTES };
 /** What a guest can make the control plane keep (its root can write any directory the recorder's
- *  would): new recordings per read-out of a browser, recordings kept per browser, new recordings
- *  per org per hour, and guest directories looked at per read-out. Past one, the rest waits in the
- *  guest. Mutable for the tests only. */
-export const RECORDING_CAPS = { newPerPass: 8, perBrowser: 2000, orgPerHour: 1000, dirsPerPass: 64 };
+ *  would): new recordings per read-out of a browser, recordings a browser ever made, recordings an
+ *  org made in the last hour (deleted ones count: deleting never makes room), guest directories
+ *  looked at per read-out, and chunks taken per recording and in all per read-out. Past one, the
+ *  rest waits in the guest. Mutable for the tests only. */
+export const RECORDING_CAPS = { newPerPass: 8, perBrowser: 10_000, orgPerHour: 1000, dirsPerPass: 64, chunksPerRecording: 16, chunksPerPass: 64 };
+/** Erased recordings' rows are removed this long after (their billing interval closed at erase). */
+export const ERASED_ROW_DAYS = 90;
 /** How often the leader reads every running recorded browser's chunks out. */
 export const COLLECT_MS = 30_000;
 /** What one collect of one browser reads out at most; the rest waits for the next pass. */
@@ -220,9 +223,22 @@ const unlease = (browserId: string) => db.update(browsers).set({ recordingLeaseU
 /** The guest's times, kept inside what the browser's own life allows. */
 const clampTime = (t: number, notBefore: number) => Math.min(Math.max(t, notBefore), Date.now());
 
-/** Recordings not deleted that match `where`. */
-async function liveRecordings(where: ReturnType<typeof and>): Promise<number> {
-  const [r] = await db.select({ n: sql<number>`count(*)::int` }).from(browserRecordings).where(and(isNull(browserRecordings.deletedAt), where));
+/**
+ * Whether chunk `seq` of `size` bytes is one the recorder could have written: 'take' it, 'wait' for
+ * the next pass, or 'bad' (the recording ends here, malformed). Under MIN_CHUNK_BYTES only a
+ * recording's last chunk is (closed by its end); while it is open, its newest chunk waits, since
+ * meta.json is written just after a chunk is renamed and may not say yet that the recording ended.
+ */
+export function verdict(meta: { chunks: number; ended_at: number | null }, seq: number, size: number): 'take' | 'wait' | 'bad' {
+  if (size <= 0 || size > MAX_CHUNK_BYTES) return 'bad';
+  if (size >= MIN_CHUNK_BYTES) return 'take';
+  if (meta.ended_at !== null) return seq === meta.chunks - 1 ? 'take' : 'bad';
+  return seq >= meta.chunks - 1 ? 'wait' : 'bad';
+}
+
+/** Recordings that match `where`, deleted ones included: deleting one never makes room. */
+async function countRecordings(where: ReturnType<typeof and>): Promise<number> {
+  const [r] = await db.select({ n: sql<number>`count(*)::int` }).from(browserRecordings).where(where);
   return Number(r?.n ?? 0);
 }
 
@@ -275,7 +291,7 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
     const orgCap = orgMaxBytes();
     let orgStored = Number(org?.stored ?? 0), passBytes = 0;
     const ids = (ls.entries ?? []).filter((e) => e.is_dir && GUEST_ID_RE.test(e.name)).map((e) => e.name).sort().slice(0, RECORDING_CAPS.dirsPerPass);
-    let made = 0, browserLive: number | null = null, orgLastHour: number | null = null;
+    let made = 0, passChunks = 0, browserLive: number | null = null, orgLastHour: number | null = null;
     pass: for (const gid of ids) {
       if (Date.now() > deadline) break;
       // No meta.json yet: a directory the recorder is making (it writes one at once); next pass.
@@ -298,14 +314,17 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
           if (meta.ended_at !== null) await deletePath(sid, guestDir(gid), true);
           continue;
         }
+        const first = verdict(meta, 0, sizes.get(0)!);
+        if (first === 'wait') continue;
+        if (first === 'bad') { console.warn(`[browsers] recording ${gid} of ${b.id}: its first chunk is ${sizes.get(0)} bytes; removed from the guest`); await deletePath(sid, guestDir(gid), true); continue; }
         // What a guest can make the control plane keep is bounded (RECORDING_CAPS): the rest waits.
         if (made >= RECORDING_CAPS.newPerPass) { out.skipped = 'new recordings per read-out'; continue; }
-        browserLive ??= await liveRecordings(eq(browserRecordings.browserId, b.id));
+        browserLive ??= await countRecordings(eq(browserRecordings.browserId, b.id));
         if (browserLive >= RECORDING_CAPS.perBrowser) {
-          console.warn(`[browsers] recording read-out of ${b.id}: it keeps ${browserLive} recordings, its cap; new ones wait in the guest`);
+          console.warn(`[browsers] recording read-out of ${b.id}: it made ${browserLive} recordings, its cap; new ones wait in the guest`);
           out.skipped = 'recordings per browser'; break pass;
         }
-        orgLastHour ??= await liveRecordings(and(eq(browserRecordings.orgId, b.orgId), sql`${browserRecordings.createdAt} > now() - interval '1 hour'`));
+        orgLastHour ??= await countRecordings(and(eq(browserRecordings.orgId, b.orgId), sql`${browserRecordings.createdAt} > now() - interval '1 hour'`));
         if (orgLastHour >= RECORDING_CAPS.orgPerHour) {
           console.warn(`[browsers] recording read-out of ${b.id}: org ${b.orgId} made ${orgLastHour} recordings in the last hour, its cap; new ones wait in the guest`);
           out.skipped = 'new recordings per org per hour'; break pass;
@@ -328,9 +347,15 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
       };
       const aad = recordingAad(rec.orgId, rec.browserId, rec.id);
       const key = openDataKey(rec.keyEnc, aad);
+      let taken = 0;
       while (sizes.has(rec.chunks) && Date.now() <= deadline) {
         const seq = rec.chunks;
         const size = sizes.get(seq)!;
+        if (taken >= RECORDING_CAPS.chunksPerRecording) break;
+        if (passChunks >= RECORDING_CAPS.chunksPerPass) break pass;
+        const v = verdict(meta, seq, size);
+        if (v === 'wait') break;
+        if (v === 'bad') { await endHere(`chunk ${seq} is ${size} bytes, under ${MIN_CHUNK_BYTES} and not its last`, 'error'); break; }
         // Still open well past the length it was created with: a recorder that does not end it.
         if (meta.ended_at === null && rec.startedAt.getTime() + limits.maxSegmentMs + LIMIT_SLACK_MS < Date.now()) {
           await endHere(`still open ${Math.round((Date.now() - rec.startedAt.getTime()) / 60_000)} min after it started, past its ${Math.round(limits.maxSegmentMs / 60_000)} min`, 'limit');
@@ -347,6 +372,9 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
         try { plain = await readGuestFile(sid, chunkFile(gid, seq), MAX_CHUNK_BYTES); }
         catch (e) { if (e instanceof OversizedError) { await endHere(`chunk ${seq} reads over ${MAX_CHUNK_BYTES} bytes`, 'error'); break; } throw e; }
         if (!plain.length || rec.bytes + plain.length > cap) { await endHere(`chunk ${seq} reads ${plain.length} bytes (recording at ${rec.bytes})`, 'error'); break; }
+        const read = verdict(meta, seq, plain.length);
+        if (read === 'wait') break;
+        if (read === 'bad') { await endHere(`chunk ${seq} reads ${plain.length} bytes, under ${MIN_CHUNK_BYTES} and not its last`, 'error'); break; }
         const { sealed, nonce } = sealChunk(key, aad, seq, plain);
         const objectKey = store.keyFor(rec.orgId, rec.browserId, rec.id, seq);
         await store.put(objectKey, sealed);
@@ -371,7 +399,7 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
         }
         rec = moved;
         out.chunks++; out.bytes += plain.length;
-        passBytes += plain.length; orgStored += sealed.length;
+        passBytes += plain.length; orgStored += sealed.length; passChunks++; taken++;
         await deletePath(sid, chunkFile(gid, seq));
         await renew(b.id);
       }
@@ -493,6 +521,10 @@ export async function sweepExpired(now = new Date(), limit = 200): Promise<numbe
       sql`exists (select 1 from ${browserRecordingChunks} c where c.recording_id = ${browserRecordings.id})`))
     .limit(limit);
   for (const r of leftover) await purgeChunks(r.id, r.bucket).catch((e) => console.warn(`[browsers] recording ${r.id}: purge failed: ${(e as Error).message}`));
+  // Erased long ago, nothing left: the row goes (its billing interval closed when it was erased).
+  await db.execute(sql`DELETE FROM browser_recordings WHERE id IN (
+    SELECT r.id FROM browser_recordings r WHERE r.deleted_at < ${new Date(now.getTime() - ERASED_ROW_DAYS * DAY_MS).toISOString()}::timestamptz
+      AND NOT EXISTS (SELECT 1 FROM browser_recording_chunks c WHERE c.recording_id = r.id) LIMIT ${limit})`);
   return n;
 }
 

@@ -102,7 +102,8 @@ async function startRecorder(name: string, extra: object = {}, dir = join(root, 
   // Its holds directory and the "installed" marker the control plane's hold command looks for (guestCmd).
   mkdirSync(`${dir}-holds`, { recursive: true });
   writeFileSync(`${dir}-rec.js`, '// the recorder is installed');
-  writeFileSync(cfg, JSON.stringify({ dir, holdsDir: `${dir}-holds`, chromiumPort: CHROMIUM_PORT, chunkMs: 1500, ffmpeg, ...extra }));
+  // Chunks every 1.5 s, whatever their size, so the tests see several (the real recorder waits for 16 KiB).
+  writeFileSync(cfg, JSON.stringify({ dir, holdsDir: `${dir}-holds`, chromiumPort: CHROMIUM_PORT, chunkMs: 1500, minChunkBytes: 0, ffmpeg, ...extra }));
   rmSync(join(dir, '.ready'), { force: true });
   // Its own process group, so a kill takes its ffmpeg too.
   // Its log beside its directory, for a failure to show.
@@ -662,4 +663,19 @@ test.skipIf(skip)('a still tab keeps every frame at its own time: the first, a k
   expect(times.length).toBe(m.frames);
   expect(times.length).toBeGreaterThanOrEqual(3);
   expect(Math.abs(times[times.length - 1]! - wall)).toBeLessThan(0.3);
+}, 30_000);
+
+test.skipIf(skip)('a chunk is closed at CHUNK_MS only once it holds 16 KiB: only a recording\'s last may be smaller', async () => {
+  await go('/blue');
+  const r = await startRecorder('minchunk', { chunkMs: 500, minChunkBytes: 16 * 1024 });
+  await Bun.sleep(4000);
+  const [id] = recordings(r.dir);
+  const before = readdirSync(join(r.dir, id!)).filter((f) => /^\d{6}\.m4s$/.test(f));
+  await r.stop();
+  const after = readdirSync(join(r.dir, id!)).filter((f) => /^\d{6}\.m4s$/.test(f)).sort();
+  const sizes = after.map((f) => readFileSync(join(r.dir, id!, f)).length);
+  console.log(`[recorder e2e] min chunk: a still tab for 4 s at a 500 ms CHUNK_MS closed ${before.length} chunks; at its end ${after.length}, of ${JSON.stringify(sizes)} bytes`);
+  expect(before.length).toBe(0);
+  expect(after.length).toBe(1);
+  expect(probe(mp4Of(r.dir, id!)).codec).toBe('h264');
 }, 30_000);

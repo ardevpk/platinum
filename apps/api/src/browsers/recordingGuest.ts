@@ -60,6 +60,9 @@ export const recorderConfig = (s: RecorderSettings, restricted = false) =>
 /** The recorder cuts a chunk at 2 MiB (guest/recorder.cjs CHUNK_BYTES) after a whole fragment; one
  *  read out larger than twice that is not its, and is refused. */
 export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+/** The recorder closes a chunk at CHUNK_MS only once it holds this much (guest/recorder.cjs
+ *  MIN_CHUNK_BYTES); only a recording's last chunk, closed by its end, may be smaller. */
+export const MIN_CHUNK_BYTES = 16 * 1024;
 
 /** Root, once per create, before the recorder is written: REC_DIR as the recorder's own, CTL_DIR
  *  and its two directories as root's. A path already there that is a link is removed, not followed. */

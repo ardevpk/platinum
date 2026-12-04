@@ -50,7 +50,9 @@
 // On disk (DIR, REC_UID's, 0700, on the root disk so a pause keeps it): one directory per
 // recording, named <start ms>-<4 chars>, made at its first frame. Its MP4 bytes are cut at fragment
 // boundaries into numbered chunks (000000.m4s holds the init segment first), each written as
-// open.part, fsynced and renamed when it is CHUNK_MS old or CHUNK_BYTES big, so every .m4s is
+// open.part, fsynced and renamed when it is CHUNK_BYTES big, or CHUNK_MS old and MIN_CHUNK_BYTES
+// big (a recording's last chunk, closed by its end, may be smaller: the control plane refuses any
+// other chunk under MIN_CHUNK_BYTES, recordingGuest.ts MIN_CHUNK_BYTES), so every .m4s is
 // complete and never changes again. meta.json says when it started and ended and why. The control
 // plane reads the chunks out in order, stores them, deletes them here, and removes the directory
 // once the recording has ended and every chunk is out. The chunks concatenated are one MP4.
@@ -85,7 +87,7 @@ const DEFAULTS = {
   dir: '/var/lib/pt-recorder', chromiumPort: 9222, ffmpeg: 'ffmpeg',
   holdsDir: '/var/lib/pt-recorder-ctl/holds', restricted: false, filterFile: '/var/lib/pt-browser-launch/cdp-filter.cjs',
   maxFps: 5, sustainedFps: 2, sustainedMs: 3000, pollFps: 1, stillMs: 2000, captureTimeoutMs: 2000, visibilityTimeoutMs: 2000, otherTabTimeoutMs: 300, hiddenRecheckMs: 2000, unreadRecheckMs: 5000, noTabMs: 1000, jitter: 0.2, busyPressure: 0.25, calmPressure: 0.1, maxWidth: 1280, maxHeight: 800, jpegQuality: 70, crf: 30, preset: 'veryfast',
-  chunkMs: 30000, chunkBytes: 2 * 1024 * 1024, keepaliveMs: 5000, fsyncMs: 1000, clockStepMs: 5000,
+  chunkMs: 30000, chunkBytes: 2 * 1024 * 1024, minChunkBytes: 16 * 1024, keepaliveMs: 5000, fsyncMs: 1000, clockStepMs: 5000,
   maxSegmentMs: 4 * 3600 * 1000, maxSegmentBytes: 1024 * 1024 * 1024, maxBacklogBytes: 512 * 1024 * 1024,
 };
 let fileCfg = {};
@@ -299,7 +301,7 @@ class Recording {
   }
   fragmentDone() {
     const t = now();
-    if (this.partBytes >= CFG.chunkBytes || t - this.partAt >= CFG.chunkMs) this.closeChunk();
+    if (this.partBytes >= CFG.chunkBytes || (t - this.partAt >= CFG.chunkMs && this.partBytes >= CFG.minChunkBytes)) this.closeChunk();
     else if (t - this.syncedAt >= CFG.fsyncMs) { fs.fsyncSync(this.fd); this.syncedAt = t; }
     if (this.bytes + this.partBytes >= CFG.maxSegmentBytes) setImmediate(() => { if (current === this) end('limit'); });
   }

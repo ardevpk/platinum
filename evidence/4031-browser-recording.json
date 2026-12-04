@@ -70,6 +70,22 @@
   ],
   "tests": [
     {
+      "id": "apps/api/src/browsers/recordings.int.test.ts (review round 3: tiny chunks, counts with deleted rows)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts on a clone of a migrated platinum_test_br4031 (11 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each part reverted alone fails its test (5 of 5): 1-byte chunks taken, no per-recording or per-pass chunk cap, caps counting only undeleted rows, erased rows never removed."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (a chunk closes at CHUNK_MS only once it holds 16 KiB)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/recorder.e2e.test.ts (16 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 1daff8808's recorder.cjs a still tab's recording closed a 2420-byte chunk before its 224-byte last one; the control plane would refuse it as malformed."
+    },
+    {
       "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (review round 2: busy hidden tab, popup, still tab)",
       "kind": "e2e",
       "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/recorder.e2e.test.ts (15 pass 0 fail)",
