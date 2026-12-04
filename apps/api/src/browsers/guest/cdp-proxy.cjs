@@ -25,15 +25,22 @@
 //    ours first, the page's script after, whatever the client is and whenever it attached.
 //    The session never enables the Runtime domain, so it adds nothing a page can see.
 //
-//    That hold is the target's first document only. A navigation the client starts goes ahead,
-//    and on a busy browser Chromium committed it before our commands reached the page: a Windows
-//    fingerprint's page had no navigator.share (CI 2026-12-04; 1 run in 60 here, four at a time on
-//    four loaded cores). So a client hears of a new page (Target.attachedToTarget, which Chromium
-//    sends before its attachToTarget and createTarget answers) once this session has prepared it,
-//    or after PREPARE_WAIT_MS, and all Chromium sends that client meanwhile waits behind it, in
-//    order. Not covered: a page created with a URL (Target.createTarget's url) navigates as it is
-//    made, so on a loaded browser its first document can still start before the script; and a
-//    browser with console_events, relayed byte for byte (part 4), holds no client.
+//    Two gaps in that hold, both seen on a loaded browser (CI 2026-12-04: a Windows fingerprint's
+//    page without navigator.share). Chromium lets a held target go as soon as it reads the release,
+//    while a command for the page's renderer may still be on its way: so the release is sent once
+//    everything before it is answered, and a client is let in once the pages already there are
+//    prepared. And a page created with a URL (Target.createTarget's url, in any browser context)
+//    starts its navigation before any session holds it: 21 such pages in 200 on two loaded cores
+//    ran their first document without the script. So a client's createTarget with a URL waits
+//    while the session pauses document requests at the browser (Fetch, request stage), and the
+//    page's request goes on once the page is prepared (a page's own frames go at once); the pause
+//    ends then, or after PREPARE_WAIT_MS twice over. The page keeps its one history entry. Only
+//    then: every other first document is held by the target's own hold (a client's navigation,
+//    window.open, a target=_blank link, a new browser context), and a pause always on would send
+//    every page's every document request through this process, a loaded guest's slowest part.
+//    Not held: a page created with a URL through a browser with console_events, relayed byte for
+//    byte (part 4); a document with no request of its own (a data: URL, one a service worker
+//    answers).
 //
 //    A client upgrade waits (up to INJECTOR_WAIT_MS) for the session to be attached, so no target a
 //    client opens can start before it. Should the session be down, clients still get through
@@ -109,7 +116,7 @@ const http = require('http'), net = require('net'), path = require('path');
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
 const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 const INJECTOR_WAIT_MS = 5000;
-/** The longest a client waits to hear of a new page until the injector session has prepared it (part 2). */
+/** The longest a target is held for the injector session to prepare it, its document request too (part 2). */
 const PREPARE_WAIT_MS = 2000;
 /** The create's console_events (browsers/service.ts): part 4 is off. The create puts it in the env
  *  (image.ts CONSOLE_EVENTS_ENV) and writes it as a file beside the launch settings
@@ -201,7 +208,10 @@ function matchVersion(f, product) {
 // `ok` says whether the session is attached now; an upgrade polls it, so a session opened again
 // (a new `ready`) while the upgrade waits still lets it through. `targets`: by target id, whether
 // the session has attached it (`seen`) and prepared it (`done`), and a promise that settles then.
-const injector = { ws: null, ready: null, ok: false, targets: new Map() };
+// `call` sends the session a command; `held` counts the pages being created with a URL whose
+// documents it pauses, `admitting` the paused requests not yet let go, and `fetching` is the
+// Fetch.enable on its way or answered.
+const injector = { ws: null, ready: null, ok: false, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null };
 let markReady = () => {};
 const resetReady = () => { injector.ok = false; injector.ready = new Promise((r) => { markReady = () => { injector.ok = true; r(); }; }); };
 resetReady();
@@ -210,15 +220,39 @@ const preparation = (id) => {
   if (!t) { t = { seen: false, done: false }; t.p = new Promise((r) => { t.end = () => { t.done = true; r(); }; }); injector.targets.set(id, t); }
   return t;
 };
-/** Settles once the session has prepared the target, or after PREPARE_WAIT_MS; null when there
- *  is nothing to wait for (no session, or the target is prepared). */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Settles once the session has prepared the target, or after PREPARE_WAIT_MS. */
 function prepared(id) {
-  if (!injector.ok || !injector.ws) return null;
   const t = preparation(id);
-  if (t.done) return null;
-  return Promise.race([t.p, new Promise((r) => setTimeout(r, PREPARE_WAIT_MS))])
+  if (t.done) return Promise.resolve();
+  return Promise.race([t.p, sleep(PREPARE_WAIT_MS)])
     // One the session never saw (it was down, or the target is gone) is not kept.
     .then(() => { if (!t.seen && injector.targets.get(id) === t) injector.targets.delete(id); });
+}
+/** A page a client is creating with a URL: the session pauses every document request at the
+ *  browser (admit) until `end` is called, or after PREPARE_WAIT_MS twice over. `on` settles once
+ *  they are paused. Null with no session. */
+function holdDocuments() {
+  const call = injector.ok && injector.call;
+  if (!call) return null;
+  injector.held++;
+  if (!injector.fetching) injector.fetching = call('Fetch.enable', { patterns: [{ resourceType: 'Document', requestStage: 'Request' }] });
+  let over = false;
+  const end = () => {
+    if (over || injector.call !== call) return;
+    over = true;
+    injector.held--;
+    unpause();
+  };
+  setTimeout(end, 2 * PREPARE_WAIT_MS);
+  return { on: injector.fetching, end };
+}
+/** Document requests stop being paused once no page is being created and none is left paused
+ *  (one Fetch.disable lets go of every paused request, its page prepared or not). */
+function unpause() {
+  if (injector.held || injector.admitting || !injector.fetching) return;
+  injector.fetching = null;
+  injector.call('Fetch.disable');
 }
 
 function startInjector() {
@@ -232,7 +266,10 @@ function startInjector() {
     pending.set(i, resolve);
     ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
   });
-  const retry = (ms = 1000) => { injector.ws = null; injector.targets.clear(); resetReady(); setTimeout(startInjector, ms); };
+  const retry = (ms = 1000) => {
+    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null });
+    injector.targets.clear(); resetReady(); setTimeout(startInjector, ms);
+  };
 
   (async () => {
     const v = await browserVersion();
@@ -244,7 +281,8 @@ function startInjector() {
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
-      if (msg.method === 'Target.attachedToTarget') {
+      if (msg.method === 'Fetch.requestPaused') admit(ws, msg.params);
+      else if (msg.method === 'Target.attachedToTarget') {
         const t = preparation(msg.params.targetInfo.targetId);
         t.seen = true;
         prepare(ws, f, msg.params).then(t.end);
@@ -252,8 +290,11 @@ function startInjector() {
     };
     ws.onopen = async () => {
       injector.ws = ws;
+      injector.call = (method, params) => send(ws, method, params);
       const r = await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
       if (!r) { ws.close(); return; }
+      // The targets there already (the start page) are prepared before any client is let in.
+      await Promise.race([Promise.all([...injector.targets.values()].map((t) => t.p)), sleep(INJECTOR_WAIT_MS)]);
       log(`injector attached (${v.product})`);
       markReady();
     };
@@ -290,8 +331,26 @@ function startInjector() {
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
     }
-    if (waitingForDebugger) all.push(q('Runtime.runIfWaitingForDebugger'));
-    return Promise.all(all).catch(() => {});
+    // Chromium lets a held target go as soon as it reads the release, with a command for its
+    // renderer still on its way: so the release goes once everything before it is answered (or
+    // after PREPARE_WAIT_MS: a target is never held for good).
+    const done = Promise.race([Promise.all(all).catch(() => {}), sleep(PREPARE_WAIT_MS)]);
+    return waitingForDebugger ? done.then(() => q('Runtime.runIfWaitingForDebugger')) : done;
+  }
+
+  /** A document request paused at the browser (holdDocuments): it goes on once its page is
+   *  prepared, or after PREPARE_WAIT_MS. A frame the session has not attached is a page whose
+   *  attach is on its way (Chromium tells the session of a page made with a URL after its request
+   *  starts) or a page's own frame, which goes at once. */
+  async function admit(ws, { requestId, frameId }) {
+    injector.admitting++;
+    const known = injector.targets.has(frameId)
+      || (await send(ws, 'Target.getTargetInfo', { targetId: frameId }))?.targetInfo?.type === 'page';
+    if (known) await prepared(frameId);
+    send(ws, 'Fetch.continueRequest', { requestId });
+    if (injector.ws !== ws) return;
+    injector.admitting--;
+    unpause();
   }
 }
 
@@ -459,15 +518,17 @@ function hide(c, u, first) {
     for (const b of bufs) ok = to.write(b) && ok;
     if (!ok && !from.isPaused()) { from.pause(); to.once('drain', () => from.resume()); }
   };
-  // A new page's session reaches the client once the injector has prepared the page (part 2):
-  // until then, all that is on its way to the client waits, in order.
-  let holds = 0, held = [];
-  const down = (...bufs) => (holds ? void held.push(bufs) : write(c, u, ...bufs));
-  const hold = (p) => {
-    holds++;
-    p.then(() => { if (--holds) return; const q = held; held = []; for (const b of q) write(c, u, ...b); });
+  const toClient = (o) => { const b = Buffer.from(JSON.stringify(o)); write(c, u, frameHead(1, b.length), b); };
+  // A page created with a URL navigates as Chromium makes it, before any session holds it (part 2):
+  // the client's Target.createTarget, and all it sends after, waits until the injector pauses
+  // document requests; `creating`, by the command's id, ends that pause once the page is prepared.
+  let gates = 0, gated = [];
+  const creating = new Map();
+  const up = (...bufs) => (gates ? void gated.push(bufs) : write(u, c, ...bufs));
+  const gate = (p) => {
+    gates++;
+    p.then(() => { if (--gates) return; const q = gated; gated = []; for (const b of q) write(u, c, ...b); });
   };
-  const toClient = (o) => { const b = Buffer.from(JSON.stringify(o)); down(frameHead(1, b.length), b); };
   const emit = (sessionId, method, params) => toClient({ method, params, sessionId });
   /** One command of the proxy's own in a client's session: its result, or null. */
   const call = (sessionId, method, params) => new Promise((resolve) => {
@@ -545,14 +606,18 @@ function hide(c, u, first) {
   }
 
   const fromClient = frames(true, (p, raw, op) => {
-    if (!p) return write(u, c, raw);
+    if (!p) return up(raw);
     const text = p.toString();
     let m = null;
-    if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)
+    if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument)|Target\.createTarget)"/.test(text)
       || text.includes('--playwright--set--content--')) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
     }
     const s = m && sessions.get(m.sessionId), q = (m && m.params) || {};
+    if (m && m.method === 'Target.createTarget' && typeof q.url === 'string' && !/^(about:blank)?$/.test(q.url)) {
+      const h = holdDocuments();
+      if (h) { creating.set(m.id, { sessionId: m.sessionId, end: h.end }); gate(h.on); }
+    }
     if (s) {
       if (m.method === 'Runtime.enable') return enable(m.sessionId, s, m.id).catch(close);
       if (m.method === 'Runtime.disable') { s.on = false; s.contexts.clear(); s.bindings.clear(); return toClient({ id: m.id, result: {}, sessionId: m.sessionId }); }
@@ -582,16 +647,22 @@ function hide(c, u, first) {
       if (m.method === 'Page.addScriptToEvaluateOnNewDocument' && q.worldName) s.worlds.add(q.worldName);
       if (m.method === 'Page.createIsolatedWorld') worlds.set(m.id, { sessionId: m.sessionId, frameId: q.frameId, name: q.worldName || '' });
     }
-    write(u, c, frameHead(op, p.length, true), p);
+    up(frameHead(op, p.length, true), p);
   }, MAX_MESSAGE);
 
   const fromChromium = frames(false, (p, raw, op) => {
-    const pass = () => (raw ? down(raw) : down(frameHead(op, p.length), p));
-    if (!p) return down(raw);
+    const pass = () => (raw ? write(c, u, raw) : write(c, u, frameHead(op, p.length), p));
+    if (!p) return write(c, u, raw);
     const h = /^\{"(?:id":(\d+)|method":"(Target\.attachedToTarget|Target\.detachedFromTarget|Page\.frameNavigated|Page\.frameDetached)")/.exec(p.toString('latin1', 0, 64));
     const id = h && Number(h[1]);
-    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id))) return pass();
+    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id) && !creating.has(id))) return pass();
     const m = JSON.parse(p.toString()), q = m.params || {}, s = sessions.get(m.sessionId);
+    const made = h[1] && creating.get(id);
+    if (made && made.sessionId === m.sessionId) {
+      creating.delete(id);
+      if (m.result && m.result.targetId) prepared(m.result.targetId).then(made.end); else made.end();
+      return pass();
+    }
     if (h[1] && mine.has(key(m.sessionId, id))) { mine.get(key(m.sessionId, id))(m.result || null); return mine.delete(key(m.sessionId, id)); }
     if (h[1] && !worlds.has(id)) return pass();
     if (worlds.has(id)) {
@@ -606,8 +677,6 @@ function hide(c, u, first) {
         sessions.set(q.sessionId, { type: t.type, target: t.targetId, url: t.url, on: false, contexts: new Map(), frames: new Map(),
           worlds: new Set(), bindings: new Map(), stubs: new Map() });
       }
-      const ready = t.type === 'page' && prepared(t.targetId);
-      if (ready) hold(ready);
     } else if (h[2] === 'Target.detachedFromTarget') sessions.delete(q.sessionId);
     else if (s && s.on && h[2] === 'Page.frameDetached') gone(m.sessionId, s, q.frameId);
     else if (s && s.on && q.frame) {
