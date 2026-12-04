@@ -77,6 +77,9 @@ describe('settings', () => {
     expect(() => parseCaches('a:relative', 'x', 'p')).toThrow(/absolute/);
     expect(() => parseCaches('a:/x/../etc', 'x', 'p')).toThrow(/absolute/);
     expect(() => parseCaches('a:/x,a:/y', 'x', 'p')).toThrow(/twice/);
+    // The API refuses a tag over 63 characters, so the executor does too (a long {project} slug).
+    expect(() => parseCaches(`npm-{project}:/c`, 'x', 'p'.repeat(60))).toThrow(/1-63/);
+    expect(parseCaches(`n-{project}:/c`, 'x', 'p'.repeat(61))[0]!.tag).toHaveLength(63);
     expect(() => parseCaches('a:/x:0', 'x', 'p')).toThrow(/range/);
     // The API mounts no volume under the system dirs (vol/paths.ts): refused here first.
     expect(() => parseCaches('a:/root/.npm', 'x', 'p')).toThrow(/under \/root/);

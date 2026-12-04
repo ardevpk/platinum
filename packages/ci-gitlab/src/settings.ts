@@ -69,7 +69,8 @@ const TTL_DEFAULT = 3_600;
 // Margin over GitLab's own job timeout: the VM must outlive the job by enough
 // to run after_script, upload artifacts and finish, but not by hours.
 const TTL_MARGIN = 900;
-const CACHE_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+// The API's own rule (apps/api runners/apiCaches.ts CACHE_TAG_RE): a longer tag is refused at create.
+const CACHE_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 function pick(env: Env, key: string): string | undefined {
   const v = env[key];
@@ -116,7 +117,7 @@ export function parseCaches(v: string, what: string, projectSlug: string): Cache
     let size_gb: number | undefined;
     const sm = /^(.*):(\d+)$/.exec(path);
     if (sm) { path = sm[1]!; size_gb = Number(sm[2]); }
-    if (!CACHE_TAG_RE.test(tag)) throw new ConfigError(`${what}: cache tag '${tag}' must be 1-128 of [A-Za-z0-9._-]`);
+    if (!CACHE_TAG_RE.test(tag)) throw new ConfigError(`${what}: cache tag '${tag}' must be 1-63 of [A-Za-z0-9._-], starting with a letter or digit`);
     if (!path.startsWith('/') || path.split('/').includes('..') || path === '/') {
       throw new ConfigError(`${what}: cache path '${path}' must be an absolute path below /`);
     }
