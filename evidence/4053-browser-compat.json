@@ -40,7 +40,7 @@
       "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/ src/api/browsers.reservedMetadata.test.ts: 146 pass, 0 fail across 8 files at 16c026ed0d00 (contract.test.ts with Playwright against Chromium 1255); 117 pass across 6 files at 14a1cbcda076",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the Browserbase router reading the key from another header (x-browserbase-key), contract.test.ts fails 7 of 13. With the sources of review head 6bf0a8fad: routes.test 5 of 12 fail (read-only key charged, list and release-all uncharged, no region hand-off, malformed ids forwarded), contract.test 3 of 16 (operator token accepted, a failed save hidden by the SDK retry, a second profile per retried create), reservedMetadata 2 of 4 (pt.compat. keys accepted natively), a 3 MiB page list read whole, a forwarded refusal cached."
+      "without_change": "Sources of review head 6bf0a8fad: routes.test 5 of 12 fail (read-only key charged, walks uncharged, no region hand-off, bad ids forwarded), contract.test 3 of 16 (operator token accepted, failed save hidden by SDK retry, profile per retry), reservedMetadata 2 of 4; a 3 MiB page list read whole."
     },
     {
       "id": "verify/giga/checks_compat_browsers.py::compat.browserbase_steel_sdk",
