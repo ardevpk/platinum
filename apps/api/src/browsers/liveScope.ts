@@ -214,15 +214,25 @@ const RETRIED_ACTION = (method: string) => method.startsWith('Input.') || method
  *  would keep swallowing the person's clicks). */
 const RETRY_LOOKUP = (m: any) => m.method === 'Runtime.callFunctionOn' && m.params?.returnByValue !== true;
 
+/** How long a refused action waits for its retry's lookup. Playwright looks the element up again
+ *  20 ms after the refusal reaches it (frames.ts retryWithProgressAndBackoff); a lookup later than
+ *  this is not that retry, and goes on. */
+export const CARRY_MS = 1500;
+const CARRIED_MAX = 64;
+
 /** What the gate keeps for one agent connection across its messages (liveRelay.ts holds one each). */
 export type GateState = {
-  /** block "input": an action just refused (RETRIED_ACTION), and the handoff that refused it. The
-   *  connection's next RETRY_LOOKUP during that handoff is answered with the same refusal,
-   *  thrown, so a Playwright locator action ends with it instead of retrying until its timeout.
-   *  The next one in any other handoff drops it. */
-  refusedAction?: { gate: string; message: string };
+  /** block "input": the action last refused on each CDP session (RETRIED_ACTION; '' for none),
+   *  the handoff that refused it and when. The session's next RETRY_LOOKUP during that handoff,
+   *  within CARRY_MS, is answered with the same refusal, thrown, so a Playwright locator action
+   *  ends with it instead of retrying until its timeout. A lookup on another session (another
+   *  tab), a later one, or one in another handoff goes on, and drops it. An action in an
+   *  out-of-process iframe looks its element up on the iframe's session, so it is not carried
+   *  to: Playwright retries it until its timeout, as without this. */
+  refusedAction: Map<string, { gate: string; message: string; at: number }>;
 };
-export const newGateState = (): GateState => ({});
+export const newGateState = (): GateState => ({ refusedAction: new Map() });
+const sessionOf = (m: any) => (typeof m.sessionId === 'string' ? m.sessionId : '');
 
 /** The execution context a refused Runtime.evaluate named (its session, and contextId or
  *  uniqueContextId). Playwright sends one to set a context up (its utility and injected scripts:
@@ -261,13 +271,18 @@ export function gateCommand(text: string, gate: Gate, st?: GateState): { forward
       const context = m.method === 'Runtime.evaluate' ? refusedContext(m) : undefined;
       return { reply: thrownAnswer(id, m.sessionId, message), ...(context ? { context } : {}) };
     }
-    if (st && gate.block === 'input' && RETRIED_ACTION(m.method)) st.refusedAction = { gate: gate.id, message };
+    if (st && gate.block === 'input' && RETRIED_ACTION(m.method)) {
+      const sid = sessionOf(m);
+      st.refusedAction.delete(sid);
+      if (st.refusedAction.size >= CARRIED_MAX) st.refusedAction.delete(st.refusedAction.keys().next().value!);
+      st.refusedAction.set(sid, { gate: gate.id, message, at: Date.now() });
+    }
     return gateError(id, m.sessionId, -32000, message);
   }
-  if (st?.refusedAction && RETRY_LOOKUP(m)) {
-    const { gate: by, message } = st.refusedAction;
-    st.refusedAction = undefined;
-    if (by === gate.id) return { reply: thrownAnswer(id, m.sessionId, message) };
+  const carried = st && RETRY_LOOKUP(m) ? st.refusedAction.get(sessionOf(m)) : undefined;
+  if (carried) {
+    st!.refusedAction.delete(sessionOf(m));
+    if (carried.gate === gate.id && Date.now() - carried.at <= CARRY_MS) return { reply: thrownAnswer(id, m.sessionId, carried.message) };
   }
   const release = gate.block === 'all' ? RELEASE_ONLY[m.method] : undefined;
   if (release) {

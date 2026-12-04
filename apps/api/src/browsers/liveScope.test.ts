@@ -2,9 +2,9 @@
 // commands a view and a control link may send, what an agent loses while a person has control,
 // and that a token's scope cannot be changed by whoever holds it.
 
-import { expect, test } from 'bun:test';
+import { expect, setSystemTime, test } from 'bun:test';
 import {
-  filter, gateCommand, gateEvent, handoffRefuses, newGateState, parseMessage, screencastFrame, thrownAnswer, POLICIES, CONTROL_METHODS, RELAY_ANSWERS, VIEW_METHODS,
+  CARRY_MS, filter, gateCommand, gateEvent, handoffRefuses, newGateState, parseMessage, screencastFrame, thrownAnswer, POLICIES, CONTROL_METHODS, RELAY_ANSWERS, VIEW_METHODS,
 } from './liveScope';
 import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './live';
 import { verifyPreviewToken } from '../../../edge/src/previewToken';
@@ -261,32 +261,46 @@ test('handoff: the agent\'s refused script is answered as the script throwing th
   expect(thrownAnswer(3, undefined, 'm')).not.toContain('sessionId');
 });
 
-test('handoff block "input": a refused action carries to the connection\'s next handle lookup (Runtime.callFunctionOn), once, in the same handoff', () => {
+test('handoff block "input": a refused action carries to its session\'s next handle lookup (Runtime.callFunctionOn), once, soon, in the same handoff', () => {
   const gate = { id: 'hnd_I', block: 'input' as const };
   const st = newGateState();
   const send = (m: object, g = gate) => told(gateCommand(JSON.stringify(m), g, st));
   const click = 'Input.dispatchMouseEvent is refused: a person has control of this browser (handoff hnd_I); retry once it ends';
-  expect(send({ id: 1, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 1, y: 1 }, sessionId: 'S' })).toEqual({ error: click });
-  // Reads go on, and the refusal waits: a Runtime.evaluate, and a call that returns a value (as
-  // Playwright's cleanup of the attempt, the stop of its hit-target interceptor, does).
-  expect(send({ id: 2, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' })).toBe(null);
-  expect(send({ id: 3, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '(h) => h.stop()', objectId: 'o', returnByValue: true }, sessionId: 'S' })).toBe(null);
-  // The lookup a locator action's next attempt starts with (a handle; on any session: an iframe's
-  // is its own) ends it.
-  expect(send({ id: 4, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' }, sessionId: 'F' })).toEqual({ thrown: click, description: `Error: ${click}` });
-  expect(send({ id: 5, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' }, sessionId: 'S' })).toBe(null);
-  // A file input carries too; a refused navigation (Playwright does not retry page.goto) does not.
-  expect(send({ id: 6, method: 'DOM.setFileInputFiles', params: { files: [], nodeId: 1 } })).toHaveProperty('error');
-  expect(send({ id: 7, method: 'Runtime.callFunctionOn', params: { returnByValue: false } })).toHaveProperty('thrown');
-  expect(send({ id: 8, method: 'Page.navigate', params: { url: 'https://a.example/' } })).toHaveProperty('error');
-  expect(send({ id: 9, method: 'Runtime.callFunctionOn', params: {} })).toBe(null);
-  // A later handoff does not inherit an earlier one's refusal.
-  send({ id: 10, method: 'Input.insertText', params: { text: 'x' } });
-  expect(send({ id: 11, method: 'Runtime.callFunctionOn', params: {} }, { id: 'hnd_J', block: 'input' })).toBe(null);
-  expect(st.refusedAction).toBeUndefined();
-  // Judged alone (no connection state), a read is a read.
-  gateCommand(JSON.stringify({ id: 12, method: 'Input.insertText', params: { text: 'x' } }), gate);
-  expect(told(gateCommand(JSON.stringify({ id: 13, method: 'Runtime.callFunctionOn', params: {} }), gate))).toBe(null);
+  const lookup = (id: number, sessionId?: string) => ({ id, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' }, ...(sessionId ? { sessionId } : {}) });
+  try {
+    expect(send({ id: 1, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 1, y: 1 }, sessionId: 'S' })).toEqual({ error: click });
+    // Reads go on, and the refusal waits: a Runtime.evaluate, and a call that returns a value (as
+    // Playwright's cleanup of the attempt, the stop of its hit-target interceptor, does).
+    expect(send({ id: 2, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' })).toBe(null);
+    expect(send({ id: 3, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '(h) => h.stop()', objectId: 'o', returnByValue: true }, sessionId: 'S' })).toBe(null);
+    // A lookup on another session (another tab) is that tab's own: it goes on, and the refusal waits.
+    expect(send(lookup(4, 'T'))).toBe(null);
+    // The lookup a locator action's next attempt starts with, on the refused action's session, ends it; once.
+    expect(send(lookup(5, 'S'))).toEqual({ thrown: click, description: `Error: ${click}` });
+    expect(send(lookup(6, 'S'))).toBe(null);
+    // A file input carries too (no session: the browser's own); a refused navigation (Playwright does not retry page.goto) does not.
+    expect(send({ id: 7, method: 'DOM.setFileInputFiles', params: { files: [], nodeId: 1 } })).toHaveProperty('error');
+    expect(send({ id: 8, method: 'Runtime.callFunctionOn', params: { returnByValue: false } })).toHaveProperty('thrown');
+    expect(send({ id: 9, method: 'Page.navigate', params: { url: 'https://a.example/' }, sessionId: 'S' })).toHaveProperty('error');
+    expect(send(lookup(10, 'S'))).toBe(null);
+    // Not later than CARRY_MS: a lookup after that is not the action's retry.
+    send({ id: 11, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S' });
+    setSystemTime(new Date(Date.now() + CARRY_MS + 100));
+    expect(send(lookup(12, 'S'))).toBe(null);
+    setSystemTime();
+    // A later handoff does not inherit an earlier one's refusal.
+    send({ id: 13, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S' });
+    expect(send(lookup(14, 'S'), { id: 'hnd_J', block: 'input' })).toBe(null);
+    expect(st.refusedAction.size).toBe(0);
+    // Bounded: one entry per session, at most 64 sessions.
+    for (let i = 0; i < 100; i++) send({ id: 100 + i, method: 'Input.insertText', params: { text: 'x' }, sessionId: `S${i}` });
+    expect(st.refusedAction.size).toBe(64);
+    // Judged alone (no connection state), a read is a read.
+    gateCommand(JSON.stringify({ id: 15, method: 'Input.insertText', params: { text: 'x' } }), gate);
+    expect(told(gateCommand(JSON.stringify(lookup(16)), gate))).toBe(null);
+  } finally {
+    setSystemTime();
+  }
 });
 
 test('handoff block "all": a refused Runtime.evaluate names the execution context it named, for the relay to announce again', () => {

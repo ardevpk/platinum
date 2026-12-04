@@ -47,9 +47,15 @@ let context: BrowserContext;
 const PAGE = (title: string) => `<title>${title}</title><style>body{margin:0}button,input{position:absolute;left:0;width:300px;height:80px}</style>
 <button id=go style="top:0" onclick="document.title='clicked'">go</button><input id=pw style="top:100px">
 <button id=person style="top:200px" onclick="document.title='person'">person</button>`;
+/** A page whose main thread is busy from 300 ms after it loads, for 1.5 s: an evaluate sent then
+ *  is answered only after it. */
+const BUSY = `<script>setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1500); }, 300)</script>`;
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: (req) => new Response(PAGE(new URL(req.url).pathname === '/next' ? 'next' : 'ready'), { headers: { 'content-type': 'text/html' } }),
+  fetch: (req) => {
+    const path = new URL(req.url).pathname;
+    return new Response(PAGE(path === '/next' ? 'next' : 'ready') + (path === '/busy' ? BUSY : ''), { headers: { 'content-type': 'text/html' } });
+  },
 });
 const SITE = () => `http://127.0.0.1:${site.port}/`;
 
@@ -271,5 +277,28 @@ test.skipIf(skip)('block "all": an evaluate in flight when the handoff starts fa
   expect(r.error).toContain('the answer is withheld: a person has control of this browser (handoff hnd_PW_LATE); retry once it ends');
   expect(r.value).toBeUndefined();
   expect(await page.evaluate<string>('document.title')).toBe('ready');
+  await page.close();
+}, 30_000);
+
+test.skipIf(skip)('block "all": a context set up by an evaluate in flight when the handoff starts works once it ends', async () => {
+  // The review's probe: the first evaluate in a fresh context sends Playwright's set-up of the
+  // context first; the page is busy, so the handoff starts while it is in flight and its answer is
+  // withheld. Playwright keeps that outcome for the context unless the context is announced again.
+  const { page } = await agentPage('busy');
+  await Bun.sleep(450);
+  const first = outcome(() => page.evaluate('document.title'));
+  await Bun.sleep(100);
+  const during = await handoff('hnd_PW_SETUP', 'all', () => first);
+  await Bun.sleep(200);
+  const after = {
+    evaluate: await outcome(() => page.evaluate('document.title')),
+    again: await outcome(() => page.evaluate('document.title')),
+    click: await outcome(() => page.locator('#go').click({ timeout: ACTION_TIMEOUT })),
+  };
+  console.log(`[live pw] block all, set-up in flight: during ${told({ evaluate: during })}; after ${told(after)}`);
+  expect(during.error).toContain('the answer is withheld: a person has control of this browser (handoff hnd_PW_SETUP); retry once it ends');
+  expect([after.evaluate.value, after.again.value]).toEqual(['ready', 'ready']);
+  expect(after.click.error).toBeUndefined();
+  expect(await page.evaluate<string>('document.title')).toBe('clicked');
   await page.close();
 }, 30_000);

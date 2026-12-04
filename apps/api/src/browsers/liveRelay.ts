@@ -86,8 +86,9 @@ type LiveState = {
  *  the relay's own (negative, from the same counter) and mapped back to the agent's on answer. */
 type Own = { next: number; pending: Set<number>; remap: Map<number, unknown> };
 /** An agent's connection: the gate's state for it (liveScope.ts GateState), and its execution
- *  contexts as Chromium announced them, by session ('' for the browser's own) and id. */
-type AgentState = { gate: GateState; contexts: Map<string, Map<number, any>> };
+ *  contexts as Chromium announced them (trackContexts), by session ('' for the browser's own)
+ *  and id. */
+type AgentState = { gate: GateState; contexts: Map<string, { sessionId: string; context: Context }> };
 type CdpTag = { live?: LiveState; agent?: AgentState; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
 
@@ -308,48 +309,75 @@ const withheld = (m: any, gateId: string) => {
  *  starts so, and no other message of the agent's is parsed for this. */
 const CONTEXT_EVENT = '{"method":"Runtime.executionContext';
 const DETACHED_EVENT = '{"method":"Target.detachedFromTarget"';
-const CONTEXTS_PER_SESSION_MAX = 1024;
+/** What one connection may keep, whatever the page or the agent names its contexts: an event
+ *  larger than CONTEXT_EVENT_MAX is not kept (Chromium's own are a few hundred bytes; an isolated
+ *  world's name is the agent's to choose, up to the message cap), and at most CONTEXTS_MAX
+ *  contexts, the oldest going first. So a connection keeps at most CONTEXTS_MAX x
+ *  CONTEXT_EVENT_MAX of them, however many sessions it attaches. */
+export const CONTEXT_EVENT_MAX = 4096;
+export const CONTEXTS_MAX = 512;
+
+/** An execution context as an announcement needs it: Chromium's description, its fields only. */
+type Context = { id: number; origin?: string; name?: string; uniqueId?: string; auxData?: { frameId?: string; isDefault?: boolean; type?: string } };
+function slim(c: any): Context {
+  const a = c.auxData && typeof c.auxData === 'object' ? c.auxData : undefined;
+  const str = (k: string, o: any) => (typeof o[k] === 'string' ? { [k]: o[k] as string } : {});
+  return {
+    id: c.id, ...str('origin', c), ...str('name', c), ...str('uniqueId', c),
+    ...(a ? { auxData: { ...str('frameId', a), ...(typeof a.isDefault === 'boolean' ? { isDefault: a.isDefault } : {}), ...str('type', a) } } : {}),
+  };
+}
+const contextKey = (sessionId: string, id: number) => `${sessionId}\n${id}`;
+function dropSession(cx: AgentState['contexts'], sessionId: string) {
+  for (const [k, v] of cx) if (v.sessionId === sessionId) cx.delete(k);
+}
 
 /** One Chromium message to an agent: its execution contexts as announced (created, destroyed,
  *  cleared, and a session's when it detaches), with or without a handoff, so a context a handoff
  *  refuses a Runtime.evaluate in, even one made before it, can be announced again. */
 function trackContexts(cx: AgentState['contexts'], text: string) {
   if (!text.startsWith(CONTEXT_EVENT) && !text.startsWith(DETACHED_EVENT)) return;
+  const created = text.startsWith('{"method":"Runtime.executionContextCreated"');
+  if (created && text.length > CONTEXT_EVENT_MAX) return;
   const m = parseMessage(text);
   if (!m) return;
   const sid = typeof m.sessionId === 'string' ? m.sessionId : '';
   if (m.method === 'Runtime.executionContextCreated') {
     const c = m.params?.context;
     if (!c || typeof c !== 'object' || !Number.isSafeInteger(c.id)) return;
-    let s = cx.get(sid);
-    if (!s) cx.set(sid, (s = new Map()));
-    if (!s.has(c.id) && s.size >= CONTEXTS_PER_SESSION_MAX) s.delete(s.keys().next().value!);
-    s.set(c.id, c);
+    const k = contextKey(sid, c.id);
+    cx.delete(k);
+    if (cx.size >= CONTEXTS_MAX) cx.delete(cx.keys().next().value!);
+    cx.set(k, { sessionId: sid, context: slim(c) });
   } else if (m.method === 'Runtime.executionContextDestroyed') {
-    cx.get(sid)?.delete(m.params?.executionContextId);
+    if (Number.isSafeInteger(m.params?.executionContextId)) cx.delete(contextKey(sid, m.params.executionContextId));
   } else if (m.method === 'Runtime.executionContextsCleared') {
-    cx.delete(sid);
+    dropSession(cx, sid);
   } else if (m.method === 'Target.detachedFromTarget' && typeof m.params?.sessionId === 'string') {
-    cx.delete(m.params.sessionId);
+    dropSession(cx, m.params.sessionId);
   }
 }
 
-/** Right after the answer to a Runtime.evaluate the gate refused in a named execution context: the
- *  context, if it still exists, announced again (Runtime.executionContextCreated as Chromium
- *  announced it, judged as any event of the handoff). Playwright keeps the outcome of the evaluate
+/** Execution contexts announced again, each as Runtime.executionContextCreated as Chromium
+ *  announced it, judged as any event of the handoff: the one a refused Runtime.evaluate named,
+ *  right after the refusal, or every one of a session, right after a withheld evaluation's answer
+ *  (which does not say which context it ran in). Playwright keeps the outcome of the evaluate
  *  that sets a context up for the context's life (liveScope.ts RefusedContext); the announcement
  *  replaces the context with a fresh one, so the refusal is reported once and the next evaluate,
  *  during the handoff or after it, sets the context up again, with no reconnect and no
  *  navigation. Playwright dispatches each CDP message in a task of its own (setImmediate), so
- *  the refusal has settled before the announcement is read. */
-function announceAgain(ws: Ws, agent: AgentState, { sessionId, contextId, uniqueContextId }: RefusedContext, block: HandoffBlock) {
-  const s = agent.contexts.get(sessionId ?? '');
-  const c = contextId !== undefined ? s?.get(contextId) : [...(s?.values() ?? [])].find((x) => x.uniqueId === uniqueContextId);
-  if (!c) return;
-  const event = { method: 'Runtime.executionContextCreated', params: { context: structuredClone(c) }, ...(sessionId ? { sessionId } : {}) };
-  const text = JSON.stringify(event);
-  const out = judgeEvent(event, text, block);
-  if (out !== null) { try { ws.send(out); } catch { /* closed */ } }
+ *  the refusal has settled before the announcement is read. A worker's context Playwright reads
+ *  once (session.once), so a worker keeps a refused set-up until it restarts. */
+function announceAgain(ws: Ws, agent: AgentState, which: RefusedContext | { session: string }, block: HandoffBlock) {
+  const sid = 'session' in which ? which.session : which.sessionId ?? '';
+  const pick = 'session' in which ? () => true
+    : which.contextId !== undefined ? (c: Context) => c.id === which.contextId : (c: Context) => c.uniqueId === which.uniqueContextId;
+  for (const { sessionId, context } of [...agent.contexts.values()]) {
+    if (sessionId !== sid || !pick(context)) continue;
+    const event = { method: 'Runtime.executionContextCreated', params: { context: structuredClone(context) }, ...(sid ? { sessionId: sid } : {}) };
+    const out = judgeEvent(event, JSON.stringify(event), block);
+    if (out !== null) { try { ws.send(out); } catch { /* closed */ } }
+  }
 }
 
 /** A live link's own discovery session: Target.setDiscoverTargets on its guest connection, once
@@ -396,7 +424,12 @@ function agentClient(ws: Ws, own: Own, agent: AgentState) {
         // Only an answer to a command sent on during the handoff (a relay id) passes; any other
         // answer is to one sent before it, whatever id it reuses.
         if (back) return ws.send(stripAnswer(back));
-        if (o !== undefined && o.method === undefined && o.id !== undefined) return ws.send(withheld(o, gate.id));
+        if (o !== undefined && o.method === undefined && o.id !== undefined) {
+          const sent = ws.send(withheld(o, gate.id));
+          // It may be the evaluate that set a context up (one in flight when the handoff began).
+          if (evaluationAnswer(o)) announceAgain(ws, agent, { session: typeof o.sessionId === 'string' ? o.sessionId : '' }, 'all');
+          return sent;
+        }
       } else if (back) return ws.send(JSON.stringify(back));
       const out = judgeEvent(o, m, gate.block);
       return out === null ? 1 : ws.send(out);

@@ -2,8 +2,8 @@
 // what a view and a control link's commands become, what an agent's become while a handoff is
 // active, the page's own Platinum.* calls, and the guest's events on their way to a link.
 
-import { beforeEach, expect, test } from 'bun:test';
-import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
+import { beforeEach, expect, setSystemTime, test } from 'bun:test';
+import { _test, cdpMessage, CONTEXT_EVENT_MAX, CONTEXTS_MAX, tagCdpSocket } from './liveRelay';
 import type { HandoffRecord, LiveClaims } from './live';
 
 type Sent = { toGuest: string[]; toClient: string[]; closed?: [number, string] };
@@ -497,4 +497,75 @@ test('block "input": the agent\'s refused click carries to its next handle looku
   _test.started({ ...h, id: 'hnd_J' });
   expect(cdpMessage(ws, call(7))).toBe(true);
   expect(JSON.parse(s.toGuest.at(-1)!).id).toBe(7);
+  // The review's carry probe: a key refused on tab A does not answer a lookup on tab B, then or
+  // 5 s later; nor tab A's own, 5 s later.
+  const onB = (id: number) => msg({ id, method: 'Runtime.callFunctionOn', params: { functionDeclaration: 'function(){ return this.body }', objectId: 'b' }, sessionId: 'B' });
+  cdpMessage(ws, msg({ id: 9, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
+  expect(cdpMessage(ws, onB(10))).toBe(true);
+  try {
+    setSystemTime(new Date(Date.now() + 5000));
+    expect(cdpMessage(ws, onB(11))).toBe(true);
+    expect(cdpMessage(ws, call(12))).toBe(true);
+  } finally { setSystemTime(); }
+  expect(s.toGuest.slice(-3).map((m) => JSON.parse(m).id)).toEqual([10, 11, 12]);
+});
+
+test('an agent\'s execution contexts are kept small: Chromium\'s fields only, no outsized event, at most CONTEXTS_MAX per connection', async () => {
+  const { ws } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const kept = () => [...ws.data.cdp.agent.contexts.values()] as { sessionId: string; context: any }[];
+  const bytes = () => kept().reduce((n, v) => n + JSON.stringify(v.context).length, 0);
+  // The review's PoC: an isolated world named with 1 MiB, announced on 64 sessions (each attach + Runtime.enable re-announces).
+  const name = 'W'.repeat(1 << 20);
+  for (let i = 0; i < 64; i++) {
+    client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin: '://', name: '', uniqueId: `u${i}`, auxData: { isDefault: true, type: 'default', frameId: 'F' } } }, sessionId: `S${i}` }));
+    client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 2, origin: '://', name, uniqueId: `w${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: `S${i}` }));
+  }
+  expect(kept().length).toBe(64);
+  expect(kept().some((v) => v.context.name === name)).toBe(false);
+  expect(bytes()).toBeLessThan(64 * 200);
+  // Only the fields an announcement needs.
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 3, origin: 'https://a.example', name: 'w', uniqueId: 'u', extra: 'x'.repeat(100), auxData: { isDefault: false, type: 'isolated', frameId: 'F', extra: 'y' } } }, sessionId: 'S0' }));
+  expect(kept().at(-1)).toEqual({ sessionId: 'S0', context: { id: 3, origin: 'https://a.example', name: 'w', uniqueId: 'u', auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } });
+  // However many sessions: at most CONTEXTS_MAX, the oldest going first, each event at most CONTEXT_EVENT_MAX.
+  const near = 'n'.repeat(CONTEXT_EVENT_MAX - 300);
+  for (let i = 0; i < 3 * CONTEXTS_MAX; i++) {
+    client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 10 + i, origin: '://', name: near, uniqueId: `x${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: `T${i % 700}` }));
+  }
+  expect(kept().length).toBe(CONTEXTS_MAX);
+  expect(kept().at(-1)!.context.id).toBe(10 + 3 * CONTEXTS_MAX - 1);
+  expect(bytes()).toBeLessThanOrEqual(CONTEXTS_MAX * CONTEXT_EVENT_MAX);
+  // A detached session's go with it.
+  const t5 = kept().filter((v) => v.sessionId === 'T5').length;
+  expect(t5).toBeGreaterThan(0);
+  client.send(msg({ method: 'Target.detachedFromTarget', params: { sessionId: 'T5' } }));
+  expect(kept().filter((v) => v.sessionId === 'T5').length).toBe(0);
+});
+
+test('block "all": a withheld evaluation\'s answer is followed by every context of its session announced again (it may have set one up)', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const ctx = (id: number, sessionId: string) => ({ id, origin: 'https://a.example', name: '', uniqueId: `-1.${id}`, auxData: { isDefault: true, type: 'default', frameId: `F${sessionId}` } });
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'S') }, sessionId: 'S' }));
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(2, 'S') }, sessionId: 'S' }));
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(3, 'D') }, sessionId: 'D' }));
+  // In flight when the handoff starts: Playwright setting a context up on S, and a DOM read on S.
+  cdpMessage(ws, msg({ id: 40, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 1 }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 41, method: 'DOM.getDocument', params: {}, sessionId: 'S' }));
+  _test.started(handoff({ block: 'all' }));
+  const n = s.toClient.length;
+  client.send(msg({ id: 40, sessionId: 'S', result: { result: { type: 'object', className: 'UtilityScript', objectId: 'o1' } } }));
+  const why = 'the answer is withheld: a person has control of this browser (handoff hnd_A); retry once it ends';
+  expect(s.toClient.slice(n).map((m) => JSON.parse(m))).toEqual([
+    thrown(40, why, 'S'),
+    { method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'S') }, sessionId: 'S' },
+    { method: 'Runtime.executionContextCreated', params: { context: ctx(2, 'S') }, sessionId: 'S' },
+  ]);
+  // Any other answer withheld: no announcement.
+  client.send(msg({ id: 41, sessionId: 'S', result: { root: { nodeId: 1 } } }));
+  expect(s.toClient.slice(n + 3).map((m) => JSON.parse(m))).toEqual([{ id: 41, sessionId: 'S', error: { code: -32000, message: why } }]);
 });
