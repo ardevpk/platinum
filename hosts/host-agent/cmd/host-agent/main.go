@@ -1874,6 +1874,9 @@ func heartbeatLoop(ctx context.Context) {
 		body["peering"] = peerStatsSnapshot()
 		body["guestIPv6"] = guestIP6Snapshot()
 		body["guestInput"] = guestInputSnapshot()
+		// Flood guard: on or off, and whether drop mode really drops (only for
+		// sources anti-spoof pins) or is log-only, and why (floodguard.go).
+		body["floodGuard"] = floodStatusSnapshot()
 		// Aggregate counters only: no endpoint, token path, certificate path,
 		// object key, tenant, or hash is ever placed in heartbeat metadata.
 		// Field absence means the optional cache is disabled.
