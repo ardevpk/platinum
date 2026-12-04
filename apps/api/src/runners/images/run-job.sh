@@ -14,7 +14,7 @@
 #
 # Environment (all optional; the controller sets none):
 #   CI_RUNNER_CACHE_URL    the cache to use instead of http://<gateway>:7470/
-#   CI_RUNNER_CACHE=0      no cache for this job
+#   CI_RUNNER_CACHE=0      no cache for this job (also after the JIT config)
 #   CI_ARCHIVE_STEER=0     no package archive steering (run-job.archive.sh)
 # The caches beside actions/cache, each off unless turned on (in the
 # environment, or by the controller after the JIT config on stdin), and each
@@ -57,7 +57,7 @@ agent_env=
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     PT_TESTS_URL=*|PT_TESTS_TOKEN=*) agent_env="$agent_env$line"$'\n' ;;
-    CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*)
+    CI_RUNNER_CACHE=*|CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*)
       if [[ "$line" =~ ^([A-Z_]+)=([A-Za-z0-9:/._-]{0,200})$ ]]; then export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"; fi ;;
   esac
 done
@@ -85,6 +85,13 @@ cd "$ROOT/home/runner/actions-runner"
 # Container jobs and docker actions reach the same address through the VM.
 # Once it answers, CI_CACHE_URL is its URL, for the caches sourced below.
 CI_CACHE_URL=
+ci_cache_connects() { # url: false when nothing at host:port accepts a connect in time
+  local hp="${1#*://}" host port
+  hp="${hp%%/*}"; host="${hp%:*}"; port="${hp##*:}"
+  [ "$host" != "$hp" ] && [[ "$port" =~ ^[0-9]{1,5}$ ]] && [[ "$host" != \[* ]] || return 0 # left to curl
+  command -v timeout >/dev/null 2>&1 || return 0
+  timeout "${CI_RUNNER_CACHE_CONNECT_S:-0.3}" bash -c ': <>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null
+}
 ci_runner_cache() {
   [ "${CI_RUNNER_CACHE:-1}" != 0 ] || return 0
   command -v curl >/dev/null 2>&1 || return 0
@@ -95,6 +102,13 @@ ci_runner_cache() {
     url="http://$gw:${CI_RUNNER_CACHE_PORT:-7470}/"
   fi
   url="${url%/}/"
+  # The runner waits for this: one short connect first, as a host firewall
+  # that drops the SYN makes each try below wait out its timeout. The cache
+  # is on the VM's own bridge (a SYN-ACK in well under a millisecond).
+  if ! ci_cache_connects "$url"; then
+    echo "run-job: no runner cache at $url (no connect in ${CI_RUNNER_CACHE_CONNECT_S:-0.3} s); actions/cache goes to GitHub" >&2
+    return 0
+  fi
   # Only this exact answer (apps/runner-cache, HEALTHY): it says the cache
   # passes artifact calls on to GitHub. Anything else on the port, an older
   # cache that does not, must not become the job's results URL.
@@ -217,7 +231,9 @@ ci_loopback_rcvbuf() {
   [ -f "$ROOT/opt/ci/loopback-rcvbuf.py" ] || return 1
   python3 "$ROOT/opt/ci/loopback-rcvbuf.py" 262144
 }
-ci_loopback_rcvbuf || echo "run-job: warn: loopback receive buffers left to autotuning" >&2
+# In the background: only the job's steps need it; they wait for it below.
+( ci_loopback_rcvbuf || echo "run-job: warn: loopback receive buffers left to autotuning" >&2 ) &
+RCVBUF_PID=$!
 ci_trace rcvbuf
 
 # The root disk is thrown away with the VM: no journal barriers, and a
@@ -317,8 +333,23 @@ READY_DIR="$ROOT/run/ci-docker"
 rm -rf "$READY_DIR"
 mkdir -p "$READY_DIR"
 chmod 0755 "$READY_DIR"
-if ! docker info >/dev/null 2>&1; then
-  dockerd ${DOCKERD_ARGS[@]+"${DOCKERD_ARGS[@]}"} >"$ROOT/var/log/dockerd.log" 2>&1 &
+# Woken, not polled: dockerd's output passes ci_dockerd_log, which writes to
+# $DOCKERD_FD once it logs that its API listens (or ends first); ready.fifo
+# wakes the hook. Fifos are opened read-write, so a write never blocks.
+DOCKERD_FD=
+if mkfifo -m 0600 "$READY_DIR/.dockerd" 2>/dev/null; then exec {DOCKERD_FD}<>"$READY_DIR/.dockerd" || DOCKERD_FD=; fi
+mkfifo -m 0666 "$READY_DIR/ready.fifo" 2>/dev/null || true
+ci_dockerd_log() {
+  local l
+  while IFS= read -r l; do
+    printf '%s\n' "$l"
+    case "$l" in *"API listen on "*) [ -z "$DOCKERD_FD" ] || printf 'up\n' >&"$DOCKERD_FD"; exec cat ;; esac
+  done
+  [ -z "$DOCKERD_FD" ] || printf 'end\n' >&"$DOCKERD_FD"
+}
+# No socket, no daemon to ask.
+if ! { [ -e "$ROOT/var/run/docker.sock" ] && docker info >/dev/null 2>&1; }; then
+  dockerd ${DOCKERD_ARGS[@]+"${DOCKERD_ARGS[@]}"} > >(exec >"$ROOT/var/log/dockerd.log" 2>&1; ci_dockerd_log) 2>&1 &
   DOCKERD_PID=$!
 fi
 ci_trace dockerd_spawned
@@ -352,8 +383,11 @@ docker_hook() {
   prev="$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' .env | tail -n 1)"
   cat > "$hook" <<HOOK || return 1
 #!/bin/bash
-# dockerd starts alongside the runner: up to 60 s for it before the first step. Never fails the job.
-for _ in \$(seq 600); do [ -e '$READY_DIR/ready' ] && break; sleep 0.1; done
+# dockerd starts alongside the runner: up to 60 s for it before the first step,
+# woken through ready.fifo (opened before the second look, so no wake is
+# missed). Never fails the job.
+[ -e '$READY_DIR/ready' ] || { [ -p '$READY_DIR/ready.fifo' ] && exec 3<>'$READY_DIR/ready.fifo' && { [ -e '$READY_DIR/ready' ] || read -r -t 60 -u 3 _; }; } || true
+exec 3>&-
 [ -e '$READY_DIR/ready' ] || echo "Docker: the daemon is not answering yet; steps that use it may fail"
 prev='$prev'
 if [ -n "\$prev" ] && [ -f "\$prev" ]; then exec bash "\$prev"; fi
@@ -370,6 +404,8 @@ fi
 if [ -z "$ROOT" ]; then chown runner:runner .env; fi
 chmod 0600 .env
 ci_trace env
+# Without a daemon started here no hook holds the first step.
+[ -n "$DOCKERD_PID" ] || wait "$RCVBUF_PID" 2>/dev/null || true
 
 # In the background, where bash would ignore SIGINT and SIGQUIT for it (and
 # every step would inherit that) unless reset. The JIT config goes in the
@@ -395,10 +431,22 @@ unset JITCONFIG
 ci_trace runner_exec
 
 # A daemon that never answers means no job here: the runner is stopped
-# before it can finish one, so the job waits for another VM.
-for _ in $(seq 600); do docker info >/dev/null 2>&1 && break; sleep 0.1; done
+# before it can finish one, so the job waits for another VM. Up to 60 s,
+# woken by ci_dockerd_log; the 1 s look is only a backstop.
+ci_dockerd_wait() {
+  local end=$((SECONDS + 60)) said
+  [ -n "$DOCKERD_PID" ] || return 0 # answering already
+  while :; do
+    said=
+    if [ -n "$DOCKERD_FD" ]; then read -r -t 1 -u "$DOCKERD_FD" said || true; else sleep 0.1; fi
+    docker info >/dev/null 2>&1 && return 0
+    [ "$said" != end ] && [ "$SECONDS" -lt "$end" ] || return 1
+  done
+}
+dockerd_up=0
+ci_dockerd_wait && dockerd_up=1
 ci_trace dockerd_ready
-if ! docker info >/dev/null 2>&1; then
+if [ "$dockerd_up" != 1 ]; then
   echo "run-job: dockerd did not come up" >&2
   tail -n 40 "$ROOT/var/log/dockerd.log" >&2 || true
   pkill -TERM -P "$RUNNER_PID" 2>/dev/null || true
@@ -418,7 +466,9 @@ if [ "$STICKY" = 0 ] && [ -d "$ROOT/opt/ci/warm/images" ]; then
   ci_warm_images_mark || echo "run-job: warn: warm image marker not written; wait-warm-images will not wait" >&2
   ( ci_warm_images ) </dev/null >/dev/null 2>&1 &
 fi
+wait "$RCVBUF_PID" 2>/dev/null || true
 touch "$READY_DIR/ready"
+{ [ -p "$READY_DIR/ready.fifo" ] && printf 'ready\n' 3<>"$READY_DIR/ready.fifo" >&3; } 2>/dev/null || true
 ci_trace ready
 
 rc=0
