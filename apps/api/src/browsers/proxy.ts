@@ -30,7 +30,13 @@
 // 400 proxy_auth_failed, one that cannot be reached with 502 proxy_unreachable. A
 // managed one whose lookup gets no answer is asked once more through the same exit
 // (EXIT_CHECK_URL): no answer there either is a dead exit, 502
-// proxy_exit_unreachable. The browser is cleaned up in every case.
+// proxy_exit_unreachable. A managed one with a country serves only from an exit the
+// lookup places in that country (GEO_FALLBACK_URL when the lookup names none): an
+// exit elsewhere, or one no lookup places, is given up for a new residential session
+// (browsers/exitSession.ts) up to EXIT_TRIES exits, then the create fails closed
+// with 502 proxy_exit_country_mismatch. The provider targets the country with its
+// own geo database, which can disagree with the one sites use (managedExit). The
+// browser is cleaned up in every case.
 
 import { z } from 'zod';
 import { decryptWithAad, encryptWithAad } from '../secrets';
@@ -196,6 +202,24 @@ export const GEO_LOOKUP_URL = 'https://ipinfo.io/json';
  * answer from either fails the create: every page load would fail the same way.
  */
 export const EXIT_CHECK_URL = 'https://www.cloudflare.com/cdn-cgi/trace';
+/**
+ * A managed proxy with a country is handed out only from an exit the lookup locates in that
+ * country. When GEO_LOOKUP_URL names no country (rate limited, an error page, no answer), this
+ * one is asked through the same exit: another operator and another geo database, JSON like the
+ * first (the probe reads JSON only), on no residential bypass entry. Run beside EXIT_CHECK_URL
+ * when the first lookup got no answer at all, so it costs no extra time there.
+ */
+export const GEO_FALLBACK_URL = 'https://get.geojs.io/v1/ip/geo.json';
+/**
+ * How many exits a managed create with a country tries. Seen on Dev 2026-12-04: one managed US
+ * create in 12 left through an exit ipinfo.io places in Lisbon (23.147.168.75; ipapi.co,
+ * ip-api.com and ipapi.is place it in Kansas City, and so, it seems, did the provider). At that
+ * rate, and with exits drawn independently, three tries fail about one create in 1,700 closed.
+ */
+export const EXIT_TRIES = 3;
+/** Another exit is asked for only while the check has run this long or less: an exit whose
+ *  lookups hang costs up to two probe timeouts (15 s each, proxyGuest.ts STEP_MS). */
+export const EXIT_ROTATE_BUDGET_MS = 20_000;
 const STEP_TIMEOUT_MS = 45_000;
 const UPSTREAM_FILE = `${LAUNCH_DIR}/upstream.json`;
 const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
@@ -305,6 +329,69 @@ const probeCmd = (conf: string, url = GEO_LOOKUP_URL) => ['sh', '-c',
 
 /** The probe got an HTTP answer from the far end, whatever its status or body. */
 const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'number' && a.status > 0;
+/** What a probe's 2xx JSON answer says of the exit, or null. */
+const lookupOf = (a: any) => (a?.ok === true && a.status >= 200 && a.status < 300 ? parseLookup(a.body) : null);
+
+type Lookup = ReturnType<typeof parseLookup>;
+type Probe = (url: string) => Promise<any>;
+
+/**
+ * One managed exit's lookup. GEO_LOOKUP_URL decides when it names a country, or when no country
+ * was asked for and it answered at all; that is the only request on the usual path. Otherwise
+ * GEO_FALLBACK_URL locates the exit (a country was asked for), and EXIT_CHECK_URL tells a dead
+ * exit from a lookup that did not answer (the first got no answer), side by side. No answer
+ * from any of them is a dead exit: 502 proxy_exit_unreachable.
+ */
+async function lookUpManagedExit(run: Probe, want: string | null): Promise<Lookup | null> {
+  const first = await run(GEO_LOOKUP_URL);
+  const firstLookup = lookupOf(first);
+  if (firstLookup?.country || (!want && answered(first))) return firstLookup;
+  const [second, check] = await Promise.all([
+    want ? run(GEO_FALLBACK_URL) : null,
+    answered(first) ? null : run(EXIT_CHECK_URL),
+  ]);
+  if (!answered(first) && !answered(second) && !answered(check)) {
+    const last = check ?? second;
+    const why = last?.ok ? '' : ` (${String(last?.error ?? 'no answer').slice(0, 300)})`;
+    const hosts = [GEO_LOOKUP_URL, ...(want ? [GEO_FALLBACK_URL] : []), EXIT_CHECK_URL].map((u) => new URL(u).host);
+    const named = hosts.length === 2 ? `neither ${hosts[0]} nor ${hosts[1]}` : `none of ${hosts.slice(0, -1).join(', ')} and ${hosts.at(-1)}`;
+    throw new BrowserError(502, 'proxy_exit_unreachable',
+      `proxy: the residential exit carries no connection: ${named} answered through it${why}. Create the browser again for a new exit`);
+  }
+  const secondLookup = lookupOf(second);
+  return secondLookup?.country ? secondLookup : firstLookup;
+}
+
+/** A managed create whose exits were all outside the country asked for, or never located. */
+function exitCountryRefused(want: string, seen: (string | null)[], why = ''): BrowserError {
+  const where = seen.map((c) => c ?? 'unknown').join(', ');
+  const hosts = `${new URL(GEO_LOOKUP_URL).host}, else ${new URL(GEO_FALLBACK_URL).host}`;
+  return new BrowserError(502, 'proxy_exit_country_mismatch',
+    `proxy: no residential exit in ${want} was found after ${seen.length} ${seen.length === 1 ? 'try' : 'tries'} `
+    + `(the exits' countries: ${where}, located by ${hosts})${why}. Nothing was left behind; create the browser again, or ask for another country`);
+}
+
+/**
+ * A managed exit in the country asked for, or a refusal. Each exit outside it (or that no lookup
+ * locates) is given up for another (opts.rotate: a new residential session, so a new exit; the
+ * host drops the old one's connections) up to EXIT_TRIES exits, and while the check has run at
+ * most EXIT_ROTATE_BUDGET_MS. A managed proxy with no country takes any exit.
+ */
+export async function managedExit(run: Probe, want: string | null, rotate?: () => Promise<void>): Promise<Lookup | null> {
+  const started = Date.now();
+  let lookup = await lookUpManagedExit(run, want);
+  if (!want) return lookup;
+  const seen: (string | null)[] = [];
+  while (lookup?.country !== want) {
+    seen.push(lookup?.country ?? null);
+    if (!rotate || seen.length >= EXIT_TRIES || Date.now() - started > EXIT_ROTATE_BUDGET_MS) throw exitCountryRefused(want, seen);
+    try { await rotate(); }
+    catch (e) { throw exitCountryRefused(want, seen, `, and no other exit could be set up (${String((e as Error).message).slice(0, 200)})`); }
+    lookup = await lookUpManagedExit(run, want);
+  }
+  if (seen.length) console.warn(`[browsers] managed exit in ${want} after ${seen.length} exit(s) elsewhere (${seen.map((c) => c ?? 'unknown').join(', ')})`);
+  return lookup;
+}
 
 /**
  * Put the proxy in place in a running browser's guest, check it, and restart Chromium on it.
@@ -313,13 +400,16 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
  * and the browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
  * opts.launch false (with opts.geo false and no follow that applies): the switches are already in
  * Chromium's env, and the check alone runs.
+ * opts.rotate: a managed proxy's next exit (managedExit), for an exit outside the country.
  */
 export async function applyProxy(
-  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean } = {},
+  sandboxId: string, p: ResolvedProxy,
+  opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean; rotate?: () => Promise<void> } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
   let answer: any;
+  let lookup: Lookup | null;
   if (p.type === 'custom') {
     const tmp = `${UPSTREAM_FILE}.new`;
     await writeFile(sandboxId, tmp, Buffer.from(forwarderConfig(p.upstream)), 0o600, 15_000);
@@ -336,23 +426,16 @@ export async function applyProxy(
       if (answer.code === 'proxy_auth_failed') throw new BrowserError(400, 'proxy_auth_failed', `proxy: ${why}`);
       throw new BrowserError(502, 'proxy_unreachable', `proxy: ${why}`);
     }
+    lookup = lookupOf(answer);
   } else {
-    // The host re-originates both requests through the residential exit (EXIT_CHECK_URL says
-    // why there are two). A lookup that fails only leaves the geo to the caller's country; an
-    // exit that answers neither request is dead, and fails the create.
+    // The host re-originates every request through the residential exit (EXIT_CHECK_URL says
+    // why a second one decides a dead exit). With a country, the exit must be located in it
+    // before Chromium is first asked (managedExit); with none, a lookup that fails only leaves
+    // the geo unknown.
     const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), STEP_TIMEOUT_MS).then(answerOf)
       .catch((e) => ({ ok: false, error: `the check could not run (${(e as Error).message})` }));
-    answer = await run(GEO_LOOKUP_URL);
-    if (!answered(answer)) {
-      const second = await run(EXIT_CHECK_URL);
-      if (!answered(second)) {
-        const why = second.ok ? '' : ` (${String(second.error ?? 'no answer').slice(0, 300)})`;
-        throw new BrowserError(502, 'proxy_exit_unreachable',
-          `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. Create the browser again for a new exit`);
-      }
-    }
+    lookup = await managedExit(run, p.country?.toUpperCase() ?? null, opts.rotate);
   }
-  const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);
   const followed = opts.follow?.(geo) ?? null;
   if (followed) {

@@ -16,8 +16,9 @@ import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeCreditAccount, makeHost, makeOrg, makeTemplate } from './test/factories';
 import { applyCreditAdjustment } from './credits';
-import { residentialGrants } from './residentialGrants';
-import { residentialSessionId } from './residentialProxy';
+import { pruneResidentialSessions, residentialGrants } from './residentialGrants';
+import { profileExitSession, profileExitStateKey, recordProfileExitSession, rotateResidentialSession } from './browsers/exitSession';
+import { residentialSessionId, residentialSessionKey } from './residentialProxy';
 import { sandboxesRoute } from './api/sandboxes';
 import { internalRequest } from './compat/core/dispatch';
 
@@ -47,7 +48,7 @@ const callerCreate = async (country: string, metadata: Record<string, unknown>) 
   return json.id as string;
 };
 /** The browsers service's create (browsers/service.ts initialize), tagged on the service channel. */
-const serviceCreate = async (country: string, service: { browser_id: string; browser_profile_id?: string }) => {
+const serviceCreate = async (country: string, service: { browser_id: string; browser_profile_id?: string; residentialSession?: number }) => {
   const res = await internalRequest<any>(auth(), 'POST', '/', body(country), undefined, service);
   expect(res.status, JSON.stringify(res.body)).toBe(201);
   return res.body.id as string;
@@ -125,4 +126,81 @@ dbTest('a caller\'s POST /v1/sandboxes cannot set the profile key, so cannot joi
   expect(meta.browser_id).toBeUndefined();
   expect(await sessionOf(forged)).toBe(residentialSessionId(forged, { country: 'us' }));
   expect(await sessionOf(forged)).not.toBe(residentialSessionId('', { country: 'us', profile: { orgId: ORG, profileId: PROFILE } }));
+}, 60_000);
+
+// A managed browser whose exit is outside its country moves to its session's next exit
+// (browsers/exitSession.ts): the next number on its row, which every grant from then on is keyed
+// with, then its policy pushed again so the host drops the grant it holds. The push is the host's
+// round trip; here it is a stand-in that records its calls.
+dbTest('a sandbox moved to its session\'s next exit is granted that exit, and only the browsers service sets the number', async () => {
+  const pushes: string[] = [];
+  const push = async (id: string, waitMs: number) => { pushes.push(`${id}:${waitMs}`); return true; };
+  const loose = await serviceCreate('us', { browser_id: BRW(6) });
+  const first = await sessionOf(loose);
+  expect(first).toBe(residentialSessionId(loose, { country: 'us' }));
+  expect(await rotateResidentialSession(loose, push as any)).toBe(1);
+  expect((await metadataOf(loose)).residentialSession).toBe(1);
+  expect(await sessionOf(loose)).toBe(residentialSessionId(loose, { country: 'us', session: 1 }));
+  expect(await rotateResidentialSession(loose, push as any)).toBe(2);
+  expect(await sessionOf(loose)).toBe(residentialSessionId(loose, { country: 'us', session: 2 }));
+  expect(new Set([first, residentialSessionId(loose, { country: 'us', session: 1 }), await sessionOf(loose)]).size).toBe(3);
+  expect(pushes).toEqual([`${loose}:10000`, `${loose}:10000`]);
+  // The rest of the row is untouched.
+  expect(await metadataOf(loose)).toMatchObject({ browser_id: BRW(6) });
+
+  // A host that does not take the push: the move fails, and the create fails closed (proxy.ts managedExit).
+  await expect(rotateResidentialSession(loose, (async () => false) as any)).rejects.toThrow('the host did not take the new exit in time');
+  // A push the policy-apply gate sheds is tried again, a few times, before the move gives up.
+  let sheds = 0;
+  const shedTwice = async (_id: string, _w: number, out?: { shed: boolean }) => { if (sheds++ < 2) { if (out) out.shed = true; return false; } return true; };
+  const before = (await metadataOf(loose)).residentialSession as number;
+  expect(await rotateResidentialSession(loose, shedTwice as any)).toBe(before + 1);
+  expect(sheds).toBe(3);
+  let tries = 0;
+  await expect(rotateResidentialSession(loose, (async (_id: string, _w: number, out?: { shed: boolean }) => { tries++; if (out) out.shed = true; return false; }) as any))
+    .rejects.toThrow('could not be pushed (busy)');
+  expect(tries).toBe(5);
+  await expect(rotateResidentialSession('sbx_01KZ000000000000000000GONE', push as any)).rejects.toThrow('the sandbox is gone');
+
+  // A browser from a profile is created on the number its profile kept, through the service channel.
+  const kept = await serviceCreate('us', { browser_id: BRW(7), browser_profile_id: PROFILE, residentialSession: 2 });
+  expect((await metadataOf(kept)).residentialSession).toBe(2);
+  expect(await sessionOf(kept)).toBe(residentialSessionId('', { country: 'us', profile: { orgId: ORG, profileId: PROFILE }, session: 2 }));
+
+  // A caller can neither set the number nor have a copy carry it.
+  const forged = await callerCreate('us', { team: 'growth', residentialSession: 5 });
+  expect((await metadataOf(forged)).residentialSession).toBeUndefined();
+  expect(await sessionOf(forged)).toBe(residentialSessionId(forged, { country: 'us' }));
+}, 60_000);
+
+dbTest('a profile\'s exit in a country is recorded only forward, under a key that names neither the profile nor the org', async () => {
+  const OTHER = 'bpf_01KZ0000000000000000000PR2';
+  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(0);
+  await recordProfileExitSession(ORG, OTHER, 'US', 2);
+  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(2);
+  // The country is the profile's own session's, in any case the caller gave it.
+  expect(await profileExitSession(ORG, OTHER, 'us')).toBe(2);
+  // Two browsers of one profile that moved on at once agree on the higher number.
+  await recordProfileExitSession(ORG, OTHER, 'US', 1);
+  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(2);
+  await recordProfileExitSession(ORG, OTHER, 'US', 3);
+  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(3);
+  await recordProfileExitSession(ORG, OTHER, 'US', 0);
+  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(3);
+  // Another country, profile or org is its own.
+  expect(await profileExitSession(ORG, OTHER, 'DE')).toBe(0);
+  expect(await profileExitSession(ORG, PROFILE, 'US')).toBe(0);
+  expect(await profileExitSession('org_someone_else', OTHER, 'US')).toBe(0);
+  const key = profileExitStateKey(ORG, OTHER, 'US');
+  expect(key).toBe(`residential.exit.${residentialSessionKey('', { country: 'us', profile: { orgId: ORG, profileId: OTHER } })}`);
+  expect(key).not.toContain(OTHER);
+  expect(key).not.toContain(ORG);
+  // A value that is not a session number reads as the first exit.
+  await pg!`UPDATE region_state SET value = ${pg!.json({ n: 'x' })} WHERE key = ${key}`;
+  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(0);
+  // Pruned with the session records once nobody has written it for RECORD_TTL_DAYS.
+  await recordProfileExitSession(ORG, OTHER, 'US', 4);
+  await pg!`UPDATE region_state SET updated_at = now() - interval '31 days' WHERE key = ${key}`;
+  await pruneResidentialSessions();
+  expect((await pg!`SELECT 1 FROM region_state WHERE key = ${key}`).length).toBe(0);
 }, 60_000);

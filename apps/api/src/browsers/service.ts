@@ -35,6 +35,7 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { profileExitSession, recordProfileExitSession, rotateResidentialSession } from './exitSession';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -519,12 +520,14 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
 // that named no place, on a proxy whose country was not known before the check, is drawn again
 // for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
+// A managed proxy with a country is set up only on an exit in that country: `rotate` moves the
+// sandbox to another exit when the check finds it elsewhere (proxy.ts managedExit, exitSession.ts).
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null, launch = true,
+  follow?: (geo: Geo) => Fingerprint | null, launch = true, rotate?: () => Promise<void>,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch, rotate }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
@@ -570,6 +573,16 @@ async function initialize(
     // Chromium start), and the browser takes the restored path. The exit is still checked before
     // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
+    // A managed exit outside the country asked for is moved on from (exitSession.ts). A browser from
+    // a profile starts on the exit its profile last kept in this country, and the exit it ends on
+    // is the profile's from then on.
+    const exitCountry = proxy?.type === 'managed' ? proxy.country : null;
+    const startSession = exitCountry && input.profileId ? await profileExitSession(auth.orgId, input.profileId, exitCountry) : 0;
+    let session = startSession;
+    const proxyStep = async (sid: string, launch: boolean) => {
+      await setUpProxy(auth, id, sid, proxy!, fp !== null, follow, launch, async () => { session = await rotateResidentialSession(sid); });
+      if (exitCountry && input.profileId && session !== startSession) await recordProfileExitSession(auth.orgId, input.profileId, exitCountry, session);
+    };
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     const envVars = {
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
@@ -592,7 +605,7 @@ async function initialize(
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
+    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}), ...(startSession ? { residentialSession: startSession } : {}) });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
@@ -623,7 +636,7 @@ async function initialize(
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      if (proxy) await proxyStep(sid, false);
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
@@ -631,7 +644,7 @@ async function initialize(
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        if (proxy) await proxyStep(sid, !quickProxy);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

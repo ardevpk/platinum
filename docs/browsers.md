@@ -921,7 +921,17 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
-With the managed proxy, a failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, and its timezone and languages follow the `country` you pass. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
+With the managed proxy and a `country`, the browser starts only on an exit the lookup places in that country:
+
+- The lookup is `ipinfo.io`. If it names no country (it is down, slow, or rate limited), a second lookup through the same exit, `get.geojs.io`, places the exit.
+- An exit in another country, or one neither lookup can place, is dropped before the browser is returned. The browser moves to a new exit and checks again, up to three exits.
+- If none of them is in the country, the create fails with `proxy_exit_country_mismatch` and leaves nothing behind.
+- The provider picks the exit by its own geolocation data, which can disagree with the data sites use. This check is what keeps such an exit away from your browser.
+- Each new exit adds about a second to the create. An exit that passes on the first try adds nothing.
+
+Without a `country`, any exit is accepted, and a failed lookup only leaves `exit_ip` as `null`.
+
+Either way, when the lookup gets no answer, the browser also sends an HTTPS request through the exit to `www.cloudflare.com`. If no request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
 
 Notes:
 
@@ -935,8 +945,9 @@ Notes:
 
 With the managed proxy, browsers started from one [saved profile](#saved-profiles) share one residential exit IP. Sites then see the same machine arrive from the same address on every run.
 
-- The browsers keep that exit while the provider keeps it.
+- The browsers keep that exit while the provider keeps it, and while it is in the requested `country`.
 - The provider can replace it, on average after days.
+- If a browser finds the profile's exit outside the `country`, it moves to a new one (see [Use a proxy](#use-a-proxy)). The profile's next browsers then start on that new exit.
 - Two browsers from one profile running at once share the IP.
 - Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
 - A browser without a profile gets its own exit IP.
@@ -1143,6 +1154,7 @@ Errors use the standard `{ error, code }` shape.
 | `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
+| `proxy_exit_country_mismatch` | 502 | The managed proxy found no exit in the requested `country` after three exits. The create leaves nothing behind. Create the browser again, or ask for another country. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |

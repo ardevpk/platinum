@@ -13,8 +13,8 @@ import net from 'node:net';
 import http from 'node:http';
 import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
-import { launchGeo, parseLookup } from './geo';
+import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, EXIT_ROTATE_BUDGET_MS, EXIT_TRIES, fingerprintLaunch, forwarderConfig, GEO_FALLBACK_URL, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, managedExit, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { launchGeo, parseLookup, type Geo } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
 import { RESIDENTIAL_DEFAULT_BYPASS } from '../residentialProxy';
@@ -103,6 +103,10 @@ test('the geo follows the exit: the lookup zone within the country, else the cou
   expect(launchGeo('US', { country: 'US', timezone: 'Not/AZone' }).timezone).toBe('America/New_York');
   expect(launchGeo(null, null)).toEqual({ country: null, timezone: null, locale: 'en-US', languages: ['en-US', 'en'] });
   expect(parseLookup({ query: '1.2.3.4', countryCode: 'BR', timezone: 'America/Sao_Paulo' })).toEqual({ ip: '1.2.3.4', country: 'BR', timezone: 'America/Sao_Paulo' });
+  // get.geojs.io names the country in `country` and gives its code in `country_code`.
+  expect(parseLookup({ ip: '198.51.100.40', country: 'United States', country_code: 'US', timezone: 'America/Denver' }))
+    .toEqual({ ip: '198.51.100.40', country: 'US', timezone: 'America/Denver' });
+  expect(parseLookup({ country: 'Germany', timezone: { id: 'Europe/Berlin' } })).toEqual({ ip: null, country: null, timezone: null });
   expect(launchFlags(launchGeo('DE'), 'custom')).toEqual([
     '--proxy-server=http://127.0.0.1:18120', '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-quic',
     '--lang=de-DE', '--accept-lang=de-DE,de,en-US,en',
@@ -129,15 +133,19 @@ const GUEST_DNS_FAILED = { ok: false, code: 'proxy_unreachable', error: 'cannot 
 const managed = () => resolveProxy(ProxyInput.parse({ type: 'managed', country: 'US' }));
 const guest = (f: (url: string) => Answer) => { guestProbe = f; probed.length = 0; wroteFlags.length = 0; };
 
-test('the exit check leaves through the residential exit: another host than the lookup, on no bypass entry', () => {
-  const check = new URL(EXIT_CHECK_URL), lookup = new URL(GEO_LOOKUP_URL);
+test('the exit check and the second lookup leave through the residential exit: other hosts than the lookup, on no bypass entry', () => {
+  const check = new URL(EXIT_CHECK_URL), lookup = new URL(GEO_LOOKUP_URL), fallback = new URL(GEO_FALLBACK_URL);
   expect(check.protocol).toBe('https:');
+  expect(fallback.protocol).toBe('https:');
   expect(check.hostname).not.toBe(lookup.hostname);
+  // Another operator, so another geo database and another outage.
+  expect(fallback.hostname.split('.').slice(-2).join('.')).not.toBe(lookup.hostname.split('.').slice(-2).join('.'));
   // host-agent policy.go MatchOne: "*.x" matches a strict subdomain of x, any other entry exactly.
   const bypassed = (h: string) => RESIDENTIAL_DEFAULT_BYPASS.some((d) => (d.startsWith('*.') ? h.endsWith(d.slice(1)) : h === d));
   expect(bypassed('api.platinum.dev')).toBe(true);
   expect(bypassed(check.hostname)).toBe(false);
   expect(bypassed(lookup.hostname)).toBe(false);
+  expect(bypassed(fallback.hostname)).toBe(false);
 });
 
 test('a managed lookup that answers sets the exit, and nothing else is asked', async () => {
@@ -148,43 +156,197 @@ test('a managed lookup that answers sets the exit, and nothing else is asked', a
   expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
 });
 
-test('a managed lookup that fails, through an exit that answers elsewhere, starts with no exit IP', async () => {
+// What get.geojs.io answers (GEO_FALLBACK_URL): the country's name in `country`, its code in `country_code`.
+const GEOJS = { ok: true, status: 200, body: { ip: '198.51.100.40', country: 'United States', country_code: 'US', timezone: 'America/Denver' } };
+const anyCountry = () => resolveProxy(ProxyInput.parse({ type: 'managed' }));
+
+test('a managed lookup that names no country is followed by a second lookup through the same exit, which locates it', async () => {
   // No answer from the lookup (down, slow, dropped), a guest that cannot resolve it, a failed exec:
-  // the exit check answers, so the browser starts on the caller's country.
+  // the second lookup and the exit check run side by side, and the second lookup's country decides.
   for (const lookup of [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), new Error('exec timed out'), { exit_code: 137, stdout: '' }]) {
-    guest((url) => (url === GEO_LOOKUP_URL ? lookup : say({ ok: true, status: 200, body: null })));
+    guest((url) => (url === GEO_LOOKUP_URL ? lookup : url === GEO_FALLBACK_URL ? say(GEOJS) : say({ ok: true, status: 200, body: null })));
     const r = await applyProxy('sbx_t', managed());
-    expect(r.exitIp).toBeNull();
-    expect(r.geo).toEqual(launchGeo('US'));
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+    expect(r.exitIp).toBe('198.51.100.40');
+    expect(r.geo).toEqual(launchGeo('US', { country: 'US', timezone: 'America/Denver' }));
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_FALLBACK_URL], ['direct', EXIT_CHECK_URL]]);
     expect(wroteFlags).toHaveLength(1);
   }
-  // Any HTTP answer from the lookup proves the exit, whatever its status or body: no second request.
+  // An HTTP answer that names no country proves the exit, so only the second lookup is asked.
   for (const lookup of [{ ok: true, status: 403, body: null }, { ok: true, status: 429, body: { error: 'rate limited' } }, { ok: true, status: 200, body: null }, { ok: true, status: 200, body: { nope: 1 } }]) {
-    guest(() => say(lookup));
+    guest((url) => (url === GEO_LOOKUP_URL ? say(lookup) : say(GEOJS)));
     const r = await applyProxy('sbx_t', managed());
-    expect(r.exitIp).toBeNull();
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
+    expect(r.exitIp).toBe('198.51.100.40');
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_FALLBACK_URL]]);
   }
 });
 
-test('a managed exit that answers neither request fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
+test('a managed proxy with no country takes any exit: a failed lookup only leaves it unlocated, as before', async () => {
+  for (const lookup of [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), new Error('exec timed out'), { exit_code: 137, stdout: '' }]) {
+    guest((url) => (url === GEO_LOOKUP_URL ? lookup : say({ ok: true, status: 200, body: null })));
+    const r = await applyProxy('sbx_t', anyCountry());
+    expect(r.exitIp).toBeNull();
+    expect(r.geo).toEqual(launchGeo(null));
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+  }
+  for (const lookup of [{ ok: true, status: 403, body: null }, { ok: true, status: 429, body: { error: 'rate limited' } }]) {
+    guest(() => say(lookup));
+    const r = await applyProxy('sbx_t', anyCountry());
+    expect(r.exitIp).toBeNull();
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
+  }
+  // Wherever the exit is, it is taken, and nothing is moved.
+  let rotated = 0;
+  guest(() => say({ ok: true, status: 200, body: { ip: '23.147.168.75', country: 'PT', timezone: 'Europe/Lisbon' } }));
+  const r = await applyProxy('sbx_t', anyCountry(), { rotate: async () => { rotated++; } });
+  expect([r.exitIp, r.geo.country, r.geo.timezone, rotated]).toEqual(['23.147.168.75', 'PT', 'Europe/Lisbon', 0]);
+});
+
+test('a managed exit that answers no request fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
   const cases: [Answer, Answer, string][] = [
     [say(NO_ANSWER), say(NO_ANSWER), 'answered through it.'],
     [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), '(cannot connect (ENOTFOUND))'],
     [new Error('exec timed out'), new Error('exec timed out'), '(the check could not run (exec timed out))'],
   ];
-  for (const [lookup, check, why] of cases) {
-    guest((url) => (url === GEO_LOOKUP_URL ? lookup : check));
-    const e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x);
-    expect(e).toBeInstanceOf(BrowserError);
-    const b = e as BrowserError;
-    expect([b.status, b.code]).toEqual([502, 'proxy_exit_unreachable']);
-    expect(b.message).toContain('neither ipinfo.io nor www.cloudflare.com answered through it');
-    expect(b.message).toContain(why);
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
-    expect(wroteFlags).toEqual([]);
+  for (const [proxy, named, asked] of [
+    [managed(), 'none of ipinfo.io, get.geojs.io and www.cloudflare.com answered through it', [GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL]],
+    [anyCountry(), 'neither ipinfo.io nor www.cloudflare.com answered through it', [GEO_LOOKUP_URL, EXIT_CHECK_URL]],
+  ] as const) {
+    for (const [lookup, check, why] of cases) {
+      let rotated = 0;
+      guest((url) => (url === GEO_LOOKUP_URL ? lookup : check));
+      const e = await applyProxy('sbx_t', proxy, { rotate: async () => { rotated++; } }).then(() => null, (x: unknown) => x);
+      expect(e).toBeInstanceOf(BrowserError);
+      const b = e as BrowserError;
+      expect([b.status, b.code]).toEqual([502, 'proxy_exit_unreachable']);
+      expect(b.message).toContain(named);
+      expect(b.message).toContain(why);
+      expect(probed.map(([, u]) => u)).toEqual([...asked]);
+      expect(wroteFlags).toEqual([]);
+      // A dead exit is not moved on from: it fails as it always did.
+      expect(rotated).toBe(0);
+    }
   }
+});
+
+// ── the exit's country ──────────────────────────────────────────────────────
+
+// The exit seen on Dev 2026-12-04 (brw_01M909AY1A7JAVZCMM4J33ED8X): asked for US, ipinfo.io placed it in Lisbon.
+const LISBON = { ok: true, status: 200, body: { ip: '23.147.168.75', city: 'Lisbon', region: 'Lisbon', country: 'PT', timezone: 'Europe/Lisbon', org: 'AS200454 Tomas Oliveira Valente Leite de Castro' } };
+const US_EXIT = { ok: true, status: 200, body: { ip: '198.51.100.50', country: 'US', timezone: 'America/Los_Angeles' } };
+/** A guest whose lookups answer each exit in turn: `exits[k]` once the sandbox was moved k times. */
+const exitsInTurn = (exits: Record<string, Answer>[]) => {
+  const state = { moves: 0 };
+  guest((url) => { const e = exits[Math.min(state.moves, exits.length - 1)]; return e[url] ?? say(NO_ANSWER); });
+  return { state, rotate: async () => { state.moves++; } };
+};
+
+test('a managed exit outside the country is moved on from, and the browser starts on the next exit inside it', async () => {
+  const { state, rotate } = exitsInTurn([{ [GEO_LOOKUP_URL]: say(LISBON) }, { [GEO_LOOKUP_URL]: say(US_EXIT) }]);
+  const r = await applyProxy('sbx_t', managed(), { rotate });
+  expect(state.moves).toBe(1);
+  expect(r.exitIp).toBe('198.51.100.50');
+  // The geo is the accepted exit's, never the refused one's.
+  expect(r.geo).toEqual(launchGeo('US', { country: 'US', timezone: 'America/Los_Angeles' }));
+  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+  // Chromium was restarted once, on the accepted exit.
+  expect(wroteFlags).toHaveLength(1);
+  // The country compares in any case the caller gave it.
+  const again = exitsInTurn([{ [GEO_LOOKUP_URL]: say(LISBON) }, { [GEO_LOOKUP_URL]: say(US_EXIT) }]);
+  expect((await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ type: 'managed', country: 'us' })), { rotate: again.rotate })).exitIp).toBe('198.51.100.50');
+  expect(again.state.moves).toBe(1);
+});
+
+test('an exit no lookup locates is moved on from too: a country that cannot be confirmed is not served', async () => {
+  const { state, rotate } = exitsInTurn([
+    { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 503, body: null }) },
+    { [GEO_LOOKUP_URL]: say(US_EXIT) },
+  ]);
+  const r = await applyProxy('sbx_t', managed(), { rotate });
+  expect([state.moves, r.exitIp]).toEqual([1, '198.51.100.50']);
+  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL]);
+  // The second lookup can be the one that says the exit is elsewhere.
+  const other = exitsInTurn([
+    { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 200, body: { ip: '203.0.113.9', country: 'Germany', country_code: 'DE' } }) },
+    { [GEO_LOOKUP_URL]: say(US_EXIT) },
+  ]);
+  expect((await applyProxy('sbx_t', managed(), { rotate: other.rotate })).exitIp).toBe('198.51.100.50');
+  expect(other.state.moves).toBe(1);
+});
+
+test('no exit in the country after EXIT_TRIES exits fails closed with 502 proxy_exit_country_mismatch, before Chromium restarts', async () => {
+  expect(EXIT_TRIES).toBe(3);
+  const { state, rotate } = exitsInTurn([
+    { [GEO_LOOKUP_URL]: say(LISBON) },
+    { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 200, body: null }) },
+    { [GEO_LOOKUP_URL]: say({ ok: true, status: 200, body: { ip: '203.0.113.10', country: 'DE', timezone: 'Europe/Berlin' } }) },
+    { [GEO_LOOKUP_URL]: say(US_EXIT) },
+  ]);
+  const e = await applyProxy('sbx_t', managed(), { rotate }).then(() => null, (x: unknown) => x);
+  expect(e).toBeInstanceOf(BrowserError);
+  const b = e as BrowserError;
+  expect([b.status, b.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+  expect(b.message).toBe("proxy: no residential exit in US was found after 3 tries (the exits' countries: PT, unknown, DE, located by ipinfo.io, else get.geojs.io). "
+    + 'Nothing was left behind; create the browser again, or ask for another country');
+  // Two moves for three exits; the fourth, which would have passed, is never asked for.
+  expect(state.moves).toBe(2);
+  expect(wroteFlags).toEqual([]);
+});
+
+test('a move that fails, or no way to move, fails closed on the first exit outside the country', async () => {
+  guest(() => say(LISBON));
+  const noMove = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x) as BrowserError;
+  expect([noMove.status, noMove.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+  expect(noMove.message).toContain('after 1 try (the exits\' countries: PT,');
+  guest(() => say(LISBON));
+  const failed = await applyProxy('sbx_t', managed(), { rotate: async () => { throw new Error('the host did not take the new exit in time'); } })
+    .then(() => null, (x: unknown) => x) as BrowserError;
+  expect([failed.status, failed.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+  expect(failed.message).toContain(', and no other exit could be set up (the host did not take the new exit in time)');
+  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL]);
+  expect(wroteFlags).toEqual([]);
+});
+
+test('an exit check that has run past EXIT_ROTATE_BUDGET_MS asks for no other exit', async () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  Date.now = () => clock;
+  try {
+    let moves = 0;
+    // The lookup hangs for most of the budget, the second lookup places the exit elsewhere.
+    guest((url) => {
+      if (url === GEO_LOOKUP_URL) { clock += EXIT_ROTATE_BUDGET_MS + 1; return say(NO_ANSWER); }
+      return url === GEO_FALLBACK_URL ? say({ ok: true, status: 200, body: { country_code: 'PT' } }) : say({ ok: true, status: 200, body: null });
+    });
+    const e = await applyProxy('sbx_t', managed(), { rotate: async () => { moves++; } }).then(() => null, (x: unknown) => x) as BrowserError;
+    expect([e.code, moves]).toEqual(['proxy_exit_country_mismatch', 0]);
+    expect(e.message).toContain('after 1 try');
+  } finally { Date.now = realNow; }
+});
+
+test('managedExit alone: the accepted exit\'s lookup; with no country, the first exit\'s', async () => {
+  const exits = [LISBON, US_EXIT];
+  let k = 0;
+  const run = async () => exits[k];
+  const got = await managedExit(run, 'US', async () => { k++; });
+  expect(got).toEqual({ ip: '198.51.100.50', country: 'US', timezone: 'America/Los_Angeles' });
+  // No country asked for: the first lookup, wherever it is.
+  k = 0;
+  expect((await managedExit(run, null))?.country).toBe('PT');
+});
+
+test('a quick managed check moves on from an exit elsewhere, then checks the switches', async () => {
+  const { state, rotate } = exitsInTurn([{ [GEO_LOOKUP_URL]: say(LISBON) }, { [GEO_LOOKUP_URL]: say(US_EXIT) }]);
+  const r = await applyProxy('sbx_t', managed(), { geo: false, launch: false, rotate });
+  expect([state.moves, r.exitIp]).toEqual([1, '198.51.100.50']);
+  expect(wroteFlags).toEqual([]);
+});
+
+test('a fingerprint that follows the exit follows the accepted one', async () => {
+  const { rotate } = exitsInTurn([{ [GEO_LOOKUP_URL]: say(LISBON) }, { [GEO_LOOKUP_URL]: say(US_EXIT) }]);
+  const followed: Geo[] = [];
+  const r = await applyProxy('sbx_t', managed(), { geo: false, rotate, follow: (g) => { followed.push(g); return fingerprintFor('brw_t', { country: g.country!, ...(g.timezone ? { timezone: g.timezone } : {}) }); } });
+  expect(followed).toEqual([launchGeo('US', { country: 'US', timezone: 'America/Los_Angeles' })]);
+  expect(r.fingerprint?.timezone).toBe('America/Los_Angeles');
 });
 
 test('a managed check with the switches already in Chromium writes nothing and restarts nothing', async () => {
