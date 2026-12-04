@@ -39,6 +39,9 @@ let probes = 0;
 let listening = true;
 let switchesSeen = true;   // whether the running Chromium carries a quick managed proxy's switches
 let listens = 0;
+// Each listening check's script (image.ts proxyListeningCmd), and a gate every proxy probe waits on.
+const listenCmds: string[] = [];
+let probeGate: Promise<void> | null = null;
 // The template builds the browsers module started, with the templates route each
 // went to: each lands a `building` row of its name, as the real route does.
 const builds: { route: string; body: any; id: string }[] = [];
@@ -98,11 +101,12 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes('fwd.js probe')) {
       const url = /'([^']+)'$/.exec(cmd[2])?.[1];
       guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd, path: url });
+      if (probeGate) await probeGate;
       const answer = url === GEO_LOOKUP_URL ? proxyAnswer : exitCheckAnswer;
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
     }
     // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
-    if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '') && !cmd[2]?.includes('/proc/net/tcp')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
       guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
       return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
@@ -115,6 +119,7 @@ mock.module('../invmAgent', () => ({
     // A restored create's check that the CDP proxy listens (image.ts proxyListeningCmd).
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) {
       listens++;
+      listenCmds.push(cmd[2]);
       return { ok: true, exit_code: listening ? 0 : 1, stdout: '' };
     }
     probes++;
@@ -320,6 +325,93 @@ dbTest('a restored browser with a managed proxy is handed out without waiting fo
     exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
   }
 }, 20_000);
+
+// The exit hold's two guest steps after the answer (image.ts exitReleaseCmd, exitRefuseCmd).
+const holdReleased = (sid: string) => guestCalls.some((g) => g.sandboxId === sid && g.op === 'sh' && g.argv?.[2] === 'rm -f /var/lib/pt-browser-launch/exit-hold');
+const holdRefused = (sid: string) => guestCalls.find((g) => g.sandboxId === sid && g.op === 'sh' && (g.argv?.[2] ?? '').includes('exit-refused'))?.argv?.[4] ?? null;
+const eventually = async (f: () => boolean | Promise<boolean>, ms = 5000) => { for (const end = Date.now() + ms; Date.now() < end;) { if (await f()) return true; await Bun.sleep(20); } return f(); };
+
+dbTest('browsers.answer_at_restore: a restored managed create answers before its exit check, its CDP held until the check releases it; a dead exit refuses the held clients and fails the browser', async () => {
+  await setFlag(true);
+  await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, true, 'browsers.int.test'); await loadConfig();
+  bootState = 'running';
+  let open = () => {};
+  try {
+    via = 'restore'; cdpUp = false; listening = true; guestCalls.length = 0; listenCmds.length = 0;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"DE","timezone":"Europe/Berlin"}}';
+    probeGate = new Promise((r) => { open = r; });
+    // The lookup is held open: a create that waits for its exit check does not answer in 5 s.
+    const pending = call(orgA, 'POST', '/v1/browsers', { name: 'early', proxy: { type: 'managed', country: 'de' } });
+    const early = await Promise.race([pending, Bun.sleep(5000).then(() => null)]);
+    if (!early) { open(); await pending.then((x) => call(orgA, 'DELETE', `/v1/browsers/${x.body.id}`)).catch(() => {}); }
+    expect(early).not.toBeNull();
+    const r = early!;
+    expect(r.status).toBe(201);
+    // Answered while the exit lookup is still out: starting, a CDP URL, no exit yet.
+    expect(r.body.status).toBe('starting');
+    expect(r.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
+    expect(r.body.proxy.exit_ip).toBeNull();
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+    // The hold went in with the one listening check, before the answer, and is still in.
+    expect(listenCmds.length).toBe(1);
+    expect(listenCmds[0]).toContain(': >/var/lib/pt-browser-launch/exit-hold.new');
+    expect(listenCmds[0].indexOf('exit-hold')).toBeLessThan(listenCmds[0].indexOf('/proc/net/tcp'));
+    const sid = r.body.sandbox_id;
+    expect(holdReleased(sid)).toBe(false);
+    // The lookup answers: Chromium's switches are checked, the hold is released, the browser is ready.
+    open();
+    expect(await eventually(() => holdReleased(sid))).toBe(true);
+    const order = guestCalls.filter((g) => g.sandboxId === sid).map((g) => g.op === 'sh' && g.argv?.[2]?.includes('exit-hold') ? 'release' : g.op);
+    expect(order.slice(-3)).toStrictEqual(['proxy-probe', 'switch-check', 'release']);
+    cdpUp = true;
+    const got = await call(orgA, 'GET', `/v1/browsers/${r.body.id}`);
+    expect(got.body.status).toBe('running');
+    expect(got.body.proxy.exit_ip).toBe('198.51.100.21');
+    expect(got.body.started_in_ms).toBeGreaterThanOrEqual(0);
+    cdpUp = false;
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+
+    // A dead exit: the create has answered, so the held clients are refused with the check's code,
+    // and the browser fails and loses its sandbox, as a failed create does.
+    probeGate = null; guestCalls.length = 0;
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'early-dead', proxy: { type: 'managed', country: 'de' } });
+    expect([dead.status, dead.body.status]).toEqual([201, 'starting']);
+    const deadSid = dead.body.sandbox_id;
+    expect(await eventually(() => holdRefused(deadSid) === 'proxy_exit_unreachable')).toBe(true);
+    expect(holdReleased(deadSid)).toBe(false);
+    expect(await eventually(async () => (await pg`SELECT state FROM sandboxes WHERE id = ${deadSid}`)[0]?.state === 'deleted')).toBe(true);
+    const failed = await call(orgA, 'GET', `/v1/browsers/${dead.body.id}`);
+    expect(failed.body.status).toBe('failed');
+    expect(failed.body.last_error).toContain('residential exit carries no connection');
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead'`;
+
+    // A proxy that does not listen in time: the hold asked for is let go and the create checks its
+    // exit before it answers, as with the flag off.
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.22","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    listening = false; cdpUp = true; guestCalls.length = 0;
+    const slow = await call(orgA, 'POST', '/v1/browsers', { name: 'early-slow', proxy: { type: 'managed', country: 'de' } });
+    expect([slow.status, slow.body.status, slow.body.proxy.exit_ip]).toEqual([201, 'running', '198.51.100.22']);
+    expect(holdReleased(slow.body.sandbox_id)).toBe(true);
+    await call(orgA, 'DELETE', `/v1/browsers/${slow.body.id}`);
+
+    // Off: the create waits for its check and holds nothing.
+    await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
+    listening = true; cdpUp = false; listenCmds.length = 0; guestCalls.length = 0;
+    const off = await call(orgA, 'POST', '/v1/browsers', { name: 'early-off', proxy: { type: 'managed', country: 'de' } });
+    expect([off.status, off.body.status, off.body.proxy.exit_ip]).toEqual([201, 'running', '198.51.100.22']);
+    expect(listenCmds[0]).not.toContain('exit-hold');
+    expect(guestCalls.some((g) => g.op === 'sh' && (g.argv?.[2] ?? '').includes('exit-'))).toBe(false);
+    await call(orgA, 'DELETE', `/v1/browsers/${off.body.id}`);
+  } finally {
+    open(); probeGate = null;
+    via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
+  }
+}, 30_000);
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);

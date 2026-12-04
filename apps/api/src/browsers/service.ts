@@ -25,14 +25,14 @@ import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, 
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { cfgBool, K } from '../config';
+import { browserAnswerAtRestoreOn, cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
-  SUM_ENV,
+  SUM_ENV, exitReleaseCmd, exitRefuseCmd,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -352,12 +352,48 @@ async function waitRunning(sandboxId: string, deadline: number): Promise<void> {
 /** How long a restored create waits for its CDP proxy to listen before it waits for Chromium instead. */
 const PROXY_LISTEN_WAIT_S = 5;
 
-/** A restored guest's CDP proxy listens (image.ts proxyListeningCmd); no on any failure. */
-async function proxyListening(sandboxId: string): Promise<boolean> {
+/** A restored guest's CDP proxy listens (image.ts proxyListeningCmd); no on any failure.
+ *  `exitHold`: the proxy holds every client until exitReleaseCmd (answerBeforeExitCheck). */
+async function proxyListening(sandboxId: string, exitHold = false): Promise<boolean> {
   try {
-    const r = await execInvm(sandboxId, proxyListeningCmd(PROXY_LISTEN_WAIT_S), PROXY_LISTEN_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+    const r = await execInvm(sandboxId, proxyListeningCmd(PROXY_LISTEN_WAIT_S, exitHold), PROXY_LISTEN_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
     return (r?.exit_code ?? 1) === 0;
   } catch { return false; }
+}
+
+/** The CDP proxy lets clients through: the exit hold is gone (image.ts exitReleaseCmd). */
+async function releaseExitHold(sandboxId: string): Promise<void> {
+  const r = await execInvm(sandboxId, exitReleaseCmd(), 15_000);
+  if ((r?.exit_code ?? 1) !== 0) throw new Error('the CDP proxy\'s exit hold could not be released');
+}
+
+/**
+ * browsers.answer_at_restore: the rest of a restored managed create, after it answered. The exit
+ * check runs as it would have before the answer (setUpProxy's applyProxy: lookup, exit check,
+ * Chromium's switches), then the CDP proxy's hold is released and the browser is ready. Until
+ * then every client connection waits in the guest (guest/cdp-proxy.cjs), so none reaches an exit
+ * nobody checked. A failed check refuses the held clients with its code first, then fails the
+ * browser and deletes its sandbox, as a failed create does. Never throws.
+ */
+async function finishAfterAnswer(
+  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
+  follow: ((geo: Geo) => Fingerprint | null) | undefined, t0: number,
+): Promise<void> {
+  try {
+    const applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch: false });
+    await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
+    await releaseExitHold(sandboxId);
+    const now = new Date();
+    await db.update(browsers).set({ readyAt: now, updatedAt: now })
+      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
+    console.log(`[browsers] ${id}: exit checked and CDP released ${Date.now() - t0} ms after the create started`);
+  } catch (e) {
+    const why = (e as Error).message;
+    const code = e instanceof BrowserError ? e.code : 'browser_init_failed';
+    await execInvm(sandboxId, exitRefuseCmd(code), 10_000).catch(() => {});
+    console.warn(`[browsers] ${id}: answered at restore, then failed: ${code}: ${why}`);
+    await failAndClean(auth, id, why).catch((err) => console.warn('[browsers] cleanup', id, (err as Error).message));
+  }
 }
 
 // Each probe waits inside the guest (cdpProbeCmd), never past the deadline, so
@@ -559,6 +595,10 @@ async function initialize(
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
+  // browsers.answer_at_restore taken for this create, and what finishAfterAnswer needs then.
+  let answerEarly = false;
+  let fpOn = false;
+  let followFn: ((geo: Geo) => Fingerprint | null) | undefined;
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
     // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
@@ -587,6 +627,7 @@ async function initialize(
         ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
         : null
       : undefined;
+    fpOn = fp !== null; followFn = follow;
     const restricted = input.cdp_access === 'restricted';
     // A managed proxy with the fingerprint on and the place known (no follow): the identity is
     // settled before the browser starts, and all a proxy changes for Chromium is two constant
@@ -645,13 +686,21 @@ async function initialize(
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
-    const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && !input.prepare && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
+    const restorable = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
+      && !input.prepare && (!proxy || quickProxy) && !restricted;
+    // browsers.answer_at_restore: a restored managed create answers once its CDP proxy listens, as
+    // one with no proxy does, and its exit check finishes after the answer (finishAfterAnswer). The
+    // proxy holds every client from before the answer until the check releases it.
+    answerEarly = restorable && proxy?.type === 'managed' && browserAnswerAtRestoreOn(auth.orgId);
+    const restored = restorable && await proxyListening(sid, answerEarly);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      if (proxy && !answerEarly) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
     } else {
+      // A hold asked for and not confirmed (the proxy did not listen in time) is let go: this create
+      // checks its exit before it answers.
+      if (answerEarly) { answerEarly = false; await releaseExitHold(sid); }
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
           const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
@@ -675,9 +724,12 @@ async function initialize(
     // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
-    const now = new Date();
-    await db.update(browsers).set({ readyAt: now, updatedAt: now })
-      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
+    // Answered before the exit check: ready (readyAt) once finishAfterAnswer has released the hold.
+    if (!answerEarly) {
+      const now = new Date();
+      await db.update(browsers).set({ readyAt: now, updatedAt: now })
+        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
+    }
   } catch (e) {
     if (e instanceof BrowserError) throw e;
     if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
@@ -688,8 +740,11 @@ async function initialize(
   if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
-  if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
+  // Answered before the exit check, the browser reads `starting` until the hold is released.
+  if (v.status !== 'running' && !(answerEarly && v.status === 'starting')) throw initFailed(v.last_error ?? `browser is ${v.status}`);
+  const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
+  if (answerEarly && proxy) void finishAfterAnswer(auth, id, sandboxId!, proxy, fpOn, followFn, t0);
+  return out;
 }
 
 // console_events in the guest as a file too (image.ts CONSOLE_EVENTS_FILE), written before the
