@@ -44,9 +44,9 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { mintExposedPortUrl } from '../api/sandboxes';
+import { isCurrent, restrictedRecord } from './restrictedGate';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
 import { BROWSER_PORT } from './image';
-import { isCurrent, restrictedRecord } from './restrictedGate';
 import { browsers } from './schema';
 import {
   activeHandoffs, endHandoff, expireHandoff, handoffKey, isLiveToken, onHandoffChange, readLiveToken, revocationKey,
