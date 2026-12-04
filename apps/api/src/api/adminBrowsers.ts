@@ -12,12 +12,14 @@
 import { Hono } from 'hono';
 import type { AuthCtx } from '../auth';
 import { audit } from '../audit';
-import { revokeStaleRestricted } from '../browsers/service';
 
 export const adminBrowsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/browsers/restricted-revoke-stale', async (c) => {
     if (c.get('auth')?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const dryRun = !['0', 'false', 'no'].includes((c.req.query('dry_run') ?? '').toLowerCase());
+    // Loaded here, not at the admin router's import: the browsers service pulls in most of the
+    // control plane, which tests of other admin routes stub piece by piece.
+    const { revokeStaleRestricted } = await import('../browsers/service');
     const res = await revokeStaleRestricted(c.get('auth'), dryRun);
     if (!dryRun) {
       await audit(c, 'admin.browsers.restricted_revoke_stale', {

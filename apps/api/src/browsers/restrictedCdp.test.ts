@@ -7,7 +7,7 @@ import {
   BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, CHROMIUM_START_URL, FINGERPRINT_FLAGS,
   HEADFUL_FINGERPRINT_FLAGS, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, PROFILE_DIR, RESTRICTED_POLICY_FILE, guestFiles,
   restrictedCdpProbeCmd, restrictedPolicy, CLEAR_CERT_DECISIONS_JS, RESTRICTED_GENERATION, RESTRICTED_LOCK, RESTRICTED_MARK, RESTRICTED_POLICY_JSON,
-  RESTRICTED_STATE, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd,
+  RESTRICTED_STATE, RESTRICTED_SWEEP_HELD, restrictedMarkCmd, restrictedStateCmd, restrictedSweepRestartCmd, restrictedUpgradeCmd,
 } from './image';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -231,4 +231,25 @@ test('the upgrade\'s stale path: mark off, filter and policy in, the proxy and C
   expect([cmd[11], cmd[12], cmd[13]]).toEqual([CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(20)[4]]);
   expect(cmd[13]).toContain(`const G=${RESTRICTED_GENERATION};`);
   expect(cmd[13]).toContain("method:'Platinum.restrictedGeneration'");
+});
+
+test('the operator\'s sweep restarts a guest\'s CDP proxy only when no upgrade holds the guest\'s lock', async () => {
+  const cmd = restrictedSweepRestartCmd();
+  expect([cmd[3], cmd[4]]).toEqual(['restricted-sweep-restart', RESTRICTED_LOCK]);
+  const [lockLine, kill] = cmd[2].split('\n');
+  expect([lockLine, kill]).toEqual([`exec 9>"$1" && flock -n 9 || exit ${RESTRICTED_SWEEP_HELD}`, "pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'"]);
+  const d = tmp();
+  try {
+    const lock = join(d, 'lock');
+    // Held by an upgrade: the sweep leaves the proxy to it, and says so, at once.
+    // -o: the lock is the flock process's own, so killing it lets go of the lock.
+    const held = Bun.spawn(['flock', '-o', lock, 'sleep', '5']);
+    await Bun.sleep(150);
+    const t0 = performance.now();
+    // Only the lock line runs here (the kill is the guest's): what it answers while the lock is held.
+    const r = Bun.spawnSync(['sh', '-c', `${lockLine}\nexit 0`, 'sweep', lock]);
+    expect([r.exitCode, performance.now() - t0 < 1000]).toEqual([RESTRICTED_SWEEP_HELD, true]);
+    held.kill(); await held.exited;
+    expect(Bun.spawnSync(['sh', '-c', `${lockLine}\nexit 0`, 'sweep', lock]).exitCode).toBe(0);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

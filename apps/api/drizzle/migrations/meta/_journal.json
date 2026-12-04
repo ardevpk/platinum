@@ -1482,7 +1482,7 @@
     {
       "idx": 221,
       "version": "7",
-      "when": 1796421931638,
+      "when": 1796424983715,
       "tag": "0221_browser_restricted_cdp_version",
       "breakpoints": true
     }

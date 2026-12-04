@@ -249,7 +249,7 @@ A client set to ignore certificate errors fails on a restricted browser. Turn th
 
 Restricted CDP does not stop a page's own script. `document.cookie` still returns the cookies that are not httpOnly. And while the agent holds the URL, it acts as the signed-in user.
 
-A restricted browser created before an update to these rules is brought up to date the next time it is resumed, or a CDP URL or live link is made for it while it runs. Its CDP connections close and Chromium restarts once, without its open tabs. Until then its earlier URLs and live links do not work, and a connection does not wake it while it is paused: resume it, then ask for a CDP URL. A failed update answers 503: retry. After three failures in a row it answers `browser_cdp_restrict_stale`: create a new browser from the same profile.
+A restricted browser created before an update to these rules is brought up to date the next time it is resumed, or a CDP URL or live link is made for it while it runs. Its CDP connections close and Chromium restarts once, without its open tabs. Until then its earlier URLs and live links do not work, and a connection does not wake it while it is paused: resume it, then ask for a CDP URL. A failed update answers 503: ask for a CDP URL again. After three failures within an hour it answers `browser_cdp_restrict_stale`: create a new browser from the same profile. See [the errors](browsers-manage.md#errors).
 
 ### When a browser runs out of memory
 
@@ -295,7 +295,6 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `browser_init_failed` | 502 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
-| `browser_cdp_restrict_stale` | 409 | A restricted browser created under earlier rules failed to come up to date three times in a row. Its URLs no longer work. Create a new browser from the same profile. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |
 

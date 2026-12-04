@@ -762,6 +762,14 @@ const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
  * Bun server. Only browser_id, and with it the browser's browser_profile_id,
  * each in the shape the browsers service mints.
  */
+export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string } | null {
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown } } | undefined)?.__serviceMetadata;
+  if (!s || typeof s !== 'object') return null;
+  const { browser_id: id, browser_profile_id: profile } = s;
+  if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
+  return typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_id: id, browser_profile_id: profile } : { browser_id: id };
+}
+
 /**
  * A restricted browser whose guest is not recorded at the current restricted CDP generation
  * (browsers/restrictedGate.ts) is started only by the browsers service's own resume, which marks
@@ -774,14 +782,6 @@ async function restrictedStartRefusal(c: any, sbx: { id: string; envVarKeys?: st
   if (!await restrictedWakeRefused(sbx, serviceMetadataOf(c)?.browser_id)) return null;
   return c.json({ error: 'this restricted browser is brought up to date before it is woken; resume it with POST /v1/browsers/{id}/resume',
     code: 'browser_restricted_stale', state: sbx.state }, c.get('auth')?.role === 'host' ? 403 : 409);
-}
-
-export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string } | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown } } | undefined)?.__serviceMetadata;
-  if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile } = s;
-  if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
-  return typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_id: id, browser_profile_id: profile } : { browser_id: id };
 }
 
 /** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */

@@ -53,9 +53,11 @@ export const browsers = pgTable('browsers', {
   metadata: jsonb('metadata').$type<Record<string, string>>(),
   // Restricted CDP (service.ts keepRestrictedCurrent): the filter generation its guest was last
   // proven to run (guest/cdp-filter.cjs GENERATION; null = full access, or set up before it was
-  // recorded), and how many upgrades in place have failed in a row since.
+  // recorded), how many upgrades in place have failed in a row since, and when the last one did
+  // (an hour later the count starts over).
   restrictedCdpVersion: integer('restricted_cdp_version'),
   restrictedUpgradeFailures: integer('restricted_upgrade_failures').notNull().default(0),
+  restrictedUpgradeFailedAt: timestamp('restricted_upgrade_failed_at', { withTimezone: true }),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)

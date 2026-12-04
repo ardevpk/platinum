@@ -377,10 +377,12 @@ curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $
 
 | Code | Status | Meaning |
 | --- | --- | --- |
-| `browser_not_running` | 409 | `pause` and rotate need a `running` browser. Minting fails on a `starting`, `failed` or `deleted` browser. |
+| `browser_not_running` | 409 | `pause` and rotate need a `running` browser. Minting fails on a `starting`, `failed` or `deleted` browser, and on a paused [restricted](browsers.md#restricted-cdp) browser created under earlier rules: resume it first. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `handoff_active` | 409 | The browser already has an active handoff. |
 | `no_active_handoff` | 409 | There is no active handoff to complete. |
 | `sandbox_deleting` | 409 | The browser is being deleted at the end of its `max_duration_minutes`. |
-| `browser_not_ready` | 503 | Chromium is not answering. Retry after the `Retry-After` seconds. |
+| `browser_not_ready` | 503 | Chromium is not answering, or bringing a restricted browser up to date failed. Retry after the `Retry-After` seconds. After a `resume` that answers it, ask for a CDP URL: the browser is running. |
+| `browser_cdp_restrict_stale` | 409 | A restricted browser created under earlier rules failed to come up to date three times within an hour. Its URLs no longer work. Create a new browser from the same profile. |
+| `browser_restricted_stale` | 409 | The sandbox API's `/start`, `/resume` or `?resume=true` on a restricted browser created under earlier rules. Resume it through the browser instead: `POST /v1/browsers/{id}/resume`. A connection that would wake it is refused with 403 and this code. |
 | `browser_not_ready` | 504 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |

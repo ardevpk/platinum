@@ -118,3 +118,23 @@ dbTest('a live link\'s own guest URL goes through the same gate: refused for a r
   }
   expect(out).toEqual({ stale: 'live-restricted-stale', current: 'through', 'full access': 'through' });
 });
+
+dbTest('the operator\'s revoke route: admin only, and a dry run unless told otherwise', async () => {
+  const { adminBrowsersRoute } = await import('../api/adminBrowsers');
+  const as = (auth: Record<string, unknown>) => {
+    const app = new Hono();
+    app.use('*', async (c: any, next: any) => { c.set('auth', auth); await next(); });
+    app.route('/internal/admin', adminBrowsersRoute);
+    return app;
+  };
+  const { sbx } = await browserBox(true, null);
+  const path = '/internal/admin/browsers/restricted-revoke-stale';
+  expect((await owner().request(path, { method: 'POST' })).status).toBe(404);
+  expect((await as({ role: 'org', orgId: ORG }).request(path, { method: 'POST' })).status).toBe(403);
+  const r = await as({ role: 'admin', orgId: ORG, apiKeyId: null }).request(path, { method: 'POST' });
+  const body = await r.json() as { dry_run: boolean; generation: number; stale: number };
+  expect([r.status, body.dry_run, body.generation]).toEqual([200, true, RESTRICTED_GENERATION]);
+  expect(body.stale).toBeGreaterThanOrEqual(1);
+  // Counted only: the stale browser's sandbox is as it was.
+  expect(await state(sbx)).toBe('stopped');
+});

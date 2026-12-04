@@ -13,16 +13,17 @@ import { CDP_ACCESS_ENV, RESTRICTED_GENERATION } from './image';
 /** The sandbox's env names restricted CDP (the create sets it; image.ts CDP_ACCESS_ENV). */
 export const RESTRICTED_ENV_SQL = sql<boolean>`coalesce(${sandboxes.envVarKeys} @> array[${CDP_ACCESS_ENV}]::text[], (${sandboxes.envVars} ->> ${CDP_ACCESS_ENV}) = 'restricted', false)`;
 
-export type RestrictedRecord = { restricted: boolean; browserId: string | null; version: number | null; failures: number };
+export type RestrictedRecord = { restricted: boolean; browserId: string | null; version: number | null; failures: number; failedAt: Date | null };
 
 /** A sandbox's restricted CDP record: whether it is a restricted browser's, and that browser's
- *  recorded generation and failed upgrades in a row. */
+ *  recorded generation, failed upgrades in a row, and when the last one failed. */
 export async function restrictedRecord(sandboxId: string): Promise<RestrictedRecord> {
   const [r] = await db.select({
     restricted: RESTRICTED_ENV_SQL, browserId: browsers.id, version: browsers.restrictedCdpVersion, failures: browsers.restrictedUpgradeFailures,
+    failedAt: browsers.restrictedUpgradeFailedAt,
   }).from(sandboxes).leftJoin(browsers, and(eq(browsers.sandboxId, sandboxes.id), isNull(browsers.deletedAt)))
     .where(eq(sandboxes.id, sandboxId)).limit(1);
-  return { restricted: !!r?.restricted, browserId: r?.browserId ?? null, version: r?.version ?? null, failures: r?.failures ?? 0 };
+  return { restricted: !!r?.restricted, browserId: r?.browserId ?? null, version: r?.version ?? null, failures: r?.failures ?? 0, failedAt: r?.failedAt ?? null };
 }
 
 /** Recorded at this control plane's generation or a higher one (a newer control plane's). None

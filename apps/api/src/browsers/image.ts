@@ -246,8 +246,7 @@ const LOG_CAP_BYTES = 16 * 1024 * 1024;
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
 /** The proxy, by its command line and the browser user only: no other process can be named. */
 const KILL_PROXY = `pkill -9 -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'`;
-/** The CDP proxy killed (the supervisor starts it again in half a second), its open connections with it. Exits 1 when none ran. */
-export const KILL_PROXY_CMD: string[] = ['sh', '-c', KILL_PROXY];
+
 
 /**
  * The watch beside one Chromium (argv: its pid; or `logs`, the app log's cap), run as root by bash: a long-lived process the
@@ -840,6 +839,17 @@ exit 0`, 'restricted-state', RESTRICTED_MARK, String(RESTRICTED_GENERATION), RES
 /** Records RESTRICTED_GENERATION as proven in this guest (a create, once its proof passed). */
 export function restrictedMarkCmd(): string[] {
   return ['sh', '-c', 'printf %s "$2" >"$1.new" && chmod 644 "$1.new" && mv -f "$1.new" "$1"', 'restricted-mark', RESTRICTED_MARK, String(RESTRICTED_GENERATION)];
+}
+
+/** The operator's sweep (service.ts revokeStaleRestricted) on a running stale guest: its CDP
+ *  proxy killed (the supervisor starts it again in half a second), and the connections open
+ *  through it with it. Unless an upgrade holds the guest's lock (exit 75): that upgrade restarts the
+ *  proxy itself, and killing it under the upgrade's proof would fail the upgrade. Exits 1 when no
+ *  proxy ran. */
+export const RESTRICTED_SWEEP_HELD = 75;
+export function restrictedSweepRestartCmd(): string[] {
+  return ['sh', '-c', `exec 9>"$1" && flock -n 9 || exit ${RESTRICTED_SWEEP_HELD}
+${KILL_PROXY}`, 'restricted-sweep-restart', RESTRICTED_LOCK];
 }
 
 /** Takes every stored certificate decision out of a Chromium profile's Preferences (argv[1]),

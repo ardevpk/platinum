@@ -1,5 +1,5 @@
 {
-  "id": "671919e6-f712-443d-a365-b19c82cdb608",
+  "id": "6b1e7e11-4d93-403a-a41f-e25cfb4b3598",
   "prevId": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "version": "7",
   "dialect": "postgresql",
@@ -4609,6 +4609,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "restricted_upgrade_failed_at": {
+          "name": "restricted_upgrade_failed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
