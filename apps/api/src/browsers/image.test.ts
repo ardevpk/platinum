@@ -506,7 +506,11 @@ test('the headful template is a spec build: TigerVNC pinned by sha256 and ldd, n
   expect(policy).toMatchObject({ op: 'copy', dst: SCREEN_POLICY_FILE, mode: '644' });
   expect(JSON.parse(content(policy))).toEqual(screenPolicy(9222));
   expect(openbox).toMatchObject({ op: 'copy', dst: '/etc/xdg/openbox/rc.xml', mode: '644' });
-  expect(content(openbox)).toContain('<application class="*">\n      <maximized>yes</maximized>');
+  // Only Chromium's tabbed windows are maximized: a page's popup keeps the size it asked for (on Dev,
+  // window.open(..., "width=500,height=400") read outerWidth 500 and resizeTo worked; with every
+  // window maximized it read 1920x1080, which a page can see).
+  expect(content(openbox)).toContain('<application role="browser" type="normal">\n      <maximized>yes</maximized>');
+  expect(content(openbox)).not.toContain('class="*"');
   expect(content(openbox)).not.toContain('A-Left');
   // The host writes the entrypoint as one Containerfile line, JSON-quoted: podman reads lines up to 65535 bytes.
   expect(`CMD ["sh", "-c", ${JSON.stringify(HEADFUL_TEMPLATE_BUILD.entrypoint)}]`.length).toBeLessThan(65535);
@@ -519,6 +523,13 @@ test('the display\'s policy blocks all the restricted policy does and more, allo
   for (const u of ['view-source:*', 'javascript://*', 'devtools://*', 'chrome://*', 'file://*', '*:9222']) expect(p.URLBlocklist).toContain(u);
   expect(p.URLAllowlist).toEqual(r.URLAllowlist);
   expect(p.AllowFileSelectionDialogs).toBe(false);
+  // The browser's UI holds nothing a viewer could open (review of #4018), and no print dialog
+  // freezes a page. On Dev each read "OK" in chrome://policy, ExtensionSettings with a conflict
+  // warning against the image's own (this file's applied), 2026-12-04.
+  expect(p).toMatchObject({
+    PasswordManagerEnabled: false, ExtensionInstallBlocklist: ['*'], ExtensionSettings: { '*': { installation_mode: 'blocked' } },
+    IncognitoModeAvailability: 1, BrowserGuestModeEnabled: false, BrowserAddPersonEnabled: false, PrintingEnabled: false,
+  });
   // One directory (the image links /etc/opt/chrome_for_testing/policies to /etc/chromium/policies);
   // Chromium takes a policy set in two files from the last name in byte order.
   const base = (f: string) => f.slice(f.lastIndexOf('/') + 1);

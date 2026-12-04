@@ -94,6 +94,9 @@ export type LiveSession = {
   painted(sessionId: string): void;
   /** Start or stop the watched tab's screencast (deps.screencast says which at the next attach). */
   setScreencast(on: boolean): void;
+  /** The watched page's viewport in CSS pixels (Page.getLayoutMetrics), or null with no page: a
+   *  display stream's view maps the person's input onto the page with it. */
+  metrics(): Promise<{ w: number; h: number } | null>;
   /** Whether a frame of `sessionId` would still be shown (a slow decode must not paint the old tab). */
   current(sessionId: string): boolean;
   /** The watched page's CSS viewport, from the screencast's metadata. */
@@ -299,6 +302,15 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       return new Promise((resolve) => {
         if (ws.readyState !== 1) return resolve({ error: { message: 'not connected' } });
         send(method, params, undefined, resolve);
+      });
+    },
+    metrics() {
+      return new Promise((resolve) => {
+        if (!sess.sid || ws.readyState !== 1) return resolve(null);
+        send('Page.getLayoutMetrics', {}, sess.sid, (r) => {
+          const v = r.result?.cssLayoutViewport;
+          resolve(v && v.clientWidth > 0 && v.clientHeight > 0 ? { w: v.clientWidth, h: v.clientHeight } : null);
+        });
       });
     },
     setScreencast(on) {

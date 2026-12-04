@@ -13,21 +13,24 @@
 // on the same string.
 //
 // An upgrade that carries an Origin from inside the guest is refused, as the proxy refuses one:
-// that is a page in this very browser reaching for its screen.
+// that is a page in this very browser reaching for its screen. At most MAX_STREAMS streams are
+// open at once (each costs Xvnc an encoder); one more answers 429.
 //
-// While a stream is open, the page's rectangle on the screen (where a control link's button
-// presses may land) goes to the control plane as a text frame, {"pt":"page",x,y,w,h}, at once and
-// whenever it changes (polled each POLL_MS over a CDP connection of this module's own): the
-// smallest of every tab's, so it never takes in the browser's own UI. The control plane consumes
-// these frames; no viewer sees them.
+// One stream owns the display's input at a time. Xvnc has one keyboard and one pointer for every
+// viewer, so two streams' keys would combine into shortcuts neither sent (Ctrl on one, a letter on
+// the other). Each stream's client messages are read here (RFB 3.8, the shapes rfbScope.ts lets
+// through), and a stream's KeyEvent and PointerEvent go on only while it owns the input. The first
+// stream to send input takes it; the owner keeps it until it closes, or until it holds no key or
+// button and has sent no input for OWNER_IDLE_MS, so ownership never moves while a key it sent is
+// down. Only a drive link's stream ever sends input through the control plane.
 
 'use strict';
 const http = require('http'), net = require('net'), crypto = require('crypto');
 
 const PATH = '/.pt/screen';
 const SOCKET = process.env.PT_SCREEN_SOCKET || '/run/pt-browser/screen/rfb';
-const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
-const POLL_MS = 1000;
+const MAX_STREAMS = 3;
+const OWNER_IDLE_MS = 5000;
 /** A client frame larger than this closes the stream: RFB client messages are small. */
 const MAX_FRAME = 1 << 20;
 const log = (...a) => console.log('[pt-screen]', ...a);
@@ -45,91 +48,60 @@ function frame(op, payload) {
   return Buffer.concat([head, payload]);
 }
 
-// ── the page's rectangle ────────────────────────────────────────────────────
+// ── input ownership ─────────────────────────────────────────────────────────
 
 const streams = new Set();
-let rect = null, rectText = '', cdp = null, timer = null;
+let owner = null;
 
-async function chromium() {
-  const v = await new Promise((resolve) => {
-    const g = http.get({ host: '127.0.0.1', port: CHROMIUM_PORT, path: '/json/version', timeout: 2000 }, (r) => {
-      let b = ''; r.setEncoding('utf8'); r.on('data', (d) => { b += d; }); r.on('end', () => { try { resolve(JSON.parse(b)); } catch { resolve(null); } });
-    });
-    g.on('error', () => resolve(null)); g.on('timeout', () => { g.destroy(); resolve(null); });
-  });
-  const m = v && /^ws:\/\/[^/]+(\/devtools\/browser\/[\w-]+)$/.exec(v.webSocketDebuggerUrl || '');
-  if (!m) return null;
-  return new Promise((resolve) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${m[1]}`);
-    let id = 0;
-    const pend = new Map();
-    const c = {
-      ws, sessions: new Map(),
-      // A busy renderer may not answer: null after 2 s, so the poll never stalls.
-      call: (method, params, sessionId) => new Promise((res) => {
-        if (ws.readyState !== 1) return res(null);
-        const i = ++id;
-        const t = setTimeout(() => { pend.delete(i); res(null); }, 2000);
-        pend.set(i, (v) => { clearTimeout(t); res(v); });
-        ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
-      }),
-    };
-    ws.onmessage = (e) => {
-      let x; try { x = JSON.parse(e.data); } catch { return; }
-      if (x.id && pend.has(x.id)) { pend.get(x.id)(x.error ? null : x.result); pend.delete(x.id); }
-      else if (x.method === 'Target.detachedFromTarget') { for (const [t, s] of c.sessions) if (s === x.params.sessionId) c.sessions.delete(t); }
-    };
-    ws.onopen = () => resolve(c);
-    ws.onerror = () => resolve(null);
-    ws.onclose = () => { for (const r of pend.values()) r(null); pend.clear(); if (cdp === c) cdp = null; };
-  });
+/** Whether this stream's input event may go on now; takes the input when nobody holds it. */
+function mayInput(s, now) {
+  if (owner && owner !== s && !owner.keys.size && !owner.buttons && now - owner.lastInput >= OWNER_IDLE_MS) owner = null;
+  if (!owner) owner = s;
+  return owner === s;
 }
 
-/** Every tab's content area on the screen, intersected: its window's bottom edge, the window's
- *  width, and the tab's viewport height (device pixels) above that edge. */
-async function measure() {
-  if (!cdp) cdp = await chromium();
-  if (!cdp) return null;
-  const t = await cdp.call('Target.getTargets');
-  const pages = (t && t.targetInfos || []).filter((i) => i.type === 'page');
-  let r = null;
-  for (const p of pages) {
-    let s = cdp.sessions.get(p.targetId);
-    if (!s) {
-      const a = await cdp.call('Target.attachToTarget', { targetId: p.targetId, flatten: true });
-      if (!a) continue;
-      s = a.sessionId; cdp.sessions.set(p.targetId, s);
-    }
-    const [w, m] = await Promise.all([cdp.call('Browser.getWindowForTarget', { targetId: p.targetId }), cdp.call('Page.getLayoutMetrics', {}, s)]);
-    const vp = m && (m.layoutViewport || m.cssLayoutViewport);
-    if (!w || !vp || w.bounds.windowState === 'minimized') continue;
-    const b = w.bounds, h = Math.min(Math.round(vp.clientHeight), b.height);
-    const one = { x: b.left, y: b.top + b.height - h, w: b.width, h };
-    r = !r ? one : (() => {
-      const x = Math.max(r.x, one.x), y = Math.max(r.y, one.y);
-      return { x, y, w: Math.max(0, Math.min(r.x + r.w, one.x + one.w) - x), h: Math.max(0, Math.min(r.y + r.h, one.y + one.h) - y) };
-    })();
+/** The length of the client message at the front of `b` (null: not all here yet), or -1 for one
+ *  this reader does not know, which closes the stream. */
+function messageLength(s, b) {
+  if (s.step === 0) return 12;          // ProtocolVersion
+  if (s.step === 1 || s.step === 2) return 1;  // the security type, then ClientInit
+  if (!b.length) return null;
+  switch (b[0]) {
+    case 0: return 20;                  // SetPixelFormat
+    case 2: return b.length < 4 ? null : 4 + 4 * b.readUInt16BE(2);  // SetEncodings
+    case 3: return 10;                  // FramebufferUpdateRequest
+    case 4: return 8;                   // KeyEvent
+    case 5: return 6;                   // PointerEvent
+    case 6: return b.length < 8 ? null : 8 + Math.abs(b.readInt32BE(4));  // ClientCutText
+    case 150: return 10;                // EnableContinuousUpdates
+    case 248: return b.length < 9 ? null : 9 + b[8];  // ClientFence
+    case 251: return b.length < 8 ? null : 8 + 16 * b[6];  // SetDesktopSize
+    default: return -1;
   }
-  for (const [tid, s] of cdp.sessions) if (!pages.some((p) => p.targetId === tid)) { cdp.sessions.delete(tid); void cdp.call('Target.detachFromTarget', { sessionId: s }); }
-  return r && r.w > 0 && r.h > 0 ? r : { x: 0, y: 0, w: 0, h: 0 };
 }
 
-let measuring = false;
-async function tick() {
-  if (measuring) return;
-  measuring = true;
-  try {
-    rect = await measure();
-    const text = JSON.stringify({ pt: 'page', ...(rect || { x: 0, y: 0, w: 0, h: 0 }) });
-    if (text !== rectText) { rectText = text; for (const s of streams) s.text(text); }
-  } catch (e) { log('page rectangle:', e.message); }
-  finally { measuring = false; }
-}
-
-function watch() {
-  if (timer) return;
-  timer = setInterval(() => { if (!streams.size) { clearInterval(timer); timer = null; if (cdp) { try { cdp.ws.close(); } catch {} cdp = null; } return; } void tick(); }, POLL_MS);
-  timer.unref();
+/** A stream's next client bytes: the messages that go on to the display, or null to close. */
+function judge(s, bytes) {
+  s.pending = s.pending.length ? Buffer.concat([s.pending, bytes]) : bytes;
+  const out = [];
+  for (;;) {
+    const n = messageLength(s, s.pending);
+    if (n === null || (n > 0 && s.pending.length < n)) break;
+    if (n < 0 || n > MAX_FRAME) return null;
+    const m = s.pending.subarray(0, n);
+    s.pending = s.pending.subarray(n);
+    if (s.step < 3) { s.step++; out.push(m); continue; }
+    const t = m[0];
+    if (t !== 4 && t !== 5) { out.push(m); continue; }
+    const now = Date.now();
+    if (!mayInput(s, now)) continue;
+    s.lastInput = now;
+    if (t === 4) { const k = m.readUInt32BE(4); if (m[1]) s.keys.add(k); else s.keys.delete(k); }
+    else s.buttons = m[1];
+    out.push(m);
+  }
+  if (s.pending.length > MAX_FRAME) return null;
+  return out;
 }
 
 // ── the stream ──────────────────────────────────────────────────────────────
@@ -138,24 +110,31 @@ function open(req, c, head) {
   const key = req.headers['sec-websocket-key'];
   if (!/^websocket$/i.test(req.headers.upgrade || '') || !key || req.headers['sec-websocket-version'] !== '13') return refuse(c, '400 Bad Request');
   if (req.headers.origin && local(c)) return refuse(c, '403 Forbidden');
+  if (streams.size >= MAX_STREAMS) return refuse(c, '429 Too Many Requests');
+  const s = { step: 0, pending: Buffer.alloc(0), keys: new Set(), buttons: 0, lastInput: 0 };
+  streams.add(s);
   const u = net.connect(SOCKET);
-  u.once('error', (e) => { log('display socket:', e.code || e.message); if (!c.destroyed) refuse(c, '503 Service Unavailable'); });
+  u.once('error', (e) => { log('display socket:', e.code || e.message); streams.delete(s); if (!c.destroyed) refuse(c, '503 Service Unavailable'); });
   u.once('connect', () => {
-    const protos = String(req.headers['sec-websocket-protocol'] || '').split(',').map((s) => s.trim());
+    const protos = String(req.headers['sec-websocket-protocol'] || '').split(',').map((x) => x.trim());
     const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     c.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n'
       + (protos.includes('binary') ? 'Sec-WebSocket-Protocol: binary\r\n' : '') + '\r\n');
     c.setNoDelay(true);
-    bridge(c, u, head);
+    bridge(s, c, u, head);
   });
 }
 
-function bridge(c, u, head) {
+function bridge(s, c, u, head) {
   let buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0), done = false;
-  const s = { text: (t) => { if (!done) c.write(frame(1, Buffer.from(t))); } };
+  const gone = () => {
+    streams.delete(s);
+    // Xvnc releases what a stream held when its connection closes; the input is free with it.
+    if (owner === s) owner = null;
+  };
   const end = (code, why) => {
     if (done) return;
-    done = true; streams.delete(s);
+    done = true; gone();
     try { c.end(frame(8, Buffer.concat([Buffer.from([code >> 8, code & 255]), Buffer.from(why || '')]))); } catch {}
     u.destroy();
   };
@@ -164,7 +143,9 @@ function bridge(c, u, head) {
   u.on('drain', () => c.resume());
   u.on('close', () => end(1011, 'the display closed'));
   u.on('error', () => {});
-  c.on('close', () => { done = true; streams.delete(s); u.destroy(); });
+  c.on('close', () => { done = true; gone(); u.destroy(); });
+  // The HTTP server's sockets are half-open: a client that hangs up sends 'end', never 'close'.
+  c.on('end', () => { done = true; gone(); u.destroy(); c.destroy(); });
   c.on('error', () => {});
   const read = () => {
     for (;;) {
@@ -183,16 +164,17 @@ function bridge(c, u, head) {
       if (op === 0x9) { c.write(frame(0xa, p)); continue; }
       if (op === 0xa) continue;
       if (op === 0x1) return end(1003, 'RFB is binary');
-      // Binary, and its continuations: RFB is a byte stream, so a fragment is written as it comes.
-      if (op === 0x2 || op === 0x0) { if (!u.write(p)) c.pause(); continue; }
+      // Binary, and its continuations: RFB is a byte stream, so a fragment is read as it comes.
+      if (op === 0x2 || op === 0x0) {
+        const msgs = judge(s, p);
+        if (!msgs) return end(1008, 'not an RFB message this display takes');
+        for (const m of msgs) if (!u.write(m)) c.pause();
+        continue;
+      }
       if (!fin || op > 0xa) return end(1002, 'bad frame');
     }
   };
   c.on('data', (d) => { buf = buf.length ? Buffer.concat([buf, d]) : d; read(); });
-  streams.add(s);
-  if (rectText) s.text(rectText);
-  watch();
-  void tick();
   read();
 }
 
@@ -207,4 +189,4 @@ http.Server.prototype.emit = function (type, req, socket, head) {
   return emit.apply(this, arguments);
 };
 
-module.exports = { PATH, isScreen, frame };
+module.exports = { PATH, isScreen, frame, MAX_STREAMS, OWNER_IDLE_MS, stats: () => ({ streams: streams.size, owned: !!owner }) };

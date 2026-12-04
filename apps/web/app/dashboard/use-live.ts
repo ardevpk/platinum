@@ -35,6 +35,8 @@ export type LiveView = LiveSnapshot & {
   last: { current: HTMLCanvasElement | null };
   /** The watched page's CSS viewport, for scaling input. */
   sess: { readonly current: { w: number; h: number } };
+  /** The watched page's CSS viewport (LiveSession.metrics). */
+  metrics: () => Promise<{ w: number; h: number } | null>;
   /** The display stream's URL for this link (a headful browser), or null: draw ScreenView with it. */
   screenUrl: string | null;
   /** The display stream is what the person sees: the CDP session stops screencasting, and a tab
@@ -159,6 +161,7 @@ export function useLiveView(opts: {
     canvases,
     last,
     sess: { get current() { return sessionRef.current?.viewport ?? { w: 1920, h: 1080 }; } },
+    metrics: () => sessionRef.current?.metrics() ?? Promise.resolve(null),
     screenUrl,
     setScreenShown: (on) => {
       if (screenRef.current === on) return;

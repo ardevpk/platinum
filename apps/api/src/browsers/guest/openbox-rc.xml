@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Openbox for Platinum's headful browser (browsers/image.ts HEADFUL_STEPS): the image's own
-  rc.xml, with every window maximized and without its Alt+drag move and resize. The display is
-  also a live view's (guest/screen.cjs): a person on a live link sees and may click it, and the
-  screen, so the fingerprint, stays one maximized window of the display's size.
+  rc.xml, with every browser window maximized and without its Alt+drag move and resize. The
+  display is also a live view's (guest/screen.cjs): the screen, and so the fingerprint, stays one
+  maximized window of the display's size. Only Chromium's tabbed windows (role "browser") are
+  maximized: a page's window.open popup keeps the size it asked for, and its resizeTo works, as
+  on a desktop.
 
   Decoration is left to Chromium, which asks per window through _MOTIF_WM_HINTS: the main window
   draws its own, popups get openbox's. The root window is unbound: no root menu.
@@ -18,7 +20,7 @@
     <noStrut>yes</noStrut>
   </dock>
   <applications>
-    <application class="*">
+    <application role="browser" type="normal">
       <maximized>yes</maximized>
     </application>
   </applications>

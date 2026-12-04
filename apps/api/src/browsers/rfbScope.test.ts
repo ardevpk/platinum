@@ -3,7 +3,7 @@
 // frames byte by byte and merged into one, lengths that lie, and the handshake.
 
 import { expect, test } from 'bun:test';
-import { ENC, RFB_VERSION, RfbSession, concatBytes, controlKeyAllowed, encodingAllowed, type RfbMode, type RfbOut } from './rfbScope';
+import { ENC, RFB_VERSION, RfbSession, concatBytes, driveKeyAllowed, encodingAllowed, type RfbMode, type RfbOut } from './rfbScope';
 
 // ── message builders ────────────────────────────────────────────────────────
 
@@ -212,76 +212,50 @@ test('messages merged into one frame and split byte by byte give the same bytes 
     keyEvent(0x62, true), keyEvent(0x62, false), pointer(1, 100, 900), pointer(0, 100, 900), clientFence(2), fbur()));
 });
 
-// ── control: a person's hands on the page, not on the browser ───────────────
+// ── control and drive ───────────────────────────────────────────────────────
 
-test('control keys: letters and editing go; function keys, Alt, Super, Menu and XF86 keys never', () => {
-  const s = ready('control');
-  const ok = cat(keyEvent(0x61, true), keyEvent(0x61, false), keyEvent(0xff0d, true), keyEvent(0xff0d, false), keyEvent(0xff1b, true), keyEvent(0xff1b, false));
+test('a control link\'s stream is pixels only: no key or pointer, however sent, and two streams make no shortcut', () => {
+  // The review of #4018 on Xvnc 1.12: Tab from the page reached the omnibox, a right click opened
+  // Chromium's menu, and Ctrl held on one stream with t on another opened a tab. Control input goes
+  // over the CDP link instead.
+  const a = ready('control'), b = ready('control');
+  const tab = cat(keyEvent(0xff09, true), keyEvent(0xff09, false));
+  expect(feed(a, 'client', cat(tab, tab, tab, tab, keyEvent(0x61, true), keyEvent(0x61, false))).toServer.length).toBe(0);
+  expect(feed(a, 'client', cat(keyEvent(0xffe3, true), fbur())).toServer).toEqual(fbur());
+  expect(feed(b, 'client', cat(keyEvent(0x74, true), keyEvent(0x74, false))).toServer.length).toBe(0);
+  expect(feed(b, 'client', cat(pointer(4, 600, 600), pointer(0, 600, 600), pointer(1, 600, 600), pointer(0, 600, 600), pointer(8, 600, 600))).toServer.length).toBe(0);
+  expect(a.dropped).toMatchObject({ key: 11 });
+  expect(b.dropped).toMatchObject({ key: 2, pointer: 5 });
+  expect(a.size).toEqual({ w: 1920, h: 1080 });
+});
+
+test('drive keys: the browser\'s UI, but never zoom (Ctrl with + = - 0), quit (Ctrl+Shift+Q, W) or Alt+F4', () => {
+  const s = ready('drive');
+  const ok = cat(keyEvent(0xffc9, true), keyEvent(0xffc9, false), keyEvent(0xff09, true), keyEvent(0xff09, false), keyEvent(0xffe3, true),
+    keyEvent(0x74, true), keyEvent(0x74, false), keyEvent(0x6c, true), keyEvent(0x6c, false));
   expect(feed(s, 'client', ok).toServer).toEqual(ok);
-  for (const k of [0xffc9 /* F12 */, 0xffc3 /* F6 */, 0xffe9 /* Alt_L */, 0xffea, 0xffeb /* Super_L */, 0xffe7 /* Meta_L */, 0xff67 /* Menu */, 0x1008ff26 /* XF86Back */]) {
+  // Ctrl is still down: each zoom key is dropped, and so is its release.
+  for (const k of [0x3d, 0x2b, 0x2d, 0x30, 0xffab, 0xffad]) {
     expect(feed(s, 'client', cat(keyEvent(k, true), keyEvent(k, false))).toServer.length).toBe(0);
   }
-  expect(controlKeyAllowed(0xffbe, false)).toBe(false);   // F1
-  expect(controlKeyAllowed(0xfe03, false)).toBe(true);    // AltGr types characters
+  expect(s.dropped.zoom).toBe(6);
+  expect(feed(s, 'client', keyEvent(0xffe1, true)).toServer).toEqual(keyEvent(0xffe1, true));
+  for (const k of [0x71, 0x51, 0x77, 0x57]) expect(feed(s, 'client', keyEvent(k, true)).toServer.length).toBe(0);
+  feed(s, 'client', cat(keyEvent(0xffe1, false), keyEvent(0xffe3, false)));
+  // Without Ctrl, the same keys type.
+  expect(feed(s, 'client', cat(keyEvent(0x3d, true), keyEvent(0x71, true))).toServer).toEqual(cat(keyEvent(0x3d, true), keyEvent(0x71, true)));
+  expect(feed(s, 'client', cat(keyEvent(0xffe9, true), keyEvent(0xffc1, true))).toServer).toEqual(keyEvent(0xffe9, true));
+  expect(s.dropped.quit).toBe(5);
+  expect(driveKeyAllowed(0xffc1, { ctrl: false, shift: false, alt: false })).toBe('ok');
 });
 
-test('control keys with Ctrl held: select all, copy, paste, cut, undo, redo, find and editing only', () => {
-  const s = ready('control');
-  const ctrl = [keyEvent(0xffe3, true)];
-  expect(feed(s, 'client', ctrl[0]!).toServer).toEqual(ctrl[0]!);
-  for (const c of 'acvxyzfACVXYZF') expect(feed(s, 'client', keyEvent(c.charCodeAt(0), true)).toServer.length).toBe(8);
-  for (const k of [0xff08, 0xffff, 0xff51, 0xff53, 0xff50, 0xff57, 0xffe1]) expect(feed(s, 'client', keyEvent(k, true)).toServer.length).toBe(8);
-  // Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+N, Ctrl+U, Ctrl+S, Ctrl+P, Ctrl+Tab, Ctrl+PageDown, Ctrl+= (zoom), Ctrl+Shift+I.
-  for (const k of [...'ltwnuspILTWNJ'].map((c) => c.charCodeAt(0)).concat([0xff09, 0xff56, 0x3d])) {
-    expect(feed(s, 'client', keyEvent(k, true)).toServer.length).toBe(0);
-  }
-  // The release of a key whose press was dropped is dropped too; Ctrl's own release goes.
-  expect(feed(s, 'client', keyEvent(0x6c, false)).toServer.length).toBe(0);
-  expect(feed(s, 'client', keyEvent(0xffe3, false)).toServer).toEqual(keyEvent(0xffe3, false));
-  // With Ctrl up again, the same letter goes.
-  expect(feed(s, 'client', keyEvent(0x6c, true)).toServer).toEqual(keyEvent(0x6c, true));
-});
-
-test('control pointer: a press lands on the page only; moves, drags out and releases go; no back button', () => {
-  const s = ready('control');
-  // No rectangle known yet: no press anywhere, the move still goes.
-  expect(feed(s, 'client', pointer(1, 500, 500)).toServer).toEqual(pointer(0, 500, 500));
-  feed(s, 'client', pointer(0, 500, 500));
-  s.setPageRect({ x: 0, y: 143, w: 1920, h: 937 });
-  // On the tab strip and the toolbar (the close button, the menu): the press is stripped.
-  expect(feed(s, 'client', pointer(1, 1900, 10)).toServer).toEqual(pointer(0, 1900, 10));
-  expect(feed(s, 'client', pointer(4, 1900, 100)).toServer).toEqual(pointer(0, 1900, 100));
-  expect(feed(s, 'client', pointer(0, 1900, 100)).toServer).toEqual(pointer(0, 1900, 100));
-  // On the page: it goes; a drag that leaves the page keeps its button, and its release goes.
-  expect(feed(s, 'client', pointer(1, 600, 600)).toServer).toEqual(pointer(1, 600, 600));
-  expect(feed(s, 'client', pointer(1, 600, 20)).toServer).toEqual(pointer(1, 600, 20));
-  expect(feed(s, 'client', pointer(0, 600, 20)).toServer).toEqual(pointer(0, 600, 20));
-  // The back button (X button 8) never: it steps the tab's history.
-  expect(feed(s, 'client', pointer(0x80, 600, 600)).toServer).toEqual(pointer(0, 600, 600));
-  // The wheel on the page goes; with Ctrl held it would zoom (devicePixelRatio): stripped.
-  expect(feed(s, 'client', pointer(8, 600, 600)).toServer).toEqual(pointer(8, 600, 600));
-  feed(s, 'client', pointer(0, 600, 600));
-  feed(s, 'client', keyEvent(0xffe4, true));
-  expect(feed(s, 'client', pointer(16, 600, 600)).toServer).toEqual(pointer(0, 600, 600));
-  expect(s.dropped.press).toBe(5);
-});
-
-test('the page rectangle takes only whole, non-negative, non-empty values', () => {
-  const s = new RfbSession('control');
-  s.setPageRect({ x: 0, y: 143, w: 1920, h: 937 });
-  expect(s.pageRect).toEqual({ x: 0, y: 143, w: 1920, h: 937 });
-  for (const bad of [{ x: -1, y: 0, w: 10, h: 10 }, { x: 0, y: 0, w: 0, h: 10 }, { x: 0.5, y: 0, w: 10, h: 10 }, { x: 0, y: 0, w: 1e9, h: 1 }] as any[]) {
-    s.setPageRect(bad);
-    expect(s.pageRect).toBeNull();
-  }
-  s.setPageRect({ x: 'a' } as any);
-  expect(s.pageRect).toBeNull();
-});
-
-test('a drive link sends the whole browser\'s input: function keys, Alt, the back button, anywhere', () => {
+test('drive pointer: every button anywhere, the right one included; the wheel with Ctrl held never (zoom)', () => {
   const s = ready('drive');
-  const all = cat(keyEvent(0xffc9, true), keyEvent(0xffc9, false), keyEvent(0xffe9, true), pointer(0x81, 10, 10), pointer(0, 10, 10));
+  const all = cat(pointer(4, 1900, 10), pointer(0, 1900, 10), pointer(0x81, 10, 10), pointer(0, 10, 10), pointer(8, 600, 600), pointer(0, 600, 600));
   expect(feed(s, 'client', all).toServer).toEqual(all);
+  feed(s, 'client', keyEvent(0xffe4, true));
+  expect(feed(s, 'client', cat(pointer(16, 600, 600), pointer(1 | 8, 600, 600))).toServer).toEqual(cat(pointer(0, 600, 600), pointer(1, 600, 600)));
+  expect(s.dropped.zoom).toBe(2);
 });
 
 // ── the server's stream ─────────────────────────────────────────────────────
@@ -349,6 +323,17 @@ test('16-bit pixels: raw, cursor and Tight sizes follow the client\'s pixel form
   const pf16 = bytes(16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0);
   feed(s, 'client', setPixelFormat(pf16));
   const u = cat(fbu(3), rectHead(3, 3, ENC.raw), fill(18), rectHead(8, 2, ENC.cursor), fill(8 * 2 * 2 + 2), rectHead(5, 5, ENC.tight), bytes(0x80), fill(2));
+  const v = feed(s, 'server', cat(u, bytes(2)), true);
+  expect(v.close).toBeUndefined();
+  expect(v.toClient).toEqual(cat(u, bytes(2)));
+});
+
+test('Tight sends 3-byte pixels only for 8-bit channels on byte boundaries; other 32-bit formats send 4', () => {
+  const s = ready('view');
+  // 32 bpp, depth 24, maxes 255, but red at bit 4: not byte-aligned, so a Tight fill is 4 bytes.
+  const odd = bytes(32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 20, 12, 4, 0, 0, 0);
+  feed(s, 'client', setPixelFormat(odd));
+  const u = cat(fbu(1), rectHead(5, 5, ENC.tight), bytes(0x80), fill(4));
   const v = feed(s, 'server', cat(u, bytes(2)), true);
   expect(v.close).toBeUndefined();
   expect(v.toClient).toEqual(cat(u, bytes(2)));

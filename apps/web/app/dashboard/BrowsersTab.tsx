@@ -13,7 +13,7 @@ import { AddIcon } from '@/components/add-icon';
 import { reportPageError } from '@/lib/page-error';
 import { keyParams, mouseParams, wheelParams } from './live-session';
 import { useLiveView } from './use-live';
-import { ScreenView } from './screen-view';
+import { ScreenInput, ScreenView } from './screen-view';
 import { showScreen } from './screen';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
@@ -121,14 +121,16 @@ function useScreen(live, running) {
   return on ? { url: live.screenUrl, state, onState: (s) => setSt({ url: live.screenUrl, state: s }) } : null;
 }
 
-// The display stream over the screen's box; a cover takes the clicks while it is not driven
-// (noVNC keeps every mouse event it sees, even view only).
-function ScreenLayer({ screen, control, cover, onCover }) {
+// The display stream over the screen's box. While it is not driven a cover takes the clicks (noVNC
+// keeps every mouse event it sees, even view only); while it is, ScreenInput sends the person's
+// mouse and keys over the CDP control link (the stream itself carries pixels only).
+function ScreenLayer({ screen, live, drive, onCover, onEscape }) {
   const shown = screen.state === 'live';
+  const boxRef = useRef(null);
   return h(React.Fragment, null,
-    h(ScreenView, { url: screen.url, control, onState: screen.onState,
+    h(ScreenView, { url: screen.url, onState: screen.onState, boxRef,
       style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, background: shown ? '#000' : 'transparent' } }),
-    cover && h('div', { style: { position: 'absolute', inset: 0 }, onClick: onCover }));
+    drive && shown ? h(ScreenInput, { live, boxRef, onEscape }) : h('div', { style: { position: 'absolute', inset: 0 }, onClick: onCover }));
 }
 
 // A canvas that receives every frame; a newly mounted one starts on the newest frame.
@@ -163,7 +165,7 @@ function LiveScreen({ live, browser, onOpen, screen }) {
       'aria-label': isLive ? 'enlarge live view' : undefined,
       onClick: () => isLive && onOpen(), onKeyDown: (e) => { if (isLive && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } } },
       h(LiveCanvas, { live, className: 'brw-canvas', style: screen?.state === 'live' ? { visibility: 'hidden' } : undefined }),
-      screen && h(ScreenLayer, { screen, control: false, cover: true, onCover: () => isLive && onOpen() }),
+      screen && h(ScreenLayer, { screen, live, drive: false, onCover: () => isLive && onOpen() }),
       isLive && !live.switching && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'enlarge'),
       msg && h('div', { className: 'brw-msg' },
         running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
@@ -318,7 +320,7 @@ function LiveWindow({ live, browser, onClose, screen }) {
             h('button', { className: live.follow ? 'on' : '', title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), 'Follow agent'),
             h('button', { className: interact ? 'on' : '', disabled: !isLive, title: 'Send your mouse and keyboard to the page', onClick: () => setInteract(!interact) }, h(Svg, { n: 'pointer', s: 13 }), 'Take control'))),
         h('div', { className: 'relative', style: screen?.state === 'live' ? { aspectRatio: '16 / 9' } : undefined },
-          screen && h(ScreenLayer, { screen, control: interact, cover: !interact }),
+          screen && h(ScreenLayer, { screen, live, drive: interact, onEscape: () => setInteract(false) }),
           h(LiveCanvas, { live, innerRef: cvRef, tabIndex: 0, className: 'brw-canvas block w-full',
             style: { cursor: interact ? 'crosshair' : 'default', outline: 'none', opacity: isLive ? 1 : 0.4, ...(screen?.state === 'live' ? { display: 'none' } : {}) },
             onMouseDown: mouse('mousePressed'), onMouseUp: mouse('mouseReleased'), onMouseMove: mouse('mouseMoved'),

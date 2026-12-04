@@ -15,7 +15,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLiveView } from '../dashboard/use-live';
 import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
-import { ScreenView } from '../dashboard/screen-view';
+import { ScreenInput, ScreenView } from '../dashboard/screen-view';
 import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
 
@@ -86,16 +86,10 @@ function Viewer({ url }: { url: string }) {
   // The display stream, for a headful browser: shown once live; the screencast until then, and for good once it fails.
   const screenUrl = info?.screen ? screenUrlFrom(url) : null;
   const [screenState, setScreenState] = useState<ScreenState>('off');
+  const screenBox = useRef<HTMLDivElement | null>(null);
   const screenOn = showScreen(screenUrl, screenState) && !ended;
   const screenLive = screenOn && screenState === 'live';
   useEffect(() => { live.setScreenShown(screenLive); }, [screenLive]);   // eslint-disable-line react-hooks/exhaustive-deps
-  // Esc stops driving the display too: noVNC would send it to the browser otherwise.
-  useEffect(() => {
-    if (!interact || !screenLive) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); setInteract(false); } };
-    document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
-  }, [interact, screenLive]);
 
   useEffect(() => {
     if (live.state === 'live') tell('connected');
@@ -197,9 +191,10 @@ function Viewer({ url }: { url: string }) {
       </div>
       <div className={'lv-screen' + (interact ? ' driving' : '')}>
         {screenOn && screenUrl && (
-          <ScreenView url={screenUrl} control={control && interact} onState={setScreenState}
+          <ScreenView url={screenUrl} onState={setScreenState} boxRef={screenBox}
             style={{ position: 'absolute', inset: 0, opacity: screenLive ? 1 : 0 }} />
         )}
+        {screenLive && control && interact && <ScreenInput live={live} boxRef={screenBox} onEscape={() => setInteract(false)} />}
         <canvas ref={cvRef} className="lv-canvas" tabIndex={control ? 0 : -1} aria-label="the browser's screen"
           style={{ cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4, ...(screenLive ? { display: 'none' } : {}) }}
           onMouseDown={mouse('mousePressed')} onMouseUp={mouse('mouseReleased')} onMouseMove={mouse('mouseMoved')}

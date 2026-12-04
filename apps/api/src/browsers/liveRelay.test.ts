@@ -481,22 +481,16 @@ test('a display stream: RFB both ways through the filter, the client\'s shared f
   expect(_test.sockets.has(ws)).toBe(true);
 });
 
-test('a view stream drops the viewer\'s keys, pointer and clipboard; a control stream sends keys and presses on the page only', async () => {
-  const view = await openScreen('view');
-  cdpMessage(view.ws, cat(key(0x61), key(0x61, false), ptr(1, 600, 600), ptr(0, 600, 600)));
-  const cut = cat(B(6, 0, 0, 0, 0, 0, 0, 4), new TextEncoder().encode('pass'));
-  cdpMessage(view.ws, cut);
-  expect(view.s.toGuest).toEqual([]);
-  expect(view.s.closed).toBeUndefined();
-
-  const control = await openScreen('control');
-  // The guest reports the page's rectangle: taken here, never shown to the viewer.
-  expect(control.guest.send('{"pt":"page","x":0,"y":143,"w":1920,"h":937}')).toBe(1);
-  expect(control.s.toClient).toEqual([]);
-  cdpMessage(control.ws, cat(key(0x61), key(0x61, false), key(0xffc9), ptr(1, 1900, 10), ptr(0, 1900, 10), ptr(1, 600, 600)));
-  expect(cat(...control.s.toGuest)).toEqual(cat(key(0x61), key(0x61, false), ptr(0, 1900, 10), ptr(0, 1900, 10), ptr(1, 600, 600)));
-  cdpMessage(control.ws, cut);
-  expect(cat(...control.s.toGuest)).toEqual(cat(key(0x61), key(0x61, false), ptr(0, 1900, 10), ptr(0, 1900, 10), ptr(1, 600, 600)));
+test('view and control streams carry pixels only: keys, pointer and clipboard never reach the guest; a guest text frame never reaches the viewer', async () => {
+  for (const mode of ['view', 'control'] as const) {
+    const { ws, s, guest } = await openScreen(mode);
+    cdpMessage(ws, cat(key(0xff09), key(0xff09, false), key(0x61), key(0x61, false), ptr(4, 600, 600), ptr(0, 600, 600), ptr(1, 600, 600)));
+    cdpMessage(ws, cat(B(6, 0, 0, 0, 0, 0, 0, 4), new TextEncoder().encode('pass')));
+    expect(s.toGuest).toEqual([]);
+    expect(s.closed).toBeUndefined();
+    expect(guest.send('{"pt":"page","x":0,"y":0,"w":1920,"h":1080}')).toBe(1);
+    expect(s.toClient).toEqual([]);
+  }
 });
 
 test('the page\'s clipboard never reaches a viewer: the guest\'s ServerCutText is dropped, the bell beside it goes', async () => {
@@ -535,14 +529,14 @@ test('a display stream closes when its link is revoked, and when its handoff end
   expect(other.s.toClient.filter((m) => typeof m === 'string')).toEqual([]);
 });
 
-test('a display stream is never held by a handoff: it is the person\'s, like a live link', async () => {
+test('a display stream is never closed or blanked by a handoff that is not its own: it is the person\'s view, like a live link', async () => {
   _test.gates.set('sbx_A', handoff({ block: 'all' }));
   const { ws, s, guest } = await openScreen('control');
-  guest.send('{"pt":"page","x":0,"y":143,"w":1920,"h":937}');
-  cdpMessage(ws, cat(key(0x62), ptr(1, 600, 600)));
-  expect(cat(...s.toGuest)).toEqual(cat(key(0x62), ptr(1, 600, 600)));
+  cdpMessage(ws, B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56));
+  expect(s.toGuest).toEqual([B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56)]);
   guest.send(B(2));
   expect(s.toClient).toEqual([B(2)]);
+  expect(s.closed).toBeUndefined();
 });
 
 test('a browser whose display does not answer RFB (an older template) closes the stream', async () => {

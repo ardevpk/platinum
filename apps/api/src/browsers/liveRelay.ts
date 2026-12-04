@@ -29,8 +29,9 @@
 //
 // A headful browser's display stream (SCREEN_PATH, rfbScope.ts) comes in the same way, with the
 // same token and the same checks, and is relayed byte for byte through an RfbSession, both ways:
-// the link's mode decides what input goes on, and the guest's page-rectangle reports (text frames,
-// guest/screen.cjs) are taken here, never shown to the viewer. A preview token is refused on that
+// the link's mode decides what input goes on (a view or control link's stream is pixels only; a
+// control link's input goes over its CDP link). A text frame from the guest never reaches the
+// viewer (noVNC reads binary only). A preview token is refused on that
 // path (screenRefusal), so an agent holding the browser's CDP URL cannot drive the screen while a
 // person holds a handoff. The stream is a person's view: like a CDP live link it is never gated by
 // a handoff, and it closes on revoke, on its handoff's end, and through the same poll.
@@ -431,18 +432,14 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
 }
 
 /** What the edge leg delivers a display stream's guest messages to: RFB through the session (what
- *  it lets through goes to the viewer, and client bytes it held for this step go to the guest),
- *  and the guest's page-rectangle reports, taken here. A message that sends nothing counts as
- *  delivered (1 byte), so the leg does not take it for a dead client. */
+ *  it lets through goes to the viewer, and client bytes it held for this step go to the guest). A
+ *  text frame is dropped. A message that sends nothing counts as delivered (1 byte), so the leg
+ *  does not take it for a dead client. */
 function screenClient(ws: Ws, screen: ScreenState) {
   return {
     data: ws.data,
     send: (m: string | Uint8Array) => {
-      if (typeof m === 'string') {
-        const o = parseMessage(m);
-        if (o?.pt === 'page') screen.rfb.setPageRect({ x: o.x, y: o.y, w: o.w, h: o.h });
-        return 1;
-      }
+      if (typeof m === 'string') return 1;
       if (!screen.greeted) { screen.greeted = true; clearTimeout(screen.timer); }
       const v = screen.rfb.fromServer(bytesOf(m));
       if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));

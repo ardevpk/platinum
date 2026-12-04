@@ -5,9 +5,10 @@ as RFB inside a WebSocket, relayed by the control plane through a filter of the 
 (apps/api/src/browsers/rfbScope.ts). docs/internal/browser-live-view-display.md is the design.
 
 The check makes one headful browser and drives the stream over the public URLs, as noVNC does:
-the handshake (RFB 3.8, security None) and a first framebuffer update on a view link; a view
-link's key never reaches the page; a control link's key does, and how long it took is recorded;
-the browser's own CDP URL is refused on the stream's path, so an agent cannot drive the screen.
+the handshake (RFB 3.8, security None) and a first framebuffer update on a view link; neither a
+view nor a control link's key on the stream reaches the page (the stream carries pixels only; a
+control link's input goes over its CDP link, which browsers.live_links checks); a fourth stream
+is refused; the browser's own CDP URL is refused on the stream's path.
 """
 import base64
 import os
@@ -183,23 +184,27 @@ def browsers_live_display(ctx):
             if seen == "key:q":
                 raise Fail("a view link's key reached the page")
 
-            # A control link: its key reaches the page.
+            # A control link's stream carries pixels only too: its key never reaches the page.
             code, ctl, _ = ctx.req("POST", f"/v1/browsers/{bid}/live-url", {"mode": "control", "ttl_seconds": 600})
             if code != 200 or not isinstance(ctl, dict) or not ctl.get("screen_url"):
                 raise Fail(f"live-url control -> {code}: {str(ctl)[:160]}")
             c, _, _ = _rfb(ctl["screen_url"])
             streams.append(c)
-            t0 = time.monotonic()
             _key(c, ord("w"))
-            got = None
-            while time.monotonic() - t0 < 5:
-                got = _title(agent, ses)
-                if got == "key:w":
-                    break
-                time.sleep(0.05)
-            ctx.metric("display_control_key_ms", round((time.monotonic() - t0) * 1000))
-            if got != "key:w":
-                raise Fail(f"a control link's key did not reach the page in 5 s (title {got!r})")
+            time.sleep(1.5)
+            seen = _title(agent, ses)
+            ctx.metric("display_control_key_reached_page", seen == "key:w")
+            if seen == "key:w":
+                raise Fail("a control link's key on the display stream reached the page")
+
+            # Three streams per browser: a fourth is refused.
+            third, _, _ = _rfb(view["screen_url"])
+            streams.append(third)
+            fourth = _Ws(view["screen_url"])
+            streams.append(fourth)
+            ctx.metric("display_fourth_stream", fourth.status[:40])
+            if " 101 " in fourth.status + " ":
+                raise Fail("a fourth display stream opened")
 
             # The browser's own CDP URL never opens the stream: an agent cannot drive the screen.
             code, cdp, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {})

@@ -277,3 +277,13 @@ test('a headful browser\'s display stream shown: no screencast, one still, and a
   h.session.setScreencast(false);
   assert.deepEqual([h.sent.at(-1)!.method, h.sent.at(-1)!.sessionId], ['Page.stopScreencast', 's-B']);
 });
+
+test('metrics: the watched page\'s CSS viewport from Page.getLayoutMetrics, on its session; null with no page', async () => {
+  const h = harness({ reply: (m) => m.method === 'Page.getLayoutMetrics' ? { result: { cssLayoutViewport: { clientWidth: 1905, clientHeight: 937 } } } : browser(m) });
+  assert.equal(await h.session.metrics(), null);
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.deepEqual(await h.session.metrics(), { w: 1905, h: 937 });
+  const asked = h.sent.filter((m) => m.method === 'Page.getLayoutMetrics');
+  assert.deepEqual(asked.map((m) => m.sessionId), ['s-A']);
+});

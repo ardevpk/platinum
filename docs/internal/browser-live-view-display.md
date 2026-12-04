@@ -308,10 +308,8 @@ Each point has a measured or structural reason.
   because the image's `NewTabPageLocation` is a web page. It also blocks
   `javascript://*`: on Dev a typed `javascript:` URL ran without it and did
   not run with it.
-- **The page rectangle comes from a CDP connection of the bridge's own.**
-  `Browser.getWindowForTarget` and `Page.getLayoutMetrics` for every page,
-  intersected. On Dev it read `{x: 0, y: 143, w: 1920, h: 937}`, the window
-  less its tab strip, toolbar and infobar.
+- **The page rectangle** (first version) came from a CDP connection of the
+  bridge's own. The review removed it (next section).
 - **The control plane follows the server's stream too.** It cuts
   `SetEncodings` to what it can parse (Raw, CopyRect, RRE, Tight, ZRLE and
   the pseudo encodings without clipboard, QEMU, XVP or extended buttons). It
@@ -328,3 +326,40 @@ Each point has a measured or structural reason.
   CDP URL on the path. It leaves the 200 ms bound out: it records the time
   as a metric and fails at 5 s. Its RFB client ran against a Dev guest with
   the bridge put in by hand. The lane runs the whole check on the PR's head.
+
+## After the adversarial review (2026-12-04)
+
+A review on Xvnc 1.12 and Chromium 131 drove this PR's filter and found what a keysym filter
+cannot do. The PR changed as follows.
+
+- **A control link's stream carries pixels only.** Tab from the page reached the omnibox and
+  navigated. A right click opened Chromium's context menu. Xvnc has one keyboard for every
+  stream, so Ctrl on one stream and `t` on another opened a tab, and Ctrl with the wheel
+  changed devicePixelRatio from 1 to 1.25 and kept that zoom in the profile. The filter now
+  drops every key and pointer event of a view or control stream. The live page sends a control
+  link's input over its CDP link (`Input.dispatch*`), which Chromium delivers to the page only.
+  It maps the person's mouse onto the page: the bottom rows of the display, as tall as the
+  page's viewport (`Page.getLayoutMetrics`). A wrong height only misplaces a click on the page.
+- **The page rectangle is gone.** Nothing decides on it any more, so the guest no longer
+  measures it and the bridge opens no CDP connection of its own. The review showed it could be
+  fooled (`Emulation.setDeviceMetricsOverride` stretched it over the tab strip).
+- **Drive links (#4016) keep RFB input, with rules.** One stream of a browser owns the input:
+  the guest bridge reads every stream's client messages and drops the key and pointer events of
+  the others. The owner keeps it until it closes, or until it holds nothing down and has been
+  idle for 5 s. Ctrl with the wheel and with `+ = - 0` (zoom), Ctrl+Shift+Q and W, and Alt+F4
+  are dropped. When #4016 and this PR are both on main, a drive stream's input must wait in
+  `holdInput` exactly as the same link's CDP input does: held until the handoff's input opens,
+  and refused if the handoff ended first. Whichever PR merges second wires it.
+- **The policy closes more of the UI.** The password manager, extension installs (the image
+  ships and loads none), incognito, guest mode, added profiles and printing are off. On Dev
+  each policy read "OK" in `chrome://policy`, and these still worked: CDP attach, navigation,
+  script and cookies, the new tab page, the PDF viewer and `Page.printToPDF`. `window.print()`
+  returns at once instead of freezing its page behind a blocked preview.
+- **Popups keep their size.** openbox maximizes only windows of role `browser`. On Dev a
+  `window.open` popup asked for 500 wide read `outerWidth` 500, and `resizeTo` worked.
+- **At most three streams per browser.** A fourth answers 429. The same change fixed a leak:
+  the guest's HTTP sockets are half-open, so a client that hung up never closed its display
+  connection.
+- **Tight's 3-byte pixel** also needs every colour shift on a byte boundary.
+- **Restricted headful browsers:** the stream's path at a host's edge skips the in-guest
+  restricted filter, which reads CDP only, wherever `EDGE_PEER_GATE` is not enforced.

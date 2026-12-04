@@ -293,7 +293,8 @@ const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RES
  *  javascript: URL ran in the page, and Ctrl+O opened a native file dialog. With this one, none
  *  did (2026-12-04), and CDP clients still attach, navigate, evaluate and read cookies.
  *
- *  It blocks what the restricted policy blocks and more (view-source:, typed javascript: URLs)
+ *  It blocks what the restricted policy blocks and more (view-source:, typed javascript: URLs,
+ *  the password manager, extensions, incognito, guest and added profiles, the print dialog)
  *  and allows the same (the omnibox's own popups; a new tab still opens: the image's new tab page
  *  is a web page, NewTabPageLocation), so the restricted policy's guarantees hold in a restricted
  *  headful browser whichever file Chromium reads last: it reads every file in the directory and,
@@ -304,7 +305,18 @@ const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RES
 export const SCREEN_POLICY_FILE = '/etc/chromium/policies/managed/pt-screen.json';
 export const screenPolicy = (devtoolsPort: number) => {
   const r = restrictedPolicy(devtoolsPort);
-  return { URLBlocklist: [...r.URLBlocklist, 'view-source:*', 'javascript://*'], URLAllowlist: r.URLAllowlist, AllowFileSelectionDialogs: false };
+  return {
+    URLBlocklist: [...r.URLBlocklist, 'view-source:*', 'javascript://*'], URLAllowlist: r.URLAllowlist, AllowFileSelectionDialogs: false,
+    // The browser's UI holds no secret a viewer could open: no saved passwords (a "Save password?"
+    // bubble showed the agent's password to a click, review of #4018), no extensions (the image ships none
+    // and loads none; the image's own policy allows any), no incognito, guest or added profile.
+    PasswordManagerEnabled: false,
+    ExtensionInstallBlocklist: ['*'], ExtensionSettings: { '*': { installation_mode: 'blocked' } },
+    IncognitoModeAvailability: 1, BrowserGuestModeEnabled: false, BrowserAddPersonEnabled: false,
+    // No print dialog: with chrome:// blocked, window.print() opened a blocked preview and froze its
+    // page for good. Off, it returns at once and Page.printToPDF still works (Dev, 2026-12-04).
+    PrintingEnabled: false,
+  };
 };
 
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */

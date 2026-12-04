@@ -2,16 +2,18 @@
 // A headful browser's display, drawn by noVNC (screen.ts): the live view of the dashboard
 // (BrowsersTab.tsx) and of the embeddable page (app/live) for a headful browser. It shows the
 // whole window Chromium draws, at the display's own pace (31 ms key to pixel and about 32 frames a
-// second on Dev, against the screencast's 110 ms and 13), and sends the person's mouse and keys
-// only while `control` is on. The control plane decides what any input may do (a view link's
-// never reaches the browser), so this component is never the boundary.
+// second on Dev, against the screencast's 110 ms and 13). noVNC sends input only for a drive
+// link (`rfbInput`); a control link's stream carries pixels only, and ScreenInput below sends the
+// person's mouse and keys over the CDP link instead, where Chromium delivers them to the page. The
+// control plane decides what any input may do, so this component is never the boundary.
 //
 // The URL carries a live link's token: it lives in this component's props and noVNC's socket,
 // never in the DOM, storage or a log. `onState` reports the stream's state (screen.ts
 // nextScreenState); on `failed` the caller falls back to the CDP screencast.
 
 import { useEffect, useRef } from 'react';
-import { NOVNC_RFB, RFB_SETTINGS, SCREEN_CONNECT_TIMEOUT_MS, nextScreenState, type ScreenEvent, type ScreenState } from './screen';
+import { NOVNC_RFB, RFB_SETTINGS, SCREEN_CONNECT_TIMEOUT_MS, nextScreenState, onPage, pageBox, type ScreenEvent, type ScreenState } from './screen';
+import { keyParams, mouseParams, wheelParams } from './live-session';
 
 type Rfb = EventTarget & {
   viewOnly: boolean; scaleViewport: boolean; resizeSession: boolean; qualityLevel: number; compressionLevel: number;
@@ -29,18 +31,20 @@ function loadRfb(): Promise<RfbClass> {
   return loading;
 }
 
-export function ScreenView({ url, control, onState, className, style }: {
+export function ScreenView({ url, rfbInput = false, onState, className, style, boxRef }: {
   url: string;
-  /** Send the person's mouse and keys (a control or drive link). Off: view only. */
-  control: boolean;
+  /** noVNC sends the person's mouse and keys over the stream: a drive link only. Off: view only. */
+  rfbInput?: boolean;
   onState?: (state: ScreenState, why?: string) => void;
   className?: string;
   style?: React.CSSProperties;
+  /** Gets the box noVNC draws in (ScreenInput finds the drawn display in it). */
+  boxRef?: React.MutableRefObject<HTMLDivElement | null>;
 }) {
   const box = useRef<HTMLDivElement | null>(null);
   const rfbRef = useRef<Rfb | null>(null);
-  const controlRef = useRef(control);
-  controlRef.current = control;
+  const controlRef = useRef(rfbInput);
+  controlRef.current = rfbInput;
   const onStateRef = useRef(onState);
   onStateRef.current = onState;
 
@@ -84,9 +88,81 @@ export function ScreenView({ url, control, onState, className, style }: {
   useEffect(() => {
     const rfb = rfbRef.current;
     if (!rfb) return;
-    rfb.viewOnly = !control;
-    if (control) rfb.focus();
-  }, [control]);
+    rfb.viewOnly = !rfbInput;
+    if (rfbInput) rfb.focus();
+  }, [rfbInput]);
 
-  return <div ref={box} className={className} style={style} aria-label="the browser's screen" />;
+  return <div ref={(el) => { box.current = el; if (boxRef) boxRef.current = el; }} className={className} style={style} aria-label="the browser's screen" />;
+}
+
+/** What ScreenInput needs of a live view (use-live.ts). */
+type LiveInput = {
+  cmd: (method: string, params?: object) => void;
+  metrics: () => Promise<{ w: number; h: number } | null>;
+  watched: string | null;
+};
+
+/**
+ * A control link's hands on a headful browser's display: a layer over the drawn display that takes
+ * the person's mouse, wheel and keys and sends them over the CDP link (Input.dispatch*), mapped onto
+ * the page (screen.ts pageBox). A press on the browser's bars above the page goes nowhere; a right
+ * click is not sent (Chromium's own menu would open over the page, out of a CDP client's reach).
+ * The page's height is read again when driving starts, when the shown tab changes, and every 2 s.
+ */
+export function ScreenInput({ live, boxRef, onEscape }: {
+  live: LiveInput;
+  boxRef: React.MutableRefObject<HTMLDivElement | null>;
+  onEscape?: () => void;
+}) {
+  const layer = useRef<HTMLDivElement | null>(null);
+  const pageH = useRef<number | null>(null);
+  const liveRef = useRef(live);
+  liveRef.current = live;
+
+  useEffect(() => {
+    let gone = false;
+    const read = () => { void liveRef.current.metrics().then((m) => { if (!gone) pageH.current = m?.h ?? null; }); };
+    read();
+    const t = setInterval(read, 2000);
+    layer.current?.focus();
+    return () => { gone = true; clearInterval(t); };
+  }, [live.watched]);
+
+  const target = () => {
+    const cv = boxRef.current?.querySelector('canvas');
+    return cv ? pageBox(cv.getBoundingClientRect(), pageH.current) : null;
+  };
+  const mouse = (type: 'mousePressed' | 'mouseReleased' | 'mouseMoved') => (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (type !== 'mouseMoved') layer.current?.focus();
+    if (e.button === 2 && type !== 'mouseMoved') return;
+    const t = target();
+    if (!t || (type === 'mousePressed' && !onPage(e, t.box))) return;
+    liveRef.current.cmd('Input.dispatchMouseEvent', mouseParams(type, e, t.box, t.viewport));
+  };
+  const key = (type: 'keyDown' | 'keyUp') => (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') { if (type === 'keyDown') onEscape?.(); return; }
+    const p = keyParams(type, e);
+    if (!p) return;
+    e.preventDefault();
+    liveRef.current.cmd('Input.dispatchKeyEvent', p);
+  };
+  useEffect(() => {
+    const el = layer.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const t = target();
+      if (t && onPage(e, t.box)) liveRef.current.cmd('Input.dispatchMouseEvent', wheelParams(e, t.box, t.viewport));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <div ref={layer} tabIndex={0} aria-label="drive the page" style={{ position: 'absolute', inset: 0, outline: 'none', cursor: 'crosshair' }}
+      onMouseDown={mouse('mousePressed')} onMouseUp={mouse('mouseReleased')} onMouseMove={mouse('mouseMoved')}
+      onContextMenu={(e) => e.preventDefault()} onKeyDown={key('keyDown')} onKeyUp={key('keyUp')}
+      onPaste={(e) => { const text = e.clipboardData.getData('text/plain'); if (text) { e.preventDefault(); liveRef.current.cmd('Input.insertText', { text }); } }} />
+  );
 }

@@ -1831,7 +1831,7 @@ export interface components {
             url: string;
             /** @description wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error. */
             cdp_url: string;
-            /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. The control plane filters it to the link's mode: a view link's keys and pointer never reach the browser; a control link's pointer presses land on the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast. */
+            /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast. */
             screen_url: string | null;
             expires_at: string;
         };

@@ -5,7 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { NOVNC_RFB, RFB_SETTINGS, SCREEN_PATH, nextScreenState, screenUrlFrom, showScreen, type ScreenState } from '../app/dashboard/screen';
+import { DISPLAY, NOVNC_RFB, RFB_SETTINGS, SCREEN_PATH, nextScreenState, onPage, pageBox, screenUrlFrom, showScreen, type ScreenState } from '../app/dashboard/screen';
+import { mouseParams } from '../app/dashboard/live-session';
 
 test('the stream\'s URL is the link\'s own host and token on /.pt/screen, and nothing else', () => {
   assert.equal(screenUrlFrom('wss://3000-01kx.eu-west.sbx-dev.platinum.dev/?t=lv1.a.b'), 'wss://3000-01kx.eu-west.sbx-dev.platinum.dev/.pt/screen?t=lv1.a.b');
@@ -51,4 +52,23 @@ test('the vendored noVNC is 1.6.0, its MPL-2.0 notice beside it, and the path th
   const rfb = readFileSync(join(root, 'core', 'rfb.js'), 'utf8');
   assert.match(rfb, /Licensed under MPL 2\.0/);
   for (const api of ['set viewOnly', 'set scaleViewport', 'set qualityLevel', 'set compressionLevel', 'disconnect()']) assert.ok(rfb.includes(api), api);
+});
+
+test('a control link\'s input lands on the page: the bottom of the drawn display, under the browser\'s bars', () => {
+  // The display drawn at half size at (100, 50); the page is 937 of its 1080 rows (143 of bars above).
+  const canvas = { left: 100, top: 50, width: 960, height: 540 };
+  const t = pageBox(canvas, 937)!;
+  assert.deepEqual(t.viewport, { w: 1920, h: 937 });
+  assert.equal(t.box.top, 50 + 540 * 143 / 1080);
+  // The tab strip, the address bar and the window's buttons are off the page: no press goes there.
+  assert.equal(onPage({ clientX: 1050, clientY: 55 }, t.box), false);
+  assert.equal(onPage({ clientX: 1050, clientY: 50 + 71 }, t.box), false);
+  // A point on the page maps to its CSS pixel, as Input.dispatchMouseEvent takes it.
+  const e = { clientX: 100 + 480, clientY: 50 + 540 * (143 + 400) / 1080, button: 0, buttons: 1, detail: 1, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
+  assert.equal(onPage(e, t.box), true);
+  const p = mouseParams('mousePressed', e, t.box, t.viewport);
+  assert.deepEqual([p.x, p.y, p.button], [960, 400, 'left']);
+  // No page height known, or one taller than the display: no target at all.
+  assert.equal(pageBox(canvas, null), null);
+  assert.equal(pageBox(canvas, DISPLAY.h + 1), null);
 });

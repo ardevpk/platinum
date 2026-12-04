@@ -50,5 +50,28 @@ export function nextScreenState(prev: ScreenState, ev: ScreenEvent): ScreenState
   }
 }
 
+/** The display's size: the headful browser's screen (apps/api/src/browsers/image.ts HEADFUL_SCREEN). */
+export const DISPLAY = { w: 1920, h: 1080 } as const;
+
+type Box = { left: number; top: number; width: number; height: number };
+
+/**
+ * Where the page is in the drawn display, and its viewport, for a control link's input. A control
+ * link's display stream carries pixels only (apps/api/src/browsers/rfbScope.ts): the person's mouse
+ * and keys go over the CDP link, which Chromium delivers to the page and never to its own UI. The
+ * window is maximized and the page fills it under the browser's top bars, so the page is the
+ * bottom `pageH` display pixels of the drawn display, full width. Null while the page's height is
+ * not known or does not fit. `canvas` is the drawn display's box on the screen.
+ */
+export function pageBox(canvas: Box, pageH: number | null | undefined): { box: Box; viewport: { w: number; h: number } } | null {
+  if (!pageH || pageH <= 0 || pageH > DISPLAY.h || canvas.width <= 0 || canvas.height <= 0) return null;
+  const top = canvas.top + canvas.height * (DISPLAY.h - pageH) / DISPLAY.h;
+  return { box: { left: canvas.left, top, width: canvas.width, height: canvas.height * pageH / DISPLAY.h }, viewport: { w: DISPLAY.w, h: pageH } };
+}
+
+/** Whether a point on the screen is on the page (not on the browser's bars above it). */
+export const onPage = (p: { clientX: number; clientY: number }, b: Box) =>
+  p.clientX >= b.left && p.clientX < b.left + b.width && p.clientY >= b.top && p.clientY < b.top + b.height;
+
 /** The display stream is drawn while it is wanted, there is a URL, and it has not failed. */
 export const showScreen = (url: string | null, state: ScreenState) => !!url && state !== 'failed';

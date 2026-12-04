@@ -6,7 +6,7 @@
 // a preview token is refused on the path), and every byte of it, both ways, goes through one
 // RfbSession here before the other side sees it. The display carries real keyboard and mouse
 // events, so it reaches whatever Chromium's own UI reaches, not only the page: the session is the
-// boundary for a link, beside the browser's managed policy (image.ts SCREEN_POLICY).
+// boundary for a link, beside the browser's managed policy (image.ts screenPolicy).
 //
 // Both directions are parsed as the byte streams they are: a message may be split across
 // WebSocket frames, or several may share one. Every client message is judged whole before any
@@ -19,13 +19,20 @@
 //               SetEncodings (cut to ENCODINGS: what this parser can follow, and no clipboard, QEMU,
 //               XVP or extended mouse buttons), FramebufferUpdateRequest, EnableContinuousUpdates,
 //               ClientFence.
-//   view        KeyEvent and PointerEvent dropped.
-//   control     a person's hands on the page, not on the browser: a button press only inside the
-//               page's rectangle (the guest reports it, setPageRect; none known: no press), never
-//               the back button (mask bit 7), and no wheel while Ctrl is held (that zooms, which
-//               moves devicePixelRatio). Keys: no function keys, Alt, Meta, Super, Hyper, Menu or
-//               XF86 keys; with Ctrl held only A, C, V, X, Y, Z, F and the editing keys.
-//   drive       (a drive link, browsers/live.ts) the whole browser UI, under the managed policy.
+//   view        KeyEvent and PointerEvent dropped: pixels only.
+//   control     pixels only too. A keysym filter cannot keep a person's keys and clicks on the page:
+//               Tab moves focus out of the page into the omnibox, a right click opens Chromium's
+//               own menu, and Xvnc has one keyboard for every stream, so Ctrl held on one stream
+//               and a key on another make a shortcut neither stream sent (review of #4018 on Xvnc
+//               1.12). A control link's input goes over its CDP link instead (Input.dispatch*,
+//               liveScope.ts), which Chromium delivers to the page and nowhere else.
+//   drive       the whole browser UI, under the managed policy, except what changes the
+//               fingerprint or ends the browser: no wheel and no + - = 0 while Ctrl is held (zoom
+//               moves devicePixelRatio and is kept per site in the profile), no Ctrl+Shift+Q or
+//               Ctrl+Shift+W (quit, close the window), no Alt+F4. One stream of a browser owns its
+//               input at a time; the guest decides which (guest/screen.cjs), since it sees them all.
+//               While a handoff holds input (#4016's holdInput), a drive stream's input waits with
+//               its CDP link's: the rule for whichever of the two merges second.
 //   never       ClientCutText (the clipboard never enters), SetDesktopSize (the screen, and so the
 //               fingerprint, stays as it is). Any other client message type closes the stream.
 //
@@ -34,7 +41,6 @@
 // not know closes the stream rather than pass bytes it cannot follow.
 
 export type RfbMode = 'view' | 'control' | 'drive';
-export type Rect = { x: number; y: number; w: number; h: number };
 export type RfbClose = { code: number; reason: string };
 export type RfbOut = { toServer: Uint8Array[]; toClient: Uint8Array[]; close?: RfbClose };
 
@@ -70,42 +76,38 @@ const MAX_HELD = 64 * 1024;
 
 // Keysyms (X11 keysymdef.h).
 const K = {
-  shiftL: 0xffe1, shiftR: 0xffe2, ctrlL: 0xffe3, ctrlR: 0xffe4, capsLock: 0xffe5, shiftLock: 0xffe6,
-  metaL: 0xffe7, metaR: 0xffe8, altL: 0xffe9, altR: 0xffea, superL: 0xffeb, superR: 0xffec, hyperL: 0xffed, hyperR: 0xffee,
-  menu: 0xff67, f1: 0xffbe, f35: 0xffe0,
+  shiftL: 0xffe1, shiftR: 0xffe2, ctrlL: 0xffe3, ctrlR: 0xffe4, altL: 0xffe9, altR: 0xffea, f4: 0xffc1,
 } as const;
 const CTRL = new Set<number>([K.ctrlL, K.ctrlR]);
-/** Never from a control link: they reach the browser's UI (Alt+D, Alt+F, F6, F11, F12, the Menu key). */
-const UI_MODIFIERS = new Set<number>([K.metaL, K.metaR, K.altL, K.altR, K.superL, K.superR, K.hyperL, K.hyperR, K.menu]);
-/** With Ctrl held, a control link may still select all, copy, paste, cut, redo, undo and find. */
-const CTRL_LETTERS = new Set<number>([...'acvxyzf'].flatMap((c) => [c.charCodeAt(0), c.toUpperCase().charCodeAt(0)]));
-/** ...and edit: BackSpace, Delete, Home, End, the arrows (word moves and deletes). */
-const EDIT_KEYS = new Set<number>([0xff08, 0xffff, 0xff50, 0xff51, 0xff52, 0xff53, 0xff54, 0xff57,
-  // the same on the keypad
-  0xff95, 0xff96, 0xff97, 0xff98, 0xff99, 0xff9c, 0xff9f]);
-/** Mask bits: 0-2 the buttons, 3-6 the wheel, 7 the back button (X button 8). */
-const BACK_BUTTON = 0x80;
+const SHIFT = new Set<number>([K.shiftL, K.shiftR]);
+const ALT = new Set<number>([K.altL, K.altR]);
+/** With Ctrl held these zoom the page: + = - 0, on the main keys and the keypad. */
+const ZOOM_KEYS = new Set<number>([0x2b, 0x3d, 0x2d, 0x5f, 0x30, 0x29, 0xffab, 0xffad, 0xffb0, 0xffbd]);
+/** With Ctrl and Shift held: quit (Q) and close the window (W). */
+const QUIT_KEYS = new Set<number>([0x71, 0x51, 0x77, 0x57]);
+/** Mask bits 3-6: the wheel. */
 const WHEEL = 0x78;
 
-/** What a control link may press: a key allowed with the modifiers held now. */
-export function controlKeyAllowed(keysym: number, ctrlHeld: boolean): boolean {
-  if (UI_MODIFIERS.has(keysym)) return false;
-  if (keysym >= K.f1 && keysym <= K.f35) return false;
-  // XF86 keys: Back, Forward, Reload, HomePage, Search, Mail, ...
-  if ((keysym & 0xffff0000) === 0x10080000) return false;
-  if (!ctrlHeld || CTRL.has(keysym)) return true;
-  return CTRL_LETTERS.has(keysym) || EDIT_KEYS.has(keysym) || keysym === K.shiftL || keysym === K.shiftR;
+/** Whether a drive stream's key press goes on, with the modifiers its stream holds. */
+export function driveKeyAllowed(keysym: number, held: { ctrl: boolean; shift: boolean; alt: boolean }): 'ok' | 'zoom' | 'quit' {
+  if (held.ctrl && ZOOM_KEYS.has(keysym)) return 'zoom';
+  if (held.ctrl && held.shift && QUIT_KEYS.has(keysym)) return 'quit';
+  if (held.alt && keysym === K.f4) return 'quit';
+  return 'ok';
 }
 
-type PixelFormat = { bpp: number; depth: number; trueColour: boolean; max: [number, number, number] };
+type PixelFormat = { bpp: number; depth: number; trueColour: boolean; max: [number, number, number]; shift: [number, number, number] };
 const readPf = (b: Uint8Array, o: number): PixelFormat => {
   const v = new DataView(b.buffer, b.byteOffset + o, 16);
-  return { bpp: v.getUint8(0), depth: v.getUint8(1), trueColour: v.getUint8(3) !== 0, max: [v.getUint16(4), v.getUint16(6), v.getUint16(8)] };
+  return {
+    bpp: v.getUint8(0), depth: v.getUint8(1), trueColour: v.getUint8(3) !== 0,
+    max: [v.getUint16(4), v.getUint16(6), v.getUint16(8)], shift: [v.getUint8(10), v.getUint8(11), v.getUint8(12)],
+  };
 };
 /** Bytes per pixel, and per Tight pixel: 3 for 24-bit colour in 32 bits, as TigerVNC sends it. */
 const bytesPP = (pf: PixelFormat) => pf.bpp >> 3;
 const tightPP = (pf: PixelFormat) =>
-  pf.bpp === 32 && pf.depth === 24 && pf.trueColour && pf.max.every((m) => m === 255) ? 3 : pf.bpp >> 3;
+  pf.bpp === 32 && pf.depth === 24 && pf.trueColour && pf.max.every((m) => m === 255) && pf.shift.every((x) => x % 8 === 0) ? 3 : pf.bpp >> 3;
 
 /** A byte queue: chunks in, exact counts out, without copying the bulk that only passes. */
 class Bytes {
@@ -166,7 +168,7 @@ export class RfbSession {
   private sStep: ServerStep = { s: 'version' };
   /** The server has said: its version, its security types, the result, its init. */
   private serverAt = 0;
-  private pf: PixelFormat = { bpp: 32, depth: 24, trueColour: true, max: [255, 255, 255] };
+  private pf: PixelFormat = { bpp: 32, depth: 24, trueColour: true, max: [255, 255, 255], shift: [16, 8, 0] };
   private updatesAsked = false;
   private rectsLeft = 0;
   /** Bytes to pass (or, while `dropping`, to drop) before the next step of the server's stream. */
@@ -174,23 +176,17 @@ export class RfbSession {
   private dropping = false;
   private clientSkip = 0;
   private fb = { w: 0, h: 0 };
-  private rect: Rect | null = null;
   private held = 0;
+  /** A drive stream's keys down that went on, and its modifiers among them. */
   private keysDown = new Set<number>();
-  private ctrlDown = new Set<number>();
   private closed: RfbClose | undefined;
   /** What was dropped, by kind (tests and the close reason). */
-  readonly dropped = { key: 0, pointer: 0, cut: 0, desktopSize: 0, serverCut: 0, press: 0 };
+  readonly dropped = { key: 0, pointer: 0, cut: 0, desktopSize: 0, serverCut: 0, zoom: 0, quit: 0 };
 
   constructor(mode: RfbMode) { this.mode = mode; }
 
-  /** The page's rectangle on the screen, as the guest reports it; null: not known (no press). */
-  setPageRect(r: Rect | null) {
-    const ok = r && [r.x, r.y, r.w, r.h].every((n) => Number.isInteger(n) && n >= 0 && n <= 65535) && r.w > 0 && r.h > 0;
-    this.rect = ok ? { ...r! } : null;
-  }
-  get pageRect() { return this.rect; }
   get size() { return { ...this.fb }; }
+  private holds(set: Set<number>) { for (const k of set) if (this.keysDown.has(k)) return true; return false; }
 
   fromClient(chunk: Uint8Array): RfbOut {
     const out: RfbOut = { toServer: [], toClient: [] };
@@ -357,39 +353,33 @@ export class RfbSession {
   }
 
   private key(out: RfbOut, b: Uint8Array): 'go' {
+    // View and control: pixels only (the header above says why).
+    if (this.mode !== 'drive') { this.dropped.key++; return 'go'; }
     const down = b[1] !== 0, keysym = u32(b, 4);
-    let ok: boolean;
-    if (this.mode === 'drive') ok = true;
-    else if (this.mode === 'control') ok = down ? controlKeyAllowed(keysym, this.ctrlDown.size > 0) : this.keysDown.has(keysym);
-    else ok = false;
-    if (!ok) { this.dropped.key++; return 'go'; }
-    if (down) { this.keysDown.add(keysym); if (CTRL.has(keysym)) this.ctrlDown.add(keysym); }
-    else { this.keysDown.delete(keysym); this.ctrlDown.delete(keysym); }
+    if (!down) {
+      // The release of a press that never went on goes nowhere either.
+      if (!this.keysDown.delete(keysym)) { this.dropped.key++; return 'go'; }
+      out.toServer.push(b.slice());
+      return 'go';
+    }
+    const v = driveKeyAllowed(keysym, { ctrl: this.holds(CTRL), shift: this.holds(SHIFT), alt: this.holds(ALT) });
+    if (v !== 'ok') { this.dropped[v]++; this.dropped.key++; return 'go'; }
+    this.keysDown.add(keysym);
     out.toServer.push(b.slice());
     return 'go';
   }
 
-  private buttons = 0;
   private pointer(out: RfbOut, b: Uint8Array): 'go' {
-    if (this.mode === 'view') { this.dropped.pointer++; return 'go'; }
-    const sent = b[1]!;
-    let mask = sent;
-    if (this.mode === 'control') {
-      const x = u16(b, 2), y = u16(b, 4), r = this.rect;
-      const inside = !!r && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-      mask &= ~BACK_BUTTON;
-      // A press starts on the page only; one held since the page keeps going (a drag), and a
-      // release always goes. The wheel with Ctrl held zooms the page: never.
-      const pressed = mask & ~this.buttons;
-      let strip = inside ? 0 : pressed;
-      if (this.ctrlDown.size) strip |= mask & WHEEL;
-      mask &= ~strip;
-      if (mask !== sent) this.dropped.press++;
+    if (this.mode !== 'drive') { this.dropped.pointer++; return 'go'; }
+    // The wheel with Ctrl held zooms the page: never.
+    if (b[1]! & WHEEL && this.holds(CTRL)) {
+      const m = b.slice();
+      m[1] = b[1]! & ~WHEEL;
+      this.dropped.zoom++;
+      out.toServer.push(m);
+      return 'go';
     }
-    this.buttons = mask;
-    const m = b.slice();
-    m[1] = mask;
-    out.toServer.push(m);
+    out.toServer.push(b.slice());
     return 'go';
   }
 

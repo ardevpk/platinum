@@ -108,7 +108,13 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`. Its [live view](#the-display-stream) streams the whole display.
 
-A headful browser blocks `file://`, `chrome://`, `devtools://` and `view-source:` pages and typed `javascript:` URLs, as a managed policy. A person on a live link uses its real keyboard and mouse, and the policy keeps them out of Chromium's settings, its DevTools and the guest's files. The policy applies to CDP clients too: a navigation to one of those pages fails with `net::ERR_BLOCKED_BY_ADMINISTRATOR`. CDP clients still attach, navigate to web pages, run script and read cookies.
+A headful browser's screen is a live view's too, so a managed policy keeps Chromium's own UI closed:
+
+- `file://`, `chrome://`, `devtools://` and `view-source:` pages and typed `javascript:` URLs are blocked. The new tab page still opens.
+- The password manager, extensions, incognito windows, guest mode and added profiles are off.
+- Printing is off: `window.print()` returns at once instead of opening a dialog. `Page.printToPDF` still works.
+
+The policy applies to CDP clients too: a navigation to a blocked page fails with `net::ERR_BLOCKED_BY_ADMINISTRATOR`. CDP clients still attach, navigate to web pages, run script and read cookies. PDF files still open in Chromium's viewer. A page's `window.open` popup keeps the size it asks for; only the browser's own window is maximized.
 
 ```ts
 const browser = await client.browsers.create({ headful: true });
@@ -501,13 +507,13 @@ A headful browser's live view streams its whole display: the window, its tabs an
 
 Medians of six runs on one region, a heavy news page scrolling without stop. The stream sends 18 to 45 Mbit/s while a heavy page scrolls, and nothing while the screen is still. At rest the picture is exact to the pixel.
 
-`screen_url` is RFB (the VNC protocol, version 3.8) inside a WebSocket with the subprotocol `binary`. Use noVNC or any RFB 3.8 client. The control plane reads every message both ways and applies the link's mode:
+`screen_url` is RFB (the VNC protocol, version 3.8) inside a WebSocket with the subprotocol `binary`. Use noVNC or any RFB 3.8 client. The control plane reads every message both ways:
 
-- A `view` link's keys and pointer never reach the browser.
-- A `control` link's pointer presses land on the page only, never on the tab strip, the address bar or the window's buttons. Moves, drags and releases go anywhere. The mouse's back button and the wheel with Ctrl held (zoom) never reach the browser.
-- A `control` link's keys reach the browser, except function keys, Alt, Meta, Super, Menu and media keys. With Ctrl held, only A, C, V, X, Y, Z, F and the editing keys reach it.
+- The stream carries the screen only. Keys and pointer events sent on it never reach the browser, for a `view` link and a `control` link alike.
+- A `control` link sends input over its `cdp_url`, as `Input.dispatchMouseEvent`, `dispatchKeyEvent` and `insertText`. Chromium delivers that input to the page, never to its tab strip, address bar or menus. The live page does this by itself: it maps the person's mouse onto the page under the browser's top bars.
 - The clipboard never crosses, either way. The screen size never changes.
 - A message outside the protocol's allowed set closes the stream.
+- A browser takes three streams at a time. A fourth gets a 429.
 
 ```ts
 const link = await client.browsers.liveUrl(browser.id, { mode: "control" });
@@ -532,11 +538,13 @@ With noVNC 1.6:
 ```js
 import RFB from "@novnc/novnc/core/rfb.js";
 const rfb = new RFB(element, link.screen_url, { shared: true, wsProtocols: ["binary"] });
-rfb.viewOnly = link.mode === "view";
+rfb.viewOnly = true; // a control link's input goes over cdp_url
 rfb.scaleViewport = true;
 ```
 
 The stream closes when its link expires for new connections, is revoked, or ends with its handoff, as a CDP link does. The browser's CDP URL never opens it: the control plane answers 404 on its path to any token that is not a live link. The stream opens only on browsers started after the display stream shipped. On an older headful browser it closes within 10 seconds, and the live page shows the screencast.
+
+The stream's path is as exposed as the CDP port. A preview token sent straight to a host's edge skips the control plane unless the edge peer gate is on (`EDGE_PEER_GATE=enforce`). On a [restricted browser](#restricted-cdp) that also skips the restricted filter, which reads CDP only. Run the gate on a self-hosted deployment that hands out restricted headful browsers.
 
 ### Hand off to a person
 
