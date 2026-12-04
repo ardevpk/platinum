@@ -255,7 +255,7 @@ export const COMPONENTS: Record<string, JSON> = {
       allowed_permissions: { type: 'array', items: { type: 'string' }, description: 'The dangerous permissions the upload allowed by name (allow_permissions).' },
       restricted_blockers: {
         type: 'array', items: { type: 'string' },
-        description: 'Why a browser with cdp_access "restricted" or started from a sealed profile refuses it (it could export cookies); empty: any browser takes it.',
+        description: 'Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, and file-reaching host patterns. Computed from today\'s list on every read and create. Empty: any browser takes it.',
       },
       size_bytes: { type: 'integer', description: 'The upload\'s size.' },
       unpacked_bytes: { type: 'integer' },
@@ -1692,8 +1692,8 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       extensions: {
         type: 'array', maxItems: 5, items: { type: 'string' },
         description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
-          + 'An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile refuses one that could export cookies (its restricted_blockers): 400 extension_not_allowed. '
-          + '502 browser_extension_load_failed when they cannot be put into the browser.',
+          + 'An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist (an extension\'s restricted_blockers say why not): 400 extension_not_allowed. '
+          + '502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
       },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
@@ -1792,7 +1792,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     description: 'The extension: a CRX (version 2 or 3) or a zip of an unpacked extension, at most 10 MiB (40 MiB unpacked, 3000 files). '
       + 'Send it raw (application/zip, application/x-chrome-extension or application/octet-stream), or as multipart/form-data with a `file` part and `name` and `allow_permissions` fields. '
       + 'manifest_version 3 only. 400 extension_invalid names what is wrong; 413 payload_too_large past the size. '
-      + 'debugger, nativeMessaging, proxy and privacy are refused (400 extension_permission_refused) unless named in allow_permissions. At most 50 per organization (409 extension_limit).',
+      + 'debugger, nativeMessaging, proxy and privacy are refused (400 extension_permission_refused) unless named in allow_permissions. At most 50 per organization (409 extension_limit); one upload at a time per organization (429 extension_upload_busy, Retry-After).',
   },
   'POST /v1/browsers/signing-keys/{id}/rotate': {
     type: 'object', additionalProperties: false,

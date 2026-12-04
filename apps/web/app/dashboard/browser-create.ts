@@ -48,6 +48,9 @@ export const PROXY_COUNTRIES = [
   'UZ', 'VA', 'VC', 'VE', 'VG', 'VI', 'VN', 'VU', 'WF', 'WS', 'YE', 'YT', 'ZA', 'ZM', 'ZW',
 ] as const;
 
+/** apps/api/src/browsers/extensions.ts EXTENSIONS_PER_BROWSER: the most extensions one browser loads. */
+export const MAX_EXTENSIONS = 5;
+
 /** CreateBody idle_timeout_minutes: 0 (never pause, the default) to 43200 (30 days). */
 export const IDLE_MAX = 43200;
 export const IDLE_PRESETS = ['5', '15', '60'] as const;
@@ -84,6 +87,8 @@ export type CreateForm = {
   /** Minutes, used when idle is 'custom'. */
   idleCustom: string;
   webBotAuth: boolean;
+  /** Extensions from the organization's store (bex_…) to load, at most MAX_EXTENSIONS. */
+  extensions: string[];
 };
 
 export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
@@ -105,6 +110,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   idle: 'never',
   idleCustom: '',
   webBotAuth: false,
+  extensions: [],
 });
 
 export type FingerprintBody = false | { country?: string; timezone?: string; locale?: string; platform?: Platform };
@@ -122,6 +128,7 @@ export type CreateBody = {
   proxy?: ProxyBody;
   headful?: boolean;
   web_bot_auth?: boolean;
+  extensions?: string[];
 };
 
 /** A body, or the first problem: a sentence for the user and the form field it is about. */
@@ -230,6 +237,10 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   }
 
   if (f.webBotAuth) body.web_bot_auth = true;
+
+  const extensions = [...new Set((f.extensions ?? []).map((x) => x.trim()).filter(Boolean))];
+  if (extensions.length > MAX_EXTENSIONS) return fail('extensions', `Extensions: at most ${MAX_EXTENSIONS} per browser.`);
+  if (extensions.length) body.extensions = extensions;
 
   return { body };
 }

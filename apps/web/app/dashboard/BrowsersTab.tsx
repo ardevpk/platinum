@@ -29,7 +29,7 @@ import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { Checkbox } from '@/components/ui/choice';
-import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_EXTENSIONS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
 import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
@@ -418,6 +418,19 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
   );
 }
 
+// ── extensions ──────────────────────────────────────────────────────────────
+// The org's extension store for the New browser panel; an empty list while it loads or if the call fails.
+function useExtensions(api) {
+  const [extensions, setExtensions] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/browsers/extensions?limit=200', { quiet: true })
+      .then((r) => { if (!cancelled) setExtensions(r.rows || []); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [api]);
+  return extensions;
+}
+
 // ── saved profiles ──────────────────────────────────────────────────────────
 // The org's profiles for a picker; an empty list while they load or if the call fails.
 function useProfiles(api) {
@@ -525,6 +538,7 @@ const Note = ({ children }) => h('p', { className: 'text-[12px] text-zinc-500 mt
 function NewBrowserPanel({ api, ui, onClose, onCreated }) {
   const { Drawer, Field, toast } = ui;
   const profiles = useProfiles(api);
+  const storeExtensions = useExtensions(api);
   const regions = useRegions(api);
   const prices = useGibPrices(api);
   const [form, setForm] = useState(() => ({ ...DEFAULT_FORM }));
@@ -661,6 +675,20 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         form.idle === 'custom' && h('div', { className: 'mt-4' },
           field('Minutes', text('idleCustom', { type: 'number', inputMode: 'numeric', min: 0, max: IDLE_MAX, step: 1, placeholder: '30' }),
             `0 (never) to ${IDLE_MAX}.`))),
+
+      h(PanelSection, { title: 'Extensions' },
+        h('div', { id: 'nb-extensions', tabIndex: -1 },
+          storeExtensions.map((e) => {
+            const on = form.extensions.includes(e.id);
+            return h(Checkbox, {
+              key: e.id, label: `${e.name} ${e.version}`, checked: on, disabled: busy || (!on && form.extensions.length >= MAX_EXTENSIONS),
+              onChange: (ev) => set({ extensions: ev.target.checked ? [...form.extensions, e.id] : form.extensions.filter((x) => x !== e.id) }),
+              help: e.restricted_blockers?.length ? 'Not for a browser with restricted CDP or a sealed profile.' : undefined,
+            });
+          })),
+        h(Note, null, storeExtensions.length
+          ? `Loaded when Chromium starts, before the browser is ready. At most ${MAX_EXTENSIONS}.`
+          : 'No extensions yet. Upload a CRX or zip with POST /v1/browsers/extensions.')),
 
       h(PanelSection, { title: 'Request signing' },
         h(Checkbox, { label: 'Sign requests (Web Bot Auth)', checked: form.webBotAuth, disabled: busy,

@@ -542,8 +542,8 @@ async function setUpProxy(
 // The extensions go in once the sandbox runs and before Chromium is handed out: their files, the
 // policy that allows them and the switch that loads them, then one Chromium restart. A failure
 // fails the create with browser_extension_load_failed; the browser is cleaned up either way.
-async function setUpExtensions(auth: AuthCtx, id: string, sandboxId: string, exts: AttachedExtension[], baseFlags: string[]): Promise<void> {
-  try { await installExtensions(sandboxId, exts, baseFlags); }
+async function setUpExtensions(auth: AuthCtx, id: string, sandboxId: string, exts: AttachedExtension[], baseFlags: string[], restricted: boolean): Promise<void> {
+  try { await installExtensions(sandboxId, exts, baseFlags, { restricted }); }
   catch (e) {
     const why = `the extensions could not be put into the browser: ${String((e as Error).message).slice(0, 300)}`;
     await failAndClean(auth, id, why);
@@ -657,7 +657,7 @@ async function initialize(
         if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
         // After the proxy's step, which may have written the launch flags: the extensions' switch
         // joins them. Without a flags file, Chromium's are the env's (a quick proxy's switches).
-        if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed') : []);
+        if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed') : [], restricted);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

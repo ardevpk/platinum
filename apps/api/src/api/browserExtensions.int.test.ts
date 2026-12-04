@@ -40,11 +40,15 @@ mock.module('../compat/core/dispatch', () => ({
 }));
 // The guest: the install step answers `installAnswer`; a restart and the probes answer ok.
 let installAnswer = '{"ok":true,"files":2}';
+// What the load check after the restart answers (extensionsGuest.ts VERIFY_JS).
+let verifyAnswer = '{"ok":true,"missing":[],"loaded":[],"why":"","log":""}';
+const { VERIFY_JS } = await import('../browsers/extensionsGuest');
 const guest: { op: string; argv?: string[]; path?: string; bytes?: number }[] = [];
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async (_sid: string, cmd: string[]) => {
+    if (cmd[0] === 'node' && cmd[1] === '-e' && cmd[2] === VERIFY_JS) { guest.push({ op: 'verify', argv: cmd }); return { ok: true, exit_code: 0, stdout: verifyAnswer + '\n' }; }
     if (cmd[0] === 'node' && cmd[1] === '-e') { guest.push({ op: 'install', argv: cmd }); return { ok: true, exit_code: 0, stdout: installAnswer + '\n' }; }
     if (cmd[0] === 'sh' && /chromium\*/.test(cmd[2] ?? '')) { guest.push({ op: 'restart', argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) return { ok: true, exit_code: 0, stdout: '' };
@@ -180,7 +184,8 @@ dbTest('a create with extensions: one install step with their policy and switch,
   expect((await call(orgA, 'GET', `/v1/browsers/${r.body.id}`)).body.extensions).toEqual(r.body.extensions);
   // A bundle per extension, then one install step, then one restart, before the browser is handed out.
   const ops = guest.filter((g) => g.op !== 'probe');
-  expect(ops.map((g) => g.op)).toEqual(['write', 'write', 'install', 'restart']);
+  expect(ops.map((g) => g.op)).toEqual(['write', 'write', 'install', 'restart', 'verify']);
+  expect(ops[4]!.argv!.slice(5)).toEqual([e1.chrome_id, e2.chrome_id]);
   expect(ops[0]!.path).toStartWith(`/tmp/pt-ext-${e1.id}-`);
   const argv = ops[2]!.argv!;
   expect(argv.slice(3, 9)).toEqual(['/var/lib/pt-browser-ext', EXTENSION_POLICY_FILE, JSON.stringify(extensionPolicy([e1.chrome_id, e2.chrome_id])),
@@ -258,3 +263,60 @@ dbTest('an install step that fails fails the create with browser_extension_load_
   expect(row!.failed_at).not.toBeNull();
   installAnswer = '{"ok":true,"files":2}';
 }, 30_000);
+
+dbTest('H1/M3: a restricted browser refuses declarativeNetRequest and a dangerous permission allowed at upload', async () => {
+  calls.length = 0;
+  const dnr = (await upload(orgA, makeZip(probeExtension({ permissions: ['declarativeNetRequest'] })))).body;
+  const proxy = (await upload(orgA, makeZip(probeExtension({ permissions: ['proxy'] })), '?allow_permissions=proxy')).body;
+  expect(dnr.restricted_blockers[0]).toContain('match Set-Cookie values');
+  for (const e of [dnr, proxy]) {
+    const r = await call(orgA, 'POST', '/v1/browsers', { extensions: [e.id], cdp_access: 'restricted' });
+    expect([r.status, r.body.code]).toEqual([400, 'extension_not_allowed']);
+  }
+  expect(sandboxCreates()).toEqual([]);
+});
+
+dbTest('M4: the refusal is decided at create from the stored permissions, not a verdict kept from the upload', async () => {
+  calls.length = 0;
+  const e = (await upload(orgA, makeZip(probeExtension({ permissions: ['storage'] })))).body;
+  expect(e.restricted_blockers).toEqual([]);
+  // The stored permissions change (a list that grew, a row from an older release): the next create reads them.
+  await pg`UPDATE browser_extensions SET permissions = ${pg.json(['storage', 'cookies'])} WHERE id = ${e.id}`;
+  const r = await call(orgA, 'POST', '/v1/browsers', { extensions: [e.id], cdp_access: 'restricted' });
+  expect([r.status, r.body.code]).toEqual([400, 'extension_not_allowed']);
+  expect((await call(orgA, 'GET', `/v1/browsers/extensions/${e.id}`)).body.restricted_blockers).toEqual(['the cookies permission reads every cookie, httpOnly ones included']);
+  expect(sandboxCreates()).toEqual([]);
+});
+
+dbTest('L8: an extension Chromium did not load fails the create with its reason, and cleans up', async () => {
+  calls.length = 0; guest.length = 0;
+  const e = (await upload(orgA, makeZip(probeExtension()))).body;
+  verifyAnswer = JSON.stringify({ ok: false, missing: [e.chrome_id], loaded: [], why: '', log: "Could not load extension from '/var/lib/pt-browser-ext/x'. Manifest is not valid JSON." });
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'ext-not-loaded', extensions: [e.id] });
+    expect([r.status, r.body.code]).toEqual([502, 'browser_extension_load_failed']);
+    expect(r.body.error).toContain(`Chromium did not load ${e.id}`);
+    expect(r.body.error).toContain('Manifest is not valid JSON');
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(true);
+  } finally { verifyAnswer = '{"ok":true,"missing":[],"loaded":[],"why":"","log":""}'; }
+}, 30_000);
+
+dbTest('M5: one upload at a time per organization; another meanwhile is a 429 with Retry-After', async () => {
+  // An upload whose body is still arriving holds the org's slot.
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  const zip = makeZip(probeExtension());
+  const slow = new ReadableStream<Uint8Array>({
+    async start(ctl) { ctl.enqueue(zip.subarray(0, 10)); await gate; ctl.enqueue(zip.subarray(10)); ctl.close(); },
+  });
+  const first = app(orgA).request('/v1/browsers/extensions', { method: 'POST', headers: { 'content-type': 'application/zip' }, body: slow, duplex: 'half' } as any);
+  await Bun.sleep(50);
+  const busy = await upload(orgA, zip);
+  expect([busy.status, busy.body.code]).toEqual([429, 'extension_upload_busy']);
+  // Another organization is not held.
+  expect((await upload(orgB, zip)).status).toBe(201);
+  release();
+  expect((await first).status).toBe(201);
+  expect((await upload(orgA, zip)).status).toBe(201);
+}, 30_000);
+

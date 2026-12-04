@@ -51,7 +51,7 @@ class Target:
             if "debugger" in m.get("permissions", []):
                 return 400, {"code": "extension_permission_refused"}, 1
             self.n += 1
-            blockers = ["the cookies permission reads every cookie"] if "cookies" in m.get("permissions", []) else []
+            blockers = [f"the {x} permission ..." for x in m.get("permissions", []) if x in ("cookies", "declarativeNetRequest")]
             return 201, {"id": f"bex_{self.n}", "name": "giga-probe", "version": "1.0.0", "chrome_id": CHROME_ID, "restricted_blockers": blockers}, 1
         if method == "DELETE":
             return 200, {}, 1

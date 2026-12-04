@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
   DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
-  buildCreateBody, curlFor, fieldCount, residentialNote, startSeconds, type CreateForm,
+  buildCreateBody, curlFor, fieldCount, residentialNote, startSeconds, MAX_EXTENSIONS, type CreateForm,
 } from '../app/dashboard/browser-create';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -28,7 +28,7 @@ const FULL: Partial<CreateForm> = {
   name: 'checkout-bot', profileId: 'bpf_01', display: 'headful',
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
-  region: 'eu-west', idle: '15', webBotAuth: true,
+  region: 'eu-west', idle: '15', webBotAuth: true, extensions: ['bex_01KZ00000000000000000000AA'],
 };
 
 test('a form left at its defaults asks for nothing: the body is {}', () => {
@@ -101,9 +101,9 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
     name: 'checkout-bot', profile_id: 'bpf_01', headful: true,
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
-    region: 'eu-west', idle_timeout_minutes: 15, web_bot_auth: true,
+    region: 'eu-west', idle_timeout_minutes: 15, web_bot_auth: true, extensions: ['bex_01KZ00000000000000000000AA'],
   });
-  assert.equal(fieldCount(all), 8);
+  assert.equal(fieldCount(all), 9);
 });
 
 test('the checks refuse what the API would, and name the field', () => {
@@ -282,3 +282,16 @@ test('a start reads in tenths of a second', () => {
   assert.equal(startSeconds(1260), '1.3 s');
   assert.equal(startSeconds(-5), '0.0 s');
 });
+
+test('extensions: the panel sends the ids picked, each once, and refuses more than the API takes', () => {
+  assert.deepEqual(body({ extensions: ['bex_A', ' bex_B ', 'bex_A'] }), { extensions: ['bex_A', 'bex_B'] });
+  assert.deepEqual(body({ extensions: [] }), {});
+  refused({ extensions: ['a', 'b', 'c', 'd', 'e', 'f'] }, 'extensions', /at most 5/);
+  // The cap is the API's (apps/api/src/browsers/extensions.ts EXTENSIONS_PER_BROWSER).
+  const api = read('../../api/src/browsers/extensions.ts');
+  assert.match(api, new RegExp(`export const EXTENSIONS_PER_BROWSER = ${MAX_EXTENSIONS};`));
+  const src = read('../app/dashboard/BrowsersTab.tsx');
+  assert.match(src, /api\.get\('\/v1\/browsers\/extensions\?limit=200'/);
+  assert.match(src, /form\.extensions\.length >= MAX_EXTENSIONS/);
+});
+

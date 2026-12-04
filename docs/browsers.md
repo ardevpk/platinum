@@ -974,26 +974,39 @@ The upload is a CRX or a zip of the extension's folder, at most 10 MiB (40 MiB a
   - `nativeMessaging` talks to programs outside the browser.
   - `proxy` sends traffic around the browser's proxy.
   - `privacy` can turn WebRTC's address handling back on, which shows the real address around a proxy.
-- **The extension ID.** A CRX's public key goes into the manifest, so an extension from the Chrome Web Store keeps its store ID. Without a key, the ID is fixed per stored extension, the same in every browser. `chrome_id` says which, for `chrome-extension://<chrome_id>/` pages.
+- **The extension ID.** A CRX's public key goes into the manifest, so an extension from the Chrome Web Store keeps its store ID. Without a key, the ID is fixed per stored extension, the same in every browser. `chrome_id` says which, for `chrome-extension://<chrome_id>/` pages. A store CRX's `update_url` is taken off: the extension is loaded as it was uploaded and never updates itself.
 - **The store.** `GET /v1/browsers/extensions` lists your organization's extensions, newest first; `GET` and `DELETE /v1/browsers/extensions/{id}` read or remove one. At most 50 per organization. A browser created with an extension keeps its copy after you delete it.
+- **One upload at a time** per organization: another meanwhile gets `429 extension_upload_busy` with `Retry-After`.
 
-The extensions go into the browser before `create` returns: their files, then one Chromium restart (about a second) to load them. A browser without extensions does none of this. If they cannot be put in, the create fails with `browser_extension_load_failed` and leaves nothing behind.
+The extensions go into the browser before `create` returns: their files, then one Chromium restart (about a second) to load them, then a check that Chromium loaded each one. If Chromium rejected one, or they cannot be put in, the create fails with `browser_extension_load_failed`, with Chromium's reason where it gave one, and leaves nothing behind. A browser without extensions does none of this.
 
-In a browser with extensions, installing any other one stays shut: Chrome Web Store installs are blocked, no site may serve an extension file, and only extensions (no apps or themes) load. This holds in headful browsers too, where a person in the live view could otherwise install one.
+In a browser with extensions, installing any other one stays shut: an extension whose update URL is the Chrome Web Store's is blocked, no site may serve an extension file, and only extensions (no apps or themes) load. This holds in headful browsers too, where a person in the live view could otherwise install one.
 
 ### Extensions with restricted CDP and sealed profiles
 
-A browser with [restricted CDP](#restricted-cdp), or one started from a [sealed profile](#sealed-profiles), promises that its cookies cannot be exported. An extension can break that promise. A CDP client can open the extension's own pages and call any API the extension holds. So such a browser refuses an extension that could read cookies or the browser's disk, with `extension_not_allowed` before anything is made:
+An extension's code runs on its own, with the powers its permissions give it, and can talk to any site. Two kinds of browser promise more than that allows:
+
+- A browser with [restricted CDP](#restricted-cdp) promises that its cookies cannot be exported through CDP.
+- A [sealed profile](#sealed-profiles) promises that its state never leaves Platinum through an API key. A full-CDP browser started from it can still read its cookies over CDP: that is the client you chose. An extension is not that client, so a sealed profile holds it to the same rule as a restricted browser, whatever the browser's CDP access.
+
+So such a browser takes an extension only if every permission it asks for, optional ones included, is on this list. Anything else is refused with `extension_not_allowed` before anything is made, naming each reason:
+
+`activeTab`, `alarms`, `contextMenus`, `declarativeContent`, `fontSettings`, `i18n`, `idle`, `notifications`, `offscreen`, `power`, `scripting`, `search`, `sidePanel`, `storage`, `system.cpu`, `system.display`, `system.memory`, `tabGroups`, `tabs`, `tts`, `unlimitedStorage`, `webNavigation`.
+
+None of these reads a cookie, a header, a request, stored site data, history or a file, or changes where traffic goes. A few of the refused ones, and why:
 
 | The extension asks for | Why it is refused |
 |---|---|
 | `cookies` | Reads every cookie, httpOnly ones included. |
-| `debugger` | Drives any tab over DevTools, cookies included. |
-| `webRequest`, `webRequestBlocking`, `webRequestAuthProvider` | Reads `Cookie` and `Set-Cookie` headers. |
+| `declarativeNetRequest` and its variants | Its rules can match `Set-Cookie` values, and the headers a rule adds show them a character at a time. |
+| `webRequest` and its variants | Reads `Cookie` and `Set-Cookie` headers. |
+| `debugger`, `proxy`, `privacy`, `nativeMessaging` | Drive tabs over DevTools, send traffic around the browser's proxy, or leave the browser. Allowing them at upload does not change this. |
 | `downloads` | Can fetch `file://` URLs, the browser's profile on disk included. |
 | `<all_urls>` or a `file://` pattern, in host permissions or content script matches | Reaches `file://` URLs. Use `*://*/*` for every web site. |
 
-Optional permissions count too. Each extension's `restricted_blockers` lists its reasons; an empty list means every browser takes it.
+A permission Chrome adds later is refused until Platinum lists it. Each extension's `restricted_blockers` lists its reasons from today's list; an empty list means every browser takes it.
+
+A restricted browser also keeps its CDP clients away from what an extension holds. No tab or frame may open an extension's own pages, so a client's script cannot run there. A client is never told of an extension's content-script world, and cannot evaluate in it. The extension's service worker and content scripts still run.
 
 ### What sites can see
 
@@ -1198,7 +1211,8 @@ Errors use the standard `{ error, code }` shape.
 | `extension_not_allowed` | 400 | A browser with restricted CDP or a sealed profile refuses an extension that could export cookies. |
 | `extension_not_found` | 404 | No such extension in your organization. |
 | `extension_limit` | 409 | Your organization holds 50 extensions. Delete one first. |
-| `browser_extension_load_failed` | 502 | The extensions could not be put into the browser. Nothing is left behind. |
+| `browser_extension_load_failed` | 502 | The extensions could not be put into the browser, or Chromium did not load one (the message gives its reason). Nothing is left behind. |
+| `extension_upload_busy` | 429 | Another extension upload of your organization is in progress. Retry after `Retry-After`. |
 | `unsupported_key_type` | 400 | An uploaded signing key is not Ed25519. |
 | `web_bot_auth_unavailable` | 400 | `web_bot_auth: true` on an installation with no platform key. |
 | `signing_key_not_found` | 404 | No such signing key in your organization. |

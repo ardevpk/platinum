@@ -10,8 +10,17 @@
 //      keeping what is there (a proxy's switches), and Chromium is restarted on them: the
 //      supervisor starts it again within a second. Chromium reads both only at its start.
 //
-// One exec does 1 to 3, then one restart. A browser without extensions gets none of it: no
-// file, no policy, no switch, no restart (its create never calls this).
+// One exec does 1 to 3, then one restart, then a check that Chromium loaded every one of them
+// (Extensions.getExtensions on its own DevTools port, inside the guest): one it rejected fails the
+// create with Chromium's reason. A browser without extensions gets none of it: no file, no
+// policy, no switch, no restart (its create never calls this).
+//
+// A browser with restricted CDP also gets chrome-extension://* in its URLBlocklist, so no page of
+// an extension opens in a tab or frame (a client's script, added to every new document, would run
+// there with the extension's powers). The extensions' service workers and content scripts are
+// not navigations and still run. This file sorts last, so its URLBlocklist replaces the others':
+// it carries the restricted policy's entries (image.ts restrictedPolicy) and the headful policy's
+// (#4018: view-source:, javascript:) as well.
 //
 // WHY THE POLICY ALLOWS '*' AND BLOCKS THE STORE. `--load-extension` is not an install, but
 // Chromium refuses to load ANY unpacked extension while the policy blocks '*' (in
@@ -26,7 +35,7 @@
 
 import { ulid } from 'ulid';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
-import { LAUNCH_DIR, RESTART_CHROMIUM_CMD } from './image';
+import { LAUNCH_DIR, RESTART_CHROMIUM_CMD, restrictedPolicy } from './image';
 import { EXTENSION_ROOT, extensionDir, type AttachedExtension } from './extensions';
 
 /** Read by Chrome for Testing (the image links /etc/chromium/policies here); sorts after
@@ -35,9 +44,17 @@ export const EXTENSION_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/manag
 const WEB_STORE_UPDATE_URL = 'https://clients2.google.com/service/update2/crx';
 const STEP_TIMEOUT_MS = 60_000;
 
-/** The managed policy of a browser with these extensions (see the top). */
-export function extensionPolicy(chromeIds: readonly string[]) {
+/** Chromium's DevTools port in the guest (image.ts CHROMIUM_CDP_PORT; a test pins the two). */
+export const GUEST_DEVTOOLS_PORT = 9222;
+
+/** The managed policy of a browser with these extensions (see the top); `restricted` adds the URLBlocklist. */
+export function extensionPolicy(chromeIds: readonly string[], opts: { restricted?: boolean } = {}) {
+  const r = restrictedPolicy(GUEST_DEVTOOLS_PORT);
   return {
+    ...(opts.restricted ? {
+      URLBlocklist: [...r.URLBlocklist, 'view-source:*', 'javascript://*', 'chrome-extension://*'],
+      URLAllowlist: [...r.URLAllowlist],
+    } : {}),
     ExtensionInstallBlocklist: [] as string[],
     ExtensionInstallAllowlist: [...chromeIds],
     ExtensionInstallSources: [] as string[],
@@ -83,22 +100,61 @@ fs.writeFileSync(ffile+'.new',words.join(' ')+'\\n',{mode:0o644});fs.renameSync(
 console.log(JSON.stringify({ok:true,files}))}catch(e){console.log(JSON.stringify({ok:false,error:String(e&&e.message||e).slice(0,300)}))}`;
 
 /** The argv of the in-guest step. */
-export function installCmd(exts: ReadonlyArray<{ id: string; chrome_id: string }>, bundles: readonly string[], baseFlags: readonly string[]): string[] {
-  return ['node', '-e', INSTALL_JS, EXTENSION_ROOT, EXTENSION_POLICY_FILE, JSON.stringify(extensionPolicy(exts.map((e) => e.chrome_id))),
+export function installCmd(exts: ReadonlyArray<{ id: string; chrome_id: string }>, bundles: readonly string[], baseFlags: readonly string[], opts: { restricted?: boolean } = {}): string[] {
+  return ['node', '-e', INSTALL_JS, EXTENSION_ROOT, EXTENSION_POLICY_FILE, JSON.stringify(extensionPolicy(exts.map((e) => e.chrome_id), opts)),
     `${LAUNCH_DIR}/flags`, baseFlags.join(' '), loadExtensionFlag(exts.map((e) => e.id)), ...exts.map((e, i) => `${e.id}=${bundles[i]}`)];
 }
 
 /**
- * Put `exts` into a running browser's guest and restart Chromium on them. `baseFlags`: the launch
- * flags Chromium was started with from the create's env, for when no flags file exists yet (a
- * quick managed proxy's switches, image.ts LAUNCH_FLAGS_ENV). Throws with the guest's reason.
+ * After the restart: whether Chromium loaded each extension, asked over its own DevTools port in
+ * the guest (Extensions.getExtensions on the browser target). argv: the port, the seconds to wait,
+ * then the chrome IDs. Polls until every ID is loaded and enabled (the Chromium that was killed
+ * may still answer at first), or the time is up; then says which are missing and the last
+ * extension lines of Chromium's log, where it says why. Prints one JSON line.
  */
-export async function installExtensions(sandboxId: string, exts: readonly AttachedExtension[], baseFlags: readonly string[] = []): Promise<void> {
+export const VERIFY_JS = `const [port, wait, ...ids] = process.argv.slice(1), end = Date.now() + Number(wait) * 1000, fs = require('fs');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ask = async () => {
+  const v = await (await fetch('http://127.0.0.1:' + port + '/json/version')).json();
+  const ws = new WebSocket(v.webSocketDebuggerUrl);
+  return await new Promise((res, rej) => {
+    const t = setTimeout(() => { try { ws.close(); } catch {} rej(new Error('no answer')); }, 3000);
+    ws.onerror = () => { clearTimeout(t); rej(new Error('no connection')); };
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Extensions.getExtensions' }));
+    ws.onmessage = (m) => { clearTimeout(t); try { ws.close(); } catch {} const x = JSON.parse(m.data); x.error ? rej(new Error(x.error.message)) : res(x.result.extensions || []); };
+  });
+};
+(async () => {
+  let got = [], why = 'Chromium did not answer';
+  while (Date.now() < end) {
+    try { got = await ask(); why = ''; if (ids.every((id) => got.some((e) => e.id === id && e.enabled))) break; } catch (e) { why = String(e.message); }
+    await sleep(250);
+  }
+  const missing = ids.filter((id) => !got.some((e) => e.id === id && e.enabled));
+  let log = '';
+  if (missing.length) { try { log = fs.readFileSync('/var/log/pt-app.log', 'utf8').slice(-65536).split('\\n').filter((l) => /extension/i.test(l)).slice(-3).join(' | ').slice(0, 600); } catch {} }
+  console.log(JSON.stringify({ ok: !missing.length, missing, loaded: got.map((e) => e.id), why, log }));
+})();`;
+
+/** The argv of the check. */
+export const verifyCmd = (chromeIds: readonly string[], waitS = 30): string[] =>
+  ['node', '-e', VERIFY_JS, String(GUEST_DEVTOOLS_PORT), String(waitS), ...chromeIds];
+
+/**
+ * Put `exts` into a running browser's guest, restart Chromium on them, and check that it loaded
+ * each. `baseFlags`: the launch flags Chromium was started with from the create's env, for when no
+ * flags file exists yet (a quick managed proxy's switches, image.ts LAUNCH_FLAGS_ENV).
+ * `restricted`: the browser has restricted CDP (the policy also blocks extension pages). Throws
+ * with the guest's reason, Chromium's when it rejected one.
+ */
+export async function installExtensions(
+  sandboxId: string, exts: readonly AttachedExtension[], baseFlags: readonly string[] = [], opts: { restricted?: boolean } = {},
+): Promise<void> {
   const bundles = exts.map((e) => `/tmp/pt-ext-${e.id}-${ulid()}.ptx`);
   try {
     // The bundle is gzipped already: written as it is stored.
     for (const [i, e] of exts.entries()) await writeFile(sandboxId, bundles[i]!, e.bundle, 0o600, STEP_TIMEOUT_MS);
-    const r = await execInvm(sandboxId, installCmd(exts, bundles, baseFlags), STEP_TIMEOUT_MS);
+    const r = await execInvm(sandboxId, installCmd(exts, bundles, baseFlags, opts), STEP_TIMEOUT_MS);
     const line = (r.stdout ?? '').trim().split('\n').pop() ?? '';
     let answer: { ok?: boolean; error?: string } = {};
     try { answer = JSON.parse(line); } catch { /* not the script's */ }
@@ -108,4 +164,11 @@ export async function installExtensions(sandboxId: string, exts: readonly Attach
     throw e;
   }
   await execInvm(sandboxId, RESTART_CHROMIUM_CMD, 15_000);
+  const v = await execInvm(sandboxId, verifyCmd(exts.map((e) => e.chrome_id)), STEP_TIMEOUT_MS);
+  let seen: { ok?: boolean; missing?: string[]; why?: string; log?: string } = {};
+  try { seen = JSON.parse((v.stdout ?? '').trim().split('\n').pop() ?? ''); } catch { /* not the check's */ }
+  if (seen.ok !== true) {
+    const names = (seen.missing ?? exts.map((e) => e.chrome_id)).map((cid) => exts.find((e) => e.chrome_id === cid)?.id ?? cid);
+    throw new Error(`Chromium did not load ${names.join(', ')}${seen.log ? ` (its log: ${seen.log})` : seen.why ? ` (${seen.why})` : ''}`);
+  }
 }

@@ -57,6 +57,15 @@
 // with both against Chromium 159), the dashboard's live view, and DOM, CSS, Accessibility,
 // DOMSnapshot, Input, Runtime and Emulation, which act inside the page only.
 //
+// Extensions (browsers/extensions.ts): a content script runs in an isolated world of the page,
+// with its extension's powers. A client never hears of such a world (its
+// Runtime.executionContextCreated, origin chrome-extension://, is dropped), and a command that
+// names an execution context (Runtime.evaluate's contextId or uniqueContextId, the
+// executionContextId of callFunctionOn, compileScript, runScript, globalLexicalScopeNames,
+// addBinding, DOM.resolveNode) must name one this connection was told of on that session: a page's
+// own world, a world it created (Page.createIsolatedWorld), a worker's. A context id it guessed is
+// refused. The extension's own pages are kept off by the policy (extensionsGuest.ts).
+//
 // Events (Chromium to client) of Network, Fetch and Audits lose every Cookie, Set-Cookie,
 // Authorization and Proxy-Authorization header, the cookie lists of the ExtraInfo events
 // (associatedCookies, blockedCookies, exemptedCookies), raw header text, a cookie issue's raw
@@ -209,7 +218,12 @@ const historyUrl = (s) => typeof s === 'string' && s !== '' && webUrl(s);
  *  main-frame navigation in flight), the current state of every target (from its own discovery
  *  session, watchTargets), the history entries each session was shown, the requests Fetch paused
  *  and the requests the Network domain reported, each with its URL. */
-const newState = (sessions = new Map()) => ({ sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map(), requests: new Map() });
+const newState = (sessions = new Map()) => ({
+  sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map(), requests: new Map(),
+  // Execution contexts a client may name (key(sessionId, id), and uniqueIds), the names of the
+  // extension worlds it may not, and the Page.createIsolatedWorld asks whose answer adds one.
+  contexts: new Map(), uniqueContexts: new Map(), extensionWorlds: new Set(), isolatedAsks: new Map(),
+});
 const LIMIT = 16384;
 const remember = (map, key, value) => { if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
 const key = (sessionId, id) => `${typeof sessionId === 'string' ? sessionId : ''} ${id}`;
@@ -274,6 +288,23 @@ const CHECKS = new Map([
   ['Fetch.takeResponseBodyAsStream', (p, m, st) => webResource(pausedUrl(m, p, st))],
 ]);
 
+/** The parameters that name an execution context, by method. */
+const CONTEXT_PARAMS = new Map([
+  ['Runtime.evaluate', ['contextId', 'uniqueContextId']], ['Runtime.callFunctionOn', ['executionContextId', 'uniqueContextId']],
+  ['Runtime.compileScript', ['executionContextId']], ['Runtime.runScript', ['executionContextId']],
+  ['Runtime.globalLexicalScopeNames', ['executionContextId']], ['Runtime.addBinding', ['executionContextId']],
+  ['DOM.resolveNode', ['executionContextId']],
+]);
+/** Every context a command names is one this connection was told of on its session (see the top);
+ *  an addBinding by world name never names an extension's world. */
+function contextsOk(method, p, m, st) {
+  for (const name of CONTEXT_PARAMS.get(method) || []) {
+    if (p[name] === undefined) continue;
+    if (name === 'uniqueContextId' ? !st.uniqueContexts.has(String(p[name])) : !st.contexts.has(key(m.sessionId, p[name]))) return false;
+  }
+  return !(method === 'Runtime.addBinding' && typeof p.executionContextName === 'string' && st.extensionWorlds.has(p.executionContextName));
+}
+
 /** A target a client may act in: the browser, or a web page, frame or worker on the public web
  *  (or blank, inline data, a srcdoc frame, a blob of a public page). */
 const ACTIVE_TYPES = new Set(['browser', 'tab', 'page', 'iframe', 'worker', 'shared_worker', 'service_worker']);
@@ -332,6 +363,10 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { reply: answer(id, m.sessionId, -32602, "'params' must be an object") };
   const check = policy.checks.get(m.method);
   if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
+  if (CONTEXT_PARAMS.has(m.method) && !contextsOk(m.method, p, m, st)) {
+    return { reply: answer(id, m.sessionId, -32602, `${m.method} names an execution context this connection was not told of: ${policy.refused}`) };
+  }
+  if (m.method === 'Page.createIsolatedWorld') remember(st.isolatedAsks, key(m.sessionId, id), true);
   if (m.method === 'Browser.setDownloadBehavior') {
     // Pinned: a client's path (Playwright sends one of its own machine's) is replaced.
     if (p.behavior === 'allow' || p.behavior === 'allowAndName') p.downloadPath = DOWNLOAD_DIR; else delete p.downloadPath;
@@ -357,7 +392,9 @@ const KEYS = new Set([...HEADERS, 'cookies', 'associatedcookies', 'blockedcookie
   'headerstext', 'requestheaderstext', 'postdata', 'postdataentries']);
 /** Methods whose events this filter changes or records (event); the relay reads every message,
  *  these name the ones that matter. */
-const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument'];
+const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument', 'Runtime.executionContext', 'executionContextId'];
+/** An execution context of an extension: a content script's world, or an extension page. */
+const extensionContext = (c) => !!c && typeof c.origin === 'string' && /^chrome-extension:/i.test(c.origin);
 /** The main frame's navigation events, as the client's own session reports them. */
 const NAV_START = new Set(['Page.frameStartedNavigating', 'Page.frameRequestedNavigation']);
 const NAV_END = new Set(['Page.frameNavigated', 'Page.frameStoppedLoading', 'Page.navigatedWithinDocument']);
@@ -382,8 +419,24 @@ function scrub(v) {
 function event(text, sessions, st = newState(sessions)) {
   let m;
   try { m = JSON.parse(text); } catch { return text; }
-  if (!m || typeof m !== 'object' || typeof m.method !== 'string') return text;
+  if (!m || typeof m !== 'object') return text;
+  if (typeof m.method !== 'string') {
+    // The answer to a Page.createIsolatedWorld this connection asked for: a world it may name.
+    if (Number.isSafeInteger(m.id) && st.isolatedAsks.delete(key(m.sessionId, m.id)) && m.result && m.result.executionContextId !== undefined) {
+      remember(st.contexts, key(m.sessionId, m.result.executionContextId), true);
+    }
+    return text;
+  }
   const p = m.params && typeof m.params === 'object' ? m.params : {};
+  if (m.method === 'Runtime.executionContextCreated' && p.context) {
+    const c = p.context;
+    if (extensionContext(c)) { if (typeof c.name === 'string' && c.name) st.extensionWorlds.add(c.name); return null; }
+    remember(st.contexts, key(m.sessionId, c.id), true);
+    if (typeof c.uniqueId === 'string') remember(st.uniqueContexts, c.uniqueId, true);
+    return text;
+  }
+  // The end of a context the client was never told of (an extension's world) is not news to it either.
+  if (m.method === 'Runtime.executionContextDestroyed' && !st.contexts.has(key(m.sessionId, p.executionContextId))) return null;
   if (m.method === 'Target.attachedToTarget' && typeof p.sessionId === 'string') {
     const t = p.targetInfo || {};
     sessions.set(p.sessionId, { targetId: t.targetId, type: t.type, url: t.url });

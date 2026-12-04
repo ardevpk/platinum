@@ -94,14 +94,19 @@ def _extensions(ctx):
             if (code, (b or {}).get("code") if isinstance(b, dict) else None) != want:
                 raise Fail(f"an upload that should be {want} -> {code}: {str(b)[:200]}")
 
-        # A restricted browser refuses an extension that could export cookies, before anything is made.
-        code, cookies, _ = _upload(ctx, _probe(permissions=["cookies"]))
-        if code != 201:
-            raise Fail(f"upload of a cookies extension -> {code}: {str(cookies)[:200]}")
-        made.append(cookies["id"])
-        code, b, _ = ctx.req("POST", "/v1/browsers", {"extensions": [cookies["id"]], "cdp_access": "restricted"}, timeout=120, retry_503=False)
-        if (code, b.get("code")) != (400, "extension_not_allowed"):
-            raise Fail(f"a restricted browser with a cookies extension -> {code}: {str(b)[:200]}")
+        # A restricted browser takes only extensions whose permissions are on its allowlist: cookies
+        # and declarativeNetRequest (whose rules can match Set-Cookie values) are refused before
+        # anything is made.
+        for perms in (["cookies"], ["declarativeNetRequest"]):
+            code, risky, _ = _upload(ctx, _probe(permissions=perms))
+            if code != 201:
+                raise Fail(f"upload of a {perms[0]} extension -> {code}: {str(risky)[:200]}")
+            made.append(risky["id"])
+            if not risky.get("restricted_blockers"):
+                raise Fail(f"a {perms[0]} extension lists no restricted_blockers")
+            code, b, _ = ctx.req("POST", "/v1/browsers", {"extensions": [risky["id"]], "cdp_access": "restricted"}, timeout=120, retry_503=False)
+            if (code, b.get("code")) != (400, "extension_not_allowed"):
+                raise Fail(f"a restricted browser with a {perms[0]} extension -> {code}: {str(b)[:200]}")
 
         # A browser with the probe: read back, and the content script runs on a page under chrome_id.
         ctx.reserve()

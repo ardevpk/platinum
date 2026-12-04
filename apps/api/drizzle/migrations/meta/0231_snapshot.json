@@ -4248,13 +4248,6 @@
           "notNull": true,
           "default": "'[]'::jsonb"
         },
-        "restricted_blockers": {
-          "name": "restricted_blockers",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
         "bundle": {
           "name": "bundle",
           "type": "bytea",

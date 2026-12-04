@@ -146,8 +146,6 @@ export const browserExtensions = pgTable('browser_extensions', {
   hostPermissions: jsonb('host_permissions').$type<string[]>().notNull(),
   // The dangerous permissions the upload allowed by name (extensions.ts DANGEROUS_PERMISSIONS).
   allowedPermissions: jsonb('allowed_permissions').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
-  // Why a browser with restricted CDP or a sealed profile refuses it; [] = none does.
-  restrictedBlockers: jsonb('restricted_blockers').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
   bundle: bytea('bundle').notNull(),
   sizeBytes: integer('size_bytes').notNull(),
   unpackedBytes: integer('unpacked_bytes').notNull(),

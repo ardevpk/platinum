@@ -27,23 +27,26 @@
 // proxy) and privacy (can turn WebRTC's address handling back on, which leaks
 // the real address around a proxy).
 //
-// A browser with restricted CDP, or started from a sealed profile, promises that
-// its cookies cannot be exported. An extension can break that promise: a CDP
-// client can open the extension's own pages (chrome-extension://, which the
-// restricted policy does not block) and call any API the extension holds. So
-// such a browser refuses an extension with any RESTRICTED_BLOCKERS: cookies,
-// debugger, webRequest (it reads Cookie and Set-Cookie headers), downloads (it
-// can fetch file:// URLs, the profile on disk included), or a host or content
-// script pattern that reaches file:// (<all_urls>, file:///...): an unpacked
-// extension is allowed file access by default. Each upload records its
-// blockers, so the refusal says which.
+// A browser with restricted CDP promises that its cookies cannot be exported through CDP; a
+// sealed profile, that its state never leaves Platinum. An extension can break both: its own
+// code talks to the internet, and a restricted client can reach what it holds (the guest closes
+// the paths it found: extensionsGuest.ts blocks chrome-extension:// pages by policy, and
+// guest/cdp-filter.cjs hides the extensions' content-script worlds). So such a browser takes an
+// extension only if every permission it asks for, optional ones included, is on
+// RESTRICTED_PERMISSIONS: an ALLOWLIST of permissions that read no cookie, header, request,
+// stored site data or file and change no network route (a blocklist missed
+// declarativeNetRequest, whose rules match Set-Cookie values and leak them a character at a
+// time). A host pattern that reaches file:// (<all_urls>, file:///...) is refused too: an
+// unpacked extension is allowed file access by default. Checked at every create from the
+// stored permissions, so the reasons follow this list, not the one at upload.
 //
 // The archive is stored as a gzip of the normalized files (PTX1 below), in
 // browser_extensions (a global table, like browser_profiles: an org's store is
 // usable in every region).
 
 import { createHash } from 'node:crypto';
-import { gunzipSync, gzipSync, inflateRawSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzipSync, gzip, inflateRaw } from 'node:zlib';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { dbGlobal } from '../db/global';
@@ -148,8 +151,12 @@ function checkPath(name: string): string | null {
   return null;
 }
 
-/** Every file of a zip: name -> bytes, read with the limits above. Directories are left out. */
-export function readZip(zip: Buffer): Map<string, Buffer> {
+const gzipAsync = promisify(gzip);
+const inflateRawAsync = promisify(inflateRaw) as (b: Buffer, o: { maxOutputLength: number }) => Promise<Buffer>;
+
+/** Every file of a zip: name -> bytes, read with the limits above. Directories are left out.
+ *  Each entry inflates on zlib's thread pool, so a big upload never stalls the API's thread. */
+export async function readZip(zip: Buffer): Promise<Map<string, Buffer>> {
   // The end of central directory record: within the last 64 KiB + 22 bytes (its comment).
   let eocd = -1;
   for (let i = zip.length - 22; i >= Math.max(0, zip.length - 22 - 0xffff); i--) {
@@ -189,7 +196,7 @@ export function readZip(zip: Buffer): Map<string, Buffer> {
     let data: Buffer;
     if (method === 0) data = Buffer.from(raw);
     else if (method === 8) {
-      try { data = inflateRawSync(raw, { maxOutputLength: Math.max(usize, 1) }); }
+      try { data = await inflateRawAsync(raw, { maxOutputLength: Math.max(usize, 1) }); }
       catch { throw invalid(`the file ${JSON.stringify(rel.slice(0, 80))} does not inflate to its stated size`); }
     } else throw invalid(`the file ${JSON.stringify(rel.slice(0, 80))} uses compression method ${method}; only stored and deflate are taken`);
     if (data.length !== usize || (Bun.hash.crc32(data) >>> 0) !== crc) throw invalid(`the file ${JSON.stringify(rel.slice(0, 80))} fails its size or CRC check`);
@@ -200,8 +207,10 @@ export function readZip(zip: Buffer): Map<string, Buffer> {
 
 // ── the normalized form (stored, and what the guest unpacks) ────────────────
 
-/** PTX1: "PTX1", then per file u16 name length, the UTF-8 name, u32 size, the bytes; gzipped. */
-export function packFiles(files: Map<string, Buffer>): Buffer {
+/** PTX1: "PTX1", then per file u16 name length, the UTF-8 name, u32 size, the bytes; gzipped at
+ *  level 1 on zlib's thread pool (level 9 on the API's thread stalled it 30 s for a 34 MiB
+ *  extension, review of #4055). */
+export async function packFiles(files: Map<string, Buffer>): Promise<Buffer> {
   const parts: Buffer[] = [Buffer.from('PTX1')];
   for (const [name, data] of files) {
     const n = Buffer.from(name, 'utf8');
@@ -209,7 +218,7 @@ export function packFiles(files: Map<string, Buffer>): Buffer {
     h.writeUInt16LE(n.length, 0); h.writeUInt32LE(data.length, 2);
     parts.push(h.subarray(0, 2), n, h.subarray(2), data);
   }
-  return gzipSync(Buffer.concat(parts), { level: 9 });
+  return gzipAsync(Buffer.concat(parts), { level: 1 });
 }
 
 export function unpackFiles(packed: Buffer): Map<string, Buffer> {
@@ -236,17 +245,37 @@ export const DANGEROUS_PERMISSIONS: Readonly<Record<string, string>> = {
   privacy: 'can turn WebRTC\'s address handling back on, which shows the real address around a proxy',
 };
 
-/** Why an extension cannot run in a browser with restricted CDP or a sealed profile. */
-const BLOCKING_PERMISSIONS: Readonly<Record<string, string>> = {
-  cookies: 'the cookies permission reads every cookie, httpOnly ones included',
-  debugger: 'the debugger permission drives any tab over DevTools, cookies included',
-  webRequest: 'the webRequest permission reads Cookie and Set-Cookie headers',
-  webRequestBlocking: 'the webRequestBlocking permission reads Cookie and Set-Cookie headers',
-  webRequestAuthProvider: 'the webRequestAuthProvider permission sees every request it answers',
-  downloads: 'the downloads permission can fetch file:// URLs, the browser profile on disk included',
+/**
+ * The permissions a browser with restricted CDP or a sealed profile allows: none reads a cookie,
+ * a header, a request or response, stored site data, history or a file, captures the screen, or
+ * changes where traffic goes. Anything else is refused there, so a permission Chrome adds later
+ * is refused until it is listed here.
+ */
+export const RESTRICTED_PERMISSIONS: ReadonlySet<string> = new Set([
+  'activeTab', 'alarms', 'contextMenus', 'declarativeContent', 'fontSettings', 'i18n', 'idle', 'notifications', 'offscreen',
+  'power', 'scripting', 'search', 'sidePanel', 'storage', 'system.cpu', 'system.display', 'system.memory', 'tabGroups', 'tabs',
+  'tts', 'unlimitedStorage', 'webNavigation',
+]);
+/** Why some refused permissions are refused, for the 400. */
+const REFUSED_BECAUSE: Readonly<Record<string, string>> = {
+  cookies: 'reads every cookie, httpOnly ones included',
+  debugger: 'drives any tab over DevTools, cookies included',
+  webRequest: 'reads Cookie and Set-Cookie headers',
+  webRequestBlocking: 'reads Cookie and Set-Cookie headers',
+  webRequestAuthProvider: 'sees every request it answers',
+  declarativeNetRequest: 'its rules can match Set-Cookie values, and the headers they add show them a character at a time',
+  declarativeNetRequestWithHostAccess: 'its rules can match Set-Cookie values, and the headers they add show them a character at a time',
+  declarativeNetRequestFeedback: 'reports which rules matched which requests',
+  downloads: 'can fetch file:// URLs, the browser profile on disk included',
+  proxy: 'sends traffic around the browser\'s proxy, so a client can intercept it',
+  privacy: 'can turn WebRTC\'s address handling back on',
+  nativeMessaging: 'talks to programs outside the browser',
+  history: 'reads the browsing history', management: 'controls the other extensions', browsingData: 'clears site data',
+  contentSettings: 'changes site permissions', pageCapture: 'saves whole pages', tabCapture: 'captures the screen',
+  desktopCapture: 'captures the screen', identity: 'gets OAuth tokens', clipboardRead: 'reads the clipboard',
+  userScripts: 'runs code it fetches into pages', topSites: 'reads the most visited sites', bookmarks: 'reads bookmarks',
+  readingList: 'reads the reading list', sessions: 'reads recently closed tabs and other devices',
 };
-/** A host or match pattern that reaches file:// URLs (`*://` is http and https only). */
-const reachesFile = (pattern: string) => pattern === '<all_urls>' || pattern.startsWith('file:');
 
 export interface ManifestSummary {
   name: string;
@@ -328,9 +357,14 @@ export function dangerousRefused(perms: readonly string[], allowed: readonly str
   return perms.filter((p) => Object.hasOwn(DANGEROUS_PERMISSIONS, p) && !allowed.includes(p));
 }
 
-/** Why the extension cannot run in a browser with restricted CDP or a sealed profile ([] = it can). */
+/** A host or match pattern that reaches file:// URLs (`*://` is http and https only). */
+const reachesFile = (pattern: string) => pattern === '<all_urls>' || pattern.startsWith('file:');
+
+/** Why the extension cannot run in a browser with restricted CDP or a sealed profile ([] = it can):
+ *  every permission not on RESTRICTED_PERMISSIONS, and file-reaching host patterns. */
 export function restrictedBlockers(s: Pick<ManifestSummary, 'permissions' | 'hostPermissions'>): string[] {
-  const out = s.permissions.filter((p) => Object.hasOwn(BLOCKING_PERMISSIONS, p)).map((p) => BLOCKING_PERMISSIONS[p]!);
+  const out = s.permissions.filter((p) => !RESTRICTED_PERMISSIONS.has(p))
+    .map((p) => `the ${p} permission ${REFUSED_BECAUSE[p] ?? 'is not one a restricted or sealed browser allows'}`);
   const fileHosts = s.hostPermissions.filter(reachesFile);
   if (fileHosts.length) {
     out.push(`the host pattern ${fileHosts.map((h) => JSON.stringify(h)).join(', ')} reaches file:// URLs, the browser profile on disk included (use "*://*/*" for every web site)`);
@@ -349,16 +383,21 @@ export interface ParsedExtension extends ManifestSummary {
 }
 
 /** A CRX or zip, read, checked and normalized. Throws BrowserError (400 extension_invalid). */
-export function parseExtension(upload: Buffer): ParsedExtension {
+export async function parseExtension(upload: Buffer): Promise<ParsedExtension> {
   if (upload.length > EXTENSION_MAX_BYTES) throw refuse(413, 'payload_too_large', `extension: over ${EXTENSION_MAX_BYTES / 1024 / 1024} MiB`);
   const { zip, key: crxKey } = unwrapCrx(upload);
-  let files = readZip(zip);
+  let files = await readZip(zip);
   if (!files.has('manifest.json')) {
     // One top folder holding manifest.json (a zip of the folder rather than of its contents).
     const tops = new Set([...files.keys()].map((k) => k.split('/')[0]));
     const [top] = tops;
     if (tops.size === 1 && files.has(`${top}/manifest.json`)) {
+      // Every name must sit inside that folder, and still be a name once it is taken off: a file
+      // named like the folder ("ext" beside "ext/manifest.json") would become "".
+      const inside = [...files.keys()].filter((k) => !k.startsWith(`${top}/`));
+      if (inside.length) throw invalid(`the file ${JSON.stringify(inside[0]!.slice(0, 80))} is beside the folder that holds manifest.json`);
       files = new Map([...files].map(([k, v]) => [k.slice(top!.length + 1), v]));
+      for (const k of files.keys()) { const why = checkPath(k); if (why) throw invalid(why); }
     } else throw invalid('no manifest.json at the top of the extension');
   }
   const raw = files.get('manifest.json')!;
@@ -368,13 +407,18 @@ export function parseExtension(upload: Buffer): ParsedExtension {
   catch (e) { throw invalid(`manifest.json is not valid JSON (${(e as Error).message.slice(0, 120)})`); }
   const summary = checkManifest(manifest, files);
   let key: string | null = null;
+  // A store CRX names the Web Store as its update_url, which the browser's policy blocks
+  // (extensionsGuest.ts): it is loaded unpacked and never updated, so the field goes.
+  let rewrite = false;
+  if (manifest.update_url !== undefined) { delete manifest.update_url; rewrite = true; }
   if (manifest.key !== undefined) {
     if (typeof manifest.key !== 'string' || !/^[A-Za-z0-9+/=\s]{40,4096}$/.test(manifest.key)) throw invalid('manifest key must be a base64 public key');
     key = manifest.key.replace(/\s/g, '');
   } else if (crxKey) {
     key = crxKey.toString('base64');
-    files.set('manifest.json', Buffer.from(JSON.stringify({ ...manifest, key }, null, 2)));
+    manifest.key = key; rewrite = true;
   }
+  if (rewrite) files.set('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2)));
   let unpacked = 0;
   for (const v of files.values()) unpacked += v.length;
   return { ...summary, files, key, unpackedBytes: unpacked };
@@ -393,8 +437,8 @@ export function extensionView(r: Omit<Row, 'bundle'>) {
     chrome_id: r.chromeId, permissions: r.permissions, host_permissions: r.hostPermissions,
     allowed_permissions: r.allowedPermissions,
     // Empty: it may be attached to any browser. Otherwise why a browser with restricted CDP or a
-    // sealed profile refuses it.
-    restricted_blockers: r.restrictedBlockers,
+    // sealed profile refuses it, from today's list (never stored).
+    restricted_blockers: restrictedBlockers({ permissions: r.permissions, hostPermissions: r.hostPermissions }),
     size_bytes: r.sizeBytes, unpacked_bytes: r.unpackedBytes, files: r.files, sha256: r.sha256,
     created_at: r.createdAt.toISOString(),
   };
@@ -405,7 +449,7 @@ const COLS = {
   id: browserExtensions.id, orgId: browserExtensions.orgId, name: browserExtensions.name, version: browserExtensions.version,
   description: browserExtensions.description, chromeId: browserExtensions.chromeId, permissions: browserExtensions.permissions,
   hostPermissions: browserExtensions.hostPermissions, allowedPermissions: browserExtensions.allowedPermissions,
-  restrictedBlockers: browserExtensions.restrictedBlockers, sizeBytes: browserExtensions.sizeBytes,
+  sizeBytes: browserExtensions.sizeBytes,
   unpackedBytes: browserExtensions.unpackedBytes, files: browserExtensions.files, sha256: browserExtensions.sha256,
   createdBy: browserExtensions.createdBy, createdAt: browserExtensions.createdAt,
 };
@@ -416,7 +460,7 @@ export async function createExtension(auth: AuthCtx, upload: Buffer, opts: { nam
   if (unknown.length) {
     throw refuse(400, 'bad_request', `allow_permissions takes only ${Object.keys(DANGEROUS_PERMISSIONS).join(', ')}; got ${unknown.join(', ')}`);
   }
-  const ext = parseExtension(upload);
+  const ext = await parseExtension(upload);
   const refused = dangerousRefused(ext.permissions, allow);
   if (refused.length) {
     throw refuse(400, 'extension_permission_refused',
@@ -428,8 +472,8 @@ export async function createExtension(auth: AuthCtx, upload: Buffer, opts: { nam
   const [row] = await dbGlobal.insert(browserExtensions).values({
     id, orgId: auth.orgId, name: (opts.name?.trim() || ext.name).slice(0, NAME_MAX), version: ext.version, description: ext.description,
     chromeId: chromeIdOf(id, ext.key), permissions: ext.permissions, hostPermissions: ext.hostPermissions,
-    allowedPermissions: allow.filter((p) => ext.permissions.includes(p)), restrictedBlockers: restrictedBlockers(ext),
-    bundle: packFiles(ext.files), sizeBytes: upload.length, unpackedBytes: ext.unpackedBytes, files: ext.files.size,
+    allowedPermissions: allow.filter((p) => ext.permissions.includes(p)),
+    bundle: await packFiles(ext.files), sizeBytes: upload.length, unpackedBytes: ext.unpackedBytes, files: ext.files.size,
     sha256: createHash('sha256').update(upload).digest('hex'), createdBy: auth.userId ?? null,
   }).returning(COLS);
   return extensionView(row!);
@@ -482,12 +526,15 @@ export async function extensionsForCreate(
       .where(and(eq(browserProfiles.id, browser.profileId), eq(browserProfiles.orgId, auth.orgId))).limit(1))[0]?.exportable === false
     : false;
   if (browser.restricted || sealed) {
-    const why = rows.filter((r) => r.restrictedBlockers.length)
-      .map((r) => `${r.id} (${r.name}): ${r.restrictedBlockers.join('; ')}`);
+    // From the stored permissions and today's list, not a verdict kept from the upload.
+    const why = rows.map((r) => [r, restrictedBlockers({ permissions: r.permissions, hostPermissions: r.hostPermissions })] as const)
+      .filter(([, b]) => b.length).map(([r, b]) => `${r.id} (${r.name}): ${b.join('; ')}`);
     if (why.length) {
-      const what = browser.restricted ? 'a browser with restricted CDP' : 'a browser started from a sealed profile';
+      const what = browser.restricted
+        ? 'a browser with restricted CDP promises that its cookies cannot be exported through CDP'
+        : 'a browser started from a sealed profile keeps the profile\'s state inside Platinum';
       throw refuse(400, 'extension_not_allowed',
-        `extensions: ${what} promises that its cookies cannot be exported, and these extensions could export them: ${why.join(' | ')}`);
+        `extensions: ${what}, and these extensions ask for more than it allows (${[...RESTRICTED_PERMISSIONS].join(', ')}): ${why.join(' | ')}`);
     }
   }
   return ids.map((id) => {

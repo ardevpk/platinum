@@ -15,6 +15,15 @@ import type { AuthCtx } from '../auth';
 import { BrowserError } from '../browsers/service';
 import { EXTENSION_MAX_BYTES, createExtension, deleteExtension, getExtension, listExtensions } from '../browsers/extensions';
 import { readBytesCapped, JsonBodyTooLargeError } from '../jsonBodyCap';
+import { discardUnreadBody } from '../drainBody';
+
+// Uploads read and pack on zlib's thread pool (extensions.ts), and are few: one at a time per
+// organization and four per control plane, so one org cannot keep the pool busy for the others.
+export const UPLOADS_PER_ORG = 1;
+export const UPLOADS_PER_NODE = 4;
+const inflight = new Map<string, number>();
+let inflightTotal = 0;
+const BUSY_RETRY_S = 5;
 
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
@@ -48,31 +57,19 @@ async function readUpload(c: any): Promise<{ bytes: Buffer; name?: string; allow
 
 export const browserExtensionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
-    let upload: Awaited<ReturnType<typeof readUpload>>;
-    try { upload = await readUpload(c); }
-    catch (e) {
-      await audit(c, 'browser.extension_create', on(null, false));
-      if (e instanceof JsonBodyTooLargeError) {
-        return c.json({ error: `extension: over ${EXTENSION_MAX_BYTES / 1024 / 1024} MiB`, code: 'payload_too_large', max_bytes: EXTENSION_MAX_BYTES }, 413);
-      }
-      if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
-      throw e;
+    const org = c.get('auth').orgId;
+    if ((inflight.get(org) ?? 0) >= UPLOADS_PER_ORG || inflightTotal >= UPLOADS_PER_NODE) {
+      await discardUnreadBody(c.req.raw);
+      c.header('Retry-After', String(BUSY_RETRY_S));
+      return c.json({ error: 'another extension upload is in progress; try again in a few seconds', code: 'extension_upload_busy' }, 429);
     }
-    if (upload.name !== undefined && (upload.name.length < 1 || upload.name.length > 64)) {
-      await audit(c, 'browser.extension_create', on(null, false));
-      return c.json({ error: 'name: 1 to 64 characters', code: 'bad_request' }, 400);
+    inflight.set(org, (inflight.get(org) ?? 0) + 1); inflightTotal++;
+    try { return await uploadExtension(c); }
+    finally {
+      inflightTotal--;
+      const n = (inflight.get(org) ?? 1) - 1;
+      if (n > 0) inflight.set(org, n); else inflight.delete(org);
     }
-    if (!upload.bytes.length) {
-      await audit(c, 'browser.extension_create', on(null, false));
-      return c.json({ error: 'the body is empty: send the CRX or zip', code: 'bad_request' }, 400);
-    }
-    const res = await answer(c, () => createExtension(c.get('auth'), upload.bytes, { name: upload.name, allowPermissions: upload.allow }), 201);
-    const body = res.status < 400 ? await res.clone().json() : null;
-    await audit(c, 'browser.extension_create', on(body?.id ?? null, res.status < 400, body ? {
-      chrome_id: body.chrome_id, version: body.version, sha256: body.sha256,
-      ...(body.allowed_permissions?.length ? { allowed_permissions: body.allowed_permissions } : {}),
-    } : undefined));
-    return res;
   })
 
   .get('/', async (c) => {
@@ -89,3 +86,32 @@ export const browserExtensionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>
     await audit(c, 'browser.extension_delete', on(id, res.status < 400));
     return res;
   });
+
+/** POST /: read, check, store and audit one upload (the route above holds its slot). */
+async function uploadExtension(c: any) {
+  let upload: Awaited<ReturnType<typeof readUpload>>;
+  try { upload = await readUpload(c); }
+  catch (e) {
+    await audit(c, 'browser.extension_create', on(null, false));
+    if (e instanceof JsonBodyTooLargeError) {
+      return c.json({ error: `extension: over ${EXTENSION_MAX_BYTES / 1024 / 1024} MiB`, code: 'payload_too_large', max_bytes: EXTENSION_MAX_BYTES }, 413);
+    }
+    if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
+    throw e;
+  }
+  if (upload.name !== undefined && (upload.name.length < 1 || upload.name.length > 64)) {
+    await audit(c, 'browser.extension_create', on(null, false));
+    return c.json({ error: 'name: 1 to 64 characters', code: 'bad_request' }, 400);
+  }
+  if (!upload.bytes.length) {
+    await audit(c, 'browser.extension_create', on(null, false));
+    return c.json({ error: 'the body is empty: send the CRX or zip', code: 'bad_request' }, 400);
+  }
+  const res = await answer(c, () => createExtension(c.get('auth'), upload.bytes, { name: upload.name, allowPermissions: upload.allow }), 201);
+  const body = res.status < 400 ? await res.clone().json() : null;
+  await audit(c, 'browser.extension_create', on(body?.id ?? null, res.status < 400, body ? {
+    chrome_id: body.chrome_id, version: body.version, sha256: body.sha256,
+    ...(body.allowed_permissions?.length ? { allowed_permissions: body.allowed_permissions } : {}),
+  } : undefined));
+  return res;
+}

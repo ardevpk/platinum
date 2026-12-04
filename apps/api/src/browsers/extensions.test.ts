@@ -14,36 +14,36 @@ import {
   EXTENSION_MAX_BYTES, EXTENSION_MAX_FILES, EXTENSION_ROOT, chromeIdForKey, chromeIdForPath, chromeIdOf, dangerousRefused,
   packFiles, parseExtension, readZip, restrictedBlockers, unpackFiles, unwrapCrx,
 } from './extensions';
-import { EXTENSION_POLICY_FILE, INSTALL_JS, extensionPolicy, installCmd, loadExtensionFlag } from './extensionsGuest';
+import { EXTENSION_POLICY_FILE, GUEST_DEVTOOLS_PORT, INSTALL_JS, VERIFY_JS, extensionPolicy, installCmd, loadExtensionFlag, verifyCmd } from './extensionsGuest';
 import { BrowserError } from './service';
 import { makeCrx2, makeCrx3, makeZip, probeExtension, rsaPublicKey } from './extensions.fixture';
 
 const dirs: string[] = [];
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
-const refusal = (f: () => unknown): [number, string, string] | null => {
-  try { f(); } catch (e) { if (e instanceof BrowserError) return [e.status, e.code, e.message]; throw e; }
+const refusal = async (f: () => unknown): Promise<[number, string, string] | null> => {
+  try { await f(); } catch (e) { if (e instanceof BrowserError) return [e.status, e.code, e.message]; throw e; }
   return null;
 };
 const zipOf = (over: Record<string, unknown> = {}, matches?: string[]) => makeZip(probeExtension(over, matches));
 
 describe('the archive', () => {
-  test('a zip of a manifest_version 3 extension: its files, name, version and permissions', () => {
-    const e = parseExtension(zipOf({ permissions: ['storage', 'scripting'], host_permissions: ['https://example.com/*'] }));
+  test('a zip of a manifest_version 3 extension: its files, name, version and permissions', async () => {
+    const e = await parseExtension(zipOf({ permissions: ['storage', 'scripting'], host_permissions: ['https://example.com/*'] }));
     expect([...e.files.keys()].sort()).toEqual(['cs.js', 'manifest.json']);
     expect([e.name, e.version, e.description, e.key]).toEqual(['pt-probe', '1.0.0', 'marks the page', null]);
     expect(e.permissions).toEqual(['scripting', 'storage']);
     expect(e.hostPermissions).toEqual(['http://*/*', 'https://example.com/*']);
   });
 
-  test('one top folder holding the manifest is read from inside it; directories and a leading ./ are dropped', () => {
-    const e = parseExtension(makeZip([
+  test('one top folder holding the manifest is read from inside it; directories and a leading ./ are dropped', async () => {
+    const e = await parseExtension(makeZip([
       { name: 'my-ext/', data: '' }, ...probeExtension().map((x) => ({ ...x, name: `my-ext/${x.name}` })), { name: './my-ext/icons/a.png', data: 'x' },
     ]));
     expect([...e.files.keys()].sort()).toEqual(['cs.js', 'icons/a.png', 'manifest.json']);
   });
 
-  test('a name that leaves the folder, a symlink, an encrypted, lying, zip64 or unknown-method entry is refused', () => {
+  test('a name that leaves the folder, a symlink, an encrypted, lying, zip64 or unknown-method entry is refused', async () => {
     const base = probeExtension();
     const cases: Array<[Buffer, string]> = [
       [makeZip([...base, { name: '../evil.js', data: 'x' }]), 'empty, . or .. path segment'],
@@ -60,66 +60,66 @@ describe('the archive', () => {
       [Buffer.from('not a zip at all'), 'no zip directory found'],
     ];
     for (const [zip, says] of cases) {
-      const r = refusal(() => parseExtension(zip));
+      const r = (await refusal(() => parseExtension(zip)));
       expect(r?.[0]).toBe(400);
       expect(r?.[1]).toBe('extension_invalid');
       expect(r?.[2]).toContain(says);
     }
   });
 
-  test('a zip bomb is refused by its stated sizes before it is inflated; a lying entry by its real one', () => {
+  test('a zip bomb is refused by its stated sizes before it is inflated; a lying entry by its real one', async () => {
     const big = Buffer.alloc(41 * 1024 * 1024);
-    expect(refusal(() => readZip(makeZip([{ name: 'big.bin', data: big }])))?.[2]).toContain('over 40 MiB unpacked');
+    expect((await refusal(() => readZip(makeZip([{ name: 'big.bin', data: big }]))))?.[2]).toContain('over 40 MiB unpacked');
     // States 10 bytes, inflates to 41 MiB: cut at 10 and refused.
-    expect(refusal(() => readZip(makeZip([{ name: 'bomb.bin', data: big, usize: 10 }])))?.[2]).toContain('does not inflate to its stated size');
+    expect((await refusal(() => readZip(makeZip([{ name: 'bomb.bin', data: big, usize: 10 }]))))?.[2]).toContain('does not inflate to its stated size');
     const many = Array.from({ length: EXTENSION_MAX_FILES + 1 }, (_, i) => ({ name: `f${i}`, data: '' }));
-    expect(refusal(() => readZip(makeZip(many)))?.[2]).toContain(`more than ${EXTENSION_MAX_FILES} files`);
-    expect(refusal(() => parseExtension(Buffer.alloc(EXTENSION_MAX_BYTES + 1)))).toEqual([413, 'payload_too_large', 'extension: over 10 MiB']);
+    expect((await refusal(() => readZip(makeZip(many))))?.[2]).toContain(`more than ${EXTENSION_MAX_FILES} files`);
+    expect((await refusal(() => parseExtension(Buffer.alloc(EXTENSION_MAX_BYTES + 1))))).toEqual([413, 'payload_too_large', 'extension: over 10 MiB']);
   });
 
-  test('a CRX3 or CRX2: the zip inside, and its key into the manifest so the extension keeps its store ID', () => {
+  test('a CRX3 or CRX2: the zip inside, and its key into the manifest so the extension keeps its store ID', async () => {
     const key = rsaPublicKey();
     for (const crx of [makeCrx3(zipOf(), key), makeCrx2(zipOf(), key)]) {
       const u = unwrapCrx(crx);
       expect(u.key?.equals(key)).toBe(true);
-      const e = parseExtension(crx);
+      const e = await parseExtension(crx);
       expect(e.key).toBe(key.toString('base64'));
       expect(JSON.parse(e.files.get('manifest.json')!.toString()).key).toBe(key.toString('base64'));
       expect(chromeIdOf('bex_01KZ00000000000000000000AA', e.key)).toBe(chromeIdForKey(key));
     }
     // A manifest key wins over the CRX's and is kept as written.
     const own = rsaPublicKey().toString('base64');
-    expect(parseExtension(makeCrx3(zipOf({ key: own }), key)).key).toBe(own);
+    expect((await parseExtension(makeCrx3(zipOf({ key: own }), key))).key).toBe(own);
     // A CRX of another version is not read as a zip.
     const v4 = makeCrx3(zipOf(), key); v4.writeUInt32LE(4, 4);
-    expect(refusal(() => parseExtension(v4))?.[2]).toContain('CRX version 4');
+    expect((await refusal(() => parseExtension(v4)))?.[2]).toContain('CRX version 4');
   });
 
-  test('the stored bundle round-trips the files byte for byte', () => {
+  test('the stored bundle round-trips the files byte for byte', async () => {
     const files = new Map([['manifest.json', Buffer.from('{}')], ['a/b/ü.js', Buffer.from([0, 1, 2, 255])], ['empty', Buffer.alloc(0)]]);
-    const back = unpackFiles(packFiles(files));
+    const back = unpackFiles(await packFiles(files));
     expect([...back.keys()]).toEqual([...files.keys()]);
     for (const [k, v] of files) expect(back.get(k)!.equals(v)).toBe(true);
   });
 });
 
 describe('the manifest', () => {
-  const says = (over: Record<string, unknown>) => refusal(() => parseExtension(zipOf(over)))?.[2] ?? null;
-  test('manifest_version 3 only, a name, a version Chrome takes, and every file it names', () => {
-    expect(says({ manifest_version: 2 })).toContain('manifest_version must be 3');
-    expect(says({ name: '' })).toContain('manifest name');
-    expect(says({ version: '1.2.3.4.5' })).toContain('manifest version');
-    expect(says({ version: '70000' })).toContain('manifest version');
-    expect(says({ background: { service_worker: 'sw.js' } })).toContain('background.service_worker names "sw.js"');
-    expect(says({ background: { scripts: ['bg.js'] } })).toContain('manifest_version 2');
-    expect(says({ content_scripts: [{ matches: ['<all_urls>'], js: ['missing.js'] }] })).toContain('content_scripts[0].js names "missing.js"');
-    expect(says({ permissions: 'cookies' })).toContain('permissions must be a list of strings');
-    expect(refusal(() => parseExtension(makeZip([{ name: 'manifest.json', data: '{nope' }])))?.[2]).toContain('manifest.json is not valid JSON');
-    expect(refusal(() => parseExtension(makeZip([{ name: 'readme.txt', data: 'x' }])))?.[2]).toContain('no manifest.json');
+  const says = async (over: Record<string, unknown>) => (await refusal(() => parseExtension(zipOf(over))))?.[2] ?? null;
+  test('manifest_version 3 only, a name, a version Chrome takes, and every file it names', async () => {
+    expect(await says({ manifest_version: 2 })).toContain('manifest_version must be 3');
+    expect(await says({ name: '' })).toContain('manifest name');
+    expect(await says({ version: '1.2.3.4.5' })).toContain('manifest version');
+    expect(await says({ version: '70000' })).toContain('manifest version');
+    expect(await says({ background: { service_worker: 'sw.js' } })).toContain('background.service_worker names "sw.js"');
+    expect(await says({ background: { scripts: ['bg.js'] } })).toContain('manifest_version 2');
+    expect(await says({ content_scripts: [{ matches: ['<all_urls>'], js: ['missing.js'] }] })).toContain('content_scripts[0].js names "missing.js"');
+    expect(await says({ permissions: 'cookies' })).toContain('permissions must be a list of strings');
+    expect((await refusal(() => parseExtension(makeZip([{ name: 'manifest.json', data: '{nope' }]))))?.[2]).toContain('manifest.json is not valid JSON');
+    expect((await refusal(() => parseExtension(makeZip([{ name: 'readme.txt', data: 'x' }]))))?.[2]).toContain('no manifest.json');
   });
 
-  test('a localized name and description come from the default locale', () => {
-    const e = parseExtension(makeZip([
+  test('a localized name and description come from the default locale', async () => {
+    const e = await parseExtension(makeZip([
       ...probeExtension({ name: '__MSG_appName__', description: '__MSG_appDesc__', default_locale: 'en' }),
       { name: '_locales/en/messages.json', data: JSON.stringify({ appName: { message: 'Probe' }, appdesc: { message: 'It probes' } }) },
     ]));
@@ -128,14 +128,22 @@ describe('the manifest', () => {
 });
 
 describe('permissions', () => {
-  test('dangerous ones are refused unless allowed by name', () => {
+  test('dangerous ones are refused unless allowed by name', async () => {
     expect(dangerousRefused(['debugger', 'storage', 'proxy', 'nativeMessaging', 'privacy'], ['proxy'])).toEqual(['debugger', 'nativeMessaging', 'privacy']);
     expect(dangerousRefused(['storage', 'tabs', 'scripting'], [])).toEqual([]);
   });
 
-  test('what a restricted or sealed browser refuses: cookies, debugger, webRequest, downloads, and file:// reach', () => {
+  test('what a restricted or sealed browser refuses: every permission off its allowlist, and file:// reach', async () => {
     const blockers = (permissions: string[], hostPermissions: string[] = []) => restrictedBlockers({ permissions, hostPermissions });
-    expect(blockers(['storage', 'scripting', 'tabs', 'declarativeNetRequest'], ['*://*/*', 'https://example.com/*'])).toEqual([]);
+    expect(blockers(['storage', 'scripting', 'tabs', 'alarms', 'webNavigation'], ['*://*/*', 'https://example.com/*'])).toEqual([]);
+    // H1: declarativeNetRequest's rules match Set-Cookie values; the added headers leak them.
+    for (const p of ['declarativeNetRequest', 'declarativeNetRequestWithHostAccess', 'declarativeNetRequestFeedback']) {
+      expect(blockers([p])).toHaveLength(1);
+    }
+    expect(blockers(['declarativeNetRequest'])[0]).toContain('match Set-Cookie values');
+    // M3: the dangerous ones, even allowed at upload, and anything Chrome adds later (an allowlist).
+    expect(blockers(['proxy', 'privacy', 'nativeMessaging'])).toHaveLength(3);
+    expect(blockers(['someFuturePermission'])).toEqual(['the someFuturePermission permission is not one a restricted or sealed browser allows']);
     expect(blockers(['cookies'])).toEqual(['the cookies permission reads every cookie, httpOnly ones included']);
     expect(blockers(['webRequest'], ['https://example.com/*'])).toEqual(['the webRequest permission reads Cookie and Set-Cookie headers']);
     expect(blockers(['debugger'])).toHaveLength(1);
@@ -143,13 +151,13 @@ describe('permissions', () => {
     expect(blockers([], ['<all_urls>'])[0]).toContain('"<all_urls>" reaches file:// URLs');
     expect(blockers([], ['file:///*'])[0]).toContain('"file:///*" reaches file:// URLs');
     // Optional permissions and content script matches count: the extension can hold them.
-    const e = parseExtension(zipOf({ optional_permissions: ['cookies'] }, ['<all_urls>']));
+    const e = await parseExtension(zipOf({ optional_permissions: ['cookies'] }, ['<all_urls>']));
     expect(restrictedBlockers(e)).toHaveLength(2);
   });
 });
 
 describe('Chrome\'s ID and the guest step', () => {
-  test('an unpacked extension\'s ID is its folder\'s; each stored extension has its own folder', () => {
+  test('an unpacked extension\'s ID is its folder\'s; each stored extension has its own folder', async () => {
     // Measured: Chrome for Testing 159 loaded an extension from this folder (in a private mount of
     // /var/lib, 2026-12-04) and its content script read this chrome.runtime.id.
     const id = 'bex_01KZ00000000000000000000AA';
@@ -158,7 +166,7 @@ describe('Chrome\'s ID and the guest step', () => {
     expect(chromeIdOf(id, null)).toMatch(/^[a-p]{32}$/);
   });
 
-  test('the policy allows the extensions and every other install stays shut', () => {
+  test('the policy allows the extensions and every other install stays shut', async () => {
     expect(extensionPolicy(['aaaabbbbccccddddeeeeffffgggghhhh'])).toEqual({
       ExtensionInstallBlocklist: [], ExtensionInstallAllowlist: ['aaaabbbbccccddddeeeeffffgggghhhh'], ExtensionInstallSources: [],
       ExtensionAllowedTypes: ['extension'],
@@ -177,9 +185,9 @@ describe('Chrome\'s ID and the guest step', () => {
   test('the install step unpacks root\'s files, writes the policy, and keeps the launch flags it finds', async () => {
     const d = mkdtempSync(join(tmpdir(), 'pt-ext-step-')); dirs.push(d);
     const root = join(d, 'ext'), flags = join(d, 'flags'), policy = join(d, 'policies/managed/pt-x.json');
-    const e = parseExtension(zipOf());
+    const e = await parseExtension(zipOf());
     const id = 'bex_01KZ00000000000000000000AA';
-    writeFileSync(join(d, 'b1'), packFiles(e.files));
+    writeFileSync(join(d, 'b1'), await packFiles(e.files));
     writeFileSync(flags, '--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic --load-extension=/old\n');
     const run = (bundle: string, base = '') => Bun.spawnSync(['node', '-e', INSTALL_JS, root, policy, '{"p":1}', flags, base, `--load-extension=${root}/${id}`, `${id}=${bundle}`]);
     const r = run(join(d, 'b1'));
@@ -193,17 +201,17 @@ describe('Chrome\'s ID and the guest step', () => {
     expect(existsSync(join(d, 'b1'))).toBe(false);
     // No flags file: it starts from the env's switches it is given.
     rmSync(flags);
-    writeFileSync(join(d, 'b2'), packFiles(e.files));
+    writeFileSync(join(d, 'b2'), await packFiles(e.files));
     run(join(d, 'b2'), '--disable-quic');
     expect(readFileSync(flags, 'utf8')).toBe(`--disable-quic --load-extension=${root}/${id}\n`);
     // A bundle with a name that leaves the folder is refused in the guest too (never written).
-    writeFileSync(join(d, 'b3'), packFiles(new Map([['../escape.js', Buffer.from('x')]])));
+    writeFileSync(join(d, 'b3'), await packFiles(new Map([['../escape.js', Buffer.from('x')]])));
     expect(JSON.parse(run(join(d, 'b3')).stdout.toString().trim())).toEqual({ ok: false, error: 'bad file name' });
     expect(readdirSync(d)).not.toContain('escape.js');
     expect(existsSync(join(root, 'escape.js'))).toBe(false);
   });
 
-  test('the step\'s argv carries the policy for the extensions\' IDs and their bundles', () => {
+  test('the step\'s argv carries the policy for the extensions\' IDs and their bundles', async () => {
     const argv = installCmd([{ id: 'bex_A', chrome_id: 'idA' }, { id: 'bex_B', chrome_id: 'idB' }], ['/tmp/a', '/tmp/b'], ['--disable-quic']);
     expect(argv.slice(0, 2)).toEqual(['node', '-e']);
     expect(argv.slice(3)).toEqual([
@@ -212,3 +220,55 @@ describe('Chrome\'s ID and the guest step', () => {
     ]);
   });
 });
+
+describe('review fixes', () => {
+  test('L7: a file named like the top folder is refused, not made an empty name', async () => {
+    const zip = makeZip([{ name: 'ext', data: 'x' }, ...probeExtension().map((x) => ({ ...x, name: `ext/${x.name}` }))]);
+    const r = await refusal(() => parseExtension(zip));
+    expect(r?.[1]).toBe('extension_invalid');
+    // A file beside the folder that holds manifest.json is refused by name.
+    const beside = makeZip([{ name: 'other/x.js', data: 'x' }, ...probeExtension().map((x) => ({ ...x, name: `ext/${x.name}` }))]);
+    expect((await refusal(() => parseExtension(beside)))?.[2]).toContain('no manifest.json');
+  });
+
+  test('L8: a store CRX\'s update_url is taken off the manifest (the policy blocks the Web Store\'s)', async () => {
+    const e = await parseExtension(zipOf({ update_url: 'https://clients2.google.com/service/update2/crx' }));
+    expect(JSON.parse(e.files.get('manifest.json')!.toString()).update_url).toBeUndefined();
+    // Without one, the manifest is kept byte for byte.
+    const plain = await parseExtension(zipOf());
+    expect(plain.files.get('manifest.json')!.toString()).toBe(JSON.stringify(JSON.parse(probeExtension()[0]!.data as string)));
+  });
+
+  test('H2: a restricted browser\'s policy blocks extension pages and keeps every entry of the restricted and headful lists', async () => {
+    const { restrictedPolicy, writeRestrictedPolicyCmd } = await import('./image');
+    // The guest's DevTools port is image.ts's (the restricted policy it writes names it).
+    expect(writeRestrictedPolicyCmd()[5]).toBe(JSON.stringify(restrictedPolicy(GUEST_DEVTOOLS_PORT)));
+    const r = restrictedPolicy(GUEST_DEVTOOLS_PORT);
+    const pol = extensionPolicy(['x'.repeat(32)], { restricted: true }) as any;
+    expect(pol.URLBlocklist).toEqual([...r.URLBlocklist, 'view-source:*', 'javascript://*', 'chrome-extension://*']);
+    expect(pol.URLAllowlist).toEqual(r.URLAllowlist);
+    // Not restricted: no URLBlocklist, so nothing of the others' is replaced.
+    expect('URLBlocklist' in extensionPolicy(['x'.repeat(32)])).toBe(false);
+    expect(installCmd([{ id: 'bex_A', chrome_id: 'idA' }], ['/tmp/a'], [], { restricted: true })[5]).toBe(JSON.stringify(extensionPolicy(['idA'], { restricted: true })));
+  });
+
+  test('L8: the load check asks Chromium in the guest for the extensions it loaded', () => {
+    expect(verifyCmd(['idA', 'idB'])).toEqual(['node', '-e', VERIFY_JS, '9222', '30', 'idA', 'idB']);
+  });
+
+  test('M5: the bundle packs at level 1 on the thread pool; a 34 MiB extension leaves the thread free', async () => {
+    const big = new Map([['manifest.json', Buffer.from('{}')], ...Array.from({ length: 8 }, (_, i) => {
+      const b = Buffer.alloc(2 * 1024 * 1024);
+      for (let j = 0; j < b.length; j++) b[j] = 97 + ((j * 2654435761) >>> 29);
+      return [`f${i}`, b] as [string, Buffer];
+    })]);
+    let last = performance.now(), max = 0;
+    const t = setInterval(() => { const n = performance.now(); max = Math.max(max, n - last); last = n; }, 1);
+    const packed = await packFiles(big);
+    clearInterval(t);
+    expect(unpackFiles(packed).size).toBe(9);
+    // Level 9 on the thread stalled it 30 s for 34 MiB (review of #4055); here it never stops for long.
+    expect(max).toBeLessThan(500);
+  });
+});
+
