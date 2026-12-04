@@ -29,7 +29,7 @@ import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { Checkbox } from '@/components/ui/choice';
-import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, VIEWPORT_LIMITS, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
 import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
@@ -511,6 +511,7 @@ const NB_LABEL = {
   proxyUsername: 'Proxy username', proxyPassword: 'Proxy password', proxyCountry: 'Proxy country',
   fpCountry: 'Identity country', fpTimezone: 'Timezone', fpLocale: 'Locale', fpPlatform: 'Platform',
   region: 'Region', idle: 'Idle timeout', idleCustom: 'Idle timeout in minutes',
+  viewportWidth: 'Viewport width', viewportHeight: 'Viewport height',
 };
 const PLATFORM_LABEL = { linux: 'Linux (default, the browser’s real OS)', windows: 'Windows', mac: 'macOS' };
 
@@ -622,7 +623,14 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         seg('display', 'Display', [['headless', 'Headless'], ['headful', 'Headful']]),
         h(Note, null, form.display === 'headful'
           ? 'A real Chromium window on a virtual 1920x1080 display, with desktop fonts and WebGL. Same size and price as headless.'
-          : 'Chromium with no window. The default.')),
+          : 'Chromium with no window. The default.'),
+        form.display === 'headless' && h('div', { className: 'mt-4' },
+          h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
+            field('Viewport width (optional)', text('viewportWidth', {
+              type: 'number', inputMode: 'numeric', min: VIEWPORT_LIMITS.minWidth, max: VIEWPORT_LIMITS.maxWidth, step: 1, placeholder: '1280' })),
+            field('Viewport height (optional)', text('viewportHeight', {
+              type: 'number', inputMode: 'numeric', min: VIEWPORT_LIMITS.minHeight, max: VIEWPORT_LIMITS.maxHeight, step: 1, placeholder: '720' }))),
+          h(Note, null, `The size pages read as their viewport, in CSS pixels: width ${VIEWPORT_LIMITS.minWidth} to ${VIEWPORT_LIMITS.maxWidth}, height ${VIEWPORT_LIMITS.minHeight} to ${VIEWPORT_LIMITS.maxHeight}. The window is sized around it and nothing is emulated, so every tab opens at it. Without one, the fingerprint’s window.`))),
 
       h(PanelSection, { title: 'Network' },
         seg('network', 'Network', [['direct', 'Direct'], ['managed', 'Residential'], ['custom', 'Your own proxy']]),
@@ -661,6 +669,11 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         form.idle === 'custom' && h('div', { className: 'mt-4' },
           field('Minutes', text('idleCustom', { type: 'number', inputMode: 'numeric', min: 0, max: IDLE_MAX, step: 1, placeholder: '30' }),
             `0 (never) to ${IDLE_MAX}.`))),
+
+      h(PanelSection, { title: 'Recording' },
+        h(Checkbox, { label: 'Record the session', checked: form.record, disabled: busy,
+          onChange: (e) => set({ record: !!e.target.checked }),
+          help: 'An H.264 MP4 of the tab the agent is on, taken outside every page, so no page can tell. A new recording starts each time the browser runs; each is kept 7 days after it ends. List and watch them with the API, the SDKs or pt browser recording.' })),
 
       h(PanelSection, { title: 'Request signing' },
         h(Checkbox, { label: 'Sign requests (Web Bot Auth)', checked: form.webBotAuth, disabled: busy,

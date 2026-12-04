@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
-  DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
+  DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, VIEWPORT_LIMITS, PASSWORD_ENV, countriesByName, countryLabel,
   buildCreateBody, curlFor, fieldCount, residentialNote, startSeconds, type CreateForm,
 } from '../app/dashboard/browser-create';
 
@@ -28,8 +28,10 @@ const FULL: Partial<CreateForm> = {
   name: 'checkout-bot', profileId: 'bpf_01', display: 'headful',
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
-  region: 'eu-west', idle: '15', webBotAuth: true,
+  region: 'eu-west', idle: '15', webBotAuth: true, record: true,
 };
+// The same with a headless display and a viewport, which a headful browser cannot take.
+const FULL_HEADLESS: Partial<CreateForm> = { ...FULL, display: 'headless', viewportWidth: '1280', viewportHeight: '720' };
 
 test('a form left at its defaults asks for nothing: the body is {}', () => {
   assert.deepEqual(body({}), {});
@@ -61,6 +63,11 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ idle: 'custom', idleCustom: '120' }), { idle_timeout_minutes: 120 });
   assert.deepEqual(body({ idle: 'custom', idleCustom: String(IDLE_MAX) }), { idle_timeout_minutes: IDLE_MAX });
   assert.deepEqual(body({ webBotAuth: true }), { web_bot_auth: true });
+  assert.deepEqual(body({ record: true }), { record: true });
+  assert.deepEqual(body({ viewportWidth: ' 1280 ', viewportHeight: '720' }), { viewport: { width: 1280, height: 720 } });
+  const L = VIEWPORT_LIMITS;
+  assert.deepEqual(body({ viewportWidth: String(L.minWidth), viewportHeight: String(L.minHeight) }), { viewport: { width: L.minWidth, height: L.minHeight } });
+  assert.deepEqual(body({ viewportWidth: String(L.maxWidth), viewportHeight: String(L.maxHeight) }), { viewport: { width: L.maxWidth, height: L.maxHeight } });
 });
 
 test('a choice equal to the API default is left out', () => {
@@ -70,12 +77,17 @@ test('a choice equal to the API default is left out', () => {
   assert.deepEqual(body({ idle: 'custom', idleCustom: '0' }), {});
   assert.deepEqual(body({ idle: 'never', idleCustom: 'garbage' }), {});
   assert.deepEqual(body({ webBotAuth: false }), {});
+  assert.deepEqual(body({ record: false }), {});
+  assert.deepEqual(body({ viewportWidth: ' ', viewportHeight: '' }), {});
 });
 
 test('fields of a mode the user did not pick are ignored', () => {
   const leftovers = { proxyServer: 'nonsense', proxyPassword: 'x', managedCountry: 'USA', fpCountry: 'XX', fpTimezone: 'Mars/Base' };
   assert.deepEqual(body({ ...leftovers, network: 'direct', identity: 'auto' }), {});
   assert.deepEqual(body({ ...leftovers, network: 'direct', identity: 'off' }), { fingerprint: false });
+  // A viewport typed before switching to headful is not sent: the API refuses one with headful.
+  assert.deepEqual(body({ viewportWidth: '1280', viewportHeight: '720', display: 'headful' }), { headful: true });
+  assert.deepEqual(body({ viewportWidth: 'x', display: 'headful' }), { headful: true });
 });
 
 test('managed proxy with the automatic fingerprint: the fingerprint is left to follow the proxy', () => {
@@ -101,9 +113,11 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
     name: 'checkout-bot', profile_id: 'bpf_01', headful: true,
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
-    region: 'eu-west', idle_timeout_minutes: 15, web_bot_auth: true,
+    region: 'eu-west', idle_timeout_minutes: 15, web_bot_auth: true, record: true,
   });
-  assert.equal(fieldCount(all), 8);
+  assert.equal(fieldCount(all), 9);
+  const { headful: _, ...headless } = all;
+  assert.deepEqual(body(FULL_HEADLESS), { ...headless, viewport: { width: 1280, height: 720 } });
 });
 
 test('the checks refuse what the API would, and name the field', () => {
@@ -132,6 +146,15 @@ test('the checks refuse what the API would, and name the field', () => {
   refused({ identity: 'custom', fpLocale: 'english' }, 'fpLocale', /BCP 47/);
   refused({ identity: 'custom', fpPlatform: 'beos' as never }, 'fpPlatform', /linux, windows, mac/);
   refused({ region: 'r'.repeat(65) }, 'region', /region/);
+  // The API's VIEWPORT_LIMITS, whole pixels, and both sides.
+  refused({ viewportWidth: '390', viewportHeight: '844' }, 'viewportWidth', /Viewport width: whole pixels from 500 to 1920/);
+  refused({ viewportWidth: '1921', viewportHeight: '720' }, 'viewportWidth', /from 500 to 1920/);
+  refused({ viewportWidth: '1280.5', viewportHeight: '720' }, 'viewportWidth', /whole pixels/);
+  refused({ viewportWidth: '-1280', viewportHeight: '720' }, 'viewportWidth', /whole pixels/);
+  refused({ viewportWidth: '1280', viewportHeight: '4000' }, 'viewportHeight', /Viewport height: whole pixels from 300 to 1080/);
+  refused({ viewportWidth: '1280', viewportHeight: '299' }, 'viewportHeight', /from 300 to 1080/);
+  refused({ viewportWidth: '1280' }, 'viewportHeight', /Viewport height/);
+  refused({ viewportHeight: '720' }, 'viewportWidth', /Viewport width/);
   for (const bad of ['', ' ', '-1', '1.5', 'abc', String(IDLE_MAX + 1)]) {
     refused({ idle: 'custom', idleCustom: bad }, 'idleCustom', /whole minutes from 0 to 43200/);
   }
@@ -190,7 +213,8 @@ test('the panel follows the API contract on main', () => {
     extKeys = [...inner.matchAll(/(\w+)\s*:/g)].map((m) => m[1]);
   }
   const createKeys = [...new Set([...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).concat(extKeys))].sort();
-  const panelKeys = Object.keys(body(FULL)).sort();
+  // Headful and a viewport exclude each other, so the panel's fields are those of both full forms.
+  const panelKeys = [...new Set([...Object.keys(body(FULL)), ...Object.keys(body(FULL_HEADLESS))])].sort();
   assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
   assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k)), [],
     'every CreateBody field is settable from the panel or named in NOT_IN_PANEL_YET');
@@ -198,6 +222,12 @@ test('the panel follows the API contract on main', () => {
   const fpBody = api.slice(api.indexOf('const FingerprintBody'), api.indexOf('}).strict()]);'));
   const fpKeys = [...fpBody.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
   assert.deepEqual(Object.keys(body(FULL).fingerprint as object).sort(), fpKeys);
+  // record is a boolean; the viewport is whole width and height, within fingerprint.ts VIEWPORT_LIMITS.
+  assert.match(create, /^\s{2}record: z\.boolean\(\)\.optional\(\),$/m);
+  assert.match(create, /^\s{2}viewport: z\.object\(\{ width: z\.number\(\)\.int\(\), height: z\.number\(\)\.int\(\) \}\)\.strict\(\)\.optional\(\),$/m);
+  assert.deepEqual(Object.keys(body(FULL_HEADLESS).viewport as object).sort(), ['height', 'width']);
+  const limits = /export const VIEWPORT_LIMITS = (\{[^}]*\}) as const;/.exec(fp)![1];
+  assert.deepEqual({ ...VIEWPORT_LIMITS }, JSON.parse(limits.replace(/(\w+):/g, '"$1":')));
 
   const proxy = read('../../api/src/browsers/proxy.ts');
   // A proxy country is checked against isoCountry.ts and nothing else, so the exit country list is that list.

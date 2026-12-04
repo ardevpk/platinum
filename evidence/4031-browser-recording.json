@@ -165,12 +165,12 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/checks_browsers_recording.py::browsers.recording_viewport",
+      "id": "verify/giga/checks_browsers_recording.py::browsers.recording_contract",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check browsers.recording_viewport on this PR head's bench lane (Benchmaxxer / dynamic); not run there yet",
-      "result": "not_run",
+      "command": "cd verify/giga && GIGA_TARGETS=$scratch/giga-targets.json python3 -I giga.py run --target local4031 --check browsers.recording_contract, against bun src/server.ts at 2006c75d0ad1 on Postgres (flags.browsers_enabled on): PASS, run 20261204T223241-543960",
+      "result": "pass",
       "fails_without_change": true,
-      "without_change": "On gh/main POST /v1/browsers refuses record and viewport as unknown keys (400), so the check fails at its create."
+      "without_change": "The same run against the API at gh/main bc1a0cccad24 (run 20261204T223419-4d499d): FAIL, GET /v1/browsers/{id}/recordings?before=soon answered 404 (no such route) where the check wants 400."
     }
   ],
   "eval": [
@@ -184,8 +184,8 @@
   ],
   "not_measured": [
     {
-      "what": "the dynamic check browsers.recording_viewport and the light browsers.recording_contract on the lane",
-      "why": "They run on this head's bench lane pass (Benchmaxxer / dynamic), which has not picked it up yet; this file's giga row says not_run until it has."
+      "what": "the heavy dynamic check browsers.recording_viewport (a real recorded browser) on the lane",
+      "why": "It needs a deployed build with hosts: it runs on this head's bench lane (Benchmaxxer / dynamic) and has not passed there yet. The light browsers.recording_contract passed against this head's API (tests)."
     },
     {
       "what": "create to collect to serve through a region's bucket on a deployed build",
