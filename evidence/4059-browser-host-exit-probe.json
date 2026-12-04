@@ -1,0 +1,122 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-host-exit-probe",
+  "pr": 4059,
+  "commit": "56b8cf5bcfcd1a32a7f12b31905db7e5821ef647",
+  "claim": "A managed-proxy browser's exit lookup is made by its host through the guest's own residential grant during the restore, not by a guest probe that added 1,251 ms to the Dev create p50.",
+  "rollback": "Revert this PR on main. A control plane without it never asks the host and makes the guest lookup; a host agent without it answers GET /v1/exit-probe with 404, and the control plane makes the guest lookup. Either half alone rolls back the behaviour.",
+  "metrics": [
+    {
+      "name": "managed-proxy (US) browser create answer, Dev, giga browsers.managed_exit",
+      "unit": "ms",
+      "before": 2707,
+      "n": 12,
+      "where": "dev",
+      "source": "GIGA_TARGETS=targets.json(dev: https://api-dev.platinum.dev, the Dev agent key) python3 verify/giga/giga.py run --target dev --check browsers.managed_exit, 13 runs from a box in France, 2026-12-04 19:24-19:27 UTC; p50 of the 12 passes (1 skip: ipinfo.io answered the exit 429), Dev at gh/main 0f287ea1cfff"
+    },
+    {
+      "name": "managed-proxy (US) browser create to first CDP answer, Dev, giga browsers.managed_exit",
+      "unit": "ms",
+      "before": 3069,
+      "n": 12,
+      "where": "dev",
+      "source": "GIGA_TARGETS=targets.json(dev: https://api-dev.platinum.dev, the Dev agent key) python3 verify/giga/giga.py run --target dev --check browsers.managed_exit, 13 runs from a box in France, 2026-12-04 19:24-19:27 UTC; p50 of the 12 passes (1 skip: ipinfo.io answered the exit 429), Dev at gh/main 0f287ea1cfff"
+    },
+    {
+      "name": "exit check's share of the managed create answer: managed p50 2,622 ms less bare p50 1,371 ms",
+      "unit": "ms",
+      "before": 1251,
+      "n": 8,
+      "where": "dev",
+      "source": "interleaved POST /v1/browsers on https://api-dev.platinum.dev, bare then {proxy: {type: managed, country: US}}, 8 rounds, create answer and create to Browser.getVersion answer on cdp_url (verify/giga checks_browsers._cdp_version), 2026-12-04 19:33 UTC, Dev at gh/main 0f287ea1cfff"
+    },
+    {
+      "name": "exit check's share of create to first CDP: managed p50 3,146 ms less bare p50 3,051 ms (Chromium's start bounds it)",
+      "unit": "ms",
+      "before": 95,
+      "n": 8,
+      "where": "dev",
+      "source": "interleaved POST /v1/browsers on https://api-dev.platinum.dev, bare then {proxy: {type: managed, country: US}}, 8 rounds, create answer and create to Browser.getVersion answer on cdp_url (verify/giga checks_browsers._cdp_version), 2026-12-04 19:33 UTC, Dev at gh/main 0f287ea1cfff"
+    },
+    {
+      "name": "managed browsers whose page-seen address equals the exit_ip their create reported",
+      "unit": "count",
+      "before": 12,
+      "n": 12,
+      "where": "dev",
+      "source": "GIGA_TARGETS=targets.json(dev: https://api-dev.platinum.dev, the Dev agent key) python3 verify/giga/giga.py run --target dev --check browsers.managed_exit, 13 runs from a box in France, 2026-12-04 19:24-19:27 UTC; p50 of the 12 passes (1 skip: ipinfo.io answered the exit 429), Dev at gh/main 0f287ea1cfff; metric managed_exit_matches"
+    },
+    {
+      "name": "guest exit-lookup probes in a restored managed create whose host answered",
+      "unit": "count",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/(own db) bun test src/api/browsers.int.test.ts, test 'a restored browser with a managed proxy takes its exit from its host's lookup': guest calls with op proxy-probe; before with applyProxy ignoring fromHost (1 probe, the test fails), after at this commit (0)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/exitprobe_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && mise exec go@1.26.10 -- go test -race ./cmd/host-agent/ -run 'TestExitProbe|TestUpstream|TestPolicyReapply|TestResidential' -count=1 (19 PASS)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With proxyRegister dropping the grant as before (no grant carry): TestExitProbeGrantIsTheOneTheGuestDialsThrough fails, 'grant fetches = 2 after the restore's registration, want 1'. With forgetUpstreamURL not marking the lookup: TestExitProbeAnswerIsUnusableWhenTheGrantIsDroppedDuringIt gets an ok answer."
+    },
+    {
+      "id": "apps/api/src/browsers/proxy.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/proxy.test.ts (21 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With applyProxy ignoring fromHost: 20 pass, 1 fail; 'a managed check takes the host's lookup' asked the guest and failed 502 proxy_exit_unreachable."
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/(own db) mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (31 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With applyProxy ignoring fromHost: 30 pass, 1 fail; the restored managed create reported the guest's exit 198.51.100.21, not the host's 203.0.113.9."
+    },
+    {
+      "id": "apps/api/src/browsers/exitLookup.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitLookup.test.ts (2 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browser_proxy.py::browsers.managed_exit",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check browsers.managed_exit (12 pass, 1 skip on Dev at 0f287ea1cfff)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0f287ea1cfff",
+      "result": "pass",
+      "detail": "Before side on Dev: browsers.managed_exit 12 pass, 1 skip (ipinfo.io 429 to the exit); create p50 2,707 ms, create to first CDP p50 3,069 ms; the page-seen address equals the reported exit_ip in 12 of 12.",
+      "source": "GIGA_TARGETS=targets.json(dev: https://api-dev.platinum.dev, the Dev agent key) python3 verify/giga/giga.py run --target dev --check browsers.managed_exit, 13 runs from a box in France, 2026-12-04 19:24-19:27 UTC; p50 of the 12 passes (1 skip: ipinfo.io answered the exit 429), Dev at gh/main 0f287ea1cfff"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "managed create answer and create to first CDP on Dev with this commit deployed",
+      "why": "Needs the merge and a Dev host roll (an older host agent answers 404 and the guest looks up). Then browsers.managed_exit x12 and the bare/managed pairs n=8; expected create 1.4-1.6 s, first CDP near bare's 3,051 ms."
+    },
+    {
+      "what": "pre-prod gate on the PR head",
+      "why": "The lane is run by the coordinator; this agent has read-only access to the bench."
+    },
+    {
+      "what": "dynamic test browsers.managed_exit on the lane",
+      "why": "It needs a residential provider and an org allowed to use it; a target without one answers 400/402 and the check skips."
+    }
+  ]
+}
