@@ -204,7 +204,7 @@ import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
 import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
-import { runnerIoClass } from '../runners/ioClass';
+import { runnerIoClass, runnerSpawnOf } from '../runners/ioClass';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
   transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
@@ -6053,8 +6053,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         } : {}),
       };
       if (body.max_cost_usd != null) noteOrgCap(auth.orgId);
-      // Read only when the metadata names a runner (runners/ioClass.ts).
-      const ioClass = await runnerIoClass(tx, auth.orgId, body.metadata);
+      // Read only for the runner controller's own create (runners/ioClass.ts).
+      const ioClass = await runnerIoClass(tx, auth.orgId, body.metadata, runnerSpawnOf(c));
       const sandboxInsertBase = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,

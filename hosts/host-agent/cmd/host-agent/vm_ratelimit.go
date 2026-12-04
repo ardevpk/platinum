@@ -239,9 +239,11 @@ func applyVMRateLimitsToSnapConfig(c map[string]any, l vmRateLimits) bool {
 // took 10.0 s at the fleet profile's 200 MB/s and 10,000 IOPS, 1.7 s at 4x
 // those and 1.2 s with no limit; 4k random writes at queue depth 32 went from
 // 9,975 to 38,446 IOPS. CPU-bound work (a 400-file bun test run) did not
-// move. With no limit at all one guest could stall the host's disk for the
-// others (a 4k random-write run right after a 2 GB sequential one fell to
-// 2,687 IOPS), so the default is a multiple, not off.
+// move. With no limit at all the guest's own 4k random-write run right after
+// a 2 GB sequential one fell to 1,543 and 2,687 IOPS in two of the three
+// rounds (248,627 in the other): the host's disk stalled behind the backlog.
+// Measured with that one guest alone on the host; what it costs other guests
+// was not measured. So the default is a multiple, not off.
 //
 //	PT_VM_RUNNER_DISK_MULT  multiplies PT_VM_DISK_MBPS and PT_VM_DISK_IOPS for
 //	                        runner VMs. Unset: 4. 1: the same caps as every

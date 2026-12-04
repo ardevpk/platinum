@@ -77,7 +77,7 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { orgMaxRunners, orgSpecLimits, runnersOn } from '../config';
-import { internalRequest } from '../compat/core/dispatch';
+import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms, runnerWebhookDeliveries } from './schema';
@@ -191,8 +191,8 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   return Promise.race([p, timeout]).finally(() => clearTimeout(t));
 }
 
-const sbx = (orgId: string, method: string, path: string, body?: unknown, ms = CALL_TIMEOUT_MS) =>
-  withTimeout(internalRequest<any>(orgAuth(orgId), method, path, body), ms, `sandbox ${method} ${path.split('/').slice(0, 3).join('/')}`);
+const sbx = (orgId: string, method: string, path: string, body?: unknown, ms = CALL_TIMEOUT_MS, service?: ServiceMetadata) =>
+  withTimeout(internalRequest<any>(orgAuth(orgId), method, path, body, undefined, service), ms, `sandbox ${method} ${path.split('/').slice(0, 3).join('/')}`);
 
 const answerOf = (r: { status: number; body: any }) => `${r.status}${r.body?.code ? ` ${r.body.code}` : ''}: ${r.body?.error ?? 'no detail'}`;
 
@@ -362,7 +362,9 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     // The repository's sticky disk, as this VM's own fork (null: none, or none now).
     lease = await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes);
     const create = (vols: Lease['volumes'] | null) =>
-      sbx(vm.orgId, 'POST', '/', sandboxSpec(tpl.templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols, tpl.extraDiskGb), CREATE_TIMEOUT_MS);
+      sbx(vm.orgId, 'POST', '/', sandboxSpec(tpl.templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols, tpl.extraDiskGb), CREATE_TIMEOUT_MS,
+        // The create is this runner's (runners/ioClass.ts): its disks get the runner allowance.
+        { runner_name: vm.runnerName });
     let res = await create(lease?.volumes ?? null);
     if (lease && refusedTheDisk(res)) {
       // The job gets a runner whatever happens to its disk: once more, without it.

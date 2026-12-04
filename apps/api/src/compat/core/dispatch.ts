@@ -34,7 +34,10 @@ type Vars = { auth: AuthCtx };
  * these back (serviceMetadataOf). Only this dispatcher can put them in a
  * request's env: an HTTP request's env is the Bun server.
  */
-export type ServiceMetadata = { browser_id: string; browser_profile_id?: string };
+export type ServiceMetadata = { browser_id: string; browser_profile_id?: string }
+  // The runner controller's create of a runner VM (runners/ioClass.ts runnerSpawnOf):
+  // the runner's name, which the create checks against its metadata and runner_vms.
+  | { runner_name: string };
 type Env = { Bindings: { __auth: AuthCtx; __serviceMetadata?: ServiceMetadata }; Variables: Vars };
 
 const dispatcher = new Hono<Env>();
