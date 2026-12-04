@@ -378,7 +378,7 @@ async function releaseExitHold(sandboxId: string): Promise<void> {
 async function finishAfterAnswer(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
   follow: ((geo: Geo) => Fingerprint | null) | undefined, t0: number,
-): Promise<void> {
+): Promise<Error | null> {
   try {
     const applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch: false });
     await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
@@ -387,12 +387,14 @@ async function finishAfterAnswer(
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
     console.log(`[browsers] ${id}: exit checked and CDP released ${Date.now() - t0} ms after the create started`);
+    return null;
   } catch (e) {
     const why = (e as Error).message;
     const code = e instanceof BrowserError ? e.code : 'browser_init_failed';
     await execInvm(sandboxId, exitRefuseCmd(code), 10_000).catch(() => {});
     console.warn(`[browsers] ${id}: answered at restore, then failed: ${code}: ${why}`);
     await failAndClean(auth, id, why).catch((err) => console.warn('[browsers] cleanup', id, (err as Error).message));
+    return e as Error;
   }
 }
 
@@ -737,14 +739,21 @@ async function initialize(
     await failAndClean(auth, id, why);
     throw initFailed(why);
   }
+  // Started before anything below can fail: whatever happens to this answer, the browser's exit
+  // check finishes, and either releases its clients or refuses them and cleans up.
+  const finishing = answerEarly && proxy ? finishAfterAnswer(auth, id, sandboxId!, proxy, fpOn, followFn, t0) : null;
   if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
-  // Answered before the exit check, the browser reads `starting` until the hold is released.
+  // A check that already failed is the create's own error, with its code, as with the flag off.
+  if (finishing && v.status === 'failed') {
+    const err = await finishing;
+    if (err instanceof BrowserError) throw err;
+  }
+  // Answered before the exit check, the browser reads `starting` until the hold is released (or
+  // `running`, when the check was already done).
   if (v.status !== 'running' && !(answerEarly && v.status === 'starting')) throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
-  if (answerEarly && proxy) void finishAfterAnswer(auth, id, sandboxId!, proxy, fpOn, followFn, t0);
-  return out;
+  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
 }
 
 // console_events in the guest as a file too (image.ts CONSOLE_EVENTS_FILE), written before the

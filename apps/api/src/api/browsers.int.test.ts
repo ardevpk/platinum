@@ -373,10 +373,12 @@ dbTest('browsers.answer_at_restore: a restored managed create answers before its
 
     // A dead exit: the create has answered, so the held clients are refused with the check's code,
     // and the browser fails and loses its sandbox, as a failed create does.
-    probeGate = null; guestCalls.length = 0;
+    guestCalls.length = 0;
     proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    probeGate = new Promise((r) => { open = r; });
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'early-dead', proxy: { type: 'managed', country: 'de' } });
     expect([dead.status, dead.body.status]).toEqual([201, 'starting']);
+    open(); probeGate = null;
     const deadSid = dead.body.sandbox_id;
     expect(await eventually(() => holdRefused(deadSid) === 'proxy_exit_unreachable')).toBe(true);
     expect(holdReleased(deadSid)).toBe(false);
@@ -385,6 +387,18 @@ dbTest('browsers.answer_at_restore: a restored managed create answers before its
     expect(failed.body.status).toBe('failed');
     expect(failed.body.last_error).toContain('residential exit carries no connection');
     await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead'`;
+
+    // A check that fails before the answer is built: the create's own error, with the check's code.
+    guestCalls.length = 0;
+    const deadFast = await call(orgA, 'POST', '/v1/browsers', { name: 'early-dead-fast', proxy: { type: 'managed', country: 'de' } });
+    if (deadFast.status === 201) {
+      // The answer won the race: the check fails after it, as above.
+      expect(await eventually(() => holdRefused(deadFast.body.sandbox_id) === 'proxy_exit_unreachable')).toBe(true);
+    } else {
+      expect([deadFast.status, deadFast.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    }
+    await eventually(async () => (await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead-fast' AND failed_at IS NOT NULL`)[0].n === 1);
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead-fast'`;
 
     // A proxy that does not listen in time: the hold asked for is let go and the create checks its
     // exit before it answers, as with the flag off.
@@ -410,6 +424,8 @@ dbTest('browsers.answer_at_restore: a restored managed create answers before its
     proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
     exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
     await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
+    // Never another test's "failed browser", whatever this one stopped at.
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name LIKE 'early%'`;
   }
 }, 30_000);
 
