@@ -26,8 +26,8 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
-import { K, cfgString, orgMaxRunners, orgVolumesEnabled, runnersOn, volumesAvailable, VOLUMES_UNAVAILABLE_MESSAGE } from '../config';
-import { normalizePool } from '../hostPools';
+import { orgMaxRunners, orgVolumesEnabled, runnersOn, volumesAvailable, VOLUMES_UNAVAILABLE_MESSAGE } from '../config';
+import { apiRunnerAdmission, apiRunnerPool } from './apiRunners';
 import { readTextCapped } from '../jsonBodyCap';
 import { scopedSandboxIds } from '../sandboxScope';
 import { servedHere } from '../crossRegionProxy';
@@ -199,8 +199,12 @@ export async function planRunner(auth: AuthCtx, json: Record<string, unknown>, d
   }
 
   const vcpu = vcpuOf(r.size);
+  // The self-serve runner caps (apiRunners.ts): live API runners and vCPUs per VM, raised per org or tier.
+  const capped = await apiRunnerAdmission(auth.orgId, vcpu, auth.role === 'admin');
+  if (capped) return refuse(capped.status, capped.code, capped.error, { cap: capped.cap });
   const size = sizeFor(vcpu);
-  const pool = normalizePool(cfgString(K.RUNNERS_HOST_POOL));
+  // runners.host_pool for a paying org, the general fleet for a restricted one (apiRunners.ts apiRunnerPool).
+  const pool = apiRunnerPool(auth.orgId)?.pool ?? null;
   let copies: CacheCopy[] = [];
   try {
     copies = await deps.lease(auth.orgId, r.caches.map((c) => ({ tag: c.tag, path: c.path, size_gb: c.size_gb })), copyGroupName());
