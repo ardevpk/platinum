@@ -64,7 +64,9 @@ async function cdp(url: string): Promise<{ send: Send; events: any[]; close: () 
 
 /** A headless Chromium with the browser's own switches, and a CDP connection to it. */
 async function headless() {
-  const port = 46000 + Math.floor(Math.random() * 3000);
+  // Below Linux's ephemeral range (32768-60999), as the other browser tests (#3934): an outgoing connection from a
+  // test running beside this one takes its local port from that range, and held a port picked there (EADDRINUSE).
+  const port = 31200 + Math.floor(Math.random() * 700);
   const profile = mkdtempSync(join(tmpdir(), 'pt-solver-input-')); dirs.push(profile);
   const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
   const env = { ...process.env, ...fingerprintEnv(fingerprintFor('solver-input-e2e', { country: 'US' }, version)) } as Record<string, string>;
@@ -135,7 +137,7 @@ test.skipIf(!x11)('an X11 mouse button presses with pressure 0.5, as the solver\
   const disp = `:${90 + Math.floor(Math.random() * 9)}`;
   const x = Bun.spawn(['Xvfb', disp, '-screen', '0', '1280x800x24', '-nolisten', 'tcp'], { stdout: 'ignore', stderr: 'ignore' }); procs.push(x);
   await Bun.sleep(800);
-  const port = 49000 + Math.floor(Math.random() * 1000);
+  const port = 32000 + Math.floor(Math.random() * 700);
   const profile = mkdtempSync(join(tmpdir(), 'pt-solver-x11-')); dirs.push(profile);
   const ch = Bun.spawn([chrome!, '--no-first-run', '--no-default-browser-check', '--no-sandbox', '--ozone-platform=x11', '--kiosk', `--user-data-dir=${profile}`,
     `--remote-debugging-port=${port}`, 'about:blank'], { env: { ...process.env, DISPLAY: disp }, stdout: 'ignore', stderr: 'ignore' });
@@ -215,6 +217,23 @@ test.skipIf(!chrome)('the solver\'s watch, in a real page: trusted keys in a sam
     // Unwatched: a key reaches no listener.
     await c.send('Input.insertText', { text: 'b' }, s);
     expect(await iso('typeof window.__ptKey')).toBe('undefined');
+
+    // The focus in a same-site frame that loaded again during the watch, or in a new one: keys there could not be seen,
+    // so it reads as keys and the try is called off; a fresh watch covers it. A new frame without the focus does not.
+    await iso(WATCH_KEYS);
+    await main(`(() => { const f = document.createElement('iframe'); f.id = 'late'; f.src = '/same'; document.body.append(f); })()`);
+    for (let i = 0; i < 50 && !(await main(`!!(document.getElementById('late').contentDocument && document.getElementById('late').contentDocument.getElementById('c'))`)); i++) await Bun.sleep(50);
+    expect(await iso(KEYED)).toBe(false);
+    await main(`document.getElementById('late').contentDocument.getElementById('c').focus()`);
+    expect(await iso(KEYED)).toBe(true);
+    await iso(UNWATCH_KEYS);
+    await iso(WATCH_KEYS);
+    expect(await iso(KEYED)).toBe(false);
+    await main(`document.getElementById('same').src = '/same?again'`);
+    for (let i = 0; i < 50 && (await main(`String(document.getElementById('same').contentDocument.location.search)`)) !== '?again'; i++) await Bun.sleep(50);
+    await main(`document.getElementById('same').contentDocument.getElementById('c').focus()`);
+    expect(await iso(KEYED)).toBe(true);
+    await iso(UNWATCH_KEYS);
 
     // The focus: in the page's field, in the same-site frame, then in another site's frame.
     expect(await iso(FOCUS_ELSEWHERE)).toBe(false);

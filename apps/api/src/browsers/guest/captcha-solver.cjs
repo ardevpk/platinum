@@ -141,15 +141,19 @@ function exclusive(b, fn) {
 
 // Run in the isolated world, around one try: start watching for keys and presses, in the main frame
 // and every same-site frame under it (another site's frame refuses the listener and is skipped);
-// was there any; stop. FOCUS_ELSEWHERE: the focus is in another site's frame (not the widget's),
+// was there any, or is the focus in a same-site document the watch never saw (a frame that loaded
+// or appeared since: keys go to the focused document, and there they went unseen); stop. FOCUS_ELSEWHERE: the focus is in another site's frame (not the widget's),
 // whose keys cannot be watched. REFOCUS puts the focus back where it was.
 const WATCHED = JSON.stringify(['keydown', 'beforeinput', 'input', 'pointerdown', 'mousedown']);
-const WATCH_KEYS = `(() => { window.__ptKey = false; window.__ptOn = (e) => { if (e.isTrusted) window.__ptKey = true; }; window.__ptWins = [];
-  const add = (w) => { try { for (const t of ${WATCHED}) w.addEventListener(t, window.__ptOn, true); window.__ptWins.push(w); for (let i = 0; i < w.frames.length; i++) add(w.frames[i]); } catch {} };
+const WATCH_KEYS = `(() => { window.__ptKey = false; window.__ptOn = (e) => { if (e.isTrusted) window.__ptKey = true; }; window.__ptWins = []; window.__ptDocs = [];
+  const add = (w) => { try { for (const t of ${WATCHED}) w.addEventListener(t, window.__ptOn, true); window.__ptWins.push(w); window.__ptDocs.push(w.document); for (let i = 0; i < w.frames.length; i++) add(w.frames[i]); } catch {} };
   add(window); })()`;
-const KEYED = 'window.__ptKey === true';
+const KEYED = `(() => { if (window.__ptKey === true) return true; const docs = window.__ptDocs || []; let d = document;
+  for (let i = 0; i < 16; i++) { if (!docs.includes(d)) return true; const a = d.activeElement;
+    if (!a || (a.tagName !== 'IFRAME' && a.tagName !== 'FRAME')) return false; let n = null; try { n = a.contentDocument; } catch {} if (!n) return false; d = n; }
+  return false; })()`;
 const UNWATCH_KEYS = `(() => { for (const w of window.__ptWins || []) { try { for (const t of ${WATCHED}) w.removeEventListener(t, window.__ptOn, true); } catch {} }
-  delete window.__ptOn; delete window.__ptKey; delete window.__ptWins; })()`;
+  delete window.__ptOn; delete window.__ptKey; delete window.__ptWins; delete window.__ptDocs; })()`;
 const FOCUS_ELSEWHERE = `(() => { let d = document;
   for (let i = 0; i < 16; i++) { const a = d.activeElement; if (!a || (a.tagName !== 'IFRAME' && a.tagName !== 'FRAME')) return false;
     let n = null; try { n = a.contentDocument; } catch {} if (!n) return !String(a.src || '').startsWith('https://challenges.cloudflare.com/'); d = n; }

@@ -100,7 +100,9 @@ async function cdp(url: string) {
 async function tokenAfter(withSolver: boolean, ms: number, path = '/', during?: (send: (m: string, p?: object, s?: string) => Promise<any>, s: string) => Promise<void>,
   /** A page opened first in a tab of its own (`newWindow`: in a window of its own, so it stays visible). */ first?: { path: string; newWindow?: boolean },
   /** What a handoff's hold file says (captcha-solver.cjs HOLD_FILE), when there is one. */ hold?: string): Promise<number> {
-  const port = 43000 + Math.floor(Math.random() * 2000);
+  // Below Linux's ephemeral range (32768-60999), as the other browser tests (#3934): an outgoing connection from a
+  // test running beside this one takes its local port from that range, and held a port picked there (EADDRINUSE).
+  const port = 29000 + Math.floor(Math.random() * 1500);
   const profile = mkdtempSync(join(tmpdir(), 'pt-solver-test-')); dirs.push(profile);
   if (hold !== undefined) writeFileSync(join(profile, 'captcha-hold'), hold);
   const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];

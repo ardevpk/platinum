@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_LOADED, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, captchaSolverInstallCmd, guestFiles } from '../image';
 
-const { watch, path, readWidget, browserState, FOCUS_ELSEWHERE, WATCH_KEYS, PRESS_FORCE } = require('./captcha-solver.cjs');
+const { watch, path, readWidget, browserState, FOCUS_ELSEWHERE, WATCH_KEYS, KEYED, PRESS_FORCE } = require('./captcha-solver.cjs');
 
 const CHALLENGE = 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/light/fbE/new/normal/auto/';
 const FRAME_BOX = { x: 40, y: 250, w: 300, h: 65 };
@@ -63,7 +63,7 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
       case 'Page.createIsolatedWorld': return { executionContextId: 9 };
       case 'Runtime.evaluate':
         if (params.expression === 'document.activeElement') return { result: { type: 'object', subtype: 'node', objectId: 'focused-input' } };
-        if (params.expression === 'window.__ptKey === true') return { result: { type: 'boolean', value: (o.typing ?? (() => false))(t) } };
+        if (params.expression === KEYED) return { result: { type: 'boolean', value: (o.typing ?? (() => false))(t) } };
         if (params.expression === 'document.visibilityState') return { result: { type: 'string', value: o.hidden ? 'hidden' : 'visible' } };
         if (params.expression === FOCUS_ELSEWHERE) return { result: { type: 'boolean', value: (o.focusElsewhere ?? (() => false))(t) } };
         return { result: { type: 'undefined' } };
@@ -433,7 +433,7 @@ test('the CDP proxy loads the solver once the create writes it, and logs the lin
     for (const [src, want, never] of [[readFileSync(join(import.meta.dir, 'captcha-solver.cjs'), 'utf8'), CAPTCHA_SOLVER_LOADED, 'does not load'], ['module.exports = {', 'the CAPTCHA solver does not load', CAPTCHA_SOLVER_LOADED]]) {
       const file = join(dir, `solver-${never.length}.cjs`);
       const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-        env: { ...process.env, PT_PROXY_PORT: String(45000 + Math.floor(Math.random() * 2000)), PT_CHROMIUM_PORT: '1', PT_PROXY_HOST: '127.0.0.1',
+        env: { ...process.env, PT_PROXY_PORT: String(30600 + Math.floor(Math.random() * 500)) /* below the ephemeral range (#3934) */, PT_CHROMIUM_PORT: '1', PT_PROXY_HOST: '127.0.0.1',
           PT_CAPTCHA_SOLVER_FILE: file, PT_CAPTCHA_STATE: join(dir, 'clicks.json'), PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: join(dir, 'no-fp') },
         stdout: 'pipe', stderr: 'ignore',
       });
