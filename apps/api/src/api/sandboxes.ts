@@ -4362,8 +4362,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // other memory image is ever paired with it (rootVolume.ts
         // exclusiveBootRefusal, the routes' exclusiveMountRefusal).
       }
+      // Only the mounts no grant covers are graded: a create whose every mount
+      // is a copy made for it (a runner's cache copies) needs no volumes scope.
       const graded = mountSpecs.filter((m) => !grants.includes(m.volume));
-      if (!mountScopeAllowed(auth, graded)) {
+      if (graded.length && !mountScopeAllowed(auth, graded)) {
         const required = `volumes:${graded.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
       }
