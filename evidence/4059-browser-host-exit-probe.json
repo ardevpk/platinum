@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-host-exit-probe",
   "pr": 4059,
-  "commit": "56b8cf5bcfcd1a32a7f12b31905db7e5821ef647",
+  "commit": "c387aceed0aff4dd530d492d75496647b3d7f422",
   "claim": "A managed-proxy browser's exit lookup is made by its host through the guest's own residential grant during the restore, not by a guest probe that added 1,251 ms to the Dev create p50.",
   "rollback": "Revert this PR on main. A control plane without it never asks the host and makes the guest lookup; a host agent without it answers GET /v1/exit-probe with 404, and the control plane makes the guest lookup. Either half alone rolls back the behaviour.",
   "metrics": [
@@ -60,10 +60,10 @@
     {
       "id": "hosts/host-agent/cmd/host-agent/exitprobe_test.go",
       "kind": "unit",
-      "command": "cd hosts/host-agent && mise exec go@1.26.10 -- go test -race ./cmd/host-agent/ -run 'TestExitProbe|TestUpstream|TestPolicyReapply|TestResidential' -count=1 (19 PASS)",
+      "command": "cd hosts/host-agent && mise exec go@1.26.10 -- go test -race -count=200 ./cmd/host-agent/ -run TestExitProbe (2000 pass, 0 fail, 0 data races: 10 tests x 200)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With proxyRegister dropping the grant as before (no grant carry): TestExitProbeGrantIsTheOneTheGuestDialsThrough fails, 'grant fetches = 2 after the restore's registration, want 1'. With forgetUpstreamURL not marking the lookup: TestExitProbeAnswerIsUnusableWhenTheGrantIsDroppedDuringIt gets an ok answer."
+      "without_change": "No grant carry: TestExitProbeGrantIsTheOneTheGuestDialsThrough, 'grant fetches = 2 after the restore's registration, want 1'. With cf33e26f4's exitprobe.go and upstream.go: both stall tests 'did not end' in 10 s, the teardown test 'spooled final = nil', and -race -count=200 of two tests failed 15 times (counter 0)."
     },
     {
       "id": "apps/api/src/browsers/proxy.test.ts",
