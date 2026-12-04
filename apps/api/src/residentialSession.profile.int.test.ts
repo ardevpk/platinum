@@ -17,7 +17,8 @@ import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeCreditAccount, makeHost, makeOrg, makeTemplate } from './test/factories';
 import { applyCreditAdjustment } from './credits';
 import { pruneResidentialSessions, residentialGrants } from './residentialGrants';
-import { profileExitSession, profileExitStateKey, recordProfileExitSession, rotateResidentialSession } from './browsers/exitSession';
+import { profileExitSession, profileExitStateKey, PUSH_SHED_TRIES, PUSH_WAIT_MS, recordProfileExitSession, rotateResidentialSession } from './browsers/exitSession';
+import { __resetPolicyGateForTest, withPolicyApplySlot } from './policyApplyGate';
 import { residentialSessionId, residentialSessionKey } from './residentialProxy';
 import { sandboxesRoute } from './api/sandboxes';
 import { internalRequest } from './compat/core/dispatch';
@@ -144,22 +145,50 @@ dbTest('a sandbox moved to its session\'s next exit is granted that exit, and on
   expect(await rotateResidentialSession(loose, push as any)).toBe(2);
   expect(await sessionOf(loose)).toBe(residentialSessionId(loose, { country: 'us', session: 2 }));
   expect(new Set([first, residentialSessionId(loose, { country: 'us', session: 1 }), await sessionOf(loose)]).size).toBe(3);
-  expect(pushes).toEqual([`${loose}:10000`, `${loose}:10000`]);
+  // A short wait: the move holds a transaction across it.
+  expect(PUSH_WAIT_MS).toBe(3_000);
+  expect(pushes).toEqual([`${loose}:3000`, `${loose}:3000`]);
   // The rest of the row is untouched.
   expect(await metadataOf(loose)).toMatchObject({ browser_id: BRW(6) });
 
   // A host that does not take the push: the move fails, and the create fails closed (proxy.ts managedExit).
   await expect(rotateResidentialSession(loose, (async () => false) as any)).rejects.toThrow('the host did not take the new exit in time');
-  // A push the policy-apply gate sheds is tried again, a few times, before the move gives up.
+  // A push the exit-move gate sheds is tried again, a few times, after jittered waits.
   let sheds = 0;
+  const waits: number[] = [];
+  const sleep = async (ms: number) => { waits.push(ms); };
   const shedTwice = async (_id: string, _w: number, out?: { shed: boolean }) => { if (sheds++ < 2) { if (out) out.shed = true; return false; } return true; };
   const before = (await metadataOf(loose)).residentialSession as number;
-  expect(await rotateResidentialSession(loose, shedTwice as any)).toBe(before + 1);
+  expect(await rotateResidentialSession(loose, shedTwice as any, sleep)).toBe(before + 1);
   expect(sheds).toBe(3);
   let tries = 0;
-  await expect(rotateResidentialSession(loose, (async (_id: string, _w: number, out?: { shed: boolean }) => { tries++; if (out) out.shed = true; return false; }) as any))
-    .rejects.toThrow('could not be pushed (busy)');
-  expect(tries).toBe(5);
+  const realRandom = Math.random;
+  try {
+    for (const r of [0, 1]) {
+      Math.random = () => r;
+      waits.length = 0; tries = 0;
+      await expect(rotateResidentialSession(loose, (async (_id: string, _w: number, out?: { shed: boolean }) => { tries++; if (out) out.shed = true; return false; }) as any, sleep))
+        .rejects.toThrow('could not be pushed (busy)');
+      expect(tries).toBe(PUSH_SHED_TRIES);
+      // 75-225 ms times the attempt: never the same fixed steps for every shed move.
+      expect(waits).toEqual(r === 0 ? [75, 150, 225, 300] : [225, 450, 675, 900]);
+    }
+  } finally { Math.random = realRandom; }
+
+  // The move never takes a policy-apply slot: with that gate full (two tenants' pushes in flight),
+  // it is not shed. This sandbox is not running, so its push answers that the host did not take it.
+  const release: Array<() => void> = [];
+  const hold = () => new Promise<void>((r) => release.push(r));
+  void withPolicyApplySlot('org_tenant_a', hold);
+  void withPolicyApplySlot('org_tenant_b', hold);
+  try {
+    waits.length = 0;
+    await expect(rotateResidentialSession(loose, undefined, sleep)).rejects.toThrow('the host did not take the new exit in time');
+    expect(waits).toEqual([]);
+  } finally {
+    for (const r of release) r();
+    __resetPolicyGateForTest();
+  }
   await expect(rotateResidentialSession('sbx_01KZ000000000000000000GONE', push as any)).rejects.toThrow('the sandbox is gone');
 
   // A browser from a profile is created on the number its profile kept, through the service channel.

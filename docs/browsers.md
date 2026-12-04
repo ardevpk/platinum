@@ -924,10 +924,11 @@ Before `create` returns, the browser makes one HTTPS request through the proxy t
 With the managed proxy and a `country`, the browser starts only on an exit the lookup places in that country:
 
 - The lookup is `ipinfo.io`. If it names no country (it is down, slow, or rate limited), a second lookup through the same exit, `get.geojs.io`, places the exit.
-- An exit in another country, or one neither lookup can place, is dropped before the browser is returned. The browser moves to a new exit and checks again, up to three exits.
+- An exit a lookup places in another country is dropped before the browser is returned. The browser moves to a new exit and checks again, up to three exits.
 - If none of them is in the country, the create fails with `proxy_exit_country_mismatch` and leaves nothing behind.
+- An exit neither lookup can place is asked once more. If it is still unplaced, the lookups are failing, not the exit: the create fails with `proxy_exit_unverified` and leaves nothing behind. Create the browser again in a moment.
 - The provider picks the exit by its own geolocation data, which can disagree with the data sites use. This check is what keeps such an exit away from your browser.
-- Each new exit adds about a second to the create. An exit that passes on the first try adds nothing.
+- Each new exit adds about a second to the create. An exit that passes on the first try adds nothing. The whole check takes at most 40 seconds.
 
 Without a `country`, any exit is accepted, and a failed lookup only leaves `exit_ip` as `null`.
 
@@ -948,6 +949,8 @@ With the managed proxy, browsers started from one [saved profile](#saved-profile
 - The browsers keep that exit while the provider keeps it, and while it is in the requested `country`.
 - The provider can replace it, on average after days.
 - If a browser finds the profile's exit outside the `country`, it moves to a new one (see [Use a proxy](#use-a-proxy)). The profile's next browsers then start on that new exit.
+- If it finds no exit in the `country`, the profile's next browser starts on exits it did not try.
+- An exit the lookups cannot place is kept: a lookup outage never moves the profile's IP.
 - Two browsers from one profile running at once share the IP.
 - Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
 - A browser without a profile gets its own exit IP.
@@ -1155,6 +1158,7 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `proxy_exit_country_mismatch` | 502 | The managed proxy found no exit in the requested `country` after three exits. The create leaves nothing behind. Create the browser again, or ask for another country. |
+| `proxy_exit_unverified` | 503 | The lookups could not place the managed proxy's exit, asked twice. This is temporary. The create leaves nothing behind. Create the browser again in a moment. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |

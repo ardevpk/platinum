@@ -17,6 +17,7 @@
 import { describe, test, expect, beforeEach } from 'bun:test';
 import {
   withPolicyApplySlot, PolicyApplyBusyError, policyApplyCounters, __resetPolicyGateForTest,
+  withExitMoveSlot, exitMoveCounters,
 } from './policyApplyGate';
 
 const never = () => new Promise<void>(() => {});   // holds its slot for ever
@@ -88,6 +89,43 @@ describe('an org may use both slots', () => {
   });
 });
 
+
+// A managed browser's exit move (browsers/exitSession.ts) is a pushEffectivePolicy too. On the
+// policy-apply slots, a profile's fan-out or one slow host shed every other org's /network and
+// secret pushes, so moves have slots of their own.
+describe('exit moves have their own slots', () => {
+  test('moves in flight never shed a policy apply, and a full policy-apply gate never sheds a move', async () => {
+    void withExitMoveSlot(ORG_A, never);
+    void withExitMoveSlot(ORG_B, never);
+    await expect(withPolicyApplySlot(ORG_A, async () => '/network of A')).resolves.toBe('/network of A');
+    __resetPolicyGateForTest();
+    void withPolicyApplySlot(ORG_A, never);
+    void withPolicyApplySlot(ORG_B, never);
+    await expect(withExitMoveSlot(ORG_C, async () => 'move of C')).resolves.toBe('move of C');
+    expect(policyApplyCounters().inFlight).toBe(2);
+  });
+
+  test('one move per org, two per process, shed past them; the slot comes back on a throw', async () => {
+    void withExitMoveSlot(ORG_A, never);
+    await expect(withExitMoveSlot(ORG_A, async () => 'second of A')).rejects.toBeInstanceOf(PolicyApplyBusyError);
+    void withExitMoveSlot(ORG_B, never);
+    await expect(withExitMoveSlot(ORG_C, async () => 'C')).rejects.toBeInstanceOf(PolicyApplyBusyError);
+    expect(exitMoveCounters()).toMatchObject({ inFlight: 2, shed: 2, max: 2, maxPerOrg: 1 });
+    __resetPolicyGateForTest();
+    await expect(withExitMoveSlot(ORG_A, async () => { throw new Error('boom'); })).rejects.toThrow('boom');
+    await expect(withExitMoveSlot(ORG_A, async () => 'again')).resolves.toBe('again');
+    expect(exitMoveCounters().inFlight).toBe(0);
+  });
+
+  test('both gates together stay below the request pool', () => {
+    expect(policyApplyCounters().max + exitMoveCounters().max).toBeLessThan(8);
+  });
+
+  test('the move pushes on its own slots', async () => {
+    const src = await Bun.file('src/browsers/exitSession.ts').text();
+    expect(src).toMatch(/pushEffectivePolicy\(id, waitMs, out, \{ slot: withExitMoveSlot \}\)/);
+  });
+});
 
 describe('both deadlock-prone entry points are gated', () => {
   // The gate must wrap the WHOLE entry: the second checkout happens INSIDE the

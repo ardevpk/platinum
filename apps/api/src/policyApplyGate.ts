@@ -92,6 +92,45 @@ export async function withPolicyApplySlot<T>(orgId: string, fn: () => Promise<T>
   }
 }
 
+// ── EXIT MOVES: THEIR OWN SLOTS ──────────────────────────────────────────────
+// A managed browser whose residential exit is outside its country moves to another
+// (browsers/exitSession.ts), and the move is a pushEffectivePolicy: the same transaction
+// held across a host round trip. Taking the slots above for it let a profile's fan-out,
+// or one slow host, shed every other org's /network and secret pushes. So moves have
+// their own: two per process, one per org, never one of the two above. Both gates
+// together hold at most four transactions open across a host round trip, below the
+// default pool of 8 (db/client.ts PT_DB_POOL_MAX), so a second checkout still has a
+// connection to come from. A move waits at most exitSession.ts PUSH_WAIT_MS for its host.
+const MAX_EXIT_MOVES = 2;
+const MAX_EXIT_MOVES_PER_ORG = 1;
+let movesInFlight = 0;
+let movesShed = 0;
+const movesPerOrg = new Map<string, number>();
+
+/** Run fn holding one of the exit-move slots for orgId, or throw PolicyApplyBusyError
+ *  (pushEffectivePolicy reads that as shed). Never takes a policy-apply slot. */
+export async function withExitMoveSlot<T>(orgId: string, fn: () => Promise<T>): Promise<T> {
+  const mine = movesPerOrg.get(orgId) ?? 0;
+  if (movesInFlight >= MAX_EXIT_MOVES || mine >= MAX_EXIT_MOVES_PER_ORG) {
+    movesShed++;
+    throw new PolicyApplyBusyError();
+  }
+  movesInFlight++;
+  movesPerOrg.set(orgId, mine + 1);
+  try {
+    return await fn();
+  } finally {
+    movesInFlight--;
+    const left = (movesPerOrg.get(orgId) ?? 1) - 1;
+    if (left > 0) movesPerOrg.set(orgId, left); else movesPerOrg.delete(orgId);
+  }
+}
+
+/** For tests. */
+export function exitMoveCounters(): { inFlight: number; shed: number; max: number; maxPerOrg: number } {
+  return { inFlight: movesInFlight, shed: movesShed, max: MAX_EXIT_MOVES, maxPerOrg: MAX_EXIT_MOVES_PER_ORG };
+}
+
 /** For /metrics and tests. */
 export function policyApplyCounters(): { inFlight: number; shed: number; max: number; maxPerOrg: number; orgs: number } {
   return { inFlight, shed, max: MAX_CONCURRENT, maxPerOrg: MAX_PER_ORG, orgs: perOrg.size };
@@ -101,4 +140,7 @@ export function __resetPolicyGateForTest(): void {
   inFlight = 0;
   shed = 0;
   perOrg.clear();
+  movesInFlight = 0;
+  movesShed = 0;
+  movesPerOrg.clear();
 }

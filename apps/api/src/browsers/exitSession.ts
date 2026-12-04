@@ -17,26 +17,37 @@
 //      (host-agent egressproxy.go proxyRegister), so the next connection fetches
 //      a grant for the new key. Measured on Dev 2026-12-04: 0.18-0.23 s for the
 //      push through the public API, then ~1 s for the lookup through the new exit.
+//      The push takes an exit-move slot (policyApplyGate.ts withExitMoveSlot),
+//      never one of the slots tenants' /network and secret pushes share.
 //
 // A browser started from a saved profile keeps its profile's exit
 // (residentialProxy.ts residentialSessionKey), but only while that exit is in the
 // country: the number the profile's last accepted exit had is recorded per
 // (org, profile, country) in region_state, and the profile's next browser is
-// created on it (sandboxes.ts serviceMetadataOf carries it into the create). Only
-// ever forward, so two browsers of one profile that moved on at once agree.
+// created on it (sandboxes.ts serviceMetadataOf carries it into the create). A
+// create that found no exit in the country records the number after the last one
+// it tried, so the next starts on keys not tried (the provider keeps a key's exit
+// for days: IPRoyal's lifetime is 7 days). Only ever forward, so two browsers of
+// one profile that moved on at once agree.
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pushEffectivePolicy } from '../api/secrets';
+import { withExitMoveSlot } from '../policyApplyGate';
 import { residentialSessionKey } from '../residentialProxy';
 import { EXIT_SESSION_STATE_PREFIX, MAX_RESIDENTIAL_SESSION, RESIDENTIAL_SESSION_KEY } from '../residentialGrants';
 
-/** How long a move waits for the host to take the policy again. */
-const PUSH_WAIT_MS = 10_000;
-/** A push the policy-apply gate sheds (policyApplyGate.ts: two at once per process, shed, not
- *  queued) is tried again this many times in all, 150 ms more apart each time: a create must not
- *  fail closed because two other applies were in flight for a moment. */
-const PUSH_SHED_TRIES = 5;
+/** How long a move waits for the host to take the policy again (an nftables apply is sub-100 ms;
+ *  Dev measured 0.18-0.23 s end to end). It holds a transaction that long, so it is short. */
+export const PUSH_WAIT_MS = 3_000;
+/** A push the exit-move gate sheds (policyApplyGate.ts withExitMoveSlot: shed, not queued) is
+ *  tried this many times in all, after jittered waits: 75-225 ms times the attempt number, so
+ *  moves shed together do not come back together. At most 2.25 s of waiting in all. */
+export const PUSH_SHED_TRIES = 5;
+const jitteredWait = (attempt: number): number => Math.round(75 * attempt * (1 + 2 * Math.random()));
+const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** The move's push: on its own slots. */
+const movePush = (id: string, waitMs: number, out?: { shed: boolean }) => pushEffectivePolicy(id, waitMs, out, { slot: withExitMoveSlot });
 
 /** The profile's record in one country, under the profile's first session key: the row names
  *  neither the profile nor the org in its key. */
@@ -88,7 +99,9 @@ export async function recordProfileExitSession(orgId: string, profileId: string,
  * push: the exit could not be changed, and the create fails closed. The number has moved on
  * either way, which only matters to a sandbox that is about to be deleted.
  */
-export async function rotateResidentialSession(sandboxId: string, push: typeof pushEffectivePolicy = pushEffectivePolicy): Promise<number> {
+export async function rotateResidentialSession(
+  sandboxId: string, push: typeof movePush = movePush, sleep: (ms: number) => Promise<void> = sleepMs,
+): Promise<number> {
   const rows = await db.execute(sql`
     UPDATE sandboxes
        SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(${RESIDENTIAL_SESSION_KEY}::text, LEAST(${MAX_RESIDENTIAL_SESSION}::bigint,
@@ -102,6 +115,6 @@ export async function rotateResidentialSession(sandboxId: string, push: typeof p
     if (await push(sandboxId, PUSH_WAIT_MS, out)) return Number(rows[0]!.n);
     if (!out.shed) throw new Error('the host did not take the new exit in time');
     if (attempt >= PUSH_SHED_TRIES) throw new Error('the sandbox\'s policy could not be pushed (busy)');
-    await new Promise((r) => setTimeout(r, 150 * attempt));
+    await sleep(jitteredWait(attempt));
   }
 }

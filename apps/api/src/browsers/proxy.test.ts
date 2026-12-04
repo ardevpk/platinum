@@ -6,14 +6,15 @@
 // Installs a module mock (../invmAgent): run in its own process (scripts/test-files.sh does).
 
 import { afterAll, beforeAll, expect, mock, test } from 'bun:test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
+import https from 'node:https';
 import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, EXIT_ROTATE_BUDGET_MS, EXIT_TRIES, fingerprintLaunch, forwarderConfig, GEO_FALLBACK_URL, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, managedExit, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_DEADLINE_MS, EXIT_CHECK_URL, EXIT_MOVE_MIN_LEFT_MS, EXIT_TRIES, fingerprintLaunch, forwarderConfig, GEO_FALLBACK_URL, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, managedExit, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
@@ -256,15 +257,41 @@ test('a managed exit outside the country is moved on from, and the browser start
   expect(again.state.moves).toBe(1);
 });
 
-test('an exit no lookup locates is moved on from too: a country that cannot be confirmed is not served', async () => {
-  const { state, rotate } = exitsInTurn([
-    { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 503, body: null }) },
-    { [GEO_LOOKUP_URL]: say(US_EXIT) },
-  ]);
-  const r = await applyProxy('sbx_t', managed(), { rotate });
-  expect([state.moves, r.exitIp]).toEqual([1, '198.51.100.50']);
+const UNPLACED: Record<string, Answer> = { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 503, body: null }) };
+
+test('an exit no lookup places is asked once more, and is served once a lookup places it in the country', async () => {
+  // The lookups fail on the first asking (rate limited, an outage) and answer on the second.
+  let asks = 0, moves = 0;
+  guest((url) => {
+    if (url === GEO_LOOKUP_URL) asks++;
+    return asks < 2 ? (UNPLACED[url] ?? say(NO_ANSWER)) : say(US_EXIT);
+  });
+  const r = await applyProxy('sbx_t', managed(), { rotate: async () => { moves++; }, sticky: true });
+  expect([moves, r.exitIp]).toEqual([0, '198.51.100.50']);
   expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL]);
-  // The second lookup can be the one that says the exit is elsewhere.
+});
+
+test('an exit no lookup places, asked twice, is neither served nor moved from: 503 proxy_exit_unverified, which passes', async () => {
+  let moves = 0;
+  guest((url) => UNPLACED[url] ?? say(NO_ANSWER));
+  const e = await applyProxy('sbx_t', managed(), { rotate: async () => { moves++; }, sticky: true }).then(() => null, (x: unknown) => x) as BrowserError;
+  expect(e).toBeInstanceOf(BrowserError);
+  expect([e.status, e.code]).toEqual([503, 'proxy_exit_unverified']);
+  expect(e.message).toBe('proxy: the residential exit could not be confirmed to be in US: neither ipinfo.io nor get.geojs.io named its country. '
+    + 'The lookups are failing for now, which passes; nothing was left behind. Create the browser again in a moment');
+  // Not a wrong country: no other exit was asked for (a profile keeps its exit), and no advice to change country.
+  expect(moves).toBe(0);
+  expect(e.message).not.toContain('another country');
+  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL]);
+  expect(wroteFlags).toEqual([]);
+  // After a move, an unplaced exit names the ones before it.
+  const { state, rotate } = exitsInTurn([{ [GEO_LOOKUP_URL]: say(LISBON) }, UNPLACED]);
+  const after = await applyProxy('sbx_t', managed(), { rotate }).then(() => null, (x: unknown) => x) as BrowserError;
+  expect([after.code, state.moves]).toEqual(['proxy_exit_unverified', 1]);
+  expect(after.message).toContain('(the exits before it were in: PT)');
+});
+
+test('the second lookup can be the one that places the exit elsewhere, which is moved from', async () => {
   const other = exitsInTurn([
     { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 200, body: { ip: '203.0.113.9', country: 'Germany', country_code: 'DE' } }) },
     { [GEO_LOOKUP_URL]: say(US_EXIT) },
@@ -277,7 +304,7 @@ test('no exit in the country after EXIT_TRIES exits fails closed with 502 proxy_
   expect(EXIT_TRIES).toBe(3);
   const { state, rotate } = exitsInTurn([
     { [GEO_LOOKUP_URL]: say(LISBON) },
-    { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 200, body: null }) },
+    { [GEO_LOOKUP_URL]: say({ ok: true, status: 429, body: null }), [GEO_FALLBACK_URL]: say({ ok: true, status: 200, body: { country_code: 'PT' } }) },
     { [GEO_LOOKUP_URL]: say({ ok: true, status: 200, body: { ip: '203.0.113.10', country: 'DE', timezone: 'Europe/Berlin' } }) },
     { [GEO_LOOKUP_URL]: say(US_EXIT) },
   ]);
@@ -285,8 +312,13 @@ test('no exit in the country after EXIT_TRIES exits fails closed with 502 proxy_
   expect(e).toBeInstanceOf(BrowserError);
   const b = e as BrowserError;
   expect([b.status, b.code]).toEqual([502, 'proxy_exit_country_mismatch']);
-  expect(b.message).toBe("proxy: no residential exit in US was found after 3 tries (the exits' countries: PT, unknown, DE, located by ipinfo.io, else get.geojs.io). "
+  expect(b.message).toBe("proxy: no residential exit in US was found after 3 tries (the exits' countries: PT, PT, DE, located by ipinfo.io, else get.geojs.io). "
     + 'Nothing was left behind; create the browser again, or ask for another country');
+  // A profile's browser says what its next browser does: it starts past every exit tried here.
+  const sticky = exitsInTurn([{ [GEO_LOOKUP_URL]: say(LISBON) }]);
+  const s = await applyProxy('sbx_t', managed(), { rotate: sticky.rotate, sticky: true }).then(() => null, (x: unknown) => x) as BrowserError;
+  expect(s.code).toBe('proxy_exit_country_mismatch');
+  expect(s.message).toContain("Nothing was left behind; the profile's next browser starts on exits not tried here: create it again, or ask for another country");
   // Two moves for three exits; the fourth, which would have passed, is never asked for.
   expect(state.moves).toBe(2);
   expect(wroteFlags).toEqual([]);
@@ -306,20 +338,42 @@ test('a move that fails, or no way to move, fails closed on the first exit outsi
   expect(wroteFlags).toEqual([]);
 });
 
-test('an exit check that has run past EXIT_ROTATE_BUDGET_MS asks for no other exit', async () => {
+test('the whole check ends within EXIT_CHECK_DEADLINE_MS, however the exits hang', async () => {
+  expect(EXIT_CHECK_DEADLINE_MS).toBe(40_000);
   const realNow = Date.now;
   let clock = 1_000_000;
   Date.now = () => clock;
   try {
+    // A probe that hangs takes the forwarder's own 15 s, or the time it was given if that is less
+    // (its exec is cut: no answer). The first exit's lookup hangs and its second lookup places it
+    // in Portugal 4 s later; on the next exit both lookups hang and only the exit check answers.
+    const given: number[] = [];
     let moves = 0;
-    // The lookup hangs for most of the budget, the second lookup places the exit elsewhere.
-    guest((url) => {
-      if (url === GEO_LOOKUP_URL) { clock += EXIT_ROTATE_BUDGET_MS + 1; return say(NO_ANSWER); }
-      return url === GEO_FALLBACK_URL ? say({ ok: true, status: 200, body: { country_code: 'PT' } }) : say({ ok: true, status: 200, body: null });
-    });
-    const e = await applyProxy('sbx_t', managed(), { rotate: async () => { moves++; } }).then(() => null, (x: unknown) => x) as BrowserError;
-    expect([e.code, moves]).toEqual(['proxy_exit_country_mismatch', 0]);
-    expect(e.message).toContain('after 1 try');
+    const run = async (url: string, timeoutMs?: number) => {
+      const t = timeoutMs ?? 45_000;
+      given.push(t);
+      const hang = () => { clock += Math.min(15_000, t); return t < 15_000 ? { ok: false, error: 'the check could not run (exec timed out)' } : NO_ANSWER; };
+      if (url === EXIT_CHECK_URL) return { ok: true, status: 200, body: null };
+      if (moves === 0 && url === GEO_FALLBACK_URL) { clock += 4_000; return { ok: true, status: 200, body: { country_code: 'PT' } }; }
+      return hang();
+    };
+    const started = clock;
+    const e = await managedExit(run as any, 'US', async () => { moves++; clock += 200; }).then(() => null, (x: unknown) => x) as BrowserError;
+    expect(e).toBeInstanceOf(BrowserError);
+    expect(clock - started).toBeLessThanOrEqual(EXIT_CHECK_DEADLINE_MS);
+    expect(moves).toBe(1);
+    // Every probe was given no more than what was left of the deadline.
+    expect(Math.max(...given)).toBeLessThanOrEqual(45_000);
+    expect(given.at(-1)).toBeLessThan(15_000);
+    expect(e.code).toBe('proxy_exit_unverified');
+    expect(e.message).toContain(', and the check ran out of time');
+    // No move starts without the time it needs.
+    clock = 1_000_000; moves = 0;
+    const late = async (url: string) => { if (url === GEO_LOOKUP_URL) { clock += EXIT_CHECK_DEADLINE_MS - EXIT_MOVE_MIN_LEFT_MS + 1; return LISBON; } return NO_ANSWER; };
+    const refused = await managedExit(late as any, 'US', async () => { moves++; }).then(() => null, (x: unknown) => x) as BrowserError;
+    expect([refused.code, moves]).toEqual(['proxy_exit_country_mismatch', 0]);
+    expect(refused.message).toContain('after 1 try');
+    expect(refused.message).toContain(', and the check ran out of time');
   } finally { Date.now = realNow; }
 });
 
@@ -530,6 +584,32 @@ test('straight out (a managed proxy), a connection the host takes and then close
   expect(JSON.parse((await probe('direct', `https://127.0.0.1:${port}/`)).out)).toEqual({ ok: true, status: 0, body: null });
   // Nothing listening at all (the guest cannot connect) is ok: false.
   expect(JSON.parse((await probe('direct', 'https://127.0.0.1:1/')).out)).toMatchObject({ ok: false, code: 'proxy_unreachable' });
+}, 30_000);
+
+// The lookup services see the probe as any curl, not as Platinum's: a distinct User-Agent would
+// mark every residential exit it runs through as ours to ipinfo.io and the rest.
+test('the probe asks with curl\'s User-Agent, nothing that names Platinum', async () => {
+  const certDir = mkdtempSync(join(tmpdir(), 'pt-probe-ua-'));
+  const made = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    '-keyout', join(certDir, 'k.pem'), '-out', join(certDir, 'c.pem'), '-days', '1', '-subj', '/CN=127.0.0.1'], { stdout: 'ignore', stderr: 'ignore' });
+  expect(made.exitCode).toBe(0);
+  const seen: Record<string, string | undefined>[] = [];
+  const site = https.createServer({ key: readFileSync(join(certDir, 'k.pem')), cert: readFileSync(join(certDir, 'c.pem')) }, (q, r) => {
+    seen.push({ ua: q.headers['user-agent'], accept: q.headers.accept });
+    r.setHeader('content-type', 'application/json');
+    r.end(JSON.stringify({ ip: '198.51.100.70', country: 'US' }));
+  });
+  servers.push(site as unknown as net.Server);
+  const port = await listen(site as unknown as net.Server);
+  // The guest's lookups are real TLS; this origin's certificate is self-signed, so only this probe skips the check.
+  const p = Bun.spawn(['node', fwdPath, 'probe', 'direct', `https://127.0.0.1:${port}/json`], {
+    stdout: 'pipe', stderr: 'pipe', env: { ...process.env, NODE_TLS_REJECT_UNAUTHORIZED: '0' },
+  });
+  const out = await new Response(p.stdout).text();
+  await p.exited;
+  expect(JSON.parse(out)).toEqual({ ok: true, status: 200, body: { ip: '198.51.100.70', country: 'US' } });
+  expect(seen).toEqual([{ ua: 'curl/8.5.0', accept: 'application/json' }]);
+  expect(PROXY_FORWARDER_JS).not.toMatch(/pt-browser-geo|platinum/i);
 }, 30_000);
 
 // ── the identity follows the exit ──────────────────────────────────────────

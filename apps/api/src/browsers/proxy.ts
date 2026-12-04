@@ -32,11 +32,12 @@
 // (EXIT_CHECK_URL): no answer there either is a dead exit, 502
 // proxy_exit_unreachable. A managed one with a country serves only from an exit the
 // lookup places in that country (GEO_FALLBACK_URL when the lookup names none): an
-// exit elsewhere, or one no lookup places, is given up for a new residential session
+// exit a lookup places elsewhere is given up for a new residential session
 // (browsers/exitSession.ts) up to EXIT_TRIES exits, then the create fails closed
-// with 502 proxy_exit_country_mismatch. The provider targets the country with its
-// own geo database, which can disagree with the one sites use (managedExit). The
-// browser is cleaned up in every case.
+// with 502 proxy_exit_country_mismatch; an exit no lookup places, asked twice, fails
+// it with 503 proxy_exit_unverified (the lookups are down, not the exit). The
+// provider targets the country with its own geo database, which can disagree with
+// the one sites use (managedExit). The browser is cleaned up in every case.
 
 import { z } from 'zod';
 import { decryptWithAad, encryptWithAad } from '../secrets';
@@ -217,9 +218,18 @@ export const GEO_FALLBACK_URL = 'https://get.geojs.io/v1/ip/geo.json';
  * rate, and with exits drawn independently, three tries fail about one create in 1,700 closed.
  */
 export const EXIT_TRIES = 3;
-/** Another exit is asked for only while the check has run this long or less: an exit whose
- *  lookups hang costs up to two probe timeouts (15 s each, proxyGuest.ts STEP_MS). */
-export const EXIT_ROTATE_BUDGET_MS = 20_000;
+/**
+ * The whole exit check of a managed proxy with a country ends within this: every lookup's exec is
+ * cut to what is left, and nothing new starts without the time it needs. The first exit's own
+ * check (a lookup, then the second lookup and the exit check side by side) is at most two probe
+ * timeouts, 15 s each (proxyGuest.ts STEP_MS), so it always fits, as before.
+ */
+export const EXIT_CHECK_DEADLINE_MS = 40_000;
+/** A move to another exit starts only with this much of the deadline left: the move (a policy
+ *  push, exitSession.ts: at most ~5 s with its retries) and the next exit's lookup. */
+export const EXIT_MOVE_MIN_LEFT_MS = 8_000;
+/** An exit no lookup placed is asked once more only with this much of the deadline left. */
+export const EXIT_REASK_MIN_LEFT_MS = 3_000;
 const STEP_TIMEOUT_MS = 45_000;
 const UPSTREAM_FILE = `${LAUNCH_DIR}/upstream.json`;
 const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
@@ -333,7 +343,8 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
 const lookupOf = (a: any) => (a?.ok === true && a.status >= 200 && a.status < 300 ? parseLookup(a.body) : null);
 
 type Lookup = ReturnType<typeof parseLookup>;
-type Probe = (url: string) => Promise<any>;
+/** One probe through the exit, given at most `timeoutMs` (its exec is cut there). */
+type Probe = (url: string, timeoutMs: number) => Promise<any>;
 
 /**
  * One managed exit's lookup. GEO_LOOKUP_URL decides when it names a country, or when no country
@@ -342,13 +353,14 @@ type Probe = (url: string) => Promise<any>;
  * exit from a lookup that did not answer (the first got no answer), side by side. No answer
  * from any of them is a dead exit: 502 proxy_exit_unreachable.
  */
-async function lookUpManagedExit(run: Probe, want: string | null): Promise<Lookup | null> {
-  const first = await run(GEO_LOOKUP_URL);
+async function lookUpManagedExit(run: Probe, want: string | null, left: () => number = () => STEP_TIMEOUT_MS): Promise<Lookup | null> {
+  const budget = () => Math.max(1, Math.min(STEP_TIMEOUT_MS, left()));
+  const first = await run(GEO_LOOKUP_URL, budget());
   const firstLookup = lookupOf(first);
   if (firstLookup?.country || (!want && answered(first))) return firstLookup;
   const [second, check] = await Promise.all([
-    want ? run(GEO_FALLBACK_URL) : null,
-    answered(first) ? null : run(EXIT_CHECK_URL),
+    want ? run(GEO_FALLBACK_URL, budget()) : null,
+    answered(first) ? null : run(EXIT_CHECK_URL, budget()),
   ]);
   if (!answered(first) && !answered(second) && !answered(check)) {
     const last = check ?? second;
@@ -362,34 +374,72 @@ async function lookUpManagedExit(run: Probe, want: string | null): Promise<Looku
   return secondLookup?.country ? secondLookup : firstLookup;
 }
 
-/** A managed create whose exits were all outside the country asked for, or never located. */
-function exitCountryRefused(want: string, seen: (string | null)[], why = ''): BrowserError {
-  const where = seen.map((c) => c ?? 'unknown').join(', ');
-  const hosts = `${new URL(GEO_LOOKUP_URL).host}, else ${new URL(GEO_FALLBACK_URL).host}`;
+const LOOKUP_HOSTS = `${new URL(GEO_LOOKUP_URL).host}, else ${new URL(GEO_FALLBACK_URL).host}`;
+
+/** A managed create whose exits a lookup placed outside the country asked for. `sticky`: the
+ *  browser is a profile's, whose next browser starts past every exit tried here (exitSession.ts). */
+function exitCountryRefused(want: string, elsewhere: string[], sticky: boolean, why = ''): BrowserError {
+  const n = elsewhere.length;
   return new BrowserError(502, 'proxy_exit_country_mismatch',
-    `proxy: no residential exit in ${want} was found after ${seen.length} ${seen.length === 1 ? 'try' : 'tries'} `
-    + `(the exits' countries: ${where}, located by ${hosts})${why}. Nothing was left behind; create the browser again, or ask for another country`);
+    `proxy: no residential exit in ${want} was found after ${n} ${n === 1 ? 'try' : 'tries'} `
+    + `(the exits' countries: ${elsewhere.join(', ')}, located by ${LOOKUP_HOSTS})${why}. Nothing was left behind; `
+    + (sticky ? 'the profile\'s next browser starts on exits not tried here: create it again, or ask for another country'
+      : 'create the browser again, or ask for another country'));
+}
+
+/** A managed create whose exit no lookup could place, asked twice: the lookups are failing, which
+ *  passes; the exit is neither served nor given up (a profile keeps it). */
+function exitUnverified(want: string, elsewhere: string[], why = ''): BrowserError {
+  const before = elsewhere.length ? ` (the exits before it were in: ${elsewhere.join(', ')})` : '';
+  return new BrowserError(503, 'proxy_exit_unverified',
+    `proxy: the residential exit could not be confirmed to be in ${want}: neither ${new URL(GEO_LOOKUP_URL).host} `
+    + `nor ${new URL(GEO_FALLBACK_URL).host} named its country${why}${before}. The lookups are failing for now, which passes; `
+    + 'nothing was left behind. Create the browser again in a moment');
 }
 
 /**
- * A managed exit in the country asked for, or a refusal. Each exit outside it (or that no lookup
- * locates) is given up for another (opts.rotate: a new residential session, so a new exit; the
- * host drops the old one's connections) up to EXIT_TRIES exits, and while the check has run at
- * most EXIT_ROTATE_BUDGET_MS. A managed proxy with no country takes any exit.
+ * A managed exit in the country asked for, or a refusal, within EXIT_CHECK_DEADLINE_MS.
+ *  - An exit a lookup places in another country is given up for another (rotate: a new
+ *    residential session, so a new exit; the host drops the old one's connections), up to
+ *    EXIT_TRIES exits, and only with EXIT_MOVE_MIN_LEFT_MS left: else 502 proxy_exit_country_mismatch.
+ *  - An exit no lookup places is asked once more; still unplaced, it is neither served nor moved
+ *    from (a profile's exit is not given up over a lookup outage): 503 proxy_exit_unverified.
+ * A managed proxy with no country takes any exit. opts.sticky: the browser is a profile's (the
+ * refusal says what its next browser does); opts.now: the clock, for tests.
  */
-export async function managedExit(run: Probe, want: string | null, rotate?: () => Promise<void>): Promise<Lookup | null> {
-  const started = Date.now();
-  let lookup = await lookUpManagedExit(run, want);
+export async function managedExit(
+  run: Probe, want: string | null, rotate?: () => Promise<void>, opts: { sticky?: boolean; now?: () => number } = {},
+): Promise<Lookup | null> {
+  const now = opts.now ?? Date.now;
+  const deadline = now() + EXIT_CHECK_DEADLINE_MS;
+  const left = () => deadline - now();
+  let lookup = await lookUpManagedExit(run, want, left);
   if (!want) return lookup;
-  const seen: (string | null)[] = [];
+  const elsewhere: string[] = [];
+  const outOfTime = ', and the check ran out of time';
+  // A lookup after the first exit's: one cut short by the deadline is no dead exit.
+  const again = async (): Promise<Lookup | null> => {
+    try { return await lookUpManagedExit(run, want, left); }
+    catch (e) {
+      if (left() > 0 || !(e instanceof BrowserError) || e.code !== 'proxy_exit_unreachable') throw e;
+      throw elsewhere.length ? exitCountryRefused(want, elsewhere, !!opts.sticky, outOfTime) : exitUnverified(want, elsewhere, outOfTime);
+    }
+  };
+  let asked = 1;
   while (lookup?.country !== want) {
-    seen.push(lookup?.country ?? null);
-    if (!rotate || seen.length >= EXIT_TRIES || Date.now() - started > EXIT_ROTATE_BUDGET_MS) throw exitCountryRefused(want, seen);
+    if (!lookup?.country) {
+      if (asked < 2 && left() >= EXIT_REASK_MIN_LEFT_MS) { asked++; lookup = await again(); continue; }
+      throw exitUnverified(want, elsewhere, asked < 2 ? outOfTime : '');
+    }
+    elsewhere.push(lookup.country);
+    if (!rotate || elsewhere.length >= EXIT_TRIES) throw exitCountryRefused(want, elsewhere, !!opts.sticky);
+    if (left() < EXIT_MOVE_MIN_LEFT_MS) throw exitCountryRefused(want, elsewhere, !!opts.sticky, outOfTime);
     try { await rotate(); }
-    catch (e) { throw exitCountryRefused(want, seen, `, and no other exit could be set up (${String((e as Error).message).slice(0, 200)})`); }
-    lookup = await lookUpManagedExit(run, want);
+    catch (e) { throw exitCountryRefused(want, elsewhere, !!opts.sticky, `, and no other exit could be set up (${String((e as Error).message).slice(0, 200)})`); }
+    asked = 1;
+    lookup = await again();
   }
-  if (seen.length) console.warn(`[browsers] managed exit in ${want} after ${seen.length} exit(s) elsewhere (${seen.map((c) => c ?? 'unknown').join(', ')})`);
+  if (elsewhere.length) console.warn(`[browsers] managed exit in ${want} after ${elsewhere.length} exit(s) elsewhere (${elsewhere.join(', ')})`);
   return lookup;
 }
 
@@ -400,11 +450,12 @@ export async function managedExit(run: Probe, want: string | null, rotate?: () =
  * and the browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
  * opts.launch false (with opts.geo false and no follow that applies): the switches are already in
  * Chromium's env, and the check alone runs.
- * opts.rotate: a managed proxy's next exit (managedExit), for an exit outside the country.
+ * opts.rotate: a managed proxy's next exit (managedExit), for an exit outside the country;
+ * opts.sticky: the browser is a saved profile's.
  */
 export async function applyProxy(
   sandboxId: string, p: ResolvedProxy,
-  opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean; rotate?: () => Promise<void> } = {},
+  opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean; rotate?: () => Promise<void>; sticky?: boolean } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -432,9 +483,9 @@ export async function applyProxy(
     // why a second one decides a dead exit). With a country, the exit must be located in it
     // before Chromium is first asked (managedExit); with none, a lookup that fails only leaves
     // the geo unknown.
-    const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), STEP_TIMEOUT_MS).then(answerOf)
+    const run = (url: string, timeoutMs: number): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), timeoutMs).then(answerOf)
       .catch((e) => ({ ok: false, error: `the check could not run (${(e as Error).message})` }));
-    lookup = await managedExit(run, p.country?.toUpperCase() ?? null, opts.rotate);
+    lookup = await managedExit(run, p.country?.toUpperCase() ?? null, opts.rotate, { sticky: opts.sticky });
   }
   const geo = launchGeo(p.country, lookup);
   const followed = opts.follow?.(geo) ?? null;

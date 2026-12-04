@@ -261,7 +261,8 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable. '
       + 'A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, '
-      + 'up to three exits, then the create fails with 502 proxy_exit_country_mismatch. Without a country, a failed lookup only leaves exit_ip null.',
+      + 'up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
+      + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.',
   },
   BrowserCdpUrl: {
     type: 'object',

@@ -524,10 +524,10 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // sandbox to another exit when the check finds it elsewhere (proxy.ts managedExit, exitSession.ts).
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null, launch = true, rotate?: () => Promise<void>,
+  follow?: (geo: Geo) => Fingerprint | null, launch = true, rotate?: () => Promise<void>, sticky = false,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch, rotate }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch, rotate, sticky }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
@@ -575,13 +575,23 @@ async function initialize(
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
     // A managed exit outside the country asked for is moved on from (exitSession.ts). A browser from
     // a profile starts on the exit its profile last kept in this country, and the exit it ends on
-    // is the profile's from then on.
+    // is the profile's from then on. One that found no exit in the country leaves the profile past
+    // every exit it tried: the provider keeps each for days, so starting again on them would only
+    // find them elsewhere again. An exit no lookup could place is not given up (proxy_exit_unverified).
     const exitCountry = proxy?.type === 'managed' ? proxy.country : null;
-    const startSession = exitCountry && input.profileId ? await profileExitSession(auth.orgId, input.profileId, exitCountry) : 0;
+    const sticky = !!(exitCountry && input.profileId);
+    const startSession = sticky ? await profileExitSession(auth.orgId, input.profileId!, exitCountry!) : 0;
     let session = startSession;
     const proxyStep = async (sid: string, launch: boolean) => {
-      await setUpProxy(auth, id, sid, proxy!, fp !== null, follow, launch, async () => { session = await rotateResidentialSession(sid); });
-      if (exitCountry && input.profileId && session !== startSession) await recordProfileExitSession(auth.orgId, input.profileId, exitCountry, session);
+      try {
+        await setUpProxy(auth, id, sid, proxy!, fp !== null, follow, launch, async () => { session = await rotateResidentialSession(sid); }, sticky);
+      } catch (e) {
+        if (sticky && e instanceof BrowserError && e.code === 'proxy_exit_country_mismatch') {
+          await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session + 1);
+        }
+        throw e;
+      }
+      if (sticky && session !== startSession) await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session);
     };
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     const envVars = {

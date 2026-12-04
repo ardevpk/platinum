@@ -158,6 +158,7 @@ mock.module('../api/templates', () => {
 
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL } = await import('../browsers/proxy');
+const { profileExitStateKey } = await import('../browsers/exitSession');
 const { K, loadConfig, setConfig } = await import('../config');
 
 function appAs(orgId: string, scopes?: string[], role = 'org') {
@@ -1124,5 +1125,68 @@ dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that
   } finally {
     wbaReady = true;
     if (prev === undefined) delete process.env.PT_WEB_BOT_AUTH_KEYS; else process.env.PT_WEB_BOT_AUTH_KEYS = prev;
+  }
+}, 30_000);
+
+const profileRecord = async (profileId: string, country: string) =>
+  ((await pg`SELECT value->'n' AS n FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.n ?? null) as number | null;
+
+dbTest('a profile whose exits were all elsewhere starts its next browser past every exit it tried', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-refused' });
+  const made: string[] = [];
+  try {
+    // Exits 0, 1 and 2 of the profile's session are in Portugal for days (the provider keeps each
+    // key's exit); exit 3 is in the US.
+    calls.length = 0; pushes.length = 0;
+    exitBySession = [LISBON, LISBON, LISBON, US_EXIT];
+    const refused = await call(orgA, 'POST', '/v1/browsers', { name: 'refused-profile', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect([refused.status, refused.body.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+    expect(refused.body.error).toContain("the profile's next browser starts on exits not tried here: create it again, or ask for another country");
+    expect(pushes).toHaveLength(2);
+    // Recorded past the last exit tried (2), though no exit was accepted.
+    expect(await profileRecord(pid, 'US')).toBe(3);
+    // The next browser from the profile starts there, and is served without a move.
+    calls.length = 0; pushes.length = 0;
+    const next = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(next.status).toBe(201);
+    made.push(next.body.id);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 3 });
+    expect(next.body.proxy.exit_ip).toBe('198.51.100.60');
+    expect(pushes).toEqual([]);
+    expect(await profileRecord(pid, 'US')).toBe(3);
+  } finally {
+    exitBySession = null;
+    for (const id of made) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'refused-profile'`;
+    await pg`DELETE FROM region_state WHERE key LIKE 'residential.exit.%' AND value->>'orgId' = ${orgA}`;
+  }
+}, 30_000);
+
+dbTest('an exit no lookup places fails the create with 503 proxy_exit_unverified, moves nothing and keeps the profile\'s exit', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-unplaced' });
+  try {
+    guestCalls.length = 0; pushes.length = 0;
+    // ipinfo.io rate limits this exit and get.geojs.io is down, on both askings.
+    proxyAnswer = '{"ok":true,"status":429,"body":null}';
+    fallbackAnswer = '{"ok":true,"status":503,"body":null}';
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'unplaced', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect([r.status, r.body.code]).toEqual([503, 'proxy_exit_unverified']);
+    expect(r.body.error).toContain('Create the browser again in a moment');
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL]);
+    expect(pushes).toEqual([]);
+    expect(await profileRecord(pid, 'US')).toBeNull();
+    const [row] = await pg`SELECT sandbox_id, failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'unplaced'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(await sessionOfRow(row.sandbox_id)).toBeNull();
+  } finally {
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    fallbackAnswer = '{"ok":true,"status":200,"body":null}';
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'unplaced'`;
   }
 }, 30_000);
