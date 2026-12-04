@@ -1165,6 +1165,8 @@ export interface BrowserWithCdp extends Browser {
   cdp_url_expires_at: string;
   /** On the create's answer: what a holder of a CDP URL may do. Never changes. */
   cdp_access?: 'full' | 'restricted';
+  /** On the create's answer: whether CDP clients get the page's console calls and uncaught errors. Never changes. */
+  console_events?: boolean;
 }
 
 export interface BrowserCreateOptions {
@@ -1208,6 +1210,10 @@ export interface BrowserCreateOptions {
   /** The page viewport of a headless browser (`window.innerWidth` x `innerHeight`). The window is
    *  sized around it, nothing is emulated, and every tab opens at it. Default: the fingerprint's. */
   viewport?: BrowserViewport;
+  /** `true`: CDP clients (Playwright, Puppeteer) get the page's console calls and uncaught errors,
+   *  and pages can tell a client is attached. Off by default: pages cannot tell, `page.on('pageerror')`
+   *  never fires and `page.on('console')` hears only Chrome's own log entries. Fixed at create. */
+  console_events?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1790,6 +1796,7 @@ export class Platinum {
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
+      if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       if (opts?.record !== undefined) body.record = opts.record;
