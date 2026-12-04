@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-answer-at-restore",
   "pr": 4072,
-  "commit": "f26d783cda62",
+  "commit": "d31474f2d28a",
   "claim": "A restored managed-proxy browser create can answer before its 1.2-1.5 s exit check, its CDP held in the guest until the check passes: 0 of 50 Playwright connects got through early.",
   "rollback": "Leave browsers.answer_at_restore off (the default) and unset limits.org_overrides[org].browserAnswerAtRestore; or revert this PR. With the flag off no hold file is written and the guest proxy's hold loop is one existsSync per upgrade.",
   "metrics": [
@@ -68,7 +68,7 @@
     {
       "id": "apps/api/src/api/browsers.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/(own db) mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (31 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/(fresh clone of a migrated template) mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (31 pass, 0 fail, 3 runs)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With service.ts from gh/main: 30 pass, 1 fail; the managed create did not answer within 5 s while its exit lookup was held open."
