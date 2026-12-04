@@ -216,16 +216,25 @@ fi
 # daemon.json and BuildKit's default config (recipe.ts), but it answers only
 # where it runs: anywhere else every pull first waits ~30 s on a connect to
 # nowhere. So without CI_DOCKER_MIRROR the mirror comes out of both files
-# before dockerd starts; with it, a template that has a daemon.json gets that
-# value as its mirror. Idempotent, never fatal.
+# before dockerd starts; with it, daemon.json gets that value as its mirror,
+# and a plain http:// mirror is also listed as an insecure registry (dockerd
+# talks plain http only to those). A template built without a mirror has no
+# daemon.json: one is written, so the controller's switch alone turns the
+# mirror on. Idempotent, never fatal.
 ci_docker_mirror() {
   local dj="$ROOT/etc/docker/daemon.json" bk="$ROOT/home/runner/.docker/buildx/buildkitd.default.toml"
-  local mirror="${CI_DOCKER_MIRROR:-}" changed=0 out
+  local mirror="${CI_DOCKER_MIRROR:-}" changed=0 out insecure=""
   mirror="${mirror%/}"
+  if [ -n "$mirror" ] && [ ! -s "$dj" ] && command -v jq >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$dj")" && printf '{}\n' > "$dj" || return 1
+  fi
   if [ -s "$dj" ]; then
     command -v jq >/dev/null 2>&1 || { echo "run-job: warn: no jq; daemon.json mirror left as built" >&2; return 0; }
     if [ -n "$mirror" ]; then
-      out="$(jq --arg m "$mirror" 'if ."registry-mirrors" == [$m] then empty else ."registry-mirrors" = [$m] end' "$dj")" || return 1
+      if [[ "$mirror" =~ ^http://([^/]+)$ ]]; then insecure="${BASH_REMATCH[1]}"; fi
+      out="$(jq --arg m "$mirror" --arg h "$insecure" '. as $o | ."registry-mirrors" = [$m]
+        | if $h != "" then ."insecure-registries" = ((."insecure-registries" // []) + [$h] | unique) else . end
+        | if . == $o then empty else . end' "$dj")" || return 1
     else
       out="$(jq 'if has("registry-mirrors") then del(."registry-mirrors") else empty end' "$dj")" || return 1
     fi

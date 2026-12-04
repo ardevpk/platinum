@@ -258,6 +258,22 @@ describe('run-job.sh: the caches beside actions/cache', () => {
     expect(read(on.root, 'home/runner/.docker/buildx/buildkitd.default.toml')).toBe(toml);
   });
 
+  test.skipIf(!Bun.which('jq'))('a template built without a mirror gets the controller\'s: daemon.json written, a plain http one listed as insecure', async () => {
+    const v = vm();
+    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000/' })).code).toBe(0);
+    expect(JSON.parse(read(v.root, 'etc/docker/daemon.json'))).toEqual({ 'registry-mirrors': ['http://10.42.0.1:5000'], 'insecure-registries': ['10.42.0.1:5000'] });
+    // A second start changes nothing; an https mirror is never insecure.
+    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000' })).code).toBe(0);
+    expect(JSON.parse(read(v.root, 'etc/docker/daemon.json'))['insecure-registries']).toEqual(['10.42.0.1:5000']);
+    const s = vm();
+    expect((await runJob(s.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=https://mirror.example.com' })).code).toBe(0);
+    expect(JSON.parse(read(s.root, 'etc/docker/daemon.json'))).toEqual({ 'registry-mirrors': ['https://mirror.example.com'] });
+    // Without the switch, nothing is written.
+    const off = vm();
+    expect((await runJob(off.root, '')).code).toBe(0);
+    expect(existsSync(join(off.root, 'etc/docker/daemon.json'))).toBe(false);
+  });
+
   const APT_CONF = 'etc/apt/apt.conf.d/00platinum-apt-proxy';
   const aptVm = () => { const v = vm(); mkdirSync(join(v.root, 'etc/apt/apt.conf.d'), { recursive: true }); return v; };
 
