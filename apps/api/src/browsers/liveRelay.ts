@@ -10,7 +10,9 @@
 //                   CDP port, an agent's.
 //   cdpMessage      each client message: a live link's goes through its scope's filter
 //                   (liveScope.ts POLICIES); an agent's through the handoff gate while one is
-//                   active on its browser. Everything else is untouched (returns false).
+//                   active on its browser (with the connection's GateState; a refused
+//                   Runtime.evaluate in a named context is followed by that context announced
+//                   again). Everything else is untouched (returns false).
 //                   A live link is never gated, whichever it is: the handoff's own, or any
 //                   other control link (the dashboard's viewer holds one). The gate holds the
 //                   connections that came in with a preview token for the CDP port: the agent's.
@@ -52,7 +54,8 @@ import {
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
-  filter, gateCommand, judgeEvent, parseMessage, POLICIES, screencastFrame, stripAnswer, type FilterState, type LiveMode,
+  evaluationAnswer, filter, gateCommand, heldBy, judgeEvent, newGateState, parseMessage, POLICIES, screencastFrame, stripAnswer, thrownAnswer,
+  type FilterState, type GateState, type HandoffBlock, type LiveMode, type RefusedContext,
 } from './liveScope';
 
 const POLL_MS = 1000;
@@ -82,7 +85,10 @@ type LiveState = {
  *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
  *  the relay's own (negative, from the same counter) and mapped back to the agent's on answer. */
 type Own = { next: number; pending: Set<number>; remap: Map<number, unknown> };
-type CdpTag = { live?: LiveState; agent?: true; own: Own };
+/** An agent's connection: the gate's state for it (liveScope.ts GateState), and its execution
+ *  contexts as Chromium announced them, by session ('' for the browser's own) and id. */
+type AgentState = { gate: GateState; contexts: Map<string, Map<number, any>> };
+type CdpTag = { live?: LiveState; agent?: AgentState; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
 
 // ── what this process knows ─────────────────────────────────────────────────
@@ -248,8 +254,9 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   }
   if (data.previewPort !== BROWSER_PORT) return;
   const own: Own = { next: -1, pending: new Set(), remap: new Map() };
-  d.cdp = { agent: true, own };
-  d.wrapClient = (ws) => { track(ws); return agentClient(ws, own); };
+  const agent: AgentState = { gate: newGateState(), contexts: new Map() };
+  d.cdp = { agent, own };
+  d.wrapClient = (ws) => { track(ws); return agentClient(ws, own, agent); };
   await ensureFresh();
 }
 
@@ -285,11 +292,65 @@ function remappedAnswer(own: Own, m: any): any {
 }
 /** block "all": an answer to a command the agent sent before the handoff (a Runtime.evaluate
  *  awaiting a promise, say) resolves with what the page holds now: it is withheld, with an error
- *  the agent's client can retry on, so nothing waits for it forever. */
-const withheld = (m: any, gateId: string) => JSON.stringify({
-  id: m.id, error: { code: -32000, message: `the answer is withheld: a person has control of this browser (handoff ${gateId}); send the command again once it ends` },
-  ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
-});
+ *  the agent's client can retry on, so nothing waits for it forever. An evaluation's is withheld
+ *  as its script throwing that error (liveScope.ts thrownAnswer: Playwright would read a CDP error
+ *  there as a navigation). */
+const withheld = (m: any, gateId: string) => {
+  const message = `the answer is withheld: ${heldBy(gateId)}`;
+  return evaluationAnswer(m) ? thrownAnswer(m.id, m.sessionId, message) : JSON.stringify({
+    id: m.id, error: { code: -32000, message }, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
+  });
+};
+
+// ── an agent's execution contexts ───────────────────────────────────────────
+
+/** Chromium writes an event with its method first: the context events are read from text that
+ *  starts so, and no other message of the agent's is parsed for this. */
+const CONTEXT_EVENT = '{"method":"Runtime.executionContext';
+const DETACHED_EVENT = '{"method":"Target.detachedFromTarget"';
+const CONTEXTS_PER_SESSION_MAX = 1024;
+
+/** One Chromium message to an agent: its execution contexts as announced (created, destroyed,
+ *  cleared, and a session's when it detaches), with or without a handoff, so a context a handoff
+ *  refuses a Runtime.evaluate in, even one made before it, can be announced again. */
+function trackContexts(cx: AgentState['contexts'], text: string) {
+  if (!text.startsWith(CONTEXT_EVENT) && !text.startsWith(DETACHED_EVENT)) return;
+  const m = parseMessage(text);
+  if (!m) return;
+  const sid = typeof m.sessionId === 'string' ? m.sessionId : '';
+  if (m.method === 'Runtime.executionContextCreated') {
+    const c = m.params?.context;
+    if (!c || typeof c !== 'object' || !Number.isSafeInteger(c.id)) return;
+    let s = cx.get(sid);
+    if (!s) cx.set(sid, (s = new Map()));
+    if (!s.has(c.id) && s.size >= CONTEXTS_PER_SESSION_MAX) s.delete(s.keys().next().value!);
+    s.set(c.id, c);
+  } else if (m.method === 'Runtime.executionContextDestroyed') {
+    cx.get(sid)?.delete(m.params?.executionContextId);
+  } else if (m.method === 'Runtime.executionContextsCleared') {
+    cx.delete(sid);
+  } else if (m.method === 'Target.detachedFromTarget' && typeof m.params?.sessionId === 'string') {
+    cx.delete(m.params.sessionId);
+  }
+}
+
+/** Right after the answer to a Runtime.evaluate the gate refused in a named execution context: the
+ *  context, if it still exists, announced again (Runtime.executionContextCreated as Chromium
+ *  announced it, judged as any event of the handoff). Playwright keeps the outcome of the evaluate
+ *  that sets a context up for the context's life (liveScope.ts RefusedContext); the announcement
+ *  replaces the context with a fresh one, so the refusal is reported once and the next evaluate,
+ *  during the handoff or after it, sets the context up again, with no reconnect and no
+ *  navigation. Playwright dispatches each CDP message in a task of its own (setImmediate), so
+ *  the refusal has settled before the announcement is read. */
+function announceAgain(ws: Ws, agent: AgentState, { sessionId, contextId, uniqueContextId }: RefusedContext, block: HandoffBlock) {
+  const s = agent.contexts.get(sessionId ?? '');
+  const c = contextId !== undefined ? s?.get(contextId) : [...(s?.values() ?? [])].find((x) => x.uniqueId === uniqueContextId);
+  if (!c) return;
+  const event = { method: 'Runtime.executionContextCreated', params: { context: structuredClone(c) }, ...(sessionId ? { sessionId } : {}) };
+  const text = JSON.stringify(event);
+  const out = judgeEvent(event, text, block);
+  if (out !== null) { try { ws.send(out); } catch { /* closed */ } }
+}
 
 /** A live link's own discovery session: Target.setDiscoverTargets on its guest connection, once
  *  the edge leg is attached (it is, by the time a microtask runs). The client's messages wait for
@@ -312,15 +373,17 @@ function activeGate(sbxId: string): HandoffRecord | undefined {
 }
 
 /** An agent's client: Chromium's messages as they came, but while a handoff is active, through
- *  liveScope.ts gateEvent. A dropped message counts as delivered (1 byte), as on a live link.
+ *  liveScope.ts gateEvent. Its execution contexts are tracked either way (trackContexts). A
+ *  dropped message counts as delivered (1 byte), as on a live link.
  *  Under block "all" a screencast frame (one the agent started before the handoff, or Playwright's
  *  video) is dropped and acked by the relay, so Chromium keeps its stream going for after. The
  *  answers to the relay's own acks never reach the agent, during the handoff or after it. */
-function agentClient(ws: Ws, own: Own) {
+function agentClient(ws: Ws, own: Own, agent: AgentState) {
   return {
     data: ws.data,
     send: (m: string | Uint8Array) => {
       if (typeof m !== 'string') return ws.send(m);
+      trackContexts(agent.contexts, m);
       const gate = activeGate(ws.data.sbxId);
       if (!gate && !own.pending.size && !own.remap.size) return ws.send(m);
       const o = parseMessage(m);
@@ -430,8 +493,11 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   }
   const gate = activeGate(ws.data.sbxId);
   if (!gate) return false;
-  const v = gateCommand(text(message), { id: gate.id, block: gate.block });
-  if ('reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
+  const v = gateCommand(text(message), { id: gate.id, block: gate.block }, tag.agent?.gate);
+  if ('reply' in v) {
+    try { ws.send(v.reply); } catch { /* closed */ }
+    if (v.context && tag.agent) announceAgain(ws, tag.agent, v.context, gate.block);
+  }
   else forwardSandboxProxyMessage(ws, gate.block === 'all' ? remapped(tag.own, v.forward) : v.forward);
   return true;
 }

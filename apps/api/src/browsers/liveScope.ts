@@ -30,6 +30,13 @@
 // requests a paused one needs), and no screencast frame, console message, binding call,
 // exception, log entry, dialog text, DOM or accessibility event. Live links are never gated:
 // they are the person's (liveRelay.ts).
+//
+// Every refusal names the handoff and says to retry once it ends, in a shape the agent's client
+// passes on as it is: the agent's script (Runtime.evaluate, Runtime.callFunctionOn) is answered
+// as the script throwing it, since Playwright turns any CDP error there into "Execution context
+// was destroyed" (thrownAnswer); under block "input" a refused action carries to the lookup a
+// Playwright locator action retries with (GateState); and a context a refused Runtime.evaluate
+// named is announced again (RefusedContext), so Playwright does not keep the refusal past it.
 
 import type { Socket } from 'node:net';
 
@@ -168,21 +175,100 @@ const gateError = (id: number, sessionId: unknown, code: number, message: string
   reply: JSON.stringify({ id, error: { code, message }, ...(typeof sessionId === 'string' ? { sessionId } : {}) }),
 });
 
+/** Why the agent is held, in every refusal the gate answers. */
+export const heldBy = (handoffId: string) => `a person has control of this browser (handoff ${handoffId}); retry once it ends`;
+
+/** The agent's script: Runtime.evaluate and Runtime.callFunctionOn. A refusal of one is answered as
+ *  the script throwing it (thrownAnswer), never as a CDP error: Playwright replaces every CDP error
+ *  from these two with "Execution context was destroyed, most likely because of a navigation."
+ *  (crExecutionContext.ts rewriteError, which passes only script exceptions and a closed session),
+ *  and its locator actions retry on that until their timeout. A script exception it reports as it
+ *  is, at once. Puppeteer and a plain CDP client read it as a script error with the same text. */
+const EVALUATIONS = new Set(['Runtime.evaluate', 'Runtime.callFunctionOn']);
+
+/** An evaluation's answer whose script threw `Error: <message>`, in Chromium's shape: the error
+ *  as the result (no object id: nothing in the page backs it) and as exceptionDetails.exception,
+ *  the message in exceptionDetails.text too, for a client that reads only that. */
+export function thrownAnswer(id: unknown, sessionId: unknown, message: string): string {
+  const exception = { type: 'object', subtype: 'error', className: 'Error', description: `Error: ${message}` };
+  return JSON.stringify({
+    id, result: { result: exception, exceptionDetails: { exceptionId: 1, text: message, lineNumber: 0, columnNumber: 0, exception } },
+    ...(typeof sessionId === 'string' ? { sessionId } : {}),
+  });
+}
+
+/** An answer (parsed) that is an evaluation's: a RemoteObject as its result (Runtime.evaluate,
+ *  callFunctionOn, awaitPromise, runScript). */
+export const evaluationAnswer = (m: any) => typeof m?.result?.result?.type === 'string';
+
+/** Actions block "input" refuses that Playwright retries, by reading the page again, until its
+ *  timeout: a locator's click, fill, press or setInputFiles (frames.ts retryWithProgressAndTimeouts
+ *  retries every error but a script exception or a closed session). */
+const RETRIED_ACTION = (method: string) => method.startsWith('Input.') || method === 'DOM.setFileInputFiles';
+
+/** block "input": the evaluation a refused action carries to. A Runtime.callFunctionOn that asks
+ *  for a handle (no returnByValue) is how a client looks its target up again to retry the action:
+ *  each attempt of a Playwright locator action starts with one (frames.ts callOnSelectorHandle).
+ *  One that returns a value goes on: a read, or Playwright's cleanup of the failed attempt (the
+ *  stop of the hit-target interceptor it set in the page, which must run, or the interceptor
+ *  would keep swallowing the person's clicks). */
+const RETRY_LOOKUP = (m: any) => m.method === 'Runtime.callFunctionOn' && m.params?.returnByValue !== true;
+
+/** What the gate keeps for one agent connection across its messages (liveRelay.ts holds one each). */
+export type GateState = {
+  /** block "input": an action just refused (RETRIED_ACTION), and the handoff that refused it. The
+   *  connection's next RETRY_LOOKUP during that handoff is answered with the same refusal,
+   *  thrown, so a Playwright locator action ends with it instead of retrying until its timeout.
+   *  The next one in any other handoff drops it. */
+  refusedAction?: { gate: string; message: string };
+};
+export const newGateState = (): GateState => ({});
+
+/** The execution context a refused Runtime.evaluate named (its session, and contextId or
+ *  uniqueContextId). Playwright sends one to set a context up (its utility and injected scripts:
+ *  ExecutionContext.utilityScript, FrameExecutionContext.injectedScript) and keeps the outcome
+ *  for the context's life: a refusal kept there would answer every later evaluate, click or fill
+ *  in that context, after the handoff too, until the page navigates. The relay announces the
+ *  context again right after the refusal (liveRelay.ts), so the client starts it afresh. */
+export type RefusedContext = { sessionId?: string; contextId?: number; uniqueContextId?: string };
+function refusedContext(m: any): RefusedContext | undefined {
+  const p = m.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};
+  const named = Number.isSafeInteger(p.contextId) ? { contextId: p.contextId as number }
+    : typeof p.uniqueContextId === 'string' ? { uniqueContextId: p.uniqueContextId as string } : undefined;
+  return named && { ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}), ...named };
+}
+
 /**
  * One agent message while a handoff is active: forward it re-serialized, so Chromium reads
- * exactly what was judged, or the CDP error the agent gets instead. A message this gate cannot
- * read as a command is refused, never passed on: Chromium's JSON reader accepts text that
- * JSON.parse refuses (a `\v` escape, a comment, a trailing comma), so "not JSON here" can still
- * be a command there.
+ * exactly what was judged, or the answer the agent gets instead: a CDP error, or for its script a
+ * thrown exception (thrownAnswer), with the execution context a refused Runtime.evaluate named
+ * (RefusedContext). A message this gate cannot read as a command is refused, never passed on:
+ * Chromium's JSON reader accepts text that JSON.parse refuses (a `\v` escape, a comment, a
+ * trailing comma), so "not JSON here" can still be a command there. `st`, the connection's own
+ * (liveRelay.ts), carries a refused action to the next handle lookup; without it each message is
+ * judged alone.
  */
-export function gateCommand(text: string, gate: Gate): { forward: string } | { reply: string } {
-  const held = `a person has control of this browser (handoff ${gate.id}); retry once it ends`;
+export function gateCommand(text: string, gate: Gate, st?: GateState): { forward: string } | { reply: string; context?: RefusedContext } {
+  const held = heldBy(gate.id);
   let m: any;
   try { m = JSON.parse(text); } catch { return gateError(0, undefined, -32700, `Message is not valid JSON, and ${held}`); }
   if (!m || typeof m !== 'object' || Array.isArray(m)) return gateError(0, undefined, -32600, `Message must be an object, and ${held}`);
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
   if (typeof m.method !== 'string') return gateError(id, m.sessionId, -32600, `Message must have a string 'method' property, and ${held}`);
-  if (handoffRefuses(gate.block, m.method)) return gateError(id, m.sessionId, -32000, `${m.method} is refused: ${held}`);
+  if (handoffRefuses(gate.block, m.method)) {
+    const message = `${m.method} is refused: ${held}`;
+    if (EVALUATIONS.has(m.method)) {
+      const context = m.method === 'Runtime.evaluate' ? refusedContext(m) : undefined;
+      return { reply: thrownAnswer(id, m.sessionId, message), ...(context ? { context } : {}) };
+    }
+    if (st && gate.block === 'input' && RETRIED_ACTION(m.method)) st.refusedAction = { gate: gate.id, message };
+    return gateError(id, m.sessionId, -32000, message);
+  }
+  if (st?.refusedAction && RETRY_LOOKUP(m)) {
+    const { gate: by, message } = st.refusedAction;
+    st.refusedAction = undefined;
+    if (by === gate.id) return { reply: thrownAnswer(id, m.sessionId, message) };
+  }
   const release = gate.block === 'all' ? RELEASE_ONLY[m.method] : undefined;
   if (release) {
     const p = m.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};

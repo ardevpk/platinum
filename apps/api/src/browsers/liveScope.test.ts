@@ -3,7 +3,9 @@
 // and that a token's scope cannot be changed by whoever holds it.
 
 import { expect, test } from 'bun:test';
-import { filter, gateCommand, gateEvent, handoffRefuses, parseMessage, screencastFrame, POLICIES, CONTROL_METHODS, RELAY_ANSWERS, VIEW_METHODS } from './liveScope';
+import {
+  filter, gateCommand, gateEvent, handoffRefuses, newGateState, parseMessage, screencastFrame, thrownAnswer, POLICIES, CONTROL_METHODS, RELAY_ANSWERS, VIEW_METHODS,
+} from './liveScope';
 import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './live';
 import { verifyPreviewToken } from '../../../edge/src/previewToken';
 import { previewTokenSecret } from '../hmac';
@@ -230,6 +232,76 @@ test('handoff: a message JSON.parse cannot read is refused, never forwarded; wha
   // forwarded as JSON.stringify of what was judged, one key each.
   const v = gateCommand('{ "id" : 1, "method" : "Runtime.evaluate", "params" : { "expression" : "\\u0031", "expression": "2" } }', { id: 'h', block: 'input' });
   expect(v).toEqual({ forward: '{"id":1,"method":"Runtime.evaluate","params":{"expression":"2"}}' });
+});
+
+/** What the agent reads from a gated message: the CDP error, the exception its script threw, or null when forwarded. */
+const told = (v: { forward: string } | { reply: string }) => {
+  if ('forward' in v) return null;
+  const r = JSON.parse(v.reply);
+  return r.error ? { error: r.error.message } : { thrown: r.result.exceptionDetails.text, description: r.result.exceptionDetails.exception.description };
+};
+
+test('handoff: the agent\'s refused script is answered as the script throwing the refusal, so Playwright reports it as it is', () => {
+  const gate = { id: 'hnd_X', block: 'all' as const };
+  const why = (method: string) => `${method} is refused: a person has control of this browser (handoff hnd_X); retry once it ends`;
+  for (const method of ['Runtime.evaluate', 'Runtime.callFunctionOn']) {
+    const v = gateCommand(JSON.stringify({ id: 7, method, params: { expression: 'document.title', functionDeclaration: '() => 1' }, sessionId: 'S' }), gate);
+    // Chromium's shape for a script that threw: the error as the result and in exceptionDetails, no object id.
+    const exception = { type: 'object', subtype: 'error', className: 'Error', description: `Error: ${why(method)}` };
+    expect(JSON.parse((v as { reply: string }).reply)).toEqual({
+      id: 7, sessionId: 'S', result: { result: exception, exceptionDetails: { exceptionId: 1, text: why(method), lineNumber: 0, columnNumber: 0, exception } },
+    });
+  }
+  // Every other refusal stays a CDP error.
+  for (const method of ['Page.navigate', 'DOM.getDocument', 'Input.insertText', 'Runtime.getProperties']) {
+    expect(told(gateCommand(JSON.stringify({ id: 1, method, params: {} }), gate))).toEqual({ error: why(method) });
+  }
+  // Under block "input" the agent's script runs: it is forwarded.
+  expect(told(gateCommand(JSON.stringify({ id: 1, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' } }), { id: 'hnd_X', block: 'input' }))).toBe(null);
+  expect(thrownAnswer(3, undefined, 'm')).not.toContain('sessionId');
+});
+
+test('handoff block "input": a refused action carries to the connection\'s next handle lookup (Runtime.callFunctionOn), once, in the same handoff', () => {
+  const gate = { id: 'hnd_I', block: 'input' as const };
+  const st = newGateState();
+  const send = (m: object, g = gate) => told(gateCommand(JSON.stringify(m), g, st));
+  const click = 'Input.dispatchMouseEvent is refused: a person has control of this browser (handoff hnd_I); retry once it ends';
+  expect(send({ id: 1, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 1, y: 1 }, sessionId: 'S' })).toEqual({ error: click });
+  // Reads go on, and the refusal waits: a Runtime.evaluate, and a call that returns a value (as
+  // Playwright's cleanup of the attempt, the stop of its hit-target interceptor, does).
+  expect(send({ id: 2, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' })).toBe(null);
+  expect(send({ id: 3, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '(h) => h.stop()', objectId: 'o', returnByValue: true }, sessionId: 'S' })).toBe(null);
+  // The lookup a locator action's next attempt starts with (a handle; on any session: an iframe's
+  // is its own) ends it.
+  expect(send({ id: 4, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' }, sessionId: 'F' })).toEqual({ thrown: click, description: `Error: ${click}` });
+  expect(send({ id: 5, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' }, sessionId: 'S' })).toBe(null);
+  // A file input carries too; a refused navigation (Playwright does not retry page.goto) does not.
+  expect(send({ id: 6, method: 'DOM.setFileInputFiles', params: { files: [], nodeId: 1 } })).toHaveProperty('error');
+  expect(send({ id: 7, method: 'Runtime.callFunctionOn', params: { returnByValue: false } })).toHaveProperty('thrown');
+  expect(send({ id: 8, method: 'Page.navigate', params: { url: 'https://a.example/' } })).toHaveProperty('error');
+  expect(send({ id: 9, method: 'Runtime.callFunctionOn', params: {} })).toBe(null);
+  // A later handoff does not inherit an earlier one's refusal.
+  send({ id: 10, method: 'Input.insertText', params: { text: 'x' } });
+  expect(send({ id: 11, method: 'Runtime.callFunctionOn', params: {} }, { id: 'hnd_J', block: 'input' })).toBe(null);
+  expect(st.refusedAction).toBeUndefined();
+  // Judged alone (no connection state), a read is a read.
+  gateCommand(JSON.stringify({ id: 12, method: 'Input.insertText', params: { text: 'x' } }), gate);
+  expect(told(gateCommand(JSON.stringify({ id: 13, method: 'Runtime.callFunctionOn', params: {} }), gate))).toBe(null);
+});
+
+test('handoff block "all": a refused Runtime.evaluate names the execution context it named, for the relay to announce again', () => {
+  const gate = { id: 'hnd_C', block: 'all' as const };
+  const context = (m: object) => {
+    const v = gateCommand(JSON.stringify(m), gate);
+    expect(JSON.parse((v as { reply: string }).reply).result.exceptionDetails.text).toContain('is refused: a person has control of this browser (handoff hnd_C)');
+    return (v as { context?: object }).context;
+  };
+  expect(context({ id: 1, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 5 }, sessionId: 'S' })).toEqual({ sessionId: 'S', contextId: 5 });
+  expect(context({ id: 2, method: 'Runtime.evaluate', params: { expression: 'setUp()', uniqueContextId: '-77.12' } })).toEqual({ uniqueContextId: '-77.12' });
+  // None: no context named (the session's default), a callFunctionOn (it names an object), or no number.
+  expect(context({ id: 3, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' })).toBeUndefined();
+  expect(context({ id: 4, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o', executionContextId: 9 }, sessionId: 'S' })).toBeUndefined();
+  expect(context({ id: 5, method: 'Runtime.evaluate', params: { expression: '1', contextId: '5' }, sessionId: 'S' })).toBeUndefined();
 });
 
 test('handoff block "all": the releases it keeps carry no overrides', () => {

@@ -30,6 +30,11 @@ const handoff = (over: Partial<HandoffRecord> = {}): HandoffRecord => ({
   expires_at: new Date(Date.now() + 600_000).toISOString(), ended_at: null, note: null, ...over,
 });
 const msg = (m: object) => JSON.stringify(m);
+/** An evaluation's answer whose script threw `Error: <message>` (liveScope.ts thrownAnswer). */
+const thrown = (id: number, message: string, sessionId?: string) => {
+  const exception = { type: 'object', subtype: 'error', className: 'Error', description: `Error: ${message}` };
+  return { id, ...(sessionId ? { sessionId } : {}), result: { result: exception, exceptionDetails: { exceptionId: 1, text: message, lineNumber: 0, columnNumber: 0, exception } } };
+};
 /** A live link's client once the relay's own target discovery is answered, as Chromium answers it. */
 function openLive(ws: any, s: Sent) {
   const client = ws.data.wrapClient(ws);
@@ -378,6 +383,7 @@ test('block "all": an answer to a command sent before the handoff is withheld; o
   await tagCdpSocket(ws.data);
   const client = ws.data.wrapClient(ws);
   // Sent before the handoff: no gate, the gateway forwards it as it is.
+  expect(cdpMessage(ws, msg({ id: 39, method: 'DOM.getOuterHTML', params: { nodeId: 1 }, sessionId: 'S' }))).toBe(false);
   expect(cdpMessage(ws, msg({ id: 40, method: 'Runtime.evaluate', params: { expression: 'waitForCode()', awaitPromise: true, returnByValue: true }, sessionId: 'S' }))).toBe(false);
   _test.gates.set('sbx_A', handoff({ block: 'all' }));
   cdpMessage(ws, msg({ id: 41, method: 'Target.getTargets', params: {} }));
@@ -385,8 +391,12 @@ test('block "all": an answer to a command sent before the handoff is withheld; o
   const relayId = JSON.parse(s.toGuest.at(-1)!).id;
   expect(relayId).toBeLessThan(0);
   client.send(msg({ id: 40, sessionId: 'S', result: { result: { type: 'string', value: '482913' } } }));
-  const late = JSON.parse(s.toClient.at(-1)!);
-  expect(late).toEqual({ id: 40, sessionId: 'S', error: { code: -32000, message: 'the answer is withheld: a person has control of this browser (handoff hnd_A); send the command again once it ends' } });
+  // An evaluation's answer is withheld as its script throwing the refusal (a CDP error there
+  // Playwright reports as a navigation); any other answer as a CDP error.
+  const why = 'the answer is withheld: a person has control of this browser (handoff hnd_A); retry once it ends';
+  expect(JSON.parse(s.toClient.at(-1)!)).toEqual(thrown(40, why, 'S'));
+  client.send(msg({ id: 39, sessionId: 'S', result: { outerHTML: '<input value=482913>' } }));
+  expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 39, sessionId: 'S', error: { code: -32000, message: why } });
   client.send(msg({ id: relayId, result: { targetInfos: [{ targetId: 'T', type: 'page', title: 'Code 482913', url: 'https://a.example/cb?code=482913' }] } }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 41, result: { targetInfos: [{ targetId: 'T', type: 'page', title: '', url: 'https://a.example/cb' }] } });
   // Under block "input" answers pass as they are.
@@ -412,7 +422,7 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   // Chromium answers the evaluate (id 7) with what the person typed: withheld.
   client.send(msg({ id: 7, sessionId: 'S', result: { result: { type: 'string', value: '482913' } } }));
   expect(s.toClient.join('')).not.toContain('482913');
-  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('the answer is withheld');
+  expect(JSON.parse(s.toClient.at(-1)!).result.exceptionDetails.text).toContain('the answer is withheld');
   // And the release's answer comes back under the agent's id 7.
   client.send(msg({ id: sent.id, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 7, sessionId: 'S', result: {} });
@@ -422,4 +432,69 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   _test.gates.delete('sbx_A');
   client.send(msg({ id: late, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 8, sessionId: 'S', result: {} });
+});
+
+test('block "all": right after refusing a Runtime.evaluate in a named context, the relay announces the context again, as Chromium announced it', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const ctx = (id: number, frameId: string, over: object = {}) => ({
+    id, origin: 'https://a.example', name: '', uniqueId: `-1.${id}`, auxData: { isDefault: true, type: 'default', frameId }, ...over,
+  });
+  const utility = ctx(6, 'F', { name: '__utility', auxData: { isDefault: false, type: 'isolated', frameId: 'F' } });
+  // Before the handoff: the main world and an isolated one on page session S, and a context on session D.
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(5, 'F') }, sessionId: 'S' }));
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: utility }, sessionId: 'S' }));
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'G') }, sessionId: 'D' }));
+  _test.started(handoff({ block: 'all' }));
+  // During it, one made by the person's navigation.
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(7, 'F') }, sessionId: 'S' }));
+  const refuse = (id: number, params: object, sessionId: string) => {
+    const n = s.toClient.length;
+    expect(cdpMessage(ws, msg({ id, method: 'Runtime.evaluate', params, sessionId }))).toBe(true);
+    const out = s.toClient.slice(n).map((m) => JSON.parse(m));
+    expect(out[0]).toEqual(thrown(id, 'Runtime.evaluate is refused: a person has control of this browser (handoff hnd_A); retry once it ends', sessionId));
+    return out.slice(1);
+  };
+  const again = (context: object, sessionId: string) => [{ method: 'Runtime.executionContextCreated', params: { context }, sessionId }];
+  expect(refuse(1, { expression: 'setUp()', contextId: 5 }, 'S')).toEqual(again(ctx(5, 'F'), 'S'));
+  expect(refuse(2, { expression: 'setUp()', uniqueContextId: '-1.6' }, 'S')).toEqual(again(utility, 'S'));
+  expect(refuse(3, { expression: 'setUp()', contextId: 7 }, 'S')).toEqual(again(ctx(7, 'F'), 'S'));
+  // Not again: the session's default context (none named), and one Chromium has since destroyed,
+  // cleared, or whose session detached.
+  expect(refuse(4, { expression: '1' }, 'S')).toEqual([]);
+  client.send(msg({ method: 'Runtime.executionContextDestroyed', params: { executionContextId: 7, executionContextUniqueId: '-1.7' }, sessionId: 'S' }));
+  expect(refuse(5, { expression: 'setUp()', contextId: 7 }, 'S')).toEqual([]);
+  client.send(msg({ method: 'Target.detachedFromTarget', params: { sessionId: 'D', targetId: 'TD' } }));
+  expect(refuse(6, { expression: 'setUp()', contextId: 1 }, 'D')).toEqual([]);
+  client.send(msg({ method: 'Runtime.executionContextsCleared', params: {}, sessionId: 'S' }));
+  expect(refuse(7, { expression: 'setUp()', contextId: 5 }, 'S')).toEqual([]);
+  expect(s.toGuest).toEqual([]);
+});
+
+test('block "input": the agent\'s refused click carries to its next handle lookup in that handoff, and no further', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const h = handoff({ id: 'hnd_I', block: 'input' });
+  _test.started(h);
+  const call = (id: number) => msg({ id, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o' }, sessionId: 'S' });
+  expect(cdpMessage(ws, call(1))).toBe(true);
+  expect(cdpMessage(ws, msg({ id: 2, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x: 1, y: 1 }, sessionId: 'S' }))).toBe(true);
+  // Playwright's cleanup of the attempt (a call that returns a value) runs; its next lookup is refused.
+  expect(cdpMessage(ws, msg({ id: 8, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '(h) => h.stop()', objectId: 'i', returnByValue: true }, sessionId: 'S' }))).toBe(true);
+  expect(cdpMessage(ws, call(3))).toBe(true);
+  expect(cdpMessage(ws, call(4))).toBe(true);
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1, 8, 4]);
+  const why = 'Input.dispatchMouseEvent is refused: a person has control of this browser (handoff hnd_I); retry once it ends';
+  expect(s.toClient.map((m) => JSON.parse(m))).toEqual([{ id: 2, sessionId: 'S', error: { code: -32000, message: why } }, thrown(3, why, 'S')]);
+  // Refused again, then the handoff ends: the read after it is the agent's, untouched, and the
+  // next handoff's first read is not answered with the last one's refusal.
+  cdpMessage(ws, msg({ id: 5, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S' }));
+  _test.ended({ ...h, status: 'done' });
+  expect(cdpMessage(ws, call(6))).toBe(false);
+  _test.started({ ...h, id: 'hnd_J' });
+  expect(cdpMessage(ws, call(7))).toBe(true);
+  expect(JSON.parse(s.toGuest.at(-1)!).id).toBe(7);
 });
