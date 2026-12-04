@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
+  uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
+  `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
+  carries `console_events`.
 - `browsers.create({ proxy: { type: 'managed', state, city, asn, network } })` targets the residential exit by ISO 3166-2
   state, city, autonomous system number, or the mobile pool, where the deployment's providers serve it (400
   `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`, `exit_region` and

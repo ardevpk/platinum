@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
+  `console_events: true` to turn them on.
 - `browser_create`'s managed proxy takes `state` (ISO 3166-2), `city`, `asn` and `network: 'mobile'`; the result names
   the exit's city and says when the exit lookup placed it outside the state or city asked for.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
