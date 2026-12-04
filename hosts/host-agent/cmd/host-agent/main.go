@@ -1078,6 +1078,9 @@ func main() {
 	// agent left for the VMs just recovered, bind the ones without, and start
 	// reporting (netmeter.go). AFTER recoverRunningVMs, which fills vms[].
 	netMeterReconcile()
+	// 1.526. Flood guard: per-sandbox packet-rate limits, off unless a
+	// PT_VM_FLOOD_* flag is set (floodguard.go).
+	floodGuardStart()
 	go func() { defer guard("netMeterReport"); netMeterReportLoop() }()
 	go func() { defer guard("cellState"); cellStateLoop() }()
 	go func() { defer guard("claimedIPs"); claimedIPsLoop() }()
@@ -1240,6 +1243,8 @@ func main() {
 			reconcileProxyInput()
 			// Egress meter self-heal: table, rules, and a counter per VM.
 			netMeterReconcile()
+			// Flood guard self-heal and over-limit log (a no-op while off).
+			floodGuardReconcile()
 		}
 	}()
 	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
