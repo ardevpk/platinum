@@ -35,12 +35,12 @@
       "without_change": "With createSession's soft-field fallback disabled (a vendor default the deployment does not serve is refused instead of dropped), contractMore.test.ts and routesMore.test.ts fail 13 of 35: every Browser Use create, every Anchor create, and the release and scope checks built on them."
     },
     {
-      "id": "apps/api/src/compat/browsers/idleEnd.test.ts and idleEnd.int.test.ts (idle Kernel and Anchor sessions END: profile saved, then deleted)",
+      "id": "apps/api/src/compat/browsers/idleEnd.test.ts, idleEnd.int.test.ts, heldActivity.test.ts (idle Kernel and Anchor sessions END; an open connection, a handoff, a claim re-check keep them)",
       "kind": "integration",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.test.ts: 7 pass; DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.int.test.ts: 2 pass, 0 fail",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.test.ts src/compat/browsers/heldActivity.test.ts: 17 pass; DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.int.test.ts: 5 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the fresh-start grace removed from idleRows, idleEnd.int.test.ts fails 1 of 2: a session started a minute ago after an hour idle is selected to end (freshStart)."
+      "without_change": "Each mutation fails idleEnd.int.test.ts 1 of 5: no handoff skip (a held browser is selected), no keep-paused for a profile this layer saves (selected to delete unsaved), no delete mark in the claim (a second pass claims it too), no deleted_at guard on the record (an owner's delete is recorded as an idle end); no fresh-start grace selects a just-started browser."
     },
     {
       "id": "apps/api/src/compat/browsers/routesMore.test.ts::Anchor profiles made from one session are capped where its end saves them",
