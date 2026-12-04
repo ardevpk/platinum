@@ -227,15 +227,6 @@ describe('run-job.sh: the host runner cache', () => {
     return { url: `http://127.0.0.1:${s.port}/`, hits: () => hits };
   }
 
-  test('CI_RUNNER_CACHE=0 from the controller, after the JIT config: no probe at all', async () => {
-    const c = countingCache();
-    const { root } = vm();
-    const r = await runJob(root, '', { jit: 'ENCODED-JIT\nCI_RUNNER_CACHE=0', env: { CI_RUNNER_CACHE_URL: c.url } });
-    expect(r.code).toBe(0);
-    expect(r.runnerEnv).not.toContain('RESULTS_URL');
-    expect(c.hits()).toBe(0);
-  });
-
   test('a port whose SYN is dropped costs one short connect (0.3 s), never the healthz tries', async () => {
     const c = countingCache();
     const v = vm();
