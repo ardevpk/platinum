@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-display-stream",
   "pr": 4018,
-  "commit": "98ba9ade67ce72007acdd25ef11f708396a21f67",
+  "commit": "f7ec7d0d68f12ecc7ac694576479086d860741a2",
   "claim": "A headful browser's live view streams its whole display (Xtigervnc, noVNC) at 31 ms key to pixel against the screencast's 110 ms; control input stays on CDP.",
   "rollback": "Revert this PR on main: the headful recipe goes back to Xvfb and rebuilds itself under the old name, live links lose screen_url, and the views keep the CDP screencast. Nothing is stored.",
   "metrics": [
@@ -99,10 +99,10 @@
     {
       "id": "apps/api/src/browsers/live.e2e.test.ts",
       "kind": "e2e",
-      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/live.e2e.test.ts (16 pass)",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/live.e2e.test.ts (17 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With liveScope.ts of ad944644e, a control link's Ctrl+T, Ctrl+W, Ctrl+= and Ctrl+Shift+Q were refused 0 of 4 and Ctrl+= zoomed the page to devicePixelRatio 1.1; with the filter 4 of 4 are refused, devicePixelRatio stays 1, and Ctrl+A, C, V still edit (hellohello)."
+      "without_change": "With liveScope.ts of ad944644e, a control link's Ctrl+T, Ctrl+W, Ctrl+= and Ctrl+Shift+Q were refused 0 of 4 and Ctrl+= zoomed the page to devicePixelRatio 1.1; with that of 379da2c1e, the virtual keys 235 and 236 and Shift+Escape were refused 0 of 3. With the filter all are refused and typing and editing still work."
     },
     {
       "id": "apps/api/src/browsers/guest/screen.xvnc.e2e.test.ts",
@@ -115,10 +115,10 @@
     {
       "id": "apps/api/src/browsers/liveScope.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/liveScope.test.ts (18 pass)",
+      "command": "cd apps/api && bun test src/browsers/liveScope.test.ts (19 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With liveScope.ts of ad944644e the two new key tests fail: Ctrl+T, Ctrl+W, Ctrl+=, F12, Alt+D and the rest are forwarded to Chromium."
+      "without_change": "With liveScope.ts of ad944644e the Ctrl key tests fail (Ctrl+T, Ctrl+W, Ctrl+=, F12, Alt+D forwarded); with that of 379da2c1e the new test fails: 235, 236 and Shift+Escape are forwarded."
     }
   ],
   "not_measured": [
