@@ -67,17 +67,25 @@ const PROBE = `(async () => {
   const best = (f) => { f(); let m = Infinity; for (let i = 0; i < 5; i++) { const t = performance.now(); f(); m = Math.min(m, performance.now() - t); } return m; };
   const tableMs = best(() => console.table(big)); const logMs = best(() => console.log(big));
   const gl = document.createElement('canvas').getContext('webgl'); const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  const net = (c) => [c.rtt, c.downlink, c.effectiveType];
+  // A worker loaded from the site's URL (the server's /w.js), and about:blank frames, one moved to
+  // this page's URL by document.open.
+  const urlWorker = await new Promise((res) => { const w = new Worker('/w.js'); w.onmessage = (e) => res(e.data); });
+  const blank = document.createElement('iframe'); document.body.append(blank);
+  const opened = document.createElement('iframe'); document.body.append(opened);
+  opened.contentDocument.open(); opened.contentDocument.write('<p>x</p>'); opened.contentDocument.close();
   const worker = await new Promise((res) => { const w = new Worker(URL.createObjectURL(new Blob([
     'let h=0;Error.prepareStackTrace=()=>{h++};console.log(new Error("w"));Error.prepareStackTrace=undefined;'
     + 'const c=new OffscreenCanvas(1,1).getContext("webgl");const e=c&&c.getExtension("WEBGL_debug_renderer_info");'
-    + 'postMessage({h,ua:navigator.userAgent,hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,gl:c&&c.getParameter(e.UNMASKED_RENDERER_WEBGL),rtt:navigator.connection.rtt})']))); w.onmessage = (e) => res(e.data); });
+    + 'postMessage({h,ua:navigator.userAgent,hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,gl:c&&c.getParameter(e.UNMASKED_RENDERER_WEBGL),rtt:navigator.connection.rtt,dl:navigator.connection.downlink,ect:navigator.connection.effectiveType})']))); w.onmessage = (e) => res(e.data); });
   return {
     hit, worker, tableMs, logMs, ua: navigator.userAgent, brands: navigator.userAgentData.brands.map((b) => b.brand),
     hc: navigator.hardwareConcurrency, dm: navigator.deviceMemory, gl: gl && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL),
     screen: [screen.width, screen.height, screen.availHeight], outer: [outerWidth, outerHeight],
     langs: navigator.languages, locale: Intl.DateTimeFormat().resolvedOptions().locale, tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
     voices: speechSynthesis.getVoices().length, notification: typeof Notification, devices: (await navigator.mediaDevices.enumerateDevices()).length,
-    rtt: navigator.connection.rtt,
+    rtt: navigator.connection.rtt, dl: navigator.connection.downlink, ect: navigator.connection.effectiveType,
+    nets: { page: net(navigator.connection), urlWorker, blank: net(blank.contentWindow.navigator.connection), opened: net(opened.contentWindow.navigator.connection) },
     native: [Navigator.prototype.__lookupGetter__('deviceMemory'), WebGLRenderingContext.prototype.getParameter, console.log, Function.prototype.toString]
       .map((f) => Function.prototype.toString.call(f)),
     // A frame's toString on this realm's functions (each realm has its own registry).
@@ -92,7 +100,9 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   const fp = fingerprintFor('e2e', { country: 'DE' }, chromeVersion());
   const c = await launch(fp, PORT);
   // A page of its own origin, as any site (a data: URL is opaque and may not start a blob Worker).
-  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
+  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (q) => new URL(q.url).pathname === '/w.js'
+    ? new Response('const c=navigator.connection;postMessage([c.rtt,c.downlink,c.effectiveType])', { headers: { 'content-type': 'text/javascript' } })
+    : new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
   procs.push({ kill: () => site.stop(true) });
   const { targetId } = await c.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/` });
   const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
@@ -116,7 +126,21 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   expect([r.hc, r.worker.hc]).toEqual([fp.hardwareConcurrency, fp.hardwareConcurrency]);
   expect([r.dm, r.worker.dm]).toEqual([fp.deviceMemory, fp.deviceMemory]);
   expect([r.gl, r.worker.gl]).toEqual([fp.webgl.renderer, fp.webgl.renderer]);
-  expect([r.rtt, r.worker.rtt]).toEqual([fp.network.rtt, fp.network.rtt]);
+  // navigator.connection as Chromium shows it: on the page's host, the drawn figures times a
+  // multiplier of 0.90 to 1.10, then rounded; in the blob worker (no host), only rounded.
+  const { rtt, downlink, effectiveType } = fp.network;
+  const steps = Array.from({ length: 21 }, (_, i) => 0.9 + i / 100);
+  expect(steps.map((m) => Math.round(rtt * m / 50) * 50)).toContain(r.rtt);
+  expect(steps.map((m) => Math.round(Math.min(downlink * m, 10) * 20) / 20)).toContain(r.dl);
+  expect([r.worker.rtt, r.worker.dl]).toEqual([Math.round(rtt / 50) * 50, downlink]);
+  expect([r.ect, r.worker.ect]).toEqual([effectiveType, effectiveType]);
+  // As in Chromium: a worker from the site's URL reads the page's figures, an about:blank frame the
+  // host-less ones until document.open gives it the page's URL. (This fingerprint's figures differ
+  // between the page's host and none: 9.8 against 10 Mbit/s.)
+  const hostless = [Math.round(rtt / 50) * 50, downlink, effectiveType];
+  expect(r.nets.page).not.toEqual(hostless);
+  expect(r.nets).toEqual({ page: r.nets.page, urlWorker: r.nets.page, blank: hostless, opened: r.nets.page });
+  expect(effectiveType).toBe('4g');
   expect(r.screen).toEqual([fp.screen.width, fp.screen.height, fp.screen.height - fp.workArea.top - fp.workArea.bottom]);
   expect(r.outer).toEqual([fp.window.width, fp.window.height]);
   expect(r.langs).toEqual(fp.languages);

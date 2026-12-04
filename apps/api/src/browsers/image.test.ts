@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
-  DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
+  DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
   UNBLOCK_PERMISSIONS,
 } from './image';
@@ -354,6 +354,30 @@ test('headful Chromium draws a maximized X11 window with WebGL, and keeps every 
   expect(HEADFUL_EXPANDED).not.toContain('--window-size=');
   expect(HEADFUL_EXPANDED).not.toContain('--screen-info=');
   expect(HEADFUL_EXPANDED).toContain('"--user-agent=$PT_BROWSER_UA"');
+});
+
+test('headful openbox keeps a top bar out of the maximized window: the image config plus margins, else a minimal one, said', () => {
+  const display = guestFiles(HEADFUL_SUPERVISOR)['display.sh'];
+  const lines = display.split('\n');
+  const conf = [lines.find((l) => l.startsWith("m='"))!, lines.find((l) => l.startsWith('sed '))!].join('\n');
+  expect(conf).toContain('/etc/xdg/openbox/rc.xml');
+  expect(display).toContain('openbox --sm-disable --config-file $o\n');
+  expect(conf).toContain(' o=$R/openbox.xml\n');
+  const run = (rc: string | null) => {
+    const d = mkdtempSync(join(tmpdir(), 'openbox-'));
+    if (rc !== null) writeFileSync(join(d, 'rc.xml'), rc);
+    const r = Bun.spawnSync(['sh', '-c', `R=${d}\n${conf.replaceAll('/etc/xdg/openbox/rc.xml', join(d, 'rc.xml'))}`]);
+    return { log: r.stdout.toString() + r.stderr.toString(), xml: readFileSync(join(d, 'openbox.xml'), 'utf8') };
+  };
+  const margins = '<margins><top>32</top></margins>';
+  expect(HEADFUL_WORK_AREA).toEqual({ top: 32, bottom: 0 });
+  // The image's config, shaped as the pinned one (its mouse bindings matter): kept, the margins added last.
+  const image = '<?xml version="1.0"?>\n<openbox_config xmlns="http://openbox.org/3.4/rc">\n  <theme><name>kernel-light</name></theme>\n  <mouse/>\n</openbox_config>\n';
+  expect(run(image)).toEqual({ log: '', xml: image.replace('</openbox_config>', `${margins}</openbox_config>`) });
+  // None in the image (sed says so in the log), or one with nowhere to put them: a minimal config that still has the bar.
+  const minimal = `<openbox_config>${margins}</openbox_config>\n`;
+  expect(run(null)).toMatchObject({ xml: minimal, log: expect.stringContaining('rc.xml') });
+  expect(run('<openbox_config/>').xml).toBe(minimal);
 });
 
 test('a headful template never serves a headless create, nor the other way round', () => {

@@ -13,7 +13,7 @@
 // native one it replaced.
 
 /* eslint-disable no-extend-native */
-function ptStealth(fp, inWorker) {
+function ptStealth(fp, inWorker, workerHost) {
   'use strict';
   const g = globalThis;
   // What this script calls once the page runs, taken now, before any script of the page's: a page
@@ -83,6 +83,16 @@ function ptStealth(fp, inWorker) {
     defineProperty(proto, prop, { ...d, value: fn });
   };
 
+  /** navigator.connection on this site: the fingerprint's figures for it (fingerprint.ts
+   *  siteFigures), picked on each read by the host as Chromium does (an about:blank frame takes
+   *  its parent's after document.open), and the effective type. A read calls nothing a page can
+   *  replace: Reflect.apply and charCodeAt are taken now, and a window's location is unforgeable. */
+  function connection(NP, { sites, effectiveType }, host, apply = Reflect.apply, code = ''.charCodeAt) {
+    const site = (i) => { const s = host(); let h = 0; for (let j = 0; j < s.length; j++) h = h * 31 + apply(code, s, [j]) >>> 0; return sites[s ? h % 21 : 21][i]; };
+    const n = { rtt: () => site(0), downlink: () => site(1), effectiveType: () => effectiveType };
+    for (const k in n) getter(NP, k, (orig) => function () { apply(orig, this, []); return n[k](); });
+  }
+
   // navigator.deviceMemory: the native getter first, so a wrong receiver throws its own TypeError.
   const nav = inWorker ? g.WorkerNavigator : g.Navigator;
   if (fp.deviceMemory) getter(nav && nav.prototype, 'deviceMemory', (orig) => function () { apply(orig, this, []); return fp.deviceMemory; });
@@ -108,11 +118,9 @@ function ptStealth(fp, inWorker) {
 
   // navigator.connection: headless Chromium has no network quality estimate (rtt 0). A CDP
   // override of it does not outlive a renderer swap, so it is set here, in pages and workers.
-  if (fp.network && g.NetworkInformation) {
-    const NP = g.NetworkInformation.prototype;
-    getter(NP, 'rtt', (orig) => function () { apply(orig, this, []); return fp.network.rtt; });
-    getter(NP, 'downlink', (orig) => function () { apply(orig, this, []); return fp.network.downlink; });
-  }
+  // A worker's host is its URL's, from the CDP proxy (workerHost; none for a blob or data worker,
+  // as in Chromium): reading a worker's location before its own script runs hangs it (Chromium 159).
+  if (fp.network?.sites && g.NetworkInformation) connection(g.NetworkInformation.prototype, fp.network, inWorker ? () => workerHost || '' : () => g.location.hostname);
 
   // Speech voices: the guest has no speech service, so Chromium lists none; a desktop Chrome
   // lists its network voices at least. Voices of our own are SpeechSynthesisVoice objects whose

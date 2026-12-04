@@ -76,6 +76,12 @@ export const HEADFUL_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
 
 /** The headful browser's screen: what screen.width/height, colorDepth and devicePixelRatio read. */
 export const HEADFUL_SCREEN = { width: 1920, height: 1080, depth: 24, dpi: 96 } as const;
+/** The headful screen's work area: the screen less a 32 px top bar, as on a GNOME desktop (the
+ *  headless Linux fingerprint's, fingerprint.ts WORK_AREA). The window manager keeps it free
+ *  (HEADFUL_DISPLAY), so screen.availHeight reads 1048 and the maximized window sits below it.
+ *  With none, availHeight was the screen's own and the window covered it all: creepjs counted
+ *  both as headless (like-headless 50% headful against 38% headless, Dev 2026-12-03). */
+export const HEADFUL_WORK_AREA = { top: 32, bottom: 0 } as const;
 
 /** Chromium's profile, on the sandbox root disk so a pause keeps it. The in-guest profile
  *  capture reads its localStorage database (profiles.ts). */
@@ -168,9 +174,9 @@ export const CHROMIUM_FLAGS = [
  * The headful browser's flags: the headless list without what makes it headless and what a
  * desktop Chromium never has. No --headless, an X11 window instead of the headless platform,
  * and scrollbars kept (a desktop Chromium's take 15 px of the viewport; none at all is a tell).
- * The window is maximized by the window manager, so outerWidth/outerHeight are the screen's;
- * with --window-size beside it Chromium mapped a 1919x1079 window that was never maximized
- * (rig, 2026-11-29), so it has none.
+ * The window is maximized by the window manager, so outerWidth/outerHeight are the work area's
+ * (HEADFUL_WORK_AREA); with --window-size beside it Chromium mapped a 1919x1079 window that was
+ * never maximized (rig, 2026-11-29), so it has none.
  *
  * WebGL: SwiftShader (CPU) serves WebGL and WebGL2, as in the headless list (which already
  * carries --enable-unsafe-swiftshader and no --disable-software-rasterizer). The GPU process runs unsandboxed like every other Chromium
@@ -357,9 +363,16 @@ const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && DISPLAY=${X_DIS
  * false). Both as the browser user, each restarted on its own when it exits; a lost display
  * takes Chromium with it, and Chromium's loop waits for the display before starting it again.
  * The socket directory is made afresh by root (a symlink left there is removed, not followed).
+ * openbox reads the image's own config with margins added, root's in the run directory: they keep
+ * the work area's top bar (HEADFUL_WORK_AREA) out of a maximized window and out of _NET_WORKAREA,
+ * which Chromium reads for screen.avail*. An image with no config to add them to (sed says so in
+ * the log) gets a minimal one: the window still leaves the bar the fingerprint says is there.
  */
+const OPENBOX_RC = '/etc/xdg/openbox/rc.xml';
 const HEADFUL_DISPLAY = `X=${X_SOCKETS}
 rm -rf $X /tmp/.X1-lock; mkdir -m 1777 $X || exit 1
+m='<margins><top>${HEADFUL_WORK_AREA.top}</top></margins>' o=$R/openbox.xml
+sed "s#</openbox_config>#$m&#" ${OPENBOX_RC} >$o; grep -q margins $o || echo "<openbox_config>$m</openbox_config>" >$o
 (while :; do
   ${AS_BROWSER} Xvfb ${X_DISPLAY} -screen 0 ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height}x${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp
   echo "[pt-browser] the display server exited ($?); starting it again"
@@ -368,7 +381,7 @@ rm -rf $X /tmp/.X1-lock; mkdir -m 1777 $X || exit 1
 done) &
 (while :; do
   until [ -S $X/X1 ]; do sleep 0.1; done
-  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable
+  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable --config-file $o
   echo "[pt-browser] the window manager exited ($?); starting it again"
   sleep 0.5
 done) &

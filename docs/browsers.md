@@ -107,7 +107,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 ### Headful browsers
 
-With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
+With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen below a 32-pixel top bar, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen with 1048 pixels of it available, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080 and its top bar; the rest of the fingerprint applies) and with `proxy`.
 
 ```ts
 const browser = await client.browsers.create({ headful: true });
@@ -863,7 +863,7 @@ Every browser presents one consistent desktop Chrome. The user agent and client 
 `HeadlessChrome` and agree with the platform. The browser also reports a real screen and window
 size, core and memory counts, a WebGL GPU, languages, locale, timezone, network figures and
 speech voices. The same values hold in every page, frame and worker, whatever client library
-you connect with.
+you connect with. Only the network figures vary a little from site to site, as Chrome's do.
 
 The fingerprint is drawn from the saved profile when you pass `profile_id`, and from the browser
 otherwise. So every browser you start from one profile is the same machine.
@@ -873,7 +873,7 @@ otherwise. So every browser you start from one profile is the same machine.
 | `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. Default: the proxy's `country` when you give one, else the country a lookup through the proxy finds. Either must be in this list; otherwise `US`. |
 | `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
 | `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
-| `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
+| `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. With `windows` or `mac`, the fonts and text rendering are still Linux's, so fingerprint checkers that compare them with the OS flag the browser. Keep `linux` unless a site needs another OS. |
 
 The fingerprint covers 200 countries. That is every ISO country of 100,000 people or more, and all
 of the EU and EEA. Each country leads with its main language, then English. Its timezones are
