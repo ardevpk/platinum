@@ -45,7 +45,7 @@ import { db } from '../db/client';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
-import { heldActivity, sandboxEndsOnIdle, touchHeld } from '../compat/browsers/heldActivity';
+import { dropHeldBeat, heldActivity, sandboxEndsOnIdle, touchHeld, writeHeldBeat } from '../compat/browsers/heldActivity';
 import { BROWSER_PORT } from './image';
 import { browsers } from './schema';
 import {
@@ -168,8 +168,10 @@ function pollOnce(): Promise<void> {
 }
 
 /** A CDP or live-view socket held open keeps a browser that ends on idle (a compat Kernel or Anchor
- *  session) in use, as those vendors count an open connection (compat/browsers/heldActivity.ts). */
-export const idleEndHold = heldActivity({ endsOnIdle: sandboxEndsOnIdle, touch: touchHeld });
+ *  session) in use, as those vendors count an open connection: this process's beat lists it, and the
+ *  idle sweep never ends a session a live process holds (compat/browsers/heldActivity.ts). server.ts
+ *  starts the beat at boot. */
+export const idleEndHold = heldActivity({ endsOnIdle: sandboxEndsOnIdle, touch: touchHeld, heartbeat: writeHeldBeat, dropBeat: dropHeldBeat });
 
 function track(ws: Ws) {
   void idleEndHold.hold(ws).catch(() => {});

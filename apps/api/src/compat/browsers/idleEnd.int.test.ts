@@ -10,7 +10,8 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../../
 import { browserDeleting } from '../../browsers/lifetimeKey';
 import { db } from '../../db/client';
 import { BOOK } from './core/mapping';
-import { IDLE_END_TRIED, claimIdle, idleEndReason, idleRows, markTried, recordEnded, releaseClaim, stillIdle, type IdleRow } from './idleEnd';
+import { IDLE_END_TRIED, beatsFresh, claimIdle, idleEndReason, idleRows, markTried, pruneBeats, recordEnded, releaseClaim, stillIdle, type IdleRow } from './idleEnd';
+import { HELD_KEY_PREFIX, dropHeldBeat, writeHeldBeat } from './heldActivity';
 
 const pg = intPg();
 let orgId = '';
@@ -91,6 +92,73 @@ dbTest('selected: idle past the window, its slack and its fresh-start grace, or 
   expect((await selected()).sort()).toEqual(['anchorIdle', 'idleRunning', 'pausedIdle', 'runningPersist', 'triedLongAgo']);
   // Least recently tried first: never tried ones, then the one tried an hour ago.
   expect((await selected()).at(-1)).toBe('triedLongAgo');
+});
+
+const beatKeys: string[] = [];
+/** A process's held-socket beat, `agoMs` old by the database clock. */
+async function beat(name: string, agoMs: number, held: string[], all = false) {
+  const key = `${HELD_KEY_PREFIX}test-${orgId}.${name}`;
+  beatKeys.push(key);
+  await pg`INSERT INTO region_state (key, value) VALUES (${key}, jsonb_build_object(
+             'at', (floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000) - ${agoMs}::bigint)::bigint,
+             'held', ${pg.json(held)}::jsonb, 'all', ${all}::boolean))
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+}
+const dropBeats = async () => { for (const k of beatKeys.splice(0)) await pg`DELETE FROM region_state WHERE key = ${k}`; };
+const ALL_SELECTED = ['anchorIdle', 'idleRunning', 'pausedIdle', 'runningPersist', 'triedLongAgo'];
+
+dbTest('the held-socket registry: a held session is never selected; a stale live beat blocks every end; an expired one blocks nothing', async () => {
+  try {
+    // A live process holds idleRunning: only that one is kept; a fresh idle beat blocks nothing.
+    await beat('p1', 1_000, [sbx.idleRunning]);
+    await beat('p2', 2_000, []);
+    expect([(await selected()).sort(), await beatsFresh()]).toEqual([ALL_SELECTED.filter((n) => n !== 'idleRunning'), true]);
+    // A held claim is refused too, and a re-check of a claim made before the socket opened fails.
+    expect(await claimIdle(await rowOf('idleRunning'))).toBeNull();
+    // Another live process stopped beating (60 s, past HELD_STALE_MS): what it holds is unknown,
+    // so nothing is selected, idle beat or not.
+    await beat('p3', 60_000, []);
+    expect([await selected(), await beatsFresh()]).toEqual([[], false]);
+    // Gone for 10 minutes (past HELD_EXPIRE_MS): a dead process holds no sockets, it blocks nothing.
+    await beat('p3', 600_000, [sbx.anchorIdle]);
+    expect([(await selected()).sort(), await beatsFresh()]).toEqual([ALL_SELECTED.filter((n) => n !== 'idleRunning'), true]);
+    // One that holds more than it can list holds them all.
+    await beat('p4', 1_000, [], true);
+    expect(await selected()).toEqual([]);
+    // Pruned an hour after it beat.
+    await beat('p5', 3_700_000, []);
+    await pruneBeats();
+    const left = await pg`SELECT key FROM region_state WHERE key = ${beatKeys.at(-1)!}`;
+    expect(left.length).toBe(0);
+  } finally {
+    await dropBeats();
+  }
+  expect((await selected()).sort()).toEqual(ALL_SELECTED);
+});
+
+dbTest('the beat this process writes is the one the sweep reads, and a graceful shutdown removes it', async () => {
+  try {
+    await writeHeldBeat([sbx.anchorIdle]);
+    expect((await selected()).sort()).toEqual(ALL_SELECTED.filter((n) => n !== 'anchorIdle'));
+    await writeHeldBeat('all');
+    expect(await selected()).toEqual([]);
+  } finally {
+    await dropHeldBeat();
+  }
+  expect((await selected()).sort()).toEqual(ALL_SELECTED);
+});
+
+dbTest('a socket opened after the claim voids it', async () => {
+  const r = await rowOf('runningPersist');
+  const c = (await claimIdle(r))!;
+  expect(await stillIdle(r, c)).toBe(true);
+  try {
+    await beat('p6', 0, [r.sandbox_id]);
+    expect(await stillIdle(r, c)).toBe(false);
+  } finally {
+    await dropBeats();
+    await releaseClaim(r, c);
+  }
 });
 
 dbTest('the claim takes the delete mark start and resume refuse, once; activity after it voids it; the mark goes back clean', async () => {

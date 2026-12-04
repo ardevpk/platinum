@@ -86,7 +86,7 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
-import { cdpMessage, liveUpgrade, tagCdpSocket } from './browsers/liveRelay';
+import { cdpMessage, idleEndHold, liveUpgrade, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
@@ -3619,6 +3619,9 @@ startBrowserExpirySweep(() => regionLeader.isLeader());
 // Kernel and Anchor sessions left idle past the timeout their create asked for END (released, then
 // deleted) instead of pausing, as those vendors end them (compat/browsers/idleEnd.ts). Region leader.
 startCompatIdleSweep(() => regionLeader.isLeader());
+// Every API process beats the compat held-socket registry from boot (compat/browsers/heldActivity.ts):
+// the idle sweep ends nothing while any live process's beat is stale.
+idleEndHold.start();
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the
@@ -4489,6 +4492,9 @@ async function gracefulShutdown(signal: string) {
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}
+  // This process's held-socket beat goes with it (compat/browsers/heldActivity.ts): left to age, it
+  // would hold every compat idle end in the region until it expired.
+  try { await idleEndHold.drop(); } catch {}
   // Close BOTH pools. sqlControl was missed, so every blue-green swap orphaned
   // up to PT_DB_POOL_CONTROL_MAX connections — measured on prod 2026-08-05: a
   // dead CP still held 10 idle server connections five minutes after exiting.

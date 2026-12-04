@@ -6,8 +6,10 @@
 // forgotten session would be kept (and billed for its storage) for good, its profile never saved.
 //
 // Activity is what those vendors count: anything a client sends (the native idle clock,
-// sandboxProxy.ts), and an OPEN CDP or live-view connection, which refreshes the same clock while
-// it is open (heldActivity.ts). A browser a person holds (an active handoff) is never ended.
+// sandboxProxy.ts), and an OPEN CDP or live-view connection. Open connections are known from the
+// held-socket registry (heldActivity.ts): a session any live API process holds is never ended, and
+// nothing is ended while any live process's beat is stale. A browser a person holds (an active
+// handoff) is never ended.
 //
 // The vendor create stores the idle minutes in the browser's metadata (BOOK.idleEnd, reserved to
 // this layer: a native create carrying any pt.compat. key is refused, api/browsers.ts). This
@@ -40,6 +42,7 @@ import { saveProfile } from '../../browsers/profiles';
 import { HANDOFF_KEY_PREFIX } from '../../browsers/live';
 import { LIFETIME_KEY, deletingSql } from '../../browsers/lifetimeKey';
 import { BOOK, IDLE_BACKSTOP_MIN } from './core/mapping';
+import { HELD_EXPIRE_MS, HELD_KEY_PREFIX, HELD_STALE_MS } from './heldActivity';
 import { persistOf } from './core/session';
 import type { NativeBrowser } from './core/types';
 
@@ -85,6 +88,28 @@ const markOf = sql`(s.metadata -> ${LIFETIME_KEY} -> 'deleting')`;
 const handoffActive = sql`EXISTS (SELECT 1 FROM region_state r
   WHERE r.key = ${HANDOFF_KEY_PREFIX} || s.id AND (r.value ->> 'status') = 'active')`;
 
+// The held-socket registry (heldActivity.ts): one beat row per API process. A beat younger than
+// HELD_EXPIRE_MS is a live process; one younger than that but older than HELD_STALE_MS is a live
+// process that stopped beating (its writes fail, its pool is saturated, its loop is stuck).
+const beatAt = sql`(CASE WHEN (h.value ->> 'at') ~ '^[0-9]{1,15}$' THEN (h.value ->> 'at')::bigint ELSE 0 END)`;
+const liveBeat = sql`h.key LIKE ${`${HELD_KEY_PREFIX}%`} AND ${beatAt} >= ${nowMs} - ${HELD_EXPIRE_MS}`;
+/** A live process holds an open socket to the browser. */
+const heldByAny = sql`EXISTS (SELECT 1 FROM region_state h WHERE ${liveBeat}
+  AND ((h.value ->> 'all') = 'true' OR (h.value -> 'held') @> jsonb_build_array(s.id)))`;
+/** Some live process has not beaten for HELD_STALE_MS: what it holds is unknown, so nothing ends. */
+const staleBeat = sql`EXISTS (SELECT 1 FROM region_state h WHERE ${liveBeat} AND ${beatAt} < ${nowMs} - ${HELD_STALE_MS})`;
+
+/** Whether every live process's beat is fresh. */
+export async function beatsFresh(): Promise<boolean> {
+  const rows = await db.execute(sql`SELECT NOT ${staleBeat} AS fresh`) as unknown as { fresh: boolean }[];
+  return rows[0]?.fresh === true;
+}
+
+/** Beat rows of processes gone for an hour are removed (they already block nothing). */
+export async function pruneBeats(): Promise<void> {
+  await db.execute(sql`DELETE FROM region_state h WHERE h.key LIKE ${`${HELD_KEY_PREFIX}%`} AND ${beatAt} < ${nowMs} - 3600000`);
+}
+
 /** The browser's idle clock ran out, by the condition every step re-reads. Aliases b and s. */
 export function idleSql(): SQL {
   return sql`b.ready_at IS NOT NULL AND b.failed_at IS NULL AND b.deleted_at IS NULL AND s.deleted_at IS NULL
@@ -95,6 +120,7 @@ export function idleSql(): SQL {
     AND (s.state <> 'running' OR COALESCE(s.started_at, s.created_at) < NOW() - make_interval(mins => ${idleMinutes} + ${IDLE_SLACK_MIN}))
     AND (s.state = 'running' OR (b.metadata ->> ${BOOK.persist}) IS DISTINCT FROM 'release')
     AND NOT ${handoffActive}
+    AND NOT ${heldByAny} AND NOT ${staleBeat}
     AND (s.region IS NULL OR s.region = '' OR ${regionScope(sql`s.region`)})`;
 }
 
@@ -131,7 +157,7 @@ export async function stillIdle(row: IdleRow, c: Claim): Promise<boolean> {
      WHERE b.id = ${row.id} AND b.deleted_at IS NULL AND s.deleted_at IS NULL
        AND ${markOf} = to_jsonb(${c.mark}::bigint) AND s.state = ${c.state}
        AND GREATEST(s.last_activity_at, s.created_at) <= to_timestamp(${c.mark}::bigint / 1000.0)
-       AND NOT ${handoffActive}`) as unknown as unknown[];
+       AND NOT ${handoffActive} AND NOT ${heldByAny} AND NOT ${staleBeat}`) as unknown as unknown[];
   return rows.length > 0;
 }
 
@@ -174,6 +200,8 @@ export async function markTried(row: IdleRow): Promise<void> {
 
 export type IdleDeps = {
   rows: () => Promise<IdleRow[]>;
+  /** Every live process's held-socket beat is fresh (heldActivity.ts). */
+  beatsFresh: () => Promise<boolean>;
   claim: (row: IdleRow) => Promise<Claim | null>;
   stillIdle: (row: IdleRow, c: Claim) => Promise<boolean>;
   release: (row: IdleRow, c: Claim) => Promise<void>;
@@ -185,6 +213,7 @@ export type IdleDeps = {
 
 export const productionIdleDeps: IdleDeps = {
   rows: () => idleRows(),
+  beatsFresh,
   claim: claimIdle,
   stillIdle,
   release: releaseClaim,
@@ -244,10 +273,12 @@ export async function endIdle(row: IdleRow, deps: IdleDeps): Promise<IdleOutcome
   }
 }
 
-/** The sweep's view of the database: since when it has run healthy, and when it last did. A
- *  process starts unhealthy (it cannot know what came before), as does a new leader. */
+/** The sweep's view of the database: since when it has run healthy, and when it last did. The
+ *  clock starts at this process's first pass as leader (lastHealthy 0), and again whenever it
+ *  regains the lead: a standby that booted hours ago and takes the lease after an outage cannot
+ *  vouch for the outage, so it waits out a full window too. */
 export type IdleHealth = { healthySince: number; lastHealthy: number };
-export const sweepHealth: IdleHealth = { healthySince: Date.now(), lastHealthy: 0 };
+export const sweepHealth: IdleHealth = { healthySince: 0, lastHealthy: 0 };
 
 /** Whether the sweep has run healthy long enough to end a session with this idle window. */
 export const healthyFor = (h: IdleHealth, idleMinutes: number, now: number) =>
@@ -255,7 +286,7 @@ export const healthyFor = (h: IdleHealth, idleMinutes: number, now: number) =>
 
 /** The database deps, each marking the sweep unhealthy when it throws (a save or a delete that
  *  fails for its own reasons does not: that browser is retried later, the others go on). */
-const DB_DEPS = ['rows', 'claim', 'stillIdle', 'release', 'record', 'tried'] as const;
+const DB_DEPS = ['rows', 'beatsFresh', 'claim', 'stillIdle', 'release', 'record', 'tried'] as const;
 function watched(deps: IdleDeps, sick: () => void): IdleDeps {
   const out = { ...deps } as Record<string, unknown>;
   for (const k of DB_DEPS) {
@@ -278,14 +309,22 @@ export async function endIdleSessions(
   const d = watched(deps, () => { sick = true; });
   try {
     const t0 = now();
-    // Passes that did not run (a stalled leader, a lease handed over) may have missed a failure.
-    if (health.lastHealthy && t0 - health.lastHealthy > HEALTH_GAP_MS) health.healthySince = t0;
+    // This process's first pass as leader, or passes that did not run (a stalled leader, a lease
+    // handed over): what came before is unknown, so the clock starts now.
+    if (!health.lastHealthy || t0 - health.lastHealthy > HEALTH_GAP_MS) health.healthySince = t0;
     const rows = await d.rows();
     if (now() - t0 > HEALTH_SLOW_MS) sick = true;
+    // A live process that stopped beating may hold sessions, or have lost their activity writes.
+    if (!sick && !await d.beatsFresh()) sick = true;
     if (sick) health.healthySince = now();
     const out: IdleOutcome[] = [];
+    let lostLead = false;
     for (const row of rows) {
-      if (!isLeader()) { out.push({ id: row.id, ended: false, saved: 'none', skipped: 'not_leader' }); break; }
+      if (!isLeader()) {
+        lostLead = true;
+        out.push({ id: row.id, ended: false, saved: 'none', skipped: 'not_leader' });
+        break;
+      }
       if (sick || !healthyFor(health, Number(row.metadata?.[BOOK.idleEnd] ?? 0), now())) {
         out.push({ id: row.id, ended: false, saved: 'none', skipped: 'unhealthy' });
         continue;
@@ -298,7 +337,8 @@ export async function endIdleSessions(
         console.warn(`[compat-browsers] idle end of ${row.id} failed (retried in ${IDLE_END_RETRY_MS / 60_000} min): ${e?.message ?? e}`);
       }
     }
-    if (sick) health.healthySince = now();
+    if (lostLead) health.lastHealthy = 0;
+    else if (sick) health.healthySince = now();
     else health.lastHealthy = now();
     const ended = out.filter((o) => o.ended).length;
     if (ended) console.log(`[compat-browsers] idle sessions ended: ${ended}`);
@@ -316,8 +356,11 @@ let started = false;
 export function startCompatIdleSweep(isLeader: () => boolean): void {
   if (started) return;
   started = true;
+  let pruned = 0;
   setInterval(() => {
-    if (!isLeader()) return;
+    // Not leading: the health clock starts over when this process leads again.
+    if (!isLeader()) { sweepHealth.lastHealthy = 0; return; }
     endIdleSessions(productionIdleDeps, isLeader).catch((e: any) => console.warn(`[compat-browsers] idle sweep failed: ${e?.message ?? e}`));
+    if (Date.now() - pruned > 3_600_000) { pruned = Date.now(); pruneBeats().catch(() => {}); }
   }, IDLE_END_SWEEP_MS).unref?.();
 }

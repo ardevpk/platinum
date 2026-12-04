@@ -16,6 +16,7 @@ function deps(rows: IdleRow[], over: Partial<IdleDeps> & { checks?: boolean[] } 
   const checks = [...(over.checks ?? [])];
   const d: IdleDeps = {
     rows: async () => rows,
+    beatsFresh: async () => true,
     claim: async (r) => { ops.push(`claim ${r.id}`); return { mark: 1000, state: r.state }; },
     stillIdle: async (r) => { ops.push(`check ${r.id}`); return checks.length ? checks.shift()! : true; },
     release: async (r) => { ops.push(`release ${r.id}`); },
@@ -166,6 +167,45 @@ describe('the sweep ends nothing until the database has been healthy for the idl
     const out = await endIdleSessions(partial.d, () => true, h, clock);
     expect(out!.map((o) => [o.id, o.skipped])).toEqual([['brw_b', 'unhealthy']]);
     expect(partial.ops.filter((o) => o.startsWith('delete'))).toEqual([]);
+  });
+
+  test('a standby that booted long ago and takes the lease after an outage ends nothing on its first pass', async () => {
+    let t = 30_000_000;
+    const clock = () => t;
+    // Booted ten hours ago, never led: its clock says nothing about the outage it slept through.
+    const h: IdleHealth = { healthySince: t - 36_000_000, lastHealthy: 0 };
+    const first = deps([kernel1]);
+    expect((await endIdleSessions(first.d, () => true, h, clock))![0].skipped).toBe('unhealthy');
+    expect([h.healthySince, first.ops]).toEqual([t, []]);
+    // It ends the session only once it has led, healthy, for the window.
+    let ended = false;
+    while (!ended) {
+      t += 60_000;
+      const p = deps([kernel1]);
+      const out = await endIdleSessions(p.d, () => true, h, clock);
+      ended = out![0].ended;
+      if (!ended) expect(out![0].skipped).toBe('unhealthy');
+    }
+    expect(t - h.healthySince).toBeGreaterThanOrEqual(window1);
+  });
+
+  test('losing the lead starts the health clock over for the next time it leads', async () => {
+    const h = healthy();
+    const p = deps([row('brw_1', {}), row('brw_2', {})]);
+    let leads = 1;
+    await endIdleSessions(p.d, () => leads-- > 0, h);
+    expect(h.lastHealthy).toBe(0);
+    const again = deps([kernel1]);
+    expect((await endIdleSessions(again.d, () => true, h))![0].skipped).toBe('unhealthy');
+  });
+
+  test('a live process that stopped beating: nothing ends, and the health clock starts over', async () => {
+    let t = 40_000_000;
+    const clock = () => t;
+    const h: IdleHealth = { healthySince: t - 86_400_000, lastHealthy: t - 60_000 };
+    const stale = deps([kernel1], { beatsFresh: async () => false });
+    expect((await endIdleSessions(stale.d, () => true, h, clock))![0].skipped).toBe('unhealthy');
+    expect([h.healthySince, stale.ops]).toEqual([t, []]);
   });
 
   test('a save or a delete that fails for its own reasons does not hold the others back', async () => {

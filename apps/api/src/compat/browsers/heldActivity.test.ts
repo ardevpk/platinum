@@ -101,9 +101,62 @@ describe('heldActivity', () => {
   });
 });
 
+describe('the registry beat', () => {
+  test('a process beats the sandboxes it holds, at once for a newly held one, and [] when it holds none', async () => {
+    const beats: (string[] | 'all')[] = [];
+    const { h } = make({ heartbeat: async (held) => { beats.push(held); } });
+    h.start();
+    await Promise.resolve();
+    expect(beats).toEqual([[]]);
+    const a = sock('sbx_1');
+    await h.hold(a);
+    expect(beats.at(-1)).toEqual(['sbx_1']);
+    a.readyState = 3;
+    await later(() => h.sweep());
+    expect(beats.at(-1)).toEqual([]);
+    h.stop();
+  });
+
+  test('a beat that hangs gives up after its timeout: the pass ends, and the next one runs', async () => {
+    Date.now = realNow;
+    let beats = 0;
+    const h = heldActivity({ endsOnIdle: async () => true, touch: async () => {}, heartbeat: () => { beats++; return new Promise(() => {}); } }, { stepTimeoutMs: 20 });
+    await h.hold(sock('sbx_1'));
+    await h.sweep();
+    await h.sweep();
+    expect(beats).toBe(3);
+    h.stop();
+  });
+
+  test('one sandbox whose row is locked does not keep the others fresh from being refreshed and beaten', async () => {
+    Date.now = realNow;
+    const touched: string[] = [];
+    const beats: (string[] | 'all')[] = [];
+    const h = heldActivity({
+      endsOnIdle: async () => true,
+      touch: (s) => (s === 'sbx_stuck' ? new Promise<void>(() => {}) : (touched.push(s), Promise.resolve())),
+      heartbeat: async (held) => { beats.push(held); },
+    }, { stepTimeoutMs: 30, concurrency: 4 });
+    for (const id of ['sbx_stuck', 'sbx_a', 'sbx_b', 'sbx_c', 'sbx_d', 'sbx_e']) await h.hold(sock(id));
+    touched.length = 0; beats.length = 0;
+    const t0 = realNow();
+    // Past the gap between writes, every free sandbox is refreshed on the pass despite the stuck one.
+    Date.now = () => realNow() + 60_000;
+    await h.sweep();
+    expect(touched.sort()).toEqual(['sbx_a', 'sbx_b', 'sbx_c', 'sbx_d', 'sbx_e']);
+    expect((beats.at(-1) as string[]).sort()).toEqual(['sbx_a', 'sbx_b', 'sbx_c', 'sbx_d', 'sbx_e', 'sbx_stuck']);
+    expect(realNow() - t0).toBeLessThan(2_000);
+    h.stop();
+  });
+});
+
 test('the live relay holds every CDP and live-view socket it tracks, with the awaited refresh', async () => {
   const src = await Bun.file(new URL('../../browsers/liveRelay.ts', import.meta.url)).text();
   const track = src.slice(src.indexOf('function track(ws: Ws)'), src.indexOf('function track(ws: Ws)') + 200);
   expect(track).toContain('idleEndHold.hold(ws)');
-  expect(src).toContain('heldActivity({ endsOnIdle: sandboxEndsOnIdle, touch: touchHeld })');
+  expect(src).toContain('heldActivity({ endsOnIdle: sandboxEndsOnIdle, touch: touchHeld, heartbeat: writeHeldBeat, dropBeat: dropHeldBeat })');
+  const server = await Bun.file(new URL('../../server.ts', import.meta.url)).text();
+  // Every API process beats from boot, and drops its beat on a graceful shutdown.
+  expect(server).toContain('idleEndHold.start();');
+  expect(server).toContain('await idleEndHold.drop();');
 });
