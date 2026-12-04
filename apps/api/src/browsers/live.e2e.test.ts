@@ -733,3 +733,58 @@ test.skipIf(!chrome)('block "all": a paused request\'s Referer and a redirect\'s
   expect((await agent.call('Target.getTargetInfo', { targetId })).result.targetInfo.url).toBe(`${SITE()}landing?code=OAUTH-CODE-77`);
   agent.close();
 }, 20_000);
+
+// Last in the file: without the key filter, Ctrl+Shift+Q quits this Chromium.
+test.skipIf(!chrome)('a control link\'s keys edit the page and never reach Chromium\'s shortcuts: Ctrl+T, Ctrl+W, Ctrl+=, Ctrl+Shift+Q', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: 'data:text/html,<title>keys</title><input id=i>' });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(300);
+  const pages = async () => (await agent.call('Target.getTargets', {})).result.targetInfos.filter((t: any) => t.type === 'page').length;
+  const before = await pages();
+  const ctl = await cdp('control');
+  const s = await attach(ctl, targetId);
+  await ctl.call('Page.bringToFront', {}, s);
+  const key = async (k: string, code: string, vk: number, modifiers: number) => {
+    const out: Msg[] = [];
+    for (const type of ['rawKeyDown', 'keyUp']) out.push(await ctl.call('Input.dispatchKeyEvent', { type, key: k, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers }, s));
+    await Bun.sleep(150);
+    return out;
+  };
+  // Through the agent's full CDP URL Ctrl+T opens a tab (Chrome for Testing 159): the shortcut is real.
+  const full = await cdp('agent');
+  const f = await attach(full, targetId);
+  await full.call('Page.bringToFront', {}, f);
+  for (const type of ['rawKeyDown', 'keyUp']) await full.call('Input.dispatchKeyEvent', { type, key: 't', code: 'KeyT', windowsVirtualKeyCode: 84, nativeVirtualKeyCode: 84, modifiers: 2 }, f);
+  await Bun.sleep(800);
+  const opened = await pages();
+  for (const t of (await agent.call('Target.getTargets', {})).result.targetInfos) {
+    if (t.type === 'page' && t.targetId !== targetId && !t.url.startsWith(SITE())) await agent.call('Target.closeTarget', { targetId: t.targetId });
+  }
+  await Bun.sleep(300);
+  const base = await pages();
+  await ctl.call('Page.bringToFront', {}, s);
+  // Through a control link: each is refused, and nothing happens.
+  const refusedKeys = [] as string[];
+  for (const [k, code, vk, m] of [['t', 'KeyT', 84, 2], ['w', 'KeyW', 87, 2], ['=', 'Equal', 187, 2], ['Q', 'KeyQ', 81, 2 | 8]] as const) {
+    const [down, up] = await key(k, code, vk, m);
+    if (down!.error?.message?.includes('a control live link sends input and watches') && up!.error) refusedKeys.push(code);
+  }
+  await Bun.sleep(800);
+  const after = await pages();
+  const alive = !!(await agent.call('Browser.getVersion', {})).result?.product;
+  const dpr = (await agent.call('Runtime.evaluate', { expression: 'devicePixelRatio', returnByValue: true }, a)).result.result.value;
+  // A person still edits: type, select all, copy, paste.
+  await agent.call('Runtime.evaluate', { expression: 'i.focus()' }, a);
+  expect((await ctl.call('Input.insertText', { text: 'hello' }, s)).error).toBeUndefined();
+  for (const [k, code, vk, m] of [['a', 'KeyA', 65, 2], ['c', 'KeyC', 67, 2], ['End', 'End', 35, 0], ['v', 'KeyV', 86, 2]] as const) {
+    const [down] = await key(k, code, vk, m);
+    expect(down!.error).toBeUndefined();
+  }
+  const value = (await agent.call('Runtime.evaluate', { expression: 'i.value', returnByValue: true }, a)).result.result.value;
+  console.log(`[live e2e] Ctrl+T through the full CDP URL: ${before} -> ${opened} pages; through a control link refused ${refusedKeys.length}/4, `
+    + `pages ${base} -> ${after}, browser alive ${alive}, devicePixelRatio ${dpr}; editing keys gave ${JSON.stringify(value)}`);
+  expect(opened).toBe(before + 1);
+  expect([refusedKeys.length, after, alive, dpr, value]).toEqual([4, base, true, 1, 'hellohello']);
+  full.close(); ctl.close(); agent.close();
+}, 20_000);

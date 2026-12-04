@@ -100,6 +100,93 @@ export function liveTarget(t: Target | undefined): boolean {
   return webPage(u);
 }
 
+// ── a control link's keys ───────────────────────────────────────────────────
+// Input.dispatchKeyEvent reaches Chromium's own shortcuts, not only the page: a key the page does
+// not take goes on to the browser's accelerators, in a headless Chromium too (Chrome for Testing
+// 159: Ctrl+T over CDP opened a tab; the review of #4018 saw Ctrl+= zoom a headful one). CDP
+// carries the modifiers on every event, so each event is judged by itself: no Alt or Meta, no
+// function, browser, media, OS or menu key, and with Ctrl held only select all, copy, paste, cut,
+// undo, redo, find and the editing keys (with Ctrl and Shift: redo, paste as text and editing,
+// never Delete, which opens "Clear browsing data"). PageUp and PageDown with Ctrl switch tabs:
+// refused. A key is judged by every name it carries (windowsVirtualKeyCode, nativeVirtualKeyCode,
+// code, key), and refused when any of them is.
+
+const MOD = { alt: 1, ctrl: 2, meta: 4, shift: 8 } as const;
+/** Windows virtual key codes (ui/events/keycodes) by the names `code` and `key` use. */
+const VK_LETTER = (c: string) => c.toUpperCase().charCodeAt(0);
+/** Refused with or without modifiers: Alt (18), Pause (19), the OS keys and the menu key (91-93),
+ *  F1-F24 (112-135), the browser, volume, media and launch keys (166-183). */
+const vkNever = (vk: number) => vk === 18 || vk === 19 || (vk >= 91 && vk <= 93) || (vk >= 112 && vk <= 135) || (vk >= 166 && vk <= 183);
+/** With Ctrl held: A C V X Y Z F, Shift and Ctrl themselves, Backspace (8), End and Home (35, 36),
+ *  the arrows (37-40) and Delete (46). */
+const CTRL_VK = new Set([65, 67, 86, 88, 89, 90, 70, 16, 17, 8, 35, 36, 37, 38, 39, 40, 46]);
+/** With Ctrl and Shift held: Z and V, Shift and Ctrl, and the editing keys but Delete. */
+const CTRL_SHIFT_VK = new Set([90, 86, 16, 17, 8, 35, 36, 37, 38, 39, 40]);
+const CODE_VK: Record<string, number> = {
+  Backspace: 8, Tab: 9, Enter: 13, ShiftLeft: 16, ShiftRight: 16, ControlLeft: 17, ControlRight: 17, AltLeft: 18, AltRight: 18,
+  Pause: 19, Escape: 27, Space: 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39,
+  ArrowDown: 40, Delete: 46, MetaLeft: 91, MetaRight: 92, OSLeft: 91, OSRight: 92, ContextMenu: 93, Equal: 187, Minus: 189,
+  NumpadAdd: 107, NumpadSubtract: 109, BrowserBack: 166, BrowserForward: 167, BrowserRefresh: 168, BrowserStop: 169,
+  BrowserSearch: 170, BrowserFavorites: 171, BrowserHome: 172, AudioVolumeMute: 173, AudioVolumeDown: 174, AudioVolumeUp: 175,
+  MediaTrackNext: 176, MediaTrackPrevious: 177, MediaStop: 178, MediaPlayPause: 179, LaunchMail: 180, MediaSelect: 181,
+  LaunchApp1: 182, LaunchApp2: 183,
+};
+const KEY_VK: Record<string, number> = {
+  Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18, AltGraph: 18, Pause: 19, Escape: 27, ' ': 32, PageUp: 33,
+  PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46, Meta: 91, OS: 91,
+  ContextMenu: 93, '=': 187, '+': 187, '-': 189, '_': 189, BrowserBack: 166, BrowserForward: 167, BrowserRefresh: 168,
+  BrowserStop: 169, BrowserSearch: 170, BrowserFavorites: 171, BrowserHome: 172,
+};
+/** Every key a dispatchKeyEvent names, as a virtual key code; -1 for a name this does not know. */
+function namedKeys(p: any): number[] {
+  const out: number[] = [];
+  for (const v of [p.windowsVirtualKeyCode, p.nativeVirtualKeyCode]) {
+    if (v === undefined || v === 0) continue;
+    out.push(Number.isSafeInteger(v) && v > 0 && v < 256 ? v : -1);
+  }
+  const fromName = (n: unknown, table: Record<string, number>, kind: 'code' | 'key') => {
+    if (n === undefined || n === '') return;
+    if (typeof n !== 'string') { out.push(-1); return; }
+    const f = /^F(\d{1,2})$/.exec(n);
+    if (f) { out.push(111 + Number(f[1])); return; }
+    if (kind === 'code') {
+      const m = /^Key([A-Z])$/.exec(n) ?? /^Digit([0-9])$/.exec(n) ?? /^Numpad([0-9])$/.exec(n);
+      if (m) { out.push(m[1]!.charCodeAt(0) + (n.startsWith('Numpad') ? 48 : 0)); return; }
+    } else if (n.length === 1) {
+      if (/[a-z]/i.test(n)) { out.push(VK_LETTER(n)); return; }
+      if (/[0-9]/.test(n)) { out.push(n.charCodeAt(0)); return; }
+    }
+    out.push(table[n] ?? -1);
+  };
+  fromName(p.code, CODE_VK, 'code');
+  fromName(p.key, KEY_VK, 'key');
+  return out;
+}
+/** Whether a control link's Input.dispatchKeyEvent may go on (the comment above). */
+export function controlKeyAllowed(p: any): boolean {
+  const mods = p.modifiers ?? 0;
+  if (!Number.isSafeInteger(mods) || mods < 0) return false;
+  if (mods & (MOD.alt | MOD.meta)) return false;
+  // Editing commands (selectAll, copy) run in the page's editor only; any other key is judged below.
+  if (p.commands !== undefined && !(Array.isArray(p.commands) && p.commands.every((c: unknown) => typeof c === 'string'))) return false;
+  const keys = namedKeys(p);
+  if (keys.some(vkNever)) return false;
+  if (!(mods & MOD.ctrl)) return true;
+  // A key with Ctrl held must name itself, and every name must be allowed: a printable text
+  // without a key name is typed by insertText instead.
+  if (!keys.length || keys.includes(-1)) return false;
+  const allowed = mods & MOD.shift ? CTRL_SHIFT_VK : CTRL_VK;
+  return keys.every((k) => allowed.has(k));
+}
+/** Whether a control link's Input.dispatchMouseEvent may go on: no history buttons, and no wheel
+ *  with Ctrl held (that zooms the page, which moves devicePixelRatio and is kept per site). */
+export function controlMouseAllowed(p: any): boolean {
+  if (p.button === 'back' || p.button === 'forward') return false;
+  const mods = p.modifiers ?? 0;
+  if (!Number.isSafeInteger(mods) || mods < 0) return false;
+  return !(p.type === 'mouseWheel' && mods & MOD.ctrl);
+}
+
 const checks = (extra: [string, Check][]) => new Map<string, Check>([
   // Flat sessions only, and drag data without files: the restricted filter's own checks.
   ['Target.attachToTarget', filter.CHECKS.get('Target.attachToTarget')!],
@@ -117,8 +204,10 @@ export const POLICIES: Record<LiveMode, Policy> = {
       // A reload may carry a script to run in the page: a control link sends none.
       ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined],
       // The mouse's back and forward buttons step through the tab's history (Chromium 1255
-      // navigates on their release), into chrome://newtab too: no history from a link.
-      ['Input.dispatchMouseEvent', (p) => p.button !== 'back' && p.button !== 'forward'],
+      // navigates on their release), into chrome://newtab too: no history from a link. No zoom.
+      ['Input.dispatchMouseEvent', controlMouseAllowed],
+      // No browser shortcut: the keys a person edits a page with, nothing else (controlKeyAllowed).
+      ['Input.dispatchKeyEvent', controlKeyAllowed],
     ]),
     refused: 'a control live link sends input and watches, nothing else',
   },

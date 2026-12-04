@@ -14,7 +14,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, RESTRICTED_POLICY_FILE,
   SCREEN_BRIDGE, SCREEN_POLICY_FILE, SCREEN_SOCKET, cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
-  restrictedPolicy, screenPolicy,
+  restrictedPolicy, screenPolicy, ZOOM_RESET,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
@@ -459,7 +459,7 @@ test('the headful display is TigerVNC\'s Xvnc: Xvfb\'s screen, RFB on a Unix soc
   // RFB on the socket only (no TCP port, no listen address), no password, no clipboard either way,
   // no resize by a viewer, and every viewer shared.
   for (const f of ['-rfbport -1', `-rfbunixpath ${SCREEN_SOCKET}`, '-rfbunixmode 0600', '-SecurityTypes None', '-SendCutText 0', '-AcceptCutText 0',
-    '-SendPrimary 0', '-SetPrimary 0', '-AcceptSetDesktopSize 0', '-AlwaysShared']) expect(line).toContain(` ${f}`);
+    '-SendPrimary 0', '-SetPrimary 0', '-AcceptSetDesktopSize 0', '-AlwaysShared', '-BlacklistTimeout 0']) expect(line).toContain(` ${f}`);
   expect(line).not.toMatch(/-interface|-localhost|-websocket|-httpd|-rfbauth|-PasswordFile/);
   // Its directory is made afresh by root and handed to the browser user; a stale socket goes.
   expect(display).toContain('rm -rf $X /tmp/.X1-lock $S; mkdir -m 1777 $X && mkdir -m 700 $S && chown -h kernel:kernel $S || exit 1');
@@ -482,7 +482,7 @@ test('the headful CDP proxy loads the display bridge ahead of itself; its comman
 test('the headful template is a spec build: TigerVNC pinned by sha256 and ldd, no terminal, the bridge, policy and openbox', () => {
   expect(BROWSER_KINDS.headful.route).toBe('/from-spec');
   expect(BROWSER_KINDS.headless.route).toBe('/from-image');
-  const [run, bridge, policy, openbox] = HEADFUL_TEMPLATE_BUILD.steps;
+  const [run, bridge, unzoom, policy, openbox] = HEADFUL_TEMPLATE_BUILD.steps;
   expect(run.op).toBe('run');
   const cmd = (run as { cmd: string }).cmd;
   // One line: the host writes a single-line cmd as `RUN <cmd>`.
@@ -503,6 +503,8 @@ test('the headful template is a spec build: TigerVNC pinned by sha256 and ldd, n
   const content = (s: unknown) => Buffer.from((s as { content_b64: string }).content_b64, 'base64').toString('utf8');
   expect(bridge).toMatchObject({ op: 'copy', dst: SCREEN_BRIDGE, mode: '644' });
   expect(content(bridge)).toBe(readFileSync(join(import.meta.dir, 'guest', 'screen.cjs'), 'utf8'));
+  expect(unzoom).toMatchObject({ op: 'copy', dst: ZOOM_RESET, mode: '644' });
+  expect(content(unzoom)).toBe(readFileSync(join(import.meta.dir, 'guest', 'unzoom.cjs'), 'utf8'));
   expect(policy).toMatchObject({ op: 'copy', dst: SCREEN_POLICY_FILE, mode: '644' });
   expect(JSON.parse(content(policy))).toEqual(screenPolicy(9222));
   expect(openbox).toMatchObject({ op: 'copy', dst: '/etc/xdg/openbox/rc.xml', mode: '644' });
@@ -537,4 +539,29 @@ test('the display\'s policy blocks all the restricted policy does and more, allo
   expect(RESTRICTED_POLICY_FILE.startsWith('/etc/opt/chrome_for_testing/policies/managed/')).toBe(true);
   expect(Buffer.compare(Buffer.from(base(SCREEN_POLICY_FILE)), Buffer.from(base(RESTRICTED_POLICY_FILE)))).toBe(1);
   expect(Buffer.compare(Buffer.from(base(SCREEN_POLICY_FILE)), Buffer.from('policy.json'))).toBe(1);
+});
+
+test('a zoom never outlives its Chromium: before each headful start the profile loses its zoom levels, as the browser user', () => {
+  const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups --';
+  const reset = `  ${asBrowser} node ${ZOOM_RESET} /var/lib/platinum-browser/profile/Default/Preferences\n`;
+  const at = HEADFUL_SUPERVISOR.indexOf(reset);
+  const start = HEADFUL_SUPERVISOR.indexOf('/usr/bin/chromium $(cat $R/chromium.flags) ${PT_BROWSER_CDP_ACCESS:+about:blank}');
+  expect(at).toBeGreaterThan(0);
+  expect(start).toBeGreaterThan(at);
+  // Inside the restart loop, so every start: a crash, a watch restart, a proxy launch.
+  expect(HEADFUL_SUPERVISOR.lastIndexOf('while :; do', at)).toBeGreaterThan(HEADFUL_SUPERVISOR.indexOf('node $R/cdp-proxy.js'));
+  expect(BROWSER_SUPERVISOR).not.toContain('unzoom');
+  // The script on a profile Chromium wrote with a zoomed site and a default zoom.
+  const d = mkdtempSync(join(tmpdir(), 'pt-zoom-'));
+  const f = join(d, 'Preferences');
+  const prefs = { partition: { per_host_zoom_levels: { x: { 'example.com': { zoom_level: 0.5 } } }, default_zoom_level: { x: 1.2 }, other: 1 }, profile: { name: 'p' } };
+  writeFileSync(f, JSON.stringify(prefs));
+  const run = (file: string) => Bun.spawnSync(['node', join(import.meta.dir, 'guest', 'unzoom.cjs'), file]).exitCode;
+  expect(run(f)).toBe(0);
+  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ partition: { other: 1 }, profile: { name: 'p' } });
+  // No profile yet, or one Chromium left half-written: nothing to do, and no failure.
+  expect(run(join(d, 'missing'))).toBe(0);
+  writeFileSync(f, '{"partition":');
+  expect(run(f)).toBe(0);
+  expect(readFileSync(f, 'utf8')).toBe('{"partition":');
 });

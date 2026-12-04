@@ -363,3 +363,29 @@ cannot do. The PR changed as follows.
 - **Tight's 3-byte pixel** also needs every colour shift on a byte boundary.
 - **Restricted headful browsers:** the stream's path at a host's edge skips the in-guest
   restricted filter, which reads CDP only, wherever `EDGE_PEER_GATE` is not enforced.
+
+## After the second review (2026-12-04)
+
+- **Xvnc never blacklists the bridge.** Every viewer reaches Xvnc through the guest bridge, so
+  Xvnc sees one Unix-socket peer. After about five viewers closed before the handshake (a drawer
+  closed, a network dropped), Xvnc refused that peer for a doubling while, and every live view
+  fell back to the screencast for good. Xvnc now runs with `-BlacklistTimeout 0`.
+  `guest/screen.xvnc.e2e.test.ts` runs the real Xtigervnc with the supervisor's own command line:
+  after 12 aborted viewers the next is offered None. Without the flag it is refused.
+- **A control link's CDP keys reach Chromium's shortcuts.** This is on main and in production
+  too. Chromium runs a key the page does not handle as a browser shortcut, in headless Chromium
+  as well: Chrome for Testing 159 opened a tab on Ctrl+T, and Ctrl+= zoomed to a
+  devicePixelRatio of 1.1. `liveScope.ts` now judges each control link key event by itself:
+  - no Alt or Meta, and no function, browser, media, OS or menu key;
+  - with Ctrl held, A C V X Y Z F and the editing keys;
+  - with Ctrl and Shift held, Z, V and the editing keys but Delete;
+  - Ctrl with PageUp or PageDown is refused: it switches tabs;
+  - Ctrl with the wheel is refused: it zooms.
+
+  #4016 rewrites `liveScope.ts` for drive links; its merge must keep this control filter.
+- **A stream's place is freed when its client hangs up early.** A request and its FIN can
+  arrive in one read, before the display connection is up. The place now frees at once.
+- **Drive links' no-zoom and no-quit rules are best effort.** The rules stop the wheel and the
+  keys. The app menu's Zoom buttons, its Exit, and the last window's close button can still be
+  clicked. A zoom does not outlive its Chromium: before each start of a headful Chromium, the
+  supervisor clears the profile's zoom levels (`guest/unzoom.cjs`, run as the browser user).

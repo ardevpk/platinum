@@ -428,3 +428,50 @@ test('handoff block "all": headers that carry URLs lose query and fragment in Fe
   // Under block "input" the agent keeps its eyes: the headers pass but for credentials.
   expect(gateEvent(paused({ Referer: 'https://a.example/login?otp=123456' }), 'input')).toContain('otp=123456');
 });
+
+// ── a control link's keys reach the page, never the browser's shortcuts ─────
+
+const keyEv = (key: string, code: string, vk: number, modifiers = 0, type = 'rawKeyDown') =>
+  ({ method: 'Input.dispatchKeyEvent', params: { type, key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers }, sessionId: 'S' });
+const CTRL = 2, ALT = 1, META = 4, SHIFT = 8;
+
+test('control keys: Ctrl+T, Ctrl+W, Ctrl+N, Ctrl+L, Ctrl+=, Ctrl+Shift+Q, F-keys, Alt and Meta are refused', () => {
+  const shortcuts = [
+    keyEv('t', 'KeyT', 84, CTRL), keyEv('w', 'KeyW', 87, CTRL), keyEv('n', 'KeyN', 78, CTRL), keyEv('l', 'KeyL', 76, CTRL),
+    keyEv('=', 'Equal', 187, CTRL), keyEv('-', 'Minus', 189, CTRL), keyEv('0', 'Digit0', 48, CTRL), keyEv('Q', 'KeyQ', 81, CTRL | SHIFT),
+    keyEv('Tab', 'Tab', 9, CTRL), keyEv('PageDown', 'PageDown', 34, CTRL), keyEv('Delete', 'Delete', 46, CTRL | SHIFT),
+    keyEv('C', 'KeyC', 67, CTRL | SHIFT), keyEv('I', 'KeyI', 73, CTRL | SHIFT),
+    keyEv('F5', 'F5', 116), keyEv('F6', 'F6', 117), keyEv('F11', 'F11', 122), keyEv('F12', 'F12', 123),
+    keyEv('d', 'KeyD', 68, ALT), keyEv('ArrowLeft', 'ArrowLeft', 37, ALT), keyEv('F4', 'F4', 115, ALT), keyEv('t', 'KeyT', 84, META),
+    keyEv('BrowserBack', 'BrowserBack', 166), keyEv('BrowserRefresh', 'BrowserRefresh', 168), keyEv('ContextMenu', 'ContextMenu', 93),
+    keyEv('Alt', 'AltLeft', 18), keyEv('Meta', 'MetaLeft', 91),
+    // Every name is judged: a T by its code or key under an allowed virtual key code is still a T.
+    keyEv('t', 'KeyA', 65, CTRL), keyEv('a', 'KeyT', 65, CTRL), keyEv('a', 'KeyA', 84, CTRL),
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', key: 't', modifiers: CTRL }, sessionId: 'S' },
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', code: 'KeyT', modifiers: CTRL }, sessionId: 'S' },
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', windowsVirtualKeyCode: 84, modifiers: CTRL }, sessionId: 'S' },
+    // No name at all with Ctrl held, or a name this does not know: refused, not guessed.
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', modifiers: CTRL }, sessionId: 'S' },
+    keyEv('Unidentified', 'IntlBackslash', 226, CTRL), keyEv('t', 'KeyT', 84, -1), keyEv('t', 'KeyT', 84, 2.5),
+  ];
+  for (const m of shortcuts) expect([m.params, refused(send('control', { id: 1, ...m }))]).toEqual([m.params, true]);
+  // The wheel with Ctrl held zooms: refused; without it, it scrolls.
+  expect(refused(send('control', { id: 2, method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 5, y: 5, deltaX: 0, deltaY: -100, modifiers: CTRL }, sessionId: 'S' }))).toBe(true);
+  expect(send('control', { id: 3, method: 'Input.dispatchMouseEvent', params: { type: 'mouseWheel', x: 5, y: 5, deltaX: 0, deltaY: 100 }, sessionId: 'S' }).forward).toBeDefined();
+});
+
+test('control keys: typing, Enter, Tab, Escape, the arrows, and Ctrl with A C V X Y Z F and the editing keys go on', () => {
+  const editing = [
+    keyEv('a', 'KeyA', 65), { ...keyEv('a', 'KeyA', 65, 0, 'keyDown'), params: { ...keyEv('a', 'KeyA', 65).params, type: 'keyDown', text: 'a' } },
+    keyEv('A', 'KeyA', 65, SHIFT), keyEv('Enter', 'Enter', 13), keyEv('Tab', 'Tab', 9), keyEv('Tab', 'Tab', 9, SHIFT), keyEv('Escape', 'Escape', 27),
+    keyEv('ArrowLeft', 'ArrowLeft', 37), keyEv('PageDown', 'PageDown', 34), keyEv('Backspace', 'Backspace', 8), keyEv('@', 'Digit2', 50, SHIFT),
+    ...['a', 'c', 'v', 'x', 'y', 'z', 'f'].map((c) => keyEv(c, `Key${c.toUpperCase()}`, c.toUpperCase().charCodeAt(0), CTRL)),
+    keyEv('Control', 'ControlLeft', 17, CTRL), keyEv('Shift', 'ShiftLeft', 16, CTRL | SHIFT),
+    keyEv('Backspace', 'Backspace', 8, CTRL), keyEv('Delete', 'Delete', 46, CTRL), keyEv('ArrowRight', 'ArrowRight', 39, CTRL | SHIFT),
+    keyEv('Home', 'Home', 36, CTRL), keyEv('End', 'End', 35, CTRL | SHIFT),
+    keyEv('Z', 'KeyZ', 90, CTRL | SHIFT), keyEv('V', 'KeyV', 86, CTRL | SHIFT),
+    { ...keyEv('a', 'KeyA', 65, CTRL), params: { ...keyEv('a', 'KeyA', 65, CTRL).params, commands: ['selectAll'] } },
+    { ...keyEv('a', 'KeyA', 65, CTRL, 'keyUp') },
+  ];
+  for (const m of editing) expect([m.params, send('control', { id: 1, ...m }).forward !== undefined]).toEqual([m.params, true]);
+});

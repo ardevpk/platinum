@@ -29,7 +29,9 @@
 //   drive       the whole browser UI, under the managed policy, except what changes the
 //               fingerprint or ends the browser: no wheel and no + - = 0 while Ctrl is held (zoom
 //               moves devicePixelRatio and is kept per site in the profile), no Ctrl+Shift+Q or
-//               Ctrl+Shift+W (quit, close the window), no Alt+F4. One stream of a browser owns its
+//               Ctrl+Shift+W (quit, close the window), no Alt+F4. Best effort: the app menu's Zoom
+//               and Exit stay clickable; a zoom is cleared at the next Chromium start (image.ts
+//               ZOOM_RESET). One stream of a browser owns its
 //               input at a time; the guest decides which (guest/screen.cjs), since it sees them all.
 //               While a handoff holds input (#4016's holdInput), a drive stream's input waits with
 //               its CDP link's: the rule for whichever of the two merges second.

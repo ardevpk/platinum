@@ -113,9 +113,18 @@ function open(req, c, head) {
   if (streams.size >= MAX_STREAMS) return refuse(c, '429 Too Many Requests');
   const s = { step: 0, pending: Buffer.alloc(0), keys: new Set(), buttons: 0, lastInput: 0 };
   streams.add(s);
+  // A client that hangs up before the display answers (its request and its FIN in one read) frees
+  // its place at once; the display connection, when it comes, is closed unused.
+  let early = false;
+  const hangUp = () => { early = true; streams.delete(s); };
+  c.once('end', hangUp);
+  c.once('close', hangUp);
   const u = net.connect(SOCKET);
   u.once('error', (e) => { log('display socket:', e.code || e.message); streams.delete(s); if (!c.destroyed) refuse(c, '503 Service Unavailable'); });
   u.once('connect', () => {
+    c.off('end', hangUp);
+    c.off('close', hangUp);
+    if (early || c.destroyed || c.readableEnded) { streams.delete(s); u.destroy(); c.destroy(); return; }
     const protos = String(req.headers['sec-websocket-protocol'] || '').split(',').map((x) => x.trim());
     const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     c.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n'

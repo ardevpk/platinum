@@ -113,6 +113,7 @@ A headful browser's screen is a live view's too, so a managed policy keeps Chrom
 - `file://`, `chrome://`, `devtools://` and `view-source:` pages and typed `javascript:` URLs are blocked. The new tab page still opens.
 - The password manager, extensions, incognito windows, guest mode and added profiles are off.
 - Printing is off: `window.print()` returns at once instead of opening a dialog. `Page.printToPDF` still works.
+- Page zoom does not last: each Chromium start clears the zoom levels the profile kept, so `devicePixelRatio` starts at 1.
 
 The policy applies to CDP clients too: a navigation to a blocked page fails with `net::ERR_BLOCKED_BY_ADMINISTRATOR`. CDP clients still attach, navigate to web pages, run script and read cookies. PDF files still open in Chromium's viewer. A page's `window.open` popup keeps the size it asks for; only the browser's own window is maximized.
 
@@ -638,6 +639,15 @@ Connect any CDP client to `cdp_url`. Both modes accept discovery and screencast 
 - `Browser.getVersion`, and `Runtime.evaluate` of `performance.timeOrigin` only, with `returnByValue: true`.
 
 A `control` link also accepts `Input.dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`, `imeSetComposition`, `dispatchTouchEvent` and `dispatchDragEvent`. It accepts `Page.bringToFront`, `reload`, `getNavigationHistory` and `handleJavaScriptDialog` too. Any other command answers a CDP error, and the connection stays open.
+
+A key that the page does not handle reaches Chromium's own shortcuts, so a `control` link's keys are checked one event at a time:
+
+- Alt and Meta are refused, and so are the function keys and the browser, media, OS and menu keys.
+- With Ctrl held, only A, C, V, X, Y, Z, F and the editing keys go on. The editing keys are Backspace, Delete, Home, End and the arrows.
+- With Ctrl and Shift held, only Z, V and the editing keys but Delete go on.
+- The wheel with Ctrl held is refused, because it zooms the page.
+
+A key is judged by every name it carries: `windowsVirtualKeyCode`, `nativeVirtualKeyCode`, `code` and `key`. With Ctrl held, a key without a name is refused.
 
 A `control` link never steps through history: it refuses `Page.navigateToHistoryEntry`, and a mouse event whose `button` is `back` or `forward`. A tab that started on the new tab page keeps it in its history, and that page runs with powers no website has.
 

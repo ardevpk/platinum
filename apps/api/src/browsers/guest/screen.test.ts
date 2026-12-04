@@ -162,6 +162,20 @@ test('at most three streams at once: a fourth answers 429, and one frees a place
   await Bun.sleep(300);
 });
 
+test('a client that hangs up with its request frees its place: twelve of them, and the next still opens', async () => {
+  // From node, whose socket.end(request) sends the request and the FIN in one segment, so the
+  // bridge reads the hang-up before its display connection is up (Bun's client sends them apart).
+  const js = `const net=require('net');const req=${JSON.stringify('GET /.pt/screen HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n')};`
+    + `(async()=>{for(let i=0;i<12;i++){const c=net.connect(${port},'127.0.0.1',()=>{if(i%2)c.end(req);else{c.write(req);c.destroy()}});`
+    + `c.on('error',()=>{});c.on('data',()=>{});await new Promise((r)=>setTimeout(r,100))}process.exit(0)})()`;
+  expect(await Bun.spawn(['node', '-e', js], { stdout: 'ignore', stderr: 'inherit' }).exited).toBe(0);
+  await Bun.sleep(500);
+  expect(await stats()).toEqual({ streams: 0, owned: false });
+  expect(await upgrade('/.pt/screen')).toBe('HTTP/1.1 101 Switching Protocols');
+  await Bun.sleep(200);
+  expect((await stats()).streams).toBe(0);
+});
+
 test('the display gone: the upgrade answers 503', async () => {
   // Stops listening at once (its callback would wait for every connection it ever took).
   display.close();

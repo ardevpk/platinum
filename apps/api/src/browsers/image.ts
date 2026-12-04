@@ -333,6 +333,9 @@ export const SCREEN_SOCKET = `${SCREEN_DIR}/rfb`;
 /** The display stream's guest side: in the image (HEADFUL_STEPS), root's, loaded into the CDP
  *  proxy's process ahead of the proxy (NODE_OPTIONS in the headful supervisor). */
 export const SCREEN_BRIDGE = '/opt/pt-browser/screen.cjs';
+/** Run before each headful Chromium start, as the browser user: the profile's zoom levels go
+ *  (guest/unzoom.cjs), so a zoom never outlives its Chromium into the fingerprint. */
+export const ZOOM_RESET = '/opt/pt-browser/unzoom.cjs';
 
 /**
  * The headful browser's display: TigerVNC's Xvnc, an X server that is also the display stream's
@@ -343,7 +346,11 @@ export const SCREEN_BRIDGE = '/opt/pt-browser/screen.cjs';
  * listens for RFB on a Unix socket only (SCREEN_SOCKET, 0600, the browser user's) and on no TCP
  * port, asks no password (the socket is the boundary; only the control plane's filtered relay
  * reaches the bridge), and never sends or takes the clipboard, never resizes the screen for a
- * viewer, and treats every viewer as shared, so one never disconnects another. Both as the
+ * viewer, and treats every viewer as shared, so one never disconnects another. It never blacklists
+ * its one peer: every viewer comes through the guest bridge, so Xvnc's default (a peer whose
+ * connections close before the handshake, five times, is refused for a doubling while) shut out
+ * every viewer after a few closed drawers (review of #4018: 12 aborted viewers, then none could
+ * connect; with -BlacklistTimeout 0 the next one does). Both as the
  * browser user, each restarted on its own when it exits; a lost display takes Chromium with it,
  * and Chromium's loop waits for the display before starting it again. The socket directories are
  * made afresh by root (a symlink left there is removed, not followed).
@@ -351,7 +358,7 @@ export const SCREEN_BRIDGE = '/opt/pt-browser/screen.cjs';
 const HEADFUL_DISPLAY = `X=${X_SOCKETS} S=${SCREEN_DIR}
 rm -rf $X /tmp/.X1-lock $S; mkdir -m 1777 $X && mkdir -m 700 $S && chown -h kernel:kernel $S || exit 1
 (while :; do
-  ${AS_BROWSER} Xtigervnc ${X_DISPLAY} -geometry ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height} -depth ${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp -rfbport -1 -rfbunixpath ${SCREEN_SOCKET} -rfbunixmode 0600 -SecurityTypes None -SendCutText 0 -AcceptCutText 0 -SendPrimary 0 -SetPrimary 0 -AcceptSetDesktopSize 0 -AlwaysShared -desktop browser
+  ${AS_BROWSER} Xtigervnc ${X_DISPLAY} -geometry ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height} -depth ${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp -rfbport -1 -rfbunixpath ${SCREEN_SOCKET} -rfbunixmode 0600 -SecurityTypes None -SendCutText 0 -AcceptCutText 0 -SendPrimary 0 -SetPrimary 0 -AcceptSetDesktopSize 0 -AlwaysShared -BlacklistTimeout 0 -desktop browser
   echo "[pt-browser] the display server exited ($?); starting it again"
   rm -f $X/X1 /tmp/.X1-lock ${SCREEN_SOCKET}
   sleep 0.5
@@ -567,7 +574,7 @@ while :; do
   fi
   x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) \${${CDP_ACCESS_ENV}:+about:blank} ${fingerprintFlags} $x &
+${display ? `  ${AS_BROWSER} node ${ZOOM_RESET} ${PROFILE_DIR}/Default/Preferences\n${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) \${${CDP_ACCESS_ENV}:+about:blank} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!
@@ -634,8 +641,8 @@ export const BROWSER_TEMPLATE_BUILD = { global: true, name: BROWSER_TEMPLATE, ..
  *  - Xtigervnc out of TIGERVNC_DEB, checked by sha256 and by ldd, and the image's terminals and
  *    neko (a WebRTC streamer with default passwords, which nothing here starts) removed, so
  *    nothing on the display opens a shell;
- *  - the display stream's bridge (SCREEN_BRIDGE), the managed policy (SCREEN_POLICY_FILE) and the
- *    window manager's config (guest/openbox-rc.xml), root's and 0644.
+ *  - the display stream's bridge (SCREEN_BRIDGE), the zoom reset (ZOOM_RESET), the managed policy
+ *    (SCREEN_POLICY_FILE) and the window manager's config (guest/openbox-rc.xml), root's and 0644.
  *  In the build, not the entrypoint: nothing is fetched at boot, and the entrypoint's cap
  *  (TEMPLATE_CMD_MAX) is not touched by any of it. */
 const b64 = (s: string) => Buffer.from(s).toString('base64');
@@ -651,6 +658,7 @@ const HEADFUL_STEPS = [
       + 'for t in xterm lxterm uxterm koi8rxterm x-terminal-emulator; do rm -f /usr/bin/$t; done',
   },
   { op: 'copy', content_b64: b64(guestFile('screen.cjs')), dst: SCREEN_BRIDGE, mode: '644' },
+  { op: 'copy', content_b64: b64(guestFile('unzoom.cjs')), dst: ZOOM_RESET, mode: '644' },
   { op: 'copy', content_b64: b64(JSON.stringify(screenPolicy(CHROMIUM_CDP_PORT))), dst: SCREEN_POLICY_FILE, mode: '644' },
   { op: 'copy', content_b64: b64(guestFile('openbox-rc.xml')), dst: '/etc/xdg/openbox/rc.xml', mode: '644' },
 ] as const;
