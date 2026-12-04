@@ -1838,9 +1838,7 @@ func setGuestMAC(sandboxID, mac string) {
 		return
 	}
 	defer conn.Close()
-	script := fmt.Sprintf(`cur=$(cat /sys/class/net/eth0/address 2>/dev/null); `+
-		`if [ "$cur" != %q ]; then ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
-		`printf '%%s' "$(cat /sys/class/net/eth0/address 2>/dev/null)"`, mac, mac)
+	script := setGuestMACScript(mac)
 	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		log.Printf("[host-agent] %s set-mac write: %v", sandboxID, err)
 		return
@@ -1852,6 +1850,31 @@ func setGuestMAC(sandboxID, mac string) {
 	}
 	log.Printf("[host-agent] %s set-mac want=%s got=%q exit=%d err=%q",
 		sandboxID, mac, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error)
+}
+
+// setGuestMACScript is setGuestMAC's in-guest half. The link bounce makes the
+// kernel drop eth0's IPv6 link-local address and add a new one (from the new
+// MAC) as TENTATIVE: duplicate address detection holds it there for 1-2 s (a
+// random delay up to 1 s, one probe, a 1 s wait) and then clears the flag. A
+// restore releases the guest's workload about 0.3 s after the bounce (the env
+// write after verifyGuestOnIP), so that change landed after it had started.
+// Chromium's NetworkChangeNotifier reads a changed flag on a known address as
+// an IP address change and fails a navigation that is still resolving or
+// connecting with net::ERR_NETWORK_CHANGED: 10 of 90 first navigations of bare
+// Dev browsers (Browser Arena, 2026-12-04); its net log showed
+// NETWORK_IP_ADDRESSES_CHANGED in 3 of 3 replays of this sequence, none with
+// DAD off. DAD has nothing to find here: the MAC, and so the link-local
+// address, is host-allocated and unique, and the global IPv6 address is
+// already added NODAD (netconf6Apply). With accept_dad 0 the new link-local is
+// final the moment the link is up, before anything in the guest starts. The
+// kernel skips DAD only when both all/ and eth0/ are below 1; all/ is 0 by
+// default and left alone. Paths are under $PT_SETMAC_ROOT (empty in a guest)
+// so a test can run it on a fake root.
+func setGuestMACScript(mac string) string {
+	return fmt.Sprintf(`R=${PT_SETMAC_ROOT:-}; cur=$(cat "$R/sys/class/net/eth0/address" 2>/dev/null); `+
+		`if [ "$cur" != %q ]; then echo 0 >"$R/proc/sys/net/ipv6/conf/eth0/accept_dad" 2>/dev/null; `+
+		`ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
+		`printf '%%s' "$(cat "$R/sys/class/net/eth0/address" 2>/dev/null)"`, mac, mac)
 }
 
 // startGuestNetKeepalive launches a low-rate, pure-TX UDP keepalive INSIDE the
