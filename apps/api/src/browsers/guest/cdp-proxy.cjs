@@ -108,6 +108,8 @@ const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || req
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
 const KEEP_PAGE_MS = 1000;
+/** The longest the page keeper waits between tries of its session (part 5). */
+const KEEP_RETRY_MAX_MS = 1000;
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
 
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
@@ -263,13 +265,24 @@ function startInjector() {
 
 // ── a page, always (part 5) ─────────────────────────────────────────────────
 
-// The page targets discovery has reported and Chromium has not destroyed.
-const keeper = { pages: new Set(), timer: 0, opening: false };
+// The page targets discovery has reported and Chromium has not destroyed; `fails`, the session's
+// tries that failed in a row.
+const keeper = { pages: new Set(), timer: 0, opening: false, fails: 0 };
 
 function startKeeper() {
   const pages = keeper.pages;
-  let ws = null;
-  const retry = (ms) => { ws = null; pages.clear(); clearTimeout(keeper.timer); setTimeout(startKeeper, ms || 1000); };
+  let ws = null, over = false;
+  // Whatever ends this session starts the next one, once: no Chromium yet, the session closing, or
+  // a handshake that fails. Node 22 fires only `error` for a refused or broken handshake (no
+  // `close`), so a keeper that waited for `close` never came back, and the browser kept no page
+  // from then on. A socket that fails can fire both; only the first starts a try. Tries that fail
+  // in a row wait CHROMIUM_POLL_MS, then twice as long each time, up to KEEP_RETRY_MAX_MS; a
+  // session whose discovery is answered starts the count again.
+  const retry = (ms) => {
+    if (over) return;
+    over = true; ws = null; pages.clear(); clearTimeout(keeper.timer);
+    setTimeout(startKeeper, ms ?? Math.min(KEEP_RETRY_MAX_MS, CHROMIUM_POLL_MS * 2 ** keeper.fails++));
+  };
   (async () => {
     const path = await browserPath();
     if (!path) return retry(CHROMIUM_POLL_MS);
@@ -293,8 +306,9 @@ function startKeeper() {
         log('no page: opened one');
       }, KEEP_PAGE_MS);
     };
-    sock.onerror = () => {};
-    sock.onclose = () => { for (const r of pending.values()) r(); pending.clear(); if (ws === sock) retry(); };
+    const end = () => { for (const r of pending.values()) r(); pending.clear(); if (ws === sock) retry(); };
+    sock.onerror = end;
+    sock.onclose = end;
     sock.onmessage = (m) => {
       const msg = JSON.parse(m.data), p = msg.params || {}, t = p.targetInfo || {};
       if (msg.id) { const r = pending.get(msg.id); pending.delete(msg.id); return r?.(msg.result); }
@@ -305,7 +319,7 @@ function startKeeper() {
     };
     sock.onopen = async () => {
       // A session closed before discovery answered is retried by its close, not used.
-      if (await call('Target.setDiscoverTargets', { discover: true }) && ws === sock) check();
+      if (await call('Target.setDiscoverTargets', { discover: true }) && ws === sock) { keeper.fails = 0; check(); }
       else sock.close();
     };
   })().catch(() => retry());
