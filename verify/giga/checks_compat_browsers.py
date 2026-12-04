@@ -1,0 +1,154 @@
+"""The cloud-browser compat layers (/compat/browserbase, /compat/steel) driven by the OFFICIAL Browserbase and Steel
+SDKs, changed in nothing but baseURL and the key, with Playwright connecting through the URL each SDK returns: create,
+connect and navigate, the live view and its pages, a reconnect through retrieve(), a context that carries a cookie into
+the next session, release, and a refused field answered by name (verify/compat/browsers_ts.mjs is the flow).
+
+The SDKs are the published packages, pinned (PACKAGES). GIGA_COMPAT_BROWSERS_DIR names a directory that holds them in
+node_modules (read-only to the check); without one they are installed once with npm into ~/.cache/giga-compat-browsers/.
+The flow is copied into a private temp directory whose node_modules links there. No node or npm, or an install that
+fails: Skip, naming why. GIGA_COMPAT_BROWSERS_PROXY=<country> runs every session on the managed residential proxy.
+
+Browsers and both compat flags are switched on for the check with the target's operator credential where they are off
+(checks_browsers.browsers_on), and put back after.
+"""
+from __future__ import annotations
+
+import contextlib
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+
+from checks_browsers import _operator_key, browsers_on
+from core import Fail, Skip, check
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FLOW = os.path.join(HERE, "..", "compat", "browsers_ts.mjs")
+PACKAGES = ("@browserbasehq/sdk@2.30.0", "steel-sdk@0.24.0", "playwright-core@1.65.1")
+FLAGS = ("flags.compat_browserbase_enabled", "flags.compat_steel_enabled")
+PROBES = {"flags.compat_browserbase_enabled": "/compat/browserbase/v1/sessions", "flags.compat_steel_enabled": "/compat/steel/v1/sessions"}
+FLAG_OPEN_S = 90
+FLOW_TIMEOUT_S = 900
+
+
+def sdk_dir() -> str:
+    """A directory with the pinned SDKs in node_modules: GIGA_COMPAT_BROWSERS_DIR, else a cache keyed by the pins."""
+    given = os.environ.get("GIGA_COMPAT_BROWSERS_DIR")
+    if given:
+        if not all(os.path.isdir(os.path.join(given, "node_modules", p.rsplit("@", 1)[0])) for p in PACKAGES):
+            raise Skip(f"GIGA_COMPAT_BROWSERS_DIR={given} lacks one of {', '.join(PACKAGES)}")
+        return given
+    d = os.path.expanduser(os.path.join("~/.cache/giga-compat-browsers", "-".join(p.replace("/", "_") for p in PACKAGES)))
+    if all(os.path.isdir(os.path.join(d, "node_modules", p.rsplit("@", 1)[0])) for p in PACKAGES):
+        return d
+    npm = shutil.which("npm")
+    if not npm:
+        raise Skip("no npm on PATH to install " + ", ".join(PACKAGES))
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "package.json"), "w") as f:
+        f.write('{"private":true,"type":"module"}\n')
+    p = subprocess.run([npm, "install", "--no-audit", "--no-fund", "--silent", *PACKAGES], cwd=d,
+                       capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        raise Skip(f"npm install {' '.join(PACKAGES)} failed: {(p.stderr or p.stdout).strip()[-300:]}")
+    return d
+
+
+def parse_flow(stdout: str) -> dict:
+    """The flow's rows: PASS/FAIL lines, the sessions and profiles it made, its timings."""
+    out = {"passed": [], "failed": [], "created": [], "profiles": [], "times": {}}
+    for line in stdout.splitlines():
+        if line.startswith("PASS  "):
+            out["passed"].append(line[6:])
+        elif line.startswith("FAIL  "):
+            out["failed"].append(line[6:])
+        elif line.startswith("CREATED "):
+            out["created"].append(line.split()[1])
+        elif line.startswith("PROFILE "):
+            out["profiles"].append(line.split()[1])
+        elif line.startswith("TIME "):
+            parts = line.split()
+            if len(parts) == 3:
+                try:
+                    out["times"][parts[1]] = int(parts[2])
+                except ValueError:
+                    pass
+    return out
+
+
+def _set_config(ctx, key, flag, value):
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{flag}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{flag} {value} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+@contextlib.contextmanager
+def compat_on(ctx):
+    """Both compat flags on for the check (each probed by its own list route), and back to how they were after."""
+    restore = {}
+    key = None
+    try:
+        for flag, probe in PROBES.items():
+            code, _, _ = ctx.req("GET", probe, retry_503=False, headers={"Authorization": f"Bearer {ctx.t.key}"})
+            if code != 404:
+                continue
+            key = key or _operator_key(ctx)
+            if not key:
+                raise Skip(f"{flag} is off on this target and it gives no operator credential (meta.admin_key_file)")
+            old = _set_config(ctx, key, flag, True)
+            restore[flag] = bool(old) if isinstance(old, bool) else False
+            ctx.note(f"{flag} switched on for this check (was {old!r})")
+            end = time.monotonic() + FLAG_OPEN_S
+            while ctx.req("GET", probe, retry_503=False, headers={"Authorization": f"Bearer {ctx.t.key}"})[0] == 404:
+                if time.monotonic() > end:
+                    raise Fail(f"{flag} is on but {probe} still answers 404 after {FLAG_OPEN_S} s")
+                time.sleep(2)
+        yield
+    finally:
+        for flag, was in restore.items():
+            if was is False:
+                _set_config(ctx, key, flag, False)
+
+
+@check("compat.browserbase_steel_sdk", "compat", kind="correctness", cost="heavy", serial=True)
+def browserbase_steel_sdk(ctx):
+    """The official Browserbase and Steel SDKs against /compat/<vendor>: create, Playwright through the returned CDP
+    URL, live view and pages, reconnect, a context carrying a cookie into the next session, release, a refused field."""
+    node = shutil.which("node")
+    if not node:
+        raise Skip("no node on PATH")
+    d = sdk_dir()
+    ctx.reserve(4)
+    with browsers_on(ctx), compat_on(ctx), tempfile.TemporaryDirectory(prefix="giga-compat-browsers-") as run_dir:
+        os.symlink(os.path.join(d, "node_modules"), os.path.join(run_dir, "node_modules"))
+        flow = os.path.join(run_dir, "browsers_ts.mjs")
+        shutil.copyfile(FLOW, flow)
+        env = {**os.environ, "PT_TOKEN": ctx.t.key, "PT_API_URL": ctx.t.api}
+        if os.environ.get("GIGA_COMPAT_BROWSERS_PROXY"):
+            env["PT_PROXY_COUNTRY"] = os.environ["GIGA_COMPAT_BROWSERS_PROXY"]
+        stdout, rc = "", None
+        try:
+            p = subprocess.run([node, flow], env=env, capture_output=True, text=True, timeout=FLOW_TIMEOUT_S, cwd=run_dir)
+            stdout, rc = p.stdout, p.returncode
+            tail = (p.stderr or "").strip().splitlines()[-3:]
+        except subprocess.TimeoutExpired as e:
+            stdout = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+            tail = [f"the flow ran past {FLOW_TIMEOUT_S} s"]
+        r = parse_flow(stdout)
+        # Whatever the flow made and did not end: deleted natively (a repeat delete is a no-op).
+        for bid in r["created"]:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", retry_503=False)
+        for pid in r["profiles"]:
+            ctx.req("DELETE", f"/v1/browsers/profiles/{pid}", retry_503=False)
+    for name, v in r["times"].items():
+        ctx.time(name, v)
+    ctx.metric("compat_browsers_rows_passed", len(r["passed"]))
+    if r["failed"] or rc != 0:
+        detail = "; ".join(r["failed"]) or " | ".join(tail)
+        raise Fail(f"{len(r['failed'])} of {len(r['passed']) + len(r['failed'])} rows failed (exit {rc}): {detail[:600]}")
+    if len(r["passed"]) < 15:
+        raise Fail(f"only {len(r['passed'])} rows ran; the flow stopped early: {' | '.join(tail)[:300]}")
+    ctx.note(f"{len(r['passed'])} rows passed; {len(r['created'])} sessions made")

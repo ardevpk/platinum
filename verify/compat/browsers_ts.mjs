@@ -6,7 +6,8 @@
 //   PT_TOKEN=pt_live_… PT_API_URL=https://api-dev.platinum.dev PT_PROXY_COUNTRY=US node browsers_ts.mjs
 //
 // PT_PROXY_COUNTRY: every session runs on the managed residential proxy in that country (how every
-// browser number is measured). Prints one PASS/FAIL row per assertion; exits 1 on any FAIL.
+// browser number is measured). Prints one PASS/FAIL row per assertion, `CREATED <id>` for each
+// session (the giga check deletes any the flow did not), `TIME <name> <ms>`; exits 1 on any FAIL.
 
 import Browserbase from '@browserbasehq/sdk';
 import Steel from 'steel-sdk';
@@ -21,10 +22,13 @@ if (!TOKEN) { console.error('set PT_TOKEN'); process.exit(2); }
 let failed = 0;
 const row = (op, ok, detail = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${op}${detail ? '  — ' + detail : ''}`); };
 const ms = (t0) => `${Date.now() - t0} ms`;
+const made = (s) => { console.log(`CREATED ${s.id}`); return s; };
+const time = (name, t0) => console.log(`TIME ${name} ${Date.now() - t0}`);
 
 async function drive(label, cdpUrl) {
   const t0 = Date.now();
   const browser = await chromium.connectOverCDP(cdpUrl, { timeout: 60_000 });
+  time(`${label.replace(/\W+/g, '_')}_connect_ms`, t0);
   try {
     const ctx = browser.contexts()[0];
     const page = ctx.pages()[0] ?? await ctx.newPage();
@@ -42,10 +46,11 @@ const steel = new Steel({ steelAPIKey: TOKEN, baseURL: `${API}/compat/steel`, ma
 // ── Browserbase ──────────────────────────────────────────────────────────────
 try {
   let t0 = Date.now();
-  const s = await bb.sessions.create({
+  const s = made(await bb.sessions.create({
     keepAlive: true, api_timeout: 600, userMetadata: { suite: 'compat-e2e' },
     ...(COUNTRY ? { proxies: [{ type: 'browserbase', geolocation: { country: COUNTRY } }] } : {}),
-  });
+  }));
+  time('bb_create_ms', t0);
   row('bb.sessions.create', s.status === 'RUNNING' && s.id.startsWith('brw_'), `${s.id} in ${ms(t0)}`);
   await drive('bb connectUrl', s.connectUrl);
   const live = await bb.sessions.debug(s.id);
@@ -54,15 +59,16 @@ try {
   row('bb.sessions.retrieve: a fresh connectUrl (keepAlive reconnect)', !!again.connectUrl);
   await drive('bb reconnect via retrieve().connectUrl', again.connectUrl);
   const ctx = await bb.contexts.create({ name: `compat-e2e-${Date.now()}` });
+  console.log(`PROFILE ${ctx.id}`);
   row('bb.contexts.create', ctx.id.startsWith('bpf_'), ctx.id);
-  const withCtx = await bb.sessions.create({ keepAlive: true, browserSettings: { context: { id: ctx.id, persist: true } } });
+  const withCtx = made(await bb.sessions.create({ keepAlive: true, browserSettings: { context: { id: ctx.id, persist: true } } }));
   const b = await chromium.connectOverCDP(withCtx.connectUrl);
   await b.contexts()[0].addCookies([{ name: 'compat_e2e', value: 'kept', domain: new URL(SITE).hostname, path: '/' }]);
   await b.close().catch(() => {});
   t0 = Date.now();
   await bb.sessions.update(withCtx.id, { status: 'REQUEST_RELEASE' });
   row('bb release with context persist', true, ms(t0));
-  const next = await bb.sessions.create({ browserSettings: { context: { id: ctx.id } } });
+  const next = made(await bb.sessions.create({ browserSettings: { context: { id: ctx.id } } }));
   const b2 = await chromium.connectOverCDP(next.connectUrl);
   const cookies = await b2.contexts()[0].cookies();
   await b2.close().catch(() => {});
@@ -79,7 +85,8 @@ try {
 // ── Steel ────────────────────────────────────────────────────────────────────
 try {
   const t0 = Date.now();
-  const s = await steel.sessions.create({ timeout: 600_000, metadata: { suite: 'compat-e2e' }, ...(COUNTRY ? { useProxy: { geolocation: { country: COUNTRY } } } : {}) });
+  const s = made(await steel.sessions.create({ timeout: 600_000, metadata: { suite: 'compat-e2e' }, ...(COUNTRY ? { useProxy: { geolocation: { country: COUNTRY } } } : {}) }));
+  time('steel_create_ms', t0);
   row('steel.sessions.create', s.status === 'live', `${s.id} in ${ms(t0)}`);
   row('steel: debugUrl and sessionViewerUrl', !!s.debugUrl && !!s.sessionViewerUrl);
   await drive('steel websocketUrl', s.websocketUrl);
