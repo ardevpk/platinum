@@ -3,7 +3,7 @@
 //
 //   { type: 'custom', server: 'socks5://host:1080', username, password, country? }
 //     bring your own HTTP, HTTPS or SOCKS5 proxy; credentials may also ride in the URL.
-//   { type: 'managed', country: 'US' }
+//   { type: 'managed', country: 'US', state?: 'US-CA', city?: 'Los Angeles', asn?: 7922, network?: 'mobile' }
 //     the platform's residential proxy, the one sandboxes already have
 //     (network.residential_proxy, residentialProxy.ts): the browser's sandbox is
 //     created with it, so its :80/:443 leave through a residential exit from the
@@ -11,7 +11,11 @@
 //     and billed as for any sandbox. Its provider, payment gate and kill switch are
 //     that module's: a deployment with no provider answers 400
 //     residential_proxy_unavailable, an org that has not paid 402
-//     residential_proxy_requires_payment, before any sandbox is made.
+//     residential_proxy_requires_payment, before any sandbox is made. A state, city, ASN or
+//     the mobile pool is targeting (residentialTargeting.ts): refused with 400
+//     residential_targeting_unsupported when no configured provider serves the combination;
+//     a targeted state sets the browser's timezone, and the exit's city and region as a
+//     lookup saw them are reported (exit_city, exit_region, exit_in_target), best effort.
 //
 // The credentials are a secret. They are held only sealed (secrets.ts AES-256-GCM,
 // the AAD naming the org and the browser, as saved profiles are), never logged, and
@@ -40,6 +44,11 @@ import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './ima
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
+import { configuredResidentialProviders } from '../residentialProxy';
+import {
+  exitInTarget, normalizeTarget, ResidentialTargetInvalid, targetFields, targetingRefusal, targetOf, targetZone,
+  type ResidentialTarget,
+} from '../residentialTargeting';
 
 // ── input ───────────────────────────────────────────────────────────────────
 
@@ -61,6 +70,11 @@ const Custom = z.object({
 const Managed = z.object({
   type: z.literal('managed'),
   country: Country.optional(),
+  // Targeting beyond the country (residentialTargeting.ts normalizeTarget checks each).
+  state: z.string().max(16).optional(),
+  city: z.string().max(200).optional(),
+  asn: z.union([z.number(), z.string().max(16)]).optional(),
+  network: z.enum(['residential', 'mobile']).optional(),
 }).strict();
 
 /** The `proxy` field of POST /v1/browsers. A body with `server` and no `type` is a custom proxy. */
@@ -75,7 +89,7 @@ export type Upstream = { scheme: ProxyScheme; host: string; port: number; userna
 /** What a create carries once the request is resolved. */
 export type ResolvedProxy =
   | { type: 'custom'; upstream: Upstream; country: string | null }
-  | { type: 'managed'; country: string | null };
+  | { type: 'managed'; country: string | null; target?: { state?: string; city?: string; asn?: number; network?: 'mobile' } };
 
 const SCHEMES: Record<string, ProxyScheme> = { 'http:': 'http', 'https:': 'https', 'socks5:': 'socks5', 'socks5h:': 'socks5', 'socks:': 'socks5' };
 const DEFAULT_PORT: Record<ProxyScheme, number> = { http: 80, https: 443, socks5: 1080 };
@@ -102,9 +116,22 @@ export function parseServer(server: string): Upstream {
 
 // ── checking and resolving ──────────────────────────────────────────────────
 
-/** Checks a request before anything is made. A managed proxy is checked by the sandbox
- *  create itself (its provider, kill switch and payment gate), before any sandbox exists. */
+/** A managed request's targeting, normalized; 400 proxy_invalid when a field is malformed, 400
+ *  residential_targeting_unsupported when no configured provider serves it (with none configured,
+ *  the sandbox create's residential_proxy_unavailable says so). */
+function managedTarget(req: Extract<ProxyRequest, { type: 'managed' }>): ResidentialTarget {
+  let t: ResidentialTarget;
+  try { t = normalizeTarget({ country: req.country, state: req.state, city: req.city, asn: req.asn, network: req.network }); }
+  catch (e) { if (e instanceof ResidentialTargetInvalid) throw invalid(e.message); throw e; }
+  const refused = targetingRefusal(configuredResidentialProviders(), t);
+  if (refused) throw new BrowserError(400, 'residential_targeting_unsupported', `proxy: ${refused}`);
+  return t;
+}
+
+/** Checks a request before anything is made. A managed proxy's provider, kill switch and payment
+ *  gate are checked by the sandbox create itself, before any sandbox exists; its targeting here. */
 export function checkProxy(req: ProxyRequest): void {
+  if (req.type === 'managed') { managedTarget(req); return; }
   if (req.type !== 'custom') return;
   const u = parseServer(req.server);
   if (u.username !== undefined && (req.username !== undefined || req.password !== undefined)) {
@@ -116,15 +143,20 @@ export function checkProxy(req: ProxyRequest): void {
 /** The one upstream a browser uses (custom), or the residential proxy its sandbox is made with (managed). */
 export function resolveProxy(req: ProxyRequest): ResolvedProxy {
   checkProxy(req);
-  if (req.type === 'managed') return { type: 'managed', country: req.country ?? null };
+  if (req.type === 'managed') {
+    const t = managedTarget(req);
+    const target = targetFields(t);
+    return { type: 'managed', country: t.country?.toUpperCase() ?? null, ...(Object.keys(target).length ? { target } : {}) };
+  }
   const u = parseServer(req.server);
   if (req.username !== undefined) { u.username = req.username; u.password = req.password ?? ''; }
   return { type: 'custom', upstream: u, country: req.country ?? null };
 }
 
 /** The sandbox create's `network` for a browser with this proxy. */
-export function sandboxNetwork(p: ResolvedProxy | null): { network: { residential_proxy: true | { country: string } } } | Record<string, never> {
+export function sandboxNetwork(p: ResolvedProxy | null): { network: { residential_proxy: true | { country?: string; state?: string; city?: string; asn?: number; network?: 'mobile' } } } | Record<string, never> {
   if (p?.type !== 'managed') return {};
+  if (p.target) return { network: { residential_proxy: { ...(p.country ? { country: p.country.toLowerCase() } : {}), ...p.target } } };
   return { network: { residential_proxy: p.country ? { country: p.country.toLowerCase() } : true } };
 }
 
@@ -157,9 +189,22 @@ export type ProxyView = {
   country: string | null;
   timezone: string | null;
   locale: string | null;
+  // A managed proxy with targeting only (residentialTargeting.ts): what was asked, and where a
+  // lookup through the exit placed it. Best effort: the lookup's geo database is not the provider's.
+  state?: string | null;
+  city?: string | null;
+  asn?: number | null;
+  network?: 'residential' | 'mobile';
+  exit_city?: string | null;
+  exit_region?: string | null;
+  /** Every targeted state and city matched the lookup; false: one did not; null: the lookup did not say. */
+  exit_in_target?: boolean | null;
 };
 
-export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; geo: Geo }): ProxyView {
+/** Where a lookup through the exit placed it (geo.ts parseLookup), for a targeted managed proxy. */
+export type ExitPlace = { city: string | null; region: string | null };
+
+export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; geo: Geo; place?: ExitPlace | null }): ProxyView {
   const u = p.type === 'custom' ? p.upstream : null;
   const h = u && (u.host.includes(':') ? `[${u.host}]` : u.host);
   return {
@@ -170,7 +215,25 @@ export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; g
     country: applied?.geo.country ?? p.country,
     timezone: applied?.geo.timezone ?? null,
     locale: applied?.geo.locale ?? null,
+    ...(p.type === 'managed' && p.target ? targetView(p, applied?.place) : {}),
   };
+}
+
+function targetView(p: Extract<ResolvedProxy, { type: 'managed' }>, place: ExitPlace | null | undefined) {
+  const t = targetOf({ country: p.country?.toLowerCase(), ...p.target });
+  return {
+    state: t.state ?? null, city: t.city ?? null, asn: t.asn ?? null, network: t.network ?? 'residential' as const,
+    exit_city: place?.city ?? null, exit_region: place?.region ?? null, exit_in_target: exitInTarget(t, place),
+  };
+}
+
+/** The lookup launchGeo is given for a managed proxy with a targeted state: the lookup itself
+ *  when it placed the exit in the country with a zone of its own, else the state's zone (a US
+ *  browser in US-CA runs in America/Los_Angeles, not the country's main zone). */
+export function geoLookupFor(p: ResolvedProxy, lookup: { country: string | null; timezone: string | null } | null) {
+  const zone = p.type === 'managed' ? targetZone(p.target) : null;
+  if (!zone || (lookup?.timezone && lookup.country === p.country?.toUpperCase())) return lookup;
+  return { country: p.country?.toUpperCase() ?? null, timezone: zone };
 }
 
 // ── the guest step ──────────────────────────────────────────────────────────
@@ -316,7 +379,7 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
  */
 export async function applyProxy(
   sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean } = {},
-): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
+): Promise<{ exitIp: string | null; geo: Geo; place: ExitPlace | null; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
   let answer: any;
@@ -353,12 +416,13 @@ export async function applyProxy(
     }
   }
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
-  const geo = launchGeo(p.country, lookup);
+  const geo = launchGeo(p.country, geoLookupFor(p, lookup));
+  const place: ExitPlace | null = lookup ? { city: lookup.city ?? null, region: lookup.region ?? null } : null;
   const followed = opts.follow?.(geo) ?? null;
   if (followed) {
     const id = fingerprintLaunch(followed);
     await applyLaunch(sandboxId, { flags: [...launchFlags(null, p.type), ...id.flags], env: id.env, fp: id.fp });
-    return { exitIp: lookup?.ip ?? null, geo, fingerprint: followed };
+    return { exitIp: lookup?.ip ?? null, geo, place, fingerprint: followed };
   }
   const withGeo = opts.geo !== false;
   // opts.launch false: Chromium started with these switches (the create's env, image.ts
@@ -367,12 +431,12 @@ export async function applyProxy(
   // write) gets them the old way: the launch file and a restart.
   if (opts.launch === false && !withGeo) {
     const seen = await execInvm(sandboxId, ['sh', '-c', switchesInForceCmd()], 10_000).catch(() => null);
-    if ((seen?.exit_code ?? 1) === 0) return { exitIp: lookup?.ip ?? null, geo };
+    if ((seen?.exit_code ?? 1) === 0) return { exitIp: lookup?.ip ?? null, geo, place };
     console.warn(`[browsers] ${sandboxId}: Chromium runs without the managed proxy's switches (check exit ${seen?.exit_code ?? 'failed'}); restarting it with them`);
   }
   await applyLaunch(sandboxId, {
     flags: launchFlags(withGeo ? geo : null, p.type),
     env: withGeo ? launchEnv(geo) : [],
   });
-  return { exitIp: lookup?.ip ?? null, geo };
+  return { exitIp: lookup?.ip ?? null, geo, place };
 }

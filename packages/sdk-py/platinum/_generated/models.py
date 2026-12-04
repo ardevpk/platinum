@@ -185,6 +185,14 @@ class Type(Enum):
     managed = 'managed'
 
 
+class Network(Enum):
+    """
+    Managed proxy with targeting only: the exit pool.
+    """
+    residential = 'residential'
+    mobile = 'mobile'
+
+
 class BrowserProxyView(BaseModel):
     type: Type
     server: str | None = Field(..., description='scheme://host:port of a custom proxy, never with credentials; null for a managed one.')
@@ -193,6 +201,13 @@ class BrowserProxyView(BaseModel):
     country: str | None = Field(..., description='ISO 3166-1 alpha-2 the browser presents as.')
     timezone: str | None = Field(..., description='IANA zone the browser runs in.')
     locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
+    state: str | None = Field(None, description='Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA.')
+    city: str | None = Field(None, description='Managed proxy with targeting only: the city asked for.')
+    asn: int | None = Field(None, description='Managed proxy with targeting only: the autonomous system number asked for.')
+    network: Network | None = Field(None, description='Managed proxy with targeting only: the exit pool.')
+    exit_city: str | None = Field(None, description='Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say.')
+    exit_region: str | None = Field(None, description='Managed proxy with targeting only: the region (state) the lookup placed the exit in.')
+    exit_in_target: bool | None = Field(None, description='Managed proxy with targeting only: true when the lookup placed the exit in the state and city asked for, false when it did not, null when it did not say. Best effort: the provider places its exits with its own geo database, and a mismatch does not fail the create.')
 
 
 class Type1(Enum):
@@ -204,7 +219,7 @@ class Type1(Enum):
 
 class BrowserProxy1(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. A managed proxy's state, city, asn and network are targeting: a combination no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. City and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target).
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -220,19 +235,31 @@ class Type2(Enum):
     managed = 'managed'
 
 
+class Network1(Enum):
+    """
+    Exit pool: residential (the default) or mobile (exits on mobile carriers).
+    """
+    residential = 'residential'
+    mobile = 'mobile'
+
+
 class BrowserProxy2(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. A managed proxy's state, city, asn and network are targeting: a combination no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. City and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target).
     """
     model_config = ConfigDict(
         extra='forbid',
     )
     type: Type2
-    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country, e.g. US. Omitted: any.')
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description="Exit country, e.g. US. Omitted: any (or the state's country).")
+    state: constr(max_length=16) | None = Field(None, description="ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU).")
+    city: constr(max_length=200) | None = Field(None, description='City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.')
+    asn: conint(ge=1, le=4294967295) | constr(max_length=16) | None = Field(None, description='Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".')
+    network: Network1 | None = Field(None, description='Exit pool: residential (the default) or mobile (exits on mobile carriers).')
 
 
 class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
-    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.')
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description="A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. A managed proxy's state, city, asn and network are targeting: a combination no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. City and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target).")
 
 
 class BrowserCdpUrl(BaseModel):

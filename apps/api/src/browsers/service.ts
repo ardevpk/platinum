@@ -35,6 +35,7 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { targetZone } from '../residentialTargeting';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -545,7 +546,14 @@ async function initialize(
     // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
-    if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
+    // A targeted state names the zone too (residentialTargeting.ts targetZone). A targeted city
+    // whose zone no state names is left to the exit: the fingerprint follows the lookup's place.
+    const proxyZone = proxy?.type === 'managed' ? targetZone(proxy.target) : null;
+    const cityFollows = proxy?.type === 'managed' && !!proxy.target?.city && !proxyZone;
+    if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale && !cityFollows) {
+      fpIn.country = proxyCountry;
+      if (proxyZone) fpIn.timezone = proxyZone;
+    }
     // Headful: the screen is the virtual display's and the window is maximized on it, so the
     // fingerprint says what the page will read (image.ts HEADFUL_SCREEN) rather than a drawn size.
     const draw = (fin: FingerprintInput): Fingerprint => {

@@ -469,8 +469,14 @@ curl -X POST "$PT_API_URL/v1/sandboxes" \
 |---|---|
 | `true` | On. The exit can be in any country. |
 | `country` | ISO 3166-1 alpha-2 code of the exit country, for example `us` or `de`. The United Kingdom is `gb`; `uk` is refused. |
+| `state` | ISO 3166-2 state or region of the exit, for example `US-CA`, or `CA` with `country: "us"`. Without `country`, the state gives it. |
+| `city` | Exit city as commonly spelled in English, for example `New York`. Needs `country` or `state`. |
+| `asn` | Autonomous system number of the exit's network, for example `7922` or `"AS7922"`. |
+| `network` | `residential` (the default) or `mobile`: exits on mobile carriers. |
 | `bypass` | Hosts that connect directly, exact or `*.wildcard`. Common package registries, GitHub and `*.platinum.dev` always connect directly. |
 | `false` | Off. |
+
+Which `state`, `city`, `asn` and `network` combinations work depends on the residential providers of the deployment. A combination none of them serves gets `400` with code `residential_targeting_unsupported`, and the message says what each provider lacks. A sandbox is never sent to a provider that would drop a filter it asked for. Each combination is its own residential session, so its own exit IP. The provider places exits by its own geo database, so a site may place a city-targeted exit elsewhere; [browsers](browsers.md#target-the-exit) report where a lookup placed theirs.
 
 While it is on, the sandbox's UDP traffic is dropped, except DNS. Browsers fall back from HTTP/3 to TCP, and WebRTC cannot reveal the datacenter address. Traffic on other TCP ports leaves from the datacenter address.
 

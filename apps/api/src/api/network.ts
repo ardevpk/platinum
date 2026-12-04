@@ -3,7 +3,10 @@ import { and, eq, inArray, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { egressCidr } from './egressCidr';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { isPlaceholder } from '../orgSecrets/placeholder';
-import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured } from '../residentialProxy';
+import {
+  configuredResidentialProviders, RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured, ResidentialTargetingUnsupported,
+} from '../residentialProxy';
+import { normalizeTarget, ResidentialTargetInvalid, targetFields, targetingRefusal, targetOf } from '../residentialTargeting';
 import { isoCountryProblem } from '../isoCountry';
 
 // Per-sandbox network policy — the E2B-shaped surface (allow_out / deny_out /
@@ -204,6 +207,12 @@ const ResidentialZ = z.union([
   z.boolean(),
   z.object({
     country: z.string().max(8).optional(),
+    // Targeting beyond the country (residentialTargeting.ts): ISO 3166-2, a city name, an ASN,
+    // the mobile pool. Refused when no configured provider serves the combination.
+    state: z.string().max(16).optional(),
+    city: z.string().max(200).optional(),
+    asn: z.union([z.number(), z.string().max(16)]).optional(),
+    network: z.enum(['residential', 'mobile']).optional(),
     bypass: z.array(z.string().max(300)).max(32).optional(),
   }).strict(),
 ]);
@@ -254,7 +263,7 @@ export interface NetworkPolicy {
   /** Residential proxy (residentialProxy.ts). Absent = off. `bypass` is the
    *  complete list of hosts dialed directly: defaults plus the caller's. Holds
    *  no credential: the host fetches the proxy URL separately. */
-  residential?: { country: string | null; bypass: string[] };
+  residential?: { country: string | null; bypass: string[]; state?: string; city?: string; asn?: number; network?: 'mobile' };
 }
 
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
@@ -425,9 +434,16 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
   // Two letters is not a country: `uk` would reach the provider, which targets by ISO code.
   const notIso = country === null ? null : isoCountryProblem(opts.country!.trim());
   if (notIso) throw new Error(`residential_proxy.country: ${notIso}`);
+  // A state, city, ASN or the mobile pool: normalized, then refused unless a configured
+  // provider serves the combination (a state may also give the country).
+  let target;
+  try { target = normalizeTarget({ country, state: opts.state, city: opts.city, asn: opts.asn, network: opts.network }); }
+  catch (e) { if (e instanceof ResidentialTargetInvalid) throw new Error(`residential_proxy.${e.message}`); throw e; }
+  const refused = targetingRefusal(configuredResidentialProviders(), target);
+  if (refused) throw new ResidentialTargetingUnsupported(`residential_proxy: ${refused}`);
   const bypass = uniq([...RESIDENTIAL_DEFAULT_BYPASS, ...(opts.bypass ?? []).map(normalizeDomain)]);
   if (bypass.length > MAX_LIST) throw new Error(`residential_proxy.bypass: too many hosts (${MAX_LIST - RESIDENTIAL_DEFAULT_BYPASS.length} max)`);
-  return { country, bypass };
+  return { country: target.country, bypass, ...targetFields(target) };
 }
 
 /** The legacy {mode, cidrs} surface, expressed in the canonical model. */
@@ -547,10 +563,10 @@ function ownedView(t: NetworkPolicy) {
 
 /** The tenant's own bypass entries (defaults are re-added on every write, so
  *  echoing them would round-trip them into the caller's list). */
-function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[] } } {
+function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[]; state?: string; city?: string; asn?: number; network?: 'mobile' } } {
   if (!p.residential) return {};
   const defaults = new Set(RESIDENTIAL_DEFAULT_BYPASS);
-  return { residential_proxy: { country: p.residential.country, bypass: p.residential.bypass.filter((d) => !defaults.has(d)) } };
+  return { residential_proxy: { country: p.residential.country, ...targetFields(targetOf(p.residential)), bypass: p.residential.bypass.filter((d) => !defaults.has(d)) } };
 }
 
 /**

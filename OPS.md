@@ -696,6 +696,16 @@ setting; hosts do not change.
 | `brightdata` | `BRIGHTDATA_CUSTOMER_ID` (after `brd-customer-`), `BRIGHTDATA_ZONE`, `BRIGHTDATA_ZONE_PASSWORD` | `brd.superproxy.io:44445` | `-session-glob_<key>`; a new peer after 5 idle minutes |
 | `massive` | `MASSIVE_PROXY_USERNAME`, `MASSIVE_API_KEY` | `network.joinmassive.com:65534` | `-session-<key>`, flex mode, 24 hours at most |
 
+**Targeting beyond the country** (`state`, `city`, `asn`, `network: mobile`;
+`apps/api/src/residentialTargeting.ts`). IPRoyal: US state (by name) or city,
+not both; no ASN; no mobile pool. Bright Data residential zone: state, city,
+ASN (ASN not with a state or city); no mobile pool. Massive: state
+(subdivision), city, ASN up to 65536, and the mobile pool (`-type-mobile`).
+A request no listed provider serves is refused with 400
+`residential_targeting_unsupported`; a grant only ever goes to a provider that
+serves its session's targeting, so removing Massive from the list refuses the
+grants of running mobile sessions (fail closed) rather than moving them.
+
 Bright Data residential is for KYC-verified companies only. Port 44445 goes
 with Bright Data's current certificate; 22225 and 33335 went with the
 certificates that expired on 2026-09-25. Sources and the username grammar of

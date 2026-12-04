@@ -1901,8 +1901,25 @@ export interface components {
             timezone: string | null;
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
+            /** @description Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA. */
+            state?: string | null;
+            /** @description Managed proxy with targeting only: the city asked for. */
+            city?: string | null;
+            /** @description Managed proxy with targeting only: the autonomous system number asked for. */
+            asn?: number | null;
+            /**
+             * @description Managed proxy with targeting only: the exit pool.
+             * @enum {string}
+             */
+            network?: "residential" | "mobile";
+            /** @description Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say. */
+            exit_city?: string | null;
+            /** @description Managed proxy with targeting only: the region (state) the lookup placed the exit in. */
+            exit_region?: string | null;
+            /** @description Managed proxy with targeting only: true when the lookup placed the exit in the state and city asked for, false when it did not, null when it did not say. Best effort: the provider places its exits with its own geo database, and a mismatch does not fail the create. */
+            exit_in_target?: boolean | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. A managed proxy's state, city, asn and network are targeting: a combination no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. City and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target). */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -1919,8 +1936,19 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "managed";
-            /** @description Exit country, e.g. US. Omitted: any. */
+            /** @description Exit country, e.g. US. Omitted: any (or the state's country). */
             country?: string;
+            /** @description ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU). */
+            state?: string;
+            /** @description City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds. */
+            city?: string;
+            /** @description Autonomous system number of the exit's network, e.g. 7922 or "AS7922". */
+            asn?: number | string;
+            /**
+             * @description Exit pool: residential (the default) or mobile (exits on mobile carriers).
+             * @enum {string}
+             */
+            network?: "residential" | "mobile";
         };
         BrowserCdpUrl: {
             /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
@@ -5446,9 +5474,20 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. */
                         residential_proxy?: boolean | {
                             country?: string;
+                            /** @description ISO 3166-2, e.g. US-CA. */
+                            state?: string;
+                            /** @description City name; needs a country or a state. */
+                            city?: string;
+                            /** @description Autonomous system number, e.g. 7922 or "AS7922". */
+                            asn?: number | string;
+                            /**
+                             * @description Exit pool; residential is the default.
+                             * @enum {string}
+                             */
+                            network?: "residential" | "mobile";
                             bypass?: string[];
                         };
                     };
@@ -7891,9 +7930,20 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. */
                     residential_proxy?: boolean | {
                         country?: string;
+                        /** @description ISO 3166-2, e.g. US-CA. */
+                        state?: string;
+                        /** @description City name; needs a country or a state. */
+                        city?: string;
+                        /** @description Autonomous system number, e.g. 7922 or "AS7922". */
+                        asn?: number | string;
+                        /**
+                         * @description Exit pool; residential is the default.
+                         * @enum {string}
+                         */
+                        network?: "residential" | "mobile";
                         bypass?: string[];
                     };
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */

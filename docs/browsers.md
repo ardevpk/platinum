@@ -920,6 +920,7 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 | `server` | `http://`, `https://`, or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`, not both. |
 | `username`, `password` | At most 255 bytes each. |
 | `country` | ISO 3166-1 alpha-2, such as `US`. The United Kingdom is `GB`; `UK` is refused. For your own proxy, it sets only the timezone and languages; your proxy picks the exit. Without it, they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
+| `state`, `city`, `asn`, `network` | `managed` only: [target the exit](#target-the-exit) further. |
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
@@ -932,6 +933,46 @@ Notes:
 - Chromium's own background requests also go through the proxy.
 - The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. As for sandboxes, it carries ports 80 and 443. Hosts in the residential proxy's default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
 - The proxy is set at create and cannot be changed. Create a new browser to use a different one.
+
+### Target the exit
+
+The managed proxy can target more than a country:
+
+```ts
+const browser = await client.browsers.create({
+  proxy: { type: 'managed', state: 'US-CA', city: 'Los Angeles', network: 'mobile' },
+});
+console.log(browser.proxy.exit_city, browser.proxy.exit_in_target); // 'Los Angeles' true
+```
+
+```python
+browser = client.browsers.create(proxy={"type": "managed", "country": "US", "asn": 7922})
+```
+
+| Field | Meaning |
+|---|---|
+| `state` | An ISO 3166-2 state or region, such as `US-CA`, or `CA` with `country: "US"`. Its country must be `country`; without `country`, the state gives it. US, Canadian and Australian codes are checked against the full list, others by format. A US territory such as Puerto Rico is a country of its own: `country: "PR"`. |
+| `city` | The city as it is commonly spelled in English, such as `New York`. Needs a `country` or a `state`. Letters, digits, spaces, `'`, `-` and `.` only, at most 64 characters. |
+| `asn` | The autonomous system number of the exit's network, such as `7922` or `"AS7922"`. |
+| `network` | `residential` (the default) or `mobile`: exits on mobile carriers. |
+
+Which combinations work depends on the residential providers of the deployment. A combination none of them serves fails the create with `residential_targeting_unsupported` before anything is made, and the message says what each provider lacks. Platinum never sends a provider a request without a filter you asked for, and never moves a browser to a provider that cannot serve it.
+
+The timezone follows the target:
+
+- A `state` in the US, Canada or Australia sets the browser's timezone, such as `America/Los_Angeles` for `US-CA`, from the start.
+- With a `city` and no such state, the [fingerprint](#fingerprint) follows the exit: the browser restarts once, before `create` returns, in the timezone the exit-IP lookup reports.
+- Without the fingerprint, the timezone is the lookup's, else the state's, else the country's.
+
+The country is checked: an exit in another country is never handed out. A `state` and a `city` are checked best effort only. The provider places its exits with its own geo database, and the lookup through the exit (ipinfo.io) uses another; at city level they often disagree. So the browser is not refused over a city or a state. Its `proxy` reports what the lookup saw instead:
+
+| Field | Meaning |
+|---|---|
+| `state`, `city`, `asn`, `network` | What you asked for. |
+| `exit_city`, `exit_region` | The city and region the lookup placed the exit in. `null` when it did not say. |
+| `exit_in_target` | `true` when the lookup placed the exit in the state and city you asked for, `false` when it did not, `null` when it did not say. |
+
+These fields appear only on a managed proxy with a `state`, `city`, `asn` or `network`. Each combination is its own residential session: one profile used with two cities has two exits.
 
 ### One exit IP per profile
 
@@ -1134,6 +1175,7 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
+| `residential_targeting_unsupported` | 400 | No residential provider of this deployment serves the `state`, `city`, `asn` or `network` asked for. The message says what each one lacks. Nothing is made. |
 | `unsupported_key_type` | 400 | An uploaded signing key is not Ed25519. |
 | `web_bot_auth_unavailable` | 400 | `web_bot_auth: true` on an installation with no platform key. |
 | `signing_key_not_found` | 404 | No such signing key in your organization. |

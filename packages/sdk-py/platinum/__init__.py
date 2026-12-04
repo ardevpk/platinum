@@ -1360,7 +1360,11 @@ class _Browsers:
         ``proxy`` routes the browser through a proxy: bring your own with
         ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
         (http, https or socks5; credentials may instead ride in the URL), or Platinum's
-        residential proxy with ``{"type": "managed", "country": "US"}``. The timezone and
+        residential proxy with ``{"type": "managed", "country": "US"}``, targeted further with
+        ``"state": "US-CA"`` (ISO 3166-2), ``"city": "Los Angeles"``, ``"asn": 7922`` or
+        ``"network": "mobile"`` (a combination no provider of the deployment serves is refused
+        with 400 ``residential_targeting_unsupported``; reads report ``exit_city``,
+        ``exit_region`` and ``exit_in_target``, best effort). The timezone and
         languages follow the proxy's ``country``, else the exit country (with a fingerprint on,
         its ``country`` defaults to the proxy's) and WebRTC never sends UDP around the proxy.
         For your own proxy, ``country`` routes nothing: your proxy picks the exit.

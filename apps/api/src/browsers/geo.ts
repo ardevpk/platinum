@@ -84,15 +84,24 @@ export function launchGeo(country?: string | null, lookup?: { country?: string |
   return { country: cc, timezone: lookedUpZone ?? zone, locale, languages: languagesFor(locale) };
 }
 
+/** A place name a lookup gave, when it reads as one (at most 100 characters, no control characters). */
+const placeName = (s: string | null): string | null => (s && s.length <= 100 && !/[\u0000-\u001f\u007f]/.test(s) ? s : null);
+
 /** What an exit-IP lookup answered, in the fields the common JSON lookups use. */
-export function parseLookup(body: unknown): { ip: string | null; country: string | null; timezone: string | null } {
+export function parseLookup(body: unknown): { ip: string | null; country: string | null; timezone: string | null; city?: string; region?: string } {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const str = (...ks: string[]) => { for (const k of ks) if (typeof b[k] === 'string' && b[k]) return b[k] as string; return null; };
   const country = str('country', 'country_code', 'countryCode');
   const ip = str('ip', 'query');
+  const city = placeName(str('city')), region = placeName(str('region', 'region_name', 'regionName'));
   return {
     ip: ip && /^[0-9a-fA-F:.]{2,45}$/.test(ip) ? ip : null,
     country: country && /^[A-Za-z]{2}$/.test(country) ? country.toUpperCase() : null,
     timezone: str('timezone', 'time_zone'),
+    // Where in the country (ipinfo.io and get.geojs.io: city, region), when the lookup says:
+    // reported for a targeted proxy and compared with its state and city, best effort
+    // (residentialTargeting.ts exitInTarget).
+    ...(city ? { city } : {}),
+    ...(region ? { region } : {}),
   };
 }

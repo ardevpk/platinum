@@ -2,6 +2,7 @@
 // (POST /internal/hosts/:id/residential-proxy, residentialProxy.ts), from which
 // provider, and which orgs may ask for it at all.
 
+import { createHash } from 'node:crypto';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
@@ -15,6 +16,18 @@ import {
   residentialProviderUrl, residentialProxyConfigured, residentialSessionKey,
   type ResidentialProviderDecision, type ResidentialRefusalCode,
 } from './residentialProxy';
+import { providerTargetingProblem, targetedSessionKey, targetOf, type ResidentialTarget } from './residentialTargeting';
+
+/** A grant's targeting: a bare country (the older callers), or the session's whole target. */
+const asTarget = (t: string | null | ResidentialTarget): ResidentialTarget => (typeof t === 'object' && t !== null ? t : { country: t });
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+/** The session key a grant asks its provider with: the session's own (residentialSessionKey),
+ *  re-keyed by its targeting when it has a state, city, ASN or the mobile pool
+ *  (residentialTargeting.ts targetedSessionKey; unchanged without). */
+export function grantSessionKey(r: { id: string; orgId: string; metadata: unknown }, target: ResidentialTarget): string {
+  return targetedSessionKey(residentialSessionKey(r.id, { country: target.country, profile: browserProfileOf(r) }), target, sha256);
+}
 
 /** A credential is configured AND flags.residential_proxy_enabled is on. */
 export function residentialProxyEnabled(): boolean {
@@ -119,7 +132,8 @@ export function browserProfileOf(r: { orgId: string; metadata: unknown }): { org
 // providers, so two IPs, for as long as both ran, and sent the profile's next
 // browser to whichever provider was first that minute rather than to where the
 // profile was. So:
-//   - a profile's session (org, profile, country) is recorded in region_state
+//   - a profile's session (org, profile, country, and its state, city, ASN or
+//     mobile pool when it has any: grantSessionKey) is recorded in region_state
 //     under residential.session.<key>, written with a compare-and-set so two
 //     nodes granting two of its browsers at once agree on one provider;
 //   - a session of its own (any other sandbox) is recorded on the sandbox row,
@@ -208,15 +222,21 @@ export type ResidentialGrant =
  */
 export function residentialGrantFor(
   r: { id: string; orgId: string; metadata: unknown },
-  country: string | null,
+  country: string | null | ResidentialTarget,
   health: HealthArg = residentialHealth,
   session?: ResidentialSessionRecord | null,
   opts: { failoverPastCap?: boolean; now?: number } = {},
 ): ResidentialGrant {
   const view = viewOf(health);
   const rec = session === undefined ? sandboxSessionRecord(r) : session;
+  const target = asTarget(country);
+  // Only a provider that can serve the session's targeting is a candidate, for a first grant
+  // and for a move alike: a session never fails over to a provider that would drop a filter.
+  const configured = configuredResidentialProviders();
+  const order = configured.filter((n) => !providerTargetingProblem(n, target));
+  if (configured.length && !order.length) return { refused: 'residential_targeting_unsupported', provider: configured[0]! };
   const d: ResidentialProviderDecision | null = chooseResidentialProvider({
-    order: configuredResidentialProviders(),
+    order,
     current: rec?.provider ?? null,
     movedAt: rec?.movedAt ?? null,
     preferred: residentialProviderOverride(r.orgId),
@@ -228,12 +248,12 @@ export function residentialGrantFor(
   });
   if (!d) throw new ResidentialProxyUnavailable();
   if ('refused' in d) return d;
-  const key = residentialSessionKey(r.id, { country, profile: browserProfileOf(r) });
-  return { provider: d.provider, moved: d.moved, url: residentialProviderUrl(d.provider, { key, country }) };
+  const key = grantSessionKey(r, target);
+  return { provider: d.provider, moved: d.moved, url: residentialProviderUrl(d.provider, { key, country: target.country, target }) };
 }
 
 /** The proxy URL one granted sandbox's first grant gets, every provider healthy. */
-export function residentialGrantUrl(r: { id: string; orgId: string; metadata: unknown }, country: string | null): string {
+export function residentialGrantUrl(r: { id: string; orgId: string; metadata: unknown }, country: string | null | ResidentialTarget): string {
   const g = residentialGrantFor(r, country, () => true, null);
   if ('refused' in g) throw new ResidentialProxyUnavailable();
   return g.url;
@@ -360,14 +380,15 @@ export async function residentialGrants(
   const rows = await db.select({ id: sandboxes.id, orgId: sandboxes.orgId, metadata: sandboxes.metadata })
     .from(sandboxes)
     .where(and(inArray(sandboxes.id, sandboxIds), eq(sandboxes.hostId, hostId)));
-  const items: Array<{ r: typeof rows[number]; country: string | null; key: string; stateKey: string | null }> = [];
+  const items: Array<{ r: typeof rows[number]; target: ResidentialTarget; key: string; stateKey: string | null }> = [];
   for (const r of rows) {
     const res = storedPolicy(r)?.residential;
     if (!res || await creditGateBlockReason(r.orgId)) continue;
     if (!await residentialProxyPaidFor(r.orgId)) continue;
     const profile = browserProfileOf(r);
-    const key = residentialSessionKey(r.id, { country: res.country, profile });
-    items.push({ r, country: res.country, key, stateKey: profile ? SESSION_STATE_PREFIX + key : null });
+    const target = targetOf(res);
+    const key = grantSessionKey(r, target);
+    items.push({ r, target, key, stateKey: profile ? SESSION_STATE_PREFIX + key : null });
   }
   if (!items.length) return [];
 
@@ -387,7 +408,7 @@ export async function residentialGrants(
   for (const i of items) {
     let rec = (i.stateKey ? settled.get(i.stateKey) : undefined) ?? recordOf(i)
       ?? (legacy.has(i.r.id) ? { provider: LEGACY_PROVIDER, movedAt: null } : null);
-    let g = residentialGrantFor(i.r, i.country, view, rec, { failoverPastCap, now });
+    let g = residentialGrantFor(i.r, i.target, view, rec, { failoverPastCap, now });
     if (i.stateKey && !settled.has(i.stateKey)) {
       const persisted = stored.get(i.stateKey) ?? null;
       const want: ResidentialSessionRecord = 'refused' in g ? rec! : { provider: g.provider, movedAt: g.moved ? now : rec?.movedAt ?? null };
@@ -396,7 +417,7 @@ export async function residentialGrants(
         if (holds.provider !== want.provider) {
           // Another node recorded this session first: follow it.
           rec = holds;
-          g = residentialGrantFor(i.r, i.country, view, holds, { failoverPastCap, now });
+          g = residentialGrantFor(i.r, i.target, view, holds, { failoverPastCap, now });
         }
       } else if (persisted && now - persisted.touchedAt > RECORD_TOUCH_MS) {
         await touchSessionRecord(i.stateKey);
