@@ -166,7 +166,7 @@ test('a live token never opens the CDP port as a preview token', async () => {
   expect(await verifyPreviewToken(t.split('.').slice(1).join('.'), secret, claims().s, 3000, 2)).toBe(false);
 });
 
-test('every CDP method the shared live viewer sends is in its scope: watching in view, input in control', () => {
+test('every CDP method the shared live viewer sends is in its scope: watching in view, input in control, the tab strip in drive', () => {
   const { readFileSync } = require('node:fs') as typeof import('node:fs');
   const { join } = require('node:path') as typeof import('node:path');
   const web = join(import.meta.dir, '../../../web/app');
@@ -177,11 +177,15 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   expect(sent.size).toBeGreaterThan(10);
   const acts = (m: string) => m.startsWith('Input.') || m === 'Page.bringToFront';
   expect(sent.has('Target.setDiscoverTargets')).toBe(true);
-  // The dashboard's tab strip and address bar (live-session.ts OWNER_METHODS): a link's scope refuses
-  // opening, closing or moving a page, so a link holder cannot navigate; the dashboard then sends them
-  // over the owner's own CDP URL. The live page calls none of its actions.
+  // The dashboard's tab strip and address bar (live-session.ts OWNER_METHODS): the dashboard's own
+  // viewer holds a drive link (browser-parts.tsx), whose scope takes every one of them, so they work
+  // while its person holds a handoff. A view or control link refuses opening, closing or moving a page,
+  // so a holder of a shared link cannot navigate; with one (an API without drive) the dashboard sends
+  // them over the owner's own CDP URL. The live page calls none of its actions.
   const owner = [...(src.match(/export const OWNER_METHODS = \[([^\]]+)\]/)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1]!);
   expect(owner).toEqual(['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload', 'Target.closeTarget', 'Page.stopLoading']);
+  for (const m of owner) expect(DRIVE_METHODS).toContain(m);
+  expect(src).toContain("at('drive')");
   const livePage = readFileSync(join(web, 'live/live-page.tsx'), 'utf8');
   for (const call of ['.openTab(', '.navigate(', '.history(', '.reload(', '.closeTab(', '.stop(']) expect(livePage).not.toContain(call);
   for (const m of ['Target.createTarget', 'Page.navigate', 'Page.navigateToHistoryEntry', 'Target.closeTarget', 'Page.stopLoading']) {
