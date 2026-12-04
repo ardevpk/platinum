@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-profile-persist",
   "pr": 3994,
-  "commit": "ac1370b1ae34a9aebe1bfcc391b950069c2a7628",
+  "commit": "d143a7a22beeaa2b0c917f9edcf83cae45b3ab23",
   "claim": "A persist browser saves itself at 5 of 5 API stop paths (0 before), once per stop; load-profile leaves 0 of a running browser's own items (6 with a plain load).",
   "metrics": [
     {
@@ -99,12 +99,12 @@
       "without_change": "The same run against the base routes (ad5aa1f86), run 20261203T214454-752cde: FAIL, persist without profile_id -> 400 body: Unrecognized key: \"persist\"."
     },
     {
-      "id": "apps/api/src/api/browsers.persist.int.test.ts (21 tests: lease, every stop path, failures, load-profile, refusals, sealed load mark and touched refusal, single flight, late claim, save_in_progress, seal re-check, idle re-check, fairness, lease release)",
+      "id": "apps/api/src/api/browsers.persist.int.test.ts (22 tests: lease, every stop path, failures, load-profile, refusals, sealed load mark, touched and pre-pristine refusals, single flight, late claim, save_in_progress, seal re-check, idle re-check, fairness, lease release)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=<private database on 55433, every migration> bun test src/api/browsers.persist.int.test.ts: 21 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=<private database on 55433, every migration> bun test src/api/browsers.persist.int.test.ts: 22 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Each fix removed alone fails its test: no save on pause (3), idle claim re-checking idleness, no reconciler exclusion, unconditional lease (3), no mark on a sealed load, no single flight, no activity re-check, no per-org cap, a late save releasing its claim at the stop, no seal re-check before the store, and a sealed load into a touched browser (it answered 200)."
+      "without_change": "Each fix removed alone fails its test: no save on pause (3), idle claim re-checking idleness, no reconciler exclusion, unconditional lease (3), no mark on a sealed load, no single flight, no activity re-check, no per-org cap, a late save releasing its claim at the stop, no seal re-check before the store, a sealed load into a touched browser, and into one without pristine_at (each answered 200)."
     },
     {
       "id": "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
@@ -139,7 +139,7 @@
     },
     {
       "kind": "ci",
-      "commit": "ac1370b1ae34a9aebe1bfcc391b950069c2a7628",
+      "commit": "d143a7a22beeaa2b0c917f9edcf83cae45b3ab23",
       "result": "pass",
       "detail": "Local runs at this commit: tsc --noEmit clean, emit-openapi --check clean, the tests listed; the giga contract check PASS on this branch's routes and FAIL on the base.",
       "source": "pinned bun 1.4.2; bun test per file; python3 -I giga.py run --target local"
