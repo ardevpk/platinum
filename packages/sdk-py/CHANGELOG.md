@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
+  uncaught errors no longer reach Playwright's and Puppeteer's `page.on("console")` and `page.on("pageerror")`.
+  `browsers.create(console_events=True)` turns them on; pages can then tell a client is attached. The async client takes it
+  too.
 - `browsers.extensions.upload|list|get|delete` manage your organization's Chrome extensions (a CRX or a zip, manifest_version 3,
   at most 10 MiB), and `browsers.create(extensions=[id])` loads up to 5 into a browser. The async client has the same.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it

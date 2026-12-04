@@ -1156,6 +1156,8 @@ export interface BrowserWithCdp extends Browser {
   cdp_url_expires_at: string;
   /** On the create's answer: what a holder of a CDP URL may do. Never changes. */
   cdp_access?: 'full' | 'restricted';
+  /** On the create's answer: whether CDP clients get the page's console calls and uncaught errors. Never changes. */
+  console_events?: boolean;
 }
 
 export interface BrowserCreateOptions {
@@ -1193,6 +1195,10 @@ export interface BrowserCreateOptions {
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
+  /** `true`: CDP clients (Playwright, Puppeteer) get the page's console calls and uncaught errors,
+   *  and pages can tell a client is attached. Off by default: pages cannot tell, `page.on('pageerror')`
+   *  never fires and `page.on('console')` hears only Chrome's own log entries. Fixed at create. */
+  console_events?: boolean;
   /** Chrome extensions from your store (`browsers.extensions.upload`), at most 5, loaded when
    *  Chromium starts. A restricted or sealed-profile browser takes only extensions whose
    *  permissions are all on its allowlist (400 `extension_not_allowed`; `restricted_blockers` says why). */
@@ -1786,6 +1792,7 @@ export class Platinum {
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
+      if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       if (opts?.extensions !== undefined) body.extensions = opts.extensions;
