@@ -117,6 +117,7 @@
     "apps/api/drizzle/migrations/0229_browser_pinned_machine.sql",
     "apps/api/src/browsers/profilePin.int.test.ts",
     "verify/giga/checks_browsers_platform.py",
-    "docs/browsers.md"
+    "docs/browsers-identity.md",
+    "docs/browsers-profiles.md"
   ]
 }
