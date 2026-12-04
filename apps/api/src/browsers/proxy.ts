@@ -314,6 +314,13 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
  * opts.launch false (with opts.geo false and no follow that applies): the switches are already in
  * Chromium's env, and the check alone runs.
  */
+/** How proxy_exit_unreachable ends. A browser from a saved profile shares the profile's exit
+ *  (residentialProxy.ts residentialSessionId): creating it again from that profile gets the same
+ *  exit until the provider replaces it, so it is told that instead (service.ts setUpProxy). */
+export const EXIT_ADVICE = 'Create the browser again for a new exit';
+export const PROFILE_EXIT_ADVICE = 'Browsers from one saved profile share its exit until the provider replaces it: '
+  + 'create the browser again later, or without profile_id for an exit of its own';
+
 export async function applyProxy(
   sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
@@ -348,7 +355,7 @@ export async function applyProxy(
       if (!answered(second)) {
         const why = second.ok ? '' : ` (${String(second.error ?? 'no answer').slice(0, 300)})`;
         throw new BrowserError(500, 'proxy_exit_unreachable',
-          `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. Create the browser again for a new exit`);
+          `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. ${EXIT_ADVICE}`);
       }
     }
   }

@@ -937,8 +937,8 @@ Notes:
 
 With the managed proxy, browsers started from one [saved profile](#saved-profiles) share one residential exit IP. Sites then see the same machine arrive from the same address on every run.
 
-- The browsers keep that exit while the provider keeps it.
-- The provider can replace it, on average after days.
+- The browsers keep that exit while the provider keeps it, never longer than 7 days.
+- The provider can replace it sooner, for example when its home connection drops.
 - Two browsers from one profile running at once share the IP.
 - Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
 - A browser without a profile gets its own exit IP.
@@ -1144,7 +1144,7 @@ Errors use the standard `{ error, code }` shape.
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
 | `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 500 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
-| `proxy_exit_unreachable` | 500 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
+| `proxy_exit_unreachable` | 500 | The managed proxy's exit answers no request. The create leaves nothing behind. Without a profile, create the browser again to get a new exit. Browsers from one [saved profile](#one-exit-ip-per-profile) share its exit until the provider replaces it: create again later, or without `profile_id`. |
 | `browser_init_failed` | 500 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 500 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 500 | The browser's state could not be read. The profile is unchanged. |
