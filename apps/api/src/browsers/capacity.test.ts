@@ -2,7 +2,7 @@
 // one host takes, the region's sum, and the org pool's cap over it. No database; the SQL that
 // picks the hosts and reads their room is capacity.int.test.ts.
 import { expect, test } from 'bun:test';
-import { browsersAcrossHosts, browsersOnHost, type HostRoom } from './capacity';
+import { browsersAcrossHosts, browsersOnHost, committedRootfs, type HostRoom } from './capacity';
 import { availableBrowsers } from './limits';
 import { BROWSER_SANDBOX } from './image';
 
@@ -38,9 +38,25 @@ test('a host takes the fewest any one resource allows, and the region is the sum
   expect(browsersAcrossHosts([], size, rootfs)).toBe(0);
 });
 
+test("a placed browser commits what the guard's own sum reads: the template's size or its disk, the worst case only with no size", () => {
+  // GREATEST(COALESCE(t.total_size_bytes, 40 GiB), disk_gb GiB), scheduler.ts committedRootfsBytes.
+  expect(committedRootfs(10, 0)).toBe(10 * GIB);             // a recorded 0 commits the disk, not the worst case
+  expect(committedRootfs(10, null)).toBe(40 * GIB);          // no size recorded: the worst case
+  expect(committedRootfs(10, undefined)).toBe(40 * GIB);     // no template at all: the same
+  expect(committedRootfs(10, 2 * GIB)).toBe(10 * GIB);       // smaller than the disk: the disk
+  expect(committedRootfs(10, 12 * GIB)).toBe(12 * GIB);      // larger than the disk: the template
+  expect(committedRootfs(10, -1)).toBe(10 * GIB);
+  // 80 GiB of room, each placement charged 40 GiB: a 0-byte template's browser commits 10 GiB once
+  // placed, so the fifth still passes (80 - 4 x 10 = 40 >= 40). At the worst case only two did.
+  const room = host({ rootfsBytes: 80 * GIB });
+  expect(browsersOnHost(room, size, { incomingBytes: 40 * GIB, committedBytes: committedRootfs(10, 0) })).toBe(5);
+  expect(browsersOnHost(room, size, { incomingBytes: 40 * GIB, committedBytes: 40 * GIB })).toBe(2);
+});
+
 test("available is the org pool's room, and no more than the region's hosts take", () => {
   expect(availableBrowsers(15, 0)).toBe(0);    // the Dev soak: the pool had room for 15, no host for one
   expect(availableBrowsers(2, 12)).toBe(2);    // the org's own cap binds
   expect(availableBrowsers(15, 12)).toBe(12);  // the hosts bind
   expect(availableBrowsers(-3, 12)).toBe(0);   // an org over its pool (a lowered tier)
+  expect(availableBrowsers(15, null)).toBe(15); // the region's room could not be read: the pool's alone
 });

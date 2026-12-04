@@ -92,10 +92,16 @@ const TEST_REGION = `brlim-${process.pid}`;
 const TEST_ROOTFS = { incomingBytes: 40 * GIB, committedBytes: 10 * GIB };
 const realRegionRoom = real.capacity.regionBrowserRoom;
 const realBrowserScope = real.capacity.browserScope;
+// Set to make the region's room fail to read (a database blip); counts every read.
+let failRegionRoom = false;
+let regionRoomReads = 0;
 mock.module('./capacity', () => ({
   ...real.capacity,
-  regionBrowserRoom: (ex?: Parameters<typeof realRegionRoom>[0]) =>
-    realRegionRoom(ex, { datacenters: [TEST_DC], guestKernel: null, rootfs: TEST_ROOTFS }),
+  regionBrowserRoom: (ex?: Parameters<typeof realRegionRoom>[0]) => {
+    regionRoomReads++;
+    if (failRegionRoom) return Promise.reject(new Error('connection terminated unexpectedly'));
+    return realRegionRoom(ex, { datacenters: [TEST_DC], guestKernel: null, rootfs: TEST_ROOTFS });
+  },
 }));
 mock.module('../invmAgent', () => ({
   ...real.invm,
@@ -114,6 +120,7 @@ const { db } = await import('../db/client');
 const { sql } = await import('drizzle-orm');
 const { clockRestartSql, notDeletingSql, browserDeleting } = await import('./lifetimeKey');
 const { resetRegionSupplyCache } = await import('../orgPool');
+const { resetRegionRoomCache } = await import('./limits');
 /** The hosts the real query reads for a browser create in this file's datacenter. */
 const realBrowserHostRooms = () => real.capacity.browserHostRooms(db, { datacenters: [TEST_DC], guestKernel: null, rootfs: TEST_ROOTFS });
 /** What the /start and /resume claims do to the row (api/sandboxes.ts), minus the state move. */
@@ -692,10 +699,12 @@ async function withHosts<T>(seed: () => Promise<unknown>, run: () => Promise<T>)
   try {
     await seed();
     resetRegionSupplyCache();
+    resetRegionRoomCache();
     return await run();
   } finally {
     await dropHosts();
     resetRegionSupplyCache();
+    resetRegionRoomCache();
     __setConfigValueForTest(K.CPU_ALLOC_RATIO, undefined);
     __setConfigValueForTest(K.RAM_ALLOC_RATIO, undefined);
   }
@@ -818,13 +827,50 @@ dbTest('mixed hosts report the browsers each takes on its own, and the scheduler
 dbTest("the scope is the browser template's: its region's datacenters, its guest kernel, what its rootfs commits", async () => {
   // In a transaction that is rolled back: parallel browser files read the same global template name.
   const ROLLBACK = new Error('rollback');
-  const seen: { scope?: Awaited<ReturnType<typeof realBrowserScope>> } = {};
+  const seen: { scope?: Awaited<ReturnType<typeof realBrowserScope>>; zero?: Awaited<ReturnType<typeof realBrowserScope>> } = {};
   await db.transaction(async (tx) => {
     await tx.execute(sql`UPDATE templates SET region = ${TEST_DC}, guest_kernel = 'brlim-kernel', total_size_bytes = ${12 * GIB},
                                 created_at = now() + interval '1 day' WHERE id = ${templateId}`);
     seen.scope = await realBrowserScope(tx);
+    await tx.execute(sql`UPDATE templates SET total_size_bytes = 0 WHERE id = ${templateId}`);
+    seen.zero = await realBrowserScope(tx);
     throw ROLLBACK;
   }).catch((e) => { if (e !== ROLLBACK) throw e; });
   // A 12 GiB template commits 12 GiB once placed (more than the 10 GB disk); the create is charged 40.
   expect(seen.scope).toEqual({ datacenters: [TEST_DC], guestKernel: 'brlim-kernel', rootfs: { incomingBytes: 40 * GIB, committedBytes: 12 * GIB } });
+  // A recorded 0 commits the 10 GB disk, as the guard's GREATEST(COALESCE(size, 40 GiB), disk) reads it.
+  expect(seen.zero?.rootfs).toEqual({ incomingBytes: 40 * GIB, committedBytes: 10 * GIB });
+}, 30_000);
+
+dbTest("a region room that cannot be read leaves the limits answering with the pool's room, and the room is read at most every 30 s", async () => {
+  const org = await roomyOrg();
+  const warned: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { warned.push(a.map(String).join(' ')); };
+  try {
+    await withHosts(() => roomHost({ ramMb: 4096 }), async () => {   // the hosts take 2
+      failRegionRoom = true;
+      regionRoomReads = 0;
+      const blip = await call(org, 'GET', '/v1/browsers/limits');
+      expect(blip.status).toBe(200);
+      expect(regionRoomReads).toBe(1);
+      // The pool's room alone, as before the hosts bounded it, never a 500.
+      expect(blip.body.available).toBe(poolRoom(blip.body.pool));
+      expect(blip.body.available).toBeGreaterThanOrEqual(16);
+      expect(warned.some((w) => w.includes('[browsers] region room unavailable') && w.includes('connection terminated unexpectedly'))).toBe(true);
+      // The failure is remembered like a read: the next 30 s ask again for nothing.
+      failRegionRoom = false;
+      expect((await call(org, 'GET', '/v1/browsers/limits')).body.available).toBe(blip.body.available);
+      expect(regionRoomReads).toBe(1);
+      // Past it, the room is read again and binds; then it is cached in its turn.
+      resetRegionRoomCache();
+      expect((await call(org, 'GET', '/v1/browsers/limits')).body.available).toBe(2);
+      await roomHost({ ramMb: 32768 });
+      expect((await call(org, 'GET', '/v1/browsers/limits')).body.available).toBe(2);
+      expect(regionRoomReads).toBe(2);
+    });
+  } finally {
+    console.warn = warn;
+    failRegionRoom = false;
+  }
 }, 30_000);

@@ -172,8 +172,30 @@ const fit = (room: { cpu: number; ramMb: number; diskGb: number }) => Math.max(0
   Math.floor(room.diskGb / BROWSER_SANDBOX.disk_gb),
 ));
 
-/** `available`: what the org's pool has room for, and no more than the region's hosts take now. */
-export const availableBrowsers = (poolRoom: number, regionRoom: number): number => Math.max(0, Math.min(poolRoom, regionRoom));
+/** `available`: what the org's pool has room for, and no more than the region's hosts take now
+ *  (null: the region's room could not be read, and the pool's room stands alone). */
+export const availableBrowsers = (poolRoom: number, regionRoom: number | null): number =>
+  Math.max(0, regionRoom === null ? poolRoom : Math.min(poolRoom, regionRoom));
+
+const REGION_ROOM_TTL_MS = 30_000;
+let regionRoomCache: { at: number; value: number | null } | null = null;
+
+/**
+ * The region's room for browsers (capacity.ts), read at most every 30 s, as the org pool reads the
+ * region's supply (orgPool.ts regionSupply). A failed read is logged and is null: `available` is
+ * then the pool's room alone, as before this bound existed, and the limits still answer.
+ */
+export async function regionRoom(now = Date.now()): Promise<number | null> {
+  if (regionRoomCache && now - regionRoomCache.at < REGION_ROOM_TTL_MS) return regionRoomCache.value;
+  let value: number | null = null;
+  try { value = await regionBrowserRoom(); }
+  catch (e) { console.warn(`[browsers] region room unavailable, available is the pool's room alone: ${(e as Error)?.message ?? e}`); }
+  regionRoomCache = { at: now, value };
+  return value;
+}
+
+/** Test seam: forget the cached region room. */
+export function resetRegionRoomCache(): void { regionRoomCache = null; }
 
 /**
  * GET /v1/browsers/limits. A browser is a sandbox, so its limit is the org pool every sandbox
@@ -181,18 +203,19 @@ export const availableBrowsers = (poolRoom: number, regionRoom: number): number 
  * `max_running` is how many browsers that pool fits, a ceiling and no promise of room.
  * `available` is how many more a create would place now: the browsers that fit in the pool
  * beside everything the org holds (its other sandboxes included), and no more than the region's
- * hosts take, each on its own (capacity.ts). Both are this region's, as the pool is.
+ * hosts take, each on its own (capacity.ts; read at most every 30 s, and the pool's room alone
+ * when it cannot be read). Both are this region's, as the pool is.
  */
 export async function browserLimits(auth: AuthCtx) {
-  const [running, used, supply, regionRoom] = await Promise.all([
-    runningBrowsers(auth.orgId), orgPoolUsage(db, auth.orgId), regionSupply(), regionBrowserRoom(),
+  const [running, used, supply, room] = await Promise.all([
+    runningBrowsers(auth.orgId), orgPoolUsage(db, auth.orgId), regionSupply(), regionRoom(),
   ]);
   const pool = effectiveOrgPool(auth.orgId, supply);
   const cap = { cpu: pool.maxTotalCpu, ramMb: pool.maxTotalRamMb, diskGb: pool.maxTotalDiskGb };
   return {
     running,
     max_running: fit(cap),
-    available: availableBrowsers(fit({ cpu: cap.cpu - used.cpu, ramMb: cap.ramMb - used.ramMb, diskGb: cap.diskGb - used.diskGb }), regionRoom),
+    available: availableBrowsers(fit({ cpu: cap.cpu - used.cpu, ramMb: cap.ramMb - used.ramMb, diskGb: cap.diskGb - used.diskGb }), room),
     browser_size: { cpu: BROWSER_SANDBOX.cpu, ram_mb: BROWSER_SANDBOX.ram_mb, disk_gb: BROWSER_SANDBOX.disk_gb },
     pool: {
       cpu: { used: used.cpu, cap: cap.cpu },

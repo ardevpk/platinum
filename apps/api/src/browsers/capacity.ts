@@ -53,6 +53,18 @@ export type RootfsCost = { incomingBytes: number; committedBytes: number };
 /** Which hosts a browser create may land on: the template's region (null: anywhere) and guest kernel. */
 export type BrowserScope = { datacenters: string[] | null; guestKernel: string | null; rootfs: RootfsCost };
 
+/**
+ * What a placed sandbox commits to the over-provision guard, as the guard's own sum reads its row
+ * (scheduler.ts committedRootfsBytes): GREATEST(COALESCE(template size, the worst case), disk).
+ * Only a missing size is the worst case; a recorded 0 commits the disk, as GREATEST does. (Not
+ * incomingRootfsCeiling, which takes any size that is not positive for the worst case.)
+ */
+export function committedRootfs(diskGb: number, templateSizeBytes: number | null | undefined): number {
+  return templateSizeBytes === null || templateSizeBytes === undefined
+    ? incomingRootfsCeiling(diskGb)
+    : Math.max(Math.floor(diskGb) * 1073741824, templateSizeBytes);
+}
+
 /** Browsers of `size` one host takes, one placement after another. */
 export function browsersOnHost(room: HostRoom, size: Size, rootfs: RootfsCost): number {
   let n = Math.min(Math.floor(room.cpu / size.cpu), Math.floor(room.ramMb / size.ram_mb), Math.floor(room.diskGb / size.disk_gb));
@@ -88,7 +100,7 @@ export async function browserScope(ex: Pick<typeof db, 'select'> = db): Promise<
     guestKernel: t?.guestKernel ?? null,
     // The create charges the worst case for the box it places (its template size is not passed),
     // and the box then commits its template's size or its disk, whichever is larger.
-    rootfs: { incomingBytes: incomingRootfsCeiling(BROWSER_SANDBOX.disk_gb), committedBytes: incomingRootfsCeiling(BROWSER_SANDBOX.disk_gb, t?.sizeBytes) },
+    rootfs: { incomingBytes: incomingRootfsCeiling(BROWSER_SANDBOX.disk_gb), committedBytes: committedRootfs(BROWSER_SANDBOX.disk_gb, t?.sizeBytes) },
   };
 }
 
