@@ -5537,6 +5537,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ...mountNeeds,
       pool: reqPool, poolFallback: reqPoolFallback,
       deferCapacityReconcile: defer,
+      // Seen by the next create's depth key before this one's spawn tx commits.
+      countPendingSpawn: true,
       // A Worker's first cell (a later one is pinned above) sets the host
       // every later one joins: it goes to the roomiest one, not where the
       // template already is nor where the queue is shortest (dev

@@ -40,7 +40,7 @@ import { join } from 'node:path';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost } from './test/factories';
-import { schedule } from './scheduler';
+import { pendingSpawnCounts, reserveHost, schedule } from './scheduler';
 
 // WHERE the key sits is a decision, and no behavioural test below can see it:
 // on 08-13 every host held the burst's template, so the locality keys never
@@ -285,6 +285,37 @@ describe('in-flight disk-queue depth in placement', () => {
     const won = await lottery(200);
     expect(won[a3] ?? 0).toBeGreaterThan(won[a1] ?? 0);
     expect(won[a3] ?? 0).toBeGreaterThan(won[a2] ?? 0);
+  }, PLACEMENT_TEST_MS);
+
+  // THE UNCOMMITTED BURST (Dev 2026-12-04: 19 of 20 creates at once on one
+  // host). With placement.reserve_before_spawn_tx each create reserves its host
+  // by an autocommitted UPDATE and inserts its host_commands row only when its
+  // spawn transaction commits, so a burst that arrives within one transaction's
+  // time reads depth 0 everywhere. Here nothing is ever queued: the depth key
+  // has only the placements this process noted.
+  dbTest('THE UNCOMMITTED BURST: creates whose commands are not committed yet still spread evenly', async () => {
+    freshFleet();
+    const [a1, a2, a3] = await fleet();
+    const won: Record<string, number> = {};
+    for (let i = 0; i < 9; i++) {
+      const r = await reserveHost({ ...REQ, minSecretPolicyV: policyV, countPendingSpawn: true });
+      if (r) won[r.id] = (won[r.id] ?? 0) + 1;
+    }
+    // 3 / 3 / 3: each create takes the shallowest host, the lottery only breaks ties.
+    expect([won[a1] ?? 0, won[a2] ?? 0, won[a3] ?? 0]).toEqual([3, 3, 3]);
+  }, PLACEMENT_TEST_MS);
+
+  dbTest('a placement that is not a customer create notes nothing, and a note lapses', async () => {
+    freshFleet();
+    const [, , a3] = await fleet();
+    const before = pendingSpawnCounts()[0].length;
+    await reserveHost({ ...REQ, minSecretPolicyV: policyV });
+    expect(pendingSpawnCounts()[0].length).toBe(before);
+    const r = await reserveHost({ ...REQ, minSecretPolicyV: policyV, preferHostIds: [a3], countPendingSpawn: true });
+    expect(r).not.toBeNull();
+    const [ids, counts] = pendingSpawnCounts();
+    expect(counts[ids.indexOf(r!.id)]).toBe('1');
+    expect(pendingSpawnCounts(Date.now() + 2001)[0]).not.toContain(r!.id);
   }, PLACEMENT_TEST_MS);
 
   dbTest('STABLE: with the fleet level the pre-existing lottery is untouched', async () => {

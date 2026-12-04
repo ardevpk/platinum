@@ -579,10 +579,48 @@ export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_
 // bucket of the whole 08-13 burst held 20 creates fleet-wide, 0.67/s. And it
 // self-corrects — the host they double-booked is the deeper one on the very
 // next placement.
-const hostInFlightDepth = () => sql`(
+//
+// A BURST IS THE CASE THAT EXPOSURE MISSES. A client that opens 100 sandboxes
+// at once sends them inside one tx duration, and with placement.reserve_before_spawn_tx
+// each one reserves its host by an autocommitted UPDATE before its spawn
+// transaction: every create of the burst reads depth 0 everywhere, the lottery
+// decides, and the lottery's weights (heartbeat RAM and CPU) do not move within
+// a second. Dev, 2026-12-04, 20 creates at once of one stateful template on
+// three hosts: 19 landed on the 251 GB host, and their restores contended
+// (create p50 1,187 ms against 468 ms alone). So the depth also counts this
+// process's own placements of the last PENDING_SPAWN_MS (notePendingSpawn):
+// placements its own creates have made that no other transaction can see yet.
+// Prod runs one control-plane process, so a burst counts all of itself. After
+// the window the create's committed host_commands row carries the depth.
+const hostInFlightDepth = () => {
+  const [ids, counts] = pendingSpawnCounts();
+  const pending = ids.length
+    ? sql` + COALESCE((SELECT v.n::int FROM unnest(${textArrayParam(ids)}, ${textArrayParam(counts)}) AS v(id, n)
+                       WHERE v.id = ${hosts}.id), 0)`
+    : sql``;
+  return sql`((
         SELECT count(*) FROM ${hostCommands} c
          WHERE c.host_id = ${hosts}.id
-           AND c.status IN ('pending', 'in_progress'))`;
+           AND c.status IN ('pending', 'in_progress'))${pending})`;
+};
+
+/** How long a create's placement counts in its host's depth from this process's memory. A spawn
+ *  transaction commits in ~231 ms on prod (create-timing total, 6 h, n=3,487); 2 s covers its tail. */
+export const PENDING_SPAWN_MS = 2000;
+const pendingSpawns: Array<{ hostId: string; at: number }> = [];
+
+/** Count one placement of a customer create in `hostId`'s depth for PENDING_SPAWN_MS. */
+export function notePendingSpawn(hostId: string, now = Date.now()): void {
+  pendingSpawns.push({ hostId, at: now });
+}
+
+/** Per host, the placements noted in the last PENDING_SPAWN_MS: parallel id and count arrays. */
+export function pendingSpawnCounts(now = Date.now()): [string[], string[]] {
+  while (pendingSpawns.length && now - pendingSpawns[0].at >= PENDING_SPAWN_MS) pendingSpawns.shift();
+  const by = new Map<string, number>();
+  for (const p of pendingSpawns) by.set(p.hostId, (by.get(p.hostId) ?? 0) + 1);
+  return [[...by.keys()], [...by.values()].map(String)];
+}
 
 // How many DISTINCT hosts this sandbox has been (re)started on in the recent
 // window — the bounce signal. A stopped box refused for a stale guest-IP
@@ -1080,6 +1118,10 @@ export async function templateLocalityFor(templateId: string | null | undefined)
 type ScheduleRequest = {
     cpu: number; ramMb: number; diskGb: number;
     gpus?: number; region?: string | null;
+    // A customer create: count this placement in its host's in-flight depth
+    // for PENDING_SPAWN_MS, until its spawn transaction's host_commands row is
+    // committed and counts on its own (notePendingSpawn).
+    countPendingSpawn?: boolean;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
     // When set, scheduler prefers hosts that already have this rootfs
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
@@ -1228,6 +1270,7 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
     return undefined;
   };
   let row = await tryTiers();
+  if (row && req.countPendingSpawn) notePendingSpawn(row.id);
   if (!row) {
     // Catch the burst case where capacity was just released but
     // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
@@ -1251,6 +1294,7 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryTiers();
     if (!row) return null;
+    if (req.countPendingSpawn) notePendingSpawn(row.id);
   }
   return row;
 }
