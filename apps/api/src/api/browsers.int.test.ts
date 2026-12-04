@@ -407,8 +407,11 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
 dbTest('a failed create is not listed or counted, leaves no sandbox, and still reads failed by id', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true; calls.length = 0;
+  // A dead exit carries nothing through any probe: the lookup, the second lookup (proxy.ts
+  // GEO_FALLBACK_URL, which an answering exit would reach) and the exit check.
   proxyAnswer = '{"ok":true,"status":0,"body":null}';
   exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
+  fallbackAnswer = '{"ok":true,"status":0,"body":null}';
   try {
     const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit-tagged', metadata: { run: 'failed-create' }, proxy: { type: 'managed', country: 'us' } });
     expect(r.status).toBeGreaterThanOrEqual(400);
@@ -428,6 +431,7 @@ dbTest('a failed create is not listed or counted, leaves no sandbox, and still r
   } finally {
     proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
     exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    fallbackAnswer = '{"ok":true,"status":200,"body":null}';
   }
 }, 30_000);
 
