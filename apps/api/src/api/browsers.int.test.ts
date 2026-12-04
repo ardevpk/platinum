@@ -1095,9 +1095,15 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
   // Chromium resolves over HTTPS through the exit: the env names the policy, so the supervisor
   // wrote it before Chromium first started with the switches from the same env; the create does
-  // not write it under a running Chromium (the restart that does is in the restored test above).
+  // not write it under a running Chromium. Only the redraw at the exit's zone restarts Chromium,
+  // and the policy goes in before that restart (proxy.ts writeDoh), as in the restored test above.
   expect(created.body.envVars.PT_BROWSER_DOH).toBe('1');
-  expect(guestCalls.some((g) => g.op === 'doh-policy')).toBe(false);
+  const doh = guestCalls.findIndex((g) => g.op === 'doh-policy');
+  expect(doh > -1).toBe(movesZone);
+  if (movesZone) {
+    expect(guestCalls.findIndex((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBeGreaterThan(doh);
+    expect(guestCalls[doh].argv!.slice(3)).toEqual(writeDohPolicyCmd().slice(3));
+  }
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
 
