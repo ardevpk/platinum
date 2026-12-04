@@ -9,9 +9,10 @@ so a marker that answers the first exec within a few seconds of the create came 
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from checks_deep_template import BASE_IMAGE, create_bare, drop_template, wait_template
-from core import Fail, check, clock
+from core import Fail, Skip, check, clock
 
 WARM_AFTER_S = 20
 ENTRYPOINT = (f"sleep {WARM_AFTER_S}; echo $$ > /dev/shm/giga-warm-pid; "
@@ -79,5 +80,78 @@ def stateful_capture_warm_spawn(ctx):
                 raise Fail(f"no create came up via restore in {BAKE_WAIT_S} s after the template was ready "
                            f"({cold} cold boots): the warm capture was never made")
             time.sleep(20)
+    finally:
+        drop_template(ctx, tid)
+
+
+BURST = 8                 # under the per-IP spawn burst of 20, so the rate limiter is not what this times
+DENSIFY_SETTLE_S = 60     # the host densifies a new capture in the background (host-agent densify.go)
+RESTORE_CEILING_MS = 4000  # a restore whose guest never answered waits ~20 s, then cold-boots: ~30 s
+
+
+def _timed_create(ctx, template):
+    """One create of the template's defaults, waited to running: (ms, status, body). No bookkeeping:
+    the caller records the ids on its own thread."""
+    t0 = clock()
+    code, b, _ = ctx.req("POST", "/v1/sandboxes", {"template": template, "wait": True,
+                                                   "metadata": {"giga_run": ctx.run_id}}, timeout=180)
+    return (clock() - t0) * 1000, code, b if isinstance(b, dict) else {}
+
+
+@check("template.stateful_burst_restore", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def stateful_burst_restore(ctx):
+    """8 creates at once of a stateful template whose capture is on the host: each that restores comes up
+    in under 4 s (none waits out an unreachable guest and falls back to a cold boot). Times
+    burst_restore_create_p50_ms / _max_ms next to solo_restore_create_ms, the one-at-a-time restore."""
+    if ctx.created + BURST + 4 > ctx.t.budget_sandboxes:
+        raise Skip("sandbox budget")
+    name = f"giga-burst-{ctx.run_id.lower()}"[:64]
+    code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
+        "name": name, "base_image": BASE_IMAGE, "size_mb": 1024, "default_ram_mb": 512, "capture": "stateful",
+    }, timeout=120)
+    tid = (b or {}).get("id") if isinstance(b, dict) else None
+    if code not in (200, 202) or not tid:
+        raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
+    try:
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        ready_at = clock()
+        while True:
+            sid, sb = create_bare(ctx, name)
+            ctx.delete(sid)
+            if sb.get("via") == "restore":
+                break
+            if clock() - ready_at > BAKE_WAIT_S:
+                raise Fail(f"no create came up via restore in {BAKE_WAIT_S} s after the template was ready")
+            time.sleep(20)
+        time.sleep(DENSIFY_SETTLE_S)
+        solo_ms, code, sb = _timed_create(ctx, name)
+        if code not in (200, 201, 202) or not sb.get("id"):
+            raise Fail(f"solo create -> {code}: {str(sb)[:160]}")
+        ctx.created += 1
+        ctx.sandboxes.append(sb["id"])
+        ctx.delete(sb["id"])
+        with ThreadPoolExecutor(max_workers=BURST) as pool:
+            results = list(pool.map(lambda _: _timed_create(ctx, name), range(BURST)))
+        for _, _, body in results:
+            if body.get("id"):
+                ctx.created += 1
+                ctx.sandboxes.append(body["id"])
+        bad = [(c, str(body)[:120]) for _, c, body in results if c not in (200, 201, 202) or body.get("state") != "running"]
+        if bad:
+            raise Fail(f"{len(bad)} of {BURST} creates at once did not come up running: {bad[:2]}")
+        restores = sorted(ms for ms, _, body in results if body.get("via") == "restore")
+        cold = sorted(ms for ms, _, body in results if body.get("via") != "restore")
+        ctx.metric("solo_restore_create_ms", round(solo_ms) if sb.get("via") == "restore" else None)
+        ctx.metric("burst_restores", len(restores))
+        ctx.metric("burst_restore_create_p50_ms", round(restores[len(restores) // 2]) if restores else None)
+        ctx.metric("burst_restore_create_max_ms", round(restores[-1]) if restores else None)
+        ctx.metric("burst_cold_create_max_ms", round(cold[-1]) if cold else None)
+        if not restores:
+            raise Fail(f"none of {BURST} creates at once restored from the capture (all cold-boot)")
+        if restores[-1] > RESTORE_CEILING_MS:
+            raise Fail(f"a restore in a burst of {BURST} took {restores[-1]:.0f} ms (ceiling {RESTORE_CEILING_MS}): "
+                       f"restores {[round(x) for x in restores]}")
     finally:
         drop_template(ctx, tid)
