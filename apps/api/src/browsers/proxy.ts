@@ -45,8 +45,9 @@ import { launchGeo, parseLookup, type Geo } from './geo';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
 import { configuredResidentialProviders } from '../residentialProxy';
+import { residentialTargetingEnabled } from '../residentialGrants';
 import {
-  exitInTarget, normalizeTarget, ResidentialTargetInvalid, targetFields, targetingRefusal, targetOf, targetZone,
+  exitInTarget, hasTargeting, normalizeTarget, ResidentialTargetInvalid, targetFields, targetingRefusal, targetOf, targetZone,
   type ResidentialTarget,
 } from '../residentialTargeting';
 
@@ -123,9 +124,19 @@ function managedTarget(req: Extract<ProxyRequest, { type: 'managed' }>): Residen
   let t: ResidentialTarget;
   try { t = normalizeTarget({ country: req.country, state: req.state, city: req.city, asn: req.asn, network: req.network }); }
   catch (e) { if (e instanceof ResidentialTargetInvalid) throw invalid(e.message); throw e; }
+  // Targeting waits for residential.targeting_enabled: an older node grants the country alone.
+  if (hasTargeting(t) && !residentialTargetingEnabled()) {
+    throw new BrowserError(400, 'residential_targeting_unsupported', 'proxy: targeting beyond the country (state, city, asn, network) is switched off on this deployment (residential.targeting_enabled)');
+  }
   const refused = targetingRefusal(configuredResidentialProviders(), t);
   if (refused) throw new BrowserError(400, 'residential_targeting_unsupported', `proxy: ${refused}`);
   return t;
+}
+
+/** A managed proxy's whole target, country included (residentialTargeting.ts), for anything keyed
+ *  by it: residentialGrants.ts profileSessionKeyFor (and #4034's profile exit record, see there). */
+export function resolvedTarget(p: Extract<ResolvedProxy, { type: 'managed' }>): ResidentialTarget {
+  return targetOf({ country: p.country?.toLowerCase(), ...p.target });
 }
 
 /** Checks a request before anything is made. A managed proxy's provider, kill switch and payment
@@ -220,7 +231,7 @@ export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; g
 }
 
 function targetView(p: Extract<ResolvedProxy, { type: 'managed' }>, place: ExitPlace | null | undefined) {
-  const t = targetOf({ country: p.country?.toLowerCase(), ...p.target });
+  const t = resolvedTarget(p);
   return {
     state: t.state ?? null, city: t.city ?? null, asn: t.asn ?? null, network: t.network ?? 'residential' as const,
     exit_city: place?.city ?? null, exit_region: place?.region ?? null, exit_in_target: exitInTarget(t, place),

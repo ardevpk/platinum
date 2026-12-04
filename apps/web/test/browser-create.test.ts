@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
-  DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
+  DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, PROXY_STATES, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
   buildCreateBody, curlFor, fieldCount, residentialNote, startSeconds, type CreateForm,
 } from '../app/dashboard/browser-create';
 
@@ -210,7 +210,46 @@ test('the panel follows the API contract on main', () => {
     return [...proxy.slice(from, proxy.indexOf('}).strict();', from)).matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
   };
   assert.deepEqual(Object.keys(body(FULL).proxy as object).sort(), keysOf('Custom'));
-  assert.deepEqual(Object.keys(body({ network: 'managed', managedCountry: 'US' }).proxy as object).sort(), keysOf('Managed'));
+  // Every key of a managed proxy, targeting included, is settable from the panel.
+  const managedFull = { network: 'managed', managedCountry: 'US', managedState: 'US-CA', managedCity: 'Los Angeles', managedAsn: 'AS7922', managedNetwork: 'mobile' } as const;
+  assert.deepEqual(Object.keys(body(managedFull).proxy as object).sort(), keysOf('Managed'));
+  // The states the panel offers are the API's full tables (residentialTargeting.ts US, CA, AU), in its order.
+  const targeting = read('../../api/src/residentialTargeting.ts');
+  for (const cc of ['US', 'CA', 'AU']) {
+    const from = targeting.indexOf(`const ${cc}: Record<string, [string, string]> = {`);
+    const table = targeting.slice(from, targeting.indexOf('};', from));
+    const api = [...table.matchAll(/(\w+): \['([^']+)', '[^']+'\]/g)].map((m) => [`${cc}-${m[1]}`, m[2]]);
+    assert.ok(api.length > 5, `the API's ${cc} table was read`);
+    assert.deepEqual(PROXY_STATES[cc]!.map(([c, n]) => [c, n]), api, `the panel's ${cc} states are the API's`);
+  }
+});
+
+test('a managed proxy\'s state, city, ASN and pool: sent as the API takes them, refused as it would refuse them', () => {
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'us', managedState: 'us-ca' }), { proxy: { type: 'managed', country: 'US', state: 'US-CA' } });
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'DE', managedCity: '  Frankfurt   am Main ' }), { proxy: { type: 'managed', country: 'DE', city: 'Frankfurt am Main' } });
+  assert.deepEqual(body({ network: 'managed', managedAsn: 'as7922' }), { proxy: { type: 'managed', asn: 7922 } });
+  assert.deepEqual(body({ network: 'managed', managedNetwork: 'mobile' }), { proxy: { type: 'managed', network: 'mobile' } });
+  // Left at their defaults, they add nothing: the body is what it was.
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'US', managedNetwork: 'residential' }), { proxy: { type: 'managed', country: 'US' } });
+  // Only for the managed proxy.
+  assert.deepEqual(body({ network: 'direct', managedState: 'US-CA', managedCity: 'Austin', managedAsn: '7922', managedNetwork: 'mobile' }), {});
+  refused({ network: 'managed', managedState: 'US-CA' }, 'managedState', /pick the exit country first/);
+  refused({ network: 'managed', managedCountry: 'DE', managedState: 'US-CA' }, 'managedState', /not a state of DE/);
+  refused({ network: 'managed', managedCity: 'Paris' }, 'managedCity', /pick the exit country first/);
+  refused({ network: 'managed', managedCountry: 'FR', managedCity: 'Paris; rm' }, 'managedCity', /letters, spaces/);
+  refused({ network: 'managed', managedAsn: 'AS0' }, 'managedAsn', /autonomous system number/);
+  refused({ network: 'managed', managedAsn: '4294967296' }, 'managedAsn', /autonomous system number/);
+  refused({ network: 'managed', managedNetwork: 'satellite' as any }, 'managedNetwork', /residential or mobile/);
+  // The copied command carries them as the panel sends them.
+  assert.match(curlFor(body({ network: 'managed', managedCountry: 'US', managedCity: 'Austin', managedNetwork: 'mobile' })),
+    /"proxy":\{"type":"managed","country":"US","city":"Austin","network":"mobile"\}/);
+});
+
+test('the panel picks a state from the country\'s list, and another country clears it', () => {
+  const src = read('../app/dashboard/BrowsersTab.tsx');
+  assert.match(src, /PROXY_STATES\[form\.managedCountry\] && field\('State \(optional\)'/);
+  assert.match(src, /'managedCountry' in patch && patch\.managedCountry !== f\.managedCountry \? \{ managedState: '' \} : \{\}/);
+  assert.match(src, /seg\('managedNetwork', 'Exit pool', \[\['residential', 'Residential'\], \['mobile', 'Mobile'\]\]\)/);
 });
 
 // The tab opens the side panel, and the panel posts what browser-create.ts builds.

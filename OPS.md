@@ -706,6 +706,19 @@ A request no listed provider serves is refused with 400
 serves its session's targeting, so removing Massive from the list refuses the
 grants of running mobile sessions (fail closed) rather than moving them.
 
+`residential.targeting_enabled` (off by default) gates NEW targeted requests.
+Turn it on only after the deploy that ships targeting has reached every
+control-plane node: an older node builds a grant from the country alone, so a
+targeted sandbox it served would leave untargeted. Rolling back past that
+release: turn the flag off first, then stop the targeted sandboxes, which an
+older node would serve their country only:
+
+    SELECT id, org_id FROM sandboxes WHERE deleted_at IS NULL AND state <> 'stopped'
+      AND metadata->'network'->'residential' ?| array['state','city','asn','network'];
+
+Sandboxes created while the flag was on keep their targeting on this release
+whatever the flag says.
+
 Bright Data residential is for KYC-verified companies only. Port 44445 goes
 with Bright Data's current certificate; 22225 and 33335 went with the
 certificates that expired on 2026-09-25. Sources and the username grammar of

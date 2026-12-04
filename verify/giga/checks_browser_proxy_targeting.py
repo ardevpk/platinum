@@ -15,11 +15,18 @@ browsers.proxy_targeting walks what a caller sees (apps/api/src/residentialTarge
 Where the target refuses the managed proxy itself (no provider, an org that has not paid, the monthly
 ceiling), the refusal must be one of the documented codes; the 400s above are checked either way.
 """
+import contextlib
 import json
+import time
 
 from core import Fail, check
-from checks_browsers import browsers_on, failure_metric
+from checks_browsers import browsers_on, failure_metric, _operator_key
 from checks_browser_proxy import _MEASURE_JS, _put
+
+# Targeting waits for this flag (apps/api/src/config.ts): off by default until every control-plane
+# node runs a release that builds grants with the targeting.
+TARGETING_FLAG = "residential.targeting_enabled"
+FLAG_OPEN_S = 90  # the config refresh is ~20 s on every control-plane instance
 
 # The managed proxy's own documented refusals (docs/browsers.md, Errors).
 REFUSED = {(400, "residential_proxy_unavailable"), (402, "residential_proxy_requires_payment"),
@@ -48,6 +55,47 @@ def _create(ctx, name, proxy):
     return code, b, ms
 
 
+def _set_targeting(ctx, key, value):
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{TARGETING_FLAG}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{TARGETING_FLAG} {value} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+def _switched_off(code, b):
+    return code == 400 and b.get("code") == "residential_targeting_unsupported" and TARGETING_FLAG in str(b.get("error"))
+
+
+@contextlib.contextmanager
+def targeting_on(ctx, probe):
+    """residential.targeting_enabled on for the check when the target gives an operator credential, and
+    back as it was after; `probe()` is a create that answers the flag's refusal while it is off.
+    Yields False when it is off and cannot be switched on."""
+    code, b, _ = probe()
+    if not _switched_off(code, b):
+        yield (code, b)
+        return
+    key = _operator_key(ctx)
+    if not key:
+        ctx.note(f"{TARGETING_FLAG} is off on this target and it gives no operator credential: the off refusal is the contract")
+        yield False
+        return
+    old = _set_targeting(ctx, key, True)
+    try:
+        end = time.monotonic() + FLAG_OPEN_S
+        while True:
+            code, b, _ = probe()
+            if not _switched_off(code, b):
+                break
+            if time.monotonic() > end:
+                raise Fail(f"{TARGETING_FLAG} is on but creates still answer its refusal after {FLAG_OPEN_S} s")
+            time.sleep(3)
+        yield (code, b)
+    finally:
+        _set_targeting(ctx, key, bool(old) if isinstance(old, bool) else False)
+
+
 @check("browsers.proxy_targeting", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_proxy_targeting(ctx):
     """A managed proxy targeted by state, city, ASN or mobile: validated, honoured where served, refused clearly where not."""
@@ -59,14 +107,24 @@ def _targeting(ctx):
     # Malformed targeting: 400 proxy_invalid before anything is made, naming the rule.
     for bad, says in (({"type": "managed", "country": "US", "state": "US-ZZ"}, "ISO 3166-2"),
                       ({"type": "managed", "city": "Paris"}, "city needs a country"),
-                      ({"type": "managed", "country": "US", "asn": "ASX"}, "autonomous system number")):
+                      ({"type": "managed", "country": "US", "asn": "ASX"}, "autonomous system number"),
+                      ({"type": "managed", "country": "FR", "city": "P\u0430ris"}, "mixes Latin and Cyrillic letters")):
         code, b, _ = ctx.req("POST", "/v1/browsers", {"proxy": bad}, timeout=60, retry_503=False)
         b = b if isinstance(b, dict) else {}
         if (code, b.get("code")) != (400, "proxy_invalid") or says not in str(b.get("error")):
             raise Fail(f"malformed targeting {bad} -> {code} {b.get('code')}: {str(b.get('error'))[:160]}")
 
-    # A state: read back, and the page runs in the state's zone from the start.
-    code, b, ms = _create(ctx, "giga-proxy-state", {"type": "managed", "state": "US-CA"})
+    # A state: read back, and the page runs in the state's zone from the start. Targeting waits for
+    # its flag: switched on here for the check where the target allows it.
+    t0 = time.monotonic()
+    with targeting_on(ctx, lambda: _create(ctx, "giga-proxy-state", {"type": "managed", "state": "US-CA"})) as first:
+        if first is False:
+            ctx.metric("proxy_targeting", "switched off")
+            return
+        _targeted(ctx, *first, int((time.monotonic() - t0) * 1000))
+
+
+def _targeted(ctx, code, b, ms):
     if (code, b.get("code")) in REFUSED:
         ctx.note(f"managed proxy refused here as documented: {code} {b.get('code')}")
         ctx.metric("proxy_targeting", b.get("code"))
@@ -101,6 +159,14 @@ def _targeting(ctx):
                 raise Fail(f"a city-targeted browser runs in {seen.get('tz')!r} while its proxy reports {p['timezone']!r}")
     finally:
         ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
+
+    # A city with no Latin form: never sent as an empty city, refused naming why.
+    code, b, _ = _create(ctx, "giga-proxy-moscow", {"type": "managed", "country": "RU", "city": "Москва"})
+    if code == 201:
+        ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
+        raise Fail(f"a managed proxy with city Москва was served: {str(b.get('proxy'))[:200]}")
+    if (code, b.get("code")) != TARGETING_REFUSED or "Latin letters" not in str(b.get("error")):
+        raise Fail(f"a managed proxy with city Москва -> {code}: {str(b)[:200]}")
 
     # The mobile pool: served, or refused naming each provider's limit.
     code, b, _ = _create(ctx, "giga-proxy-mobile", {"type": "managed", "country": "US", "network": "mobile"})

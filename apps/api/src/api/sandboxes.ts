@@ -25,7 +25,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor, residentialTargetingOff } from '../residentialGrants';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
@@ -4389,6 +4389,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = new ResidentialProxyUnavailable();
       return c.json({ error: e.message, code: e.code }, 400);
     }
+    // Targeting waits for residential.targeting_enabled: an older node grants the country alone.
+    const targetingOff = residentialTargetingOff(netPolicy?.residential);
+    if (targetingOff) return c.json({ error: targetingOff.message, code: targetingOff.code }, 400);
 
     // ── idempotency replay lookup (opt-in, gated on the header) ──────────────
     // Deliberately placed HERE: after the body parse (we hash the parsed body,
@@ -12508,6 +12511,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = new ResidentialProxyUnavailable();
       return c.json({ error: e.message, code: e.code }, 400);
     }
+    const targetingOff = residentialTargetingOff(policy.residential);
+    if (targetingOff) return c.json({ error: targetingOff.message, code: targetingOff.code }, 400);
     // Same paid-org rule as create, asked of the SANDBOX's org: that is the org
     // the host's grant re-check asks about. A missing or deleted row falls
     // through to applyNetworkPolicy's own 404.

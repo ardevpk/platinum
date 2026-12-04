@@ -277,7 +277,7 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
       + 'a failed lookup alone only leaves exit_ip null. '
-      + 'A managed proxy\'s state, city, asn and network are targeting: a combination no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported, '
+      + 'A managed proxy\'s state, city, asn and network are targeting, off until the deployment sets residential.targeting_enabled: a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, '
       + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. City and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target).',
   },
   BrowserCdpUrl: {

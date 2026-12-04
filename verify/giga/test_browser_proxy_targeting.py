@@ -6,14 +6,16 @@ without it does (a strict proxy schema that refuses `state` outright)."""
 import contextlib
 import json
 import unittest
+from unittest import mock
 
 import checks_browser_proxy_targeting as c
 from core import Fail, REGISTRY
 
 
 class Target:
-    def __init__(self, targeting=True, mobile=True, refusal=None, state_tz="America/Los_Angeles"):
+    def __init__(self, targeting=True, mobile=True, refusal=None, state_tz="America/Los_Angeles", flag=True, moscow_served=False):
         self.targeting, self.mobile, self.refusal, self.state_tz = targeting, mobile, refusal, state_tz
+        self.flag, self.moscow_served, self.puts = flag, moscow_served, []
         self.notes, self.metrics, self.deleted, self.tz = [], {}, [], {}
 
     def reserve(self, n=1):
@@ -32,6 +34,10 @@ class Target:
         self.metrics[name] = value
 
     def req(self, method, path, body=None, **_):
+        if method == "PUT":
+            old, self.flag = self.flag, body["value"]
+            self.puts.append(body["value"])
+            return 200, {"old": old}, 1
         if method == "DELETE":
             self.deleted.append(path)
             return 200, {}, 1
@@ -44,6 +50,12 @@ class Target:
             return 400, {"code": "proxy_invalid", "error": "proxy: city needs a country (or a state)"}, 1
         if proxy.get("asn") == "ASX":
             return 400, {"code": "proxy_invalid", "error": "proxy: asn must be an autonomous system number"}, 1
+        if proxy.get("city") == "P\u0430ris":
+            return 400, {"code": "proxy_invalid", "error": "proxy: city \"P\u0430ris\" mixes Latin and Cyrillic letters"}, 1
+        if not self.flag and set(proxy) - {"type", "country"}:
+            return 400, {"code": "residential_targeting_unsupported", "error": "proxy: ... switched off on this deployment (residential.targeting_enabled)"}, 1
+        if proxy.get("city") == "Москва" and not self.moscow_served:
+            return 400, {"code": "residential_targeting_unsupported", "error": "proxy: no residential provider ... (iproyal: a city name in Latin letters)"}, 1
         if self.refusal:
             return self.refusal[0], {"code": self.refusal[1], "error": "refused"}, 1
         if proxy.get("network") == "mobile" and not self.mobile:
@@ -63,11 +75,12 @@ class Target:
 
 class ProxyTargeting(unittest.TestCase):
     def setUp(self):
-        self._on = c.browsers_on
+        self._on, self._key = c.browsers_on, c._operator_key
         c.browsers_on = lambda ctx: contextlib.nullcontext()
+        c._operator_key = lambda ctx: None
 
     def tearDown(self):
-        c.browsers_on = self._on
+        c.browsers_on, c._operator_key = self._on, self._key
 
     def test_registered_as_a_heavy_serial_correctness_check(self):
         chk = REGISTRY["browsers.proxy_targeting"]
@@ -97,6 +110,24 @@ class ProxyTargeting(unittest.TestCase):
     def test_fails_when_the_state_does_not_set_the_zone(self):
         with self.assertRaisesRegex(Fail, "America/Los_Angeles"):
             c.browsers_proxy_targeting(Target(state_tz="America/New_York"))
+
+
+    def test_flag_off_without_an_operator_credential_is_the_contract(self):
+        t = Target(flag=False)
+        c.browsers_proxy_targeting(t)
+        self.assertEqual(t.metrics["proxy_targeting"], "switched off")
+
+    def test_flag_off_is_switched_on_for_the_check_and_back(self):
+        c._operator_key = lambda ctx: "op-key"
+        t = Target(flag=False)
+        with mock.patch.object(c.time, "sleep", lambda s: None):
+            c.browsers_proxy_targeting(t)
+        self.assertEqual(t.puts, [True, False])
+        self.assertEqual(t.metrics["mobile"], "served")
+
+    def test_fails_when_a_city_with_no_latin_form_is_served(self):
+        with self.assertRaisesRegex(Fail, "Москва was served"):
+            c.browsers_proxy_targeting(Target(moscow_served=True))
 
 
 if __name__ == "__main__":

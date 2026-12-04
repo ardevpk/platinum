@@ -94,12 +94,14 @@ beforeAll(async () => {
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
   await setConfig(K.BROWSERS_ENABLED, true, 'browsers.targeting.int.test');
+  await setConfig(K.RESIDENTIAL_TARGETING_ENABLED, true, 'browsers.targeting.int.test');
   await loadConfig();
 });
 afterAll(async () => {
   for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
   if (!DB_READY) return;
   await setConfig(K.BROWSERS_ENABLED, false, 'browsers.targeting.int.test');
+  await pg`DELETE FROM app_config WHERE key = ${K.RESIDENTIAL_TARGETING_ENABLED}`;
   await pg`DELETE FROM browsers WHERE org_id = ${org}`;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
   await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
@@ -108,18 +110,29 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('a targeted state: the sandbox carries the targeting, the fingerprint runs in the state\'s zone from the start, reads show the exit', async () => {
+dbTest('a targeted state alone: the fingerprint runs in the state\'s zone from the start, with no restart', async () => {
   calls.length = 0; guest.length = 0;
-  lookup = { ip: '198.51.100.30', country: 'US', timezone: 'America/Los_Angeles', city: 'Los Angeles', region: 'California' };
-  const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', state: 'US-CA', city: 'Los Angeles', network: 'mobile' } });
+  lookup = { ip: '198.51.100.29', country: 'US', timezone: 'America/Los_Angeles', city: 'Sacramento', region: 'California' };
+  const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', state: 'US-CA' } });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
-  expect(sandboxCreate()!.body.network).toEqual({ residential_proxy: { country: 'us', state: 'US-CA', city: 'Los Angeles', network: 'mobile' } });
   // The state names the zone: the fingerprint is drawn in it before Chromium starts, and the
   // proxy's switches ride on the env (no launch file, no restart).
   const env = sandboxCreate()!.body.envVars;
   expect(env.PT_BROWSER_TZ).toBe('America/Los_Angeles');
   expect(env.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
   expect(guest.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+  expect([r.body.proxy.state, r.body.proxy.exit_region, r.body.proxy.exit_in_target]).toEqual(['US-CA', 'California', true]);
+  await call('DELETE', `/v1/browsers/${r.body.id}`);
+}, 30_000);
+
+dbTest('a targeted state and city: the sandbox carries the targeting, the fingerprint follows the exit, reads show it', async () => {
+  calls.length = 0; guest.length = 0;
+  lookup = { ip: '198.51.100.30', country: 'US', timezone: 'America/Los_Angeles', city: 'Los Angeles', region: 'California' };
+  const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', state: 'US-CA', city: 'Los Angeles', network: 'mobile' } });
+  expect(r.status, JSON.stringify(r.body)).toBe(201);
+  expect(sandboxCreate()!.body.network).toEqual({ residential_proxy: { country: 'us', state: 'US-CA', city: 'Los Angeles', network: 'mobile' } });
+  // A city follows the exit: drawn again for the lookup's zone, written to the launch files.
+  expect(guest.find((g) => g.op === 'write' && g.path?.endsWith('/env'))?.body).toContain('TZ=America/Los_Angeles');
   expect(r.body.proxy).toEqual({
     type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.30', country: 'US', timezone: 'America/Los_Angeles', locale: 'en-US',
     state: 'US-CA', city: 'Los Angeles', asn: null, network: 'mobile', exit_city: 'Los Angeles', exit_region: 'California', exit_in_target: true,
@@ -163,6 +176,39 @@ dbTest('no targeting: the create and the read are exactly what they were', async
   await call('DELETE', `/v1/browsers/${r.body.id}`);
 }, 30_000);
 
+dbTest('L6: a city follows the exit\'s zone even where its state has another (El Paso, TX), the state\'s only as a fallback', async () => {
+  for (const [tz, want] of [['America/Denver', 'America/Denver'], [null, 'America/Chicago']] as const) {
+    calls.length = 0; guest.length = 0;
+    lookup = { ip: '198.51.100.34', country: 'US', ...(tz ? { timezone: tz } : {}), city: 'El Paso', region: 'Texas' };
+    const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', state: 'US-TX', city: 'El Paso' } });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    // Not settled at create from the state's zone (the quick path writes no launch files): the
+    // fingerprint is drawn again for the exit, and its zone written to the launch files.
+    expect(guest.find((g) => g.op === 'write' && g.path?.endsWith('/env'))?.body).toContain(`TZ=${want}`);
+    expect(r.body.proxy.timezone).toBe(want);
+    await call('DELETE', `/v1/browsers/${r.body.id}`);
+  }
+}, 60_000);
+
+dbTest('L5: with residential.targeting_enabled off, a targeted proxy is a 400 before any sandbox; a country alone is not', async () => {
+  await setConfig(K.RESIDENTIAL_TARGETING_ENABLED, false, 'browsers.targeting.int.test');
+  await loadConfig();
+  try {
+    calls.length = 0;
+    const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', city: 'Austin' } });
+    expect([r.status, r.body.code]).toEqual([400, 'residential_targeting_unsupported']);
+    expect(r.body.error).toContain('residential.targeting_enabled');
+    expect(sandboxCreate()).toBeUndefined();
+    lookup = { ip: '198.51.100.35', country: 'US', timezone: 'America/Chicago' };
+    const plain = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US' } });
+    expect(plain.status).toBe(201);
+    await call('DELETE', `/v1/browsers/${plain.body.id}`);
+  } finally {
+    await setConfig(K.RESIDENTIAL_TARGETING_ENABLED, true, 'browsers.targeting.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
 dbTest('a malformed field, or a combination no configured provider serves, is a 400 before any sandbox', async () => {
   calls.length = 0;
   const cases: Array<[unknown, number, string, string]> = [
@@ -170,6 +216,9 @@ dbTest('a malformed field, or a combination no configured provider serves, is a 
     [{ type: 'managed', country: 'DE', state: 'US-CA' }, 400, 'proxy_invalid', 'state US-CA is not in country DE'],
     [{ type: 'managed', city: 'Paris' }, 400, 'proxy_invalid', 'city needs a country'],
     [{ type: 'managed', country: 'US', asn: 'ASX' }, 400, 'proxy_invalid', 'autonomous system number'],
+    [{ type: 'managed', country: 'FR', city: 'P\u0430ris' }, 400, 'proxy_invalid', 'mixes Latin and Cyrillic letters'],
+    // M2: a city with no ASCII form never reaches IPRoyal as an empty _city-, nor Massive as a name that cannot match.
+    [{ type: 'managed', country: 'RU', city: 'Москва' }, 400, 'residential_targeting_unsupported', 'iproyal: a city name in Latin letters'],
     // iproyal (no ASN) and massive (ASNs up to 65536) are configured here.
     [{ type: 'managed', country: 'US', asn: 200454 }, 400, 'residential_targeting_unsupported',
       'proxy: no residential provider on this deployment can target country US, ASN 200454 (iproyal: no ASN targeting; massive: ASNs up to 65536)'],

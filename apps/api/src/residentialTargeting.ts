@@ -167,12 +167,38 @@ function normalizeState(raw: string, country: string | null): { state: string; c
   return { state: `${cc}-${sub}`, country: cc.toLowerCase() };
 }
 
-/** A city name, whitespace collapsed and NFC; the typographic apostrophe is the plain one. */
+// The scripts a city name may be written in, each its own group but the CJK ones (a Japanese name
+// mixes Han and kana). A letter of a script not listed (Common, Inherited) belongs to none.
+const SCRIPTS: ReadonlyArray<[string, RegExp]> = [
+  ['Latin', /\p{Script=Latin}/u], ['Cyrillic', /\p{Script=Cyrillic}/u], ['Greek', /\p{Script=Greek}/u],
+  ['Arabic', /\p{Script=Arabic}/u], ['Hebrew', /\p{Script=Hebrew}/u], ['Thai', /\p{Script=Thai}/u],
+  ['Devanagari', /\p{Script=Devanagari}/u], ['Bengali', /\p{Script=Bengali}/u], ['Georgian', /\p{Script=Georgian}/u],
+  ['Armenian', /\p{Script=Armenian}/u], ['Ethiopic', /\p{Script=Ethiopic}/u], ['Tamil', /\p{Script=Tamil}/u],
+  ['CJK', /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u],
+];
+/** The script groups the letters of `s` are written in. */
+export function scriptsOf(s: string): string[] {
+  const out = new Set<string>();
+  for (const ch of s) {
+    if (!/\p{L}/u.test(ch)) continue;
+    const hit = SCRIPTS.find(([, re]) => re.test(ch));
+    out.add(hit ? hit[0] : 'other');
+  }
+  return [...out];
+}
+
+/**
+ * A city name: NFKC (a full-width "Ｔｏｋｙｏ" is "Tokyo"), whitespace collapsed, the typographic
+ * apostrophe the plain one. Written in one script: a name that mixes two ("Pаris" with a Cyrillic
+ * а) is refused, since it names no place and would be read as another.
+ */
 export function normalizeCity(raw: string): string {
-  const c = raw.normalize('NFC').replace(/[‘’ʼ]/g, "'").replace(/\s+/g, ' ').trim();
+  const c = raw.normalize('NFKC').replace(/[‘’ʼ]/g, "'").replace(/\s+/g, ' ').trim();
   if (!c) throw new ResidentialTargetInvalid('city is empty');
   if (c.length > CITY_MAX) throw new ResidentialTargetInvalid(`city is at most ${CITY_MAX} characters`);
   if (!CITY_RE.test(c)) throw new ResidentialTargetInvalid(`city ${JSON.stringify(raw)}: letters, digits, spaces and ' - . only, e.g. "New York"`);
+  const scripts = scriptsOf(c);
+  if (scripts.length > 1) throw new ResidentialTargetInvalid(`city ${JSON.stringify(raw)} mixes ${scripts.join(' and ')} letters: write it in one script, e.g. "Paris"`);
   return c;
 }
 
@@ -254,16 +280,37 @@ export function targetFields(t: ResidentialTarget): { state?: string; city?: str
  */
 export function targetedSessionKey(key: string, t: ResidentialTarget | null | undefined, hash: (s: string) => string): string {
   if (!t || !hasTargeting(t)) return key;
-  const seed = JSON.stringify([key, t.state ?? '', t.city ? citySlug(t.city) : '', t.asn ?? 0, t.network ?? 'residential']);
+  // The city as written, case folded: never its ASCII reduction, which names no city for a name
+  // in another script and would give every such city one session.
+  const seed = JSON.stringify([key, t.state ?? '', t.city ? cityKey(t.city) : '', t.asn ?? 0, t.network ?? 'residential']);
   return hash(`pt-resi-target:${seed}`).slice(0, 16);
 }
 
 // ── Provider grammar ────────────────────────────────────────────────────────
 
-/** Lowercase ASCII letters and digits only: São Paulo -> saopaulo, New York -> newyork. */
-export function citySlug(city: string): string {
-  return city.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+/** A city as one session's key: NFKC, whitespace collapsed, case folded. */
+export const cityKey = (city: string) => city.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+
+/** Latin letters with no decomposition into a base letter and a mark. */
+const TRANSLIT: Readonly<Record<string, string>> = {
+  ł: 'l', ø: 'o', æ: 'ae', ß: 'ss', đ: 'd', þ: 'th', ı: 'i', œ: 'oe', ð: 'd', ħ: 'h', ŧ: 't', ŋ: 'ng', ĳ: 'ij', ſ: 's', ŀ: 'l', ƒ: 'f', ĸ: 'k',
+};
+
+/**
+ * Lowercase ASCII letters and digits: São Paulo -> saopaulo, Łódź -> lodz, Tromsø -> tromso,
+ * Gießen -> giessen. Null when a letter has no ASCII form (Москва, 東京) or nothing is left: such a
+ * name cannot be sent where the grammar is ASCII, and dropping the letter would name another place.
+ */
+export function citySlug(city: string): string | null {
+  const s = city.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/./gu, (ch) => TRANSLIT[ch] ?? ch);
+  if (/[^\x00-\x7f]/.test(s.replace(/[^\p{L}\p{N}]/gu, ''))) return null;
+  const out = s.replace(/[^a-z0-9]/g, '');
+  return out || null;
 }
+
+/** Why a provider whose grammar is ASCII cannot take this city, or null. */
+const asciiCityProblem = (city: string | undefined) =>
+  city !== undefined && citySlug(city) === null ? 'a city name in Latin letters (its English name, e.g. "Moscow" for Москва)' : null;
 
 /** Every character but an ASCII letter or digit percent-encoded (Massive: "spaces and
  *  punctuation must be URL-encoded"; `-` too, since `-` separates its options). */
@@ -271,13 +318,40 @@ const pctAll = (s: string) => [...Buffer.from(s, 'utf8')].map((b) => (
   (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, '0')}`
 )).join('');
 
-/** Massive matches the city case-sensitively against the GeoNames English name. A name
- *  sent all in lowercase is capitalized after each space and hyphen ("new york" -> "New
- *  York"); one with any capital is sent as written ("Frankfurt am Main", "Coeur d'Alene"). */
-export function massiveCity(city: string): string {
-  const named = city === city.toLowerCase() ? city.replace(/(^|[ -])(\p{L})/gu, (_, a: string, b: string) => a + b.toUpperCase()) : city;
-  return pctAll(named);
+/** Words of a place name GeoNames writes in lowercase after the first word ("Frankfurt am Main",
+ *  "Aix-en-Provence", "Rio de Janeiro", "Stratford-upon-Avon"). */
+const PARTICLES = new Set([
+  'am', 'an', 'and', 'aux', 'bei', 'da', 'das', 'de', 'del', 'della', 'der', 'des', 'di', 'do', 'dos', 'du',
+  'en', 'et', 'im', 'in', 'la', 'le', 'les', 'of', 'on', 'op', 'sur', 'the', 'upon', 'van', 'von', 'y', 'zu',
+]);
+
+/**
+ * The name Massive matches: it compares the city case-sensitively with the GeoNames English name.
+ * A name with any capital letter is sent as written (the caller knows its spelling). One written
+ * all in lowercase gets GeoNames' capitalization: the first letter of each word, across spaces and
+ * hyphens, except a particle after the first word; after an apostrophe only in an O' name
+ * ("frankfurt am main" -> "Frankfurt am Main", "o'fallon" -> "O'Fallon", "coeur d'alene" ->
+ * "Coeur D'alene": write such a name as it is spelled).
+ */
+export function massiveCityName(city: string): string {
+  if (city !== city.toLowerCase()) return city;
+  const word = (w: string, first: boolean) => {
+    if (!first && PARTICLES.has(w)) return w;
+    const o = /^o'(\p{L})/u.exec(w);
+    if (o) return `O'${o[1]!.toUpperCase()}${w.slice(3)}`;
+    return w.replace(/^\p{L}/u, (ch) => ch.toUpperCase());
+  };
+  let first = true;
+  return city.split(/([ -])/).map((part) => {
+    if (part === ' ' || part === '-' || !part) return part;
+    const out = word(part, first);
+    first = false;
+    return out;
+  }).join('');
 }
+
+/** massiveCityName, with every character but an ASCII letter or digit percent-encoded. */
+export const massiveCity = (city: string): string => pctAll(massiveCityName(city));
 
 export interface ProviderTargeting {
   /** Why this provider cannot serve `t`, or null when it can. */
@@ -294,28 +368,32 @@ export const PROVIDER_TARGETING: Readonly<Record<string, ProviderTargeting>> = {
       if (t.network === 'mobile') return 'no mobile pool';
       if (t.asn != null) return 'no ASN targeting';
       if (t.state && !t.state.startsWith('US-')) return 'states in the US only';
+      if (t.state && !subdivisionOf(t.state)) return 'a US state it knows by name';
       if (t.state && t.city) return 'a city or a US state, not both';
-      return null;
+      return asciiCityProblem(t.city);
     },
+    // problem() is asked first (residentialProxy.ts residentialProviderUrl): a state is known, a city has a slug.
     options: (t) => (t.country ? `_country-${t.country}` : '')
-      + (t.state ? `_state-${citySlug(subdivisionOf(t.state)!.name)}` : '')
-      + (t.city ? `_city-${citySlug(t.city)}` : ''),
+      + (t.state ? `_state-${citySlug(subdivisionOf(t.state)?.name ?? '') ?? ''}` : '')
+      + (t.city ? `_city-${citySlug(t.city) ?? ''}` : ''),
   },
   brightdata: {
     problem: (t) => {
       if (t.network === 'mobile') return 'no mobile pool on a residential zone';
       if (t.asn != null && (t.state || t.city)) return 'an ASN, or a state or city, not both';
-      if (t.city && !citySlug(t.city)) return 'a city name with ASCII letters';
-      return null;
+      return asciiCityProblem(t.city);
     },
     options: (t) => (t.country ? `-country-${t.country}` : '')
       + (t.state ? `-state-${sub(t.state).toLowerCase()}` : '')
-      + (t.city ? `-city-${citySlug(t.city)}` : '')
+      + (t.city ? `-city-${citySlug(t.city) ?? ''}` : '')
       + (t.asn != null ? `-asn-${t.asn}` : ''),
   },
   massive: {
     problem: (t) => {
       if (t.asn != null && t.asn > 65_536) return 'ASNs up to 65536';
+      // It matches the GeoNames English name: a name in another script never matches, and the
+      // create would fail at the exit instead of here.
+      if (t.city && scriptsOf(t.city).some((sc) => sc !== 'Latin')) return 'a city\'s English name in Latin letters (e.g. "Tokyo" for 東京)';
       return null;
     },
     options: (t) => (t.country ? `-country-${t.country.toUpperCase()}` : '')
@@ -367,25 +445,30 @@ export function targetZone(t: { state?: string | null } | null | undefined): str
 /** What a lookup through the exit placed it in. */
 export interface ExitPlace { city: string | null; region: string | null }
 
-const placeKey = (s: string) => citySlug(s);
+/** A place name compared whole: its ASCII slug, without a trailing " City" ("New York City" is
+ *  New York, as ipinfo.io names it). Null when it has no ASCII form. */
+const placeKey = (s: string): string | null => {
+  const k = citySlug(s);
+  return k && k.length > 4 && k.endsWith('city') ? k.slice(0, -4) : k;
+};
 
 /**
  * Whether the exit a lookup placed is in the target's state and city: true when
  * every asked field matched, false when one did not, null when nothing beyond the
- * country was asked or the lookup did not say (or a state's name is not in the
- * tables). A city matches when one normalized name starts with the other
- * ("New York" and "New York City"). Best effort, never a refusal (see the top).
+ * country was asked, the lookup did not say, the wanted name has no ASCII form to
+ * compare (the lookups name places in English), or a state's name is not in the
+ * tables. Names are compared whole (placeKey). Best effort, never a refusal (see the top).
  */
 export function exitInTarget(t: ResidentialTarget, place: ExitPlace | null | undefined): boolean | null {
   const checks: Array<boolean | null> = [];
   if (t.city) {
-    const want = placeKey(t.city), got = place?.city ? placeKey(place.city) : '';
-    checks.push(got ? (got.startsWith(want) || want.startsWith(got)) : null);
+    const want = placeKey(t.city), got = place?.city ? placeKey(place.city) : null;
+    checks.push(want && got ? want === got : null);
   }
   if (t.state) {
     const name = subdivisionOf(t.state)?.name;
-    const got = place?.region ? placeKey(place.region) : '';
-    checks.push(got && name ? got === placeKey(name) || got === placeKey(sub(t.state)) : null);
+    const got = place?.region ? placeKey(place.region) : null;
+    checks.push(got && name ? got === placeKey(name) || got === sub(t.state).toLowerCase() : null);
   }
   if (checks.includes(false)) return false;
   if (!checks.length || checks.includes(null)) return null;

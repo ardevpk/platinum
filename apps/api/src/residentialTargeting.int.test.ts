@@ -21,6 +21,7 @@ import { residentialGrants } from './residentialGrants';
 import { residentialSessionKey } from './residentialProxy';
 import { sandboxesRoute } from './api/sandboxes';
 import { internalRequest } from './compat/core/dispatch';
+import { K, loadConfig, setConfig } from './config';
 
 const ENV = [
   'RESIDENTIAL_PROXY_PROVIDERS', 'RESIDENTIAL_PROXY_PROVIDER', 'IPROYAL_PROXY_USERNAME', 'IPROYAL_PROXY_PASSWORD',
@@ -92,11 +93,14 @@ beforeAll(async () => {
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
   await pg`UPDATE templates SET org_id = ${ORG} WHERE id = ${TPL}`;
+  await setConfig(K.RESIDENTIAL_TARGETING_ENABLED, true, 'residentialTargeting.int');
+  await loadConfig();
 });
 
 afterAll(async () => {
   for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
   if (!pg) return;
+  await pg`DELETE FROM app_config WHERE key = ${K.RESIDENTIAL_TARGETING_ENABLED}`.catch(() => {});
   await pg`DELETE FROM region_state WHERE key LIKE 'residential.session.%' AND value->>'orgId' = ${ORG}`.catch(() => {});
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`.catch(() => {});
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`.catch(() => {});
@@ -190,4 +194,28 @@ dbTest('a profile keeps one session per targeting, and its untargeted session th
   // The untargeted session is the key it had before targeting existed.
   expect(keys).toContain(`residential.session.${residentialSessionKey('', { country: 'us', profile: { orgId: ORG, profileId: PROFILE } })}`);
   expect(optionsOf(up!).options).toContain(`_session-${residentialSessionKey('', { country: 'us', profile: { orgId: ORG, profileId: PROFILE } }).slice(0, 8)}_`);
+});
+
+dbTest('L5: with residential.targeting_enabled off, a targeted create and POST /network are 400 before anything changes; granted ones keep their targeting', async () => {
+  process.env.RESIDENTIAL_PROXY_PROVIDERS = ALL;
+  const kept = await createWith({ country: 'us', network: 'mobile' });
+  expect(kept.status).toBe(201);
+  await setConfig(K.RESIDENTIAL_TARGETING_ENABLED, false, 'residentialTargeting.int');
+  await loadConfig();
+  try {
+    const before = await sandboxCount();
+    const r = await createWith({ country: 'us', city: 'Austin' });
+    expect([r.status, r.body.code]).toEqual([400, 'residential_targeting_unsupported']);
+    expect(r.body.error).toContain('residential.targeting_enabled');
+    expect(await sandboxCount()).toBe(before);
+    const plain = await createWith({ country: 'us' });
+    expect(plain.status).toBe(201);
+    const net = await post(`/v1/sandboxes/${plain.body.id}/network`, { residential_proxy: { country: 'us', asn: 7922 } });
+    expect([net.status, net.body.code]).toEqual([400, 'residential_targeting_unsupported']);
+    // A sandbox made while it was on keeps its targeting at the grant: off gates new requests only.
+    expect(optionsOf((await grantOf(kept.body.id))!).options).toContain('-type-mobile');
+  } finally {
+    await setConfig(K.RESIDENTIAL_TARGETING_ENABLED, true, 'residentialTargeting.int');
+    await loadConfig();
+  }
 });

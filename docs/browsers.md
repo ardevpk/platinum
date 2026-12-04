@@ -952,16 +952,18 @@ browser = client.browsers.create(proxy={"type": "managed", "country": "US", "asn
 | Field | Meaning |
 |---|---|
 | `state` | An ISO 3166-2 state or region, such as `US-CA`, or `CA` with `country: "US"`. Its country must be `country`; without `country`, the state gives it. US, Canadian and Australian codes are checked against the full list, others by format. A US territory such as Puerto Rico is a country of its own: `country: "PR"`. |
-| `city` | The city as it is commonly spelled in English, such as `New York`. Needs a `country` or a `state`. Letters, digits, spaces, `'`, `-` and `.` only, at most 64 characters. |
+| `city` | The city as it is commonly spelled in English, such as `New York`. Needs a `country` or a `state`. Letters, digits, spaces, `'`, `-` and `.` only, at most 64 characters, in one script (a name mixing Latin and Cyrillic letters is refused). Providers take a city's English name: one written in another script, such as Moscow in Cyrillic, is refused with the reason; write `Moscow`. |
 | `asn` | The autonomous system number of the exit's network, such as `7922` or `"AS7922"`. |
 | `network` | `residential` (the default) or `mobile`: exits on mobile carriers. |
+
+Targeting is off until the deployment turns on `residential.targeting_enabled`; until then a request with a `state`, `city`, `asn` or `network` gets `residential_targeting_unsupported`, and a `country` alone works as always.
 
 Which combinations work depends on the residential providers of the deployment. A combination none of them serves fails the create with `residential_targeting_unsupported` before anything is made, and the message says what each provider lacks. Platinum never sends a provider a request without a filter you asked for, and never moves a browser to a provider that cannot serve it.
 
 The timezone follows the target:
 
-- A `state` in the US, Canada or Australia sets the browser's timezone, such as `America/Los_Angeles` for `US-CA`, from the start.
-- With a `city` and no such state, the [fingerprint](#fingerprint) follows the exit: the browser restarts once, before `create` returns, in the timezone the exit-IP lookup reports.
+- A `state` alone in the US, Canada or Australia sets the browser's timezone, such as `America/Los_Angeles` for `US-CA`, from the start.
+- With a `city`, the [fingerprint](#fingerprint) always follows the exit: the browser restarts once, before `create` returns, in the timezone the exit-IP lookup reports. A state's zone is only the fallback, since some cities differ from most of their state (El Paso, Texas, is on Mountain time).
 - Without the fingerprint, the timezone is the lookup's, else the state's, else the country's.
 
 The country is checked: an exit in another country is never handed out. A `state` and a `city` are checked best effort only. The provider places its exits with its own geo database, and the lookup through the exit (ipinfo.io) uses another; at city level they often disagree. So the browser is not refused over a city or a state. Its `proxy` reports what the lookup saw instead:
@@ -970,7 +972,7 @@ The country is checked: an exit in another country is never handed out. A `state
 |---|---|
 | `state`, `city`, `asn`, `network` | What you asked for. |
 | `exit_city`, `exit_region` | The city and region the lookup placed the exit in. `null` when it did not say. |
-| `exit_in_target` | `true` when the lookup placed the exit in the state and city you asked for, `false` when it did not, `null` when it did not say. |
+| `exit_in_target` | `true` when the lookup placed the exit in the state and city you asked for, `false` when it did not, `null` when it did not say. Names are compared whole (`New York City` counts as `New York`); a city written in another script than Latin is never compared (`null`). |
 
 These fields appear only on a managed proxy with a `state`, `city`, `asn` or `network`. Each combination is its own residential session: one profile used with two cities has two exits.
 

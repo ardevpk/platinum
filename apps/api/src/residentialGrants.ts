@@ -12,21 +12,55 @@ import { cfgBool, cfgJson, K } from './config';
 import { residentialHealth } from './residentialHealth';
 import { residentialBudget } from './residentialBudget';
 import {
-  chooseResidentialProvider, configuredResidentialProviders, ResidentialProxyBudgetExhausted, ResidentialProxyUnavailable,
+  chooseResidentialProvider, configuredResidentialProviders, ResidentialProxyBudgetExhausted, ResidentialProxyUnavailable, ResidentialTargetingUnsupported,
   residentialProviderUrl, residentialProxyConfigured, residentialSessionKey,
   type ResidentialProviderDecision, type ResidentialRefusalCode,
 } from './residentialProxy';
-import { providerTargetingProblem, targetedSessionKey, targetOf, type ResidentialTarget } from './residentialTargeting';
+import { hasTargeting, providerTargetingProblem, targetedSessionKey, targetOf, type ResidentialTarget } from './residentialTargeting';
 
 /** A grant's targeting: a bare country (the older callers), or the session's whole target. */
 const asTarget = (t: string | null | ResidentialTarget): ResidentialTarget => (typeof t === 'object' && t !== null ? t : { country: t });
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
+/**
+ * A saved profile's residential session for one target: its key (org, profile, country), re-keyed
+ * by the targeting when it has a state, city, ASN or the mobile pool (residentialTargeting.ts
+ * targetedSessionKey; unchanged without, so every untargeted profile keeps its exit).
+ *
+ * MERGE RULE with #4034 (fold D; it keeps one exit record per profile and country,
+ * browsers/exitSession.ts profileExitStateKey): that record must be per TARGET too, or a targeted
+ * browser rotating its exit moves the profile's untargeted exit, and two cities push each other.
+ * Its key becomes EXIT_SESSION_STATE_PREFIX + profileSessionKeyFor({ orgId, profileId }, target),
+ * which for a country alone is exactly its EXIT_SESSION_STATE_PREFIX + residentialSessionKey('',
+ * { country, profile }) today; and its grant key composes as
+ * targetedSessionKey(residentialSessionKey(r.id, { country, profile, session }), target, sha256).
+ */
+export function profileSessionKeyFor(profile: { orgId: string; profileId: string }, target: ResidentialTarget): string {
+  return targetedSessionKey(residentialSessionKey('', { country: target.country, profile }), target, sha256);
+}
+
 /** The session key a grant asks its provider with: the session's own (residentialSessionKey),
  *  re-keyed by its targeting when it has a state, city, ASN or the mobile pool
- *  (residentialTargeting.ts targetedSessionKey; unchanged without). */
+ *  (residentialTargeting.ts targetedSessionKey; unchanged without). A profile's is
+ *  profileSessionKeyFor. */
 export function grantSessionKey(r: { id: string; orgId: string; metadata: unknown }, target: ResidentialTarget): string {
-  return targetedSessionKey(residentialSessionKey(r.id, { country: target.country, profile: browserProfileOf(r) }), target, sha256);
+  const profile = browserProfileOf(r);
+  if (profile) return profileSessionKeyFor(profile, target);
+  return targetedSessionKey(residentialSessionKey(r.id, { country: target.country }), target, sha256);
+}
+
+/** residential.targeting_enabled: a NEW request may ask for a state, city, ASN or the mobile pool.
+ *  Off by default, and until every control-plane node runs a release that builds grants with the
+ *  targeting (config.ts says why). A lookup error reads as off. */
+export function residentialTargetingEnabled(): boolean {
+  try { return cfgBool(K.RESIDENTIAL_TARGETING_ENABLED); } catch { return false; }
+}
+
+/** The refusal (400 residential_targeting_unsupported) for a policy whose residential proxy asks
+ *  for targeting while residential.targeting_enabled is off; null otherwise. */
+export function residentialTargetingOff(res: unknown): ResidentialTargetingUnsupported | null {
+  if (!res || typeof res !== 'object' || !hasTargeting(targetOf(res as Record<string, unknown>)) || residentialTargetingEnabled()) return null;
+  return new ResidentialTargetingUnsupported('residential_proxy: targeting beyond the country (state, city, asn, network) is switched off on this deployment (residential.targeting_enabled)');
 }
 
 /** A credential is configured AND flags.residential_proxy_enabled is on. */

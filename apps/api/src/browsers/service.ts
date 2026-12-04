@@ -546,10 +546,12 @@ async function initialize(
     // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
-    // A targeted state names the zone too (residentialTargeting.ts targetZone). A targeted city
-    // whose zone no state names is left to the exit: the fingerprint follows the lookup's place.
+    // A targeted state names the zone too (residentialTargeting.ts targetZone). A targeted city is
+    // always left to the exit, state or not: the fingerprint follows the zone the lookup gives (El
+    // Paso is in Texas and on Mountain time), with the state's zone only when it gives none
+    // (proxy.ts geoLookupFor).
     const proxyZone = proxy?.type === 'managed' ? targetZone(proxy.target) : null;
-    const cityFollows = proxy?.type === 'managed' && !!proxy.target?.city && !proxyZone;
+    const cityFollows = proxy?.type === 'managed' && !!proxy.target?.city;
     if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale && !cityFollows) {
       fpIn.country = proxyCountry;
       if (proxyZone) fpIn.timezone = proxyZone;

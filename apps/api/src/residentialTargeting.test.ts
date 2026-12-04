@@ -9,13 +9,16 @@
 // Run: cd apps/api && bun test src/residentialTargeting.test.ts
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
-  citySlug, describeTarget, exitInTarget, hasTargeting, massiveCity, normalizeTarget, providerTargetingProblem,
-  ResidentialTargetInvalid, subdivisionOf, targetFields, targetingRefusal, targetOf, targetZone, type ResidentialTarget,
+  citySlug, describeTarget, exitInTarget, hasTargeting, massiveCity, massiveCityName, normalizeTarget, providerTargetingProblem,
+  ResidentialTargetInvalid, subdivisionOf, targetFields, targetingRefusal, targetOf, targetZone, targetedSessionKey, type ResidentialTarget,
 } from './residentialTargeting';
+import { createHash } from 'node:crypto';
+import { __setConfigValueForTest, K } from './config';
 import {
   ResidentialProxyUnavailable, ResidentialTargetingUnsupported, residentialProviderUrl, residentialSessionKey,
 } from './residentialProxy';
-import { grantSessionKey, residentialGrantFor } from './residentialGrants';
+import { PROVIDER_TARGETING } from './residentialTargeting';
+import { grantSessionKey, profileSessionKeyFor, residentialGrantFor, residentialTargetingOff } from './residentialGrants';
 import { normalizeNetwork, toPublicView } from './api/network';
 import { checkProxy, geoLookupFor, ProxyInput, proxyView, resolveProxy, sandboxNetwork } from './browsers/proxy';
 import { BrowserError } from './browsers/service';
@@ -38,9 +41,12 @@ beforeEach(() => {
   saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
   for (const k of ENV) delete process.env[k];
   Object.assign(process.env, ALL);
+  // On for these tests: off is the default, tested on its own below.
+  __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, true);
 });
 afterEach(() => {
   for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, undefined);
 });
 
 /** The credential half a provider reads its options from: IPRoyal's password, the others' username. */
@@ -342,5 +348,103 @@ describe('the exit', () => {
     expect(exitInTarget({ country: 'gb', state: 'GB-ENG' }, { city: 'London', region: 'England' })).toBeNull();
     // Nothing beyond the country asked: null.
     expect(exitInTarget({ country: 'us', asn: 7018 }, { city: 'Austin', region: 'Texas' })).toBeNull();
+  });
+});
+
+describe('review fixes', () => {
+  const sha = (x: string) => createHash('sha256').update(x).digest('hex');
+  const no = (p: string, t: ResidentialTarget) => providerTargetingProblem(p, t);
+
+  test('M2: a city with no ASCII form is refused where the grammar is ASCII, never sent as an empty _city-', () => {
+    for (const city of ['東京', 'Москва', 'Αθήνα']) {
+      const t = normalizeTarget({ country: 'jp', city });
+      expect(citySlug(t.city!)).toBeNull();
+      expect(no('iproyal', t)).toContain('a city name in Latin letters');
+      expect(no('brightdata', t)).toContain('a city name in Latin letters');
+      expect(no('massive', t)).toContain('English name in Latin letters');
+    }
+    process.env.RESIDENTIAL_PROXY_PROVIDERS = 'iproyal';
+    expect(targetingRefusal(['iproyal'], normalizeTarget({ country: 'ru', city: 'Москва' }))).toContain('iproyal: a city name in Latin letters');
+    let err: unknown;
+    try { residentialProviderUrl('iproyal', { key: SESS, country: 'ru', target: { country: 'ru', city: 'Москва' } }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(ResidentialTargetingUnsupported);
+    // A full-width name is its plain form (NFKC).
+    expect(normalizeTarget({ country: 'jp', city: 'Ｔｏｋｙｏ' }).city).toBe('Tokyo');
+  });
+
+  test('M2: cities that reduce to nothing are keyed apart; a session key never uses the reduction', () => {
+    const r = { id: 'sbx_m2', orgId: 'org_m2', metadata: {} };
+    const keys = new Set(['東京', '大阪', 'Москва', 'Αθήνα'].map((city) => grantSessionKey(r, { country: 'jp', city })));
+    expect(keys.size).toBe(4);
+    // Case and width fold into one session; diacritics do not merge two names.
+    expect(grantSessionKey(r, { country: 'us', city: 'NEW YORK' })).toBe(grantSessionKey(r, { country: 'us', city: 'new york' }));
+    expect(targetedSessionKey('k', { country: 'br', city: 'São Paulo' }, sha)).not.toBe(targetedSessionKey('k', { country: 'br', city: 'Sao Paulo' }, sha));
+  });
+
+  test('M2: exitInTarget is null, not true, for a wanted name with no ASCII form', () => {
+    expect(exitInTarget({ country: 'jp', city: '東京' }, { city: 'Tokyo', region: 'Tokyo' })).toBeNull();
+    expect(exitInTarget({ country: 'jp', city: '東京' }, { city: 'Osaka', region: 'Osaka' })).toBeNull();
+  });
+
+  test('L4: letters with no decomposition are transliterated; a mixed-script name is refused', () => {
+    expect(['Łódź', 'Tromsø', 'Ærøskøbing', 'Gießen', 'Đakovo', 'Þingvellir', 'Diyarbakır', 'Œuilly'].map((c) => citySlug(c)))
+      .toEqual(['lodz', 'tromso', 'aeroskobing', 'giessen', 'dakovo', 'thingvellir', 'diyarbakir', 'oeuilly']);
+    expect(PROVIDER_TARGETING.iproyal!.options({ country: 'pl', city: 'Łódź' })).toBe('_country-pl_city-lodz');
+    // "Pаris" with a Cyrillic а: one name in two scripts.
+    let err = '';
+    try { normalizeTarget({ country: 'fr', city: 'Pаris' }); } catch (e) { err = (e as Error).message; }
+    expect(err).toContain('mixes Latin and Cyrillic letters');
+    // CJK names mix Han and kana by nature.
+    expect(normalizeTarget({ country: 'jp', city: 'さいたま市' }).city).toBe('さいたま市');
+  });
+
+  test('L5: targeting is refused while residential.targeting_enabled is off; a country alone is not', () => {
+    __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, undefined);
+    const off = residentialTargetingOff({ country: 'us', city: 'Austin', bypass: [] });
+    expect([off?.code, off?.message]).toEqual(['residential_targeting_unsupported', expect.stringContaining('residential.targeting_enabled')]);
+    expect(residentialTargetingOff({ country: 'us', bypass: [] })).toBeNull();
+    expect(residentialTargetingOff(undefined)).toBeNull();
+    const code = (() => { try { checkProxy(ProxyInput.parse({ type: 'managed', country: 'US', city: 'Austin' })); } catch (e) { return (e as BrowserError).code; } return null; })();
+    expect(code).toBe('residential_targeting_unsupported');
+    expect(() => checkProxy(ProxyInput.parse({ type: 'managed', country: 'US' }))).not.toThrow();
+    __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, true);
+    expect(residentialTargetingOff({ country: 'us', city: 'Austin', bypass: [] })).toBeNull();
+  });
+
+  test('L7: Massive gets GeoNames capitalization for a lowercase name, and a 400 where no name can match', () => {
+    expect(['frankfurt am main', 'rio de janeiro', 'aix-en-provence', "o'fallon", 'stratford-upon-avon', 'new york']
+      .map(massiveCityName)).toEqual(['Frankfurt am Main', 'Rio de Janeiro', 'Aix-en-Provence', "O'Fallon", 'Stratford-upon-Avon', 'New York']);
+    expect(massiveCityName('Den Haag')).toBe('Den Haag');
+    expect(massiveCity('rio de janeiro')).toBe('Rio%20de%20Janeiro');
+    expect(targetingRefusal(['massive'], normalizeTarget({ country: 'jp', city: '東京' }))).toContain('massive: a city\'s English name in Latin letters');
+  });
+
+  test('L8: the exit\'s city is compared whole, with a trailing " City" allowed', () => {
+    expect(exitInTarget({ country: 'us', city: 'San' }, { city: 'San Francisco', region: null })).toBe(false);
+    expect(exitInTarget({ country: 'us', city: 'York' }, { city: 'New York', region: null })).toBe(false);
+    expect(exitInTarget({ country: 'us', city: 'New York' }, { city: 'New York City', region: null })).toBe(true);
+    expect(exitInTarget({ country: 'mx', city: 'Mexico City' }, { city: 'Mexico City', region: null })).toBe(true);
+  });
+
+  test('L9: a stored state the tables do not know is a refusal for IPRoyal, not a crash', () => {
+    const t = targetOf({ country: 'us', state: 'US-ZZ' });
+    expect(t.state).toBe('US-ZZ');
+    expect(no('iproyal', t)).toBe('a US state it knows by name');
+    let err: unknown;
+    try { residentialProviderUrl('iproyal', { key: SESS, country: 'us', target: t }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(ResidentialTargetingUnsupported);
+  });
+
+  test('M3: a profile\'s session key per target; a country alone is the key it has today (the #4034 merge rule)', () => {
+    const profile = { orgId: 'org_m3', profileId: 'bpf_m3' };
+    const plain = residentialSessionKey('', { country: 'us', profile });
+    expect(profileSessionKeyFor(profile, { country: 'us' })).toBe(plain);
+    const austin = profileSessionKeyFor(profile, { country: 'us', city: 'Austin' });
+    const dallas = profileSessionKeyFor(profile, { country: 'us', city: 'Dallas' });
+    expect(new Set([plain, austin, dallas]).size).toBe(3);
+    // The grant keys a profile's browser the same way.
+    const r = { id: 'sbx_any', orgId: 'org_m3', metadata: { browser_id: 'brw_m3', browser_profile_id: 'bpf_m3' } };
+    expect(grantSessionKey(r, { country: 'us', city: 'Austin' })).toBe(austin);
+    expect(grantSessionKey(r, { country: 'us' })).toBe(plain);
   });
 });

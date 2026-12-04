@@ -29,7 +29,7 @@ import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { Checkbox } from '@/components/ui/choice';
-import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, PROXY_STATES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
 import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
@@ -507,7 +507,8 @@ function useGibPrices(api) {
 
 // ui.Field's label is not tied to its control, so each control carries its own name.
 const NB_LABEL = {
-  name: 'Name', profileId: 'Saved profile', managedCountry: 'Exit country', proxyServer: 'Proxy server',
+  name: 'Name', profileId: 'Saved profile', managedCountry: 'Exit country', managedState: 'Exit state', managedCity: 'Exit city',
+  managedAsn: 'Exit ASN', proxyServer: 'Proxy server',
   proxyUsername: 'Proxy username', proxyPassword: 'Proxy password', proxyCountry: 'Proxy country',
   fpCountry: 'Identity country', fpTimezone: 'Timezone', fpLocale: 'Locale', fpPlatform: 'Platform',
   region: 'Region', idle: 'Idle timeout', idleCustom: 'Idle timeout in minutes',
@@ -544,7 +545,11 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
-  const set = (patch) => { setForm((f) => ({ ...f, ...patch })); if (err && !busy) { setErr(''); setBad(''); } };
+  // A state belongs to one country: another exit country clears it.
+  const set = (patch) => {
+    setForm((f) => ({ ...f, ...patch, ...('managedCountry' in patch && patch.managedCountry !== f.managedCountry ? { managedState: '' } : {}) }));
+    if (err && !busy) { setErr(''); setBad(''); }
+  };
   const refuse = (out) => {
     setErr(out.error); setBad(out.field);
     setTimeout(() => document.getElementById('nb-' + out.field)?.focus(), 0);
@@ -629,6 +634,15 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         form.network === 'direct' && h(Note, null, 'No proxy. The browser reaches sites directly from its sandbox.'),
         form.network === 'managed' && h('div', { className: 'mt-4' },
           field('Exit country', select('managedCountry', [['', 'Any country'], ...countriesByName(PROXY_COUNTRIES).map((c) => [c, countryLabel(c)])])),
+          PROXY_STATES[form.managedCountry] && field('State (optional)',
+            select('managedState', [['', 'Any state'], ...PROXY_STATES[form.managedCountry].map(([code, name]) => [code, `${name} (${code})`])]),
+            'With a city too, the timezone follows the exit; with a state alone, it is the state’s.'),
+          h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
+            field('City (optional)', text('managedCity', { maxLength: 64, placeholder: form.managedCountry ? 'New York' : 'Pick a country first', disabled: busy || !form.managedCountry })),
+            field('ASN (optional)', text('managedAsn', { maxLength: 12, placeholder: 'AS7922' }))),
+          seg('managedNetwork', 'Exit pool', [['residential', 'Residential'], ['mobile', 'Mobile']]),
+          h(Note, null, 'A state, city, ASN or the mobile pool narrows the exit. A combination the deployment’s providers do not serve is refused when you create. '
+            + 'The country is checked at start; a city or state is reported, best effort.'),
           h(Note, null, residentialNote(prices))),
         form.network === 'custom' && h('div', { className: 'mt-4' },
           field('Server', text('proxyServer', { placeholder: 'socks5://proxy.example.com:1080' }), 'scheme://host:port, with http, https or socks5.'),
