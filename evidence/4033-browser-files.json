@@ -70,12 +70,12 @@
       "source": "apps/api: bun test src/browsers/guest/cdp-filter.test.ts -t 'a file input takes only': with cdp-filter.cjs from gh/main 533c85c92 the command was answered by the filter and not forwarded (JSON Parse error on the missing forward); at f2bfea81ce40 forwarded, and 17 other paths refused with -32602"
     },
     {
-      "name": "headful template entrypoint length under bun 1.4.2 (TEMPLATE_CMD_MAX 16384)",
+      "name": "headful template entrypoint length under bun 1.4.2 (global cap 65536 since #3968)",
       "unit": "characters",
-      "after": 16101,
+      "after": 24454,
       "n": 1,
       "where": "local",
-      "source": "mise exec bun@1.4.2 -- bun -e printing HEADFUL_TEMPLATE_BUILD.entrypoint.length at aa6e50c1d13f (headless 15780): Chromium's loop, the boot steps and the restricted policy's write are sourced from the guest bundle; image.test.ts asserts both stay within the cap"
+      "source": "mise exec bun@1.4.2 -- bun -e printing HEADFUL_TEMPLATE_BUILD.entrypoint.length at b1f307a9eb35, the merge of gh/main 448caa576 (headless 23874; TEMPLATE_ENTRYPOINT_MAX_GLOBAL 65536); image.test.ts asserts both stay within the cap"
     }
   ],
   "tests": [
