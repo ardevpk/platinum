@@ -777,7 +777,9 @@ export function registerBrowserTools(
   });
 
   // ═══ Files ═══════════════════════════════════════════════════════════════
-  // What the browser's pages downloaded (read), and files put in for a page to upload (write).
+  // What the browser's pages downloaded (exec, like every tool that shows page content: a site picks
+  // the names and the bytes), and files put in for a page to upload (write; onto a file input, which
+  // drives the page, exec as well).
   // The browser keeps every download by itself; these read the API (browsers/files.ts), and only
   // browser_upload's selector touches the page (DOM.setFileInputFiles over the pool's connection).
 
@@ -788,7 +790,7 @@ export function registerBrowserTools(
   /** Largest file browser_upload takes from a tool call. */
   const UPLOAD_MAX = 8 * 1024 * 1024;
 
-  if (can('read')) server.registerTool('browser_downloads', {
+  if (can('exec')) server.registerTool('browser_downloads', {
     title: 'List downloads',
     description: 'List the files the browser\'s pages downloaded (name, size, type, time, sha256), newest first. The browser keeps every '
       + 'download by itself, whatever drives it, through pause and resume, until deleted. Read one with browser_download_read. Needs a running browser.',
@@ -807,7 +809,7 @@ export function registerBrowserTools(
     }
   });
 
-  if (can('read')) server.registerTool('browser_download_read', {
+  if (can('exec')) server.registerTool('browser_download_read', {
     title: 'Read download',
     description: 'Read a file the browser downloaded (browser_downloads lists them): as text when it is UTF-8, else base64. '
       + `Paged: at most limit bytes (default and max ${MAX_TEXT_BYTES}) from offset. Files over ${DOWNLOAD_READ_MAX} bytes are for the SDK `
@@ -851,12 +853,16 @@ export function registerBrowserTools(
       browser_id: browserId, name: fileName,
       content: z.string().max(UPLOAD_MAX).optional().describe('The file as text (UTF-8).'),
       content_base64: z.string().max(Math.ceil(UPLOAD_MAX / 3) * 4).optional().describe('The file as base64, for binary files.'),
-      selector: z.string().min(1).max(1_024).optional().describe('A file input, e.g. "input[type=file]" or "#resume".'),
+      selector: z.string().min(1).max(1_024).optional().describe('A file input, e.g. "input[type=file]" or "#resume". Needs the exec group.'),
     },
     outputSchema: { browser_id: z.string(), ...fileShape, path: z.string(), set_on: z.string().nullable() },
     annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ browser_id, name, content, content_base64, selector }) => {
     if ((content === undefined) === (content_base64 === undefined)) return fail(new PageError('Pass content or content_base64, one of them.'));
+    if (selector && !can('exec')) {
+      return fail(new PageError('selector drives the page, which needs the exec group, not granted on this server: upload without selector, '
+        + 'and set the returned path on the input with a page tool another grant allows.'));
+    }
     const bytes = content !== undefined ? new TextEncoder().encode(content) : new Uint8Array(Buffer.from(content_base64!, 'base64'));
     if (bytes.length > UPLOAD_MAX) return fail(new PageError(`The file is ${bytes.length} bytes, over the ${UPLOAD_MAX} this tool takes; upload it with the SDK (browsers.uploads.create).`));
     const notes: string[] = [];

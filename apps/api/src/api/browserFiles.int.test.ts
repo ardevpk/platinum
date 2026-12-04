@@ -15,6 +15,7 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { BROWSER_TEMPLATE } from '../browsers/image';
 import { FILES_GUEST_SCRIPT } from '../browsers/filesGuest';
+import { CDP_FILTER_FILE } from '../browsers/image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -52,6 +53,12 @@ mock.module('../compat/core/dispatch', () => ({
 const disks = new Map<string, { downloads: Map<string, Uint8Array>; uploads: Map<string, Uint8Array> }>();
 const disk = (sid: string) => { let d = disks.get(sid); if (!d) disks.set(sid, d = { downloads: new Map(), uploads: new Map() }); return d; };
 const guestSteps: { sandboxId: string; argv: string[] }[] = [];
+// Sizes a listing reports instead of the bytes held (a file the size of a cap, without the memory).
+const sizes = new Map<string, number>();
+// Sandboxes whose guest holds the restricted CDP filter (a restricted browser).
+const restricted = new Set<string>();
+// How long a write takes in the guest.
+let writeMs = 0;
 const staged = new Map<string, Uint8Array>();
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const answer = (o: object) => ({ ok: true, exit_code: (o as any).ok ? 0 : 1, stdout: JSON.stringify(o) + '\n' });
@@ -64,7 +71,8 @@ mock.module('../invmAgent', () => ({
       const [mode, dir, ...rest] = cmd.slice(3);
       const which = dir!.endsWith('/downloads') ? disk(sandboxId).downloads : disk(sandboxId).uploads;
       if (mode === 'list') {
-        return answer({ ok: true, files: [...which].map(([name, b]) => ({ name, size: b.length, created_at: '2026-12-04T10:00:00.000Z', sha256: sha(b) })) });
+        const rows = [...which].map(([name, b]) => ({ name, size: sizes.get(name) ?? b.length, created_at: '2026-12-04T10:00:00.000Z', sha256: sha(b) }));
+        return answer({ ok: true, files: rows, count: rows.length, total_bytes: rows.reduce((n, r) => n + r.size, 0) });
       }
       if (mode === 'stage') {
         const [, name, stageDir, id] = rest;
@@ -75,6 +83,8 @@ mock.module('../invmAgent', () => ({
       }
       if (mode === 'remove') return answer(which.delete(rest[0]!) ? { ok: true } : { ok: false, code: 'not_found', error: 'no such file' });
     }
+    // Whether the guest holds the restricted CDP filter (files.ts refuseSealedFullAccess).
+    if (cmd[0] === 'test' && cmd[2] === CDP_FILTER_FILE) return { ok: true, exit_code: restricted.has(sandboxId) ? 0 : 1, stdout: '' };
     // Every other exec is the CDP probe: Chromium answers.
     return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
   },
@@ -84,6 +94,7 @@ mock.module('../invmAgent', () => ({
   },
   writeFileStream: async (sid: string, path: string, body: ReadableStream<Uint8Array>, size: number) => {
     const b = new Uint8Array(await new Response(body).arrayBuffer());
+    await Bun.sleep(writeMs);
     expect(b.length).toBe(size);
     disk(sid).uploads.set(path.slice(path.lastIndexOf('/') + 1), b);
     return { ok: true, size };
@@ -155,10 +166,10 @@ dbTest('the owner lists a page\'s downloads, reads one whole, and removes it; ea
   expect(l.status).toBe(200);
   expect(l.body).toEqual({
     downloads: [{ name: 'Invoice 12.pdf', size: PDF.length, mime: 'application/pdf', created_at: '2026-12-04T10:00:00.000Z', sha256: sha(PDF) }],
-    total_bytes: PDF.length, max_file_bytes: 256 * 2 ** 20, max_total_bytes: 2 ** 30, truncated: false,
+    total_bytes: PDF.length, max_file_bytes: 256 * 2 ** 20, max_total_bytes: 2 ** 30, max_files: 1000, truncated: false,
   });
   // The steps ran against this browser's own sandbox, on the downloads directory as Chromium's user.
-  expect(guestSteps.at(-1)).toEqual({ sandboxId: b.sandbox_id, argv: ['list', '/var/lib/platinum-browser/downloads', 'kernel', '/var/lib/pt-browser-files/.sums/downloads'] });
+  expect(guestSteps.at(-1)).toEqual({ sandboxId: b.sandbox_id, argv: ['list', '/var/lib/platinum-browser/downloads', 'kernel', '/var/lib/pt-browser-files/.sums/downloads', '1000'] });
 
   const got = await req(orgA, 'GET', `/v1/browsers/${b.id}/downloads/${encodeURIComponent('Invoice 12.pdf')}`);
   expect(got.status).toBe(200);
@@ -199,16 +210,17 @@ dbTest('another organization reaches none of a browser\'s files: its keys see no
   expect(disk(b.sandbox_id).uploads.has('x.txt')).toBe(false);
 }, 20_000);
 
-dbTest('a browsers:read key lists the files but never reads their bytes', async () => {
+dbTest('a browsers:read key lists the uploads, but neither lists nor reads the downloads (a site picks their names)', async () => {
   const b = await newBrowser({ name: 'files-read-key' });
   disk(b.sandbox_id).downloads.set('export.csv', new TextEncoder().encode('a,b\n'));
   const read: As = { scopes: ['browsers:read'] };
-  expect((await json(orgA, 'GET', `/v1/browsers/${b.id}/downloads`, undefined, read)).body.downloads.map((f: any) => f.name)).toEqual(['export.csv']);
+  expect(await json(orgA, 'GET', `/v1/browsers/${b.id}/downloads`, undefined, read)).toEqual({ status: 403, body: { error: 'reading a browser\'s downloads needs browsers:write', code: 'forbidden' } });
   expect((await json(orgA, 'GET', `/v1/browsers/${b.id}/uploads`, undefined, read)).status).toBe(200);
   const bytes = await json(orgA, 'GET', `/v1/browsers/${b.id}/downloads/export.csv`, undefined, read);
   expect(bytes).toEqual({ status: 403, body: { error: 'reading a download needs browsers:write', code: 'forbidden' } });
   expect(staged.size).toBe(0);
   for (const as of [{ scopes: ['browsers:write'] }, { scopes: ['*'] }, {}]) {
+    expect((await req(orgA, 'GET', `/v1/browsers/${b.id}/downloads`, {}, as)).status).toBe(200);
     expect((await req(orgA, 'GET', `/v1/browsers/${b.id}/downloads/export.csv`, {}, as)).status).toBe(200);
   }
 });
@@ -282,15 +294,49 @@ dbTest('uploads: raw or multipart, into the uploads directory, with the in-brows
   expect(rows.filter((x: any) => x.status === 'error').length).toBe(5);
 }, 30_000);
 
-dbTest('a browser started from a sealed profile: its owner reaches its files, nobody else does', async () => {
+dbTest('a browser started from a sealed profile: its downloads are served only when its CDP is restricted, and only to its owner', async () => {
   const p = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'sealed-files', exportable: false });
   expect(p.status).toBe(201);
   const b = await newBrowser({ name: 'files-sealed', profile_id: p.body.id });
   disk(b.sandbox_id).downloads.set('account-export.zip', PDF);
+  // Full access: a CDP client could have saved the cookie database as a download (file://).
+  for (const path of [`/v1/browsers/${b.id}/downloads`, `/v1/browsers/${b.id}/downloads/account-export.zip`]) {
+    const r = await json(orgA, 'GET', path);
+    expect([r.status, r.body.code]).toEqual([403, 'profile_sealed']);
+  }
+  // Refused before the guest's files were read.
+  expect(guestSteps.filter((g) => g.sandboxId === b.sandbox_id && g.argv[1]?.endsWith('/downloads'))).toEqual([]);
+  // Uploads and removals are not reads of its state.
+  expect((await req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=cv.pdf`, { body: PDF })).status).toBe(201);
+  // Restricted: no tab can reach file://, so the downloads are served, to its owner only.
+  restricted.add(b.sandbox_id);
   expect((await json(orgA, 'GET', `/v1/browsers/${b.id}/downloads`)).body.downloads.map((f: any) => f.name)).toEqual(['account-export.zip']);
   expect((await req(orgA, 'GET', `/v1/browsers/${b.id}/downloads/account-export.zip`)).status).toBe(200);
   expect((await req(orgB, 'GET', `/v1/browsers/${b.id}/downloads/account-export.zip`, {}, { role: 'admin' })).status).toBe(403);
   expect((await req(orgB, 'GET', `/v1/browsers/${b.id}/downloads/account-export.zip`)).status).toBe(404);
   // The seal itself is unchanged: the profile's state is still never downloaded.
   expect((await json(orgA, 'GET', `/v1/browsers/profiles/${p.body.id}/state`)).body.code).toBe('profile_sealed');
+
+  // A profile sealed after the browser started from it counts the same.
+  const q = await json(orgA, 'POST', '/v1/browsers/profiles', { name: 'sealed-later' });
+  const c = await newBrowser({ name: 'files-sealed-later', profile_id: q.body.id });
+  disk(c.sandbox_id).downloads.set('x.pdf', PDF);
+  expect((await json(orgA, 'GET', `/v1/browsers/${c.id}/downloads`)).status).toBe(200);
+  expect((await json(orgA, 'PATCH', `/v1/browsers/profiles/${q.body.id}`, { exportable: false })).status).toBe(200);
+  expect((await json(orgA, 'GET', `/v1/browsers/${c.id}/downloads`)).body.code).toBe('profile_sealed');
+});
+
+dbTest('two uploads at once cannot both pass the browser\'s total', async () => {
+  const b = await newBrowser({ name: 'files-upload-race' });
+  disk(b.sandbox_id).uploads.set('filler.bin', new Uint8Array(1));
+  sizes.set('filler.bin', 2 ** 30 - 30);
+  writeMs = 300;
+  try {
+    const [r1, r2] = await Promise.all([
+      req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=one.txt`, { body: 'x'.repeat(20) }),
+      req(orgA, 'POST', `/v1/browsers/${b.id}/uploads?name=two.txt`, { body: 'y'.repeat(20) }),
+    ]);
+    expect([r1.status, r2.status].sort()).toEqual([201, 413]);
+    expect(disk(b.sandbox_id).uploads.size).toBe(2);
+  } finally { writeMs = 0; sizes.delete('filler.bin'); }
 });

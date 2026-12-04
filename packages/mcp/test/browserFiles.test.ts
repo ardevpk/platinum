@@ -79,3 +79,28 @@ describe('browser file tools', () => {
     await t.close();
   });
 });
+
+describe('browser file tools by group', () => {
+  it('the download tools are exec, like every page-content tool; browser_upload is write, and its selector needs exec too', async () => {
+    const cdp = startFakeCdp('none');
+    const m = routeMock([
+      { method: 'POST', path: '/v1/browsers/brw_1/uploads', respond: ({ query }) => ({ status: 201, json: {
+        ...file(query.name, 1, 'text/plain'), path: `/var/lib/pt-browser-files/uploads/${query.name}`,
+      } }) },
+    ]);
+    const c = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }),
+      { permissions: ['read', 'write'], browserPool: new BrowserPool({ connectTimeoutMs: 2_000 }) });
+    const names = (await c.client.listTools()).tools.map((t) => t.name);
+    expect(names).toContain('browser_upload');
+    expect(names).not.toContain('browser_downloads');
+    expect(names).not.toContain('browser_download_read');
+    const r = await callTool(c.client, 'browser_upload', { browser_id: 'brw_1', name: 'a.txt', content: 'x', selector: 'input[type=file]' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain('exec group');
+    expect(m.calls.length).toBe(0);
+    expect(cdp.st.fileInputs).toEqual([]);
+    expect((await callTool(c.client, 'browser_upload', { browser_id: 'brw_1', name: 'a.txt', content: 'x' })).isError).toBeFalsy();
+    await c.close();
+    cdp.stop();
+  });
+});

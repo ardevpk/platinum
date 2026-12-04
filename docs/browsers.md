@@ -611,7 +611,7 @@ A browser keeps the files its pages download, and takes files from you for a pag
 
 ### Downloads
 
-You do not set anything up. Every file a page downloads lands in the browser's downloads folder, whatever drives the browser: Playwright, Puppeteer, raw CDP, the MCP tools or a person in the live view. A client that points downloads somewhere else, as Playwright's `connectOverCDP` does, still gets a copy kept there under the name the site gave it. A second file of the same name is kept as `name (1).ext`.
+You do not set anything up. Every file a page downloads lands in the browser's downloads folder, whatever drives the browser: Playwright, Puppeteer, raw CDP, the MCP tools or a person in the live view. A client that points downloads somewhere else, as Playwright's `connectOverCDP` does, still gets a copy kept there under the name the site gave it. When that client disconnects, later downloads go to the folder again. A second file of the same name is kept as `name (1).ext`. A name the API would refuse is adjusted: a `.crdownload` ending becomes `.download`, and a name over 255 bytes is shortened.
 
 List them, read one, delete one:
 
@@ -632,7 +632,7 @@ curl -o invoice-12.pdf "$PT_API_URL/v1/browsers/$BROWSER_ID/downloads/invoice-12
 curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID/downloads/invoice-12.pdf" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The list is newest first, at most 1000 files. A file still downloading is not listed. A download is kept up to 256 MiB, and a browser keeps 1 GiB of downloads in all. A download past either limit is cancelled and not kept. Delete files you have read to make room.
+The list is newest first, at most 1000 files. A file still downloading is not listed. A download is kept up to 256 MiB, and a browser keeps 1 GiB and 1000 files of downloads in all, counting the downloads still running. A download that would pass a limit is cancelled and not kept. Delete files you have read to make room.
 
 ### Uploads
 
@@ -666,11 +666,11 @@ A file name is one name of at most 255 bytes: no `/`, no leading `.`, no control
 ### Who can reach a browser's files
 
 - Only your organization's keys. Another organization's keys see no browser, and a Platinum operator's admin key gets `403 forbidden`.
-- Listing needs `browsers:read`. Reading a file's bytes, uploading and deleting need `browsers:write`, like a CDP URL: a downloaded file is page content.
+- Downloads need `browsers:write`, for the list as for the bytes, like a CDP URL: a downloaded file is page content, and a site picks its name. Uploading and deleting need `browsers:write` too. Listing your uploads needs `browsers:read`.
 - Every read of a file's bytes, upload and delete is in the audit log, with the file's name.
 - A live link never reaches files. It carries no API key, and its CDP scope has no file command.
 - A [restricted](#restricted-cdp) browser's CDP clients cannot read either folder. `DOM.setFileInputFiles` works for files you uploaded, and for no other path.
-- A browser started from a [sealed profile](#sealed-profiles) works the same way. The seal keeps the profile's cookies and storage from being downloaded. A page's download is not that state, and the browser's cookie database is never a file in either folder.
+- A browser started from a [sealed profile](#sealed-profiles) serves its downloads only when it was created with `cdp_access: "restricted"`. With full CDP, a client can open the browser's own cookie database as a `file://` page, which saves it as a download, so the API answers `403 profile_sealed` for its downloads. A restricted browser keeps every page off `file://`. Uploads work either way.
 
 The browser must be running: a paused browser answers `409 browser_not_running`. Resume it, and its files are still there.
 
@@ -1192,11 +1192,11 @@ Errors use the standard `{ error, code }` shape.
 | `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
 | `bad_name` | 400 | Not a file name: one name of at most 255 bytes, without `/`, a leading `.` or a control character. |
-| `forbidden` | 403 | Downloading a profile's state, or reading a browser's file, needs `browsers:write`; another organization's key cannot reach a browser's files. |
+| `forbidden` | 403 | Downloading a profile's state, or listing or reading a browser's downloads, needs `browsers:write`; another organization's key cannot reach a browser's files. |
 | `file_not_found` | 404 | No such file in the browser's downloads or uploads. |
 | `uploads_full` | 413 | The upload would take the browser past 1 GiB of uploads. Delete some first. |
 | `browser_files_failed` | 502 | The browser's files could not be read or written. Retry. |
-| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state, nor the downloads of a full-access browser started from it. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
 | `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
@@ -1239,7 +1239,7 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Idle timeout | 0 (never) to 43200 minutes |
 | Signing keys per organization | 20, retired keys included |
 | Saved profile size | 4 MiB of state JSON |
-| Downloads kept | 256 MiB a file, 1 GiB per browser |
+| Downloads kept | 256 MiB a file, 1 GiB and 1000 files per browser |
 | Uploads | 100 MiB a file, 1 GiB per browser |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |

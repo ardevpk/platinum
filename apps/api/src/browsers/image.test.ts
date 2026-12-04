@@ -17,17 +17,23 @@ import {
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
-// Each supervisor sources its boot steps and capture hold (and the headful one its display) from
-// the guest bundle (image.ts HEADFUL_FILES, HEADLESS_FILES, boot.sh); this is the script each runs,
-// those files put back where they are sourced.
+// Each supervisor sources its boot steps, capture hold and Chromium's loop (and the headful one its
+// display) from the guest bundle (image.ts HEADFUL_FILES, HEADLESS_FILES, boot.sh, run.sh); this is
+// the script each runs, those files put back where they are sourced, and it parses.
 const HEADFUL_EXPANDED = (() => {
   for (const f of ['boot', 'display', 'hold']) expect(HEADFUL_SUPERVISOR).toContain(`. $R/${f}.sh\n`);
-  return expandedSupervisor(HEADFUL_SUPERVISOR);
+  expect(HEADFUL_SUPERVISOR).toEndWith('. $R/run.sh');
+  const x = expandedSupervisor(HEADFUL_SUPERVISOR);
+  expect(Bun.spawnSync(['sh', '-n', '-c', x]).exitCode).toBe(0);
+  return x;
 })();
 const BROWSER_EXPANDED = (() => {
   for (const f of ['boot', 'hold']) expect(BROWSER_SUPERVISOR).toContain(`. $R/${f}.sh\n`);
+  expect(BROWSER_SUPERVISOR).toEndWith('. $R/run.sh');
   expect(BROWSER_SUPERVISOR).not.toContain('. $R/display.sh');
-  return expandedSupervisor(BROWSER_SUPERVISOR);
+  const x = expandedSupervisor(BROWSER_SUPERVISOR);
+  expect(Bun.spawnSync(['sh', '-n', '-c', x]).exitCode).toBe(0);
+  return x;
 })();
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
@@ -55,17 +61,17 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
 
 test('the guest starts Chromium as the unprivileged user and nothing of the image entrypoint', () => {
   expect(BROWSER_TEMPLATE_BUILD.image).toContain('@sha256:');
-  expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/chromium.flags) ');
+  expect(BROWSER_EXPANDED).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/chromium.flags) ');
   expect(guestFiles(BROWSER_SUPERVISOR)['chromium.flags']).toStartWith('--headless=new --remote-debugging-port=9222 ');
-  expect(BROWSER_SUPERVISOR).not.toContain('--remote-allow-origins');
-  expect(BROWSER_SUPERVISOR).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
+  expect(BROWSER_EXPANDED).not.toContain('--remote-allow-origins');
+  expect(BROWSER_EXPANDED).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
 });
 
 /** The watch script as the supervisor writes it into the guest. */
 const watchSh = () => guestFiles(BROWSER_SUPERVISOR)['watch.sh'];
 
 test('the supervisor runs the watch with bash beside each Chromium, and the log cap too', () => {
-  expect(BROWSER_SUPERVISOR).toContain('bash $R/watch.sh $c &');
+  expect(BROWSER_EXPANDED).toContain('bash $R/watch.sh $c &');
   expect(BROWSER_SUPERVISOR).toContain('bash $R/watch.sh logs &');
   expect(BROWSER_SUPERVISOR).toContain('mkfifo $R/tick');
   // The run directory stays root's: root executes the watch from it.

@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- `browser_downloads` and `browser_download_read` (read) list and read the files a browser's pages downloaded (text, or
-  base64 for a binary file, paged); `browser_upload` (write) puts a file into a browser and, with `selector`, on a file
-  input of the current tab.
+- `browser_downloads` and `browser_download_read` (exec) list and read the files a browser's pages downloaded (text, or
+  base64 for a binary file, paged); `browser_upload` (write) puts a file into a browser and, with `selector` (exec too), on
+  a file input of the current tab.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
   hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
 - `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with

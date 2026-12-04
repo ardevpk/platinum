@@ -2,7 +2,8 @@
 // as root inside the browser's sandbox (execInvm), over the directory of the browser's downloads
 // or of its uploads. It depends on the image's `node` only.
 //
-//   list <dir> <owner> <sums-dir>                    prints {"ok":true,"files":[{name,size,created_at,sha256}]}
+//   list <dir> <owner> <sums-dir> <max>              prints {"ok":true,"files":[{name,size,created_at,sha256}],"count":n,"total_bytes":n}:
+//                                                      the newest <max> files, hashed; count and bytes of all of them
 //   stage <dir> <owner> <name> <stage-dir> <stage-id> prints {"ok":true,"path":...,"size":n}: a hard link
 //                                                      to the file in a directory only root reads, which
 //                                                      the control plane then streams and removes
@@ -72,14 +73,23 @@ function rootDir(d) {
 }
 
 if (mode === 'list') {
-  const [owner, sums] = rest;
-  const uid = uidOf(owner);
+  const [owner, sums, maxRaw] = rest;
+  const uid = uidOf(owner), max = Number(maxRaw) || 1000;
   rootDir(sums);
-  if (!enter()) out({ ok: true, files: [] });
-  const files = [], seen = new Set();
+  if (!enter()) out({ ok: true, files: [], count: 0, total_bytes: 0 });
+  // Every file's size and time first; only the newest max are hashed and returned.
+  const all = [];
   for (const name of fs.readdirSync('.')) {
     if (!okName(name)) continue;
     const f = openFile(name, uid);
+    if (!f) continue;
+    fs.closeSync(f.fd);
+    all.push({ name, st: f.st, at: madeAt(f.st) });
+  }
+  all.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.name < b.name ? -1 : 1));
+  const files = [], seen = new Set();
+  for (const e of all.slice(0, max)) {
+    const f = openFile(e.name, uid);
     if (!f) continue;
     try {
       // The hash of an unchanged file is kept by device, inode, size and change time.
@@ -91,12 +101,11 @@ if (mode === 'list') {
         sum = sha256(f.fd);
         try { fs.writeFileSync(path.join(sums, key), sum, { mode: 0o600 }); } catch {}
       }
-      files.push({ name, size: Number(f.st.size), created_at: madeAt(f.st), sha256: sum });
+      files.push({ name: e.name, size: Number(f.st.size), created_at: madeAt(f.st), sha256: sum });
     } finally { fs.closeSync(f.fd); }
   }
   for (const k of fs.readdirSync(sums)) if (!seen.has(k)) try { fs.unlinkSync(path.join(sums, k)); } catch {}
-  files.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : a.name < b.name ? -1 : 1));
-  out({ ok: true, files });
+  out({ ok: true, files, count: all.length, total_bytes: all.reduce((n, e) => n + Number(e.st.size), 0) });
 } else if (mode === 'stage') {
   const [owner, name, stageDir, id] = rest;
   if (!okName(name) || !/^[A-Za-z0-9]{1,64}$/.test(id || '')) fail('bad_request', 'not a file name');
@@ -136,9 +145,9 @@ if (mode === 'list') {
 } else fail('bad_request', 'unknown mode');
 `;
 
-/** argv for execInvm: the directory's files, hashed, newest first. */
-export const listFilesCmd = (dir: string, owner: string, sumsDir: string): string[] =>
-  ['node', '-e', FILES_GUEST_SCRIPT, 'list', dir, owner, sumsDir];
+/** argv for execInvm: the directory's newest `max` files, hashed, newest first, with the count and bytes of all. */
+export const listFilesCmd = (dir: string, owner: string, sumsDir: string, max: number): string[] =>
+  ['node', '-e', FILES_GUEST_SCRIPT, 'list', dir, owner, sumsDir, String(max)];
 
 /** argv for execInvm: a link to one file in `stageDir`, named `id`, for the control plane to stream. */
 export const stageFileCmd = (dir: string, owner: string, name: string, stageDir: string, id: string): string[] =>

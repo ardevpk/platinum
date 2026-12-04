@@ -43,10 +43,12 @@
 //    connectOverCDP sends a directory of its own machine and asks for GUID names), and every
 //    session with events on hears of every download, so a finished one that is not in
 //    DL under a name of its own is copied (or, from DL, renamed) there under
-//    the name the site suggested. Kept: at most DL_FILE_MAX bytes a file and DL_TOTAL_MAX in
-//    all. A download past either is cancelled (the default context's) and is
-//    not kept when it finishes. A name already taken gets " (1)", " (2)", ... before its extension.
-//    This runs with fingerprint: false too (the session then attaches to nothing).
+//    the name the site suggested, made one the API lists (dlName). Kept: at most DL_FILE_MAX bytes a
+//    file, DL_TOTAL_MAX and DL_FILES_MAX in all, every running download counted: one that would
+//    pass a cap is cancelled (in whichever context) and not kept when it finishes. A name already
+//    taken gets " (1)", " (2)", ... before its extension. Chromium resets the default context's
+//    behavior when a client that set one disconnects, so the session sets it again after every
+//    client's close. This runs with fingerprint: false too (the session then attaches to nothing).
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -103,34 +105,60 @@ let fp = loadFp();
 
 /** Empty: no downloads session (a test's stand-in Chromium that speaks no CDP). */
 const DL = process.env.PT_CDP_DOWNLOAD_DIR ?? '/var/lib/platinum-browser/downloads';
-const DL_FILE_MAX = 256 * 2 ** 20, DL_TOTAL_MAX = 2 ** 30;
-/** Bytes of the files in DL now. */
-const dlUsed = () => {
-  let n = 0;
-  try { for (const f of fs.readdirSync(DL)) try { n += fs.lstatSync(path.join(DL, f)).size; } catch { /* gone */ } } catch { /* none yet */ }
-  return n;
-};
-/** guid -> { the suggested name as one file name (no control characters, no leading dot), bytes in DL when it began, cut }. */
+/** Bytes a file, bytes in all, files in all (browsers/files.ts DOWNLOAD_FILE_MAX, ...; a test sets smaller ones). */
+const [DL_FILE_MAX, DL_TOTAL_MAX, DL_FILES_MAX] = (process.env.PT_CDP_DOWNLOAD_CAPS || '268435456,1073741824,1000').split(',').map(Number);
+/** Chromium's own folder, where a download goes once a client's behavior was reset (outside the guest the
+ *  managed policy points it at DL too). A download that lands there is moved, never copied. */
+const DL_HOME = path.join(process.env.HOME || '/', 'Downloads');
+/** A name the API lists and deletes (browsers/files.ts fileName). */
+const dlOk = (n) => /^[^/.\x00-\x1f\x7f][^/\x00-\x1f\x7f]*$/.test(n) && Buffer.byteLength(n) <= 255 && !n.endsWith('.crdownload');
+/** The site's name as one dlOk takes, with room for " (999)": its last part, no control character or
+ *  leading dot, a partial's ending renamed, the stem cut to fit. */
+function dlName(s) {
+  const n = path.basename(String(s || '')).replace(/[\x00-\x1f\x7f]/g, '').replace(/^\.+/, '').replace(/\.crdownload$/, '.download');
+  const e = path.extname(n).slice(0, 20);
+  let b = Array.from(n.slice(0, n.length - path.extname(n).length));
+  while (Buffer.byteLength(b.join('') + e) > 248) b.pop();
+  return b.length ? b.join('') + e : 'download' + e;
+}
+/** guid -> { name, got: bytes received, cut }: every download Chromium has not finished. */
 const dls = new Map();
+/** Bytes and count of the files the API lists; a running download's (its GUID name, or `skip`) is counted as running. */
+function dlKept(skip) {
+  let bytes = 0, n = 0;
+  try { for (const f of fs.readdirSync(DL)) if (f !== skip && !dls.has(f) && dlOk(f)) try { const st = fs.lstatSync(path.join(DL, f)); if (st.isFile()) { bytes += st.size; n++; } } catch { /* gone */ } } catch { /* none yet */ }
+  return { bytes, n };
+}
 function onDownload(send, method, p) {
-  if (method === 'Browser.downloadWillBegin') {
-    return void dls.set(p.guid, { name: path.basename(String(p.suggestedFilename)).replace(/[\x00-\x1f\x7f]/g, '').replace(/^\.+/, '') || 'download', used: dlUsed() });
-  }
-  const d = dls.get(p.guid), f = p.filePath, here = !!f && path.dirname(f) === DL;
+  if (method === 'Browser.downloadWillBegin') return void dls.set(p.guid, { name: dlName(p.suggestedFilename), got: 0 });
+  const d = dls.get(p.guid), f = p.filePath, here = !!f && path.dirname(f) === DL, mine = here || (!!f && path.dirname(f) === DL_HOME);
   if (!d) return;
-  const over = p.receivedBytes > DL_FILE_MAX || d.used + p.receivedBytes > DL_TOTAL_MAX;
-  if (p.state === 'inProgress') return void (over && !d.cut && (d.cut = send('Browser.cancelDownload', { guid: p.guid })));
+  d.got = p.receivedBytes || 0;
+  // Every download still running counts (one already cancelled no more), so parallel ones cannot pass the total
+  // together; one that finished before its cancel landed is judged again, as it is.
+  const k = dlKept(here ? path.basename(f) : '');
+  let active = 0, n = 0;
+  for (const x of dls.values()) if (!x.cut || x === d) { active += x.got; n++; }
+  const over = d.got > DL_FILE_MAX || k.bytes + active > DL_TOTAL_MAX || k.n + n > DL_FILES_MAX;
+  if (p.state === 'inProgress') {
+    // In every context: a download of a context a client made is cancelled only with its id.
+    if (over && !d.cut) {
+      d.cut = 1;
+      send('Target.getBrowserContexts').then((r) => { for (const c of [0, ...((r && r.browserContextIds) || [])]) send('Browser.cancelDownload', c ? { guid: p.guid, browserContextId: c } : { guid: p.guid }); });
+    }
+    return;
+  }
   dls.delete(p.guid);
-  if (p.state !== 'completed' || !f || (here && !over && path.basename(f) !== p.guid)) return;
+  if (p.state !== 'completed' || !f || (here && !over && dlOk(path.basename(f)) && path.basename(f) !== p.guid)) return;
   // Over a cap: not kept. Else under a temporary name first (a dot name is never listed), then the first free name.
   const tmp = path.join(DL, '.pt-' + p.guid), ext = path.extname(d.name), base = d.name.slice(0, d.name.length - ext.length);
   try {
-    if (over) throw Error(`${p.receivedBytes} bytes is over the cap`);
-    if (here) fs.renameSync(f, tmp); else fs.copyFileSync(f, tmp, fs.constants.COPYFILE_EXCL);
+    if (over) throw Error(`over the cap (${d.got} bytes; ${k.n} files, ${k.bytes} bytes kept)`);
+    if (mine) fs.renameSync(f, tmp); else fs.copyFileSync(f, tmp, fs.constants.COPYFILE_EXCL);
     for (let i = 0; ; i++) {
       try { fs.linkSync(tmp, path.join(DL, i ? `${base} (${i})${ext}` : d.name)); break; } catch (e) { if (e.code !== 'EEXIST' || i > 999) throw e; }
     }
-  } catch (e) { log(`download "${d.name}" not kept:`, e.message); if (here) fs.rm(f, () => {}); }
+  } catch (e) { log(`download "${d.name}" not kept:`, e.message); if (mine) fs.rm(f, () => {}); }
   fs.rm(tmp, () => {});
 }
 
@@ -179,13 +207,14 @@ function matchVersion(f, product) {
 
 // `ok` says whether the session is attached now; an upgrade polls it, so a session opened again
 // (a new `ready`) while the upgrade waits still lets it through.
-const injector = { ws: null, ready: null, ok: false };
+const injector = { ws: null, ready: null, ok: false, dl: null };
 let markReady = () => {};
 const resetReady = () => { injector.ok = false; injector.ready = new Promise((r) => { markReady = () => { injector.ok = true; r(); }; }); };
 resetReady();
 
 function startInjector() {
   fp = loadFp();
+  dls.clear();
   if (!fp && !DL) { markReady(); return; }
   let id = 0;
   const pending = new Map();
@@ -215,7 +244,10 @@ function startInjector() {
       // Before the fingerprint's attach, so no client is let through before either is in place.
       if (DL) {
         try { fs.mkdirSync(DL, { recursive: true }); } catch (e) { log('downloads:', e.message); }
-        if (!await send(ws, 'Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DL, eventsEnabled: true })) log('downloads: Chromium refused the download directory');
+        // Chromium puts the default context back to its own behavior when ANY client that set one
+        // disconnects (every Playwright connectOverCDP, a restricted client's pinned call): set again then.
+        injector.dl = () => send(ws, 'Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DL, eventsEnabled: true });
+        if (!await injector.dl()) log('downloads: Chromium refused the download directory');
       }
       if (f && !await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })) { ws.close(); return; }
       log(`injector attached (${v.product})`);
@@ -293,7 +325,12 @@ srv.on('upgrade', async (q, c, head) => {
     if (keep.has(h) && !(f && h === 'sec-websocket-extensions')) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
   }
   const u = net.connect(CHROMIUM_PORT, '127.0.0.1');
-  const end = () => { u.destroy(); c.destroy(); };
+  let gone = 0;
+  const end = () => {
+    u.destroy(); c.destroy();
+    // Once Chromium has dropped the client's session (and with it any download behavior it set).
+    if (!gone++) for (const ms of [200, 1500]) setTimeout(() => injector.dl && injector.dl(), ms);
+  };
   u.on('error', end); u.on('close', end); c.on('close', end);
   u.on('connect', () => {
     u.setNoDelay(true); c.setNoDelay(true);

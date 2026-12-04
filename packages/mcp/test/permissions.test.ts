@@ -14,11 +14,12 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'template_list',
   'secret_list', 'secret_get', 'sandbox_secrets_list',
   'volume_list', 'volume_ls', 'volume_read', 'volume_history',
-  'browser_list', 'browser_get', 'browser_downloads', 'browser_download_read'];
+  'browser_list', 'browser_get'];
 const EXEC = ['run_command', 'run_code',
   'browser_pause', 'browser_resume', 'browser_navigate', 'browser_read_page', 'browser_screenshot',
   'browser_click', 'browser_type', 'browser_press_key', 'browser_evaluate', 'browser_wait_for',
-  'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close', 'browser_captcha_detect'];
+  'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close', 'browser_captcha_detect',
+  'browser_downloads', 'browser_download_read'];
 const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
   'volume_write', 'volume_remove', 'volume_move', 'sandbox_volume_commit', 'sandbox_volume_pull', 'browser_upload'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',

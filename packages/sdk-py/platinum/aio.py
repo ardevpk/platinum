@@ -598,14 +598,16 @@ class _AsyncBrowserHandoff:
 class _AsyncBrowserDownloads:
     """What the browser's pages downloaded. The browser sets this up itself: every file a page
     downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
-    directory and stays there through pause and resume until deleted. At most 256 MiB a file
-    and 1 GiB in all are kept."""
+    directory and stays there through pause and resume until deleted. At most 256 MiB a file,
+    and 1 GiB and 1000 files in all, are kept."""
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
     async def list(self, browser_id: str) -> dict[str, Any]:
         """``{downloads: [{name, size, mime, created_at, sha256}], total_bytes, max_file_bytes,
-        max_total_bytes, truncated}``, newest first. Needs a running browser."""
+        max_total_bytes, max_files, truncated}``, newest first. Needs a running browser and
+        ``browsers:write`` (a site picks the names). A browser started from a sealed profile with
+        full CDP refuses it (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", await self._c.request(
             "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads"))
 

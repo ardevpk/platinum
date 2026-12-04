@@ -13,18 +13,18 @@
 // (Puppeteer's uploadFile, a CDP session's DOM.setFileInputFiles). A restricted browser's clients
 // may name these files, and only these, in DOM.setFileInputFiles (cdp-filter.cjs uploadPath).
 //
-// Who may: the browser's own organization only, with any key that can read the browser for the
-// listings and with browsers:write for a file's bytes, an upload or a removal (the bytes of a
-// page's download are page content, which no browsers:read key reaches otherwise: a CDP URL
-// needs write). Never another organization's key, an admin's included, and never a live link
-// (a live link is a CDP connection scoped to view or control, with no file method). A browser
-// started from a sealed profile is no different: the seal keeps the profile's state from being
-// downloaded, and a page's download is not that state (the cookie database is never a file of
-// either directory; filesGuest.ts).
+// Who may: the browser's own organization only, with browsers:write for anything of a download
+// (its bytes, and its listing: a site picks the names) and for an upload or a removal; listing the
+// uploads, the owner's own files, takes browsers:read. Never another organization's key, an admin's
+// included, and never a live link (a live link is a CDP connection scoped to view or control, with no
+// file method). A browser started from a sealed profile: its downloads are served only when its CDP
+// is restricted. With full access a CDP client can send a tab to file:// and save the profile's
+// cookie database as a download; a restricted browser's policy and filter keep every tab off file://.
 //
-// Caps. A download is kept up to DOWNLOAD_FILE_MAX bytes, and DOWNLOAD_TOTAL_MAX in all (the
-// proxy cancels one that passes either and keeps nothing of it); an upload is at most
-// UPLOAD_FILE_MAX (and what the host transport carries in one write), UPLOAD_TOTAL_MAX in all.
+// Caps. A download is kept up to DOWNLOAD_FILE_MAX bytes, and DOWNLOAD_TOTAL_MAX bytes and
+// DOWNLOAD_FILES_MAX files in all, every running download counted (the proxy cancels one that would
+// pass a cap, in whichever context, and keeps nothing of it); an upload is at most UPLOAD_FILE_MAX
+// (and what the host transport carries in one write), UPLOAD_TOTAL_MAX in all.
 
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
@@ -33,6 +33,7 @@ import { deletePath, execInvm, maxWriteFilePayloadBytes, readFileStream, writeFi
 // and a named import of one they leave out would fail every module that loads this one.
 import * as service from './service';
 import { listFilesCmd, removeFileCmd, stageFileCmd } from './filesGuest';
+import { CDP_FILTER_FILE } from './image';
 
 /** Where a page's downloads land (guest/cdp-proxy.cjs DL, guest/cdp-filter.cjs DOWNLOAD_DIR). */
 export const DOWNLOAD_DIR = '/var/lib/platinum-browser/downloads';
@@ -51,6 +52,8 @@ const BROWSER_USER = 'kernel';
  *  read back whole, and the guest agent returns at most 256 MiB in one read. */
 export const DOWNLOAD_FILE_MAX = 256 * 2 ** 20;
 export const DOWNLOAD_TOTAL_MAX = 2 ** 30;
+/** Files kept in all (guest/cdp-proxy.cjs DL_FILES_MAX): a listing shows them all. */
+export const DOWNLOAD_FILES_MAX = 1000;
 /** One upload, and all of a browser's uploads together. */
 export const UPLOAD_FILE_MAX = 100 * 2 ** 20;
 export const UPLOAD_TOTAL_MAX = 2 ** 30;
@@ -109,16 +112,35 @@ export async function ownSandbox(auth: AuthCtx, id: string): Promise<string> {
   return sandboxId;
 }
 
-const listing = (files: GuestFile[]) => {
-  const total = files.reduce((n, f) => n + f.size, 0);
-  return { files: files.slice(0, FILES_LIST_MAX).map((f) => ({ ...f, mime: mimeOf(f.name) })), total_bytes: total, truncated: files.length > FILES_LIST_MAX };
-};
+/** The guest step's newest FILES_LIST_MAX files (it hashes no more than those), with the bytes and count of all. */
+const listing = (a: { files: GuestFile[]; count: number; total_bytes: number }) => ({
+  files: a.files.slice(0, FILES_LIST_MAX).map((f) => ({ ...f, mime: mimeOf(f.name) })),
+  total_bytes: a.total_bytes, truncated: a.count > FILES_LIST_MAX,
+});
+
+/**
+ * A browser started from a sealed profile whose CDP is full access: a client of it can send a tab to
+ * file:// and so save the profile's cookie database as a download, so its downloads are not served
+ * (403 profile_sealed). A restricted browser's managed policy and filter keep every tab off file://
+ * (its filter file, written at create and never removed, says it is one). The seal is the profile's
+ * now; a seal #4002 marks on the browser itself joins it there.
+ */
+async function refuseSealedFullAccess(sid: string): Promise<void> {
+  if (!await service.browserProfileSealed(sid)) return;
+  let restricted = false;
+  try { restricted = (await execInvm(sid, ['test', '-f', CDP_FILTER_FILE], STEP_TIMEOUT_MS))?.exit_code === 0; } catch { /* unknown: refused */ }
+  if (!restricted) {
+    throw new service.BrowserError(403, 'profile_sealed', 'this browser was started from a sealed profile and its CDP is full access: a CDP client '
+      + 'can save the profile\'s cookie database as a download, so its downloads are not served. Create it with cdp_access "restricted".');
+  }
+}
 
 /** GET /v1/browsers/:id/downloads */
 export async function listDownloads(auth: AuthCtx, id: string) {
   const sid = await ownSandbox(auth, id);
-  const { files, total_bytes, truncated } = listing((await step(sid, listFilesCmd(DOWNLOAD_DIR, BROWSER_USER, `${SUMS_DIR}/downloads`), LIST_TIMEOUT_MS)).files);
-  return { downloads: files, total_bytes, max_file_bytes: DOWNLOAD_FILE_MAX, max_total_bytes: DOWNLOAD_TOTAL_MAX, truncated };
+  await refuseSealedFullAccess(sid);
+  const { files, total_bytes, truncated } = listing(await step(sid, listFilesCmd(DOWNLOAD_DIR, BROWSER_USER, `${SUMS_DIR}/downloads`, FILES_LIST_MAX), LIST_TIMEOUT_MS));
+  return { downloads: files, total_bytes, max_file_bytes: DOWNLOAD_FILE_MAX, max_total_bytes: DOWNLOAD_TOTAL_MAX, max_files: DOWNLOAD_FILES_MAX, truncated };
 }
 
 /** GET /v1/browsers/:id/uploads */
@@ -127,7 +149,7 @@ export async function listUploads(auth: AuthCtx, id: string) {
   return uploadsOf(sid);
 }
 async function uploadsOf(sid: string) {
-  const { files, total_bytes, truncated } = listing((await step(sid, listFilesCmd(UPLOAD_DIR, 'root', `${SUMS_DIR}/uploads`), LIST_TIMEOUT_MS)).files);
+  const { files, total_bytes, truncated } = listing(await step(sid, listFilesCmd(UPLOAD_DIR, 'root', `${SUMS_DIR}/uploads`, FILES_LIST_MAX), LIST_TIMEOUT_MS));
   return { uploads: files.map((f) => ({ ...f, path: `${UPLOAD_DIR}/${f.name}` })), total_bytes, max_file_bytes: uploadFileMax(), max_total_bytes: UPLOAD_TOTAL_MAX, truncated };
 }
 
@@ -137,6 +159,7 @@ export async function openDownload(auth: AuthCtx, id: string, rawName: string, s
   const name = fileName(rawName);
   if (!name) throw badName();
   const sid = await ownSandbox(auth, id);
+  await refuseSealedFullAccess(sid);
   const staged = await step(sid, stageFileCmd(DOWNLOAD_DIR, BROWSER_USER, name, STAGE_DIR, ulid()));
   const done = () => { void deletePath(sid, staged.path).catch(() => {}); };
   try {
@@ -170,15 +193,28 @@ export async function putUpload(
   if (!name) throw badName();
   if (size > uploadFileMax()) throw uploadTooLarge(size);
   const sid = await ownSandbox(auth, id);
-  const { uploads } = await uploadsOf(sid);
-  const others = uploads.reduce((n, f) => n + (f.name === name ? 0 : f.size), 0);
-  if (others + size > UPLOAD_TOTAL_MAX) {
-    throw new service.BrowserError(413, 'uploads_full', `this browser holds ${others} bytes of uploads; ${size} more is over its ${UPLOAD_TOTAL_MAX} bytes. `
-      + 'Delete some first (DELETE /v1/browsers/:id/uploads/:name).');
-  }
-  const path = `${UPLOAD_DIR}/${name}`;
-  await writeFileStream(sid, path, await body(), size, 0o644, 120_000, signal);
-  return { name, path, size, sha256, mime: mimeOf(name), created_at: new Date().toISOString() };
+  // One at a time per browser in this process, so two uploads cannot both pass the total and write.
+  return oneAtATime(sid, async () => {
+    const { uploads } = await uploadsOf(sid);
+    const others = uploads.reduce((n, f) => n + (f.name === name ? 0 : f.size), 0);
+    if (others + size > UPLOAD_TOTAL_MAX) {
+      throw new service.BrowserError(413, 'uploads_full', `this browser holds ${others} bytes of uploads; ${size} more is over its ${UPLOAD_TOTAL_MAX} bytes. `
+        + 'Delete some first (DELETE /v1/browsers/:id/uploads/:name).');
+    }
+    const path = `${UPLOAD_DIR}/${name}`;
+    await writeFileStream(sid, path, await body(), size, 0o644, 120_000, signal);
+    return { name, path, size, sha256, mime: mimeOf(name), created_at: new Date().toISOString() };
+  });
+}
+
+const queues = new Map<string, Promise<unknown>>();
+/** `fn` after every earlier call of the same key has settled. */
+async function oneAtATime<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const before = queues.get(key) ?? Promise.resolve();
+  const mine = before.catch(() => {}).then(fn);
+  const tail = mine.catch(() => {});
+  queues.set(key, tail);
+  try { return await mine; } finally { if (queues.get(key) === tail) queues.delete(key); }
 }
 export const uploadTooLarge = (size: number | null) => new service.BrowserError(413, 'payload_too_large',
   `${size === null ? 'the upload' : `${size} bytes`} is over the ${uploadFileMax()} bytes one upload may be`);
@@ -223,17 +259,19 @@ export async function multipartFile(path: string, size: number, boundary: string
   if (headersEnd < 0) return { error: 'the part\'s headers do not end within 64 KiB' };
   const headers = head.subarray(open.length, headersEnd).toString('utf8');
   const start = headersEnd + 4;
-  // Every delimiter after the headers: there must be exactly one, the closing one.
+  // Every delimiter after the headers (CRLF--boundary, then CRLF or "--": RFC 2046): there must be
+  // exactly one, the closing one.
   const delim = Buffer.concat([CRLF, Buffer.from(`--${boundary}`)]);
   const found: number[] = [];
   for (let pos = start; pos < size && found.length < 2;) {
-    const len = Math.min(SCAN_CHUNK + delim.length - 1, size - pos);
+    const len = Math.min(SCAN_CHUNK + delim.length + 1, size - pos);
     const chunk = Buffer.from(await file.slice(pos, pos + len).arrayBuffer());
     for (let i = chunk.indexOf(delim); i >= 0 && found.length < 2; i = chunk.indexOf(delim, i + 1)) {
-      if (!found.includes(pos + i)) found.push(pos + i);
+      const next = chunk.subarray(i + delim.length, i + delim.length + 2).toString('latin1');
+      if ((next === '\r\n' || next === '--' || i + delim.length >= size - pos) && !found.includes(pos + i)) found.push(pos + i);
     }
     if (pos + len >= size) break;
-    pos += len - (delim.length - 1);
+    pos += len - (delim.length + 1);
   }
   if (found.length !== 1) return { error: found.length ? 'send one file per upload: the body has more than one part' : 'the body has no closing delimiter' };
   const end = found[0]!;

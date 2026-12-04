@@ -1266,8 +1266,10 @@ export interface BrowserDownloads {
   total_bytes: number;
   /** A download over it is cancelled and not kept. */
   max_file_bytes: number;
-  /** A download that would take the total over it is not kept. */
+  /** A download that would take the total over it, running ones counted, is cancelled and not kept. */
   max_total_bytes: number;
+  /** Files kept in all; one more is cancelled and not kept. */
+  max_files: number;
   /** More than 1000 files: the newest 1000 are listed. */
   truncated: boolean;
 }
@@ -1858,10 +1860,11 @@ export class Platinum {
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
     /** What the browser's pages downloaded. The browser sets this up itself: every file a page
      *  downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
-     *  directory and stays there through pause and resume until deleted. At most 256 MiB a file
-     *  and 1 GiB in all are kept. Each call needs a running browser. */
+     *  directory and stays there through pause and resume until deleted. At most 256 MiB a file,
+     *  and 1 GiB and 1000 files in all, are kept. Each call needs a running browser. */
     downloads: {
-      /** GET /v1/browsers/:id/downloads — names, sizes, types, times and sha256, newest first. */
+      /** GET /v1/browsers/:id/downloads — names, sizes, types, times and sha256, newest first. Needs browsers:write
+       *  (a site picks the names). A browser started from a sealed profile with full CDP refuses it (403 profile_sealed). */
       list: async (id: string): Promise<BrowserDownloads> =>
         this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/downloads`),
       /** GET /v1/browsers/:id/downloads/:name — the file's bytes, whole. Needs browsers:write. */

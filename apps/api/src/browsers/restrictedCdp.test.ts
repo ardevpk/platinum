@@ -24,7 +24,7 @@ test('the proxy in the template reads the filter where the create writes it, and
 });
 
 test('a restricted browser\'s Chromium starts on about:blank, never its New Tab page', () => {
-  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+  for (const sup of [expandedSupervisor(BROWSER_SUPERVISOR), expandedSupervisor(HEADFUL_SUPERVISOR)]) {
     const start = sup.split('\n').filter((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile'));
     expect(start).toHaveLength(1);
     expect(start[0]).toContain(`\${${CDP_ACCESS_ENV}:+about:blank}`);

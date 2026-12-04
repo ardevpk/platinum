@@ -28,7 +28,7 @@ describe('permission-scoped registration', () => {
     expect(names).toEqual(['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list',
       'sandbox_secrets_list', 'secret_get', 'secret_list', 'template_list',
       'volume_list', 'volume_ls', 'volume_read', 'volume_history',
-      'browser_list', 'browser_get', 'browser_downloads', 'browser_download_read'].sort());
+      'browser_list', 'browser_get'].sort());
     await close();
   });
 

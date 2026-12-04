@@ -2037,14 +2037,16 @@ export interface components {
             /** @description Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input. */
             path: string;
         };
-        /** @description What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. */
+        /** @description What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed. */
         BrowserDownloads: {
             downloads: components["schemas"]["BrowserFile"][];
             total_bytes: number;
             /** @description A download over it is cancelled and not kept. */
             max_file_bytes: number;
-            /** @description A download that would take the total over it is not kept. */
+            /** @description A download that would take the total over it, running ones counted, is cancelled and not kept. */
             max_total_bytes: number;
+            /** @description Files kept in all; one more is cancelled and not kept. */
+            max_files: number;
             /** @description More than 1000 files: the newest 1000 are listed. */
             truncated: boolean;
         };

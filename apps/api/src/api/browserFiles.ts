@@ -2,7 +2,7 @@
 // Mounted inside browsersRoute, so it sits behind the same flags.browsers_enabled gate and the
 // same cross-region forwarding as every /v1/browsers/:id/* route.
 //
-//   GET    /:id/downloads          what its pages downloaded (browsers:read)
+//   GET    /:id/downloads          what its pages downloaded (browsers:write: a site picks the names)
 //   GET    /:id/downloads/:name    one of them, whole (browsers:write: page content)
 //   DELETE /:id/downloads/:name
 //   GET    /:id/uploads            the files put in for a page to upload (browsers:read)
@@ -58,7 +58,11 @@ async function sha256Of(stream: ReadableStream<Uint8Array>): Promise<string> {
 }
 
 export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
-  .get('/:id/downloads', (c) => answer(c, () => files.listDownloads(c.get('auth'), c.req.param('id'))))
+  // The names and hashes of a page's downloads are page content too (a site picks the names).
+  .get('/:id/downloads', (c) => {
+    if (!mayReadContent(c.get('auth'))) return c.json({ error: 'reading a browser\'s downloads needs browsers:write', code: 'forbidden' }, 403);
+    return answer(c, () => files.listDownloads(c.get('auth'), c.req.param('id')));
+  })
 
   .get('/:id/downloads/:name', async (c) => {
     const auth = c.get('auth');
@@ -84,9 +88,12 @@ export const browserFilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A slow reader keeps the socket write-blocked past Bun's idle timeout (responseStream.ts).
       const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
       const release = releaseTransfer;
+      releaseTransfer = undefined;
       const body = releaseOnSettle(d.file.body, (failed) => { try { d.done(); release(); } finally { restoreIdle(failed); } });
-      // A file leaves the browser: every download is recorded.
-      await audit(c, 'browser.download', on(id, true, { name: d.name, bytes: d.file.size }));
+      // A file leaves the browser: every download is recorded. A record that fails closes the read
+      // (the staged link, the guest's stream, the transfer slot) before the error goes on.
+      try { await audit(c, 'browser.download', on(id, true, { name: d.name, bytes: d.file.size })); }
+      catch (e) { await body.cancel(e).catch(() => {}); throw e; }
       return new Response(body, { status: 200, headers: fileHeaders(d.name, d.mime, d.file.size) });
     } catch (e) {
       releaseTransfer?.();

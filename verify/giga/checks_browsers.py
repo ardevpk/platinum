@@ -1259,13 +1259,14 @@ const [seed, name] = [Number(process.argv[2]), process.argv[3]];
 const body = Buffer.alloc(%d); for (let i = 0; i < body.length; i++) body[i] = (i * 31 + seed) & 255;
 http.createServer((q, r) => {
   if (q.url === '/file') { r.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="' + name + '"' }); return r.end(body); }
+  if (q.url === '/again') { r.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="again.crdownload"' }); return r.end('again'); }
   if (q.url === '/form') {
     r.writeHead(200, { 'content-type': 'text/html' });
     return r.end('<input type=file id=f><script>window.read = () => new Promise((res) => { const f = document.getElementById("f").files[0];'
       + ' if (!f) return res(null); f.arrayBuffer().then((b) => crypto.subtle.digest("SHA-256", b)).then((d) => res(JSON.stringify({ name: f.name, size: f.size,'
       + ' sha256: [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, "0")).join("") }))); });</script>');
   }
-  r.writeHead(200, { 'content-type': 'text/html' }); r.end('<a id=d href=/file>get</a>');
+  r.writeHead(200, { 'content-type': 'text/html' }); r.end('<a id=d href=/file>get</a><a id=a href=/again>again</a>');
 }).listen(%d, '127.0.0.1', () => require('fs').writeFileSync('/tmp/giga-files.ready', ''));
 setTimeout(() => process.exit(0), 600000);
 """ % (FILES_BYTES, FILES_PORT)
@@ -1294,7 +1295,8 @@ def browsers_files(ctx):
     a page's download (the agent sets nothing up) is listed with its sha256 and read back byte for byte,
     and is still there after a pause and a resume; a file the owner uploads is set on a page's file
     input over that CDP URL and the page reads the same bytes, while any other path in a file input
-    is refused; names that try to leave the directory are refused; both files can be deleted."""
+    is refused; a client that set a download behavior and left sends no later download outside the
+    API's folder; names that try to leave the directory are refused; both files can be deleted."""
     with browsers_on(ctx), failure_metric(ctx):
         _files(ctx)
 
@@ -1380,6 +1382,34 @@ def _files(ctx):
         ctx.metric("page_read_upload", True)
         c.close()
         c = None
+
+        # A client that sets a download behavior and leaves (Playwright's connectOverCDP does): Chromium puts
+        # the default context back to its own behavior, and a later download must still be the API's, under a
+        # name it lists (the site asks for one ending in .crdownload), with nothing in Chromium's own folder.
+        other = _Cdp(cdp_url)
+        other.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": "/tmp/giga-pw", "eventsEnabled": True})
+        other.close()
+        time.sleep(3)
+        c = _Cdp(cdp_url)
+        target = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+        s = (c.call("Target.attachToTarget", {"targetId": target.get("targetId"), "flatten": True}) or {}).get("sessionId")
+        c.call("Runtime.enable", session=s)
+        c.call("Page.navigate", {"url": f"{FILES_SITE}/"}, session=s)
+        time.sleep(1.5)
+        c.call("Runtime.evaluate", {"expression": "document.getElementById('a').click()"}, session=s)
+        t0, names = clock(), []
+        while clock() - t0 < 30 and "again.download" not in names:
+            time.sleep(0.5)
+            names = [f.get("name") for f in (ctx.req("GET", f"/v1/browsers/{bid}/downloads")[1] or {}).get("downloads", [])]
+        if "again.download" not in names:
+            raise Fail(f"after a client set a download behavior and left, a page's download was not listed as again.download: {names}")
+        out, _, _ = ctx.exec(sid, "ls -A /var/lib/platinum-browser/Downloads 2>/dev/null | wc -l", check_rc=False)
+        if out.strip() not in ("", "0"):
+            raise Fail(f"{out.strip()} file(s) in Chromium's own download folder, which the API neither lists nor deletes")
+        ctx.metric("kept_after_client_reset", True)
+        c.close()
+        c = None
+        ctx.req("DELETE", f"/v1/browsers/{bid}/downloads/again.download")
 
         # Names that try to leave the directory.
         bad = {f"/v1/browsers/{bid}/downloads/..%2F..%2Fetc%2Fpasswd": "GET", f"/v1/browsers/{bid}/downloads/.bashrc": "GET",

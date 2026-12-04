@@ -268,6 +268,15 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
 `;
 
+/** Chromium's own download folder, for every context, whatever a client asked: the downloads
+ *  directory (guest/cdp-proxy.cjs DL, browsers/files.ts DOWNLOAD_DIR). A CDP client's download behavior
+ *  wins while that client is connected; when it disconnects, Chromium puts the context back to its own
+ *  behavior, which would otherwise save to $HOME/Downloads, a folder the API neither lists nor deletes
+ *  from. A managed policy, written at boot for every browser, before Chromium starts. */
+export const DOWNLOADS_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-downloads.json';
+export const downloadsPolicy = () => ({ DownloadDirectory: '/var/lib/platinum-browser/downloads', PromptForDownloadLocation: false });
+const WRITE_DOWNLOADS_POLICY = `mkdir -p ${DOWNLOADS_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(downloadsPolicy())}' >${DOWNLOADS_POLICY_FILE}`;
+
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
 const X_SOCKETS = '/tmp/.X11-unix';
@@ -313,7 +322,7 @@ const shrinker = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, 
  *  blocks lifted, before anything starts. */
 const guestBundle = (flags: readonly string[], extra: Record<string, string> = {}) => brotliCompressSync(JSON.stringify({
   'chromium.flags': flags.join(' '),
-  'boot.sh': `${DROP_IMAGE_CA}\n${UNBLOCK_PERMISSIONS}\n`,
+  'boot.sh': `${DROP_IMAGE_CA}\n${UNBLOCK_PERMISSIONS}\n${WRITE_DOWNLOADS_POLICY}\n`,
   'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
   'stealth.cjs': minifier.transformSync(STEALTH_JS),
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
@@ -415,17 +424,18 @@ const HEADFUL_CAPTURE_HOLD = captureHold(true);
  *  base64) that it sources from the run directory, which is root's and made afresh at every start:
  *  inline, they put the headful entrypoint over TEMPLATE_CMD_MAX (16384 characters) once the
  *  restricted-CDP policy joined it. Sourced, the hold's exports reach the supervisor as inline. */
-const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, 'hold.sh': HEADFUL_CAPTURE_HOLD };
+const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, 'hold.sh': HEADFUL_CAPTURE_HOLD + WRITE_RESTRICTED_POLICY };
 /** The headless supervisor's capture hold, sourced the same way (and, for both kinds, the boot
- *  steps: boot.sh in guestBundle) since the CDP proxy took on downloads (guest/cdp-proxy.cjs part
- *  4): inline, they put both entrypoints over TEMPLATE_CMD_MAX. */
-const HEADLESS_FILES: Record<string, string> = { 'hold.sh': CAPTURE_HOLD };
+ *  steps: boot.sh in guestBundle; and the restricted policy's write, at the end of hold.sh, where the
+ *  create's env is known) since the CDP proxy took on downloads (guest/cdp-proxy.cjs part 4): inline,
+ *  they put both entrypoints over TEMPLATE_CMD_MAX. */
+const HEADLESS_FILES: Record<string, string> = { 'hold.sh': CAPTURE_HOLD + WRITE_RESTRICTED_POLICY };
 
-/** The script a supervisor runs, its sourced files (boot.sh, display.sh, hold.sh) put back where
+/** The script a supervisor runs, its sourced files (boot.sh, display.sh, hold.sh, run.sh) put back where
  *  it sources them: what a reader (or a test) checks the order and content of. */
 export function expandedSupervisor(supervisorText: string): string {
   const f = guestFiles(supervisorText);
-  return supervisorText.replace(/^\. \$R\/(boot|display|hold)\.sh\n/gm, (_m, name: string) => f[`${name}.sh`]!);
+  return supervisorText.replace(/^\. \$R\/(boot|display|hold|run)\.sh(\n|$)/gm, (_m, name: string) => f[`${name}.sh`]!);
 }
 
 /**
@@ -475,28 +485,9 @@ export function expandedSupervisor(supervisorText: string): string {
  * languages or timezone (service.ts setUpProxy), only the proxy's own.
  */
 function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
-  return `exec >>${APP_LOG} 2>&1
-R=${RUN_DIR} L=${LAUNCH_DIR}
-rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
-[ -L ${WBA_DIR} ] && rm -f ${WBA_DIR}
-mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
-chmod 711 $L
-chmod 700 ${WBA_DIR}
-echo ${guestBundle(flags, display ? HEADFUL_FILES : HEADLESS_FILES)} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
-. $R/boot.sh
-mkfifo $R/tick
-chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
-bash $R/watch.sh logs &
-(while :; do
-  if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
-  sleep 1
-done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${WRITE_RESTRICTED_POLICY}(while :; do
-  ${AS_BROWSER} node $R/cdp-proxy.js
-  echo "[pt-browser] the CDP proxy exited ($?); starting it again"
-  sleep 0.5
-done) &
-while :; do
+  // Chromium's loop, sourced from the bundle as run.sh (the supervisor's last step): inline, it put
+  // the headful entrypoint over TEMPLATE_CMD_MAX once the CDP proxy took on downloads.
+  const run = `while :; do
   for d in /proc/[0-9]*; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
@@ -519,7 +510,30 @@ ${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROW
   echo "[pt-browser] Chromium exited ($?); starting it again"
   kill $w 2>/dev/null
   sleep 1
-done`;
+done
+`;
+  return `exec >>${APP_LOG} 2>&1
+R=${RUN_DIR} L=${LAUNCH_DIR}
+rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
+[ -L ${WBA_DIR} ] && rm -f ${WBA_DIR}
+mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
+chmod 711 $L
+chmod 700 ${WBA_DIR}
+echo ${guestBundle(flags, { ...(display ? HEADFUL_FILES : HEADLESS_FILES), 'run.sh': run })} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
+. $R/boot.sh
+mkfifo $R/tick
+chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
+bash $R/watch.sh logs &
+(while :; do
+  if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
+  sleep 1
+done) &
+${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : WRITE_RESTRICTED_POLICY}(while :; do
+  ${AS_BROWSER} node $R/cdp-proxy.js
+  echo "[pt-browser] the CDP proxy exited ($?); starting it again"
+  sleep 0.5
+done) &
+. $R/run.sh`;
 }
 
 export const BROWSER_SUPERVISOR = supervisor(CHROMIUM_FLAGS, FINGERPRINT_FLAGS, false, true);

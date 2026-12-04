@@ -80,13 +80,19 @@ mock.module('../service', () => ({
     if (id !== 'brw_1') throw new BrowserError(404, 'not_found', 'browser not found');
     return { sandboxId: 'sbx_1', orgId: 'org_a' };
   },
+  browserProfileSealed: async () => false,
 }));
 const audits: { action: string; status: string; metadata?: any }[] = [];
-mock.module('../../audit', () => ({ audit: async (_c: any, action: string, e: any) => { audits.push({ action, status: e.status, metadata: e.metadata }); } }));
+mock.module('../../audit', () => ({ audit: async (_c: any, action: string, e: any) => {
+  // The audit writer failing for one file (the record of a download that is about to leave).
+  if (e.status === 'ok' && e.metadata?.name === 'audit-fails.txt') throw new Error('the audit log is down');
+  audits.push({ action, status: e.status, metadata: e.metadata });
+} }));
 
 const { browserFilesRoute } = await import('../../api/browserFiles');
 const files = await import('../files');
 const filter = require('./cdp-filter.cjs');
+const { FILES_GUEST_SCRIPT } = await import('../filesGuest');
 
 const DL = inGuest(files.DOWNLOAD_DIR);
 const UPLOADS = inGuest(files.UPLOAD_DIR);
@@ -112,6 +118,15 @@ const site = Bun.serve({
     if (u.pathname === '/again') return new Response('second', { headers: { 'content-disposition': 'attachment; filename="Q3 report.pdf"' } });
     if (u.pathname === '/sneaky') return new Response('x', { headers: { 'content-disposition': 'attachment; filename="../../.bashrc"' } });
     if (u.pathname === '/small') return new Response(`small ${u.search}`, { headers: { 'content-disposition': `attachment; filename="small${u.searchParams.get('n') ?? ''}.txt"` } });
+    // A name of the site's choosing: any name, as Content-Disposition carries it.
+    if (u.pathname === '/named') return new Response(`named ${u.search}`, { headers: { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(u.searchParams.get('as') ?? 'x')}` } });
+    if (u.pathname === '/slow') {
+      // 900 KiB in 32 KiB pieces 100 ms apart (about 3 s): several run at once, each reporting progress as it goes.
+      let left = 900 * 1024;
+      return new Response(new ReadableStream({
+        async pull(c) { if (left <= 0) return c.close(); await Bun.sleep(100); const n = Math.min(left, 32 * 1024); left -= n; c.enqueue(new Uint8Array(n).fill(7)); },
+      }), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="slow${u.searchParams.get('n') ?? ''}.bin"`, 'content-length': String(900 * 1024) } });
+    }
     if (u.pathname === '/big') {
       // One byte over the file cap, in 1 MiB chunks.
       let left = files.DOWNLOAD_FILE_MAX + 1;
@@ -133,27 +148,37 @@ const site = Bun.serve({
 procs.push({ kill: () => site.stop(true) });
 const SITE = `http://127.0.0.1:${site.port}`;
 
-let guestUp: Promise<string> | null = null;
-/** Chromium as the supervisor starts it, and the proxy in front with the guest's downloads directory. */
-function startGuest(): Promise<string> {
-  guestUp ??= (async () => {
+const guestsUp = new Map<string, Promise<string>>();
+/** Chromium's HOME in the default guest: its own download folder is HOME/Downloads. */
+let HOME_DIR = '';
+/** Chromium as the supervisor starts it, and the proxy in front with the guest's downloads directory.
+ *  `caps` (bytes a file, bytes in all, files in all) and `dl` make a guest of their own. */
+function startGuest(caps = '', dl = DL): Promise<string> {
+  const key = `${caps} ${dl}`;
+  let up = guestsUp.get(key);
+  if (up) return up;
+  const port = PORT + 2 * guestsUp.size;
+  up = (async () => {
     const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
     const env = { ...process.env, ...fingerprintEnv(fingerprintFor('files-e2e', { country: 'US' }, version)) } as Record<string, string>;
     const profile = tmp();
-    const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${PORT + 1}`
+    if (!caps) HOME_DIR = profile;
+    const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
       : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
     procs.push(Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env: { ...env, HOME: profile }, stdout: 'ignore', stderr: 'ignore' }));
     procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-      env: { ...env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(PORT + 1), PT_PROXY_HOST: '127.0.0.1', PT_CDP_DOWNLOAD_DIR: DL },
+      env: { ...env, HOME: profile, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1', PT_CDP_DOWNLOAD_DIR: dl,
+        ...(caps ? { PT_CDP_DOWNLOAD_CAPS: caps } : {}) },
       stdout: 'ignore', stderr: 'inherit',
     }));
     for (let i = 0; i < 100; i++) {
       await Bun.sleep(100);
-      if (await fetch(`http://127.0.0.1:${PORT + 1}/json/version`).then((r) => r.ok, () => false)) break;
+      if (await fetch(`http://127.0.0.1:${port + 1}/json/version`).then((r) => r.ok, () => false)) break;
     }
-    return `ws://127.0.0.1:${PORT}/`;
+    return `ws://127.0.0.1:${port}/`;
   })();
-  return guestUp;
+  guestsUp.set(key, up);
+  return up;
 }
 
 type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
@@ -299,6 +324,113 @@ test.skipIf(!chrome)('caps: a download over the file cap is cancelled and not ke
   c.close();
 }, 90_000);
 
+/** A click on a download link of a new page of `url` (each page's first download needs no permission). */
+async function clickDownload(c: Awaited<ReturnType<typeof cdp>>, href: string, browserContextId?: string) {
+  const s = await c.page(`${SITE}/`, browserContextId);
+  await Bun.sleep(300);
+  await c.call('Runtime.evaluate', { expression: `(() => { const a = document.createElement('a'); a.href = ${JSON.stringify(href)}; document.body.append(a); a.click(); })()` }, s);
+  return s;
+}
+/** Files the API lists in `dir`: regular, a listable name. */
+const kept = (dir: string) => readdirSync(dir).filter((f) => files.fileName(f) && statSync(join(dir, f)).isFile());
+
+test.skipIf(!chrome)('caps: downloads running at once cannot pass the total together; a client context\'s download is cancelled; files are counted', async () => {
+  // A guest of its own with small caps: 1 MiB a file, 2 MiB in all, 3 files.
+  const dl = join(tmp(), 'downloads');
+  const c = await cdp(await startGuest(`${2 ** 20},${2 * 2 ** 20},3`, dl));
+  // This client hears of downloads too (the proxy's own setting, events on for this client).
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: dl, eventsEnabled: true });
+  const ended = (name: string) => c.events.find((e) => e.method === 'Browser.downloadProgress' && e.params.state !== 'inProgress'
+    && c.events.some((w) => w.method === 'Browser.downloadWillBegin' && w.params.guid === e.params.guid && w.params.suggestedFilename === name));
+  // Five of 900 KiB at once: each under the file cap, together over the total.
+  for (let i = 0; i < 5; i++) await clickDownload(c, `/slow?n=${i}`);
+  expect(await until(() => [0, 1, 2, 3, 4].every((i) => ended(`slow${i}.bin`)), 30_000)).toBe(true);
+  await Bun.sleep(500);
+  const total = kept(dl).reduce((n, f) => n + statSync(join(dl, f)).size, 0);
+  expect(total).toBeLessThanOrEqual(2 * 2 ** 20);
+  expect(kept(dl).length).toBeGreaterThanOrEqual(1);
+  // Cancelled while they ran (one whose last report already crossed completes, and is dropped).
+  expect([0, 1, 2, 3, 4].filter((i) => ended(`slow${i}.bin`)!.params.state === 'canceled').length).toBeGreaterThanOrEqual(1);
+
+  // A context the client made, as Playwright's newContext: its download over the file cap is cancelled there.
+  const ctx = (await c.call('Target.createBrowserContext', {})).result.browserContextId as string;
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: join(tmp(), 'own'), eventsEnabled: true, browserContextId: ctx });
+  await clickDownload(c, '/big', ctx);
+  expect(await until(() => !!ended('big.bin'), 60_000)).toBe(true);
+  expect(ended('big.bin')!.params.state).toBe('canceled');
+  expect(kept(dl)).not.toContain('big.bin');
+
+  // The count: small files up to the third are kept, and the next is over.
+  for (let i = 0; kept(dl).length < 3; i++) {
+    if (i > 3) throw new Error(`a small download under the caps was not kept: ${kept(dl)}`);
+    await clickDownload(c, `/small?n=c${i}`);
+    expect(await until(() => !!ended(`smallc${i}.txt`))).toBe(true);
+    await Bun.sleep(300);
+  }
+  await clickDownload(c, '/small?n=over');
+  expect(await until(() => !!ended('smallover.txt'))).toBe(true);
+  await Bun.sleep(500);
+  expect(kept(dl)).not.toContain('smallover.txt');
+  expect(kept(dl).length).toBe(3);
+  c.close();
+}, 120_000);
+
+test.skipIf(!chrome)('a client that set a download behavior and left does not send later downloads to Chromium\'s own folder', async () => {
+  const url = await startGuest();
+  const home = join(HOME_DIR, 'Downloads');
+  // Playwright's connectOverCDP: its own folder for the default context, then it disconnects.
+  const a = await cdp(url);
+  expect((await a.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: join(tmp(), 'pw'), eventsEnabled: true })).error).toBeUndefined();
+  a.close();
+  await Bun.sleep(2500);
+  // An agent that sets nothing: its download is the API's, and nothing is left in Chromium's own folder.
+  const b = await cdp(url);
+  await clickDownload(b, '/small?n=after-reset');
+  expect(await until(() => existsSync(join(DL, 'smallafter-reset.txt')))).toBe(true);
+  await Bun.sleep(300);
+  expect(existsSync(home) ? readdirSync(home) : []).toEqual([]);
+  // A client that asks for Chromium's own behavior while connected: what lands there is moved, not copied.
+  expect((await b.call('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true })).error).toBeUndefined();
+  await clickDownload(b, '/small?n=default');
+  expect(await until(() => existsSync(join(DL, 'smalldefault.txt')))).toBe(true);
+  await Bun.sleep(300);
+  expect(existsSync(home) ? readdirSync(home).filter((f) => !f.endsWith('.crdownload')) : []).toEqual([]);
+  b.close();
+  await Bun.sleep(2000);
+}, 60_000);
+
+test.skipIf(!chrome)('a site\'s name is kept as one the API lists and deletes: never a partial\'s ending, never over 255 bytes', async () => {
+  const c = await cdp(await startGuest());
+  await clickDownload(c, `/named?as=${encodeURIComponent('statement.crdownload')}`);
+  expect(await until(() => existsSync(join(DL, 'statement.download')))).toBe(true);
+  expect(existsSync(join(DL, 'statement.crdownload'))).toBe(false);
+  const long = `${'é'.repeat(150)}.pdf`;
+  for (let i = 0; i < 2; i++) {
+    const before = new Set(readdirSync(DL));
+    await clickDownload(c, `/named?as=${encodeURIComponent(long)}&i=${i}`);
+    expect(await until(() => readdirSync(DL).some((f) => !before.has(f) && files.fileName(f) && f.endsWith('.pdf')))).toBe(true);
+  }
+  const longs = kept(DL).filter((f) => f.startsWith('é'));
+  expect(longs.length).toBe(2);
+  for (const f of longs) expect(Buffer.byteLength(f)).toBeLessThanOrEqual(255);
+  const names = (await listed()).downloads.map((d) => d.name);
+  for (const f of ['statement.download', ...longs]) {
+    expect(names).toContain(f);
+    expect((await call(`/brw_1/downloads/${encodeURIComponent(f)}`, { method: 'DELETE' })).status).toBe(200);
+  }
+  c.close();
+}, 60_000);
+
+test('a record of a download that fails closes its read: no staged link is left', async () => {
+  mkdirSync(DL, { recursive: true });
+  writeFileSync(join(DL, 'audit-fails.txt'), 'x');
+  const r = await call('/brw_1/downloads/audit-fails.txt');
+  expect(r.status).toBe(502);
+  // Closed before the error was answered, not later by a collector.
+  expect(readdirSync(inGuest(`${files.FILES_DIR}/.stage`))).toEqual([]);
+  rmSync(join(DL, 'audit-fails.txt'));
+});
+
 // ── the guest steps: what Chromium's user puts in the directory leads root nowhere ──
 
 test('a listing and a download take only regular files of Chromium\'s user, and never follow a link out', async () => {
@@ -322,7 +454,7 @@ test('a listing and a download take only regular files of Chromium\'s user, and 
   for (const n of ['link.txt', 'adir', 'pipe']) expect((await call(`/brw_1/downloads/${n}`)).status).toBe(404);
   for (const n of ['.hidden', 'half.pdf.crdownload']) expect((await call(`/brw_1/downloads/${n}`)).status).toBe(400);
   // A file of another user (as the proxy credentials are nobody's): the step sees only `kernel`'s.
-  const asRoot = Bun.spawnSync(['node', '-e', (await import('../filesGuest')).FILES_GUEST_SCRIPT, 'stage', DL, 'root', 'plain.txt', inGuest(`${files.FILES_DIR}/.stage`), 'x1']);
+  const asRoot = Bun.spawnSync(['node', '-e', FILES_GUEST_SCRIPT, 'stage', DL, 'root', 'plain.txt', inGuest(`${files.FILES_DIR}/.stage`), 'x1']);
   expect(JSON.parse(asRoot.stdout.toString())).toEqual({ ok: false, code: 'not_found', error: 'no such file' });
   // The directory itself swapped for a link to another place.
   const real = `${DL}.real`;
@@ -340,6 +472,16 @@ test('a listing and a download take only regular files of Chromium\'s user, and 
   linkSync(join(other, 'secret'), join(DL, 'hard.txt'));
   expect((await listed()).downloads.map((d) => d.name)).toContain('hard.txt');
   rmSync(join(DL, 'hard.txt'));
+});
+
+test('a listing hashes and returns the newest 1000 files inside the guest step, and counts them all', () => {
+  const d = tmp(), sums = join(tmp(), 'sums');
+  for (let i = 0; i < 1005; i++) writeFileSync(join(d, `f${String(i).padStart(4, '0')}.txt`), String(i));
+  const r = Bun.spawnSync(['node', '-e', FILES_GUEST_SCRIPT, 'list', d, ME, sums, '1000']);
+  const a = JSON.parse(r.stdout.toString());
+  expect([a.ok, a.files.length, a.count, a.total_bytes]).toEqual([true, 1000, 1005, 10 * 1 + 90 * 2 + 900 * 3 + 5 * 4]);
+  // Hashed only what it returned.
+  expect(readdirSync(sums).length).toBe(1000);
 });
 
 test('names that try to leave the directory are refused before the guest is asked', async () => {
@@ -443,7 +585,11 @@ test('who may: another organization\'s key (an admin\'s too) and a browsers:read
     expect((await r.json() as any).code).toBe('forbidden');
   }
   const reader = api({ orgId: 'org_a', role: 'member', scopes: ['browsers:read'] });
-  expect((await reader('/brw_1/downloads')).status).toBe(200);
+  // A download's name and hash are page content (a site picks the name): the listing needs write too.
+  const list = await reader('/brw_1/downloads');
+  expect(list.status).toBe(403);
+  expect((await list.json() as any).error).toBe('reading a browser\'s downloads needs browsers:write');
+  expect((await reader('/brw_1/uploads')).status).toBe(200);
   const bytes = await reader('/brw_1/downloads/anything.pdf');
   expect(bytes.status).toBe(403);
   expect((await bytes.json() as any).error).toBe('reading a download needs browsers:write');

@@ -333,15 +333,17 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   BrowserDownloads: {
     type: 'object',
-    description: 'What the browser\'s pages downloaded, newest first. Kept on the browser\'s disk through pause and resume, until deleted.',
+    description: 'What the browser\'s pages downloaded, newest first. Kept on the browser\'s disk through pause and resume, until deleted. '
+      + 'Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.',
     properties: {
       downloads: { type: 'array', items: ref('BrowserFile') },
       total_bytes: { type: 'integer' },
       max_file_bytes: { type: 'integer', description: 'A download over it is cancelled and not kept.' },
-      max_total_bytes: { type: 'integer', description: 'A download that would take the total over it is not kept.' },
+      max_total_bytes: { type: 'integer', description: 'A download that would take the total over it, running ones counted, is cancelled and not kept.' },
+      max_files: { type: 'integer', description: 'Files kept in all; one more is cancelled and not kept.' },
       truncated: { type: 'boolean', description: 'More than 1000 files: the newest 1000 are listed.' },
     },
-    required: ['downloads', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'truncated'],
+    required: ['downloads', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'max_files', 'truncated'],
   },
   BrowserUploads: {
     type: 'object',
