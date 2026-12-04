@@ -65,9 +65,13 @@ beforeAll(async () => {
   poolBefore = cfgString(K.RUNNERS_HOST_POOL);
   // A runner pool this org holds no grant for, with no host: the create must still place (fallback any).
   await setConfig(K.RUNNERS_HOST_POOL, 'rpool', 'apiRunner.int.test');
-  // A plan whose per-sandbox caps fit a 4-vCPU runner (the default plan's do not).
+  // A paying plan (the runner pool is a paying org's: apiRunners.ts apiRunnerPool) whose per-sandbox
+  // caps fit a 4-vCPU runner (the default plan's do not), with the self-serve runner caps raised past
+  // ORG_MAX_RUNNERS so that cap is the one the live-runner test reaches.
   overridesBefore = cfgJson<unknown>(K.ORG_OVERRIDES);
-  await setConfig(K.ORG_OVERRIDES, { ...((overridesBefore as object) ?? {}), [org]: { maxCpu: 16, maxRamMb: 65536, maxDiskGb: 200 } }, 'apiRunner.int.test');
+  await setConfig(K.ORG_OVERRIDES, { ...((overridesBefore as object) ?? {}), [org]: {
+    tier: 't2', maxCpu: 16, maxRamMb: 65536, maxDiskGb: 200, apiRunnerMax: ORG_MAX_RUNNERS + 5, apiRunnerMaxCpu: 16,
+  } }, 'apiRunner.int.test');
   await loadConfig();
 }, 60_000);
 afterAll(async () => {
