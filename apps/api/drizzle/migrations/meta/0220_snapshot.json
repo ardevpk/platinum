@@ -1,5 +1,5 @@
 {
-  "id": "f64f0dc7-b3b3-4f59-a551-0361d85fdd59",
+  "id": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "prevId": "1f579515-d487-4135-98d3-eb1625f893a7",
   "version": "7",
   "dialect": "postgresql",
@@ -4519,12 +4519,6 @@
         },
         "ready_at": {
           "name": "ready_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "chromium_answered_at": {
-          "name": "chromium_answered_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -24114,6 +24108,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -24520,6 +24526,18 @@
         },
         "author_id": {
           "name": "author_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
           "type": "text",
           "primaryKey": false,
           "notNull": false
