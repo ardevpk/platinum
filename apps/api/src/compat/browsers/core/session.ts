@@ -4,7 +4,7 @@
 
 import { BrowserCompatError, NativeFieldUnsupported, unsupported } from './errors';
 import { BOOK, book } from './mapping';
-import type { BrowserBackend, ListPage, NativeBrowser, NativeCreate, OptionalNativeField } from './types';
+import type { BrowserBackend, ListPage, NativeBrowser, NativeCreate, NativeProfile, OptionalNativeField } from './types';
 
 /** The vendor's name for each optional native field it can send, for the refusal's message. */
 export type FieldNames = Partial<Record<OptionalNativeField, string>>;
@@ -32,6 +32,10 @@ export async function createSession(
     /** The vendor's region name when it was mapped to another Platinum one: a region refusal
      *  names both. */
     regionAsked?: string;
+    /** Optional fields in `body` only because they are the vendor's own default, not the
+     *  caller's ask (Browser Use solves CAPTCHAs unless told not to, Anchor records unless told
+     *  not to): a deployment that does not serve one makes the browser without it. */
+    soft?: OptionalNativeField[];
   },
 ): Promise<NativeBrowser & { cdp_url: string }> {
   try {
@@ -47,20 +51,30 @@ export async function createSession(
 
 async function createOnce(
   backend: BrowserBackend, body: NativeCreate,
-  opts: { idempotencyKey?: string; fieldNames: FieldNames; beforeReleasePersist?: () => void },
+  opts: { idempotencyKey?: string; fieldNames: FieldNames; beforeReleasePersist?: () => void; soft?: OptionalNativeField[] },
 ): Promise<NativeBrowser & { cdp_url: string }> {
-  const asked = body.persist && body.profile_id
+  let asked: NativeCreate = body.persist && body.profile_id
     ? { ...body, metadata: { ...body.metadata, [BOOK.persist]: 'native' } }
     : body;
-  try {
-    return await backend.create(asked, opts);
-  } catch (e) {
-    if (!(e instanceof NativeFieldUnsupported)) throw e;
-    const other = e.fields.find((f) => f !== 'persist');
-    if (other) throw unsupported(opts.fieldNames[other] ?? other, NOT_YET[other]);
-    opts.beforeReleasePersist?.();
-    const { persist: _persist, ...rest } = asked;
-    return await backend.create({ ...rest, metadata: { ...rest.metadata, [BOOK.persist]: 'release' } }, opts);
+  // Each pass drops at least one field, so this ends within OPTIONAL_NATIVE_FIELDS passes.
+  for (;;) {
+    try {
+      return await backend.create(asked, opts);
+    } catch (e) {
+      if (!(e instanceof NativeFieldUnsupported)) throw e;
+      const soft = new Set(opts.soft ?? []);
+      const other = e.fields.find((f) => f !== 'persist' && !soft.has(f));
+      if (other) throw unsupported(opts.fieldNames[other] ?? other, NOT_YET[other]);
+      const next: NativeCreate = { ...asked };
+      for (const f of e.fields) if (soft.has(f)) delete next[f];
+      if (e.fields.includes('persist') && next.persist) {
+        opts.beforeReleasePersist?.();
+        delete next.persist;
+        next.metadata = { ...next.metadata, [BOOK.persist]: 'release' };
+      }
+      if (!e.fields.some((f) => next[f] === undefined && asked[f] !== undefined)) throw e;
+      asked = next;
+    }
   }
 }
 
@@ -131,4 +145,47 @@ export async function walkList(
 export async function connectUrlFor(backend: BrowserBackend, b: NativeBrowser & { cdp_url: string }, sessionSeconds: number): Promise<string> {
   if (sessionSeconds <= 3600) return b.cdp_url;
   return (await backend.cdpUrl(b.id, Math.min(sessionSeconds, 86400))).cdp_url;
+}
+
+/** Walks the native profile list (newest first) page by page, `keep`ing rows, until `want` are
+ *  kept or `scanMax` rows were read. */
+export async function walkProfiles(
+  backend: BrowserBackend,
+  opts: { metadata?: Record<string, string>; keep?: (p: NativeProfile) => boolean; want: number; scanMax?: number },
+): Promise<{ rows: NativeProfile[]; more: boolean }> {
+  const PAGE = 200;
+  const scanMax = opts.scanMax ?? 10_000;
+  const rows: NativeProfile[] = [];
+  let offset = 0;
+  for (;;) {
+    const page: ListPage<NativeProfile> = await backend.listProfiles({ limit: PAGE, offset, metadata: opts.metadata });
+    for (const r of page.rows) {
+      if (opts.keep && !opts.keep(r)) continue;
+      if (rows.length === opts.want) return { rows, more: true };
+      rows.push(r);
+    }
+    offset += page.rows.length;
+    if (!page.has_more || !page.rows.length || offset >= scanMax) return { rows, more: false };
+  }
+}
+
+/** The profile with this native name (names are unique in an org), or null. */
+export async function profileByName(backend: BrowserBackend, name: string): Promise<NativeProfile | null> {
+  return (await walkProfiles(backend, { keep: (p) => p.name === name, want: 1 })).rows[0] ?? null;
+}
+
+/** A profile id the native API makes starts with this; anything else a vendor sends is a name. */
+export const isProfileId = (v: string): boolean => /^bpf_[0-9A-Za-z]+$/.test(v);
+/** A browser id the native API makes starts with this. */
+export const isBrowserId = (v: string): boolean => /^brw_[0-9A-Za-z]+$/.test(v);
+
+/** Every row a list keeps, for a vendor list that pages by number or sorts its own way:
+ *  at most `scanMax` native rows are read. */
+export async function allSessions(backend: BrowserBackend, opts: { metadata?: Record<string, string>; keep?: (b: NativeBrowser) => boolean }): Promise<NativeBrowser[]> {
+  return (await walkList(backend, { ...opts, want: 10_000 })).rows;
+}
+
+/** One page of `rows` by number (1-based). */
+export function pageOf<T>(rows: T[], page: number, size: number): T[] {
+  return rows.slice((page - 1) * size, page * size);
 }

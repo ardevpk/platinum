@@ -194,5 +194,23 @@ export class FakeBackend implements BrowserBackend {
     this.profiles.delete(id);
   }
 
+  async listProfiles(q: { limit: number; offset: number; metadata?: Record<string, string> }) {
+    this.log('listProfiles', q);
+    const all = [...this.profiles.values()]
+      .filter((p) => Object.entries(q.metadata ?? {}).every(([k, v]) => p.metadata[k] === v))
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : a.id < b.id ? 1 : -1));
+    const rows = all.slice(q.offset, q.offset + q.limit).map(({ cookies: _c, ...v }) => structuredClone(v));
+    return { rows, total: all.length, has_more: q.offset + rows.length < all.length };
+  }
+
+  async updateProfile(id: string, patch: { metadata: Record<string, string> }) {
+    this.log('updateProfile', id, patch);
+    const p = this.profile(id);
+    p.metadata = { ...patch.metadata };
+    p.updated_at = new Date().toISOString();
+    const { cookies: _c, ...v } = p;
+    return structuredClone(v);
+  }
+
   ops(): string[] { return this.calls.map((c) => c.op); }
 }

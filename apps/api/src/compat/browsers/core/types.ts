@@ -6,7 +6,7 @@
 // store; what a vendor needs to remember about a session rides in the browser's metadata under
 // `pt.compat.` (mapping.ts).
 //
-// Adding a vendor (Kernel, Browser Use, Hyperbrowser, Anchor, …) is one folder:
+// Adding a vendor is one folder (browserbase/, steel/, kernel/, browseruse/, hyperbrowser/, anchor/):
 //   map.ts     vendor request → NativeCreate (mapping.ts helpers), NativeBrowser → vendor session
 //   router.ts  vendorApp({ vendor, tokenHeaders, envelope }, deps) + its routes, calling
 //              c.get('backend') (a BrowserBackend) and throwing BrowserCompatError
@@ -132,4 +132,8 @@ export interface BrowserBackend {
   createProfile(input: { name: string; metadata?: Record<string, string> }): Promise<NativeProfile>;
   getProfile(id: string): Promise<NativeProfile>;
   deleteProfile(id: string): Promise<void>;
+  /** The org's profiles, newest first; `metadata` matches exactly, as the browser list's does. */
+  listProfiles(q: ListQuery): Promise<ListPage<NativeProfile>>;
+  /** Replaces a profile's metadata (a vendor's rename or label, kept under `pt.compat.`). */
+  updateProfile(id: string, patch: { metadata: Record<string, string> }): Promise<NativeProfile>;
 }

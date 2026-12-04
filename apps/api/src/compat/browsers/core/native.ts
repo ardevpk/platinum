@@ -132,6 +132,17 @@ export function nativeBackend(opts: { auth: AuthCtx; token: string; dispatch: Di
     async deleteProfile(id) {
       await call('DELETE', `/profiles/${seg(id)}`);
     },
+
+    async listProfiles(q: ListQuery) {
+      const qs = new URLSearchParams({ limit: String(q.limit), offset: String(q.offset) });
+      for (const [k, v] of Object.entries(q.metadata ?? {})) qs.append(`metadata[${k}]`, v);
+      const r = (await call<{ rows: NativeProfile[]; total: number; has_more: boolean }>('GET', `/profiles?${qs}`)).body;
+      return { rows: r.rows ?? [], total: r.total ?? 0, has_more: !!r.has_more };
+    },
+
+    async updateProfile(id, patch) {
+      return (await call<NativeProfile>('PATCH', `/profiles/${seg(id)}`, patch)).body;
+    },
   };
   return backend;
 }

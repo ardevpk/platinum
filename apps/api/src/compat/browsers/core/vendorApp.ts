@@ -21,6 +21,9 @@ export type VendorSpec = {
   tokenHeaders: string[];
   /** The vendor's error body for an error. */
   envelope: (e: BrowserCompatError) => unknown;
+  /** The status the vendor answers an error with, when it is not the error's own (Browser Use
+   *  answers a request it cannot take with FastAPI's 422, not 400). */
+  status?: (e: BrowserCompatError) => number;
 };
 
 export type VendorDeps = {
@@ -54,7 +57,7 @@ export function respondError(c: any, spec: VendorSpec, e: BrowserCompatError): R
   if (e.retryAfterS) headers['retry-after'] = String(Math.ceil(e.retryAfterS));
   // A 501 is final: a Stainless SDK retries every 5xx unless told not to.
   if (e.status === 501) headers['x-should-retry'] = 'false';
-  return c.json(spec.envelope(e), e.status as any, headers);
+  return c.json(spec.envelope(e), (spec.status?.(e) ?? e.status) as any, headers);
 }
 
 /** The app with auth, backend and error handling in place; the vendor adds its routes, then

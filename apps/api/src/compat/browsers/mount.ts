@@ -16,10 +16,18 @@ import { nativeBackend, type Dispatch } from './core/native';
 import type { VendorApp, VendorDeps } from './core/vendorApp';
 import { browserbaseRoutes } from './browserbase/router';
 import { steelRoutes } from './steel/router';
+import { kernelRoutes } from './kernel/router';
+import { browserUseRoutes } from './browseruse/router';
+import { hyperbrowserRoutes } from './hyperbrowser/router';
+import { anchorRoutes } from './anchor/router';
 
 export const VENDORS: { vendor: string; flag: string; routes: (deps: VendorDeps) => VendorApp }[] = [
   { vendor: 'browserbase', flag: K.COMPAT_BROWSERBASE_ENABLED, routes: browserbaseRoutes },
   { vendor: 'steel', flag: K.COMPAT_STEEL_ENABLED, routes: steelRoutes },
+  { vendor: 'kernel', flag: K.COMPAT_KERNEL_ENABLED, routes: kernelRoutes },
+  { vendor: 'browser-use', flag: K.COMPAT_BROWSER_USE_ENABLED, routes: browserUseRoutes },
+  { vendor: 'hyperbrowser', flag: K.COMPAT_HYPERBROWSER_ENABLED, routes: hyperbrowserRoutes },
+  { vendor: 'anchor', flag: K.COMPAT_ANCHOR_ENABLED, routes: anchorRoutes },
 ];
 
 export function productionDeps(dispatch: Dispatch): VendorDeps {
