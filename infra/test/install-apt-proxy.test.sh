@@ -178,6 +178,29 @@ PT_FAKE_FS_SIZE=$((10 * 1024 * 1024)) run_t >/dev/null
 PT_FAKE_FS_SIZE=$((1024 * 1024)) run_t | grep -q 'not mounted' || fail "trim ran on an unmounted dir"
 [ "$(ls "$T/apt/ubuntu/pool" | wc -l)" = "$left" ] || fail "trim deleted from an unmounted dir"
 
+# ─── every custom setting survives: the trim timer and a reinstall ───────────
+# The timer and a reinstall run with no PT_APT_PROXY_* in their environment, so
+# a custom size, reserve or trim threshold has to come back from the saved file.
+U="$TMP/u"; mkdir -p "$U/apt"; echo "$U/apt.img $U/apt" > "$TMP/umounts"
+run_u() { env -u PT_APT_PROXY_PORT PT_FAKE_MOUNTS="$TMP/umounts" PT_APT_PROXY_SETTINGS="$U/s.env" PT_APT_PROXY_DATA_DIR="$U/apt" "$@"; }
+fresh_chain
+run_u PT_FAKE_FS_ROOT="$U" PT_APT_PROXY_PORT=3145 PT_APT_PROXY_MAX_GB=2 PT_APT_PROXY_RESERVE_GB=60 \
+  PT_APT_PROXY_FREE_PCT=20 PT_APT_PROXY_TRIM_PCT=50 "$SCRIPT" >/dev/null || fail "custom install failed"
+for kv in PT_APT_PROXY_PORT=3145 PT_APT_PROXY_MAX_GB=2 PT_APT_PROXY_RESERVE_GB=60 PT_APT_PROXY_FREE_PCT=20 PT_APT_PROXY_TRIM_PCT=50; do
+  grep -qx "$kv" "$U/s.env" || fail "$kv not saved: $(cat "$U/s.env")"
+done
+out="$(run_u PT_FAKE_FS_ROOT="$U" "$SCRIPT")" || fail "reinstall failed"
+grep -q 'not 20' <<<"$out" && fail "reinstall forgot the custom size: $out"
+grep -qx PT_APT_PROXY_MAX_GB=2 "$U/s.env" && grep -qx PT_APT_PROXY_RESERVE_GB=60 "$U/s.env" || fail "reinstall dropped saved settings: $(cat "$U/s.env")"
+# 10 MiB volume with 18% free: over the default 15% (no trim), under the saved 20%.
+mkdir -p "$U/apt/ubuntu/pool"
+for i in 1 2 3 4 5 6 7 8; do head -c $((1024 * 1024)) /dev/zero > "$U/apt/ubuntu/pool/p$i.deb"; touch -a -d "2026-01-0$i" "$U/apt/ubuntu/pool/p$i.deb"; done
+head -c $((200 * 1024)) /dev/zero > "$U/apt/ubuntu/pool/pad"; touch -a -d 2026-02-01 "$U/apt/ubuntu/pool/pad"
+run_u PT_FAKE_FS_ROOT="$U/apt" PT_FAKE_FS_USED= PT_FAKE_FS_SIZE=$((10 * 1024 * 1024)) "$SCRIPT" --trim >/dev/null
+[ ! -e "$U/apt/ubuntu/pool/p1.deb" ] || fail "trim timer ignored the saved PT_APT_PROXY_FREE_PCT"
+avail=$(( 10 * 1024 * 1024 - $(du -sb --apparent-size "$U/apt" | cut -f1) ))
+(( avail * 100 >= 10 * 1024 * 1024 * 50 )) || fail "trim timer ignored the saved PT_APT_PROXY_TRIM_PCT: $avail bytes free"
+
 # ─── install-runner-cache.sh opt-in ─────────────────────────────────────────
 rc="$ROOT/infra/scripts/install-runner-cache.sh"
 grep -q '\[ "${PT_APT_PROXY:-0}" = 1 \] || return 0' "$rc" || fail "apt proxy not opt-in"
