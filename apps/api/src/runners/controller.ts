@@ -706,16 +706,41 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     const k = poolOfVm(vm);
     unbound.set(k, [...(unbound.get(k) ?? []), vm]);
   }
+  const surplusReason = (vm: Vm) => (!repoOfRow(repos, vm.repo, vm.repoId)?.enabled ? 'repository disabled'
+    : vm.spawnWhy === 'warm' ? 'warm VM no longer wanted' : 'job cancelled before pickup');
   for (const [k, vms] of unbound) {
     let extra = surplusOf(pools.get(k)?.n ?? 0, vms.length, warmOf(k));
     for (const vm of vms) {           // newest first
       if (extra <= 0) break;
       if (vm.state !== 'idle') continue;
-      const reason = !repoOfRow(repos, vm.repo, vm.repoId)?.enabled ? 'repository disabled'
-        : vm.spawnWhy === 'warm' ? 'warm VM no longer wanted' : 'job cancelled before pickup';
-      doomed.set(vm.sandboxId, { vm, reason });
+      doomed.set(vm.sandboxId, { vm, reason: surplusReason(vm) });
       unbound.set(k, unbound.get(k)!.filter((x) => x !== vm));
       extra--;
+    }
+  }
+  // Queued jobs come first under the org's runner cap too: while the pools'
+  // queued jobs need more new VMs than the cap leaves room for, idle warm VMs
+  // beyond their own pool's queued jobs give way, so a warm VM never holds a
+  // slot of the cap that a queued job is waiting for.
+  const cap = orgMaxRunners(orgId, ORG_MAX_RUNNERS);
+  if (warmPools.size) {
+    const capLimits = orgSpecLimits(orgId);
+    let short = 0;
+    for (const [k, p] of pools) {
+      const l = parseLabel(p.label);
+      if (!l || unavailable(l, capLimits, templatesReady.has(l.image)) || (cooldown.get(`${orgId}|${k}`)?.until ?? 0) > now) continue;
+      short += Math.max(0, p.n - (unbound.get(k)?.length ?? 0));
+    }
+    let squeeze = Math.max(0, short - Math.max(0, cap - (rows.length - doomed.size)));
+    for (const [k, vms] of unbound) {
+      let extra = Math.min(squeeze, surplusOf(pools.get(k)?.n ?? 0, vms.length));
+      for (const vm of vms) {         // newest first
+        if (extra <= 0) break;
+        if (vm.state !== 'idle') continue;
+        doomed.set(vm.sandboxId, { vm, reason: surplusReason(vm) });
+        unbound.set(k, unbound.get(k)!.filter((x) => x !== vm));
+        extra--; squeeze--;
+      }
     }
   }
 
@@ -754,7 +779,6 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   // Room: this process's spawn cap, and the spawn rate limits (abuseResponse.ts:
   // per minute for a restricted org, and for the region), which count what starts.
   const room = Math.min(MAX_SPAWNING - spawning.size, spawnRoom(orgId));
-  const cap = orgMaxRunners(orgId, ORG_MAX_RUNNERS);
   const plan = planSpawns(demand, rows.length - gone, room, cap);
   const planned = plan.reduce((n, p) => n + p.n, 0);
   // 6. warm: with what the queued jobs left, within the free host slots of each label's size.
@@ -789,7 +813,11 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   for (const p of warmPlan) {
     const l = parseLabel(p.label)!;
     const r = repos.get(warmPools.get(p.pool)!.repo)!;
-    const warm = await warmTemplateFor(orgId, r.repoId, l.image).catch(() => null);
+    // Not the repository's warm template in an organization's pool: no job
+    // is waiting for this VM, and the next job of any of the organization's
+    // repositories takes it, so one repository's baked store and images
+    // would run another's job. A repository's own pool keeps its template.
+    const warm = r.scope.kind === 'repo' ? await warmTemplateFor(orgId, r.repoId, l.image).catch(() => null) : null;
     const fits = warm && l.size.diskGb + warm.extraDiskGb <= limits.maxDiskGb;
     for (let i = 0; i < p.n; i++) {
       await startSpawn(orgId, r, l, fits && warm ? warm : { templateId: templatesReady.get(l.image)!, extraDiskGb: 0 }, decidedAt, true);

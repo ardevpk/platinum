@@ -844,7 +844,7 @@ dbTest('a queued job takes a warm VM, and the pool is refilled; queued jobs come
     expect((await vms()).length).toBe(2);
     await setJob(job!, 'in_progress', warm.runner_name);
     await pass();
-    let rows = await vms();
+    let rows: any[] = await vms();
     expect(rows[0]).toMatchObject({ sandbox_id: warm.sandbox_id, state: 'busy', job_id: String(job) });
     expect(rows.slice(1).map((r: any) => [r.state, r.spawn_why])).toEqual([['idle', 'warm']]);
     // Three more queued with a cap of 3 live VMs (one busy, one warm): the one VM left to start is the jobs'.
@@ -892,4 +892,62 @@ dbTest('a warm VM waits idleMinutes, not the 10-minute idle TTL, then is replace
     expect(rows[0]).toMatchObject({ sandbox_id: vm.sandbox_id, state: 'done', reason: 'idle past TTL' });
     expect(rows[1]).toMatchObject({ state: 'idle', spawn_why: 'warm' });
   }, { idleMinutes: 30 });
+}, 30_000);
+
+dbTest('at the org cap, another pool\'s idle warm VM gives way to a queued job', async () => {
+  // Two pools (each repository its own scope), one warm VM each, and a cap of 2: full.
+  await ran('acme/api');
+  await ran('acme/web');
+  await withRunnerConfig('', { maxRunners: 2 }, async () => {
+    await withWarmPool(1, 10, async () => {
+      await pass();
+      const warm = await vms();
+      expect(warm.map((r: any) => [r.repo, r.state, r.spawn_why]).sort()).toEqual([['acme/api', 'idle', 'warm'], ['acme/web', 'idle', 'warm']]);
+      // Two acme/api jobs: its warm VM covers one; the other needs a VM the cap has no room for.
+      await queue(2, 'acme/api');
+      await pass();
+      const rows = await vms();
+      const web = rows.find((r: any) => r.repo === 'acme/web')!;
+      expect([web.state, web.reason]).toEqual(['done', 'warm VM no longer wanted']);
+      expect((await live()).map((r: any) => [r.repo, r.spawn_why])).toEqual([['acme/api', 'warm'], ['acme/api', 'pass']]);
+    });
+  });
+}, 30_000);
+
+dbTest('an organization pool\'s warm VM starts from the label\'s template, never one repository\'s warm template', async () => {
+  // acme/api (repository id 11) has a promoted warm template, switched on.
+  const prev = cfgJson<Record<string, unknown>>(K.RUNNERS_CACHES);
+  const warmTpl = await makeTemplate(pg);
+  await pg`UPDATE templates SET org_id = ${org}, state = 'ready' WHERE id = ${warmTpl}`;
+  const key = `warm:${org}:11:2404`;
+  await pg`INSERT INTO runner_images (image, version, template, template_id, org_id, status, source)
+           VALUES (${key}, 'v1', 'warm-test', ${warmTpl}, ${org}, 'promoted', 'warm')`;
+  await setConfig(K.RUNNERS_CACHES, { ...(prev ?? {}), warm: { on: true, repos: { '11': ['2404'] }, maxGb: 4, minHours: 0 } }, 'controller.int.test');
+  await loadConfig();
+  try {
+    await ran('acme/api');
+    // A repository's own pool: its warm VM boots the repository's warm template.
+    await withWarmPool(1, 10, async () => {
+      calls.length = 0;
+      await pass();
+      expect(createBodies().map((b: any) => b.template)).toEqual([warmTpl]);
+    });
+    await pass();
+    await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
+    // An organization's pool: any repository's next job takes the VM, so the label's template.
+    await seedRepos('Organization');
+    await withWarmPool(1, 10, async () => {
+      calls.length = 0;
+      await pass();
+      expect(createBodies().map((b: any) => b.template)).toEqual([templateId]);
+    });
+  } finally {
+    await setConfig(K.RUNNERS_CACHES, prev, 'controller.int.test');
+    await loadConfig();
+    await pg`DELETE FROM runner_images WHERE image = ${key}`;
+    await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE template_id = ${warmTpl})`;
+    await pg`DELETE FROM sandboxes WHERE template_id = ${warmTpl}`;
+    await pg`DELETE FROM templates WHERE id = ${warmTpl}`;
+  }
 }, 30_000);
