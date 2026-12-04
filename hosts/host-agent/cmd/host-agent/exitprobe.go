@@ -239,17 +239,15 @@ func startExitProbe(sandboxID string, ask *exitProbeAsk, wire *egresspolicy.Wire
 	putExitProbe(sandboxID, p)
 	go func() {
 		defer cancel()
-		var moved atomic.Uint64
-		ans := runExitProbe(ctx, sandboxID, host, path, &moved)
+		ans := runExitProbe(ctx, sandboxID, host, path)
 		if ans.OK && p.grantDropped.Load() {
 			ans = exitProbeAnswer{Error: errGrantDropped}
 		}
-		p.finish(ans)
-		// Billed as the guest lookup was: on the sandbox's residential counter.
-		if v := moved.Load(); v > 0 {
-			residentialCounter(sandboxID).Add(v)
-		}
+		// Everything the lookup does to the sandbox's state (its counter's
+		// finalize) is done before `done` closes: whoever waits on the answer
+		// sees it all, and nothing of it runs after the restore or a test moved on.
 		p.endOf(sandboxID, false)
+		p.finish(ans)
 		if ans.OK {
 			log.Printf("[exit-probe] %s: %s answered %d in %dms", sandboxID, host, ans.Status, ans.TookMs)
 		} else {
@@ -348,23 +346,24 @@ func proxyRegisteredFor(sandboxID string) bool {
 	return false
 }
 
-// runExitProbe is one GET through the sandbox's residential grant.
-// Its bytes, both directions and the CONNECT included, are added to moved.
-func runExitProbe(ctx context.Context, sandboxID, host, path string, moved *atomic.Uint64) exitProbeAnswer {
+// runExitProbe is one GET through the sandbox's residential grant, ended by
+// ctx (exitProbeTimeout, or the failed restore's cancel) at every step. Its
+// bytes, both directions and the CONNECT included, are counted live on the
+// sandbox's residential counter, as a guest connection's are (dialForEntry):
+// a sandbox torn down mid-lookup has them in the final its teardown spools.
+func runExitProbe(ctx context.Context, sandboxID, host, path string) exitProbeAnswer {
 	fail := func(format string, a ...any) exitProbeAnswer {
 		return exitProbeAnswer{Error: fmt.Sprintf(format, a...)}
 	}
-	grant, err := upstreamURLFor(sandboxID)
+	grant, err := grantWithin(ctx, sandboxID)
 	if err != nil {
 		return fail("no residential grant: %v", err)
 	}
-	if ctx.Err() != nil {
-		return fail("stopped before the lookup")
-	}
 	target := net.JoinHostPort(host, "443")
-	c, err := connectVia(grant, target, moved)
-	if err != nil && retryableUpstream(err) {
-		c, err = connectVia(grant, target, moved)
+	n := residentialCounter(sandboxID)
+	c, err := connectViaCtx(ctx, grant, target, n)
+	if err != nil && ctx.Err() == nil && retryableUpstream(err) {
+		c, err = connectViaCtx(ctx, grant, target, n)
 	}
 	if err != nil {
 		return fail("the residential exit did not connect: %v", err)
@@ -390,6 +389,27 @@ func runExitProbe(ctx context.Context, sandboxID, host, path string, moved *atom
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, exitProbeBodyMax))
 	return exitProbeAnswer{OK: true, Status: resp.StatusCode, Body: exitProbeBody(raw)}
+}
+
+// grantWithin is upstreamURLFor, waited for no longer than ctx. The fetch it
+// starts is not stopped: it ends within fetchUpstreamURL's own 10 s and lands in
+// the cache the guest's connections read, so a late grant is not wasted.
+func grantWithin(ctx context.Context, sandboxID string) (*url.URL, error) {
+	type got struct {
+		u   *url.URL
+		err error
+	}
+	ch := make(chan got, 1)
+	go func() {
+		u, err := upstreamURLFor(sandboxID)
+		ch <- got{u, err}
+	}()
+	select {
+	case g := <-ch:
+		return g.u, g.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("the grant did not come in time (%w)", ctx.Err())
+	}
 }
 
 // exitProbeBody keeps the lookup answer's known string fields, or nil when it

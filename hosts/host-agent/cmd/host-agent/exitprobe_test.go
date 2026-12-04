@@ -380,3 +380,148 @@ func TestExitProbeOfAFailedRestoreIsBilledAndForgotten(t *testing.T) {
 		t.Fatal("the control plane is still served the failed restore's lookup")
 	}
 }
+
+// stallingProxy accepts connections and never answers a CONNECT: a provider that
+// takes the dial and then hangs. It reports each connection's close.
+func stallingProxy(t *testing.T) (*url.URL, chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{}, 8)
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			c.Close()
+		}
+		mu.Unlock()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+			go func() {
+				_, _ = io.Copy(io.Discard, c) // until the far side closes it
+				closed <- struct{}{}
+			}()
+		}
+	}()
+	u, _ := url.Parse("http://resi-user:resi-pass@" + ln.Addr().String())
+	return u, closed
+}
+
+func shortExitProbeTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := exitProbeTimeout
+	exitProbeTimeout = d
+	t.Cleanup(func() { exitProbeTimeout = prev })
+}
+
+func TestExitProbeEndsWithinItsBoundWhileTheProviderStalls(t *testing.T) {
+	const sbx = "sbx_exitprobe_stall"
+	exitProbeSandbox(t, sbx, &fakeConnectProxy{}, nil)
+	stalled, closed := stallingProxy(t)
+	upstreamFetchFn = func(string) (*url.URL, error) { return stalled, nil }
+
+	// The provider takes the dial and never answers the CONNECT: the lookup ends at its own
+	// bound, not at the 15 s CONNECT timeout a guest connection waits, and closes the connection.
+	shortExitProbeTimeout(t, 300*time.Millisecond)
+	t0 := time.Now()
+	ans := waitProbe(t, startExitProbe(sbx, &exitProbeAsk{URL: "https://example.com/json"}, residentialWire()))
+	if took := time.Since(t0); took > 3*time.Second {
+		t.Fatalf("the lookup ended after %v, want about its 300ms bound", took)
+	}
+	if ans.OK || !strings.Contains(ans.Error, "did not connect") {
+		t.Fatalf("answer = %+v, want no answer", ans)
+	}
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the stalled CONNECT's connection was left open")
+	}
+
+	// A failed restore's cancel stops a stalled CONNECT at once, whatever the bound.
+	shortExitProbeTimeout(t, time.Minute)
+	forgetUpstreamURL(sbx)
+	p := startExitProbe(sbx, &exitProbeAsk{URL: "https://example.com/json"}, residentialWire())
+	time.Sleep(100 * time.Millisecond) // the CONNECT is sent and waiting
+	t0 = time.Now()
+	p.restoreEnded(sbx, true)
+	if ans := waitProbe(t, p); ans.OK {
+		t.Fatalf("a cancelled lookup answered: %+v", ans)
+	}
+	if took := time.Since(t0); took > 3*time.Second {
+		t.Fatalf("the cancelled lookup ended %v after its restore failed", took)
+	}
+}
+
+func TestExitProbeEndsWithinItsBoundWhileTheGrantStalls(t *testing.T) {
+	const sbx = "sbx_exitprobe_grantstall"
+	proxy := newFakeConnectProxy(t, "127.0.0.1:1")
+	exitProbeSandbox(t, sbx, proxy, nil)
+	called, release := make(chan struct{}), make(chan struct{})
+	upstreamFetchFn = func(string) (*url.URL, error) {
+		called <- struct{}{}
+		<-release
+		return proxy.url, nil
+	}
+	shortExitProbeTimeout(t, 300*time.Millisecond)
+	p := startExitProbe(sbx, &exitProbeAsk{URL: "https://example.com/json"}, residentialWire())
+	<-called
+	t0 := time.Now()
+	ans := waitProbe(t, p)
+	close(release)
+	if took := time.Since(t0); took > 3*time.Second {
+		t.Fatalf("the lookup waited %v for a stalled grant, want about its 300ms bound", took)
+	}
+	if ans.OK || !strings.Contains(ans.Error, "did not come in time") {
+		t.Fatalf("answer = %+v, want no grant in time", ans)
+	}
+	if targets, _ := proxy.seen(); len(targets) != 0 {
+		t.Fatalf("CONNECTs %v after the bound", targets)
+	}
+}
+
+func TestExitProbeBytesOfASandboxTornDownMidLookupAreInItsFinal(t *testing.T) {
+	lookup := newFakeLookup(t)
+	hold := make(chan struct{})
+	lookup.hold = hold
+	proxy := newFakeConnectProxy(t, lookup.srv.Listener.Addr().String())
+	const sbx = "sbx_exitprobe_teardown"
+	exitProbeSandbox(t, sbx, proxy, nil)
+
+	p := startExitProbe(sbx, &exitProbeAsk{URL: "https://example.com/json"}, residentialWire())
+	deadline := time.Now().Add(5 * time.Second)
+	for len(lookup.asked()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The sandbox is torn down while the answer is outstanding (proxyUnregister's finalize).
+	finalizeResidential(sbx)
+	close(hold)
+	waitProbe(t, p)
+	// The CONNECT and the TLS handshake were counted live, so its final carries them; nothing
+	// starts a second counter in the same epoch after it, which the control plane's cumulative
+	// cursor would bill as 0 or as the difference.
+	var final *meterRecord
+	for _, r := range meterSpoolPending(time.Now()) {
+		if r.SandboxID == sbx {
+			r := r
+			final = &r
+		}
+	}
+	if final == nil || !final.Final || final.ResidentialBytes < 500 {
+		t.Fatalf("spooled final = %+v, want the lookup's CONNECT and handshake bytes in it", final)
+	}
+	if residentialCounterLive(sbx) {
+		t.Fatal("the lookup started a new residential counter after its sandbox's final")
+	}
+}

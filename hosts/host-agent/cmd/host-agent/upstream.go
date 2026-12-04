@@ -213,13 +213,36 @@ func retryableUpstream(err error) bool {
 // connectVia opens a CONNECT tunnel to target through the proxy at u. The bytes
 // of the handshake count, because the provider bills them.
 func connectVia(u *url.URL, target string, n *atomic.Uint64) (net.Conn, error) {
+	return connectViaCtx(context.Background(), u, target, n)
+}
+
+// connectViaCtx is connectVia ended by ctx as well: the dial, and the CONNECT
+// exchange, whose deadline is the earlier of ctx's and dialTimeout and whose
+// connection a cancel closes. With context.Background it is connectVia exactly.
+func connectViaCtx(ctx context.Context, u *url.URL, target string, n *atomic.Uint64) (net.Conn, error) {
 	d := &net.Dialer{Timeout: dialTimeout, Control: upstreamControl}
-	raw, err := d.Dial("tcp4", u.Host)
+	raw, err := d.DialContext(ctx, "tcp4", u.Host)
 	if err != nil {
 		return nil, fmt.Errorf("residential proxy dial: %w", err)
 	}
 	c := &countingConn{Conn: raw, n: n}
-	_ = c.SetDeadline(time.Now().Add(dialTimeout))
+	deadline := time.Now().Add(dialTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = c.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	tunnel, err := connectExchange(c, u, target)
+	if !stop() && err == nil {
+		// Cancelled as the reply arrived: the connection is already closed.
+		tunnel.Close()
+		return nil, fmt.Errorf("residential proxy: %w", ctx.Err())
+	}
+	return tunnel, err
+}
+
+// connectExchange sends the CONNECT on c and reads the proxy's answer.
+func connectExchange(c *countingConn, u *url.URL, target string) (net.Conn, error) {
 	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
 	if u.User != nil {
 		pw, _ := u.User.Password()
