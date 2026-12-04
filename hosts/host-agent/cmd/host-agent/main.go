@@ -980,6 +980,9 @@ func main() {
 	// ctx.Done, but this covers the paths where the loop never started (secrets
 	// disabled, an early fatal) and costs nothing when there is nothing armed.
 	defer zeroizeAllSecrets("graceful shutdown")
+	// The residential counters exist only in this process: spool them, so the
+	// next one bills the bytes moved since the last report (upstream.go).
+	defer finalizeAllResidential()
 
 	// 1. Register (reuse persisted host id if any). If we have a persisted
 	// host api key from a prior register, prefer it over the env-provided

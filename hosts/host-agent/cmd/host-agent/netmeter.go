@@ -715,8 +715,8 @@ type meterRecord struct {
 	SandboxID   string `json:"sandboxId"`
 	Epoch       string `json:"epoch"`
 	EgressBytes uint64 `json:"egressBytes"`
-	// ResidentialBytes is set only on residential records (Epoch == resiEpoch,
-	// see upstream.go), whose EgressBytes is always 0.
+	// ResidentialBytes is set only on residential records (an "rp" epoch, see
+	// upstream.go), whose EgressBytes is always 0.
 	ResidentialBytes uint64 `json:"residentialBytes,omitempty"`
 	Final            bool   `json:"final,omitempty"`
 	At               int64  `json:"at,omitempty"`
@@ -776,7 +776,9 @@ func meterSpoolLoadLocked(now time.Time) (recs []meterRecord, dropped int, err e
 			continue
 		}
 		k := meterKey{r.SandboxID, r.Epoch}
-		if prev, ok := best[k]; !ok || r.EgressBytes > prev.EgressBytes {
+		// A residential record carries its count in ResidentialBytes, so compare
+		// the sum: EgressBytes alone kept the first residential line, not the largest.
+		if prev, ok := best[k]; !ok || r.EgressBytes+r.ResidentialBytes > prev.EgressBytes+prev.ResidentialBytes {
 			best[k] = r
 		}
 	}
@@ -929,7 +931,7 @@ func meterReportOnce(now time.Time) {
 		live = meterLiveRecords(st, meterLastAcked, now)
 		// Forget keys whose counter is gone; a final carries them now.
 		for k := range meterLastAcked {
-			if k.epoch == resiEpoch {
+			if isResiEpoch(k.epoch) {
 				continue
 			}
 			if n, ok := meterCounterName(k.sandboxID, k.epoch); !ok || st.counters[n] == 0 {
@@ -938,7 +940,7 @@ func meterReportOnce(now time.Time) {
 		}
 	}
 	for k := range meterLastAcked {
-		if k.epoch == resiEpoch && !residentialCounterLive(k.sandboxID) {
+		if isResiEpoch(k.epoch) && !residentialEpochLive(k.sandboxID, k.epoch) {
 			delete(meterLastAcked, k)
 		}
 	}
