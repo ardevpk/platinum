@@ -70,6 +70,22 @@
   ],
   "tests": [
     {
+      "id": "apps/api/src/browsers/recordings.int.test.ts (final review: slow or FIFO guest files, the cutoff before chunks)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts on a clone of a migrated platinum_test_br4031 (13 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each part reverted alone fails its test (5 of 5): fixed batches of 4 kept five other browsers 6 s behind a slow one; 60 s reads made the pass 31 s; a FIFO meta.json left in place; a FIFO chunk threw; the cutoff in the loop left a recording with no next chunk open."
+    },
+    {
+      "id": "apps/api/src/browsers/recordingGuest.test.ts (the read: no link, no blocking, regular files only, a kill timer)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/recordingGuest.test.ts (11 pass 0 fail): a FIFO, a FIFO held open by a writer and /dev/zero refused (exit 3) in 34-35 ms",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 8969c1024's recordingGuest.ts the read had no kill timer; its dd iflag=nofollow open of a FIFO blocked until an outer 3 s kill (exit 137 after 3003 ms)."
+    },
+    {
       "id": "apps/api/src/browsers/recordings.int.test.ts (review round 3: tiny chunks, counts with deleted rows)",
       "kind": "integration",
       "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts on a clone of a migrated platinum_test_br4031 (11 pass 0 fail)",

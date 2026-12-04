@@ -188,15 +188,23 @@ export async function finishRecording(b: BrowserRef, reason: 'paused' | 'deleted
 
 // ── reading out ─────────────────────────────────────────────────────────────
 
-/** A file of the recorder's, read as its user without following a link (stageReadCmd) into a
- *  staging file of root's, which is read and removed. Over `max` bytes is refused. */
+/** A file of the recorder's, read as its user without following a link or blocking (stageReadCmd)
+ *  into a staging file of root's, which is read and removed. Over `max` bytes is refused, and so is
+ *  anything but a regular file. Each read gets at most READ_MAX_MS, and never past `deadline`: no
+ *  guest holds a read-out longer than that. */
 export class OversizedError extends Error {}
-async function readGuestFile(sandboxId: string, path: string, max: number): Promise<Uint8Array> {
+export class NotRegularError extends Error {}
+export const READ_MAX_MS = 5_000;
+async function readGuestFile(sandboxId: string, path: string, max: number, deadline: number): Promise<Uint8Array> {
+  const ms = Math.min(READ_MAX_MS, deadline - Date.now());
+  if (ms < 1000) throw new Error(`${path}: no time left in this read-out`);
   const stage = `${STAGE_DIR}/${randomBytes(8).toString('hex')}`;
   try {
-    const staged = await execInvm(sandboxId, stageReadCmd(path, stage, max), 60_000);
-    if (exitOf(staged) !== 0) throw new Error(`${path} could not be read`);
-    const r = await readFileStream(sandboxId, stage, 60_000);
+    const staged = await execInvm(sandboxId, stageReadCmd(path, stage, max, ms / 1000), ms + 1000);
+    const code = exitOf(staged);
+    if (code === 3) throw new NotRegularError(`${path} is not a regular file`);
+    if (code !== 0) throw new Error(`${path} could not be read (${code})`);
+    const r = await readFileStream(sandboxId, stage, ms + 1000);
     if (r.size > max) { await r.body.cancel().catch(() => {}); throw new OversizedError(`${path} is over ${max} bytes`); }
     const bytes = new Uint8Array(await new Response(r.body).arrayBuffer());
     if (bytes.length !== r.size) throw new Error(`${path}: read ${bytes.length} of ${r.size} bytes`);
@@ -222,6 +230,10 @@ const unlease = (browserId: string) => db.update(browsers).set({ recordingLeaseU
 
 /** The guest's times, kept inside what the browser's own life allows. */
 const clampTime = (t: number, notBefore: number) => Math.min(Math.max(t, notBefore), Date.now());
+
+/** Still open past the length its browser was created with, and LIMIT_SLACK_MS more. */
+const overdue = (meta: GuestMeta, startedMs: number, limits: Limits) =>
+  meta.ended_at === null && startedMs + limits.maxSegmentMs + LIMIT_SLACK_MS < Date.now();
 
 /**
  * Whether chunk `seq` of `size` bytes is one the recorder could have written: 'take' it, 'wait' for
@@ -294,9 +306,11 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
     let made = 0, passChunks = 0, browserLive: number | null = null, orgLastHour: number | null = null;
     pass: for (const gid of ids) {
       if (Date.now() > deadline) break;
-      // No meta.json yet: a directory the recorder is making (it writes one at once); next pass.
-      const metaBytes = await readGuestFile(sid, metaFile(gid), META_MAX_BYTES).catch(() => null);
-      if (!metaBytes) continue;
+      // No meta.json yet: a directory the recorder is making (it writes one at once); next pass. One
+      // that is not a regular file (a FIFO) is not the recorder's: the directory goes.
+      const metaBytes = await readGuestFile(sid, metaFile(gid), META_MAX_BYTES, deadline).catch((e) => e as Error);
+      if (metaBytes instanceof NotRegularError) { console.warn(`[browsers] recording ${gid} of ${b.id}: ${metaBytes.message}; removed from the guest`); await deletePath(sid, guestDir(gid), true); continue; }
+      if (metaBytes instanceof Error) continue;
       const meta = parseMeta(Buffer.from(metaBytes).toString('utf8'), gid);
       // The recorder writes meta.json whole (renamed into place): one that does not read is not its.
       if (!meta) { console.warn(`[browsers] recording ${gid} of ${b.id}: its meta.json does not read; removed from the guest`); await deletePath(sid, guestDir(gid), true); continue; }
@@ -317,6 +331,11 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
         const first = verdict(meta, 0, sizes.get(0)!);
         if (first === 'wait') continue;
         if (first === 'bad') { console.warn(`[browsers] recording ${gid} of ${b.id}: its first chunk is ${sizes.get(0)} bytes; removed from the guest`); await deletePath(sid, guestDir(gid), true); continue; }
+        if (overdue(meta, clampTime(meta.started_at, browserCreated - 60_000), limits)) {
+          console.warn(`[browsers] recording ${gid} of ${b.id}: first seen still open past its ${Math.round(limits.maxSegmentMs / 60_000)} min; removed from the guest`);
+          await deletePath(sid, guestDir(gid), true);
+          continue;
+        }
         // What a guest can make the control plane keep is bounded (RECORDING_CAPS): the rest waits.
         if (made >= RECORDING_CAPS.newPerPass) { out.skipped = 'new recordings per read-out'; continue; }
         browserLive ??= await countRecordings(eq(browserRecordings.browserId, b.id));
@@ -347,6 +366,13 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
       };
       const aad = recordingAad(rec.orgId, rec.browserId, rec.id);
       const key = openDataKey(rec.keyEnc, aad);
+      // Still open well past the length it was created with, whatever its chunks: a recorder that
+      // does not end it. Checked before any chunk, so a missing or waiting one cannot keep it open.
+      if (overdue(meta, rec.startedAt.getTime(), limits)) {
+        await endHere(`still open ${Math.round((Date.now() - rec.startedAt.getTime()) / 60_000)} min after it started, past its ${Math.round(limits.maxSegmentMs / 60_000)} min`, 'limit');
+        await billStored(rec.id);
+        continue;
+      }
       let taken = 0;
       while (sizes.has(rec.chunks) && Date.now() <= deadline) {
         const seq = rec.chunks;
@@ -356,11 +382,6 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
         const v = verdict(meta, seq, size);
         if (v === 'wait') break;
         if (v === 'bad') { await endHere(`chunk ${seq} is ${size} bytes, under ${MIN_CHUNK_BYTES} and not its last`, 'error'); break; }
-        // Still open well past the length it was created with: a recorder that does not end it.
-        if (meta.ended_at === null && rec.startedAt.getTime() + limits.maxSegmentMs + LIMIT_SLACK_MS < Date.now()) {
-          await endHere(`still open ${Math.round((Date.now() - rec.startedAt.getTime()) / 60_000)} min after it started, past its ${Math.round(limits.maxSegmentMs / 60_000)} min`, 'limit');
-          break;
-        }
         if (size <= 0 || size > MAX_CHUNK_BYTES || rec.bytes + size > cap) { await endHere(`chunk ${seq} is ${size} bytes (recording at ${rec.bytes})`, 'error'); break; }
         if (passBytes >= (opts.maxBytes ?? PASS_MAX_BYTES)) break pass;
         if (orgStored + sealedSize(size) > orgCap) {
@@ -369,8 +390,11 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
           break pass;
         }
         let plain: Uint8Array;
-        try { plain = await readGuestFile(sid, chunkFile(gid, seq), MAX_CHUNK_BYTES); }
-        catch (e) { if (e instanceof OversizedError) { await endHere(`chunk ${seq} reads over ${MAX_CHUNK_BYTES} bytes`, 'error'); break; } throw e; }
+        try { plain = await readGuestFile(sid, chunkFile(gid, seq), MAX_CHUNK_BYTES, deadline); }
+        catch (e) {
+          if (e instanceof OversizedError || e instanceof NotRegularError) { await endHere(`chunk ${seq}: ${(e as Error).message}`, 'error'); break; }
+          throw e;
+        }
         if (!plain.length || rec.bytes + plain.length > cap) { await endHere(`chunk ${seq} reads ${plain.length} bytes (recording at ${rec.bytes})`, 'error'); break; }
         const read = verdict(meta, seq, plain.length);
         if (read === 'wait') break;
@@ -540,12 +564,18 @@ export async function collectPass(): Promise<{ browsers: number; chunks: number;
   const rows = await db.select({ id: browsers.id, orgId: browsers.orgId, sandboxId: browsers.sandboxId }).from(browsers)
     .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
     .where(and(eq(browsers.record, true), isNull(browsers.deletedAt), isNotNull(browsers.readyAt), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt)));
-  let chunks = 0;
-  for (let i = 0; i < rows.length; i += COLLECT_CONCURRENCY) {
-    const batch = await Promise.all(rows.slice(i, i + COLLECT_CONCURRENCY).map((b) => collect(b, { deadline: Date.now() + COLLECT_MS })
-      .catch((e) => { console.warn(`[browsers] recording read-out of ${b.id} failed: ${(e as Error).message}`); return null; })));
-    for (const r of batch) chunks += r?.chunks ?? 0;
-  }
+  // A pool of COLLECT_CONCURRENCY workers, each taking the next browser when it is done: a browser
+  // that is slow to read (each read is capped, readGuestFile) holds one worker, not a whole batch.
+  let chunks = 0, next = 0;
+  const worker = async () => {
+    while (next < rows.length) {
+      const b = rows[next++]!;
+      const r = await collect(b, { deadline: Date.now() + COLLECT_MS })
+        .catch((e) => { console.warn(`[browsers] recording read-out of ${b.id} failed: ${(e as Error).message}`); return null; });
+      chunks += r?.chunks ?? 0;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(COLLECT_CONCURRENCY, rows.length) }, worker));
   const settled = await settleOpen();
   await billStored();
   return { browsers: rows.length, chunks, settled };

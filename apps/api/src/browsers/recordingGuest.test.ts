@@ -83,24 +83,38 @@ test('every hold is a file of its own: a pause\'s beside a handoff\'s, released 
   rmSync(root, { recursive: true, force: true });
 });
 
-test('a file of the recorder\'s is read without following a link, at most its cap and one block, into root\'s stage', () => {
+test('a file of the recorder\'s is read without following a link or blocking, regular files only, at most its cap and a byte, under a kill timer', () => {
   expect(() => stageReadCmd('/etc/shadow', `${STAGE_DIR}/x`, 10)).toThrow();
   expect(() => stageReadCmd(`${REC_DIR}/../etc/shadow`, `${STAGE_DIR}/x`, 10)).toThrow();
   expect(() => stageReadCmd(`${REC_DIR}/a/000000.m4s`, '/tmp/x', 10)).toThrow();
-  const cmd = stageReadCmd(`${REC_DIR}/a/000000.m4s`, `${STAGE_DIR}/x`, MAX_CHUNK_BYTES);
-  expect(cmd[2]).toContain(`setpriv --reuid=${REC_UID} --regid=${REC_UID} --clear-groups -- dd if="$1" iflag=nofollow`);
-  // Here as this user (setpriv needs root): the same dd.
+  const cmd = stageReadCmd(`${REC_DIR}/a/000000.m4s`, `${STAGE_DIR}/x`, MAX_CHUNK_BYTES, 3.7);
+  expect(cmd[2]).toContain(`timeout -s KILL 3 setpriv --reuid=${REC_UID} --regid=${REC_UID} --clear-groups -- `);
+  // Here as this user (setpriv needs root), under an outer 4 s kill: the same read.
   const root = mkdtempSync(join(tmpdir(), 'rec-stage-'));
-  const local = (file: string, stage: string, max: number) => Bun.spawnSync(['sh', '-c', stageReadCmd(`${REC_DIR}/x`, `${STAGE_DIR}/y`, max)[2]!.replace(/setpriv [^-]*-- (--clear-groups -- )?/, '').replace(/setpriv .*? -- dd/, 'dd'), 'recording-read', file, stage]).exitCode;
+  const local = (file: string, max: number) => {
+    const c = stageReadCmd(`${REC_DIR}/x`, `${STAGE_DIR}/y`, max);
+    const out = join(root, `out-${randomBytes(4).toString('hex')}`);
+    const t0 = performance.now();
+    const r = Bun.spawnSync(['timeout', '-s', 'KILL', '4', 'sh', '-c', c[2]!.replace(/setpriv .*? -- /, ''), c[3]!, file, out, ...c.slice(6)]);
+    return { code: r.exitCode, ms: performance.now() - t0, bytes: existsSync(out) ? readFileSync(out) : Buffer.alloc(0) };
+  };
   writeFileSync(join(root, 'chunk'), randomBytes(200_000));
   symlinkSync(join(root, 'chunk'), join(root, 'link'));
-  expect(local(join(root, 'chunk'), join(root, 'out1'), MAX_CHUNK_BYTES)).toBe(0);
-  expect(readFileSync(join(root, 'out1')).equals(readFileSync(join(root, 'chunk')))).toBe(true);
-  expect(local(join(root, 'link'), join(root, 'out2'), MAX_CHUNK_BYTES)).not.toBe(0);
-  expect(statSync(join(root, 'out2')).size).toBe(0);
-  // At most the cap and one 64 KiB block: an endless file stops there, and is seen to be too large.
-  expect(local('/dev/zero', join(root, 'out3'), 100_000)).toBe(0);
-  expect(statSync(join(root, 'out3')).size).toBe((Math.ceil(100_000 / 65536) + 1) * 65536);
+  const ok = local(join(root, 'chunk'), MAX_CHUNK_BYTES);
+  expect(ok.code).toBe(0);
+  expect(ok.bytes.equals(readFileSync(join(root, 'chunk')))).toBe(true);
+  expect(local(join(root, 'link'), MAX_CHUNK_BYTES).code).toBe(2);
+  // At most the cap and one byte: too large is seen, and an endless file stops there.
+  expect(local(join(root, 'chunk'), 100_000).bytes.length).toBe(100_001);
+  // A FIFO, with no writer and with one holding it open, and a device: refused at once, never waited on.
+  Bun.spawnSync(['mkfifo', join(root, 'fifo')]);
+  const bare = local(join(root, 'fifo'), MAX_CHUNK_BYTES);
+  const writer = Bun.spawn(['sh', '-c', `exec 3>"${join(root, 'fifo')}"; sleep 10`]);
+  const held = local(join(root, 'fifo'), MAX_CHUNK_BYTES);
+  writer.kill(9);
+  const dev = local('/dev/zero', MAX_CHUNK_BYTES);
+  console.log(`[recording read] fifo ${bare.code} in ${Math.round(bare.ms)} ms, fifo with a writer ${held.code} in ${Math.round(held.ms)} ms, /dev/zero ${dev.code} in ${Math.round(dev.ms)} ms`);
+  for (const r of [bare, held, dev]) { expect(r.code).toBe(3); expect(r.ms).toBeLessThan(2000); expect(r.bytes.length).toBe(0); }
   rmSync(root, { recursive: true, force: true });
 });
 

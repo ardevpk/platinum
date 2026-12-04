@@ -22,6 +22,9 @@ const guests = new Map<string, Map<string, Uint8Array>>();
 const fs = (sid: string) => { if (!guests.has(sid)) guests.set(sid, new Map()); return guests.get(sid)!; };
 const put = (sid: string, path: string, body: Uint8Array | string) => fs(sid).set(path, typeof body === 'string' ? Buffer.from(body) : body);
 const reads: string[] = [];
+const readTimeouts: number[] = [];
+const slowReads = new Map<string, number>();
+const fifos = new Set<string>();
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
@@ -43,12 +46,18 @@ mock.module('../invmAgent', () => ({
     return { size: b.length, mode: 0o600, body: new Response(b).body!, stream: null, returned: b.length, eof: true };
   },
   // The staged read (recordingGuest.ts stageReadCmd): the recorder's file copied to root's stage.
-  execInvm: async (sid: string, cmd: string[]) => {
+  // A guest whose reads hang (slowReads, ms: what a FIFO did to dd), files that are FIFOs (exit 3).
+  execInvm: async (sid: string, cmd: string[], timeoutMs = 30_000) => {
     if (cmd[3] !== 'recording-read') return { ok: true, exit_code: 0, stdout: '' };
+    readTimeouts.push(timeoutMs);
+    const slow = slowReads.get(sid);
+    if (slow) { await Bun.sleep(Math.min(slow, timeoutMs)); if (slow > timeoutMs) return { ok: false, exit_code: -1, error: 'timeout' }; }
+    if (fifos.has(cmd[4]!)) return { ok: true, exit_code: 3, stdout: '' };
     const b = fs(sid).get(cmd[4]!);
-    if (!b) return { ok: true, exit_code: 1, stdout: '' };
+    if (!b) return { ok: true, exit_code: 2, stdout: '' };
     reads.push(cmd[4]!);
-    fs(sid).set(cmd[5]!, b.subarray(0, (Math.ceil(Number(/count=(\d+)/.exec(cmd[2]!)![1]) * 65536))));
+    const max = cmd[6] ? Number(cmd[6]) + 1 : Math.ceil(Number(/count=(\d+)/.exec(cmd[2]!)?.[1] ?? 1e9) * 65536);
+    fs(sid).set(cmd[5]!, b.subarray(0, max));
     return { ok: true, exit_code: 0, stdout: '' };
   },
   deletePath: async (sid: string, path: string, recurse = false) => {
@@ -60,7 +69,7 @@ mock.module('../invmAgent', () => ({
 const { memoryRecordingStore, setRecordingStoreForTests } = await import('./recordingStore');
 const store = memoryRecordingStore('rec-int-bucket');
 setRecordingStoreForTests(store);
-const { collect, settleOpen, sweepExpired, eraseRecording, billStored, verdict, RECORDING_CAPS } = await import('./recordingCollect');
+const { collect, collectPass, settleOpen, sweepExpired, eraseRecording, billStored, verdict, RECORDING_CAPS, READ_MAX_MS } = await import('./recordingCollect');
 const { listRecordings, getRecording, deleteRecording, recordingResponse, mintRecordingToken, recordingUrl } = await import('./recordings');
 const { BrowserError } = await import('./service');
 const { K, loadConfig, setConfig, __resetPolicyForTest } = await import('../config');
@@ -346,8 +355,9 @@ dbTest('the control plane holds a recording to what its browser was created with
   guestMeta(b.sandboxId, late, { chunks: 1, bytes: 1000, started: Date.now() - 30 * 60_000 });
   put(b.sandboxId, chunkPath(late, 0), randomBytes(20_000));
   await collect(b);
+  // First seen already past it: nothing kept, removed.
   const [l] = await pg`SELECT * FROM browser_recordings WHERE guest_id = ${late}`;
-  expect([l.end_reason, l.chunks]).toEqual(['limit', 0]);
+  expect(l).toBeUndefined();
   expect([...fs(b.sandboxId).keys()].some((p) => p.includes(late))).toBe(false);
   // A 1 GiB recording on a browser created so, after the config went down to 16 MiB: still taken.
   const ACTOR = 'recordings.int.test';
@@ -541,3 +551,62 @@ dbTest('deleting recordings never makes room: the per-org hourly and per-browser
   const left = (await pg`SELECT id FROM browser_recordings WHERE id IN (${old}, ${recent})`).map((r: any) => r.id);
   expect(left).toEqual([recent]);
 }, 30_000);
+
+dbTest('a recording kept open past its length is ended whatever its next chunk: missing, or small and waiting', async () => {
+  const b = await browser(await org());
+  await pg`UPDATE browsers SET created_at = now() - interval '2 hours', recording_limits = ${pg.json({ maxSegmentMs: 5 * 60_000, maxSegmentBytes: 1024 ** 3 })} WHERE id = ${b.id}`;
+  const base = Date.now() - 60_000;
+  const gidN = (i: number) => `${base + i}-${(i % 1296).toString(36).padStart(4, 'a')}`;
+  const row = async (g: string) => (await pg`SELECT chunks, end_reason FROM browser_recordings WHERE guest_id = ${g}`)[0];
+  for (const [i, next] of [[1, 'missing'], [2, 'small']] as const) {
+    const g = gidN(i);
+    guestMeta(b.sandboxId, g, { chunks: 1, bytes: 20_000, started: Date.now() - 60_000 });
+    put(b.sandboxId, chunkPath(g, 0), randomBytes(20_000));
+    await collect(b);
+    expect(await row(g)).toMatchObject({ chunks: 1, end_reason: null });
+    // An hour later (its 5 min long past), still open, its next chunk missing or too small to take yet.
+    await pg`UPDATE browser_recordings SET started_at = now() - interval '1 hour' WHERE guest_id = ${g}`;
+    if (next === 'small') { guestMeta(b.sandboxId, g, { chunks: 2, bytes: 20_010, started: Date.now() - 60_000 }); put(b.sandboxId, chunkPath(g, 1), randomBytes(10)); }
+    await collect(b);
+    expect(await row(g)).toMatchObject({ chunks: 1, end_reason: 'limit' });
+    expect([...fs(b.sandboxId).keys()].some((k) => k.includes(g))).toBe(false);
+  }
+}, 30_000);
+
+dbTest('a guest file that is not a regular file ends the recording, or removes the directory; a guest that is slow to read holds one worker and at most READ_MAX_MS a read', async () => {
+  const o = await org();
+  const base = Date.now() - 60_000;
+  const gidN = (i: number) => `${base + i}-${(i % 1296).toString(36).padStart(4, 'a')}`;
+  const one = async (i: number) => {
+    const b = await browser(o);
+    guestMeta(b.sandboxId, gidN(i), { chunks: 1, bytes: 20_000, ended: Date.now(), reason: 'paused' });
+    put(b.sandboxId, chunkPath(gidN(i), 0), randomBytes(20_000));
+    return b;
+  };
+  // A FIFO for meta.json: the directory goes; for a chunk: the recording ends, malformed.
+  const f1 = await one(1), f2 = await one(2);
+  fifos.add(`/var/lib/pt-recorder/${gidN(1)}/meta.json`);
+  fifos.add(chunkPath(gidN(2), 0));
+  guestMeta(f2.sandboxId, gidN(2), { chunks: 2, bytes: 40_000, ended: Date.now(), reason: 'paused' });
+  put(f2.sandboxId, chunkPath(gidN(2), 1), randomBytes(20_000));
+  await collect(f1); await collect(f2);
+  expect([...fs(f1.sandboxId).keys()].some((k) => k.includes(gidN(1)))).toBe(false);
+  expect((await pg`SELECT count(*)::int AS n FROM browser_recordings WHERE guest_id = ${gidN(1)}`)[0].n).toBe(0);
+  expect((await pg`SELECT chunks, end_reason FROM browser_recordings WHERE guest_id = ${gidN(2)}`)[0]).toMatchObject({ chunks: 0, end_reason: 'error' });
+  fifos.clear();
+  // Six browsers, one whose every read hangs 20 s: the other five are read out at once.
+  const bs = [];
+  for (let i = 10; i < 16; i++) bs.push(await one(i));
+  slowReads.set(bs[0]!.sandboxId, 20_000);
+  readTimeouts.length = 0;
+  const t0 = Date.now();
+  try { await collectPass(); } finally { slowReads.clear(); }
+  const took = Date.now() - t0;
+  const stored = await pg`SELECT browser_id, updated_at FROM browser_recordings WHERE browser_id IN ${pg(bs.slice(1).map((b) => b.id))}`;
+  const lastStored = Math.max(...stored.map((r: any) => new Date(r.updated_at).getTime())) - t0;
+  console.log(`[recordings int] slow guest: pass took ${took} ms; the other five stored by ${lastStored} ms; longest read allowed ${Math.max(...readTimeouts)} ms`);
+  expect(stored.length).toBe(5);
+  expect(lastStored).toBeLessThan(3_000);
+  expect(Math.max(...readTimeouts)).toBeLessThanOrEqual(READ_MAX_MS + 1000);
+  expect(took).toBeLessThan(12_000);
+}, 90_000);
