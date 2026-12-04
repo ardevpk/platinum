@@ -80,3 +80,13 @@ test('wiring: the create applies the marker right after the caller\'s metadata i
   const dispatch = readFileSync(new URL('../compat/core/dispatch.ts', import.meta.url), 'utf8');
   expect(dispatch).toMatch(/dispatcher\.request\(path \+ qs, init, \{ __auth: auth, \.\.\.\(service \? \{ __serviceMetadata: service \} : \{\}\) \}\)/);
 });
+
+// A managed-proxy browser's residential proxy carries web traffic only, with no bypass
+// (network.ts browserResidential). It is keyed on the service channel, so no caller's create
+// can ask for it and a plain sandbox's residential proxy keeps its documented shape. The
+// create route needs hosts to run, so the step is pinned in its source, beside the normalize.
+test('wiring: only a create on the service channel narrows its residential proxy to the browser\'s', () => {
+  const src = readFileSync(new URL('./sandboxes.ts', import.meta.url), 'utf8');
+  expect(src).toMatch(/netPolicy = normalizeNetwork\(raw\) \?\? c\.get\('inheritedNetwork'\) \?\? null;\s*(\/\/[^\n]*\n\s*)*if \(serviceMeta && netPolicy\?\.residential\) netPolicy = browserResidential\(netPolicy\);/);
+  expect(src.match(/browserResidential\(/g)).toHaveLength(1);
+});

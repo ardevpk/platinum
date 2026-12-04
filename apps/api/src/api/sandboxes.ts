@@ -21,7 +21,7 @@ import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
-  blockedView, BLOCKED_CAPACITY,
+  blockedView, BLOCKED_CAPACITY, browserResidential, browserNetworkUpdate,
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
@@ -4368,6 +4368,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // source's (asCaller's inheritedNetwork). It is checked below exactly
       // like a policy the caller sent.
       netPolicy = normalizeNetwork(raw) ?? c.get('inheritedNetwork') ?? null;
+      // A managed-proxy browser's sandbox (only the browsers service's create carries the
+      // service channel): its residential proxy carries the browser's web traffic and nothing
+      // else, with no bypass (network.ts browserResidential).
+      if (serviceMeta && netPolicy?.residential) netPolicy = browserResidential(netPolicy);
     } catch (e: any) {
       return c.json({ error: String(e?.message ?? e), code: e instanceof ResidentialProxyUnavailable ? e.code : 'network_policy_invalid' }, 400);
     }
@@ -12493,11 +12497,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = new ResidentialProxyUnavailable();
       return c.json({ error: e.message, code: e.code }, 400);
     }
+    // A browser's sandbox (metadata.browser_id, which only the browsers service sets) keeps
+    // the browser's residential shape whatever the request says of it (network.ts
+    // browserNetworkUpdate). browser_id never changes, so the unlocked read is enough.
+    const lite = await loadSbxLite(c);
+    if (lite.sbx && !lite.sbx.deletedAt && typeof (lite.sbx.metadata as any)?.browser_id === 'string') {
+      let upd: ReturnType<typeof browserNetworkUpdate>;
+      try { upd = browserNetworkUpdate(policy, storedPolicy(lite.sbx)); }
+      catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400); }
+      if ('refused' in upd) return c.json({ error: upd.refused, code: 'browser_managed_proxy' }, 409);
+      policy = upd.policy;
+    }
     // Same paid-org rule as create, asked of the SANDBOX's org: that is the org
     // the host's grant re-check asks about. A missing or deleted row falls
     // through to applyNetworkPolicy's own 404.
     if (policy.residential) {
-      const { sbx } = await loadSbxLite(c);
+      const { sbx } = lite;
       if (sbx && !sbx.deletedAt && !(await residentialProxyPaidFor(sbx.orgId))) {
         const e = new ResidentialProxyRequiresPayment();
         return c.json({ error: e.message, code: e.code }, 402);
