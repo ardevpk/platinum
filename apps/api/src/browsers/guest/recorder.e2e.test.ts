@@ -96,6 +96,12 @@ async function client(url: string): Promise<Client> {
 
 const RECORDER = join(import.meta.dir, 'recorder.cjs');
 type Recorder = { dir: string; proc: ReturnType<typeof Bun.spawn>; stop: (sig?: number) => Promise<void> };
+/** For the tests of the frame rates: the CPU-pressure backoff out of reach. It reads the machine's
+ *  /proc/pressure/cpu, which on a shared test machine is other jobs' (52% on 2026-12-04, when every
+ *  rate test read the 1 fps POLL_FPS); the rates are what they measure. The page-view test keeps it,
+ *  as a guest does. */
+const CALM = { busyPressure: 2 };
+
 async function startRecorder(name: string, extra: object = {}, dir = join(root, name), nodeArgs: string[] = []): Promise<Recorder> {
   mkdirSync(dir, { recursive: true });
   const cfg = join(root, `${name}.json`);
@@ -318,7 +324,7 @@ test.skipIf(skip)('a recorder killed mid-recording keeps it to its last whole fr
 
 test.skipIf(skip)('a changing tab is taken at up to MAX_FPS; a still one is written once, then only as keepalives', async () => {
   await go('/anim');
-  const r = await startRecorder('rate', { maxFps: 5, stillMs: 2000, sustainedMs: 60_000 });
+  const r = await startRecorder('rate', { ...CALM, maxFps: 5, stillMs: 2000, sustainedMs: 60_000 });
   await Bun.sleep(4000);
   const stillAt = Date.now();
   await go('/still');
@@ -340,7 +346,7 @@ test.skipIf(skip)('a changing tab is taken at up to MAX_FPS; a still one is writ
 
 test.skipIf(skip)('a tab that changes without pause for SUSTAINED_MS is taken at SUSTAINED_FPS', async () => {
   await go('/anim');
-  const r = await startRecorder('sustained', { maxFps: 5, sustainedFps: 2, sustainedMs: 1500 });
+  const r = await startRecorder('sustained', { ...CALM, maxFps: 5, sustainedFps: 2, sustainedMs: 1500 });
   await Bun.sleep(6000);
   await r.stop();
   const [id] = recordings(r.dir);
@@ -609,7 +615,7 @@ function rateBetween(dir: string, from: number, to: number): number {
 
 test.skipIf(skip)('a busy hidden tab with newer activity does not slow the recording of the visible one', async () => {
   await go('/blue');
-  const r = await startRecorder('busy', { maxFps: 5, sustainedMs: 60_000 });
+  const r = await startRecorder('busy', { ...CALM, maxFps: 5, sustainedMs: 60_000 });
   // Another site, so another renderer: its busy main thread is not the visible tab's.
   const { targetId: busy } = await agent.send('Target.createTarget', { url: `http://localhost:${site.port}/busy` });
   await Bun.sleep(500);
