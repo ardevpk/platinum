@@ -40,7 +40,7 @@ sbx.delete()
 
 The call waits for the command to finish, then returns `stdout`, `stderr` and `exit_code`.
 
-The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 300000) is lowered to that, and the response carries `timeout_ms_clamped: true`.
+The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 3600000) is lowered to that, and the response carries `timeout_ms_clamped: true`.
 
 ## Pick the right call
 
@@ -179,7 +179,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 
 | Limit | Value |
 | --- | --- |
-| `timeout_ms` | Default 30000. Accepted 100 to 300000, applied up to about 85 s |
+| `timeout_ms` | Default 30000. Accepted 100 to 3600000, applied up to about 85 s |
 | Output per call | 16 MiB of `stdout` and `stderr` together |
 | `run-code` code | 1 MiB |
 | Code sent to a `context` | 64 KiB |

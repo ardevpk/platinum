@@ -970,11 +970,23 @@ const SandboxKeyBody = z.object({
   expires_at: z.string().datetime({ offset: true }).optional(),
 }).strict();
 
+/**
+ * The largest timeout_ms the exec routes ACCEPT. Not what applies: every
+ * accepted value is clamped to the request budget (MAX_EXEC_TIMEOUT_MS, ~85 s)
+ * and the response says so. It used to be 300000, refused with a 400 above
+ * that, which contradicts the clamp's own rule (admit a generous timeout, shrink
+ * the deadline): a benchmark harness that passes 600000 as a safety margin for
+ * a command that finishes in seconds got a 400 on every call (ComputeSDK's
+ * cpu, fs-io and dax sandbox benchmarks, Dev 2026-12-04). One hour bounds the
+ * field to a sane number without refusing such callers.
+ */
+export const EXEC_TIMEOUT_FIELD_MAX_MS = 3_600_000;
+
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
     (v) => Array.isArray(v) ? v : ['sh', '-c', v],
   ),
-  timeout_ms: z.number().int().min(100).max(300000).default(30000),
+  timeout_ms: z.number().int().min(100).max(EXEC_TIMEOUT_FIELD_MAX_MS).default(30000),
 });
 
 /**
@@ -11573,7 +11585,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // payload then "ran" through python3 -c with a confusing SyntaxError.
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
-      timeout_ms: z.number().int().min(100).max(300000).default(30000),
+      timeout_ms: z.number().int().min(100).max(EXEC_TIMEOUT_FIELD_MAX_MS).default(30000),
       // A named Python interpreter that keeps its state between calls (codeContext.ts).
       context: z.string().regex(CODE_CONTEXT_RE, 'context: 1-64 of a-z, 0-9, _ and -, starting with a letter or digit').optional(),
       // Start the context's interpreter fresh before this cell.
