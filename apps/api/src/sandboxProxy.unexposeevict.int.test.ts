@@ -286,7 +286,7 @@ dbTest('what does not take a grant away closes nothing: another port exposed or 
 //
 // A stop freezes the guest, so a CDP client's socket on a paused browser stayed
 // open with every command timing out (65-120 s on Dev), and past a delete too,
-// until a later resume reset it (docs/browsers.md promises a pause closes it).
+// until a later resume reset it (docs/browsers-manage.md promises a pause closes it).
 // The claiming process closes a stopping browser's CDP sockets, and its URLs
 // stay valid: connecting again wakes it. A delete re-judges the sockets against
 // the deleted route (browsers/cdpClose.ts).

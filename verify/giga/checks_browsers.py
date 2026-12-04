@@ -247,7 +247,7 @@ def _lifecycle(ctx):
         ctx.metric("cdp_checked", edge)
         _page_speed(ctx, sid)
 
-        # A pause closes every open CDP connection at once (docs/browsers.md, Pause and resume). It
+        # A pause closes every open CDP connection at once (docs/browsers-manage.md, Pause and resume a browser). It
         # used to leave the socket open, every command timing out, for 65-120 s. The URL stays valid.
         held = _Cdp(url) if edge else None
         try:

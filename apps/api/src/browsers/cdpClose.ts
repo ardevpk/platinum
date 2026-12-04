@@ -11,7 +11,7 @@
 // on the CDP port (sandboxProxy.ts closePreviewSockets), with STOP_CLOSE: the open ones, and those
 // still in their handshake, whose route was read before the stop, as they open. Nothing about the
 // grant changes: the URL that opened a socket stays valid, and connecting with it again wakes the
-// browser (docs/browsers.md). A delete re-judges a browser's sockets against the deleted route
+// browser (docs/browsers-manage.md). A delete re-judges a browser's sockets against the deleted route
 // (api/sandboxes.ts DELETE /:id, sandboxProxy.ts forgetRoute), which grants nothing. Two stops
 // skip the claim and close nothing here: a cold migration (migration.ts) and the reconciler's
 // fix-up of two sandboxes on one guest IP.

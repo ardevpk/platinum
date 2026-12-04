@@ -405,7 +405,7 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   expect(got.body.started_in_ms).toBeNull();
 }, 20_000);
 
-// A failed create leaves nothing behind (docs/browsers.md): its sandbox is deleted, and no list
+// A failed create leaves nothing behind (docs/browsers-manage.md): its sandbox is deleted, and no list
 // or total shows it, since its caller got an error and never its id. Browser Arena on Dev
 // (2026-12-04) found 6 `failed` rows under its own tag after creates that had answered errors.
 // A read by id still says failed and why.
