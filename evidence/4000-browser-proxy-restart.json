@@ -113,14 +113,6 @@
       "without_change": "with RESTART_CHROMIUM without the mark: 1 fail (it does not start with ': >/run/pt-browser/restart')."
     },
     {
-      "id": "apps/api/src/api/browsers.int.test.ts: a managed proxy is the sandbox residential proxy, with the geo of its country",
-      "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt_perfproxy_1796333689 (a private clone of ptpo, dropped after) bun 1.4.2 test src/api/browsers.int.test.ts: 28 pass, 0 fail; restrictedCdp.int 6 pass; browsers.tenancy.int 7 pass",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with RESTART_CHROMIUM without the mark: this test fails, the create's one restart does not start with the mark."
-    },
-    {
       "id": "verify/giga/checks_browsers_restart.py::browsers.restart_on_request",
       "kind": "giga",
       "command": "python3 verify/giga/giga.py run --target dev --check browsers.restart_on_request (skips on a template from before the mark); unit: python3 -m pytest verify/giga/test_browsers_restart.py (3 pass); its guest script run on 8 restored Dev guests of this recipe (validate_check.py, ~/.cache/proxy-create-perf/validate-check.jsonl)",
