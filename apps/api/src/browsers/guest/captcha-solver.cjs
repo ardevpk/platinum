@@ -292,7 +292,10 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
       for (const s of path(from, to, cb.w, rnd)) {
         // A handoff that starts during the approach stops it where it is.
         if (held(now(), holdFile)) return 'held';
-        await mouse('mouseMoved', s, { button: 'none', buttons: 0 }); await sleep(s.dt);
+        await mouse('mouseMoved', s, { button: 'none', buttons: 0 });
+        // Where the pointer is now, so an approach stopped here is where the next one starts.
+        pointer.set(page, { x: s.x, y: s.y });
+        await sleep(s.dt);
       }
       pointer.set(page, to);
       await sleep(90 + rnd() * 220);

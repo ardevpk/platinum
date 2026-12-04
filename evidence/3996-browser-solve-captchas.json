@@ -107,12 +107,12 @@
  ],
  "tests": [
   {
-   "id": "apps/api/src/browsers/guest/captcha-solver.test.ts (31 tests: frames, hit test, overlays, scroll, stuck and hidden tabs, caps, kept state, typing, the proxy's load, the proof; press on the widget's frame, handoff hold, press and frame watch, focus kept, whole-pixel moves)",
+   "id": "apps/api/src/browsers/guest/captcha-solver.test.ts (32 tests: frames, hit test, overlays, scroll, stuck and hidden tabs, caps, kept state, typing, the proxy's load, the proof; press on the widget's frame, handoff hold, press and frame watch, focus kept, whole-pixel moves)",
    "kind": "unit",
    "command": "cd apps/api && bun test src/browsers/guest/captcha-solver.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With the solver at 11fbedfe4: 9 pass, 4 fail (overlay, covered-during-press, cap, typing). With the solver at 5aa43add3: 16 pass, 8 fail (scroll, stuck and hidden tabs, site budget, kept state, trusted keys). With the solver at f6be25dac (before the review fixes): 22 pass, 9 fail."
+   "without_change": "With the solver at 11fbedfe4: 9 pass, 4 fail (overlay, covered-during-press, cap, typing). With the solver at 5aa43add3: 16 pass, 8 fail (scroll, stuck and hidden tabs, site budget, kept state, trusted keys). With the solver at f6be25dac (before the review fixes): 22 pass, 10 fail."
   },
   {
    "id": "apps/api/src/browsers/guest/captcha-solver.e2e.test.ts (16 tests, real Chromium, the guest proxy, Cloudflare's interactive sitekey; review fixes: frame-time overlays, handoff hold, whole-pixel moves, focus kept, typing in a same-site frame)",

@@ -314,6 +314,24 @@ test('a handoff that starts during the approach stops the try before the press',
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('an approach a handoff stops leaves the pointer where it stopped: the next approach starts there, with no jump', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-solver-hold-'));
+  try {
+    const hold = join(dir, 'captcha-hold');
+    const clock = { t: 0 };
+    let held = false;
+    // A short handoff starts at the first mouse move and lets go 5 s later.
+    const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), clock, holdFile: hold,
+      hang: (m, p) => { if (!held && m === 'Input.dispatchMouseEvent' && p.type === 'mouseMoved') { held = true; writeFileSync(hold, String(clock.t + 5000)); } return false; } });
+    expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+    const moves = f.input().filter((e) => e.params.type === 'mouseMoved');
+    // The stopped approach sent one move; the next starts a step from it.
+    const [stopped, next] = [moves[0], moves[1]];
+    expect(next.t - stopped.t).toBeGreaterThanOrEqual(5000);
+    expect(Math.hypot(next.params.x - stopped.params.x, next.params.y - stopped.params.y)).toBeLessThan(40);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('the watch hears trusted presses as well as keys, in every same-site frame, and the focus in another site\'s frame stops a try', async () => {
   for (const t of ['keydown', 'beforeinput', 'input', 'pointerdown', 'mousedown']) expect(WATCH_KEYS).toContain(`"${t}"`);
   expect(WATCH_KEYS).toContain('w.frames');
