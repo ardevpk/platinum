@@ -15,7 +15,8 @@
 //            materialize, the CH launch, the guest's first vsock answer and
 //            ready ping, the create done (the create's completion carries
 //            them: host-agent createtrace.go)
-//   guest    the kernel's boot and init's start (from /proc), and each phase
+//   guest    the kernel's boot and its PID 1 task (from /proc), init's exec
+//            (the kernel's "Run ... as init process" line), and each phase
 //            of run-job.sh up to the runner listening and taking its job
 //            (run-job.sh's ci_trace lines in /run/ci-trace)
 //
@@ -39,8 +40,9 @@
 //
 // Cost. The control plane's spans are buffered in memory and written in
 // batches (FLUSH_MS); the host's ride on a completion that is sent anyway;
-// collecting a trace is one host_commands read, one SELECT and one exec per
-// VM, once run-job.sh has exited (off the start path). runners.start_trace
+// collecting a trace is one exec per VM once run-job.sh has exited, in the
+// pass that reaps it (the one round trip that needs the VM), then one SELECT,
+// one host_commands read and the writes in the background. runners.start_trace
 // off: none of it.
 
 import { and, eq, inArray, or, sql, desc } from 'drizzle-orm';
@@ -123,19 +125,36 @@ type HostTrace = { v?: number; marks?: Record<string, number>; attempts?: number
 
 /**
  * What the guest is asked once run-job.sh has exited: its clock now, its
- * uptime, init's start (clock ticks after boot) and run-job.sh's trace lines.
- * A template whose run-job.sh writes no trace still gives the first three.
+ * uptime, when the kernel made its PID 1 task (clock ticks after boot), when
+ * that task exec'd init, and run-job.sh's trace lines. A template whose
+ * run-job.sh writes no trace still gives the first four.
+ *
+ * PID 1's start time is the kernel thread's creation (rest_init), before the
+ * kernel's driver initcalls and the root mount: an exec keeps it, so it is
+ * NOT when init (the in-VM agent) began. That is the kernel's own "Run <path>
+ * as init process" log line, whose timestamp is the kernel's local clock in
+ * seconds since boot (within a few ms of the uptime clock's origin).
+ *
+ * The job's steps can run as root, so /run/ci-trace is untrusted: at most
+ * GUEST_TRACE_BYTES of it are read, and parseGuestTrace keeps at most
+ * GUEST_MARKS_MAX marks, the first of each name.
  */
+export const GUEST_TRACE_BYTES = 16_384;
+export const GUEST_MARKS_MAX = 64;
 export const GUEST_TRACE_CMD = ['/bin/bash', '-c',
   'echo "now $EPOCHREALTIME"; read -r up _ </proc/uptime; echo "uptime $up"; '
-  + 'echo "pid1 $(cut -d" " -f22 /proc/1/stat 2>/dev/null) $(getconf CLK_TCK 2>/dev/null)"; cat /run/ci-trace 2>/dev/null; true'];
+  + 'echo "pid1 $(cut -d" " -f22 /proc/1/stat 2>/dev/null) $(getconf CLK_TCK 2>/dev/null)"; '
+  + 'echo "initexec $(dmesg 2>/dev/null | sed -n \'s/^\\[ *\\([0-9.]*\\)\\] Run .* as init process.*/\\1/p\' | head -n 1)"; '
+  + `head -c ${GUEST_TRACE_BYTES} /run/ci-trace 2>/dev/null; true`];
 
-export type GuestTrace = { now: number | null; boot: number | null; init: number | null; marks: Array<[string, number]> };
+/** boot: the kernel's (now − uptime); pid1: its PID 1 task made; init: that task's exec of init. */
+export type GuestTrace = { now: number | null; boot: number | null; pid1: number | null; init: number | null; marks: Array<[string, number]> };
 
 /** Parse GUEST_TRACE_CMD's output: every time in ms on the guest's clock. */
 export function parseGuestTrace(out: string): GuestTrace {
-  let now: number | null = null, up: number | null = null, initTicks: number | null = null, tck: number | null = null;
+  let now: number | null = null, up: number | null = null, initTicks: number | null = null, tck: number | null = null, initExec: number | null = null;
   const marks: Array<[string, number]> = [];
+  const named = new Set<string>();
   for (const line of out.split('\n')) {
     const f = line.trim().split(/\s+/);
     if (f.length < 2 || !f[0]) continue;
@@ -143,11 +162,16 @@ export function parseGuestTrace(out: string): GuestTrace {
     if (f[0] === 'now') { if (Number.isFinite(v)) now = v * 1000; continue; }
     if (f[0] === 'uptime') { if (Number.isFinite(v)) up = v * 1000; continue; }
     if (f[0] === 'pid1') { initTicks = Number(f[1]); tck = Number(f[2]); continue; }
-    if (/^[a-z][a-z0-9_.-]{0,63}$/.test(f[0]) && Number.isFinite(v) && v > 1e9) marks.push([f[0], v * 1000]);
+    if (f[0] === 'initexec') { if (Number.isFinite(v) && v >= 0 && v < 3600) initExec = v * 1000; continue; }
+    if (marks.length < GUEST_MARKS_MAX && !named.has(f[0]) && /^[a-z][a-z0-9_.-]{0,63}$/.test(f[0]) && Number.isFinite(v) && v > 1e9) {
+      named.add(f[0]);
+      marks.push([f[0], v * 1000]);
+    }
   }
   const boot = now !== null && up !== null ? now - up : null;
-  const init = boot !== null && initTicks !== null && tck && Number.isFinite(initTicks) && Number.isFinite(tck) ? boot + (initTicks / tck) * 1000 : null;
-  return { now, boot, init, marks };
+  const pid1 = boot !== null && initTicks !== null && tck && Number.isFinite(initTicks) && Number.isFinite(tck) ? boot + (initTicks / tck) * 1000 : null;
+  const init = boot !== null && initExec !== null ? boot + initExec : null;
+  return { now, boot, pid1, init, marks };
 }
 
 /**
@@ -174,18 +198,51 @@ type Exec = (cmd: string[]) => Promise<{ status: number; body: any }>;
 
 /** VMs collected by this process, so a VM's trace is read once. */
 const collected = new Set<string>();
+/** Collections still writing (filing) in the background. */
+const filing = new Set<Promise<void>>();
 
 /**
- * Read a finished VM's spans from the database, its host and its guest, then
- * write them and log the job's breakdown. Best effort: whatever cannot be read
- * is left out. Called once run-job.sh has exited, before the VM is reaped.
+ * Read a finished VM's start trace before the VM is reaped. Called from the
+ * controller's pass (passOrg), whose org's next spawn waits for it, so only
+ * what needs the VM is awaited: the one guest exec. Its host's and the
+ * database's spans, the writes and the breakdown line follow in the
+ * background (traceCollectionsSettled). Best effort: whatever cannot be read
+ * is left out.
  */
 export async function collectTrace(vm: TracedVm, exec: Exec): Promise<void> {
   if (!vm.traceId || !traceOn() || collected.has(vm.sandboxId)) return;
   collected.add(vm.sandboxId);
   if (collected.size > 5_000) collected.delete(collected.values().next().value!);
-  const t = vm.traceId, o = { orgId: vm.orgId };
+  // The guest: one exec, its clock read in the middle of a round trip.
+  const g0 = Date.now();
+  const out = await exec(GUEST_TRACE_CMD).then(
+    (res) => (res.status < 400 && typeof res.body?.result?.stdout === 'string' ? res.body.result.stdout as string : ''),
+    (e: any) => { console.warn(`[runners] trace ${vm.traceId} (${vm.runnerName}): guest not read: ${e?.message ?? e}`); return ''; });
+  const g1 = Date.now();
+  const p = fileTrace(vm, out, g0, g1).finally(() => { filing.delete(p); });
+  filing.add(p);
+}
+
+/** Every collection's background part has been written (tests, drain). */
+export async function traceCollectionsSettled(): Promise<void> {
+  while (filing.size) await Promise.allSettled([...filing]);
+}
+
+/** collectTrace's background part: the database's clock, the host command's spans, the guest's, then the log line. */
+async function fileTrace(vm: TracedVm, guestOut: string, g0: number, g1: number): Promise<void> {
+  const t = vm.traceId!, o = { orgId: vm.orgId };
   try {
+    const g = parseGuestTrace(guestOut);
+    if (g.now !== null) {
+      const clock = `guest:${vm.sandboxId}`, go = { ...o, source: 'guest' as const, clock };
+      const off = rttOffset(g0, g1, g.now);
+      span(t, `clock.${clock}`, g1, { ...o, attrs: { offset_ms: off.offsetMs, err_ms: off.errMs, method: 'rtt' } });
+      span(t, 'guest.kernel', g.boot, go);
+      span(t, 'guest.pid1', g.pid1, go);
+      span(t, 'guest.init', g.init, go);
+      for (const [name, ms] of g.marks) span(t, `guest.${name}`, ms, go);
+    }
+
     // The database's clock: one round trip.
     const s0 = Date.now();
     const [r] = (await db.execute(sql`SELECT (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS ms`)) as unknown as Array<{ ms: number }>;
@@ -216,21 +273,6 @@ export async function collectTrace(vm: TracedVm, exec: Exec): Promise<void> {
         span(t, `clock.${clock}`, s1, { ...o, attrs: { offset_ms: b.offsetMs, lo_ms: b.lo, hi_ms: b.hi, method: 'bounds', attempts: cmd.trace?.attempts ?? null, dials: cmd.trace?.dials ?? null } });
       }
     }
-
-    // The guest: one exec, its clock read in the middle of a round trip.
-    const g0 = Date.now();
-    const res = await exec(GUEST_TRACE_CMD);
-    const g1 = Date.now();
-    const out = res.status < 400 && typeof res.body?.result?.stdout === 'string' ? res.body.result.stdout as string : '';
-    const g = parseGuestTrace(out);
-    if (g.now !== null) {
-      const clock = `guest:${vm.sandboxId}`, go = { ...o, source: 'guest' as const, clock };
-      const off = rttOffset(g0, g1, g.now);
-      span(t, `clock.${clock}`, g1, { ...o, attrs: { offset_ms: off.offsetMs, err_ms: off.errMs, method: 'rtt' } });
-      span(t, 'guest.kernel', g.boot, go);
-      span(t, 'guest.init', g.init, go);
-      for (const [name, ms] of g.marks) span(t, `guest.${name}`, ms, go);
-    }
   } catch (e: any) {
     console.warn(`[runners] trace ${t} (${vm.runnerName}): not collected: ${e?.message ?? e}`);
   }
@@ -246,7 +288,7 @@ export const STAGES = [
   'github.queued', 'webhook.received', 'job.recorded', 'controller.pass', 'spawn.row', 'spawn.paced', 'spawn.retry.pass', 'spawn.retry',
   'sandbox.create.answered',
   'hostcmd.queued', 'hostcmd.picked', 'host.recv', 'hostcmd.acked', 'host.materialize.start', 'host.materialize.end',
-  'host.launch', 'host.launched', 'guest.kernel', 'guest.init', 'host.guest.answer', 'host.guest.ready', 'host.done',
+  'host.launch', 'host.launched', 'guest.kernel', 'guest.pid1', 'guest.init', 'host.guest.answer', 'host.guest.ready', 'host.done',
   'hostcmd.finished', 'jit.minted', 'sandbox.running.seen', 'runjob.started', 'guest.runjob.start', 'runjob.fed',
   'guest.runjob.stdin', 'guest.cache_probe', 'guest.hooks', 'guest.tmp', 'guest.sysctl', 'guest.bbr', 'guest.rcvbuf',
   'guest.remount', 'guest.docker_config', 'guest.sticky', 'guest.dockerd_spawned', 'guest.env', 'guest.runner_exec',
@@ -341,7 +383,7 @@ export async function pruneSpans(batch = 5_000): Promise<number> {
 
 /** Forget what this process collected (tests). */
 export function resetTrace(): void {
-  pending.length = 0; collected.clear();
+  pending.length = 0; collected.clear(); filing.clear();
   if (timer) { clearTimeout(timer); timer = null; }
 }
 

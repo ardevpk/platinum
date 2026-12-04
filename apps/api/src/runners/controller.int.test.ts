@@ -802,7 +802,7 @@ dbTest('a spawn failure and a label refusal record the repository id', async () 
 }, 30_000);
 
 dbTest('a job\'s start trace: the webhook, the controller, the host command, the host\'s and the guest\'s spans, each clock aligned', async () => {
-  const { jobTrace, flushSpans } = await import('./trace');
+  const { jobTrace, flushSpans, traceCollectionsSettled } = await import('./trace');
   const id = 7700 + Math.floor(Math.random() * 1000);
   const queuedAt = Date.now() - 3_000;
   const receivedAt = Date.now() - 2_000;
@@ -825,15 +825,16 @@ dbTest('a job\'s start trace: the webhook, the controller, the host command, the
                    ${pg.json({ trace: { v: 1, clock: 'host', attempts: 1, dials: 4, marks: {
                      recv: hostMs(sentAt - 885), launch: hostMs(sentAt - 700), launched: hostMs(sentAt - 650), 'guest.ready': hostMs(sentAt - 60), done: hostMs(sentAt - 50),
                    } } })})`;
-  // The guest: its clock 1.5 s ahead; run-job.sh's lines; init 120 ms after the kernel.
+  // The guest: its clock 1.5 s ahead; run-job.sh's lines; PID 1 made 120 ms after the kernel, init exec'd at 0.3 s.
   const g = (cp: number) => ((cp + 1500) / 1000).toFixed(6);
   guestTrace.set(vm.sandbox_id, () => [
-    `now ${g(Date.now())}`, 'uptime 5.00 4.00', `pid1 12 100`,
+    `now ${g(Date.now())}`, 'uptime 5.00 4.00', `pid1 12 100`, 'initexec 0.300000',
     `runjob.start ${g(sentAt + 20)}`, `runjob.stdin ${g(sentAt + 30)}`, `cache_probe ${g(sentAt + 40)}`,
     `runner_exec ${g(sentAt + 100)}`, `runner.listening ${g(sentAt + 4100)}`, `runner.job ${g(sentAt + 5100)}`, '',
   ].join('\n'));
   exited.add(vm.sandbox_id);
   await pass();
+  await traceCollectionsSettled();
   await flushSpans();
 
   const t = (await jobTrace(String(id)))!;
@@ -841,7 +842,7 @@ dbTest('a job\'s start trace: the webhook, the controller, the host command, the
   const by = new Map(t.spans.map((x) => [x.span, x]));
   for (const n of ['github.queued', 'webhook.received', 'job.recorded', 'controller.pass', 'spawn.row', 'sandbox.create.answered', 'hostcmd.queued',
     'hostcmd.picked', 'hostcmd.acked', 'hostcmd.finished', 'host.recv', 'host.launch', 'host.guest.ready', 'host.done', 'sandbox.running.seen',
-    'jit.minted', 'runjob.started', 'runjob.fed', 'guest.kernel', 'guest.init', 'guest.runjob.start', 'guest.cache_probe', 'guest.runner.listening', 'guest.runner.job']) {
+    'jit.minted', 'runjob.started', 'runjob.fed', 'guest.kernel', 'guest.pid1', 'guest.init', 'guest.runjob.start', 'guest.cache_probe', 'guest.runner.listening', 'guest.runner.job']) {
     expect(by.has(n)).toBe(true);
   }
   expect(by.get('github.queued')!.t_ms).toBe(0);
@@ -859,7 +860,8 @@ dbTest('a job\'s start trace: the webhook, the controller, the host command, the
   expect(off).toBeLessThan(-1400);
   const aligned = (n: string) => Date.parse(by.get(n)!.aligned);
   expect(Math.abs(aligned('guest.runner.listening') - (sentAt + 4100))).toBeLessThan(100);
-  expect(aligned('guest.init') - aligned('guest.kernel')).toBe(120);
+  expect(aligned('guest.pid1') - aligned('guest.kernel')).toBe(120);
+  expect(aligned('guest.init') - aligned('guest.kernel')).toBe(300);
   // Segments run between neighbouring stages, in order.
   const seg = t.segments.find((x) => x.from === 'github.queued')!;
   expect(seg).toEqual({ from: 'github.queued', to: 'webhook.received', ms: 1000 });
@@ -882,7 +884,7 @@ dbTest('a job\'s start trace: the webhook, the controller, the host command, the
 }, 30_000);
 
 dbTest('a paced spawn and its retry are both in the job\'s start trace', async () => {
-  const { jobTrace, flushSpans } = await import('./trace');
+  const { jobTrace, flushSpans, traceCollectionsSettled } = await import('./trace');
   const [job] = await queue();
   paceCreates = 1;
   await pass();

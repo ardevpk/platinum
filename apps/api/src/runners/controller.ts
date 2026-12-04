@@ -86,7 +86,7 @@ import { deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerS
 import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec, warmTemplateFor } from './image';
 import {
   LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
-  cooldownMs, endState, isPendingId, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
+  cooldownMs, endState, isPendingId, nextOrgOfPass, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
 } from './vm';
 import { onRunnerWake, type RunnerWake } from './wake';
 import { sameRepo } from './jobs';
@@ -109,8 +109,8 @@ const CREATE_TIMEOUT_MS = 60_000;
 const CALL_TIMEOUT_MS = 30_000;
 /** Asking the guest for its process list. */
 const PROCS_TIMEOUT_MS = 10_000;
-/** Reading the guest's start trace once run-job.sh has exited. */
-const TRACE_TIMEOUT_MS = 5_000;
+/** Reading the guest's start trace once run-job.sh has exited: in the pass, ahead of its org's next spawn, so short. */
+const TRACE_TIMEOUT_MS = 2_000;
 /** Attempts at minting a JIT config when GitHub fails in a way it may not repeat (5xx, 429, the network). */
 const JIT_ATTEMPTS = 3;
 /** Reaps and guest checks in flight at once, per org. */
@@ -231,9 +231,12 @@ async function deleteSandboxes(orgId: string, ids: string[]): Promise<boolean> {
  * calls notifySandbox (api/hosts.ts): in that process the wait wakes at once.
  * This re-read is for a completion committed elsewhere (the other blue-green
  * colour, a second control plane) and for a sandbox that went without a
- * notification (deleted, reconciled).
+ * notification (deleted, reconciled). No event crosses processes, so there
+ * it is the only wake: kept at the old poll's 500 ms (sandboxEvents.ts
+ * SANDBOX_STATE_BACKSTOP_MS), so a completion that lands on the other colour
+ * during a deploy waits no longer than before. A boot takes about one read.
  */
-export const RUNNING_BACKSTOP_MS = 2_000;
+export const RUNNING_BACKSTOP_MS = 500;
 
 /**
  * Wait for the sandbox to be 'running'. Woken by the in-process sandbox event
@@ -765,8 +768,8 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   await eachLimit(watched, IO_CONCURRENCY, async (vm) => {
     const why = await runnerStopped(vm);
     if (!why) return;
-    // Its start trace, from the database, its host and its guest, before the VM goes (runners/trace.ts).
-    await collectTrace(vm, (cmd) => sbx(vm.orgId, 'POST', `/${vm.sandboxId}/exec`, { cmd, timeout_ms: 3_000 }, TRACE_TIMEOUT_MS));
+    // Its start trace: the guest read before the VM goes; the rest is filed in the background (runners/trace.ts).
+    await collectTrace(vm, (cmd) => sbx(vm.orgId, 'POST', `/${vm.sandboxId}/exec`, { cmd, timeout_ms: 1_500 }, TRACE_TIMEOUT_MS));
     const reason = jobOf.get(vm.sandboxId) === 'completed' ? 'job finished' : why;
     doomed.set(vm.sandboxId, { vm: tookUnknown.has(vm.sandboxId) ? { ...vm, state: 'busy' } : vm, reason });
   });
@@ -862,21 +865,18 @@ async function pass(orgs: string[]): Promise<string | null> {
   const now = Date.now();
   let failed: string | null = null;
   const line = [...orgs];
-  while (line.length || wokenOrgs.size) {
+  // An org a wake named since this pass began goes next, ahead of the rest
+  // of a full pass, rather than after all of it: a job queued mid-pass waits
+  // for one org's pass at most. Its own visit later in the line is dropped.
+  // Once per org per pass (nextOrgOfPass): a later wake for it waits for the
+  // next pass (kick's `again`), so wakes cannot keep this pass from ending.
+  const jumped = new Set<string>();
+  for (;;) {
     if (!leading()) return failed;
-    // An org a wake named since this pass began goes next, ahead of the rest
-    // of a full pass, rather than after all of it: a job queued mid-pass waits
-    // for one org's pass at most. Its own visit later in the line is dropped.
-    const w: string | undefined = wokenOrgs.values().next().value;
-    let orgId: string;
-    let at = now;
-    if (w !== undefined) {
-      wokenOrgs.delete(w);
-      const i = line.indexOf(w);
-      if (i >= 0) line.splice(i, 1);
-      orgId = w;
-      at = Date.now();
-    } else orgId = line.shift()!;
+    const next = nextOrgOfPass(line, wokenOrgs, jumped);
+    if (!next) break;
+    const orgId = next.orgId;
+    const at = next.woken ? Date.now() : now;
     try { await passOrg(orgId, templatesReady, at); }
     catch (e: any) {
       console.warn(`[runners] pass for ${orgId} failed: ${e?.message ?? e}`);

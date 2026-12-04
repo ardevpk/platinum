@@ -1,29 +1,46 @@
 // Runners: the start trace's pure parts: the guest's output, the clocks'
 // offsets, the stage order and segments, and the one-line breakdown.
 import { describe, expect, test } from 'bun:test';
-import { assemble, boundedOffset, breakdownLine, parseGuestTrace, rttOffset, traceIdOf } from './trace';
+import { assemble, boundedOffset, breakdownLine, GUEST_MARKS_MAX, GUEST_TRACE_BYTES, GUEST_TRACE_CMD, parseGuestTrace, rttOffset, traceIdOf } from './trace';
 
 describe('start trace', () => {
   test('a job\'s trace id is its GitHub job id', () => {
     expect(traceIdOf(123)).toBe('job-123');
   });
 
-  test('the guest\'s output: its clock, the kernel\'s boot and init\'s start from /proc, run-job.sh\'s lines; junk is skipped', () => {
+  test('the guest\'s output: its clock, the kernel\'s boot, its PID 1 task and init\'s exec, run-job.sh\'s lines; junk is skipped', () => {
     const g = parseGuestTrace([
-      'now 1800000010.500000', 'uptime 10.25 30.00', 'pid1 50 100',
+      'now 1800000010.500000', 'uptime 10.25 30.00', 'pid1 5 100', 'initexec 0.363702',
       'runjob.start 1800000005.000000', 'runner.listening 1800000009.250000', 'bad line', 'Evil 1800000000.0', 'cache_probe nope', '',
     ].join('\n'));
     expect(g.now).toBe(1800000010500);
     expect(g.boot).toBe(1800000010500 - 10250);
-    expect(g.init).toBe(g.boot! + 500);
+    // PID 1's start time is the kernel thread's creation, long before init's exec.
+    expect(g.pid1).toBe(g.boot! + 50);
+    expect(g.init).toBeCloseTo(g.boot! + 363.702, 3);
     expect(g.marks).toEqual([['runjob.start', 1800000005000], ['runner.listening', 1800000009250]]);
   });
 
-  test('a template without the trace: the clock, no marks', () => {
-    const g = parseGuestTrace('now 1800000000.000000\nuptime 1.00 1.00\npid1  \n');
+  test('a template without the trace: the clock, no marks; no kernel line, no init', () => {
+    const g = parseGuestTrace('now 1800000000.000000\nuptime 1.00 1.00\npid1  \ninitexec \n');
     expect(g.now).toBe(1800000000000);
+    expect(g.pid1).toBeNull();
     expect(g.init).toBeNull();
     expect(g.marks).toEqual([]);
+  });
+
+  test('a job that writes /run/ci-trace itself: the first mark of each name, and at most GUEST_MARKS_MAX of them', () => {
+    const lines = ['now 1800000010.000000', 'uptime 1.00 1.00', 'runjob.start 1800000005.000000', 'runjob.start 1700000000.000000'];
+    for (let i = 0; i < 10_000; i++) lines.push(`junk${i} 1800000006.000000`);
+    const g = parseGuestTrace(lines.join('\n'));
+    expect(g.marks.length).toBe(GUEST_MARKS_MAX);
+    expect(g.marks[0]).toEqual(['runjob.start', 1800000005000]);
+    expect(g.marks.filter(([n]) => n === 'runjob.start').length).toBe(1);
+  });
+
+  test('the guest is asked for a bounded read of its trace file', () => {
+    expect(GUEST_TRACE_CMD[2]).toContain(`head -c ${GUEST_TRACE_BYTES} /run/ci-trace`);
+    expect(GUEST_TRACE_CMD[2]).not.toContain('cat /run/ci-trace');
   });
 
   test('a round trip\'s offset is from its midpoint, its error half the trip', () => {
