@@ -410,7 +410,13 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 	// The residential grant (its URL carries the exit country) was issued for
 	// the previous policy. Drop it so the next connection fetches one for this
 	// policy, instead of exiting with the old settings until the cache expires.
-	forgetUpstreamURL(sandboxID)
+	// One exception: the first registration of a restore whose host made the
+	// browser's exit lookup (exitprobe.go) keeps the grant that lookup fetched
+	// for this same policy, so the guest dials through the exit it reported.
+	// The carry is taken either way, so it can only ever keep one grant.
+	if carried := takeGrantCarry(sandboxID); prev != nil || !carried {
+		forgetUpstreamURL(sandboxID)
+	}
 	// A policy re-apply can narrow the domain list or drop a transform rule out
 	// from under a credential that is already armed. Re-validate here rather
 	// than at the next request: an armed binding whose host no longer forces

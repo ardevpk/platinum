@@ -81,9 +81,15 @@ let exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string; mode?: number }[] = [];
 // Whether the in-guest request signer says it intercepts (web_bot_auth creates wait for it).
 let wbaReady = true;
+// What the sandbox's host says of the exit lookup it made during the restore (invmAgent.ts
+// hostExitLookup, browsers/exitLookup.ts), and which sandboxes it was asked for.
+const NO_HOST_LOOKUP = { why: 'the host made no lookup' };
+let hostLookup: unknown = NO_HOST_LOOKUP;
+const hostAsks: string[] = [];
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
+  hostExitLookup: async (sandboxId: string) => { hostAsks.push(sandboxId); return hostLookup; },
   execInvm: async (sandboxId: string, cmd: string[]) => {
     if (cmd[0] === 'node' && cmd[3] === 'capture') {
       guestCalls.push({ op: 'capture', sandboxId, argv: cmd });
@@ -315,6 +321,72 @@ dbTest('a restored browser with a managed proxy is handed out without waiting fo
     exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
   }
 }, 20_000);
+
+dbTest('a restored browser with a managed proxy takes its exit from its host\'s lookup, with no guest lookup; without one the guest looks it up', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const lookups = () => guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path);
+  try {
+    via = 'restore'; cdpUp = false; listening = true; switchesSeen = true;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"US","timezone":"America/New_York"}}';
+    // The host looked the exit up through the sandbox's grant while it restored the guest.
+    hostLookup = { answer: { ok: true, status: 200, body: { ip: '203.0.113.9', country: 'US', city: 'Kansas City', region: 'Missouri', timezone: 'America/Chicago' }, tookMs: 1180 } };
+    guestCalls.length = 0; hostAsks.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'host-exit', proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBe(201);
+    expect(r.body.status).toBe('running');
+    expect(r.body.proxy).toMatchObject({ type: 'managed', exit_ip: '203.0.113.9', country: 'US', timezone: 'America/Chicago' });
+    expect(hostAsks).toEqual([lastSandbox]);
+    // No lookup and no exit check in the guest; the switch check still runs, and Chromium is not restarted.
+    expect(lookups()).toEqual([]);
+    expect(guestCalls.filter((g) => g.op === 'switch-check').length).toBe(1);
+    expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(false);
+    // The exit's place is the browser's: a read says what the create said.
+    expect((await call(orgA, 'GET', `/v1/browsers/${r.body.id}`)).body.proxy.exit_ip).toBe('203.0.113.9');
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+
+    // The host made none (an older host agent), or its lookup got no answer: the guest looks the exit up.
+    for (const none of [NO_HOST_LOOKUP, { why: 'the host could not be asked (connect ECONNREFUSED)' },
+      { answer: { ok: false, error: 'the residential exit did not connect: residential proxy answered 502', tookMs: 300 } }]) {
+      hostLookup = none; guestCalls.length = 0; hostAsks.length = 0;
+      const g = await call(orgA, 'POST', '/v1/browsers', { name: 'guest-exit', proxy: { type: 'managed', country: 'us' } });
+      expect(g.status).toBe(201);
+      expect(g.body.proxy.exit_ip).toBe('198.51.100.21');
+      expect(hostAsks).toEqual([lastSandbox]);
+      expect(lookups()).toEqual([GEO_LOOKUP_URL]);
+      await call(orgA, 'DELETE', `/v1/browsers/${g.body.id}`);
+    }
+
+    // A dead exit the host could not reach either still fails the create closed, and nothing is left behind.
+    hostLookup = { answer: { ok: false, error: 'the residential exit did not connect', tookMs: 200 } };
+    proxyAnswer = '{"ok":true,"status":0,"body":null}'; exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
+    guestCalls.length = 0;
+    const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'host-dead', proxy: { type: 'managed', country: 'us' } });
+    expect([dead.status, dead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect(lookups()).toEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
+
+    // Only a restored managed browser asks its host: not a cold boot, not a browser with no proxy.
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"US","timezone":"America/New_York"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    hostLookup = { answer: { ok: true, status: 200, body: { ip: '203.0.113.9', country: 'US' }, tookMs: 1000 } };
+    hostAsks.length = 0;
+    via = 'cold-boot'; cdpUp = true;
+    const cold = await call(orgA, 'POST', '/v1/browsers', { name: 'cold-exit', proxy: { type: 'managed', country: 'us' } });
+    expect(cold.status).toBe(201);
+    expect(cold.body.proxy.exit_ip).toBe('198.51.100.21');
+    via = 'restore'; cdpUp = false;
+    const bare = await call(orgA, 'POST', '/v1/browsers', { name: 'bare-restore' });
+    expect(bare.status).toBe(201);
+    expect(hostAsks).toEqual([]);
+    for (const b of [cold, bare]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
+  } finally {
+    // Its failed row would be another file's "the failed browser": this test removes its own, even when it fails.
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'host-dead'`;
+    via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true; hostLookup = NO_HOST_LOOKUP;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  }
+}, 30_000);
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);

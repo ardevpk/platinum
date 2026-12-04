@@ -207,6 +207,48 @@ test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer p
   expect(probed).toEqual([['/var/lib/pt-browser-launch/upstream.json', GEO_LOOKUP_URL]]);
 });
 
+// The host's lookup of a managed exit, made through the sandbox's grant while it restored the guest (exitLookup.ts).
+const FROM_HOST = { ok: true, status: 200, body: { ip: '203.0.113.9', country: 'US', city: 'Kansas City', region: 'Missouri', timezone: 'America/Chicago' }, tookMs: 1180 };
+
+test('a managed check takes the host\'s lookup: the guest makes no request, and the identity follows that exit', async () => {
+  guest(() => { throw new Error('the guest was asked'); });
+  const r = await applyProxy('sbx_t', managed(), { geo: false, launch: false, fromHost: Promise.resolve(FROM_HOST) });
+  expect(r.exitIp).toBe('203.0.113.9');
+  expect(r.geo.timezone).toBe('America/Chicago');
+  expect(probed).toEqual([]);
+  expect(wroteFlags).toEqual([]);
+  // A fingerprint that named no place is drawn again for the exit the host found.
+  const follow = (geo: ReturnType<typeof launchGeo>) => (geo.country ? fingerprintFor('bpf_follow', { country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) }) : null);
+  const f = await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ type: 'managed' })), { follow, fromHost: Promise.resolve(FROM_HOST) });
+  expect(f.fingerprint?.timezone).toBe('America/Chicago');
+  expect(probed).toEqual([]);
+  // An HTTP answer that names no place still proves the exit, as the guest's would: nothing else is asked.
+  guest(() => { throw new Error('the guest was asked'); });
+  const refused = await applyProxy('sbx_t', managed(), { geo: false, launch: false, fromHost: Promise.resolve({ ok: true, status: 403, body: null }) });
+  expect(refused.exitIp).toBeNull();
+  expect(probed).toEqual([]);
+});
+
+test('a host lookup with no answer leaves the whole check to the guest, and a dead exit still fails closed', async () => {
+  const none = [null, { ok: false, error: 'the residential exit did not connect: residential proxy answered 502' },
+    { ok: false, error: 'the sandbox\'s grant was dropped during the lookup (its policy changed)' }];
+  for (const fromHost of none) {
+    guest(() => say(LOOKUP));
+    const r = await applyProxy('sbx_t', managed(), { geo: false, launch: false, fromHost: Promise.resolve(fromHost) });
+    expect(r.exitIp).toBe('198.51.100.20');
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
+    // Neither the guest's lookup nor its exit check answers: 502, as without the host.
+    guest(() => say(NO_ANSWER));
+    const e = await applyProxy('sbx_t', managed(), { geo: false, launch: false, fromHost: Promise.resolve(fromHost) }).then(() => null, (x: unknown) => x);
+    expect([(e as BrowserError).status, (e as BrowserError).code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+  }
+  // A custom proxy is its own forwarder's: a host answer is never taken for it.
+  guest(() => say(LOOKUP));
+  await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ server: 'http://p.example:3128' })), { fromHost: Promise.resolve(FROM_HOST) });
+  expect(probed).toEqual([['/var/lib/pt-browser-launch/upstream.json', GEO_LOOKUP_URL]]);
+});
+
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
   // Switches a create already knows come from the env, and a launch file written later replaces them.
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) expect(sup).toContain('x=$PT_BROWSER_LAUNCH_FLAGS; [ -f $L/flags ] && x=$(cat $L/flags)');

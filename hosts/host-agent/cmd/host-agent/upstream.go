@@ -107,6 +107,9 @@ func forgetUpstreamURL(sandboxID string) {
 	upstreamCreds.Lock()
 	delete(upstreamCreds.m, sandboxID)
 	upstreamCreds.Unlock()
+	// A host exit lookup still running went through the grant dropped here
+	// (exitprobe.go): its answer no longer speaks for the guest's exit.
+	noteGrantDropped(sandboxID)
 }
 
 type upstreamGrant struct {

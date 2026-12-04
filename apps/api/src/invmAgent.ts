@@ -2034,6 +2034,42 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
   });
 }
 
+/** What the sandbox's host says of the exit lookup it made during the restore. */
+export type HostExitLookup = { answer: unknown } | { why: string };
+
+/**
+ * A managed-proxy browser's exit lookup, made by the sandbox's host while it restored the guest
+ * (host-agent exitprobe.go, browsers/exitLookup.ts): GET /v1/exit-probe/<sbx> on the host's
+ * vsock-rpc listener, which waits up to `waitMs` for it. The answer has the guest probe's shape.
+ * Otherwise why there is none to use: the host made no lookup (an older host agent, a cold boot,
+ * a host agent restarted since), it has not ended, or the host could not be asked. Never throws.
+ */
+export async function hostExitLookup(sandboxId: string, waitMs: number): Promise<HostExitLookup> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), waitMs + 2_000);
+  try {
+    const tlsOpts = await vsockProxyTLSOpts();
+    const proxyURL = await vsockProxyURLFor(sandboxId);
+    const r = await fetch(`${proxyURL}/v1/exit-probe/${encodeURIComponent(sandboxId)}?wait_ms=${Math.max(0, Math.round(waitMs))}`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}` },
+      signal: ctl.signal,
+      // @ts-ignore Bun-specific: pin the host-agent's self-signed cert + optional client cert
+      tls: tlsOpts,
+    });
+    const text = await r.text();
+    if (r.status === 404) return { why: 'the host made no lookup' };
+    if (r.status === 504) return { why: 'the host\'s lookup did not end in time' };
+    if (r.status !== 200) return { why: `the host answered ${r.status}` };
+    if (text.length > 64 * 1024) return { why: 'the host\'s answer is too large' };
+    return { answer: JSON.parse(text) };
+  } catch (e) {
+    return { why: `the host could not be asked (${String((e as Error)?.message ?? e).slice(0, 200)})` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Host-level reachability probe of the EXACT path exec/files use: an HTTPS POST
 // to the host's vsock-rpc proxy (:18048) with the same TLS + bearer. We don't
 // need a real sandbox — ANY HTTP response (even a 502 "no such sandbox") proves

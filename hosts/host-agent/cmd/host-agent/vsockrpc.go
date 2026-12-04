@@ -13,6 +13,8 @@ package main
 //   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
 //                                       (read_file: ack frame + raw bytes + EOF)
 //   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: aec-pty → bidi PTY pipe
+//   GET  /v1/exit-probe/<sbx>          a browser's exit lookup made by this host
+//                                       during its restore (exitprobe.go)
 //
 // The function lives in its own file so main.go doesn't have to host ~400
 // lines of HTTP routing + auth + hijack logic.
@@ -409,6 +411,16 @@ func startVsockRPCProxy(addr string) {
 		// to drain here. Move on to bidi copy.
 
 		relayPTY(clientConn, brw.Reader, vsockConn)
+	})
+
+	// A managed-proxy browser's exit lookup, made by this host while it
+	// restored the guest (exitprobe.go): waits up to ?wait_ms for its answer.
+	mux.HandleFunc("/v1/exit-probe/", func(w http.ResponseWriter, r *http.Request) {
+		sandboxID, ok := checkAuthM(w, r, "/v1/exit-probe/", http.MethodGet)
+		if !ok {
+			return
+		}
+		serveExitProbe(w, r, sandboxID)
 	})
 
 	// Volume gateway (vol_gateway.go): file access to volumes with no

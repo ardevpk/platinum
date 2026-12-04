@@ -16,7 +16,7 @@ import { browsers } from './schema';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
-import { execInvm, writeFile } from '../invmAgent';
+import { execInvm, hostExitLookup, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
@@ -35,6 +35,7 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { HOST_LOOKUP_WAIT_MS, hostAnswered } from './exitLookup';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -521,14 +522,30 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
 // that named no place, on a proxy whose country was not known before the check, is drawn again
 // for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
+// `fromHost`: a managed exit's lookup as the host made it during the restore (askHostLookup).
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null, launch = true,
+  follow?: (geo: Geo) => Fingerprint | null, launch = true, fromHost?: Promise<unknown>,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch, fromHost }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
+}
+
+/**
+ * The exit lookup the sandbox's host made while it restored a managed-proxy browser's guest, through
+ * the grant the guest's connections use (exitLookup.ts, host-agent exitprobe.go): asked for as soon
+ * as the create returns, so it waits beside the guest's readiness. Its answer, or null, and the
+ * exit check then asks the guest as before. One line per create says which.
+ */
+function askHostLookup(id: string, sandboxId: string): Promise<unknown> {
+  return hostExitLookup(sandboxId, HOST_LOOKUP_WAIT_MS).then((h) => {
+    const answer = 'answer' in h ? h.answer as { tookMs?: unknown; error?: unknown } | null : null;
+    if (hostAnswered(answer)) console.log(`[browsers] ${id}: exit looked up by the host (${Number(answer?.tookMs) || 0} ms from its restore pickup)`);
+    else console.log(`[browsers] ${id}: exit looked up by the guest: ${'why' in h ? h.why : `the host's lookup got no answer (${String(answer?.error ?? 'none').slice(0, 200)})`}`);
+    return answer;
+  });
 }
 
 async function initialize(
@@ -620,12 +637,14 @@ async function initialize(
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
+    // A managed exit's lookup, made by the host beside the restore: asked for now.
+    const fromHost = proxy?.type === 'managed' && res.body?.via === 'restore' ? askHostLookup(id, sid) : undefined;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
       && !input.prepare && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false, fromHost);
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
@@ -633,7 +652,7 @@ async function initialize(
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy, fromHost);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

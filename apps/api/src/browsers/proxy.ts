@@ -23,7 +23,8 @@
 // first asked: for a custom proxy it writes the forwarder's config and checks the
 // proxy with one HTTPS lookup through it (the exit IP, and its country and
 // timezone); a managed one is looked up the same way, straight out (the host
-// re-originates it). Then Chromium restarts with the proxy, a WebRTC policy that
+// re-originates it), or by the host itself while it restored the guest, through
+// the same grant (exitLookup.ts). Then Chromium restarts with the proxy, a WebRTC policy that
 // never sends UDP around it, no QUIC, and a timezone and languages that match the
 // exit (geo.ts); a managed one whose switches came with the create's env and are seen
 // in the running Chromium is not restarted (service.ts quickProxy). A custom proxy that refuses the credentials fails the create with
@@ -38,6 +39,7 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
 import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
+import { EXIT_LOOKUP_URL, firstFromHost } from './exitLookup';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
 
@@ -178,8 +180,9 @@ export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; g
 /** The HTTPS lookup the check makes through the proxy: the exit IP, its country and timezone.
  *  A lookup that does not answer still passes a custom proxy's check (the tunnel was made); only
  *  the geo falls back to the caller's country, or the defaults. A managed proxy shows the guest
- *  no tunnel, so a lookup with no answer is followed by EXIT_CHECK_URL. */
-export const GEO_LOOKUP_URL = 'https://ipinfo.io/json';
+ *  no tunnel, so a lookup with no answer is followed by EXIT_CHECK_URL. Defined beside the host's
+ *  lookup of a managed exit, which makes the same request (exitLookup.ts). */
+export const GEO_LOOKUP_URL = EXIT_LOOKUP_URL;
 /**
  * A managed proxy's second request, made only when the lookup got no HTTP answer at all.
  *
@@ -312,10 +315,12 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
  * a fingerprint that named no place is drawn again for the exit's geo (null when it cannot be),
  * and the browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
  * opts.launch false (with opts.geo false and no follow that applies): the switches are already in
- * Chromium's env, and the check alone runs.
+ * Chromium's env, and the check alone runs. opts.fromHost: a managed proxy's lookup as the
+ * sandbox's host made it during the restore (exitLookup.ts), or null; awaited only by a managed one.
  */
 export async function applyProxy(
-  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean } = {},
+  sandboxId: string, p: ResolvedProxy,
+  opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean; fromHost?: Promise<unknown> } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -339,9 +344,11 @@ export async function applyProxy(
   } else {
     // The host re-originates both requests through the residential exit (EXIT_CHECK_URL says
     // why there are two). A lookup that fails only leaves the geo to the caller's country; an
-    // exit that answers neither request is dead, and fails the create.
-    const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), STEP_TIMEOUT_MS).then(answerOf)
-      .catch((e) => ({ ok: false, error: `the check could not run (${(e as Error).message})` }));
+    // exit that answers neither request is dead, and fails the create. The lookup is the host's
+    // own when it made one through the same grant and the far end answered (exitLookup.ts);
+    // the exit check, and any lookup the host's did not answer, are the guest's.
+    const run = firstFromHost(opts.fromHost ? await opts.fromHost : null, (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), STEP_TIMEOUT_MS).then(answerOf)
+      .catch((e) => ({ ok: false, error: `the check could not run (${(e as Error).message})` })));
     answer = await run(GEO_LOOKUP_URL);
     if (!answered(answer)) {
       const second = await run(EXIT_CHECK_URL);

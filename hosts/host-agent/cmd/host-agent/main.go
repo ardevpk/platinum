@@ -5549,9 +5549,14 @@ func handle(ctx context.Context, c hostCommand) {
 			// Same create-time policy as sandbox.create; restoreClone applies it
 			// while the TAP is still off the bridge.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// A managed-proxy browser's exit lookup, made here beside the
+			// restore (exitprobe.go); the control plane asks for its answer.
+			ExitProbe *exitProbeAsk `json:"exitProbe,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		probe := startExitProbe(p.SandboxID, p.ExitProbe, p.Egress)
 		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress)
+		probe.restoreEnded(p.SandboxID, err != nil)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}

@@ -9,6 +9,12 @@ no WebRTC candidate at all. The same proxy with a wrong password fails the creat
 proxy_auth_failed. A malformed proxy is a 400 before any sandbox exists. A managed proxy either
 starts (the target has a residential provider and the org may use it) or is refused with the
 residential proxy's own code.
+
+browsers.managed_exit times a managed browser from its create to its first CDP answer, then has a page
+in it ask the exit-IP lookup the create's own exit check asks (ipinfo.io): the address the page is
+served to must be the exit_ip the create reported. The host now makes that check through the
+sandbox's grant while it restores the guest (host-agent exitprobe.go), so this is what proves the
+exit it reports is the browser's.
 """
 import base64
 import json
@@ -16,8 +22,8 @@ import os
 import time
 
 import gutil as g
-from core import Fail, check
-from checks_browsers import browsers_on, failure_metric, _chromium_pid_cmd
+from core import Fail, Skip, check, clock
+from checks_browsers import browsers_on, failure_metric, _chromium_pid_cmd, _cdp_version, _resolves
 
 # The helper's proxy: CONNECT only (Chromium tunnels every https request), Basic auth, one line per
 # tunnel in /tmp/px.log. Python's standard library only.
@@ -250,3 +256,95 @@ def _proxy(ctx):
         ctx.metric("managed_proxy", b.get("code"))
     else:
         raise Fail(f"managed proxy -> {code}: {str(b)[:200]}")
+
+
+# In a managed browser's guest, through its CDP proxy on :3000 the way a client goes: a new tab on the
+# exit-IP lookup the create's exit check asks (apps/api/src/browsers/exitLookup.ts EXIT_LOOKUP_URL),
+# then what the page was served (the address it came from) and the zone the page runs in.
+_EXIT_SEEN_JS = r"""
+const ws = new WebSocket('ws://127.0.0.1:3000/');
+let id = 0; const wait = new Map(); const on = new Map();
+const say = (o) => { console.log(JSON.stringify(o)); process.exit(0); };
+ws.onmessage = (e) => { const m = JSON.parse(e.data);
+  if (wait.has(m.id)) { wait.get(m.id)(m); wait.delete(m.id); } else if (on.has(m.method)) on.get(m.method)(m); };
+const call = (method, params = {}, sessionId) => new Promise((ok, no) => { const i = ++id;
+  wait.set(i, (m) => m.error ? no(new Error(method + ': ' + m.error.message)) : ok(m.result));
+  ws.send(JSON.stringify({ id: i, method, params, sessionId })); });
+ws.onerror = () => say({ error: 'no CDP connection on port 3000' });
+ws.onopen = async () => { try {
+  const { targetId } = await call('Target.createTarget', { url: 'about:blank' });
+  const { sessionId: s } = await call('Target.attachToTarget', { targetId, flatten: true });
+  await call('Page.enable', {}, s);
+  const loaded = new Promise((ok) => on.set('Page.loadEventFired', ok));
+  await call('Page.navigate', { url: 'https://ipinfo.io/json' }, s);
+  await Promise.race([loaded, new Promise((r) => setTimeout(r, 25000))]);
+  const ev = async (x) => (await call('Runtime.evaluate', { expression: x, returnByValue: true }, s)).result?.value;
+  const page = await ev('document.body ? document.body.innerText : ""');
+  const tz = await ev('Intl.DateTimeFormat().resolvedOptions().timeZone');
+  await call('Target.closeTarget', { targetId });
+  say({ page: String(page || '').slice(0, 2000), tz });
+} catch (e) { say({ error: String(e.message || e).slice(0, 200) }); } };
+setTimeout(() => say({ error: 'no answer within 45 s' }), 45000);
+"""
+
+# The managed proxy's refusals where a target has no residential provider, or the org may not use it.
+_MANAGED_REFUSED = (
+    (400, "residential_proxy_unavailable"), (402, "residential_proxy_requires_payment"), (503, "residential_proxy_budget_exhausted"))
+
+
+@check("browsers.managed_exit", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_managed_exit(ctx):
+    """A managed browser's reported exit is the address its pages leave from; create to first CDP is timed."""
+    with browsers_on(ctx), failure_metric(ctx):
+        _managed_exit(ctx)
+
+
+def _managed_exit(ctx):
+    ctx.reserve()
+    t0 = clock()
+    code, b, _ = ctx.req("POST", "/v1/browsers", {"name": "giga-managed-exit", "proxy": {"type": "managed", "country": "US"}},
+                         timeout=240, retry_503=False)
+    create_ms = (clock() - t0) * 1000
+    if isinstance(b, dict) and (code, b.get("code")) in _MANAGED_REFUSED:
+        raise Skip(f"this target gives no managed proxy to the org: {code} {b.get('code')}")
+    if code != 201 or not isinstance(b, dict) or b.get("status") != "running":
+        raise Fail(f"managed create -> {code}: {str(b)[:200]}")
+    bid, sid, url = b["id"], b.get("sandbox_id"), b.get("cdp_url") or ""
+    if sid:
+        ctx.adopt(sid)
+    try:
+        ctx.time("managed_exit_create", create_ms)
+        # The first CDP answer through the URL, as a client that connects the moment the create answers.
+        if _resolves(url):
+            product = _cdp_version(url)
+            ctx.time("managed_exit_create_to_first_cdp", (clock() - t0) * 1000)
+            if "Chrome" not in product:
+                raise Fail(f"Browser.getVersion product = {product[:80]!r}")
+        else:
+            ctx.note("preview host does not resolve from this runner: first CDP answer not timed")
+        p = b.get("proxy") or {}
+        if (p.get("type"), p.get("country")) != ("managed", "US"):
+            raise Fail(f"managed proxy reads {p}")
+        reported = p.get("exit_ip")
+        ctx.metric("managed_exit_reported", {k: p.get(k) for k in ("exit_ip", "timezone", "locale")})
+        out, _, _ = ctx.exec(sid, f"{_put('/tmp/pt-exit.js', _EXIT_SEEN_JS)} && node /tmp/pt-exit.js", timeout_ms=60000, check_rc=False)
+        try:
+            seen = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"the in-guest page check printed {out[-200:]!r}")
+        if seen.get("error"):
+            raise Fail(f"the in-guest page check: {seen['error']}")
+        try:
+            page_ip = json.loads(seen.get("page") or "{}").get("ip")
+        except ValueError:
+            page_ip = None
+        ctx.metric("managed_exit_page", {"ip": page_ip, "tz": seen.get("tz")})
+        if not reported or not page_ip:
+            # The create's lookup or the page's got no address (ipinfo.io refusing or rate limiting):
+            # a browser starts with exit_ip null then, by contract. Nothing to compare.
+            raise Skip(f"no address to compare: the create reported {reported!r}, the page read {str(seen.get('page'))[:80]!r}")
+        if page_ip != reported:
+            raise Fail(f"the browser's pages leave from {page_ip}, but its create reported the exit {reported}")
+        ctx.metric("managed_exit_matches", True)
+    finally:
+        ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
