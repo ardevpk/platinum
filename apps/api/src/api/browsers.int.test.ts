@@ -163,6 +163,14 @@ const call = async (orgId: string, method: string, path: string, body?: unknown,
   });
   return { status: res.status, headers: res.headers, body: await res.json() as any };
 };
+// A create whose client goes away: the request carries an AbortController's signal, as the
+// server's request signal is aborted when its client disconnects.
+const createLeft = async (orgId: string, body: unknown, signal: AbortSignal, headers: Record<string, string> = {}) => {
+  const res = await appAs(orgId).request('/v1/browsers', {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal,
+  });
+  return { status: res.status, body: await res.json() as any };
+};
 const setFlag = async (on: boolean) => { await setConfig(K.BROWSERS_ENABLED, on, 'browsers.int.test'); await loadConfig(); };
 
 let orgA = '';
@@ -458,6 +466,81 @@ dbTest('a browser deleted while it starts leaves no sandbox behind', async () =>
   expect(sbx.deleted_at).not.toBeNull();
   expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
 }, 20_000);
+
+// A client that gives up on a create (Browser Arena's 90 s timeout, 2026-12-04) left the server to
+// finish it: 5 browsers ran on that nobody held. A create without an Idempotency-Key stops when
+// its request is aborted and deletes what it made.
+dbTest('a create its client abandons, with no Idempotency-Key, stops and leaves nothing behind', async () => {
+  await setFlag(true);
+  bootState = 'running'; via = 'cold-boot'; cdpUp = false; calls.length = 0;
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const pending = createLeft(orgA, { name: 'abandoned', metadata: { run: 'abandoned' } }, ac.signal);
+  let row: any;
+  for (let i = 0; i < 100 && !row; i++) {
+    [row] = await pg`SELECT id, sandbox_id FROM browsers WHERE org_id = ${orgA} AND name = 'abandoned' AND sandbox_id IS NOT NULL`;
+    if (!row) await Bun.sleep(50);
+  }
+  expect(row).toBeDefined();
+  ac.abort();
+  await Bun.sleep(1000);
+  cdpUp = true; // Chromium answers now: a create still going would hand the browser out
+  try {
+    const r = await pending;
+    expect([r.status, r.body.code]).toEqual([499, 'client_closed_request']);
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    const [b] = await pg`SELECT ready_at, deleted_at, last_error FROM browsers WHERE id = ${row.id}`;
+    expect(b.ready_at).toBeNull();
+    expect(b.deleted_at).toBeTruthy();
+    expect(String(b.last_error)).toContain('closed by its client');
+    const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+    expect(sbx.deleted_at).toBeTruthy();
+    expect((await call(orgA, 'GET', '/v1/browsers?metadata[run]=abandoned')).body.total).toBe(0);
+    expect((await call(orgA, 'GET', `/v1/browsers/${row.id}`)).body.status).toBe('deleted');
+  } finally { cdpUp = true; }
+}, 30_000);
+
+// Abandoned while its sandbox is still being made: the sweep at the abort finds none yet, and the
+// create removes the one it then gets.
+dbTest('a create abandoned while its sandbox is being made removes that sandbox once it exists', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; calls.length = 0;
+  const ac = new AbortController();
+  duringCreate = async () => { ac.abort(); await Bun.sleep(200); };
+  const r = await createLeft(orgA, { name: 'abandoned-early' }, ac.signal);
+  expect([r.status, r.body.code]).toEqual([499, 'client_closed_request']);
+  const [b] = await pg`SELECT id, deleted_at FROM browsers WHERE org_id = ${orgA} AND name = 'abandoned-early'`;
+  expect(b.deleted_at).toBeTruthy();
+  const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${lastSandbox}`;
+  expect(sbx.deleted_at).toBeTruthy();
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${lastSandbox}`)).toBe(true);
+}, 30_000);
+
+// A create with an Idempotency-Key is the caller saying it will come back: it keeps going when the
+// client leaves, and a retry with the key gets that browser.
+dbTest('a create with an Idempotency-Key keeps going when its client leaves, and the retry gets the browser', async () => {
+  await setFlag(true);
+  bootState = 'running'; via = 'cold-boot'; cdpUp = false; calls.length = 0;
+  const key = `abandon-keyed-${Date.now()}`;
+  const ac = new AbortController();
+  const pending = createLeft(orgA, { name: 'abandoned-keyed' }, ac.signal, { 'idempotency-key': key });
+  for (let i = 0; i < 100; i++) {
+    const [row] = await pg`SELECT id FROM browsers WHERE org_id = ${orgA} AND name = 'abandoned-keyed' AND sandbox_id IS NOT NULL`;
+    if (row) break;
+    await Bun.sleep(50);
+  }
+  ac.abort();
+  await Bun.sleep(500);
+  cdpUp = true;
+  const first = await pending;
+  expect(first.status).toBe(201);
+  const again = await appAs(orgA).request('/v1/browsers', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': key }, body: JSON.stringify({ name: 'abandoned-keyed' }),
+  });
+  const replay = await again.json() as any;
+  expect([again.status, replay.id, replay.status]).toEqual([200, first.body.id, 'running']);
+  await call(orgA, 'DELETE', `/v1/browsers/${first.body.id}`);
+}, 30_000);
 
 dbTest('deleting a deleted browser again still removes a sandbox left behind', async () => {
   await setFlag(true);

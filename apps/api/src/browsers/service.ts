@@ -336,8 +336,9 @@ export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless
 
 // The create and resume calls already hold until the box is running (up to 60 s).
 // Only a box their hold did not see get there is read again here.
-async function waitRunning(sandboxId: string, deadline: number): Promise<void> {
+async function waitRunning(sandboxId: string, deadline: number, stop?: AbortSignal): Promise<void> {
   for (;;) {
+    if (stop?.aborted) throw new Error(ABANDONED);
     const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes)
       .where(eq(sandboxes.id, sandboxId)).limit(1);
     if (!s || s.deletedAt || s.state === 'deleted') throw new Error('the browser sandbox was deleted');
@@ -362,8 +363,9 @@ async function proxyListening(sandboxId: string): Promise<boolean> {
 // Each probe waits inside the guest (cdpProbeCmd), never past the deadline, so
 // readiness is seen within one in-guest poll and the request stays inside its
 // budget. Only an exec that failed outright is retried after a pause.
-async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
+async function waitCdp(sandboxId: string, deadline: number, stop?: AbortSignal): Promise<void> {
   for (;;) {
+    if (stop?.aborted) throw new Error(ABANDONED);
     const waitMs = Math.min(CDP_PROBE_WAIT_MS, Math.max(1000, deadline - Date.now()));
     try { if (cdpProbeOk(await execInvm(sandboxId, cdpProbeCmd(waitMs / 1000), waitMs + CDP_PROBE_EXEC_SLACK_MS))) return; }
     catch { /* guest not answering yet */ }
@@ -374,10 +376,10 @@ async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
 
 /** Ready to hand out: the sandbox is running and Chromium answers. `answered` is the
  *  state the create/resume call returned; `onRunning` runs once the box is running. */
-async function waitReady(sandboxId: string, answered: unknown, runningDeadline: number, onRunning?: () => Promise<void>): Promise<void> {
-  if (answered !== 'running') await waitRunning(sandboxId, runningDeadline);
+async function waitReady(sandboxId: string, answered: unknown, runningDeadline: number, onRunning?: () => Promise<void>, stop?: AbortSignal): Promise<void> {
+  if (answered !== 'running') await waitRunning(sandboxId, runningDeadline, stop);
   await onRunning?.();
-  await waitCdp(sandboxId, Date.now() + CDP_READY_TIMEOUT_MS);
+  await waitCdp(sandboxId, Date.now() + CDP_READY_TIMEOUT_MS, stop);
 }
 
 // ── CDP URL ─────────────────────────────────────────────────────────────────
@@ -451,6 +453,25 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
     .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNotNull(browsers.failedAt)));
 }
 
+// A create whose client closed the request before the browser was handed out, and that sent no
+// Idempotency-Key, made a browser nobody can name: the error or the browser never reached its
+// caller, and without a key it cannot come back for it. It used to run on, billed, until someone
+// found it (Browser Arena on Dev 2026-12-04: 5 browsers whose creates its 90 s client timeout had
+// abandoned). It is deleted the way a DELETE mid-create deletes it: marked first, so every check
+// the create makes sees it (cleanIfDeleted), then its sandbox swept. A create with a key keeps
+// going: a retry with the same key gets that browser (createBrowser's replay).
+export const ABANDONED = 'the create request was closed by its client before the browser was handed out, '
+  + 'and it carried no Idempotency-Key to come back for it with';
+async function abandon(auth: AuthCtx, id: string): Promise<void> {
+  const now = new Date();
+  await db.update(browsers).set({ deletedAt: now, lastError: ABANDONED, updatedAt: now })
+    .where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
+  const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
+  if (row) await deleteSandboxes(auth, row).catch((e) => console.warn('[browsers] abandoned create cleanup', id, (e as Error).message));
+  console.log(`[browsers] ${id}: its create was abandoned by its client; deleted`);
+}
+const clientGone = () => new BrowserError(499, 'client_closed_request', ABANDONED);
+
 // ── operations ──────────────────────────────────────────────────────────────
 
 export type CdpAccess = 'full' | 'restricted';
@@ -480,7 +501,12 @@ type CreateInput = {
   prepare?: (sandboxId: string) => Promise<void>;
 };
 
-export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
+/** `clientSignal`: the create request's own (the route passes it), aborted when the client
+ *  disconnects. A create without an Idempotency-Key whose client is gone before the browser is
+ *  handed out stops and deletes what it made (abandon). */
+export async function createBrowser(
+  auth: AuthCtx, input: CreateInput, idemKey: string | null, clientSignal?: AbortSignal,
+): Promise<{ status: 200 | 201; body: any }> {
   // Cost guardrails (limits.ts): a policy needs its duration, and a create that names no idle
   // timeout gets the org's default.
   const lifetimeError = lifetimeInputError(input);
@@ -522,7 +548,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
   }
-  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, idemKey ? undefined : clientSignal) };
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
@@ -544,7 +570,27 @@ async function setUpProxy(
 
 async function initialize(
   auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
-  proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
+  proxy: ResolvedProxy | null = null, wbaToken: string | null = null, gone?: AbortSignal,
+) {
+  // Its client left (createBrowser): the browser is deleted at once, and the waits below stop.
+  let abandoning: Promise<void> | null = null;
+  const onGone = () => { abandoning ??= abandon(auth, id); };
+  gone?.addEventListener('abort', onGone, { once: true });
+  if (gone?.aborted) onGone();
+  try {
+    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, gone);
+  } catch (e) {
+    if (!abandoning) throw e;
+    await abandoning;
+    throw clientGone();
+  } finally {
+    gone?.removeEventListener('abort', onGone);
+  }
+}
+
+async function initializeSteps(
+  auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
+  proxy: ResolvedProxy | null, wbaToken: string | null, gone: AbortSignal | undefined,
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
@@ -645,7 +691,7 @@ async function initialize(
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
         if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
-      });
+      }, gone);
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
@@ -664,6 +710,8 @@ async function initialize(
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
   } catch (e) {
+    // Its client left: initialize deletes it (abandon), not as a failure.
+    if (gone?.aborted) throw e;
     if (e instanceof BrowserError) throw e;
     if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
     const why = (e as Error).message;
@@ -678,8 +726,13 @@ async function initialize(
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);
     if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-    return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+    // The last look before it is handed out: a client gone by now never gets it either.
+    if (gone?.aborted) throw new Error(ABANDONED);
+    return out;
   } catch (e) {
+    // Its client left: initialize deletes it (abandon), not as a failure.
+    if (gone?.aborted) throw e;
     await failAndClean(auth, id, (e as Error).message);
     throw e instanceof BrowserError ? e : initFailed((e as Error).message);
   }
