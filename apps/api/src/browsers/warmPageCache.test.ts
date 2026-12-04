@@ -6,16 +6,19 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD } from './image';
-import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
+import { BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, guestFiles } from './image';
+import { TEMPLATE_ENTRYPOINT_MAX_GLOBAL } from '../api/templateSpecSteps';
 
 const READ = 'cat /opt/chrome-for-testing/* /usr/local/bin/node >/dev/null 2>&1';
 
 test('the builder reads Chromium in after its warm-up is dead and before it says it is ready', () => {
-  const s = BROWSER_SUPERVISOR;
+  // The supervisor sources its capture hold from the guest bundle (image.ts guestScripts): the
+  // hold put back where it is sourced, and its kill scan is the supervisor's `kc` (KILL_CHROMIUM).
+  expect(BROWSER_SUPERVISOR).toContain('. $R/hold.sh\n');
+  const s = BROWSER_SUPERVISOR.replace('. $R/hold.sh\n', guestFiles(BROWSER_SUPERVISOR)['hold.sh']);
   const hold = s.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
   const read = s.indexOf(READ);
-  const lastKill = s.lastIndexOf('kill -9 "${d#/proc/}"', read);
+  const lastKill = s.lastIndexOf('\n  kc\n', read);
   const warmGone = s.indexOf('rm -rf /run/pt-browser/warm-profile');
   const ready = s.indexOf(': >/run/pt-browser/warm\n');
   const end = s.indexOf('\nfi\n', hold);
@@ -28,7 +31,7 @@ test('the builder reads Chromium in after its warm-up is dead and before it says
   expect(ready).toBeGreaterThan(read);
   expect(end).toBeGreaterThan(ready);
   expect(s.split(READ).length).toBe(2);
-  expect(BROWSER_TEMPLATE_BUILD.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
+  expect(Buffer.byteLength(BROWSER_TEMPLATE_BUILD.entrypoint, 'utf8')).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
 });
 
 test('the read takes every top-level file of the install and node, past its directories, and nothing under them', () => {
