@@ -321,8 +321,10 @@ test.skipIf(!run)('policy: a certificate warning page has no way past it, for a 
 
 /** A Chromium of its own whose managed policy is `policyFor(its DevTools port)`: in a mount
  *  namespace of its own, so the policy directory the other guests read is left as it is. Its port. */
+let nextOwnPort = proxyPort + 20;
 async function chromiumWithPolicy(policyFor: (port: number) => object): Promise<number> {
-  const port = proxyPort + 20 + Math.floor(Math.random() * 100) * 2;
+  // One after another, never the same twice (the port below each is a proxy's, chromiumWithPolicy's callers').
+  const port = (nextOwnPort += 2);
   const prof = scratch();
   const flags = [...CHROMIUM_FLAGS].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${prof}` : f).map((f) => `'${f}'`).join(' ');
@@ -351,4 +353,25 @@ test.skipIf(!run)('policy: the filter\'s proof also needs certificate warnings c
   const [held, passed] = [await prove(devtools), await prove(lax)];
   console.log(`[restricted-cdp] policy proof: SSLErrorOverrideAllowed false ${JSON.stringify(held)}, left out ${JSON.stringify(passed)}`);
   expect([held.ok, passed.ok]).toEqual([true, false]);
+}, 60_000);
+
+test.skipIf(!run)('policy: the in-guest proof needs this filter generation answering; an older filter still loaded fails it (5)', async () => {
+  // A filter one generation back: the same code, answering the question with the older number.
+  const older = join(scratch(), 'cdp-filter.cjs');
+  const src = readFileSync(FILTER, 'utf8');
+  expect(src).toContain('const GENERATION = ');
+  writeFileSync(older, src.replace(/const GENERATION = (\d+);/, (_m, g) => `const GENERATION = ${Number(g) - 1};`));
+  const exits: Record<string, number> = {};
+  for (const [label, file] of [['this generation', FILTER], ['an older one', older]] as const) {
+    const devtoolsPort = await chromiumWithPolicy((port) => restrictedPolicy(port));
+    const proxy = devtoolsPort - 1;
+    procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+      env: { ...process.env, PT_PROXY_PORT: String(proxy), PT_CHROMIUM_PORT: String(devtoolsPort), PT_PROXY_HOST: '127.0.0.1',
+        PT_CDP_FILTER_FILE: file, PT_BROWSER_CDP_ACCESS: 'restricted' } as Record<string, string>, stdout: 'ignore', stderr: 'ignore',
+    }));
+    const [, , , , js] = restrictedCdpProbeCmd(8);
+    const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${proxy},C=${devtoolsPort};`)], { stdout: 'pipe', stderr: 'ignore' });
+    exits[label] = await p.exited;
+  }
+  expect(exits).toEqual({ 'this generation': 0, 'an older one': 5 });
 }, 60_000);

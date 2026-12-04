@@ -24,6 +24,8 @@ const filter = require('./cdp-filter.cjs') as {
   MAX_CLIENT_MESSAGE: number;
   DOWNLOAD_DIR: string;
   selfSignedCert(): { cert: string; key: string };
+  GENERATION: number;
+  GENERATION_METHOD: string;
 };
 
 // Sessions on web pages, as their attach announced them.
@@ -788,4 +790,18 @@ test('the policy proof\'s certificate: self-signed for 127.0.0.1, valid now, mad
   expect(new Date(x.validFrom).getTime()).toBeLessThan(Date.now());
   expect(new Date(x.validTo).getTime()).toBeGreaterThan(Date.now() + 3600e3);
   expect(new X509Certificate(b.cert).serialNumber).not.toBe(x.serialNumber);
+});
+
+test('a restricted client can ask the filter its generation; a live link cannot, and the question never reaches Chromium', () => {
+  expect(filter.GENERATION_METHOD).toBe('Platinum.restrictedGeneration');
+  for (const sessionId of [undefined, 'S']) {
+    const v = cmd({ id: 5, method: filter.GENERATION_METHOD, ...(sessionId ? { sessionId } : {}) });
+    expect(v.forward).toBeUndefined();
+    expect(JSON.parse(v.reply!)).toEqual({ id: 5, result: { generation: filter.GENERATION }, ...(sessionId ? { sessionId } : {}) });
+  }
+  expect(Number.isSafeInteger(filter.GENERATION) && filter.GENERATION >= 2).toBe(true);
+  for (const policy of Object.values(POLICIES)) {
+    const v = filter.command(JSON.stringify({ id: 6, method: filter.GENERATION_METHOD }), web, undefined, policy);
+    expect([v.forward, refusal(v).error.code]).toEqual([undefined, -32601]);
+  }
 });

@@ -258,7 +258,7 @@ Playwright and Puppeteer work as usual. Navigate, click, type, fill forms, take 
 
 A client set to ignore certificate errors now fails, rather than browse without checks. Leave the setting off: Playwright `ignoreHTTPSErrors`, Puppeteer `acceptInsecureCerts`, and crawl4ai `ignore_https_errors`. crawl4ai turns it on by default (0.9.6), so a crawl that opens its own browser context fails until you pass `ignore_https_errors=False`.
 
-A restricted browser created before an update to these rules is brought up to date the next time it is resumed, or a CDP URL or live link is made for it. Its CDP connections close and, when the policy changed, Chromium restarts once, without its open tabs. A paused restricted browser is resumed before its URL is made. If the update fails, the call fails with `browser_cdp_restrict_stale` and the browser's earlier URLs stop working. Create a new browser from the same profile.
+A restricted browser created before an update to these rules is brought up to date the next time it is resumed, or a CDP URL or live link is made for it while it runs. Its CDP connections close and Chromium restarts once, without its open tabs. Until then its earlier URLs and live links do not work, and a connection does not wake it while it is paused: resume it, then ask for a CDP URL. If the update fails, the call answers 503 and you retry. After three failures in a row it answers `browser_cdp_restrict_stale`: create a new browser from the same profile.
 
 ## List and get browsers
 
@@ -1208,7 +1208,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
-| `browser_cdp_restrict_stale` | 409 | A restricted browser set up under earlier rules could not be brought up to date. Its URLs no longer work. Create a new browser from the same profile. |
+| `browser_cdp_restrict_stale` | 409 | A restricted browser set up under earlier rules failed to come up to date three times in a row. Its URLs no longer work. Create a new browser from the same profile. |
 | `browser_console_events_failed` | 500 | Console events could not be turned on in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |

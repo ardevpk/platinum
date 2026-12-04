@@ -46,6 +46,7 @@ import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
 import { BROWSER_PORT } from './image';
+import { isCurrent, restrictedRecord } from './restrictedGate';
 import { browsers } from './schema';
 import {
   activeHandoffs, endHandoff, expireHandoff, handoffKey, isLiveToken, onHandoffChange, readLiveToken, revocationKey,
@@ -214,6 +215,10 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
       await ensureFresh();
       if (gates.get(link.s)?.id !== link.h) return refused('handoff-ended');
     }
+    // A restricted browser not recorded current gets no live connection: its link predates an
+    // upgrade its guest still needs, which a CDP URL, a live link or a resume made now brings first.
+    const rec = await restrictedRecord(link.s);
+    if (rec.restricted && !isCurrent(rec.version)) return refused('restricted-stale');
     // Rotate moves the port's generation: every link minted before it is gone with it.
     const minted = await mintExposedPortUrl(link.s, BROWSER_PORT, 60);
     if (!minted) return refused('port-not-exposed');

@@ -6,8 +6,8 @@ import { expect, test } from 'bun:test';
 import {
   BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, CHROMIUM_START_URL, FINGERPRINT_FLAGS,
   HEADFUL_FINGERPRINT_FLAGS, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, PROFILE_DIR, RESTRICTED_POLICY_FILE, guestFiles,
-  restrictedCdpProbeCmd, restrictedPolicy, CLEAR_CERT_DECISIONS_JS, RESTRICTED_MARK, RESTRICTED_STATE, RESTRICTED_VERSION, restrictedMarkCmd,
-  restrictedRestartCmd, restrictedStateCmd,
+  restrictedCdpProbeCmd, restrictedPolicy, CLEAR_CERT_DECISIONS_JS, RESTRICTED_GENERATION, RESTRICTED_LOCK, RESTRICTED_MARK, RESTRICTED_POLICY_JSON,
+  RESTRICTED_STATE, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd,
 } from './image';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -96,43 +96,83 @@ test('no browser\'s Chromium starts with certificate checks or the same-origin p
 // ── an existing browser's guest kept current (service.ts keepRestrictedCurrent) ──────────────
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
-/** One of the guest commands, run here with its guest paths pointed at `paths` (argv index -> path). */
-const runAt = (cmd: string[], paths: Record<number, string>) =>
-  Bun.spawnSync(cmd.map((a, i) => paths[i] ?? a)).exitCode;
 
-test('the version is this control plane\'s filter and policy, and the mark sits beside the filter, root\'s', () => {
-  const policy = JSON.stringify(restrictedPolicy(Number(CHROMIUM_FLAGS.find((f) => f.startsWith('--remote-debugging-port='))!.split('=')[1])));
-  expect(RESTRICTED_VERSION).toBe(createHash('sha256').update(CDP_FILTER_JS).update('\0').update(policy).digest('hex').slice(0, 16));
-  expect(RESTRICTED_MARK.startsWith(`${LAUNCH_DIR}/`)).toBe(true);
+/** What RESTRICTED_GENERATION stands for: this filter and this policy. A change to either that a
+ *  browser already running must get raises GENERATION in guest/cdp-filter.cjs and pins the new
+ *  pair here; a change it need not get (a comment, a test seam) only pins the new pair. Either way
+ *  it is a decision, not an accident: existing restricted browsers are upgraded in place (a CDP
+ *  proxy and Chromium restart) only when the generation moves. */
+const PINNED = { generation: 2, filter: 'cd1c8012279ad61553b90710d48632feb74ada94fb1381de48e6984d2720d53b', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+
+test('the filter generation is pinned to the filter and policy it stands for', () => {
+  const port = Number(CHROMIUM_FLAGS.find((f) => f.startsWith('--remote-debugging-port='))!.split('=')[1]);
+  expect(RESTRICTED_POLICY_JSON).toBe(JSON.stringify(restrictedPolicy(port)));
+  expect({ generation: RESTRICTED_GENERATION, filter: sha(CDP_FILTER_JS), policy: sha(RESTRICTED_POLICY_JSON) }).toEqual(PINNED);
+  // The mark and the lock sit beside the filter, in root's launch directory.
+  for (const f of [RESTRICTED_MARK, RESTRICTED_LOCK]) expect(f.startsWith(`${LAUNCH_DIR}/`)).toBe(true);
 });
 
-test('the state check: current, the filter stale (no mark or another), or the policy stale too, whichever way the file was written', () => {
+test('the state check: current at this generation with this policy, or at a higher one; stale below it, or with another policy', () => {
   const d = tmp();
   try {
     const mark = join(d, 'mark'), policy = join(d, 'policy');
     const cmd = restrictedStateCmd();
-    expect(cmd.slice(0, 4)).toEqual(['sh', '-c', cmd[2], 'restricted-state']);
-    expect([cmd[4], cmd[6]]).toEqual([RESTRICTED_MARK, RESTRICTED_POLICY_FILE]);
-    const state = () => runAt(cmd, { 4: mark, 6: policy });
-    const json = cmd[7];
-    expect(state()).toBe(RESTRICTED_STATE.policyStale);
-    // As the create writes it (printf) and as a supervisor does (echo, with a newline): both current.
-    for (const body of [json, `${json}\n`]) {
-      writeFileSync(policy, body);
-      rmSync(mark, { force: true });
-      expect(state()).toBe(RESTRICTED_STATE.filterStale);
-      writeFileSync(mark, 'an older version');
-      expect(state()).toBe(RESTRICTED_STATE.filterStale);
-      expect(runAt(restrictedMarkCmd(), { 4: mark })).toBe(0);
-      expect(readFileSync(mark, 'utf8')).toBe(RESTRICTED_VERSION);
-      expect(state()).toBe(RESTRICTED_STATE.current);
+    expect([cmd[3], cmd[4], cmd[5], cmd[6], cmd[7]]).toEqual(['restricted-state', RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON]);
+    const state = () => { const r = Bun.spawnSync(cmd.map((a, i) => (i === 4 ? mark : i === 6 ? policy : a))); return [r.exitCode, r.stdout.toString().trim()]; };
+    const g = RESTRICTED_GENERATION;
+    // No mark: set up before generations were recorded.
+    expect(state()).toEqual([RESTRICTED_STATE.older, '0']);
+    writeFileSync(policy, RESTRICTED_POLICY_JSON);
+    const cases: [string, (string | number)[]][] = [['junk', [RESTRICTED_STATE.older, '0']], [String(g - 1), [RESTRICTED_STATE.older, String(g - 1)]], [String(g), [RESTRICTED_STATE.current, String(g)]]];
+    for (const [m, want] of cases) {
+      writeFileSync(mark, m);
+      expect([m, state()]).toEqual([m, want]);
     }
-    // An older template's supervisor wrote its own policy at a cold boot: stale, whatever the mark says.
-    writeFileSync(policy, JSON.stringify({ URLBlocklist: JSON.parse(json).URLBlocklist, URLAllowlist: JSON.parse(json).URLAllowlist }));
-    expect(state()).toBe(RESTRICTED_STATE.policyStale);
-    // The upgrade takes the mark away first.
-    expect(runAt(restrictedMarkCmd(true), { 4: mark })).toBe(0);
-    expect(existsSync(mark)).toBe(false);
+    // As a supervisor writes the policy (echo, with a newline): still current.
+    writeFileSync(policy, `${RESTRICTED_POLICY_JSON}\n`);
+    expect(state()).toEqual([RESTRICTED_STATE.current, String(g)]);
+    // An older template's supervisor wrote its own at a cold boot.
+    writeFileSync(policy, JSON.stringify({ URLBlocklist: ['file://*'] }));
+    expect(state()).toEqual([RESTRICTED_STATE.policyStale, String(g)]);
+    // A newer control plane brought it further: left as it is, whatever the policy file says.
+    writeFileSync(mark, String(g + 1));
+    expect(state()).toEqual([RESTRICTED_STATE.current, String(g + 1)]);
+    // A create's record.
+    expect(Bun.spawnSync(restrictedMarkCmd().map((a, i) => (i === 4 ? mark : a))).exitCode).toBe(0);
+    expect(readFileSync(mark, 'utf8')).toBe(String(g));
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('the upgrade asks again under the guest lock: a guest another control plane brought up to date meanwhile is left as it is', async () => {
+  const d = tmp();
+  try {
+    const p = { mark: join(d, 'mark'), policy: join(d, 'policy'), tmp: join(d, 'cdp-filter.cjs.01TEST.new'), lock: join(d, 'lock'), filter: join(d, 'cdp-filter.cjs') };
+    const cmd = restrictedUpgradeCmd(p.tmp, 20);
+    expect([cmd[3], cmd[4], cmd[5], cmd[6], cmd[7], cmd[8], cmd[9], cmd[10]]).toEqual(['restricted-upgrade', RESTRICTED_MARK, String(RESTRICTED_GENERATION),
+      RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, p.tmp, RESTRICTED_LOCK, CDP_FILTER_FILE]);
+    const at = cmd.map((a, i) => ({ 4: p.mark, 6: p.policy, 9: p.lock, 10: p.filter } as Record<number, string>)[i] ?? a);
+    const run = () => Bun.spawn(at, { stdout: 'pipe' });
+    const g = RESTRICTED_GENERATION;
+    writeFileSync(p.filter, 'the guest\'s filter');
+    // Current, or a newer control plane's: nothing written, the temporary filter gone.
+    for (const [m, pol, said] of [[String(g), RESTRICTED_POLICY_JSON, `current ${g}`], [String(g + 1), '{}', `current ${g + 1}`]]) {
+      writeFileSync(p.mark, m); writeFileSync(p.policy, pol); writeFileSync(p.tmp, 'a new filter');
+      const r = run();
+      expect([await r.exited, (await new Response(r.stdout).text()).trim()]).toEqual([0, said]);
+      expect([existsSync(p.tmp), readFileSync(p.filter, 'utf8'), readFileSync(p.mark, 'utf8')]).toEqual([false, 'the guest\'s filter', m]);
+    }
+    // Stale when it starts, but another upgrade holds the lock and brings it up to date: this one
+    // waits for the lock, finds it current, and does nothing more.
+    rmSync(p.mark); writeFileSync(p.policy, '{}'); writeFileSync(p.tmp, 'a new filter');
+    const other = Bun.spawn(['flock', p.lock, 'sh', '-c', `sleep 0.6; printf %s '${RESTRICTED_POLICY_JSON}' >"$1"; printf %s ${g} >"$2"`, 'other', p.policy, p.mark]);
+    await Bun.sleep(150);
+    const t0 = performance.now();
+    const r = run();
+    expect([await r.exited, (await new Response(r.stdout).text()).trim()]).toEqual([0, `current ${g}`]);
+    expect(performance.now() - t0).toBeGreaterThan(300);
+    expect(await other.exited).toBe(0);
+    expect([existsSync(p.tmp), readFileSync(p.filter, 'utf8')]).toEqual([false, 'the guest\'s filter']);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -166,15 +206,6 @@ test('the clear takes every stored certificate decision out of Preferences and l
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('the upgrade\'s restart: the proxy always, Chromium and its decisions only with a new policy, as the browser user', () => {
-  const filter = restrictedRestartCmd(false), policy = restrictedRestartCmd(true);
-  expect([filter[3], filter[4], policy[4]]).toEqual(['restricted-restart', 'filter', 'policy']);
-  expect(filter[2].split('\n')[0]).toBe("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'");
-  expect(filter[2]).toContain('[ "$1" = policy ] || exit 0');
-  // The clear runs as the browser user, on this profile's Preferences, and fails the restart when it fails.
-  expect(policy[2]).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- node -e "$2" "$3" || exit 5');
-  expect([policy[5], policy[6]]).toEqual([CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`]);
-});
 
 test('a saved profile carries cookies and localStorage only: no Preferences, so no stored certificate decision, reaches a new browser', () => {
   const cookie = { name: 'sid', value: 'v', domain: 'bank.test', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' };
@@ -186,4 +217,18 @@ test('a saved profile carries cookies and localStorage only: no Preferences, so 
   });
   expect(JSON.parse(json)).toEqual({ cookies: [cookie], origins: [{ origin: 'https://bank.test', localStorage: [{ name: 'k', value: 'v' }] }] });
   expect(json).not.toContain('ssl_cert_decisions');
+});
+
+test('the upgrade\'s stale path: mark off, filter and policy in, the proxy and Chromium restarted, decisions cleared as the browser user, proven, marked', () => {
+  const cmd = restrictedUpgradeCmd('/tmp/x.new', 20);
+  const script = cmd[2];
+  const order = ['flock -w 120 9', 'rm -f "$mark"', 'mv -f "$tmp" "$filter"', 'mv -f "$pol.new" "$pol"', "pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'",
+    'setpriv --reuid=kernel --regid=kernel --init-groups -- node -e "$clear" "$prefs" || exit 23', 'node -e "$prove"; r=$?', 'mv -f "$mark.new" "$mark"', 'echo "upgraded $want"'];
+  const at = order.map((x) => script.indexOf(x));
+  expect(at.every((i) => i >= 0)).toBe(true);
+  expect([...at].sort((a, b) => a - b)).toEqual(at);
+  // The clear's code and Preferences, then the proof: the in-guest one, which also needs this generation answering.
+  expect([cmd[11], cmd[12], cmd[13]]).toEqual([CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(20)[4]]);
+  expect(cmd[13]).toContain(`const G=${RESTRICTED_GENERATION};`);
+  expect(cmd[13]).toContain("method:'Platinum.restrictedGeneration'");
 });

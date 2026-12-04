@@ -833,6 +833,30 @@ curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" https://resi-api.iproyal.c
 curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" "https://resi-api.iproyal.com/v1/residential-subusers?per_page=50"
 ```
 
+## 6d. Restricted CDP after a deploy
+
+A restricted browser's guest runs the CDP filter and managed policy its create wrote, and its CDP
+proxy keeps the filter it loaded for its life. When a deploy raises the filter generation
+(`apps/api/src/browsers/guest/cdp-filter.cjs` `GENERATION`), browsers created before it still run
+the older rules until each is brought up to date: the next CDP URL, live link or resume does that
+in place (`browsers/service.ts keepRestrictedCurrent`), and a stale browser is never woken by a
+connection (`browsers/restrictedGate.ts wakeRefused`). CDP URLs and live links minted before the
+deploy (up to 24 hours) would still reach the older guest. So, right after such a deploy, in each
+region:
+
+```bash
+# Count first: restricted browsers not recorded at this generation, running and not.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$PT_API_URL/internal/admin/browsers/restricted-revoke-stale"
+# Then act: their CDP ports are unexposed (every earlier URL and live link stops working; nothing
+# is resumed or billed), and running ones restart their CDP proxy, so open WebSockets drop.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$PT_API_URL/internal/admin/browsers/restricted-revoke-stale?dry_run=false"
+```
+
+The answer counts `stale`, `running`, `not_running`, `revoked` and `proxies_restarted`, and lists
+any that `failed`. Run it again until `failed` is empty. Owners get their browsers back with a new
+CDP URL or a resume, which upgrades them first. An upgrade that fails answers 503 (retry); after
+three in a row the browser answers `409 browser_cdp_restrict_stale` and has to be recreated.
+
 ---
 
 ## 7. What to read when

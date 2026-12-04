@@ -57,6 +57,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
+import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -761,6 +762,20 @@ const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
  * Bun server. Only browser_id, and with it the browser's browser_profile_id,
  * each in the shape the browsers service mints.
  */
+/**
+ * A restricted browser whose guest is not recorded at the current restricted CDP generation
+ * (browsers/restrictedGate.ts) is started only by the browsers service's own resume, which marks
+ * its call with the browser's id (service metadata, in-process only): never by the host edge's
+ * wake-on-connect, nor the owner's /start, /resume or ?resume=true, each of which would bring the
+ * older filter and policy back with every URL minted for it working. 403 for the edge, one of the
+ * statuses it takes as a definitive refusal; 409 for anyone else.
+ */
+async function restrictedStartRefusal(c: any, sbx: { id: string; envVarKeys?: string[] | null; envVars?: Record<string, string> | null; state: string }): Promise<Response | null> {
+  if (!await restrictedWakeRefused(sbx, serviceMetadataOf(c)?.browser_id)) return null;
+  return c.json({ error: 'this restricted browser is brought up to date before it is woken; resume it with POST /v1/browsers/{id}/resume',
+    code: 'browser_restricted_stale', state: sbx.state }, c.get('auth')?.role === 'host' ? 403 : 409);
+}
+
 export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string } | null {
   const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
@@ -9553,6 +9568,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       timing.mark('stopping_settle');
     }
+    if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     // failed-start is retryable IF the sandbox has previously run (startedAt
     // set): that's a stopped sandbox whose RESUME failed transiently — its
     // jailDir (rootfs + stop-snap) is kept on the host (stopVMKeepDisk +
@@ -11737,6 +11753,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (auth?.role === 'host' && sbx.autoResume === false) {
       return c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx.state }, 403);
     }
+    if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     // A competing resume can observe the winner's claim during loadSbx, before
     // reaching our own UPDATE. Report the same typed conflict in both windows.
     // A resume (= start) already in flight is joined, a running box answers 200:

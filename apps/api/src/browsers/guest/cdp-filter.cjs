@@ -81,6 +81,16 @@
 
 'use strict';
 
+/** This filter's generation: raised whenever the filter or the restricted policy (image.ts
+ *  restrictedPolicy) changes in a way a browser that already runs must get. The control plane
+ *  records the generation each restricted browser's guest was last proven to run and brings an
+ *  older guest up to date in place (apps/api/src/browsers/service.ts keepRestrictedCurrent); a
+ *  guest at a higher one (a newer control plane's, during a rolling deploy) is left as it is.
+ *  A restricted client may ask for it (Platinum.restrictedGeneration, answered here), which is how
+ *  a proof knows the filter it reached is this one. restrictedCdp.test.ts pins what it stands for. */
+const GENERATION = 2;
+const GENERATION_METHOD = 'Platinum.restrictedGeneration';
+
 /** Exact methods a client may send, by domain. */
 const ALLOWED = {
   Accessibility: 'disable enable getPartialAXTree getFullAXTree getRootAXNode getAXNodeAndAncestors getChildAXNodes queryAXTree',
@@ -330,6 +340,9 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
   if (id !== m.id) return { reply: answer(0, m.sessionId, -32600, "Message must have an integer 'id' property") };
   if (typeof m.method !== 'string') return { reply: answer(id, m.sessionId, -32600, "Message must have a string 'method' property") };
+  if (m.method === GENERATION_METHOD && policy === RESTRICTED) {
+    return { reply: JSON.stringify({ id, result: { generation: GENERATION }, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) }) };
+  }
   if (NEVER.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${NEVER.get(m.method)}: ${policy.refused}`) };
   if (!policy.methods.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${policy.refused}`) };
   if (m.sessionId !== undefined) {
@@ -815,5 +828,5 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 
 module.exports = {
   relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
-  METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT, selfSignedCert,
+  METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT, selfSignedCert, GENERATION, GENERATION_METHOD,
 };
