@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-display-stream",
   "pr": 4018,
-  "commit": "94308cda41dc6830f85f7ef4b0655064e10614f4",
-  "claim": "A headful browser's live view streams its whole display (Xtigervnc, noVNC) at 31 ms key to pixel against the screencast's 110 ms, filtered per link mode.",
+  "commit": "cd8a32daa003ebbd2ecf4fb8b29b93e56bb0ec24",
+  "claim": "A headful browser's live view streams its whole display (Xtigervnc, noVNC) at 31 ms key to pixel against the screencast's 110 ms; control input stays on CDP.",
   "rollback": "Revert this PR on main: the headful recipe goes back to Xvfb and rebuilds itself under the old name, live links lose screen_url, and the views keep the CDP screencast. Nothing is stored.",
   "metrics": [
     {
@@ -45,10 +45,10 @@
     {
       "id": "verify/giga/checks_browsers_display.py::browsers.live_display",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check browsers.live_display on this PR head's bench lane; the merge waits for it to pass. Its RFB client was run by hand against a Dev headful browser carrying this PR's guest bridge: handshake 1920x1080, a first framebuffer update, a key reached the page",
+      "command": "python3 verify/giga/giga.py run --check browsers.live_display on this PR head's bench lane; the merge waits for it to pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Dev at gh/main answers POST /live-url with keys cdp_url, expires_at, id, mode, url and no screen_url (checked 2026-12-04), so the check fails at its first assertion: screen_url=None."
+      "without_change": "Dev at gh/main answers POST /live-url with no screen_url (keys cdp_url, expires_at, id, mode, url; checked 2026-12-04), so the check fails at its first assertion; at b63a2fc39 a control link's key on the stream reached the page, which it now fails on."
     },
     {
       "id": "apps/api/src/api/browserLive.int.test.ts",
@@ -69,9 +69,18 @@
     {
       "id": "apps/api/src/browsers/rfbScope.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/rfbScope.test.ts (22 pass, 493 expect calls)",
+      "command": "cd apps/api && bun test src/browsers/rfbScope.test.ts (21 pass)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "The review's attack against the filter of b63a2fc39 (two control sessions: Tab x4 and Ctrl on one, t and a right click on the other): it forwarded 72 and 28 bytes of key and pointer events to the display; the new test wants 0 and 0."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/screen.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/screen.test.ts (7 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the bridge of b63a2fc39 the ownership and stream-cap tests fail: a second stream's keys reach the display, a fourth stream opens, and a client that hung up stays counted."
     },
     {
       "id": "apps/api/src/browsers/liveRelay.test.ts",
@@ -81,16 +90,9 @@
       "fails_without_change": false
     },
     {
-      "id": "apps/api/src/browsers/guest/screen.test.ts",
-      "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/guest/screen.test.ts (5 pass)",
-      "result": "pass",
-      "fails_without_change": false
-    },
-    {
       "id": "apps/web/test/screen.test.ts",
       "kind": "unit",
-      "command": "cd apps/web && bun test test/screen.test.ts test/live-session.test.ts (16 pass)",
+      "command": "cd apps/web && bun test test/screen.test.ts test/live-session.test.ts (18 pass)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -112,6 +114,13 @@
       "result": "pass",
       "detail": "On a Dev headful browser with this commit's Xtigervnc flags, guest/screen.cjs and screen policy put in by hand: the RFB handshake through the Dev gateway, the guest's page rectangle {x:0,y:143,w:1920,h:937}, a control session's KeyEvent q reached the page while F12 and ClientCutText were dropped, a view session's keys never reached it; with the policy a typed javascript: URL, F12 and Ctrl+O did nothing, without it the javascript: URL ran.",
       "source": "local bun scripts against https://api-dev.platinum.dev with the Dev key, browser brw_01M909TJHDJPKWMBT90QAADR6M, 2026-12-04 10:33-16:35 UTC"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "cd8a32daa003ebbd2ecf4fb8b29b93e56bb0ec24",
+      "result": "pass",
+      "detail": "On a Dev headful browser with this commit's policy and openbox config put in by hand: every new policy read OK in chrome://policy (ExtensionSettings with a conflict warning, its value applied); Ctrl+Shift+N opened no window; CDP navigation, script and cookies, the new tab page and the PDF viewer worked; window.print() returned at once and Page.printToPDF answered; a 500x400 window.open popup read outerWidth 500 and resizeTo worked while the main window stayed 1920x1080.",
+      "source": "local bun scripts against https://api-dev.platinum.dev with the Dev key, browser brw_01M911A7GHDPJAVYDX9V2CNS0B, 2026-12-04 ~17:10-17:25 UTC"
     }
   ]
 }
