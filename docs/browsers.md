@@ -1029,7 +1029,9 @@ The upload is a CRX or a zip of the extension's folder, at most 10 MiB (40 MiB a
   - `privacy` can turn WebRTC's address handling back on, which shows the real address around a proxy.
 - **The extension ID.** A CRX's public key goes into the manifest, so an extension from the Chrome Web Store keeps its store ID. Without a key, the ID is fixed per stored extension, the same in every browser. `chrome_id` says which, for `chrome-extension://<chrome_id>/` pages. A store CRX's `update_url` is taken off: the extension is loaded as it was uploaded and never updates itself.
 - **The store.** `GET /v1/browsers/extensions` lists your organization's extensions, newest first; `GET` and `DELETE /v1/browsers/extensions/{id}` read or remove one. At most 50 per organization. A browser created with an extension keeps its copy after you delete it.
-- **One upload at a time** per organization: another meanwhile gets `429 extension_upload_busy` with `Retry-After`.
+- **One upload at a time** per organization: another meanwhile gets `429 extension_upload_busy` with `Retry-After`. The whole body must arrive within 120 seconds, or the upload is refused with `408 request_timeout`.
+- **CRX headers** over 512 KiB, or with more than 16 key proofs, are refused with `extension_invalid`. A Chrome Web Store CRX is far under both.
+- **A localized name** (`__MSG_name__`) is read from the default locale's `messages.json` when that file is at most 1 MiB. A larger one leaves the name as written. Pass `name` to set it.
 
 The extensions go into the browser before `create` returns: their files, then one Chromium restart (about a second) to load them, then a check that Chromium loaded each one. If Chromium rejected one, or they cannot be put in, the create fails with `browser_extension_load_failed`, with Chromium's reason where it gave one, and leaves nothing behind. A browser without extensions does none of this.
 
@@ -1059,13 +1061,18 @@ None of these reads a cookie, a header, a request, stored site data, history or 
 
 A permission Chrome adds later is refused until Platinum lists it. Each extension's `restricted_blockers` lists its reasons from today's list; an empty list means every browser takes it.
 
-A restricted browser also keeps its CDP clients away from what an extension holds. No tab or frame may open an extension's own pages, so a client's script cannot run there. A client is never told of an extension's content-script world, and cannot evaluate in it. The extension's service worker and content scripts still run.
+A restricted browser also keeps its CDP clients away from what an extension holds. No tab or frame may open an extension's own pages, so a client's script cannot run there. A client is never told of an extension's content-script world, and cannot evaluate in it or call a function on one of its objects. With `console_events`, a content script's console calls and uncaught errors are not sent to the client either: `page.on("console")` and `page.on("pageerror")` hear the page's own. The extension's service worker and content scripts still run.
+
+What a restricted browser does not close:
+
+- **A headful browser without restricted CDP** keeps the extension's own pages (its popup, its options page) reachable from the display, so a person in the live view can open them. Its CDP client can reach as much anyway.
+- **`externally_connectable`.** An extension that declares it for a site lets that site's pages, and so a restricted client's page script, message the extension and read what it answers. That is the extension's choice of who may talk to it.
 
 ### What sites can see
 
 With no extension attached, a browser is unchanged. An attached extension shows only what the extension itself does:
 
-- A content script runs in its own world. A page does not see its variables, and `window.chrome.runtime` stays absent unless the extension declares `externally_connectable` for that site.
+- A content script runs in its own world. A page does not see its variables, and `window.chrome.runtime` stays absent unless the extension declares `externally_connectable` for that site. With it, the site can tell an extension is there.
 - What a content script changes in the page (an attribute, an injected element, a modified style) is visible to the page.
 - Files listed in `web_accessible_resources` can be fetched by a page that knows the extension's ID. That is how sites detect extensions. Give the extension its store key (upload the CRX), so it shows as the common store extension rather than an ID only Platinum browsers have.
 
@@ -1266,6 +1273,7 @@ Errors use the standard `{ error, code }` shape.
 | `extension_limit` | 409 | Your organization holds 50 extensions. Delete one first. |
 | `browser_extension_load_failed` | 502 | The extensions could not be put into the browser, or Chromium did not load one (the message gives its reason). Nothing is left behind. |
 | `extension_upload_busy` | 429 | Another extension upload of your organization is in progress. Retry after `Retry-After`. |
+| `request_timeout` | 408 | The extension upload's body did not arrive within 120 seconds. |
 | `unsupported_key_type` | 400 | An uploaded signing key is not Ed25519. |
 | `web_bot_auth_unavailable` | 400 | `web_bot_auth: true` on an installation with no platform key. |
 | `signing_key_not_found` | 404 | No such signing key in your organization. |

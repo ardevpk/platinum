@@ -72,6 +72,8 @@ const { EXTENSION_POLICY_FILE, extensionPolicy } = await import('../browsers/ext
 const { RESTART_CHROMIUM_CMD } = await import('../browsers/image');
 
 let orgA = '', orgB = '', templateId = '';
+/** Organizations a test makes for itself, cleaned up with the two above. */
+const extraOrgs: string[] = [];
 const app = (orgId: string) => {
   const a = new Hono<any>();
   a.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'org' }); await next(); });
@@ -104,7 +106,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!DB_READY) return;
   await setConfig(K.BROWSERS_ENABLED, false, 'browserExtensions.int.test');
-  for (const org of [orgA, orgB]) {
+  for (const org of [orgA, orgB, ...extraOrgs]) {
     await pg`DELETE FROM browsers WHERE org_id = ${org}`;
     await pg`DELETE FROM browser_extensions WHERE org_id = ${org}`;
     await pg`DELETE FROM browser_profiles WHERE org_id = ${org}`;
@@ -320,3 +322,28 @@ dbTest('M5: one upload at a time per organization; another meanwhile is a 429 wi
   expect((await upload(orgA, zip)).status).toBe(201);
 }, 30_000);
 
+dbTest('L4: a body still arriving holds its own organization\'s slot, never the node\'s; past the deadline it is a 408 and the slot is free', async () => {
+  const { UPLOADS_PER_NODE } = await import('./browserExtensions');
+  const zip = makeZip(probeExtension());
+  const orgs = await Promise.all(Array.from({ length: UPLOADS_PER_NODE }, () => makeOrg(pg)));
+  extraOrgs.push(...orgs);
+  // A body that sends 10 bytes and then nothing, from as many organizations as the node parses at once.
+  const trickle = (org: string) => app(org).request('/v1/browsers/extensions', {
+    method: 'POST', headers: { 'content-type': 'application/zip' }, duplex: 'half',
+    body: new ReadableStream<Uint8Array>({ start(ctl) { ctl.enqueue(zip.subarray(0, 10)); } }),
+  } as any);
+  process.env.PT_EXTENSION_UPLOAD_BODY_MS = '1500';
+  try {
+    const t0 = performance.now();
+    const slow = orgs.map(trickle);
+    await Bun.sleep(100);
+    // Another organization's upload still goes in: no parse slot is held by a body in flight.
+    const other = await upload(orgB, zip);
+    expect(other.status, JSON.stringify(other.body)).toBe(201);
+    // Each slow body is a 408 at the deadline, and its organization may upload again.
+    const answers = await Promise.all(slow);
+    expect(await Promise.all(answers.map(async (r) => [r.status, (await r.json() as any).code]))).toEqual(orgs.map(() => [408, 'request_timeout']));
+    expect(performance.now() - t0).toBeLessThan(6000);
+    expect((await upload(orgs[0]!, zip)).status).toBe(201);
+  } finally { delete process.env.PT_EXTENSION_UPLOAD_BODY_MS; }
+}, 30_000);

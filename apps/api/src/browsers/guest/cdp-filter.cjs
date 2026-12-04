@@ -64,7 +64,31 @@
 // executionContextId of callFunctionOn, compileScript, runScript, globalLexicalScopeNames,
 // addBinding, DOM.resolveNode) must name one this connection was told of on that session: a page's
 // own world, a world it created (Page.createIsolatedWorld), a worker's. A context id it guessed is
-// refused. The extension's own pages are kept off by the policy (extensionsGuest.ts).
+// refused, and so is one it was told of before the session's contexts were cleared or destroyed: a
+// new renderer (a cross-site navigation) numbers its contexts from 1 again, so an old page's id
+// named an extension's world on the next site (2026-12-04, with console_events). So a context id
+// is taken only while every document change of the session reaches this filter as
+// Runtime.executionContextsCleared: the client has Runtime on, and Page on a page or frame (the
+// proxy's hidden Runtime clears on the client's Page events). Without them, ids of worlds a client
+// made on one site named the extension's worlds on a next one with frames, both with and without
+// console_events (2026-12-04). A uniqueContextId is unique across renderers and needs neither.
+// What remains: a context id sent in the instant between a cross-site commit and its clear
+// reaching this filter (one round trip on the guest's loopback) can still land in the new
+// renderer; refusing every context id while a page navigates would break clients that evaluate
+// through a navigation.
+//   What a context's script makes reaches a client only from a context it was told of:
+// Runtime.consoleAPICalled, exceptionThrown, inspectRequested and bindingCalled from any other (a
+// content script's console.log or uncaught error, with console_events) are dropped, and a remote
+// object of an unknown context is taken out of Log.entryAdded and WebMCP.toolResponded. A remote
+// object id (V8's `<isolate>.<context>.<n>`, where a call on the object runs) that a command names
+// (objectId, promiseObjectId, prototypeObjectId, errorObjectId, callFunctionOn's arguments) must
+// be of an isolate and context this connection was handed an object of on that session, in an
+// answer to its own command or an event it was passed; anything else, a guessed or forged id or
+// one that is not V8's form, is refused. The isolate is random per renderer, so an id from an old
+// page never names a world of the next. With console_events and no such check, a content script's
+// console.log argument, its uncaught error, or a forged `<isolate>.<n>.1` ran
+// Runtime.callFunctionOn in the extension's world and read chrome.storage.local (review of #4055).
+// The extension's own pages are kept off by the policy (extensionsGuest.ts).
 //
 // Events (Chromium to client) of Network, Fetch and Audits lose every Cookie, Set-Cookie,
 // Authorization and Proxy-Authorization header, the cookie lists of the ExtraInfo events
@@ -223,6 +247,11 @@ const newState = (sessions = new Map()) => ({
   // Execution contexts a client may name (key(sessionId, id), and uniqueIds), the names of the
   // extension worlds it may not, and the Page.createIsolatedWorld asks whose answer adds one.
   contexts: new Map(), uniqueContexts: new Map(), extensionWorlds: new Set(), isolatedAsks: new Map(),
+  // The isolate and context of every remote object this connection was handed (key(sessionId,
+  // "<isolate>.<context>")), and its asks whose answer may hand it one (OBJECT_ANSWERS).
+  objects: new Map(), objectAsks: new Map(),
+  // key(sessionId, domain) for Runtime and Page while the client has them on (see the top).
+  domains: new Set(),
 });
 const LIMIT = 16384;
 const remember = (map, key, value) => { if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
@@ -295,12 +324,60 @@ const CONTEXT_PARAMS = new Map([
   ['Runtime.globalLexicalScopeNames', ['executionContextId']], ['Runtime.addBinding', ['executionContextId']],
   ['DOM.resolveNode', ['executionContextId']],
 ]);
+/** A V8 remote object id, `<isolate>.<context>.<n>`: the isolate and context a call on it runs in,
+ *  as a key of `objects`, or null for anything else. */
+const OBJECT_ID = /^(-?\d{1,20})\.(\d{1,10})\.\d{1,10}$/;
+const objectWorld = (id) => { const w = typeof id === 'string' ? OBJECT_ID.exec(id) : null; return w ? { isolate: w[1], context: Number(w[2]) } : null; };
+const objectKey = (sessionId, w) => key(sessionId, `${w.isolate}.${w.context}`);
+/** The remote object ids a command names: each parameter named objectId or *ObjectId, and the
+ *  objectId of each entry of a list parameter (Runtime.callFunctionOn's arguments). Every
+ *  Runtime.RemoteObjectId parameter of an allowed method is one of these (extensions.e2e.test.ts
+ *  checks it against Chromium's own protocol). */
+function objectIdsOf(p) {
+  const out = [];
+  for (const k of Object.keys(p)) {
+    const v = p[k];
+    if (k === 'objectId' || k.endsWith('ObjectId')) out.push(v);
+    else if (Array.isArray(v)) for (const e of v) if (e && typeof e === 'object' && Object.hasOwn(e, 'objectId')) out.push(e.objectId);
+  }
+  return out;
+}
+/** Every remote object a command names is of an isolate and context this connection was handed
+ *  an object of, on its session (see the top). */
+const objectsOk = (p, m, st) => objectIdsOf(p).every((id) => { const w = objectWorld(id); return !!w && st.objects.has(objectKey(m.sessionId, w)); });
+/** The commands whose answer may hand the client remote objects: each one ran in a context the
+ *  checks above let it name, or the page's own main world. */
+const OBJECT_ANSWERS = new Set(['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.awaitPromise', 'Runtime.getProperties',
+  'Runtime.queryObjects', 'Runtime.runScript', 'Runtime.compileScript', 'Runtime.getExceptionDetails', 'DOM.resolveNode',
+  'DOMDebugger.getEventListeners']);
+/** Calls `f` with every remote object id in `v` (a message's params or result), at most 8 deep. */
+function eachObjectId(v, f, depth = 0) {
+  if (!v || typeof v !== 'object' || depth > 8) return;
+  if (Array.isArray(v)) { for (const e of v) eachObjectId(e, f, depth + 1); return; }
+  for (const k of Object.keys(v)) {
+    if (k === 'objectId' && typeof v[k] === 'string') f(v[k]);
+    else eachObjectId(v[k], f, depth + 1);
+  }
+}
+/** The contexts a session was told of end (Runtime.executionContextsCleared, Runtime.disable, a detach). */
+function forgetContexts(st, sessionId) {
+  const prefix = key(sessionId, '');
+  for (const k of [...st.contexts.keys()]) if (k.startsWith(prefix)) st.contexts.delete(k);
+}
+const knownContext = (st, sessionId, id) => id !== undefined && st.contexts.has(key(sessionId, id));
+/** Whether every document change of this session reaches the filter as executionContextsCleared:
+ *  the client has Runtime on, and Page on unless the target is a worker (which keeps its one). */
+function watched(st, sessionId, sessions) {
+  const t = typeof sessionId === 'string' ? sessions.get(sessionId) : undefined;
+  return st.domains.has(key(sessionId, 'Runtime')) && ((!!t && /worker$/.test(String(t.type))) || st.domains.has(key(sessionId, 'Page')));
+}
+
 /** Every context a command names is one this connection was told of on its session (see the top);
  *  an addBinding by world name never names an extension's world. */
-function contextsOk(method, p, m, st) {
+function contextsOk(method, p, m, st, sessions) {
   for (const name of CONTEXT_PARAMS.get(method) || []) {
     if (p[name] === undefined) continue;
-    if (name === 'uniqueContextId' ? !st.uniqueContexts.has(String(p[name])) : !st.contexts.has(key(m.sessionId, p[name]))) return false;
+    if (name === 'uniqueContextId' ? !st.uniqueContexts.has(String(p[name])) : !knownContext(st, m.sessionId, p[name]) || !watched(st, m.sessionId, sessions)) return false;
   }
   return !(method === 'Runtime.addBinding' && typeof p.executionContextName === 'string' && st.extensionWorlds.has(p.executionContextName));
 }
@@ -363,10 +440,21 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { reply: answer(id, m.sessionId, -32602, "'params' must be an object") };
   const check = policy.checks.get(m.method);
   if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
-  if (CONTEXT_PARAMS.has(m.method) && !contextsOk(m.method, p, m, st)) {
+  if (CONTEXT_PARAMS.has(m.method) && !contextsOk(m.method, p, m, st, sessions)) {
     return { reply: answer(id, m.sessionId, -32602, `${m.method} names an execution context this connection was not told of: ${policy.refused}`) };
   }
+  if (!objectsOk(p, m, st)) {
+    return { reply: answer(id, m.sessionId, -32602, `${m.method} names a remote object of an execution context this connection was not handed one of: ${policy.refused}`) };
+  }
   if (m.method === 'Page.createIsolatedWorld') remember(st.isolatedAsks, key(m.sessionId, id), true);
+  else if (OBJECT_ANSWERS.has(m.method)) remember(st.objectAsks, key(m.sessionId, id), true);
+  const [domain, verb] = m.method.split('.');
+  if ((domain === 'Runtime' || domain === 'Page') && verb === 'enable') st.domains.add(key(m.sessionId, domain));
+  else if ((domain === 'Runtime' || domain === 'Page') && verb === 'disable') {
+    // Without it no executionContextsCleared may come: the contexts it was told of are forgotten.
+    st.domains.delete(key(m.sessionId, domain));
+    forgetContexts(st, m.sessionId);
+  }
   if (m.method === 'Browser.setDownloadBehavior') {
     // Pinned: a client's path (Playwright sends one of its own machine's) is replaced.
     if (p.behavior === 'allow' || p.behavior === 'allowAndName') p.downloadPath = DOWNLOAD_DIR; else delete p.downloadPath;
@@ -386,13 +474,32 @@ function historyAnswer(text, st) {
   st.history.set(typeof m.sessionId === 'string' ? m.sessionId : '', new Map(entries.map((e) => [e && e.id, e && e.url])));
 }
 
+/** Events of what a context's script made, and where they say which context: passed only from a
+ *  context the client was told of, each remote object in them of that session's known contexts. */
+const CONTEXT_EVENTS = new Map([
+  ['Runtime.consoleAPICalled', (p) => p.executionContextId],
+  ['Runtime.exceptionThrown', (p) => (p.exceptionDetails ? p.exceptionDetails.executionContextId : undefined)],
+  ['Runtime.inspectRequested', (p) => (p.executionContextId !== undefined ? p.executionContextId : (objectWorld(p.object && p.object.objectId) || {}).context)],
+  ['Runtime.bindingCalled', (p) => p.executionContextId],
+]);
+/** Events that may carry a remote object beside other news: an object of an unknown context is taken out. */
+const OBJECT_EVENTS = new Set(['Log.entryAdded', 'WebMCP.toolResponded']);
+/** Removes, in place, every remote object (an object with an objectId) whose context `ok` refuses. */
+function dropObjects(v, ok, depth = 0) {
+  if (!v || typeof v !== 'object' || depth > 8) return;
+  const bad = (x) => x && typeof x === 'object' && !Array.isArray(x) && Object.hasOwn(x, 'objectId') && !ok(x.objectId);
+  if (Array.isArray(v)) { for (let i = v.length - 1; i >= 0; i--) if (bad(v[i])) v.splice(i, 1); else dropObjects(v[i], ok, depth + 1); return; }
+  for (const k of Object.keys(v)) if (bad(v[k])) delete v[k]; else dropObjects(v[k], ok, depth + 1);
+}
+
 const SCRUBBED = /^(?:Network|Fetch|Audits)\./;
 const HEADERS = new Set(['cookie', 'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']);
 const KEYS = new Set([...HEADERS, 'cookies', 'associatedcookies', 'blockedcookies', 'exemptedcookies', 'rawcookieline', 'cookieline',
   'headerstext', 'requestheaderstext', 'postdata', 'postdataentries']);
 /** Methods whose events this filter changes or records (event); the relay reads every message,
  *  these name the ones that matter. */
-const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument', 'Runtime.executionContext', 'executionContextId'];
+const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument', 'Runtime.executionContext', 'executionContextId',
+  'Runtime.consoleAPICalled', 'Runtime.exceptionThrown', 'Runtime.inspectRequested', 'Runtime.bindingCalled', 'Log.entryAdded', 'WebMCP.toolResponded', 'objectId'];
 /** An execution context of an extension: a content script's world, or an extension page. */
 const extensionContext = (c) => !!c && typeof c.origin === 'string' && /^chrome-extension:/i.test(c.origin);
 /** The main frame's navigation events, as the client's own session reports them. */
@@ -425,6 +532,10 @@ function event(text, sessions, st = newState(sessions)) {
     if (Number.isSafeInteger(m.id) && st.isolatedAsks.delete(key(m.sessionId, m.id)) && m.result && m.result.executionContextId !== undefined) {
       remember(st.contexts, key(m.sessionId, m.result.executionContextId), true);
     }
+    // The answer to a command of OBJECT_ANSWERS: the remote objects it hands over may be named back.
+    if (Number.isSafeInteger(m.id) && st.objectAsks.size && st.objectAsks.delete(key(m.sessionId, m.id)) && m.result) {
+      eachObjectId(m.result, (id) => { const w = objectWorld(id); if (w) remember(st.objects, objectKey(m.sessionId, w), true); });
+    }
     return text;
   }
   const p = m.params && typeof m.params === 'object' ? m.params : {};
@@ -435,8 +546,28 @@ function event(text, sessions, st = newState(sessions)) {
     if (typeof c.uniqueId === 'string') remember(st.uniqueContexts, c.uniqueId, true);
     return text;
   }
-  // The end of a context the client was never told of (an extension's world) is not news to it either.
-  if (m.method === 'Runtime.executionContextDestroyed' && !st.contexts.has(key(m.sessionId, p.executionContextId))) return null;
+  // The end of a context the client was never told of (an extension's world) is not news to it
+  // either; one it was told of is forgotten, and so is every one when they are cleared.
+  if (m.method === 'Runtime.executionContextDestroyed') {
+    if (!knownContext(st, m.sessionId, p.executionContextId)) return null;
+    st.contexts.delete(key(m.sessionId, p.executionContextId));
+    return text;
+  }
+  if (m.method === 'Runtime.executionContextsCleared') { forgetContexts(st, m.sessionId); return text; }
+  if (CONTEXT_EVENTS.has(m.method)) {
+    if (!knownContext(st, m.sessionId, CONTEXT_EVENTS.get(m.method)(p))) return null;
+    const ids = [];
+    eachObjectId(p, (id) => ids.push(id));
+    const worlds = ids.map(objectWorld);
+    if (worlds.some((w) => !w || !knownContext(st, m.sessionId, w.context))) return null;
+    for (const w of worlds) remember(st.objects, objectKey(m.sessionId, w), true);
+    return text;
+  }
+  if (OBJECT_EVENTS.has(m.method)) {
+    let changed = false;
+    dropObjects(p, (id) => { const w = objectWorld(id); const ok = !!w && knownContext(st, m.sessionId, w.context); changed = changed || !ok; return ok; });
+    return changed ? JSON.stringify(m) : text;
+  }
   if (m.method === 'Target.attachedToTarget' && typeof p.sessionId === 'string') {
     const t = p.targetInfo || {};
     sessions.set(p.sessionId, { targetId: t.targetId, type: t.type, url: t.url });
@@ -448,7 +579,8 @@ function event(text, sessions, st = newState(sessions)) {
     return text;
   }
   if (m.method === 'Target.detachedFromTarget' && typeof p.sessionId === 'string') {
-    sessions.delete(p.sessionId); st.history.delete(p.sessionId);
+    sessions.delete(p.sessionId); st.history.delete(p.sessionId); forgetContexts(st, p.sessionId);
+    st.domains.delete(key(p.sessionId, 'Runtime')); st.domains.delete(key(p.sessionId, 'Page'));
     return text;
   }
   if (m.method === 'Target.receivedMessageFromTarget') return null;
@@ -798,4 +930,5 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 module.exports = {
   relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
   METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
+  CONTEXT_PARAMS, CONTEXT_EVENTS, OBJECT_EVENTS, OBJECT_ANSWERS, objectIdsOf,
 };

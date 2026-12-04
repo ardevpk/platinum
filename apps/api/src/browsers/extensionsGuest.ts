@@ -20,7 +20,19 @@
 // there with the extension's powers). The extensions' service workers and content scripts are
 // not navigations and still run. This file sorts last, so its URLBlocklist replaces the others':
 // it carries the restricted policy's entries (image.ts restrictedPolicy) and the headful policy's
-// (#4018: view-source:, javascript:) as well.
+// (#4018: HEADFUL_URL_BLOCKS) as well.
+//
+// Trade-offs, stated (docs/browsers.md):
+//   - A headful browser WITHOUT restricted CDP gets no URLBlocklist from this file, so the headful
+//     policy's applies and chrome-extension:// is not on it: a person at the live view can open
+//     the extension's own pages (its popup, options) from the display, with the extension's
+//     powers. That browser's CDP client can do as much and more, so nothing is promised there.
+//   - An extension that declares externally_connectable for a site puts window.chrome.runtime in
+//     that site's pages (a page can tell an extension is there: a camouflage tell), and a
+//     restricted client's page script can then message the extension (runtime.sendMessage) and get
+//     whatever its onMessageExternal handler answers. That is the extension's own choice of who
+//     may talk to it; restricted CDP keeps the client out of the extension's world, not out of
+//     the API the extension opens to the page.
 //
 // WHY THE POLICY ALLOWS '*' AND BLOCKS THE STORE. `--load-extension` is not an install, but
 // Chromium refuses to load ANY unpacked extension while the policy blocks '*' (in
@@ -47,12 +59,18 @@ const STEP_TIMEOUT_MS = 60_000;
 /** Chromium's DevTools port in the guest (image.ts CHROMIUM_CDP_PORT; a test pins the two). */
 export const GUEST_DEVTOOLS_PORT = 9222;
 
+/** What the headful browser's own policy (#4018, image.ts screenPolicy) adds to the restricted
+ *  URLBlocklist, kept here because this file's list replaces it. TODO(#4018): once screenPolicy is
+ *  on main, take the list from it instead of this copy. Until then extensions.test.ts compares the
+ *  two as soon as image.ts exports screenPolicy, and fails when they differ. */
+export const HEADFUL_URL_BLOCKS: readonly string[] = ['view-source:*', 'javascript://*'];
+
 /** The managed policy of a browser with these extensions (see the top); `restricted` adds the URLBlocklist. */
 export function extensionPolicy(chromeIds: readonly string[], opts: { restricted?: boolean } = {}) {
   const r = restrictedPolicy(GUEST_DEVTOOLS_PORT);
   return {
     ...(opts.restricted ? {
-      URLBlocklist: [...r.URLBlocklist, 'view-source:*', 'javascript://*', 'chrome-extension://*'],
+      URLBlocklist: [...r.URLBlocklist, ...HEADFUL_URL_BLOCKS, 'chrome-extension://*'],
       URLAllowlist: [...r.URLAllowlist],
     } : {}),
     ExtensionInstallBlocklist: [] as string[],

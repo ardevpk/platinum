@@ -7,16 +7,17 @@
 //
 // Run: cd apps/api && bun test src/browsers/extensions.test.ts
 import { afterAll, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  EXTENSION_MAX_BYTES, EXTENSION_MAX_FILES, EXTENSION_ROOT, chromeIdForKey, chromeIdForPath, chromeIdOf, dangerousRefused,
-  packFiles, parseExtension, readZip, restrictedBlockers, unpackFiles, unwrapCrx,
+  CRX_HEADER_MAX_BYTES, CRX_MAX_PROOFS, EXTENSION_MAX_BYTES, EXTENSION_MAX_FILES, EXTENSION_ROOT, LOCALE_MESSAGES_MAX_BYTES,
+  chromeIdForKey, chromeIdForPath, chromeIdOf, dangerousRefused, packFiles, parseExtension, readZip, restrictedBlockers, unpackFiles, unwrapCrx,
 } from './extensions';
-import { EXTENSION_POLICY_FILE, GUEST_DEVTOOLS_PORT, INSTALL_JS, VERIFY_JS, extensionPolicy, installCmd, loadExtensionFlag, verifyCmd } from './extensionsGuest';
+import { EXTENSION_POLICY_FILE, GUEST_DEVTOOLS_PORT, HEADFUL_URL_BLOCKS, INSTALL_JS, VERIFY_JS, extensionPolicy, installCmd, loadExtensionFlag, verifyCmd } from './extensionsGuest';
 import { BrowserError } from './service';
-import { makeCrx2, makeCrx3, makeZip, probeExtension, rsaPublicKey } from './extensions.fixture';
+import { crx3Header, makeCrx2, makeCrx3, makeZip, probeExtension, protoField, rsaPublicKey } from './extensions.fixture';
 
 const dirs: string[] = [];
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -273,3 +274,95 @@ describe('review fixes', () => {
   });
 });
 
+describe('second review fixes', () => {
+  /** A CRX3 whose header is `n` empty repeated field-2 entries (tag 0x12, length 0): the review's shape. */
+  const emptyProofs = (n: number) => {
+    const h = Buffer.alloc(n * 2);
+    for (let i = 0; i < n; i++) { h[2 * i] = 0x12; h[2 * i + 1] = 0; }
+    return crx3Header(h, makeZip(probeExtension()));
+  };
+  /** Milliseconds `f` takes, and what it threw. */
+  const timed = async (f: () => unknown) => {
+    const s = performance.now();
+    const r = await refusal(f);
+    return { ms: performance.now() - s, r };
+  };
+
+  test('H1: a CRX3 header of ~1 MiB is refused in under 100 ms, before a field is read', async () => {
+    // 524,288 empty proofs: the old parser copied its list per field, O(n^2): 313 KiB took 42 s.
+    const { ms, r } = await timed(() => parseExtension(emptyProofs(512 * 1024)));
+    expect(r).toEqual([400, 'extension_invalid', `extension: the CRX header is over ${CRX_HEADER_MAX_BYTES / 1024} KiB`]);
+    expect(ms).toBeLessThan(100);
+  });
+
+  test('H1: under the size cap, a header of many fields is refused at the field cap, in under 100 ms', async () => {
+    // 256 KiB of empty proofs (131,072 fields): within CRX_HEADER_MAX_BYTES, refused at field 65.
+    const { ms, r } = await timed(() => parseExtension(emptyProofs(128 * 1024)));
+    expect(r?.[2]).toContain('the CRX header has more than 64 fields');
+    expect(ms).toBeLessThan(100);
+  });
+
+  test('H1: at most 16 key proofs; a header with 16 and a verified_contents field still reads', async () => {
+    const key = rsaPublicKey();
+    const zip = makeZip(probeExtension());
+    const proof = protoField(2, Buffer.concat([protoField(1, key), protoField(2, Buffer.alloc(256, 7))]));
+    const signed = protoField(10000, protoField(1, createHash('sha256').update(key).digest().subarray(0, 16)));
+    // A Web Store header carries the gzipped verified_contents (field 4), here 300 KiB of it.
+    const verified = protoField(4, Buffer.alloc(300 * 1024, 1));
+    const ok = crx3Header(Buffer.concat([...Array(CRX_MAX_PROOFS).fill(proof), verified, signed]), zip);
+    expect(unwrapCrx(ok).key?.equals(key)).toBe(true);
+    expect((await parseExtension(ok)).key).toBe(key.toString('base64'));
+    const over = crx3Header(Buffer.concat([...Array(CRX_MAX_PROOFS + 1).fill(proof), signed]), zip);
+    expect((await refusal(() => parseExtension(over)))?.[2]).toContain(`more than ${CRX_MAX_PROOFS} key proofs`);
+  });
+
+  test('M3: a messages.json over 1 MiB is never parsed (the name keeps its __MSG_ form); a small one is parsed once', async () => {
+    // ~12 MiB of messages: two parses of it on the API's thread were the stall.
+    const parts: string[] = [];
+    for (let i = 0; i < 480_000; i++) parts.push(`"k${i}":{"message":"v"}`);
+    const big = Buffer.from(`{${parts.join(',')},"appName":{"message":"Real"}}`);
+    expect(big.length).toBeGreaterThan(LOCALE_MESSAGES_MAX_BYTES);
+    const zip = (msgs: Buffer) => makeZip([
+      ...probeExtension({ name: '__MSG_appName__', description: '__MSG_appDesc__', default_locale: 'en' }),
+      { name: '_locales/en/messages.json', data: msgs },
+    ]);
+    const bigZip = zip(big);
+    const small = Buffer.from(JSON.stringify({ appName: { message: 'Probe' }, appDesc: { message: 'It probes' } }));
+    const parse = JSON.parse;
+    const seen: number[] = [];
+    JSON.parse = ((t: string, r?: any) => { if (typeof t === 'string' && t.includes('"appName"')) seen.push(t.length); return parse(t, r); }) as typeof JSON.parse;
+    let e: Awaited<ReturnType<typeof parseExtension>>, f: typeof e;
+    let max = 0;
+    try {
+      let last = performance.now();
+      const tick = setInterval(() => { const n = performance.now(); max = Math.max(max, n - last); last = n; }, 1);
+      e = await parseExtension(bigZip);
+      clearInterval(tick);
+      const bigSeen = seen.splice(0);
+      f = await parseExtension(zip(small));
+      // The big one: never parsed. The small one: once for both fields.
+      expect(bigSeen.filter((n) => n > LOCALE_MESSAGES_MAX_BYTES)).toEqual([]);
+      expect(seen.filter((n) => n === small.length)).toHaveLength(1);
+    } finally { JSON.parse = parse; }
+    expect([e.name, e.description]).toEqual(['__MSG_appName__', '__MSG_appDesc__']);
+    expect([f.name, f.description]).toEqual(['Probe', 'It probes']);
+    // And the thread never stopped for long (two parses of it took ~1 s here).
+    expect(max).toBeLessThan(250);
+  });
+});
+
+describe('second review: the headful policy\'s copy', () => {
+  test('L5: the restricted extension policy carries the headful policy\'s URLBlocklist (#4018 screenPolicy) entry for entry', async () => {
+    const image = await import('./image') as Record<string, unknown>;
+    const r = image.restrictedPolicy as (port: number) => { URLBlocklist: string[]; URLAllowlist: string[] };
+    const pol = extensionPolicy(['x'.repeat(32)], { restricted: true }) as { URLBlocklist: string[]; URLAllowlist: string[] };
+    // Once #4018 is on main, its screenPolicy is the source: the two must name the same entries.
+    // Before, the copy is what #4018's branch has (2026-12-04): the restricted list plus HEADFUL_URL_BLOCKS.
+    const screen = typeof image.screenPolicy === 'function'
+      ? (image.screenPolicy as typeof r)(GUEST_DEVTOOLS_PORT)
+      : { URLBlocklist: [...r(GUEST_DEVTOOLS_PORT).URLBlocklist, 'view-source:*', 'javascript://*'], URLAllowlist: r(GUEST_DEVTOOLS_PORT).URLAllowlist };
+    expect([...pol.URLBlocklist].sort()).toEqual([...screen.URLBlocklist, 'chrome-extension://*'].sort());
+    expect(pol.URLAllowlist).toEqual(screen.URLAllowlist);
+    expect(HEADFUL_URL_BLOCKS).toEqual(screen.URLBlocklist.filter((u) => !r(GUEST_DEVTOOLS_PORT).URLBlocklist.includes(u)));
+  });
+});

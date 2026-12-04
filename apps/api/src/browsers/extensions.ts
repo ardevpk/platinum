@@ -66,6 +66,18 @@ export const EXTENSIONS_PER_ORG = 50;
 export const EXTENSIONS_PER_BROWSER = 5;
 const MANIFEST_MAX_BYTES = 256 * 1024;
 const NAME_MAX = 200;
+/** A CRX3 header: two proofs and the signed crx_id are about 1 KiB; the Web Store's adds the
+ *  gzipped verified_contents (field 4: a hash per file, about 100 bytes each, so ~300 KiB at
+ *  EXTENSION_MAX_FILES). Past this it is refused before a field is read. */
+export const CRX_HEADER_MAX_BYTES = 512 * 1024;
+/** Length-delimited fields one CRX protobuf message may hold (the header has proofs, verified
+ *  contents and the signed data), and key proofs in a header (Chrome writes one or two). */
+const CRX_MAX_FIELDS = 64;
+export const CRX_MAX_PROOFS = 16;
+/** _locales/<default_locale>/messages.json larger than this is not read for the manifest's
+ *  name and description (they keep their __MSG_x__ form): JSON.parse runs on the API's thread,
+ *  35 MiB of it stalled it 2.6 s (review of #4055). Real ones are a few KiB. */
+export const LOCALE_MESSAGES_MAX_BYTES = 1024 * 1024;
 
 /** Where a browser's guest keeps its extensions: EXTENSION_ROOT/<bex id>/. */
 export const EXTENSION_ROOT = '/var/lib/pt-browser-ext';
@@ -87,10 +99,12 @@ export const extensionDir = (id: string) => `${EXTENSION_ROOT}/${id}`;
 
 // ── CRX ─────────────────────────────────────────────────────────────────────
 
-/** Protobuf length-delimited fields of `buf`, by field number (enough for CrxFileHeader). */
+/** Protobuf length-delimited fields of `buf`, by field number (enough for CrxFileHeader); more
+ *  than CRX_MAX_FIELDS of them is refused. Linear: each field is pushed onto its list (a copy of
+ *  the list per field stalled the API's thread 42 s on a 313 KiB header, review of #4055). */
 function protoFields(buf: Buffer): Map<number, Buffer[]> {
   const out = new Map<number, Buffer[]>();
-  let i = 0;
+  let i = 0, fields = 0;
   const varint = () => {
     let v = 0, s = 0;
     for (;;) {
@@ -105,7 +119,9 @@ function protoFields(buf: Buffer): Map<number, Buffer[]> {
     if (wire === 2) {
       const n = varint();
       if (i + n > buf.length) throw invalid('the CRX header is malformed');
-      out.set(field, [...(out.get(field) ?? []), buf.subarray(i, i + n)]);
+      if (++fields > CRX_MAX_FIELDS) throw invalid(`the CRX header has more than ${CRX_MAX_FIELDS} fields`);
+      const list = out.get(field);
+      if (list) list.push(buf.subarray(i, i + n)); else out.set(field, [buf.subarray(i, i + n)]);
       i += n;
     } else if (wire === 0) varint();
     else if (wire === 5) i += 4;
@@ -122,10 +138,13 @@ export function unwrapCrx(buf: Buffer): { zip: Buffer; key: Buffer | null } {
   if (version === 3) {
     const headerLen = buf.readUInt32LE(8);
     if (12 + headerLen > buf.length) throw invalid('the CRX header runs past the file');
+    if (headerLen > CRX_HEADER_MAX_BYTES) throw invalid(`the CRX header is over ${CRX_HEADER_MAX_BYTES / 1024} KiB`);
     const header = protoFields(buf.subarray(12, 12 + headerLen));
     const signed = header.get(10000)?.[0];
     const crxId = signed ? protoFields(signed).get(1)?.[0] : undefined;
-    const keys = [...(header.get(2) ?? []), ...(header.get(3) ?? [])].map((proof) => protoFields(proof).get(1)?.[0]).filter((k): k is Buffer => !!k);
+    const proofs = [...(header.get(2) ?? []), ...(header.get(3) ?? [])];
+    if (proofs.length > CRX_MAX_PROOFS) throw invalid(`the CRX header has more than ${CRX_MAX_PROOFS} key proofs`);
+    const keys = proofs.map((proof) => protoFields(proof).get(1)?.[0]).filter((k): k is Buffer => !!k);
     const key = crxId ? keys.find((k) => createHash('sha256').update(k).digest().subarray(0, 16).equals(crxId)) ?? null : null;
     return { zip: buf.subarray(12 + headerLen), key };
   }
@@ -294,15 +313,26 @@ const strings = (v: unknown, where: string): string[] => {
 };
 const VERSION = /^(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){0,3}$/;
 
-/** The `__MSG_name__` of a localized manifest field, from _locales/<default_locale>/messages.json. */
-function localized(value: string, manifest: Record<string, unknown>, files: Map<string, Buffer>): string {
-  const m = /^__MSG_([A-Za-z0-9_@]+)__$/.exec(value);
-  if (!m || typeof manifest.default_locale !== 'string') return value;
+const MSG = /^__MSG_([A-Za-z0-9_@]+)__$/;
+/** The default locale's messages (_locales/<default_locale>/messages.json), read once for every
+ *  localized field: {} when there is none, it is over LOCALE_MESSAGES_MAX_BYTES, or it is not a
+ *  JSON object. Read only when a field names a message. */
+function localeMessages(manifest: Record<string, unknown>, files: Map<string, Buffer>): Record<string, unknown> {
+  if (typeof manifest.default_locale !== 'string') return {};
+  const raw = files.get(`_locales/${manifest.default_locale}/messages.json`);
+  if (!raw || raw.length > LOCALE_MESSAGES_MAX_BYTES) return {};
   try {
-    const msgs = JSON.parse(files.get(`_locales/${manifest.default_locale}/messages.json`)?.toString('utf8').replace(/^﻿/, '') ?? '{}');
-    const hit = Object.entries(msgs).find(([k]) => k.toLowerCase() === m[1]!.toLowerCase())?.[1] as { message?: unknown } | undefined;
-    return typeof hit?.message === 'string' && hit.message ? hit.message : value;
-  } catch { return value; }
+    const v = JSON.parse(raw.toString('utf8').replace(/^\ufeff/, ''));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+/** The `__MSG_name__` of a localized manifest field, from the default locale's messages. */
+function localized(value: string, msgs: () => Record<string, unknown>): string {
+  const m = MSG.exec(value);
+  if (!m) return value;
+  const want = m[1]!.toLowerCase();
+  const hit = Object.entries(msgs()).find(([k]) => k.toLowerCase() === want)?.[1] as { message?: unknown } | undefined;
+  return hit && typeof hit === 'object' && typeof hit.message === 'string' && hit.message ? hit.message : value;
 }
 
 export function checkManifest(manifest: unknown, files: Map<string, Buffer>): ManifestSummary {
@@ -344,9 +374,11 @@ export function checkManifest(manifest: unknown, files: Map<string, Buffer>): Ma
     ...strings(m.host_permissions, 'host_permissions'), ...strings(m.optional_host_permissions, 'optional_host_permissions'),
     ...matches, ...perms.filter(isHost),
   ];
-  const description = typeof m.description === 'string' ? localized(m.description, m, files).slice(0, 300) : null;
+  let msgs: Record<string, unknown> | undefined;
+  const messages = () => (msgs ??= localeMessages(m, files));
+  const description = typeof m.description === 'string' ? localized(m.description, messages).slice(0, 300) : null;
   return {
-    name: localized(m.name, m, files).slice(0, NAME_MAX), version: m.version, description,
+    name: localized(m.name, messages).slice(0, NAME_MAX), version: m.version, description,
     permissions: [...new Set(perms.filter((p) => !isHost(p)))].sort(),
     hostPermissions: [...new Set(hosts)].sort(),
   };

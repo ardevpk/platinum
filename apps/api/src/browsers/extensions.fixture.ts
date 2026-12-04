@@ -64,6 +64,15 @@ export function probeExtension(over: Record<string, unknown> = {}, matches = ['h
 
 const varint = (n: number) => { const out: number[] = []; while (n > 127) { out.push((n & 127) | 128); n = Math.floor(n / 128); } out.push(n); return Buffer.from(out); };
 const field = (n: number, b: Buffer) => Buffer.concat([varint(n * 8 + 2), varint(b.length), b]);
+/** One length-delimited protobuf field. */
+export const protoField = field;
+
+/** A CRX3 of this raw header (protobuf bytes, any shape) and zip. */
+export function crx3Header(header: Buffer, zip: Buffer): Buffer {
+  const pre = Buffer.alloc(12);
+  pre.write('Cr24', 0, 'latin1'); pre.writeUInt32LE(3, 4); pre.writeUInt32LE(header.length, 8);
+  return Buffer.concat([pre, header, zip]);
+}
 
 /** A key pair's public half, DER (SubjectPublicKeyInfo), as a CRX carries it. */
 export function rsaPublicKey(): Buffer {
