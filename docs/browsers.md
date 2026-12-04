@@ -256,7 +256,7 @@ A browser whose sandbox is deleted through the sandbox API shows as `deleted`. A
 
 ### When a browser runs out of memory
 
-A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
+A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs may be lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
 
 ## Pause and resume
 
@@ -282,6 +282,8 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bea
 ```
 
 You can also skip `resume`. Connecting with a valid CDP URL wakes a paused browser.
+
+A client that reconnects by itself when its connection closes wakes the browser again, so it undoes every pause, an idle one included: a new connection counts as activity. If the browser should stay paused, do not reconnect on close.
 
 ### Set an idle timeout
 
