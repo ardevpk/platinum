@@ -291,23 +291,55 @@ describe('run-job.sh: the caches beside actions/cache', () => {
     expect(r.runnerEnv).not.toContain('3142');
   });
 
-  test('the detect script names the proxy while it accepts connections, DIRECT once it does not', async () => {
+  test('the detect script names the proxy only while it answers its health page with HTTP 200', async () => {
     const v = aptVm();
-    const s = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+    let status = 200;
+    const paths: string[] = [];
+    const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) { paths.push(new URL(req.url).pathname); return new Response('ok', { status }); } });
     const port = s.port;
     expect((await runJob(v.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${port}` })).code).toBe(0);
     const detect = join(v.root, 'opt/ci/bin/apt-proxy-detect');
-    const ask = () => Bun.spawnSync(['bash', detect, 'http://archive.ubuntu.com/ubuntu']).stdout.toString();
-    expect(ask()).toBe(`http://127.0.0.1:${port}/\n`);
-    // Only the archives the proxy maps: under ForceManaged it answers 403 for any other host.
-    for (const u of ['http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease', 'http://de.archive.ubuntu.com/ubuntu', 'http://deb.debian.org/debian-security']) {
-      expect(Bun.spawnSync(['bash', detect, u]).stdout.toString()).toBe(`http://127.0.0.1:${port}/\n`);
-    }
-    for (const u of ['http://apt.llvm.org/noble/dists/x/InRelease', 'http://ports.ubuntu.com/ubuntu-ports', 'http://azure.archive.ubuntu.com/ubuntu', 'http://archive.ubuntu.com.evil.example/ubuntu', '']) {
-      expect(Bun.spawnSync(['bash', detect, u]).stdout.toString()).toBe('DIRECT\n');
+    const ask = async () => {
+      const p = Bun.spawn(['bash', detect, 'http://archive.ubuntu.com/ubuntu'], { stdout: 'pipe' });
+      return new Response(p.stdout).text();
+    };
+    expect(await ask()).toBe(`http://127.0.0.1:${port}/\n`);
+    expect(paths).toEqual(['/acng-report.html']);
+    // Listening but failing (a full cache volume, a broken config): HTTP errors are not health.
+    for (const code of [503, 500, 403, 404]) {
+      status = code;
+      expect(await ask()).toBe('DIRECT\n');
     }
     s.stop(true);
-    expect(ask()).toBe('DIRECT\n');
+    // Accepts the connection but never answers: DIRECT within the 1 s budget.
+    const mute = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+    const m = aptVm();
+    expect((await runJob(m.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${mute.port}` })).code).toBe(0);
+    const t0 = Date.now();
+    const p = Bun.spawn(['bash', join(m.root, 'opt/ci/bin/apt-proxy-detect'), 'http://archive.ubuntu.com/ubuntu'], { stdout: 'pipe' });
+    expect(await new Response(p.stdout).text()).toBe('DIRECT\n');
+    expect(Date.now() - t0).toBeLessThan(2500);
+    mute.stop(true);
+  });
+
+  test('the detect script names the proxy only for the archives it maps, DIRECT once it is gone', async () => {
+    const v = aptVm();
+    const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() { return new Response('ok'); } });
+    const port = s.port;
+    expect((await runJob(v.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${port}` })).code).toBe(0);
+    const detect = join(v.root, 'opt/ci/bin/apt-proxy-detect');
+    // Asynchronously: the proxy answers from this process's event loop.
+    const ask = async (u = 'http://archive.ubuntu.com/ubuntu') => new Response(Bun.spawn(['bash', detect, u], { stdout: 'pipe' }).stdout).text();
+    expect(await ask()).toBe(`http://127.0.0.1:${port}/\n`);
+    // Only the archives the proxy maps: under ForceManaged it answers 403 for any other host.
+    for (const u of ['http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease', 'http://de.archive.ubuntu.com/ubuntu', 'http://deb.debian.org/debian-security']) {
+      expect(await ask(u)).toBe(`http://127.0.0.1:${port}/\n`);
+    }
+    for (const u of ['http://apt.llvm.org/noble/dists/x/InRelease', 'http://ports.ubuntu.com/ubuntu-ports', 'http://azure.archive.ubuntu.com/ubuntu', 'http://archive.ubuntu.com.evil.example/ubuntu', '']) {
+      expect(await ask(u)).toBe('DIRECT\n');
+    }
+    s.stop(true);
+    expect(await ask()).toBe('DIRECT\n');
   });
 
   test('CI_APT_PROXY that is not http://host:port, or none at all: no apt configuration (a stale one is removed)', async () => {

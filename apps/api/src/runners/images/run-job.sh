@@ -25,12 +25,9 @@
 #   CI_RELEASE_REDIRECT=1  and JavaScript actions' release downloads too
 #   CI_ESLINT_CACHE=mode   ESLint result cache, safe | local | all (run-job.eslint.sh)
 # And, without the runner cache:
-#   CI_DOCKER_MIRROR=url   the Docker Hub mirror a template was built with, kept
-#                          (without it the mirror comes out before dockerd starts)
-#   CI_DOCKER_MIRROR_ALL=1 also on a template built without a mirror (daemon.json
-#                          written; a plain http:// mirror listed as insecure)
-#   CI_APT_PROXY=url       the host's apt proxy (http://host:port) for http://
-#                          archives, used by each apt run only while it answers
+#   CI_DOCKER_MIRROR=url   the Docker Hub mirror to keep (none: taken out)
+#   CI_DOCKER_MIRROR_ALL=1 also where the template has none
+#   CI_APT_PROXY=url       the host's apt proxy
 # RUN_JOB_ROOT (empty in a VM) prefixes every absolute path, so the tests
 # (run-job.test.ts and its neighbours) run this under a temporary root with stubs.
 set -euo pipefail
@@ -214,18 +211,10 @@ if [ -z "$ROOT" ]; then
   mount -o remount,barrier=0,commit=60 / 2>/dev/null || echo "run-job: warn: root disk remount failed" >&2
 fi
 
-# Docker Hub mirror. A template built with PT_DOCKER_MIRROR bakes it into
-# daemon.json and BuildKit's default config (recipe.ts), but it answers only
-# where it runs: anywhere else every pull first waits ~30 s on a connect to
-# nowhere. So without CI_DOCKER_MIRROR the mirror comes out of both files
-# before dockerd starts; with it, a template that has a daemon.json gets that
-# value as its mirror. With CI_DOCKER_MIRROR_ALL=1 as well, a template built
-# without a mirror (no daemon.json) gets one written, and a plain http://
-# mirror is also listed as an insecure registry (dockerd talks plain http only
-# to those), so the controller's switches alone turn the mirror on. Without
-# CI_DOCKER_MIRROR_ALL nothing changes from before it existed: a mirror the
-# controller has long set for templates built with one never reaches a
-# template that was built without one. Idempotent, never fatal.
+# The Docker Hub mirror (recipe.ts PT_DOCKER_MIRROR) answers only on its host
+# (elsewhere each pull first waits ~30 s): out of daemon.json and BuildKit's
+# config without CI_DOCKER_MIRROR, that value with it; CI_DOCKER_MIRROR_ALL=1
+# also writes a missing daemon.json (http:// as insecure). Never fatal.
 ci_docker_mirror() {
   local dj="$ROOT/etc/docker/daemon.json" bk="$ROOT/home/runner/.docker/buildx/buildkitd.default.toml"
   local mirror="${CI_DOCKER_MIRROR:-}" all="${CI_DOCKER_MIRROR_ALL:-}" changed=0 out insecure=""
@@ -237,9 +226,8 @@ ci_docker_mirror() {
     command -v jq >/dev/null 2>&1 || { echo "run-job: warn: no jq; daemon.json mirror left as built" >&2; return 0; }
     if [ -n "$mirror" ]; then
       if [ "$all" = 1 ] && [[ "$mirror" =~ ^http://([^/]+)$ ]]; then insecure="${BASH_REMATCH[1]}"; fi
-      out="$(jq --arg m "$mirror" --arg h "$insecure" '. as $o | ."registry-mirrors" = [$m]
-        | if $h != "" then ."insecure-registries" = ((."insecure-registries" // []) + [$h] | unique) else . end
-        | if . == $o then empty else . end' "$dj")" || return 1
+      out="$(jq --arg m "$mirror" --arg h "$insecure" '. as $o | ."registry-mirrors"=[$m]
+        | if $h>"" then ."insecure-registries"=((."insecure-registries"//[])+[$h]|unique) else . end | if .==$o then empty else . end' "$dj")" || return 1
     else
       out="$(jq 'if has("registry-mirrors") then del(."registry-mirrors") else empty end' "$dj")" || return 1
     fi
@@ -261,46 +249,26 @@ ci_docker_mirror() {
 ci_docker_mirror || echo "run-job: warn: docker mirror setup failed; continuing" >&2
 unset CI_DOCKER_MIRROR CI_DOCKER_MIRROR_ALL
 
-# The host's apt proxy (infra/scripts/install-apt-proxy.sh): http:// archive
-# fetches of every apt run in the VM go through it, so repeated package
-# downloads come from the host instead of the internet. apt asks a detect
-# script before each run, which names the proxy only while it accepts a
-# connection (1 s at most) and says DIRECT otherwise: a proxy that is down,
-# or goes down during the job, costs a second, never a failed install.
-# Only the archives the proxy serves go through it: it runs with ForceManaged
-# (install-apt-proxy.sh) and answers 403 for any other host, which would fail
-# apt-get update on a job's own http:// source (apt.llvm.org,
-# dl.google.com, ports.ubuntu.com, azure.archive.ubuntu.com, ...). So the
-# script says DIRECT for every host but the stock Ubuntu and Debian ones the
-# proxy is known to map. https:// sources always go directly. Only for
-# the job's apt in the VM: containers and docker builds are not changed.
-# Idempotent, never fatal; nothing without CI_APT_PROXY.
+# The VM apt's proxy on the host: see infra/scripts/install-apt-proxy.sh.
 ci_apt_proxy() {
-  local proxy="${CI_APT_PROXY:-}" conf="$ROOT/etc/apt/apt.conf.d/00platinum-apt-proxy" detect="$ROOT/opt/ci/bin/apt-proxy-detect"
-  proxy="${proxy%/}"
-  if [ -n "$proxy" ] && ! [[ "$proxy" =~ ^http://[A-Za-z0-9.-]{1,80}:[0-9]{1,5}$ ]]; then
-    echo "run-job: CI_APT_PROXY ignored: not http://host:port" >&2; proxy=
-  fi
-  if [ -z "$proxy" ]; then rm -f "$conf"; return 0; fi
-  [[ "$proxy" =~ ^http://([A-Za-z0-9.-]+):([0-9]+)$ ]] || return 0
-  [ -d "$ROOT/etc/apt/apt.conf.d" ] || return 0
-  local host="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}"
-  mkdir -p "$(dirname "$detect")" || return 1
-  cat > "$detect.new" <<DETECT || return 1
+  local p="${CI_APT_PROXY:-}" conf="$ROOT/etc/apt/apt.conf.d/00platinum-apt-proxy" d="$ROOT/opt/ci/bin/apt-proxy-detect"
+  p="${p%/}"; rm -f "$conf"
+  [ -n "$p" ] || return 0
+  [[ "$p" =~ ^http://([A-Za-z0-9.-]{1,80}):([0-9]{1,5})$ ]] || { echo "run-job: bad CI_APT_PROXY ignored" >&2; return 0; }
+  [ -d "${conf%/*}" ] && mkdir -p "${d%/*}" || return 0
+  cat > "$d.new" <<DETECT || return 1
 #!/bin/bash
-# apt's Acquire::http::Proxy-Auto-Detect (run-job.sh ci_apt_proxy): the host's apt proxy for the
-# archives it serves while it answers, else DIRECT. \$1 is the URI apt is about to fetch.
-h="\${1#http://}"; h="\${h%%[/:]*}"
-case "\$h" in
-  archive.ubuntu.com|[a-z][a-z].archive.ubuntu.com|security.ubuntu.com|deb.debian.org|security.debian.org) ;;
-  *) echo DIRECT; exit 0 ;;
+# apt's Proxy-Auto-Detect (run-job.sh)
+h=\${1#http://}; h=\${h%%[/:]*}
+case \$h in
+  archive.ubuntu.com|[a-z][a-z].archive.ubuntu.com|security.ubuntu.com|deb.debian.org|security.debian.org)
+    [ "\$(curl -sm1 -o /dev/null -w '%{http_code}' $p/acng-report.html)" = 200 ] && echo $p/ && exit ;;
 esac
-if timeout 1 bash -c 'exec 3<>/dev/tcp/$host/$port' 2>/dev/null; then echo '$proxy/'; else echo DIRECT; fi
+echo DIRECT
 DETECT
-  chmod 0755 "$detect.new" && mv -f "$detect.new" "$detect" || return 1
-  printf '%s\n' "Acquire::http::Proxy-Auto-Detect \"/opt/ci/bin/apt-proxy-detect\";" 'Acquire::https::Proxy "DIRECT";' > "$conf.new" \
-    && chmod 0644 "$conf.new" && mv -f "$conf.new" "$conf" || return 1
-  echo "run-job: apt proxy $proxy" >&2
+  chmod 0755 "$d.new" && mv -f "$d.new" "$d" || return 1
+  printf '%s\n' 'Acquire::http::Proxy-Auto-Detect "/opt/ci/bin/apt-proxy-detect";' 'Acquire::https::Proxy "DIRECT";' > "$conf" || return 1
+  echo "run-job: apt proxy $p" >&2
 }
 ci_apt_proxy || echo "run-job: warn: apt proxy setup failed; apt goes direct" >&2
 unset CI_APT_PROXY
