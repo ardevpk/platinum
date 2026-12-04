@@ -11,7 +11,7 @@ import { browserDeleting } from '../../browsers/lifetimeKey';
 import { db } from '../../db/client';
 import { BOOK } from './core/mapping';
 import { IDLE_END_TRIED, beatsFresh, claimIdle, idleEndReason, idleRows, markTried, pruneBeats, recordEnded, releaseClaim, stillIdle, type IdleRow } from './idleEnd';
-import { HELD_KEY_PREFIX, dropHeldBeat, writeHeldBeat } from './heldActivity';
+import { HELD_KEY_PREFIX, dropHeldBeat, heldKey, sandboxesEndingOnIdle, touchHeld, writeHeldBeat } from './heldActivity';
 
 const pg = intPg();
 let orgId = '';
@@ -136,7 +136,7 @@ dbTest('the held-socket registry: a held session is never selected; a stale live
   expect((await selected()).sort()).toEqual(ALL_SELECTED);
 });
 
-dbTest('the beat this process writes is the one the sweep reads, and a graceful shutdown removes it', async () => {
+dbTest('the beat this process writes is the one the sweep reads, and a graceful shutdown retires it', async () => {
   try {
     await writeHeldBeat([sbx.anchorIdle]);
     expect((await selected()).sort()).toEqual(ALL_SELECTED.filter((n) => n !== 'anchorIdle'));
@@ -146,6 +146,54 @@ dbTest('the beat this process writes is the one the sweep reads, and a graceful 
     await dropHeldBeat();
   }
   expect((await selected()).sort()).toEqual(ALL_SELECTED);
+  // Retired, not stale: it blocks nothing, and is pruned with the long-gone beats.
+  expect(await beatsFresh()).toBe(true);
+  await pruneBeats();
+  expect((await pg`SELECT 1 FROM region_state WHERE key = ${heldKey()}`).length).toBe(0);
+});
+
+dbTest('a beat that commits after the shutdown retired the row does not bring it back', async () => {
+  try {
+    await writeHeldBeat('all');
+    expect(await selected()).toEqual([]);
+    await dropHeldBeat();
+    // Sent before the shutdown, committed after it.
+    await writeHeldBeat('all');
+    expect((await selected()).sort()).toEqual(ALL_SELECTED);
+    expect(await beatsFresh()).toBe(true);
+    const [row] = await pg`SELECT value FROM region_state WHERE key = ${heldKey()}`;
+    expect((row.value as { gone?: boolean; at: number }).gone).toBe(true);
+  } finally {
+    await pg`DELETE FROM region_state WHERE key = ${heldKey()}`;
+  }
+});
+
+dbTest('a held refresh is one statement for the batch, and skips a row another transaction holds locked', async () => {
+  const x = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'running' });
+  const y = await makeSandbox(pg, { orgId, templateId, hostId }, { state: 'running' });
+  await pg`UPDATE sandboxes SET last_activity_at = now() - interval '1 hour' WHERE id IN (${x}, ${y})`;
+  let locked!: () => void;
+  let release!: () => void;
+  const isLocked = new Promise<void>((r) => { locked = r; });
+  const held = new Promise<void>((r) => { release = r; });
+  const locker = pg.begin(async (tx) => { await tx`SELECT id FROM sandboxes WHERE id = ${x} FOR UPDATE`; locked(); await held; });
+  await isLocked;
+  try {
+    const t0 = Date.now();
+    expect(await touchHeld([x, y, 'not,an{id}'])).toEqual([y]);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+  } finally {
+    release();
+    await locker;
+  }
+  expect((await touchHeld([x, y])).sort()).toEqual([x, y].sort());
+  const rows = await pg`SELECT id FROM sandboxes WHERE id IN (${x}, ${y}) AND last_activity_at > now() - interval '1 minute'`;
+  expect(rows.length).toBe(2);
+});
+
+dbTest('one lookup answers for the batch: only live browsers that end on idle', async () => {
+  const yes = await sandboxesEndingOnIdle([sbx.idleRunning, sbx.anchorIdle, sbx.noIdleEnd, sbx.deleted, 'sbx_none', 'not,an{id}']);
+  expect([...yes].sort()).toEqual([sbx.idleRunning, sbx.anchorIdle].sort());
 });
 
 dbTest('a socket opened after the claim voids it', async () => {

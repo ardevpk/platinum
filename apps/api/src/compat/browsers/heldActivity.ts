@@ -18,24 +18,36 @@
 // for HELD_FENCE_MS (well under HELD_EXPIRE_MS), it closes the sockets it holds for browsers that
 // end on idle (1013, try again later), and their clients reconnect to a process that can register
 // them. A socket whose browser was looked up as one that does not end on idle is never held, so
-// never closed; one whose lookup never answered is held and fenced with the rest (it may be one).
+// never closed; one whose lookup never answered is held and fenced with the rest (it may be one):
+// so is a native browser's socket opened while this process could not reach the database.
 // Once a beat lands again, nothing more is closed. Every fence is logged and reported.
 //
-// Alongside, a held socket refreshes the native idle clock (last_activity_at) every HELD_TOUCH_MS
-// with its own write, awaited with a client-side timeout, and records its debounce only once a
-// write landed: the native pause (a backstop for compat sessions) then never pauses one held open.
-// The native touchActivity (sandboxProxy.ts) is unchanged for its other callers. Whether a browser
-// ends on idle is looked up again on every pass, cached on success only; one whose lookup failed
-// is held (and listed) until a lookup answers. Each pass handles its sandboxes in parallel
-// (HELD_CONCURRENCY) with a timeout on every step, so one locked row delays nothing else.
+// While fenced it also answers a NEW connection to such a browser with 503 (liveRelay.ts
+// fencedRefusal), so the client's retry lands on another process.
+//
+// The beat and the fence run on their own chain every HELD_TOUCH_MS, never behind the refresh
+// work, and the beat goes through the control pool (dbControl, reserved for timer loops), so a
+// request flood or a slow refresh cannot make a healthy process miss its beat and fence its own
+// clients. A graceful shutdown waits (bounded) for beats already sent, then writes a tombstone the
+// beat's upsert will not overwrite: a beat that commits late cannot bring the row back.
+//
+// Alongside, a held socket refreshes the native idle clock (last_activity_at) every HELD_TOUCH_MS,
+// awaited with a client-side timeout, and records its debounce only once a write landed: the
+// native pause (a backstop for compat sessions) then never pauses one held open. The native
+// touchActivity (sandboxProxy.ts) is unchanged for its other callers. A refresh pass costs one
+// statement per HELD_BATCH sandboxes however many are held: one lookup for the uncached (whether a
+// browser ends on idle, cached on success only; one whose lookup failed is held and listed until
+// a lookup answers) and one UPDATE ... FOR UPDATE SKIP LOCKED, so a row another transaction holds
+// is skipped (and written next pass) instead of delaying the rest. While the last beat failed, a
+// pass asks the database nothing: that work would only wait out its timeouts.
 
 import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { db } from '../../db/client';
+import { db, dbControl } from '../../db/client';
 import { BOOK } from './core/mapping';
 
-/** How often a process beats and refreshes its held sockets. */
+/** How often a process beats (then checks its fence), and refreshes what it holds. */
 export const HELD_TOUCH_MS = 15_000;
 /** At most one refresh write per sandbox in this long (a socket opening between two passes). */
 export const HELD_MIN_GAP_MS = 10_000;
@@ -43,17 +55,17 @@ export const HELD_MIN_GAP_MS = 10_000;
 export const HELD_STALE_MS = 45_000;
 /** A beat older than this is a process that is gone, and blocks nothing. */
 export const HELD_EXPIRE_MS = 5 * 60_000;
-/** Each database step of a pass (a lookup, a refresh, the beat) gives up after this long. */
+/** Each database statement (a lookup, a refresh, the beat) gives up after this long. */
 export const HELD_STEP_TIMEOUT_MS = 3_000;
-/** Sandboxes a pass handles at once. */
-export const HELD_CONCURRENCY = 8;
+/** Sandboxes per lookup or refresh statement. */
+export const HELD_BATCH = 1_000;
 /** Past this many held sandboxes, a beat says it holds "all" (every idle end waits). */
 export const HELD_LIST_MAX = 5_000;
 /** A process whose own beat has not landed for this long closes the sockets it holds. */
 export const HELD_FENCE_MS = 2 * 60_000;
 /** The close a fenced socket gets: 1013 Try Again Later, so its client reconnects. */
 export const HELD_FENCE_CODE = 1013;
-/** Beats that hold() asks for between passes are coalesced into at most one per this long. */
+/** Beats that hold() asks for between ticks are coalesced into at most one per this long. */
 export const HELD_BEAT_COALESCE_MS = 1_000;
 /** How long an answer to whether a sandbox's browser ends on idle is remembered. */
 export const IDLE_END_CACHE_MS = 5 * 60_000;
@@ -64,53 +76,75 @@ export const HELD_KEY_PREFIX = 'compat.held.';
 export type HeldSocket = { readyState: number; data: { sbxId: string; plumbing?: boolean }; close?: (code?: number, reason?: string) => void };
 
 export type HeldDeps = {
-  /** Whether the sandbox's browser ends on idle (a compat Kernel or Anchor session); throws when it cannot tell. */
-  endsOnIdle: (sandboxId: string) => Promise<boolean>;
-  /** Refreshes the sandbox's activity time; throws when the write did not land. */
-  touch: (sandboxId: string) => Promise<void>;
+  /** Of these sandboxes, the ones whose browser ends on idle (a compat Kernel or Anchor session);
+   *  throws when it cannot tell. */
+  endsOnIdle: (sandboxIds: string[]) => Promise<Set<string>>;
+  /** Refreshes these sandboxes' activity time; resolves to the ones written (a locked row is
+   *  skipped), throws when the write did not land. */
+  touch: (sandboxIds: string[]) => Promise<string[]>;
   /** Writes this process's beat: the sandboxes it holds, or "all" past HELD_LIST_MAX. */
   heartbeat?: (held: string[] | 'all') => Promise<void>;
-  /** Removes this process's beat (a graceful shutdown: its sockets are closing with it). */
+  /** Retires this process's beat (a graceful shutdown: its sockets are closing with it). */
   dropBeat?: () => Promise<void>;
   /** Told of every fence: how many sockets were closed, and how long the beat had not landed. */
   onFence?: (closed: number, sinceMs: number) => void;
 };
-export type HeldOpts = { stepTimeoutMs?: number; concurrency?: number; coalesceMs?: number };
+export type HeldOpts = { stepTimeoutMs?: number; coalesceMs?: number; batch?: number };
 
-export async function sandboxEndsOnIdle(sandboxId: string): Promise<boolean> {
+/** Ids that can go into a text[] literal as they are (sandbox ids are sbx_<ulid>). */
+const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const textArray = (ids: string[]): string => `{${ids.filter((id) => SAFE_ID.test(id)).join(',')}}`;
+
+export async function sandboxesEndingOnIdle(sandboxIds: string[]): Promise<Set<string>> {
+  if (!sandboxIds.length) return new Set();
   const rows = await db.execute(sql`
-    SELECT 1 AS yes FROM browsers
-     WHERE sandbox_id = ${sandboxId} AND deleted_at IS NULL AND (metadata ->> ${BOOK.idleEnd}) IS NOT NULL
-     LIMIT 1`) as unknown as { yes: number }[];
-  return rows.length > 0;
+    SELECT DISTINCT sandbox_id FROM browsers
+     WHERE sandbox_id = ANY(${textArray(sandboxIds)}::text[]) AND deleted_at IS NULL
+       AND (metadata ->> ${BOOK.idleEnd}) IS NOT NULL`) as unknown as { sandbox_id: string }[];
+  return new Set(rows.map((r) => r.sandbox_id));
 }
 
-/** The held-socket refresh: the native idle clock's column, written and awaited. */
-export async function touchHeld(sandboxId: string): Promise<void> {
-  await db.execute(sql`UPDATE sandboxes SET last_activity_at = NOW() WHERE id = ${sandboxId}`);
+/** The held-socket refresh: the native idle clock's column, one statement for the batch. A row
+ *  another transaction holds locked is skipped, not waited for: the next pass writes it. */
+export async function touchHeld(sandboxIds: string[]): Promise<string[]> {
+  if (!sandboxIds.length) return [];
+  const rows = await db.execute(sql`
+    UPDATE sandboxes SET last_activity_at = NOW()
+     WHERE id IN (SELECT id FROM sandboxes WHERE id = ANY(${textArray(sandboxIds)}::text[]) FOR UPDATE SKIP LOCKED)
+     RETURNING id`) as unknown as { id: string }[];
+  return rows.map((r) => r.id);
 }
 
 const BOOT = randomBytes(6).toString('hex');
 /** This process's beat row. */
 export const heldKey = (): string => `${HELD_KEY_PREFIX}${hostname()}.${process.pid}.${BOOT}`;
 
-/** This process's beat, stamped with the database clock (the sweep reads ages by the same clock). */
+/** This process's beat, stamped with the database clock (the sweep reads ages by the same clock),
+ *  through the control pool. It never overwrites the tombstone a graceful shutdown left. */
 export async function writeHeldBeat(held: string[] | 'all'): Promise<void> {
   const list = held === 'all' ? [] : held;
-  await db.execute(sql`
+  await dbControl.execute(sql`
     INSERT INTO region_state (key, value, updated_by, updated_at)
     VALUES (${heldKey()},
             jsonb_build_object('at', floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint,
                                'held', ${JSON.stringify(list)}::jsonb, 'all', ${held === 'all'}::boolean,
                                'host', ${hostname()}::text, 'pid', ${process.pid}::int),
             'compat-held', now())
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`);
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
+     WHERE (region_state.value ->> 'gone') IS NULL`);
 }
 
-/** A graceful shutdown's: this process's beat goes, so a deploy does not hold every idle end for
- *  HELD_EXPIRE_MS while the old process's beat ages. */
+/** A graceful shutdown's: this process's beat is retired, so a deploy does not hold every idle end
+ *  for HELD_EXPIRE_MS while it ages. A tombstone, not a DELETE: its 'at' of 0 reads as long gone
+ *  (idleEnd.ts liveBeat; pruned within the hour), and a beat that commits after it is refused. */
 export async function dropHeldBeat(): Promise<void> {
-  await db.execute(sql`DELETE FROM region_state WHERE key = ${heldKey()}`);
+  await dbControl.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at)
+    VALUES (${heldKey()},
+            jsonb_build_object('at', 0, 'held', '[]'::jsonb, 'all', false, 'gone', true,
+                               'host', ${hostname()}::text, 'pid', ${process.pid}::int),
+            'compat-held', now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`);
 }
 
 class StepTimeout extends Error {}
@@ -120,70 +154,92 @@ function within<T>(p: Promise<T>, ms: number): Promise<T> {
     .finally(() => clearTimeout(t));
 }
 
-/** Runs `fn` over `items`, at most `n` at a time. */
-async function bounded<T>(items: T[], n: number, fn: (x: T) => Promise<void>): Promise<void> {
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (i < items.length) await fn(items[i++]);
-  }));
-}
-
 export function heldActivity(deps: HeldDeps, opts: HeldOpts = {}) {
   const stepMs = opts.stepTimeoutMs ?? HELD_STEP_TIMEOUT_MS;
-  const width = opts.concurrency ?? HELD_CONCURRENCY;
   const coalesceMs = opts.coalesceMs ?? HELD_BEAT_COALESCE_MS;
+  const batch = Math.max(1, opts.batch ?? HELD_BATCH);
   const held = new Map<string, Set<HeldSocket>>();
   const known = new Map<string, { endsOnIdle: boolean; until: number }>();
   const lastOk = new Map<string, number>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let always = false;
   let sweeping: Promise<void> | null = null;
+  let beating: Promise<void> | null = null;
+  /** Beats sent and not settled yet (one that timed out may still commit): drop() waits for them. */
+  const sent = new Set<Promise<void>>();
   /** When this process's beat last landed (its start counts: nothing has failed yet). */
   let beatOkAt = Date.now();
+  let beatFailing = false;
   let beatStartedAt = 0;
   let pendingBeat: Promise<void> | null = null;
-  /** After drop(): no beat may land again (a late one would bring the removed row back). */
+  /** After drop(): no beat is sent again. */
   let dropped = false;
-  const stats = { fences: 0, fenced: 0, beats: 0, beatFailures: 0 };
+  const stats = { beats: 0, beatFailures: 0, fences: 0, fenced: 0, refused: 0, quietPasses: 0 };
 
-  /** true or false when known; 'unknown' when the lookup failed or timed out (nothing is cached then). */
-  async function lookup(sandboxId: string): Promise<boolean | 'unknown'> {
+  const cached = (sandboxId: string): boolean | undefined => {
     const k = known.get(sandboxId);
-    if (k && k.until > Date.now()) return k.endsOnIdle;
-    try {
-      const v = await within(deps.endsOnIdle(sandboxId), stepMs);
-      if (known.size >= IDLE_END_CACHE_MAX) known.delete(known.keys().next().value!);
-      known.set(sandboxId, { endsOnIdle: v, until: Date.now() + IDLE_END_CACHE_MS });
-      return v;
-    } catch {
-      return 'unknown';
+    return k && k.until > Date.now() ? k.endsOnIdle : undefined;
+  };
+  const forget = (sandboxId: string) => { held.delete(sandboxId); lastOk.delete(sandboxId); };
+  /** Closed sockets go (no database): a beat never lists a sandbox whose last socket closed. */
+  const prune = () => {
+    for (const [sbx, set] of held) {
+      for (const s of set) if (s.readyState >= 2) set.delete(s);
+      if (!set.size) forget(sbx);
+    }
+  };
+
+  /** Asks about the uncached ones, a statement per batch; a failed or slow answer caches nothing
+   *  (those stay unknown, so held) and ends the lookup. */
+  async function lookup(ids: string[]): Promise<void> {
+    const ask = ids.filter((s) => cached(s) === undefined);
+    for (let i = 0; i < ask.length; i += batch) {
+      const part = ask.slice(i, i + batch);
+      let yes: Set<string>;
+      try { yes = await within(deps.endsOnIdle(part), stepMs); } catch { return; }
+      const until = Date.now() + IDLE_END_CACHE_MS;
+      for (const s of part) {
+        if (!known.has(s) && known.size >= IDLE_END_CACHE_MAX) known.delete(known.keys().next().value!);
+        known.set(s, { endsOnIdle: yes.has(s), until });
+      }
     }
   }
 
-  async function refresh(sandboxId: string): Promise<void> {
-    if (Date.now() - (lastOk.get(sandboxId) ?? 0) < HELD_MIN_GAP_MS) return;
-    try {
-      await within(deps.touch(sandboxId), stepMs);
-      lastOk.set(sandboxId, Date.now());
-    } catch { /* not recorded: the next pass writes again */ }
+  /** Refreshes the ones due, a statement per batch; only a write that landed is recorded. */
+  async function refresh(ids: string[]): Promise<void> {
+    const due = ids.filter((s) => Date.now() - (lastOk.get(s) ?? 0) >= HELD_MIN_GAP_MS);
+    for (let i = 0; i < due.length; i += batch) {
+      let done: string[];
+      try { done = await within(deps.touch(due.slice(i, i + batch)), stepMs); } catch { return; }
+      const at = Date.now();
+      for (const s of done) if (held.has(s)) lastOk.set(s, at);
+    }
   }
 
   async function beat(): Promise<void> {
     if (!deps.heartbeat || dropped) return;
     beatStartedAt = Date.now();
+    prune();
     const ids = [...held.keys()];
     stats.beats++;
+    let write: Promise<void>;
+    try { write = deps.heartbeat(ids.length > HELD_LIST_MAX ? 'all' : ids); } catch (e) { write = Promise.reject(e); }
+    const settled = write.then(() => {}, () => {});
+    sent.add(settled);
+    void settled.then(() => { sent.delete(settled); });
     try {
-      await within(deps.heartbeat(ids.length > HELD_LIST_MAX ? 'all' : ids), stepMs);
+      await within(write, stepMs);
       beatOkAt = Date.now();
+      beatFailing = false;
     } catch {
-      // A beat that did not land ages; past HELD_STALE_MS it blocks every idle end, and past
-      // HELD_FENCE_MS this process fences itself (fence below).
+      // Unlanded, it ages: past HELD_STALE_MS it blocks every idle end, past HELD_FENCE_MS this
+      // process fences itself.
       stats.beatFailures++;
+      beatFailing = true;
     }
   }
 
-  /** At most one beat per HELD_BEAT_COALESCE_MS for sandboxes newly held between passes: a burst of
+  /** At most one beat per HELD_BEAT_COALESCE_MS for sandboxes newly held between ticks: a burst of
    *  new sockets costs one beat (up to HELD_LIST_MAX ids), not one each. */
   function beatSoon(): Promise<void> {
     if (pendingBeat) return pendingBeat;
@@ -197,12 +253,14 @@ export function heldActivity(deps: HeldDeps, opts: HeldOpts = {}) {
     return pendingBeat;
   }
 
-  /** This process's beat has not landed for HELD_FENCE_MS: its row is about to stop protecting
-   *  what it holds, so it closes those sockets (their clients reconnect where a beat lands). */
+  /** The beat has not landed for HELD_FENCE_MS (a process that never beat, a script, is not fenced). */
+  const fenced = (): boolean => !!deps.heartbeat && stats.beats > 0 && !dropped && Date.now() - beatOkAt >= HELD_FENCE_MS;
+
+  /** Fenced: this process's row is about to stop protecting what it holds, so it closes those
+   *  sockets (their clients reconnect where a beat lands). */
   function fence(): void {
-    if (!deps.heartbeat) return;
+    if (!fenced()) return;
     const since = Date.now() - beatOkAt;
-    if (since < HELD_FENCE_MS) return;
     let closed = 0;
     for (const [sbx, set] of held) {
       for (const ws of set) {
@@ -211,8 +269,7 @@ export function heldActivity(deps: HeldDeps, opts: HeldOpts = {}) {
           closed++;
         }
       }
-      held.delete(sbx);
-      lastOk.delete(sbx);
+      forget(sbx);
     }
     if (!closed) return;
     stats.fences++;
@@ -220,31 +277,38 @@ export function heldActivity(deps: HeldDeps, opts: HeldOpts = {}) {
     deps.onFence?.(closed, since);
   }
 
-  /** One pass: closed sockets go; a browser that does not end on idle is dropped; every other
-   *  sandbox with an open socket (an unknown one too) is refreshed; then the beat. */
-  async function pass(): Promise<void> {
-    await bounded([...held.keys()], width, async (sbx) => {
-      const set = held.get(sbx);
-      if (!set) return;
-      for (const s of set) if (s.readyState >= 2) set.delete(s);
-      if (!set.size) { held.delete(sbx); lastOk.delete(sbx); return; }
-      if (await lookup(sbx) === false) { held.delete(sbx); lastOk.delete(sbx); return; }
-      await refresh(sbx);
-    });
-    await beat();
-    fence();
-    if (!held.size && timer && !always) { clearInterval(timer); timer = null; }
+  /** The beat, then the fence: one at a time, and never behind the refresh work. */
+  function beatAndFence(): Promise<void> {
+    beating ??= beat().then(fence).finally(() => { beating = null; });
+    return beating;
   }
 
-  /** One pass at a time: a pass held up makes the next tick a no-op. */
+  /** A refresh pass: closed sockets go; while the beat lands, the uncached are looked up, a browser
+   *  that does not end on idle is dropped, and the rest are refreshed. While the last beat failed,
+   *  the pass asks the database nothing. */
+  async function pass(): Promise<void> {
+    prune();
+    if (beatFailing) { stats.quietPasses++; return; }
+    await lookup([...held.keys()]);
+    for (const sbx of [...held.keys()]) if (cached(sbx) === false) forget(sbx);
+    await refresh([...held.keys()]);
+  }
+
+  /** One pass at a time: a pass held up makes the next tick's pass a no-op (its beat still runs). */
   function sweep(): Promise<void> {
     sweeping ??= pass().finally(() => { sweeping = null; });
     return sweeping;
   }
 
+  /** Every HELD_TOUCH_MS: the beat and fence, and the refresh pass, side by side. */
+  async function tick(): Promise<void> {
+    await Promise.all([beatAndFence(), sweep()]);
+    if (!held.size && timer && !always) { clearInterval(timer); timer = null; }
+  }
+
   function arm() {
     if (timer) return;
-    timer = setInterval(() => { void sweep(); }, HELD_TOUCH_MS);
+    timer = setInterval(() => { void tick(); }, HELD_TOUCH_MS);
     timer.unref?.();
   }
 
@@ -252,28 +316,38 @@ export function heldActivity(deps: HeldDeps, opts: HeldOpts = {}) {
   async function hold(ws: HeldSocket): Promise<void> {
     if (ws.data.plumbing) return;
     const sbx = ws.data.sbxId;
-    if (await lookup(sbx) === false) return;
+    if (!beatFailing) await lookup([sbx]);
+    if (cached(sbx) === false) return;
     if (ws.readyState >= 2) return;
     let set = held.get(sbx);
     const first = !set;
     if (!set) held.set(sbx, (set = new Set()));
     set.add(ws);
     arm();
-    await refresh(sbx);
-    // A sandbox newly held is in the registry within HELD_BEAT_COALESCE_MS, not a pass later.
+    if (!beatFailing) await refresh([sbx]);
+    // A sandbox newly held is in the registry within HELD_BEAT_COALESCE_MS, not a tick later.
     if (first) await beatSoon();
   }
 
+  /** Whether a new connection to this sandbox must be refused: fenced, and its browser not known
+   *  to be one that does not end on idle (an unknown one may be a Kernel or Anchor session). */
+  function refuses(sandboxId: string): boolean {
+    if (!fenced() || cached(sandboxId) === false) return false;
+    stats.refused++;
+    return true;
+  }
+
   /** Beats from now on, holding sockets or not (an API process, from boot). */
-  function start(): void { always = true; beatOkAt = Date.now(); arm(); void beat(); }
+  function start(): void { always = true; beatOkAt = Date.now(); arm(); void beatAndFence(); }
 
   const stop = () => { always = false; if (timer) clearInterval(timer); timer = null; };
-  /** Stops beating and removes this process's beat (graceful shutdown). */
+  /** Stops beating, waits (bounded) for beats already sent, and retires this process's beat. */
   async function drop(): Promise<void> {
     stop();
     dropped = true;
+    if (sent.size) { try { await within(Promise.all([...sent]), stepMs); } catch { /* the tombstone refuses it anyway */ } }
     if (deps.dropBeat) await within(deps.dropBeat(), stepMs);
   }
 
-  return { hold, sweep, held, start, stop, drop, stats };
+  return { hold, tick, sweep, held, start, stop, drop, refuses, fenced, stats };
 }
