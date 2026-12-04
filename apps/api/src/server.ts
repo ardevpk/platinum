@@ -58,7 +58,7 @@ import { cachesRoute } from './api/caches';
 import { volumeS3Front } from './api/volumeS3';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
-import { prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
+import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
@@ -85,11 +85,13 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
+import { browserLiveRoute } from './api/browserLive';
+import { cdpMessage, liveUpgrade, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
-import { startBrowserOrphanReaper } from './browsers/service';
+import { startBrowserOrphanReaper, startBrowserTemplateKeeper } from './browsers/service';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -137,6 +139,7 @@ import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { isHomeRegion } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
@@ -1854,10 +1857,11 @@ app.post('/v1/apps/:id/git-push', handleGitPush);
 app.get('/v1/apps/github/callback', handleGithubCallback);
 
 // Web Bot Auth — PUBLIC, registered BEFORE the /v1/* authMiddleware: the key
-// directory verifiers fetch (/.well-known/http-message-signatures-directory),
-// and the sign call a browser's in-guest signer makes with its own per-browser
-// token, checked in the handler (browsers/webBotAuth.ts). Both 404 while
-// PT_WEB_BOT_AUTH_KEYS is unset.
+// directories verifiers fetch (the platform's at
+// /.well-known/http-message-signatures-directory, 404 while PT_WEB_BOT_AUTH_KEYS
+// is unset; an org's own at /v1/web-bot-auth/directories/<wbd_id>), and the sign
+// call a browser's in-guest signer makes with its own per-browser token, checked
+// in the handler (browsers/webBotAuth.ts).
 app.route('/', webBotAuthRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
@@ -2235,7 +2239,11 @@ app.route('/v1/apps', appsRoute);
 // Platinum Browsers: 404 before any handler when off for the caller (browsersGate).
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
+// A browser another region holds is forwarded there, as a sandbox is (crossRegionProxy.ts).
+app.use('/v1/browsers/:id/*', browserRegionRouter);
 app.route('/v1/browsers', browsersRoute);
+// Live links and the handoff (browsers/live.ts), behind the same gate.
+app.route('/v1/browsers', browserLiveRoute);
 // Runners: GitHub Actions jobs on sandboxes. runners.enabled off: every route
 // 404s. On: all but the label catalog answer 503 until the runner GitHub App
 // is configured.
@@ -3571,6 +3579,11 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
+// Every browser kind's current template (browsers/service.ts): built at boot and checked every
+// 10 minutes while Browsers are on, so no create waits for a build. The home region's leader
+// only: the template catalogue is global, and a build stamps its host's region on the row,
+// which every create that names no region inherits.
+startBrowserTemplateKeeper(() => isHomeRegion() && regionLeader.isLeader());
 // Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.
@@ -3845,6 +3858,7 @@ const server = Bun.serve(scopeServe({
           // rewritten Host (and the stamped x-pt-peer-ip).
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
+          await tagCdpSocket(r.data);
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -3880,8 +3894,12 @@ const server = Bun.serve(scopeServe({
           // returns false, passing req works). Same pattern as the terminal
           // upgrade below. Header parsing inside resolveSandboxWebSocketUpgrade
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
-          const r = await resolveSandboxWebSocketUpgrade(reqWithPeer);
+          // A live link's token is checked first and swapped for one of ours (browsers/liveRelay.ts).
+          const live = await liveUpgrade(reqWithPeer);
+          if (live instanceof Response) return live;
+          const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer);
           if (r.kind === 'response') return r.response;
+          await tagCdpSocket(r.data, live?.link);
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -4184,6 +4202,8 @@ const server = Bun.serve(scopeServe({
       }
     },
     message(ws, message) {
+      // A live link's command, or an agent's while a person has control (browsers/liveRelay.ts).
+      if (cdpMessage(ws as any, message)) return;
       if ((ws.data as any)?.kind === 'sandbox-proxy') {
         // Also keeps the idle clock, unless the upgrade was plumbing (sandboxProxy.ts).
         forwardSandboxProxyMessage(ws as any, message);
