@@ -225,6 +225,8 @@ export const HEADFUL_FINGERPRINT_FLAGS = FINGERPRINT_IDENTITY_FLAGS.join(' ');
 const guestFile = (name: string) => readFileSync(join(import.meta.dir, 'guest', name), 'utf8');
 const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
 const STEALTH_JS = guestFile('stealth.cjs');
+/** A live image's profile tool (LIVE_SH): closes the builder's tabs, audits and scrubs the profile. */
+const LIVE_PROFILE_JS = guestFile('live-profile.cjs');
 /** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). A
  *  global template's entrypoint is capped at 65536 characters (templateSpecSteps.ts
  *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL); with this file in it (61344 as base64) it would be over. */
@@ -420,7 +422,7 @@ export function guestFiles(supervisor: string): Record<string, string> {
   return JSON.parse(brotliDecompressSync(Buffer.from(m[1], 'base64')).toString('utf8'));
 }
 // The minifier gives a module that names __dirname or __filename an empty one of its own.
-for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT]) {
+for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS]) {
   if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
 }
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
@@ -505,7 +507,8 @@ const WARM_ANSWERED = `  w=; curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}
 const READY_IF_WARM = `  [ -n "$w" ] || echo "[pt-browser] WARNING: warm-up never answered"\n  cat /proc/sys/kernel/random/boot_id >/dev/null\n  : >${CAPTURE_READY}\n`;
 function captureHold(display: boolean): string {
   return `if [ -n "$${CAPTURE_ENV}" ]; then
-  mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
+${display ? '' : `  [ -n "$${LIVE_CLASS_ENV}" ] && . $R/live.sh
+`}  mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
 ${display ? `${HOLD_WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} ${CHROMIUM_START_URL} &
   c=$! i=0
   until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 ${display ? '|| ! kill -0 $c 2>/dev/null ' : ''}|| [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
@@ -525,6 +528,158 @@ PTENV
 fi
 `;
 }
+/**
+ * Live images (browsers/liveImage.ts, browsers.live_image). A live template is derived from the
+ * headless template (same rootfs, same supervisor) with a capture env that names its class
+ * (LIVE_CLASS_ENV) and the class's launch identity (the PT_BROWSER_ lines Chromium's switches read).
+ * Its builder does not hold before Chromium: it starts the CDP proxy and Chromium on that identity,
+ * lets Chromium's first-run work settle, closes every tab, audits the profile, and is captured with
+ * both running. A create restores them instead of starting them (Dev 2026-12-04, managed US
+ * headless, n = 20: first CDP 2.99 s to 1.39 s).
+ *
+ * At the restore it waits for the create's whole env (ENV_COMPLETE_WAIT, START=2 and SUM: a torn
+ * env would leave the live Chromium with no fingerprint), points /etc/localtime at the browser's
+ * zone (Chromium runs without TZ, so it follows the file), and decides. The live Chromium serves the
+ * browser only when all hold: the env is whole; the control plane chose this image for it
+ * (LIVE_ENV); its launch identity is the class's, byte for byte (what only a launch sets: the UA,
+ * --lang, --accept-lang, the proxy's switches); no restricted CDP or console events; the image's
+ * profile passed its audit; this guest's CPU vendor (/proc/cpuinfo vendor_id) is one the control
+ * plane listed as proven (LIVE_VENDORS_ENV, liveImage.ts) or the create is the randomness self-test
+ * (LIVE_SELFTEST_ENV); and the image is no older than LIVE_MAX_AGE_ENV seconds (its capture time is
+ * in the image). Otherwise the image's Chromium is killed and its profile wiped, and the loop
+ * starts a fresh Chromium with the browser's own switches and TZ: what the regular template does.
+ *
+ * Random state. The kernel's pool is reseeded at every restore (host clone hygiene), and a process
+ * started after it draws from it. So the renderers and the network service are always killed at
+ * the restore (about +0.12 s first CDP): Chromium starts them again, as new processes, so pages'
+ * crypto.getRandomValues, Math.random and randomUUID and the TLS ClientHello random and key shares
+ * are each clone's own. The browser process cannot be started again that way: its random state
+ * (BoringSSL's DRBG, base::RandBytes) is the image's, captured in the builder. On Intel, BoringSSL
+ * mixes RDRAND into every draw, and three clones on Dev repeated no value (2026-12-04, Haswell);
+ * other vendors are refused until the giga check browsers.live_image_randomness passes there.
+ *
+ * Profile. What Chromium wrote into its profile in the builder is every clone's: no UMA client id
+ * (the image's Chromium runs without --metrics-recording-only), browser sign-in off by managed
+ * policy (LIVE_POLICY: no Dice header carries the profile's device id to Google), no GCM check-in;
+ * the audit refuses an image that has any. The entropy sources, the enterprise profile GUID and the
+ * sign-in device id are made at Chromium's start and stay in the live process's memory, shared but
+ * never sent (no metrics upload, no variations header, no enterprise reporting, no Dice); every
+ * Chromium started after the restore (a restart, a crash) starts on a profile they were removed
+ * from (live-profile.js scrub), so it makes its own. The image is baked again before
+ * browsers.live_image_max_age_hours (liveImage.ts).
+ */
+export const LIVE_CLASS_ENV = 'PT_BROWSER_LIVE_CLASS';
+/** In the env of a create the control plane gave a live image ("1"). */
+export const LIVE_ENV = 'PT_BROWSER_LIVE';
+/** The CPU vendors (vendor_id) on which the live Chromium may serve, comma-separated. */
+export const LIVE_VENDORS_ENV = 'PT_BROWSER_LIVE_VENDORS';
+/** The oldest the image may be, in seconds since its capture. */
+export const LIVE_MAX_AGE_ENV = 'PT_BROWSER_LIVE_MAX_AGE_S';
+/** The randomness self-test (giga browsers.live_image_randomness): the live Chromium serves on any
+ *  vendor, so its clones can be compared there. Only on a sandbox made from the template directly;
+ *  the browser service never sets it. */
+export const LIVE_SELFTEST_ENV = 'PT_BROWSER_LIVE_SELFTEST';
+/** Browser sign-in off: the profile's sign-in device id, the same in every clone, never goes out. */
+export const LIVE_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-live.json';
+export const LIVE_POLICY = { BrowserSignin: 0 } as const;
+/** The launch identity a live builder's env carries (liveImage.ts liveClassEnv): unset before the
+ *  create's env is exported, so a line the create does not send is not the builder's. */
+export const LIVE_BUILDER_KEYS = ['PT_BROWSER_UA', 'PT_BROWSER_LANG', 'PT_BROWSER_ACCEPT_LANG', LAUNCH_FLAGS_ENV,
+  'PT_BROWSER_SCREEN', 'PT_BROWSER_WINDOW', 'PT_BROWSER_WINDOW_POS'] as const;
+const LIVE_ENV_LOAD = `unset ${LIVE_BUILDER_KEYS.join(' ')}; while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <$R/env`;
+/** How long the builder lets Chromium's first-run work settle before the capture (the prototype's). */
+const LIVE_SETTLE_S = 10;
+/** Builtins only: a fork per process cost 0.55 s at a restore (2026-12-04). */
+const KILL_CHROMIUM_FN = `pt_kc() { for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*) kill -9 \${d#/proc/} 2>/dev/null;; esac; done; }`;
+/** The renderers and the network service, by their command lines (LIVE_SH: always at a restore). */
+export const KILL_RESEEDED = `p=; for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*|exe) p="$p $d/cmdline";; esac; done
+  [ -n "$p" ] && for f in $(grep -l -a -F -e --type=renderer -e network.mojom.NetworkService $p 2>/dev/null); do f=\${f#/proc/}; kill -9 \${f%/cmdline} 2>/dev/null; done`;
+/** The live decision (LIVE_SH): why the image's Chromium may not serve this browser, empty when it
+ *  may. Reads the exported create env, $cls (the builder's identity), $whole and $R. */
+export const LIVE_WHY = `why=
+  [ -n "$whole" ] || why="$why env"
+  [ "$${LIVE_ENV}" = 1 ] || why="$why not-chosen"
+  [ "$PT_BROWSER_UA|$PT_BROWSER_LANG|$PT_BROWSER_ACCEPT_LANG|$${LAUNCH_FLAGS_ENV}" = "$cls" ] || why="$why class"
+  [ -z "$${CDP_ACCESS_ENV}$${CONSOLE_EVENTS_ENV}" ] || why="$why options"
+  [ -f $R/live-unsafe ] && why="$why profile"
+  v=$(sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1) ok=
+  [ -n "$v" ] && case ",$${LIVE_VENDORS_ENV}," in *",$v,"*) ok=1;; esac
+  [ -n "$ok" ] || { [ "$${LIVE_SELFTEST_ENV}" = 1 ] && [ -n "$v" ]; } || why="$why vendor:\${v:-unknown}"
+  b=$(cat $R/live-built 2>/dev/null) a=
+  [ -n "$b" ] && a=$(($(date +%s) - b))
+  [ -n "$a" ] && [ "$a" -le "\${${LIVE_MAX_AGE_ENV}:-0}" ] 2>/dev/null || why="$why age:\${a:-unknown}s"`;
+/** The timezone the create drew, as /etc/localtime (renamed into place, so a reader never sees it
+ *  missing); a name that is not a zone file is UTC, as Chromium takes an unknown TZ. */
+export const LIVE_ZONE = `z=$PT_BROWSER_TZ; case $z in ''|/*|*..*) z=UTC;; esac; [ -f /usr/share/zoneinfo/$z ] || z=UTC
+  ln -sfn /usr/share/zoneinfo/$z /etc/localtime.pt && mv -f /etc/localtime.pt /etc/localtime`;
+const LIVE_SH = `${KILL_CHROMIUM_FN}
+for f in /proc/sys/net/ipv6/conf/*/accept_dad; do echo 0 >$f; done 2>/dev/null
+mkdir -p ${LIVE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(LIVE_POLICY)}' >${LIVE_POLICY_FILE} || exit 1
+sed 's/--metrics-recording-only//' $R/chromium.flags >$R/live.flags || exit 1
+cls="$PT_BROWSER_UA|$PT_BROWSER_LANG|$PT_BROWSER_ACCEPT_LANG|$${LAUNCH_FLAGS_ENV}"
+(while :; do
+  ${AS_BROWSER} node $R/cdp-proxy.js
+  echo "[pt-browser] the CDP proxy exited ($?); starting it again"
+  sleep 0.5
+done) &
+(while :; do
+  pt_kc
+  rm -f ${PROFILE_DIR}/Singleton*
+  if [ -f $R/released ]; then
+    ${LIVE_ENV_LOAD}
+    [ -f $R/wipe ] && rm -rf ${PROFILE_DIR}/* $R/wipe
+    [ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || { sleep 1; continue; }
+    ${AS_BROWSER} node $R/live-profile.js scrub ${PROFILE_DIR}
+  fi
+  if [ -f $L/upstream.json ] && ! kill -0 "$fw" 2>/dev/null; then
+    (while :; do
+      setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json
+      echo "[pt-browser] the proxy forwarder exited ($?); starting it again"
+      sleep 0.5
+    done) &
+    fw=$!
+  fi
+  x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
+  e=; [ -f $L/env ] && e=$(cat $L/env)
+  env \${PT_BROWSER_TZ:+"TZ=$PT_BROWSER_TZ"} $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/live.flags) ${CHROMIUM_START_URL} ${FINGERPRINT_FLAGS} $x &
+  c=$!
+  bash $R/watch.sh $c &
+  w=$!
+  wait $c
+  echo "[pt-browser] Chromium exited ($?); starting it again"
+  kill $w 2>/dev/null
+  [ -f $R/restart ] && rm -f $R/restart || sleep 1
+done) &
+i=0; until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
+sleep ${LIVE_SETTLE_S}
+node $R/live-profile.js close ${CHROMIUM_CDP_PORT}
+sleep 2
+${AS_BROWSER} node $R/live-profile.js audit ${PROFILE_DIR} >$R/live-unsafe 2>&1 && rm -f $R/live-unsafe
+[ -f $R/live-unsafe ] && echo "[pt-browser] WARNING: this live image's profile is not safe to share; every restore starts a fresh Chromium: $(cat $R/live-unsafe)"
+date +%s >$R/live-built
+cat /proc/sys/kernel/random/boot_id >/dev/null
+mkfifo ${CAPTURE_GO}
+: >${CAPTURE_READY}
+bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
+rm -f ${CAPTURE_GO}
+. $R/env-wait.sh
+whole=; pt_env_ok "$pt_env" && whole=1
+(umask 077; printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >$R/env)
+${LIVE_ENV_LOAD}
+${LIVE_ZONE}
+${LIVE_WHY}
+if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart
+else m=live; ${KILL_RESEEDED}
+fi
+printf '%s\\n' "$PT_BROWSER_FP" >$L/fp.new && mv -f $L/fp.new $L/fp
+echo $m >$R/live-mode
+: >$R/released
+[ $m = restart ] && pt_kc
+echo "[pt-browser] restored from a live image: $m$why"
+wait
+exit
+`;
+
 /** A supervisor's display (headful) and capture hold, as files of the guest bundle (brotli, then
  *  base64) that it sources from the run directory, which is root's and made afresh at every start:
  *  inline, they put the headful entrypoint over the cap it had then (TEMPLATE_CMD_MAX, 16384
@@ -534,6 +689,7 @@ fi
  *  hold's exports reach the supervisor as inline. */
 const guestScripts = (display: boolean, capture: boolean): Record<string, string> => ({
   ...(display ? { 'display.sh': HEADFUL_DISPLAY } : {}), ...(capture ? { 'hold.sh': captureHold(display) } : {}),
+  ...(capture && !display ? { 'live.sh': LIVE_SH, 'live-profile.js': shrinker.transformSync(LIVE_PROFILE_JS) } : {}),
 });
 
 /**

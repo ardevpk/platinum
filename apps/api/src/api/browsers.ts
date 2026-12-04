@@ -62,7 +62,10 @@ const CreateFields = z.object({
 // (browsers/signingKeys.ts). Still strict: extend keeps the object's unknown-key refusal.
 const CreateBody = CreateFields.extend({ web_bot_auth: WebBotAuthBody.optional() });
 
-const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
+// `live`: the live template of that class (browsers/liveImage.ts), baked now when it has none,
+// whatever browsers.live_image says: the giga check browsers.live_image_randomness proves a host's
+// CPU vendor on it before the flag may take effect there.
+const TemplateBody = z.object({ headful: z.boolean().default(false), live: z.enum(['us-en-managed', 'us-en-bare']).optional() }).strict();
 
 const CdpBody = z.object({
   ttl_seconds: z.number().int().min(60).max(86400).default(DEFAULT_CDP_TTL_S),
@@ -196,7 +199,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = TemplateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const out = await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
+    const out = parsed.data.live
+      ? await (await import('../browsers/liveImage')).liveTemplateNow(parsed.data.live, auth)
+      : await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })

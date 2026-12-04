@@ -212,9 +212,10 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // see the org still refused with no feedback.
 // cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
+// browserLiveImage turns live browser images on or off for one org (browserLiveImageOn).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'browserLiveImage']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -262,6 +263,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
+  'browserLiveImage',
 ]);
 
 /**
@@ -354,6 +357,25 @@ const RESIDENTIAL_PROVIDER_NAME = /^[a-z][a-z0-9]{0,31}$/;
 
 // A model id as /v1/inference names it ("qwen3.8-27b", "whisper-large-v3").
 const INFERENCE_MODEL_ID = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+
+/** browsers.live_image_rng_proof: {"<vendor_id>": {"<live recipe>": {"at": ISO time, "clones": n >= 3, ...}}}.
+ *  Other fields of an entry are kept as the check wrote them. */
+export function validateLiveImageRngProof(v: unknown): string | null {
+  const obj = (x: unknown) => x !== null && typeof x === 'object' && !Array.isArray(x);
+  if (!obj(v)) return `must be an OBJECT keyed by CPU vendor, got ${j(v)}`;
+  for (const [vendor, recipes] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^[A-Za-z]{4,32}$/.test(vendor)) return `${JSON.stringify(vendor)}: a CPU vendor as /proc/cpuinfo names it (GenuineIntel, AuthenticAMD)`;
+    if (!obj(recipes)) return `${vendor} must be an OBJECT keyed by live recipe, got ${j(recipes)}`;
+    for (const [recipe, e] of Object.entries(recipes as Record<string, unknown>)) {
+      if (!/^[a-z0-9-]{1,96}$/.test(recipe)) return `${vendor}[${JSON.stringify(recipe)}]: a live recipe id ([a-z0-9-], at most 96)`;
+      if (!obj(e)) return `${vendor}.${recipe} must be an object, got ${j(e)}`;
+      const { at, clones } = e as { at?: unknown; clones?: unknown };
+      if (typeof at !== 'string' || Number.isNaN(Date.parse(at))) return `${vendor}.${recipe}.at must be an ISO time, got ${j(at)}`;
+      if (typeof clones !== 'number' || !Number.isInteger(clones) || clones < 3) return `${vendor}.${recipe}.clones must be an integer of at least 3, got ${j(clones)}`;
+    }
+  }
+  return null;
+}
 
 export function validateOrgOverrides(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
@@ -1053,6 +1075,9 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
+  'browsers.live_image': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: live images (browsers/liveImage.ts). On: a headless create whose launch identity is a live class\'s (the default fingerprint\'s Linux UA, en-US and en-US,en, the managed proxy\'s two switches or none; no saved profile, restricted CDP, request signing, console events or custom proxy) starts from a template whose memory image holds a running Chromium and CDP proxy, so the create resumes them instead of starting them (Dev 2026-12-04, managed US: first CDP 2.99 s to 1.39 s, DOMContentLoaded 4.82 s to 2.65 s). Every other create, and every create while it is off, takes the regular template as before. It takes effect only where every ready host\'s CPU vendor is GenuineIntel or has a proof in browsers.live_image_rng_proof, and only from a live template no older than browsers.live_image_max_age_hours. Off by default everywhere. Per-org: limits.org_overrides[orgId].browserLiveImage = true turns one org on while this is off, false turns one org off. While on for any org the home region keeps one live template per class (derived from the current headless template, re-baked before it ages out) and retires the old ones.' },
+  'browsers.live_image_max_age_hours': { type: 'number', default: 24, min: 1, max: 168, category: 'limits', description: 'Browsers: the oldest a live template may be and still serve creates (browsers.live_image), from its bake: a running Chromium resumed from it sees a wall clock that jumped by this much at most, and the identifiers its profile made at the bake (browsers/liveImage.ts) are shared by its clones for at most this long. The home region bakes the next one an hour before the current one reaches it. A create finding none younger takes the regular template.' },
+  'browsers.live_image_rng_proof': { type: 'json', default: {}, validate: validateLiveImageRngProof, category: 'flags', description: 'Browsers: the clone randomness proof per CPU vendor (vendor_id as /proc/cpuinfo names it: GenuineIntel, AuthenticAMD) and live recipe, written by the giga check browsers.live_image_randomness: {"AuthenticAMD": {"<recipe>": {"at": ISO time, "clones": n, ...}}}. BoringSSL mixes RDRAND into every draw only on Intel, so on any other vendor a running Chromium restored from one image may repeat its random state across clones; browsers.live_image takes effect on a vendor other than GenuineIntel only once the check has passed there for the recipe in use, and a failing run removes the entry. Not for hand edits.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1564,6 +1589,9 @@ export const K = {
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
+  BROWSERS_LIVE_IMAGE: 'browsers.live_image',
+  BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS: 'browsers.live_image_max_age_hours',
+  BROWSERS_LIVE_IMAGE_RNG_PROOF: 'browsers.live_image_rng_proof',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -2404,6 +2432,29 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * Live browser images (browsers.live_image) for one org: its browserLiveImage override, else the
+ * flag. Off by default everywhere. Whether a create then uses one is browsers/liveImage.ts's
+ * (its class, its template's age, the hosts' CPU vendors). Never throws.
+ */
+export function browserLiveImageOn(orgId: string): boolean {
+  try {
+    const o = (cfgJson<Record<string, { browserLiveImage?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserLiveImage;
+    if (o === true || o === false) return o;
+  } catch { /* the flag */ }
+  return cfgBool(K.BROWSERS_LIVE_IMAGE);
+}
+
+/** Whether any org may use a live browser image: the flag, or one org's browserLiveImage = true.
+ *  The home region keeps live templates only while this holds (browsers/liveImage.ts). */
+export function browserLiveImageAnywhere(): boolean {
+  if (cfgBool(K.BROWSERS_LIVE_IMAGE)) return true;
+  try {
+    const map = cfgJson<Record<string, { browserLiveImage?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return Object.values(map).some((e) => e?.browserLiveImage === true);
+  } catch { return false; }
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */

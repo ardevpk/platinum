@@ -1,0 +1,308 @@
+// Live browser images (liveImage.ts, image.ts LIVE_SH): which creates get one, on which hosts, from
+// which template, and what the guest decides at the restore, run in sh.
+
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_PREFIXES, KILL_RESEEDED, LIVE_BUILDER_KEYS,
+  LIVE_CLASS_ENV, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_WHY, LIVE_ZONE, guestFiles, kindOfTemplate,
+} from './image';
+import {
+  LIVE_CLASSES, LIVE_IDENTITY_KEYS, LIVE_TEMPLATE_PREFIX, PROVEN_VENDORS, liveClassEnv, liveClassOf, liveEligible, liveRecipe,
+  liveRecipeId, liveTemplateName, pickLiveTemplate, provenVendors, vendorOfCpuModel,
+} from './liveImage';
+import { fingerprintEnv, fingerprintFor } from './fingerprint';
+import { launchFlags } from './proxy';
+import { K, __setConfigValueForTest, browserLiveImageAnywhere, browserLiveImageOn, validateLiveImageRngProof } from '../config';
+
+const MANAGED = { PT_BROWSER_LAUNCH_FLAGS: launchFlags(null, 'managed').join(' ') };
+const envOf = (input: Parameters<typeof fingerprintFor>[1], extra: Record<string, string> = {}) =>
+  ({ ...fingerprintEnv(fingerprintFor(`seed-${Math.random()}`, input)), ...extra });
+
+describe('which creates are in a live class', () => {
+  test('the default fingerprint (Linux, US) is, bare or on the managed proxy, whatever its seed, zone or screen', () => {
+    for (let i = 0; i < 20; i++) {
+      expect(liveClassOf(envOf({}))).toBe('us-en-bare');
+      expect(liveClassOf(envOf({ country: 'US' }, MANAGED))).toBe('us-en-managed');
+    }
+    // The zone, screen and window are applied at the restore: any of them is in.
+    expect(liveClassOf(envOf({ country: 'US', timezone: 'Asia/Tokyo' }))).toBe('us-en-bare');
+  });
+
+  test('what only a launch sets differs: not in a class', () => {
+    expect(liveClassOf(envOf({ country: 'GB' }))).toBeNull();
+    expect(liveClassOf(envOf({ locale: 'fr-FR' }))).toBeNull();
+    expect(liveClassOf(envOf({ platform: 'windows' }))).toBeNull();
+    expect(liveClassOf(envOf({ platform: 'mac' }))).toBeNull();
+    expect(liveClassOf(envOf({}, { PT_BROWSER_LAUNCH_FLAGS: '--disable-quic' }))).toBeNull();
+    const fp = fingerprintFor('older', {}, '154.0.7000.1');
+    expect(liveClassOf(fingerprintEnv(fp))).toBeNull();
+    expect(liveClassOf({})).toBeNull();
+  });
+
+  test('the class identity is the four launch-only lines, and the builder carries only keys the guest unsets before the create\'s', () => {
+    expect([...LIVE_IDENTITY_KEYS]).toEqual(['PT_BROWSER_UA', 'PT_BROWSER_LANG', 'PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_LAUNCH_FLAGS']);
+    for (const cls of LIVE_CLASSES) {
+      const env = liveClassEnv(cls);
+      expect(env[LIVE_CLASS_ENV]).toBe(cls);
+      for (const k of Object.keys(env)) if (k !== LIVE_CLASS_ENV) expect(LIVE_BUILDER_KEYS as readonly string[]).toContain(k);
+      expect(env).toMatchObject({ PT_BROWSER_LANG: 'en-US', PT_BROWSER_ACCEPT_LANG: 'en-US,en', PT_BROWSER_SCREEN: '{0,0 1920x1080 workAreaTop=32 workAreaBottom=0}',
+        PT_BROWSER_WINDOW: '1920,1048', PT_BROWSER_WINDOW_POS: '0,32' });
+      expect(env.PT_BROWSER_UA).toMatch(/^Mozilla\/5\.0 \(X11; Linux x86_64\) .* Chrome\/\d+\.0\.0\.0 Safari\/537\.36$/);
+    }
+    expect(liveClassEnv('us-en-managed').PT_BROWSER_LAUNCH_FLAGS).toBe('--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
+    expect('PT_BROWSER_LAUNCH_FLAGS' in liveClassEnv('us-en-bare')).toBe(false);
+  });
+
+  test('only a headless, fingerprinted create on the current template, with no profile, restricted CDP, signing, console events or custom proxy', () => {
+    const base = { kind: 'headless' as const, current: true, fingerprinted: true, profile: false, restricted: false, webBotAuth: false,
+      consoleEvents: false, proxy: null as 'managed' | 'custom' | null, quickProxy: false };
+    expect(liveEligible(base)).toBe(true);
+    expect(liveEligible({ ...base, proxy: 'managed', quickProxy: true })).toBe(true);
+    for (const off of [{ kind: 'headful' as const }, { current: false }, { fingerprinted: false }, { profile: true }, { restricted: true },
+      { webBotAuth: true }, { consoleEvents: true }, { proxy: 'custom' as const }, { proxy: 'custom' as const, quickProxy: true },
+      // A managed proxy whose exit decides the fingerprint (no place named): its Chromium restarts on a launch file.
+      { proxy: 'managed' as const, quickProxy: false }]) {
+      expect(liveEligible({ ...base, ...off })).toBe(false);
+    }
+  });
+});
+
+describe('on which hosts', () => {
+  test('a CPU model\'s vendor, as /proc/cpuinfo names it; anything else is not known', () => {
+    expect(vendorOfCpuModel('AMD EPYC 8434P 48-Core Processor')).toBe('AuthenticAMD');
+    expect(vendorOfCpuModel('AMD Ryzen 9 7950X3D 16-Core Processor')).toBe('AuthenticAMD');
+    expect(vendorOfCpuModel('Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz')).toBe('GenuineIntel');
+    expect(vendorOfCpuModel('Intel(R) Core(TM) i9-13900K')).toBe('GenuineIntel');
+    for (const m of ['', 'Neoverse-V2', undefined, null, 42]) expect(vendorOfCpuModel(m)).toBeNull();
+  });
+
+  test('Intel serves with no record; any other vendor only with a passed check for this very recipe', () => {
+    expect([...PROVEN_VENDORS]).toEqual(['GenuineIntel']);
+    const rid = liveRecipeId('us-en-bare');
+    expect(provenVendors({}, rid)).toEqual(['GenuineIntel']);
+    expect(provenVendors(null, rid)).toEqual(['GenuineIntel']);
+    expect(provenVendors({ AuthenticAMD: { [rid]: { at: '2026-12-04T00:00:00Z', clones: 3 } } }, rid)).toEqual(['GenuineIntel', 'AuthenticAMD']);
+    expect(provenVendors({ AuthenticAMD: { [liveRecipeId('us-en-managed')]: { at: '2026-12-04T00:00:00Z', clones: 3 } } }, rid)).toEqual(['GenuineIntel']);
+    expect(provenVendors({ AuthenticAMD: { 'us-en-bare-00000000': { at: '2026-12-04T00:00:00Z', clones: 3 } } }, rid)).toEqual(['GenuineIntel']);
+  });
+
+  test('the proof config holds vendors, recipes, a time and at least three clones', () => {
+    const at = '2026-12-04T18:00:00.000Z';
+    expect(validateLiveImageRngProof({})).toBeNull();
+    expect(validateLiveImageRngProof({ AuthenticAMD: { 'us-en-bare-1a2b3c4d': { at, clones: 3, boot_id: 'x', host: 'h1' } } })).toBeNull();
+    expect(validateLiveImageRngProof([])).toContain('OBJECT');
+    expect(validateLiveImageRngProof({ 'Authentic AMD': {} })).toContain('CPU vendor');
+    expect(validateLiveImageRngProof({ AuthenticAMD: { 'US EN': { at, clones: 3 } } })).toContain('live recipe id');
+    expect(validateLiveImageRngProof({ AuthenticAMD: { r: { at: 'yesterday', clones: 3 } } })).toContain('ISO time');
+    expect(validateLiveImageRngProof({ AuthenticAMD: { r: { at, clones: 2 } } })).toContain('at least 3');
+  });
+});
+
+describe('from which template', () => {
+  test('a live template\'s name: the recipe by hash, then the bake time; never a kind\'s prefix', () => {
+    const name = liveTemplateName('us-en-managed', new Date('2026-12-04T18:46:31.123Z'));
+    expect(name).toBe(`live-browser-${liveRecipeId('us-en-managed')}-202612041846`);
+    expect(liveRecipeId('us-en-managed')).toMatch(/^us-en-managed-[0-9a-f]{8}$/);
+    expect(liveRecipeId('us-en-bare')).not.toBe(liveRecipeId('us-en-managed').replace('managed', 'bare'));
+    expect(name.length).toBeLessThanOrEqual(128);
+    expect(name).toMatch(/^[a-zA-Z0-9._-]+$/);
+    for (const p of [...BROWSER_TEMPLATE_PREFIXES, ...HEADFUL_TEMPLATE_PREFIXES]) expect(name.startsWith(p)).toBe(false);
+    expect(kindOfTemplate(name)).toBe('headless');
+    // The recipe names the headless template it derives from, whose name carries the image and the guest code.
+    expect(liveRecipe('us-en-bare').parent).toBe(BROWSER_TEMPLATE);
+    expect(liveRecipe('us-en-bare').capture_env).toEqual({ PT_BROWSER_CAPTURE: '1', ...liveClassEnv('us-en-bare') });
+  });
+
+  test('the newest ready one of the class\'s current recipe that a host holds, within the maximum age', () => {
+    const now = Date.parse('2026-12-04T20:00:00Z'), H = 3_600_000;
+    const row = (cls: 'us-en-bare' | 'us-en-managed', ageMs: number, baked = true, state = 'ready', id = `${cls}-${ageMs}`) =>
+      ({ id, name: liveTemplateName(cls, new Date(now - ageMs)), state, createdAt: new Date(now - ageMs), baked });
+    const rows = [row('us-en-bare', 25 * H), row('us-en-bare', 3 * H), row('us-en-bare', 2 * H),
+      // Just baked: no host holds its image yet.
+      row('us-en-bare', 60_000, false),
+      row('us-en-managed', H), row('us-en-bare', 30 * 60_000, true, 'building'),
+      { id: 'old-recipe', name: 'live-browser-us-en-bare-00000000-202612041900', state: 'ready', createdAt: new Date(now - H), baked: true }];
+    expect(pickLiveTemplate(rows, 'us-en-bare', now, 24 * H)?.id).toBe(`us-en-bare-${2 * H}`);
+    expect(pickLiveTemplate(rows, 'us-en-managed', now, 24 * H)?.id).toBe(`us-en-managed-${H}`);
+    // Used from its first host's capture on.
+    expect(pickLiveTemplate([row('us-en-bare', 60_000, false)], 'us-en-bare', now, 24 * H)).toBeNull();
+    expect(pickLiveTemplate([row('us-en-bare', 60_000, true)], 'us-en-bare', now, 24 * H)?.id).toBe('us-en-bare-60000');
+    // Past the maximum age: none.
+    expect(pickLiveTemplate([row('us-en-bare', 2 * H)], 'us-en-bare', now, H)).toBeNull();
+    expect(LIVE_TEMPLATE_PREFIX).toBe('live-browser-');
+  });
+});
+
+describe('the flag', () => {
+  afterEach(() => { for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE]) __setConfigValueForTest(k, undefined); });
+
+  test('off by default; one org on or off by its override; anywhere when the flag or any org is on', () => {
+    expect(browserLiveImageOn('org_a')).toBe(false);
+    expect(browserLiveImageAnywhere()).toBe(false);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserLiveImage: true }, org_b: { browserLiveImage: false } });
+    expect([browserLiveImageOn('org_a'), browserLiveImageOn('org_b'), browserLiveImageOn('org_c')]).toEqual([true, false, false]);
+    expect(browserLiveImageAnywhere()).toBe(true);
+    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE, true);
+    expect([browserLiveImageOn('org_a'), browserLiveImageOn('org_b'), browserLiveImageOn('org_c')]).toEqual([true, false, true]);
+    // A boolean and nothing else: a typo is refused at the write, never read as on.
+    for (const v of [1, 'yes', null]) {
+      expect(() => __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserLiveImage: v } })).toThrow(/browserLiveImage must be a boolean/);
+    }
+  });
+});
+
+describe('the guest at the restore (image.ts LIVE_SH)', () => {
+  const live = guestFiles(BROWSER_SUPERVISOR)['live.sh'];
+
+  test('only a headless builder whose env names a class runs it; the regular hold and the headful image are as they were', () => {
+    const files = guestFiles(BROWSER_SUPERVISOR);
+    expect(files['hold.sh'].split('\n').slice(0, 2)).toEqual(['if [ -n "$PT_BROWSER_CAPTURE" ]; then', '  [ -n "$PT_BROWSER_LIVE_CLASS" ] && . $R/live.sh']);
+    expect(Object.keys(guestFiles(HEADFUL_SUPERVISOR))).not.toContain('live.sh');
+    expect(guestFiles(HEADFUL_SUPERVISOR)['hold.sh']).not.toContain('PT_BROWSER_LIVE_CLASS');
+    expect(Bun.spawnSync(['sh', '-n', '-c', live]).exitCode).toBe(0);
+    // It never returns into the regular supervisor.
+    expect(live.trimEnd().split('\n').slice(-2)).toEqual(['wait', 'exit']);
+  });
+
+  test('the builder: no DAD, sign-in off by policy, no UMA recording, a settled Chromium with its tabs closed and its profile audited, then captured', () => {
+    const at = (s: string) => { const i = live.indexOf(s); expect(i).toBeGreaterThanOrEqual(0); return i; };
+    expect(live).toContain(`echo '${JSON.stringify(LIVE_POLICY)}' >${LIVE_POLICY_FILE}`);
+    expect(LIVE_POLICY).toEqual({ BrowserSignin: 0 });
+    expect(live).toContain("sed 's/--metrics-recording-only//' $R/chromium.flags >$R/live.flags");
+    expect(live).toContain('/usr/bin/chromium $(cat $R/live.flags) about:blank');
+    // No TZ in the builder: Chromium follows /etc/localtime, which the restore points at the browser's zone.
+    expect(live).toContain('env ${PT_BROWSER_TZ:+"TZ=$PT_BROWSER_TZ"} $e ');
+    expect(at('accept_dad')).toBeLessThan(at('node $R/cdp-proxy.js'));
+    expect(at('node $R/cdp-proxy.js')).toBeLessThan(at('sleep 10\n'));
+    expect(at('sleep 10\n')).toBeLessThan(at('live-profile.js close 9222'));
+    expect(at('live-profile.js close 9222')).toBeLessThan(at('live-profile.js audit'));
+    expect(at('live-profile.js audit')).toBeLessThan(at('date +%s >$R/live-built'));
+    expect(at('date +%s >$R/live-built')).toBeLessThan(at(': >/run/pt-browser/warm'));
+    // The audit and the scrub run as the browser user, which owns the profile.
+    expect(live).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- node $R/live-profile.js audit');
+    expect(live).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- node $R/live-profile.js scrub');
+  });
+
+  test('the restore: the whole env, then the zone, then the decision; renderers and the network service are killed before the release, a restart\'s Chromium after it', () => {
+    const at = (s: string) => { const i = live.indexOf(s); expect(i).toBeGreaterThanOrEqual(0); return i; };
+    const hold = at(': >/run/pt-browser/warm');
+    expect(at('. $R/env-wait.sh')).toBeGreaterThan(hold);
+    expect(at('pt_env_ok "$pt_env" && whole=1')).toBeGreaterThan(at('. $R/env-wait.sh'));
+    // The builder's identity never survives into the browser's env.
+    expect(live).toContain(`unset ${LIVE_BUILDER_KEYS.join(' ')}; while IFS= read -r l;`);
+    const zone = at('ln -sfn /usr/share/zoneinfo/$z');
+    const decide = at('[ -n "$whole" ] || why="$why env"');
+    const kills = live.indexOf(KILL_RESEEDED, decide);
+    const released = at(': >$R/released');
+    expect(zone).toBeGreaterThan(at('pt_env_ok "$pt_env" && whole=1'));
+    expect(decide).toBeGreaterThan(zone);
+    expect(kills).toBeGreaterThan(decide);
+    expect(released).toBeGreaterThan(kills);
+    expect(at('printf \'%s\\n\' "$PT_BROWSER_FP" >$L/fp.new')).toBeLessThan(released);
+    expect(at('echo $m >$R/live-mode')).toBeLessThan(released);
+    expect(at('[ $m = restart ] && pt_kc')).toBeGreaterThan(released);
+    // A restart wipes the image's profile; every Chromium after the release starts on a scrubbed one.
+    expect(live).toContain('if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart');
+    expect(live).toContain('[ -f $R/wipe ] && rm -rf /var/lib/platinum-browser/profile/* $R/wipe');
+  });
+
+  /** LIVE_WHY in sh, with /proc/cpuinfo and the run directory of a test's own. */
+  function why(env: Record<string, string>, o: { vendor?: string; builtAgoS?: number | null; whole?: boolean; unsafe?: boolean } = {}) {
+    const d = mkdtempSync(join(tmpdir(), 'live-why-'));
+    writeFileSync(join(d, 'cpuinfo'), o.vendor === undefined ? 'processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n'
+      : o.vendor ? `processor\t: 0\nvendor_id\t: ${o.vendor}\n` : 'processor\t: 0\n');
+    if (o.builtAgoS !== null) writeFileSync(join(d, 'live-built'), String(Math.floor(Date.now() / 1000) - (o.builtAgoS ?? 60)));
+    if (o.unsafe) writeFileSync(join(d, 'live-unsafe'), 'a UMA client id');
+    const cls = liveClassEnv('us-en-bare');
+    const script = `R=${d}; cls='${cls.PT_BROWSER_UA}|en-US|en-US,en|'; whole=${o.whole === false ? '' : '1'}
+${LIVE_WHY.replaceAll('/proc/cpuinfo', join(d, 'cpuinfo'))}
+printf '%s' "$why"`;
+    const r = Bun.spawnSync(['sh', '-c', script], { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env } });
+    expect(r.exitCode).toBe(0);
+    return r.stdout.toString().trim();
+  }
+  const ok = () => {
+    const { PT_BROWSER_UA, PT_BROWSER_LANG, PT_BROWSER_ACCEPT_LANG } = liveClassEnv('us-en-bare');
+    return { PT_BROWSER_UA, PT_BROWSER_LANG, PT_BROWSER_ACCEPT_LANG, PT_BROWSER_LIVE: '1', PT_BROWSER_LIVE_VENDORS: 'GenuineIntel', PT_BROWSER_LIVE_MAX_AGE_S: '86400' };
+  };
+
+  test('the live Chromium serves only when every check holds; each failing one is named', () => {
+    expect(why(ok())).toBe('');
+    expect(why(ok(), { whole: false })).toBe('env');
+    expect(why({ ...ok(), PT_BROWSER_LIVE: '' })).toBe('not-chosen');
+    expect(why({ ...ok(), PT_BROWSER_LANG: 'fr-FR' })).toBe('class');
+    expect(why({ ...ok(), PT_BROWSER_LAUNCH_FLAGS: MANAGED.PT_BROWSER_LAUNCH_FLAGS })).toBe('class');
+    expect(why({ ...ok(), PT_BROWSER_CDP_ACCESS: 'restricted' })).toBe('options');
+    expect(why({ ...ok(), PT_BROWSER_CONSOLE_EVENTS: '1' })).toBe('options');
+    expect(why(ok(), { unsafe: true })).toBe('profile');
+    expect(why(ok(), { builtAgoS: 90_000 })).toBe('age:90000s');
+    expect(why(ok(), { builtAgoS: null })).toBe('age:unknowns');
+    expect(why({ ...ok(), PT_BROWSER_LIVE_MAX_AGE_S: 'x' })).toMatch(/^age:\d+s$/);
+    expect(why({ ...ok(), PT_BROWSER_LIVE: '', PT_BROWSER_LANG: 'de-DE' }, { whole: false })).toBe('env not-chosen class');
+  });
+
+  test('a CPU vendor the control plane did not list (AMD with no proof) is refused; listed, or the self-test, it serves; an unknown one never', () => {
+    expect(why(ok(), { vendor: 'AuthenticAMD' })).toBe('vendor:AuthenticAMD');
+    expect(why({ ...ok(), PT_BROWSER_LIVE_VENDORS: 'GenuineIntel,AuthenticAMD' }, { vendor: 'AuthenticAMD' })).toBe('');
+    expect(why({ ...ok(), PT_BROWSER_LIVE_VENDORS: '' }, { vendor: 'GenuineIntel' })).toBe('vendor:GenuineIntel');
+    // A listed name is matched whole, not as a part of another.
+    expect(why({ ...ok(), PT_BROWSER_LIVE_VENDORS: 'XGenuineIntelX' }, { vendor: 'GenuineIntel' })).toBe('vendor:GenuineIntel');
+    expect(why({ ...ok(), PT_BROWSER_LIVE_SELFTEST: '1' }, { vendor: 'AuthenticAMD' })).toBe('');
+    expect(why(ok(), { vendor: '' })).toBe('vendor:unknown');
+    expect(why({ ...ok(), PT_BROWSER_LIVE_SELFTEST: '1' }, { vendor: '' })).toBe('vendor:unknown');
+  });
+
+  test('the zone: the browser\'s zone file, renamed into /etc/localtime; anything that is not a zone is UTC', () => {
+    for (const [tz, want] of [['Asia/Tokyo', 'Asia/Tokyo'], ['America/New_York', 'America/New_York'], ['', 'UTC'], ['../../etc/passwd', 'UTC'],
+      ['/etc/passwd', 'UTC'], ['Not/AZone', 'UTC']] as const) {
+      const d = mkdtempSync(join(tmpdir(), 'live-zone-'));
+      mkdirSync(join(d, 'etc'));
+      writeFileSync(join(d, 'etc', 'localtime'), 'old');
+      const r = Bun.spawnSync(['sh', '-c', LIVE_ZONE.replaceAll('/etc/localtime', join(d, 'etc', 'localtime'))],
+        { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', PT_BROWSER_TZ: tz } });
+      expect(r.exitCode).toBe(0);
+      if (!existsSync(`/usr/share/zoneinfo/${want}`)) continue;
+      expect(readlinkSync(join(d, 'etc', 'localtime'))).toBe(`/usr/share/zoneinfo/${want}`);
+      expect(existsSync(join(d, 'etc', 'localtime.pt'))).toBe(false);
+    }
+  });
+});
+
+describe('the image\'s profile (guest/live-profile.cjs)', () => {
+  const tool = (...a: string[]) => Bun.spawnSync(['node', join(import.meta.dir, 'guest', 'live-profile.cjs'), ...a]);
+  const profile = (o: { localState: object; prefs: object; gcm?: string[] }) => {
+    const d = mkdtempSync(join(tmpdir(), 'live-prof-'));
+    mkdirSync(join(d, 'Default', 'GCM Store', 'Encryption'), { recursive: true });
+    for (const f of o.gcm ?? []) writeFileSync(join(d, 'Default', 'GCM Store', f), 'x');
+    writeFileSync(join(d, 'Local State'), JSON.stringify(o.localState));
+    writeFileSync(join(d, 'Default', 'Preferences'), JSON.stringify(o.prefs));
+    return d;
+  };
+  const LS = { user_experience_metrics: { limited_entropy_randomization_source: 'A1', low_entropy_source3: 7, pseudo_low_entropy_source: 8, stability: { x: 1 } }, browser: { y: 2 } };
+  const PREFS = { enterprise_profile_guid: 'g', google: { services: { signin_scoped_device_id: 'd', other: 1 } }, signin: { allowed: false }, profile: { z: 3 } };
+
+  test('audit: a clean image passes; a UMA client id, sign-in on, or a GCM check-in is named', () => {
+    expect(tool('audit', profile({ localState: LS, prefs: PREFS })).exitCode).toBe(0);
+    const bad = tool('audit', profile({ localState: { user_experience_metrics: { client_id2: 'c' } }, prefs: { signin: { allowed: true } }, gcm: ['000003.log', 'CURRENT'] }));
+    expect(bad.exitCode).toBe(1);
+    expect(bad.stdout.toString().trim()).toBe('a UMA client id (client_id2); browser sign-in on (signin.allowed); a GCM check-in (000003.log, CURRENT)');
+    const none = tool('audit', mkdtempSync(join(tmpdir(), 'live-prof-')));
+    expect(none.exitCode).toBe(1);
+    expect(none.stdout.toString()).toContain('no profile');
+  });
+
+  test('scrub: each identifier and the GCM store go; everything else stays', () => {
+    const d = profile({ localState: { ...LS, user_experience_metrics: { ...LS.user_experience_metrics, client_id2: 'c', client_id_timestamp: '1' } }, prefs: PREFS, gcm: ['CURRENT'] });
+    const r = tool('scrub', d);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.toString()).toContain('Local State, Preferences, GCM Store');
+    expect(JSON.parse(readFileSync(join(d, 'Local State'), 'utf8'))).toEqual({ user_experience_metrics: { stability: { x: 1 } }, browser: { y: 2 } });
+    expect(JSON.parse(readFileSync(join(d, 'Default', 'Preferences'), 'utf8'))).toEqual({ google: { services: { other: 1 } }, signin: { allowed: false }, profile: { z: 3 } });
+    expect(existsSync(join(d, 'Default', 'GCM Store'))).toBe(false);
+    // Again: nothing left to remove, nothing said.
+    expect(tool('scrub', d).stdout.toString()).toBe('');
+  });
+});

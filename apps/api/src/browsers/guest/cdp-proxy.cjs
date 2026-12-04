@@ -92,6 +92,18 @@
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
 // Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
 // for Chromium up to UPGRADE_WAIT_MS before it answers 503.
+//
+// A live image (browsers/liveImage.ts, image.ts LIVE_SH) holds this proxy and its Chromium already
+// running: both start in the template's builder, whose env names the image's class
+// (PT_BROWSER_LIVE_CLASS), and a create resumes them. Until the supervisor releases the browser
+// (LIVE_RELEASED, once the create's whole env is in) the session holds every target only to let it
+// go, with no fingerprint, and only clients from inside the guest get through (the builder's watch).
+// The supervisor then says whether this Chromium serves the browser (LIVE_MODE "live") or is being
+// replaced by one started with the browser's own switches ("restart"). Live, the session applies
+// what the launch switches would have (liveApply): the fingerprint's screen and window, a first
+// tab made after the restore (every page of the image is closed), and a check, in that tab, that
+// Chromium follows the timezone the supervisor set (/etc/localtime). Clients wait until it is done;
+// a tab that reads another zone closes Chromium, which the supervisor starts again with TZ set.
 
 'use strict';
 const http = require('http'), net = require('net'), path = require('path');
@@ -109,6 +121,22 @@ const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
 const KEEP_PAGE_MS = 1000;
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
+
+/** A live image (above). The run directory is root's: the supervisor writes the release there. */
+const LIVE = !!process.env.PT_BROWSER_LIVE_CLASS;
+const RUN_DIR = process.env.PT_RUN_DIR || '/run/pt-browser';
+const LIVE_RELEASED = `${RUN_DIR}/released`;
+const LIVE_MODE = `${RUN_DIR}/live-mode`;
+/** How often a held live session looks for the release. */
+const LIVE_POLL_MS = 5;
+const released = () => !LIVE || require('fs').existsSync(LIVE_RELEASED);
+const liveMode = () => { try { return require('fs').readFileSync(LIVE_MODE, 'utf8').trim(); } catch { return ''; } };
+/** The live identity went on (or this proxy has none to apply): once per image. */
+let liveDone = !LIVE;
+/** The browser target of the image's own Chromium, seen before the release: one the supervisor is
+ *  replacing ("restart") never takes clients. */
+let imageBrowser = null;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
 const local = (s) => s.remoteAddress === s.localAddress || /^(::ffff:)?127\./.test(s.remoteAddress || '') || s.remoteAddress === '::1';
@@ -192,8 +220,8 @@ const resetReady = () => { injector.ok = false; injector.ready = new Promise((r)
 resetReady();
 
 function startInjector() {
-  fp = loadFp();
-  if (!fp) { markReady(); return; }
+  fp = released() ? loadFp() : null;
+  if (!fp && !LIVE) { markReady(); return; }
   let id = 0;
   const pending = new Map();
   const send = (ws, method, params, sessionId) => new Promise((resolve) => {
@@ -202,12 +230,13 @@ function startInjector() {
     pending.set(i, resolve);
     ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
   });
-  const retry = (ms = 1000) => { injector.ws = null; resetReady(); setTimeout(startInjector, ms); };
+  const retry = (ms = LIVE ? CHROMIUM_POLL_MS : 1000) => { injector.ws = null; resetReady(); setTimeout(startInjector, ms); };
 
   (async () => {
     const v = await browserVersion();
     if (!v) return retry(CHROMIUM_POLL_MS);
-    const f = matchVersion(fp, v.product);
+    // Null until a live image is released: its targets go on with nothing of a browser's own.
+    let f = fp && matchVersion(fp, v.product);
     const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
     ws.onerror = () => {};
     ws.onclose = () => { for (const r of pending.values()) r(null); pending.clear(); log('the injector session closed; opening it again'); retry(); };
@@ -220,18 +249,82 @@ function startInjector() {
       injector.ws = ws;
       const r = await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
       if (!r) { ws.close(); return; }
+      if (LIVE && !released()) {
+        // A live image's builder, or a copy of it until its supervisor releases it.
+        imageBrowser = v.path;
+        log(`injector attached (${v.product}); live image held until its release`);
+        while (!released()) { await sleep(LIVE_POLL_MS); if (ws.readyState !== 1) return; }
+      }
+      if (LIVE && !f) {
+        fp = loadFp();
+        if (fp) { f = matchVersion(fp, v.product); scripts = scriptsFor(fp); } else log('live image released with no fingerprint');
+      }
+      if (LIVE && !liveDone) {
+        const mode = liveMode();
+        // Being replaced by a Chromium with the browser's own switches: this one takes no client.
+        if (mode !== 'live') { if (v.path === imageBrowser) { log(`live image: ${mode || 'no mode'}; waiting for the new Chromium`); return; } liveDone = true; }
+        else {
+          liveDone = true;
+          if (f && !await liveApply(f)) return;
+        }
+      }
       log(`injector attached (${v.product})`);
       markReady();
     };
   })().catch((e) => { log('injector:', e.message); retry(); });
 
   // With and without the console guard (only for a browser created with console_events).
-  const scripts = [false, true].map((guard) => ({ page: scriptFor(fp, false, guard), worker: scriptFor(fp, true, guard) }));
+  const scriptsFor = (x) => [false, true].map((guard) => ({ page: scriptFor(x, false, guard), worker: scriptFor(x, true, guard) }));
+  let scripts = fp ? scriptsFor(fp) : null;
+
+  /**
+   * A live image's identity, on the Chromium it resumed (the header above): what the launch
+   * switches would have set. The screen and its work area (Emulation.updateScreen: screen.*,
+   * avail*, the device-width media query), then the first tab, made now so its renderer starts
+   * after the supervisor killed the image's and pointed /etc/localtime at the browser's zone;
+   * every page of the image is closed. The window gets the fingerprint's size and place
+   * (Browser.setWindowBounds, a real resize). Last, the tab must read the browser's zone; when
+   * it does not, Chromium is closed and the supervisor starts it again with TZ set. False then,
+   * or when no tab could be made (the same restart).
+   */
+  async function liveApply(x) {
+    const t0 = Date.now(), ws = injector.ws, q = (method, params, sessionId) => send(ws, method, params, sessionId);
+    const restart = async (why) => { log(`live image: ${why}; restarting Chromium`); await q('Browser.close'); ws.close(); return false; };
+    // Each step that fails is a restart: a browser never goes out with the image's screen or window.
+    const si = await q('Emulation.getScreenInfos');
+    const s = si && si.screenInfos && si.screenInfos[0];
+    if (!s) return restart('no screen info');
+    if (s.width !== x.screen.width || s.height !== x.screen.height || s.availTop !== x.workArea.top
+      || s.availHeight !== x.screen.height - x.workArea.top - x.workArea.bottom) {
+      const u = await q('Emulation.updateScreen', { screenId: s.id, width: x.screen.width, height: x.screen.height,
+        workAreaInsets: { top: x.workArea.top, bottom: x.workArea.bottom } });
+      if (!u) return restart('the screen could not be set');
+    }
+    const before = ((await q('Target.getTargets'))?.targetInfos || []).filter((t) => t.type === 'page');
+    const tab = await q('Target.createTarget', { url: 'about:blank' });
+    if (!tab || !tab.targetId) return restart('no first tab');
+    for (const p of before) q('Target.closeTarget', { targetId: p.targetId });
+    const win = await q('Browser.getWindowForTarget', { targetId: tab.targetId });
+    const bounds = win && await q('Browser.setWindowBounds', { windowId: win.windowId,
+      bounds: { left: 0, top: x.workArea.top, width: x.window.width, height: x.window.height } });
+    if (!bounds) return restart('the window could not be sized');
+    const a = await q('Target.attachToTarget', { targetId: tab.targetId, flatten: true });
+    const zone = a && await q('Runtime.evaluate', { returnByValue: true, expression: `(() => { const w = ${JSON.stringify(x.timezone)}; let c = w;
+      try { c = new Intl.DateTimeFormat('en-US', { timeZone: w }).resolvedOptions().timeZone; } catch {}
+      return [Intl.DateTimeFormat().resolvedOptions().timeZone, c]; })()` }, a.sessionId);
+    if (a) q('Target.detachFromTarget', { sessionId: a.sessionId });
+    const got = zone && zone.result && zone.result.value;
+    if (!Array.isArray(got) || got[0] !== got[1]) return restart(`the first tab reads the zone ${JSON.stringify(got && got[0])}, not ${JSON.stringify(x.timezone)}`);
+    log(`live image: identity applied in ${Date.now() - t0} ms (zone ${got[0]}, screen ${x.screen.width}x${x.screen.height}, window ${x.window.width}x${x.window.height})`);
+    return true;
+  }
 
   /** Everything for one target, sent in one go (a session runs its commands in order), the
    *  release last. A command a target type does not have answers an error, which is ignored. */
   function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }) {
     const q = (method, params) => send(ws, method, params, s);
+    // A live image before its release: nothing of a browser's own yet.
+    if (!f) { if (waitingForDebugger) q('Runtime.runIfWaitingForDebugger').catch(() => {}); return; }
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
     const all = [], { page: pageScript, worker: workerScript } = scripts[consoleEvents() ? 1 : 0];
     if (t.type === 'page' || t.type === 'iframe') {
@@ -286,7 +379,9 @@ function startKeeper() {
     const check = () => {
       clearTimeout(keeper.timer);
       keeper.timer = !pages.size && setTimeout(async () => {
-        if (pages.size || keeper.opening || ws !== sock) return;
+        // A live image holds no page until its release; its first tab is the injector's (liveApply),
+        // and the image's Chromium that the supervisor is replacing gets none.
+        if (pages.size || keeper.opening || ws !== sock || !released() || (LIVE && path === imageBrowser && liveMode() !== 'live')) return;
         keeper.opening = true;
         await call('Target.createTarget', { url: 'about:blank' });
         keeper.opening = false;
@@ -607,8 +702,12 @@ srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
   if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  for (const end = Date.now() + INJECTOR_WAIT_MS; !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
+  // A live image before its release lets a client from inside the guest through at once (the
+  // builder's watch: it must never count a miss there), and after it holds every client until its
+  // identity is applied, up to UPGRADE_WAIT_MS (a Chromium the supervisor restarts takes about 2 s).
+  if (!(LIVE && local(c) && !released())) {
+    for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
+  }
   let path = await browserPath();
   for (const end = Date.now() + UPGRADE_WAIT_MS; !path && Date.now() < end && !c.destroyed;) {
     await sleep(CHROMIUM_POLL_MS);
