@@ -32,9 +32,18 @@
 set -euo pipefail
 ROOT="${RUN_JOB_ROOT:-}"
 
+# Start trace (runners/trace.ts): one line per phase, its name and the
+# guest's wall clock, in /run/ci-trace; the controller reads it after this
+# exits. A builtin and an append, so nothing is forked. Never fatal.
+CI_TRACE="$ROOT/run/ci-trace"
+ci_trace() { { printf '%s %s\n' "$1" "${EPOCHREALTIME:-}" >> "$CI_TRACE"; } 2>/dev/null || true; }
+{ : > "$CI_TRACE"; } 2>/dev/null || true
+ci_trace runjob.start
+
 JITCONFIG=
 read -r JITCONFIG || true
 [ -n "$JITCONFIG" ] || { echo "run-job: no JIT config on stdin" >&2; exit 2; }
+ci_trace runjob.jit
 
 # After the JIT config, the controller may send the VM's agent settings, one
 # KEY=VALUE per line until EOF: today the test analytics upload URL and token
@@ -61,6 +70,7 @@ if [ -n "$agent_env" ]; then
   fi
 fi
 unset agent_env line
+ci_trace runjob.stdin
 
 cd "$ROOT/home/runner/actions-runner"
 
@@ -109,6 +119,7 @@ ci_runner_cache() {
   echo "run-job: runner cache at $url" >&2
 }
 ci_runner_cache || echo "run-job: warn: runner cache setup failed; continuing without it" >&2
+ci_trace cache_probe
 
 # Git warm cache (run-job.git.sh): the repository's mirror from the runner
 # cache in the background, and the runner's git template pointing at it.
@@ -136,6 +147,7 @@ if [ -f "$ROOT/opt/ci/run-job.archive.sh" ]; then
   # shellcheck source=/dev/null
   . "$ROOT/opt/ci/run-job.archive.sh"
 fi
+ci_trace hooks
 
 # /tmp on the VM's root disk. The guest mounts /tmp from a small loop-backed
 # file, separate from the root disk; GitHub's runners keep /tmp on the root
@@ -159,6 +171,7 @@ ci_tmp_on_root() {
   echo "run-job: /tmp now on the root disk ($((rsize / 1073741824)) GB filesystem, was $((tsize / 1073741824)) GB)" >&2
 }
 ci_tmp_on_root || echo "run-job: warn: /tmp left on its own filesystem" >&2
+ci_trace tmp
 
 # Socket buffers and congestion control as on GitHub's runner
 # (/etc/sysctl.d/60-ci-net.conf, recipe.ts TCP_SYSCTL). The guest's init
@@ -169,6 +182,7 @@ ci_net_sysctl() {
   sysctl -q -p /etc/sysctl.d/60-ci-net.conf >/dev/null
 }
 ci_net_sysctl || echo "run-job: warn: TCP settings not applied; the kernel's defaults stay" >&2
+ci_trace sysctl
 
 # Congestion control: cubic, the kernel's and GitHub's default, for
 # everything but traffic leaving through the default route, which gets BBR
@@ -190,6 +204,7 @@ ci_route_bbr() {
   done
 }
 ci_route_bbr || echo "run-job: warn: BBR not set on the default route; uploads use cubic" >&2
+ci_trace bbr
 
 # Loopback receive buffers (loopback-rcvbuf.py): the VM's 6.8 kernel
 # autotunes a receive buffer much faster than GitHub's 6.17, so a local
@@ -203,12 +218,14 @@ ci_loopback_rcvbuf() {
   python3 "$ROOT/opt/ci/loopback-rcvbuf.py" 262144
 }
 ci_loopback_rcvbuf || echo "run-job: warn: loopback receive buffers left to autotuning" >&2
+ci_trace rcvbuf
 
 # The root disk is thrown away with the VM: no journal barriers, and a
 # longer commit interval. Never fatal; only in a VM.
 if [ -z "$ROOT" ]; then
   mount -o remount,barrier=0,commit=60 / 2>/dev/null || echo "run-job: warn: root disk remount failed" >&2
 fi
+ci_trace remount
 
 # Docker Hub mirror. A template built with PT_DOCKER_MIRROR bakes it into
 # daemon.json and BuildKit's default config (recipe.ts), but it answers only
@@ -244,6 +261,7 @@ ci_docker_mirror() {
 }
 ci_docker_mirror || echo "run-job: warn: docker mirror setup failed; continuing" >&2
 unset CI_DOCKER_MIRROR
+ci_trace docker_config
 
 # Warm template images: OCI archives a warm template carries under
 # /opt/ci/warm/images (no Docker daemon runs in a template build). Each one
@@ -289,6 +307,7 @@ if [ -f "$ROOT/opt/ci/run-job.sticky.sh" ]; then
     DOCKERD_ARGS=(--data-root "$CI_STICKY_DATA_ROOT")
   fi
 fi
+ci_trace sticky
 
 # Jobs with `services:` and any `docker` step need the daemon. Started here
 # but not waited for: the runner starts alongside it (it takes seconds to
@@ -302,6 +321,7 @@ if ! docker info >/dev/null 2>&1; then
   dockerd ${DOCKERD_ARGS[@]+"${DOCKERD_ARGS[@]}"} >"$ROOT/var/log/dockerd.log" 2>&1 &
   DOCKERD_PID=$!
 fi
+ci_trace dockerd_spawned
 
 # `sudo -u runner` drops this process's environment; the runner reads extra
 # variables from its .env. The image's baseline first, then what is already
@@ -349,20 +369,35 @@ if [ -n "$DOCKERD_PID" ]; then
 fi
 if [ -z "$ROOT" ]; then chown runner:runner .env; fi
 chmod 0600 .env
+ci_trace env
 
 # In the background, where bash would ignore SIGINT and SIGQUIT for it (and
 # every step would inherit that) unless reset. The JIT config goes in the
 # environment the runner reads its arguments from (ACTIONS_RUNNER_INPUT_*),
 # not in argv, which any process (a job's steps among them) can read from
 # /proc/<pid>/cmdline.
+# The runner's output passes through ci_trace_runner, which marks it
+# listening and taking its job as it says so.
+ci_trace_runner() {
+  local l
+  while IFS= read -r l || [ -n "$l" ]; do
+    printf '%s\n' "$l"
+    case "$l" in
+      *"Listening for Jobs"*) ci_trace runner.listening ;;
+      *"Running job:"*) ci_trace runner.job ;;
+    esac
+  done
+}
 ( trap - INT QUIT; export ACTIONS_RUNNER_INPUT_JITCONFIG="$JITCONFIG"
-  exec sudo --preserve-env=ACTIONS_RUNNER_INPUT_JITCONFIG -u runner -H ./run.sh ) &
+  exec sudo --preserve-env=ACTIONS_RUNNER_INPUT_JITCONFIG -u runner -H ./run.sh ) > >(ci_trace_runner) &
 RUNNER_PID=$!
 unset JITCONFIG
+ci_trace runner_exec
 
 # A daemon that never answers means no job here: the runner is stopped
 # before it can finish one, so the job waits for another VM.
 for _ in $(seq 600); do docker info >/dev/null 2>&1 && break; sleep 0.1; done
+ci_trace dockerd_ready
 if ! docker info >/dev/null 2>&1; then
   echo "run-job: dockerd did not come up" >&2
   tail -n 40 "$ROOT/var/log/dockerd.log" >&2 || true
@@ -384,9 +419,11 @@ if [ "$STICKY" = 0 ] && [ -d "$ROOT/opt/ci/warm/images" ]; then
   ( ci_warm_images ) </dev/null >/dev/null 2>&1 &
 fi
 touch "$READY_DIR/ready"
+ci_trace ready
 
 rc=0
 wait "$RUNNER_PID" || rc=$?
+ci_trace runner_exit
 # With a sticky disk this script outlives the runner: Docker is stopped and
 # the disk committed before the controller sees the exit and deletes the VM.
 if [ "$STICKY" = 1 ]; then ci_sticky_finish "$rc" "$DOCKERD_PID" || true; fi

@@ -2,7 +2,7 @@
 // docker, sudo and the runner stubbed: how the runner is started and with
 // what, the host cache's results URL, /tmp, and a warm template's images.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IMAGES_DIR, makeVmRoot, runJob } from './testVm';
 
@@ -82,6 +82,42 @@ describe('run-job.sh: the runner', () => {
     expect(r.stderr).toContain('dockerd did not come up');
     expect(Date.now() - t0).toBeLessThan(90_000);
   }, 100_000);
+});
+
+describe('run-job.sh: the start trace', () => {
+  test('each phase is a line in /run/ci-trace on the guest clock, in order; the runner\'s output passes through and marks it listening and taking its job', async () => {
+    const v = vm();
+    v.exe('bin/sudo', 'echo "Current runner version: \'2.338.2\'"; echo "2026-12-04 10:00:00Z: Listening for Jobs"; echo "2026-12-04 10:00:01Z: Running job: build"; exit 0');
+    const t0 = Date.now() / 1000;
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('Listening for Jobs\n');
+    expect(r.stdout).toContain('Running job: build\n');
+    const lines = read(v.root, 'run/ci-trace').trim().split('\n').map((l) => l.split(' '));
+    const names = lines.map((l) => l[0]);
+    for (const n of ['runjob.start', 'runjob.jit', 'runjob.stdin', 'cache_probe', 'hooks', 'tmp', 'sysctl', 'bbr', 'rcvbuf', 'remount',
+      'docker_config', 'sticky', 'dockerd_spawned', 'env', 'runner_exec', 'dockerd_ready', 'ready', 'runner_exit', 'runner.listening', 'runner.job']) {
+      expect(names).toContain(n);
+    }
+    // The script's own phases in the order it runs them.
+    const own = names.filter((n) => !n!.startsWith('runner.'));
+    expect(own.slice(0, 3)).toEqual(['runjob.start', 'runjob.jit', 'runjob.stdin']);
+    expect(own.at(-1)).toBe('runner_exit');
+    expect(names.indexOf('runner.listening')).toBeLessThan(names.indexOf('runner.job'));
+    // Wall-clock seconds with a fraction, never going back.
+    const ts = lines.map((l) => Number(l[1]));
+    for (const t of ts) { expect(t).toBeGreaterThan(t0 - 5); expect(t).toBeLessThan(t0 + 120); }
+    const ownTs = lines.filter((l) => !l[0]!.startsWith('runner.')).map((l) => Number(l[1]));
+    for (let i = 1; i < ownTs.length; i++) expect(ownTs[i]!).toBeGreaterThanOrEqual(ownTs[i - 1]!);
+  });
+
+  test('a trace that cannot be written is no failure and no noise', async () => {
+    const v = vm();
+    rmSync(join(v.root, 'run'), { recursive: true, force: true });
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain('ci-trace');
+  });
 });
 
 describe('run-job.sh: the host runner cache', () => {

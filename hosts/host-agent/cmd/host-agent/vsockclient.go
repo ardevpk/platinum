@@ -278,6 +278,7 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 	var firstAnswer time.Duration
 	defer func() {
 		log.Printf("[perf] %s guestReadyPoll dials=%d firstAnswer=%dms ready=%dms", sandboxID, dials, firstAnswer.Milliseconds(), time.Since(t0).Milliseconds())
+		traceAttempt(sandboxID, dials)
 	}()
 	for {
 		// Fast-fail when CH is already gone. watchCHExit → releaseDeadVM deletes
@@ -300,6 +301,7 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 		if err == nil {
 			if firstAnswer == 0 {
 				firstAnswer = time.Since(t0)
+				traceMark(sandboxID, "guest.answer")
 			}
 			if werr := writeJSON(conn, guestReq{Op: "ping"}); werr == nil {
 				var r guestResp

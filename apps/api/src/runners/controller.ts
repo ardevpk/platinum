@@ -98,6 +98,7 @@ import { grantSpawns, resetSpawnRate, spawnRoom } from './abuseResponse';
 import { agentEnvFor } from './tests/service';
 import { cacheSwitches } from './caches';
 import { isOrgSuspended } from '../orgSuspension';
+import { collectTrace, span, traceForSpawn } from './trace';
 
 /** How often a pass covers every org. */
 export const PASS_MS = 10_000;
@@ -106,6 +107,8 @@ const CREATE_TIMEOUT_MS = 60_000;
 const CALL_TIMEOUT_MS = 30_000;
 /** Asking the guest for its process list. */
 const PROCS_TIMEOUT_MS = 10_000;
+/** Reading the guest's start trace once run-job.sh has exited. */
+const TRACE_TIMEOUT_MS = 5_000;
 /** Attempts at minting a JIT config when GitHub fails in a way it may not repeat (5xx, 429, the network). */
 const JIT_ATTEMPTS = 3;
 /** Reaps and guest checks in flight at once, per org. */
@@ -340,10 +343,14 @@ async function finishReap(vm: Vm, repos: Map<string, Repo>): Promise<boolean> {
 async function startSpawn(orgId: string, repo: Repo, l: Label, tpl: SpawnTemplate, decidedAt: Date): Promise<void> {
   const runnerName = `${LABEL_PREFIX}-${randomBytes(8).toString('hex')}`;
   const why = woken.has(keyOf(orgId, repo.fullName, l.label)) ? 'webhook' : 'pass';
+  const trace = traceForSpawn(orgId, repo, l.label);
   const [vm] = await db.insert(runnerVms).values({
     sandboxId: pendingId(runnerName), orgId, repo: repo.fullName, repoId: repo.repoId, label: l.label, runnerName, state: 'creating',
-    decidedAt, createRequestedAt: new Date(), spawnWhy: why,
+    decidedAt, createRequestedAt: new Date(), spawnWhy: why, ...(trace ? { traceId: trace } : {}),
   }).returning();
+  // The pass that decided it (its start), and the row: the first of this VM's start trace (runners/trace.ts).
+  span(vm!.traceId, 'controller.pass', decidedAt, { orgId, attrs: { why } });
+  span(vm!.traceId, 'spawn.row', vm!.createRequestedAt, { orgId, attrs: { runner: runnerName } });
   const p = spawn(vm!, l, tpl, repo).finally(() => spawning.delete(runnerName));
   spawning.set(runnerName, p);
 }
@@ -374,6 +381,7 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     if (PACED.has(res.status)) throw new Paced(answerOf(res));
     sandboxId = typeof res.body?.id === 'string' ? res.body.id : null;
     if (res.status >= 400 || !sandboxId) throw new Error(`the sandbox create answered ${answerOf(res)}`);
+    span(vm.traceId, 'sandbox.create.answered', Date.now(), { orgId: vm.orgId, attrs: { sandbox: sandboxId } });
     if (!await move(vm.sandboxId, 'booting', { sandboxId })) throw new Error('the runner was reaped while its sandbox was being made');
     vm = { ...vm, sandboxId, state: 'booting' };
     const id = sandboxId;
@@ -384,10 +392,15 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     step = 'register';
     if (repo.installationId === null) throw new Error(`${vm.repo} is no longer granted to a linked installation`);
     const stop: { why?: string } = {};
-    const booted = waitRunning(id, stop).then(() => db.update(runnerVms).set({ runningAt: new Date() }).where(eq(runnerVms.sandboxId, id)));
+    const booted = waitRunning(id, stop).then(() => {
+      const at = new Date();
+      span(vm.traceId, 'sandbox.running.seen', at, { orgId: vm.orgId });
+      return db.update(runnerVms).set({ runningAt: at }).where(eq(runnerVms.sandboxId, id));
+    });
     const minted = (async () => {
       stillLeader();
       const jit = await mintJit(repo.installationId!, repo.scope, vm, (n) => { attempts = n; });
+      span(vm.traceId, 'jit.minted', Date.now(), { orgId: vm.orgId, attrs: { attempts } });
       vm = { ...vm, ghRunnerId: jit.runner.id };
       // Known at once, so any failure after this deregisters it by id.
       await db.update(runnerVms).set({ ghRunnerId: jit.runner.id }).where(eq(runnerVms.sandboxId, id));
@@ -421,10 +434,13 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     const proc = await sbx(vm.orgId, 'POST', `/${id}/processes`, runJobProcess);
     const handle = proc.body?.handle;
     if (proc.status >= 400 || typeof handle !== 'string') throw new Error(`starting ${RUN_JOB} answered ${answerOf(proc)}`);
+    span(vm.traceId, 'runjob.started', Date.now(), { orgId: vm.orgId });
     const fed = await sbx(vm.orgId, 'POST', `/${id}/processes/${encodeURIComponent(handle)}/stdin`, jitStdin(jit.encoded_jit_config, { ...agentEnv, ...caches }));
     if (fed.status >= 400) throw new Error(`writing the JIT config to ${RUN_JOB} answered ${answerOf(fed)}`);
     // Bound to a job already (one fast enough to beat this write): it stays busy.
-    await db.update(runnerVms).set({ readyAt: new Date() }).where(eq(runnerVms.sandboxId, id));
+    const readyAt = new Date();
+    span(vm.traceId, 'runjob.fed', readyAt, { orgId: vm.orgId });
+    await db.update(runnerVms).set({ readyAt }).where(eq(runnerVms.sandboxId, id));
     await move(id, 'idle');
     cooldown.delete(`${vm.orgId}|${poolOf(repo.scope, vm.label)}`);
   } catch (e) {
@@ -666,6 +682,8 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   await eachLimit(watched, IO_CONCURRENCY, async (vm) => {
     const why = await runnerStopped(vm);
     if (!why) return;
+    // Its start trace, from the database, its host and its guest, before the VM goes (runners/trace.ts).
+    await collectTrace(vm, (cmd) => sbx(vm.orgId, 'POST', `/${vm.sandboxId}/exec`, { cmd, timeout_ms: 3_000 }, TRACE_TIMEOUT_MS));
     const reason = jobOf.get(vm.sandboxId) === 'completed' ? 'job finished' : why;
     doomed.set(vm.sandboxId, { vm: tookUnknown.has(vm.sandboxId) ? { ...vm, state: 'busy' } : vm, reason });
   });

@@ -44,10 +44,10 @@ export async function runJob(root: string, envFile: string | null, o: { jit?: st
     stdin: new TextEncoder().encode((o.jit ?? 'jit-config-blob') + '\n'), stdout: 'pipe', stderr: 'pipe',
   });
   // stdout drained too: a pipe nobody reads blocks the script once it fills.
-  const [raw] = await Promise.all([new Response(p.stderr).text(), new Response(p.stdout).text()]);
+  const [raw, stdout] = await Promise.all([new Response(p.stderr).text(), new Response(p.stdout).text()]);
   const m = new RegExp(`\\n${RC_MARK}(\\d+)\\n$`).exec(raw);
   const stderr = m ? raw.slice(0, m.index) : raw;
   const code = m ? Number(m[1]) : await p.exited;
   const read = (f: string) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '');
-  return { code, stderr, args: read('sudo.args'), runnerEnv: read('runner.env'), environ: read('sudo.environ'), jit: read('runner.jit') };
+  return { code, stderr, stdout, args: read('sudo.args'), runnerEnv: read('runner.env'), environ: read('sudo.environ'), jit: read('runner.jit') };
 }
