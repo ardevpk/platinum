@@ -3,7 +3,8 @@
 // active, the page's own Platinum.* calls, and the guest's events on their way to a link.
 
 import { beforeEach, expect, test } from 'bun:test';
-import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
+import { readFileSync } from 'node:fs';
+import { _test, cdpMessage, retireLiveRelay, tagCdpSocket } from './liveRelay';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { HANDOFF_SETTLE_MS, type HandoffRecord, type LiveClaims } from './live';
@@ -838,4 +839,98 @@ test('the fence: a read counts from when it was sent, not when it landed; a hand
   expect(_test.lastReadAt()).toBeLessThan(sent + 100);
   expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
   expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('a person has control of this browser (handoff hnd_READ)');
+});
+
+// ── shutdown: gracefulShutdown retires the relay (server.ts) ─────────────────────────────────
+
+test('shutdown: retireLiveRelay holds every agent from that moment, for good; the row says idle, after a poll in flight', async () => {
+  let release: () => void = () => {};
+  const fake = fakeDb({ hold: new Promise<void>((r) => { release = r; }) });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  _test.markFresh();
+  _test.setAckSentAt(Date.now());
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  client.send(frameMsg(1));
+  expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(1);
+  // A poll in flight (its statements held), then the shutdown.
+  const inflight = _test.pollOnce();
+  const retired = retireLiveRelay(5_000);
+  const n = s.toClient.length;
+  expect(client.send(frameMsg(2))).toBe(1);
+  expect(client.send(consoleMsg)).toBe(1);
+  expect(s.toClient.length).toBe(n);
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toBe('Runtime.evaluate is refused: this control plane cannot rule out that a person has '
+    + 'control of this browser: it is shutting down and no longer reads the handoffs, so it holds every agent; retry in a few seconds');
+  // The poll lands, its read sent in time: it does not count. The idle note goes after its ack.
+  release();
+  await inflight;
+  expect(await retired).toBe(true);
+  expect(fake.log.at(-1)).toBe('ack:idle');
+  expect(fake.log.indexOf('ack:idle')).toBeGreaterThan(fake.log.indexOf('ack:read'));
+  expect(_test.fenced()).toBe(true);
+  // No more reads: not from a poll, nor a new connection (which opens held).
+  const before = fake.log.length;
+  await _test.pollOnce();
+  const other = socket();
+  await tagCdpSocket(other.ws.data);
+  other.ws.data.wrapClient(other.ws);
+  expect(fake.log.length).toBe(before);
+  expect(client.send(frameMsg(3))).toBe(1);
+  expect(_test.fenced()).toBe(true);
+});
+
+test('shutdown on a database that does not answer: retireLiveRelay gives up at its bound and never throws; with no row it writes nothing', async () => {
+  _test.setPolling(true);
+  _test.setPollDb(fakeDb({ hold: new Promise<void>(() => {}) }));
+  const t0 = Date.now();
+  expect(await retireLiveRelay(200)).toBe(false);
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(190);
+  expect(Date.now() - t0).toBeLessThan(700);
+  expect(_test.fenced()).toBe(true);
+  // A write that fails: false, at once.
+  _test.reset();
+  _test.setPolling(true);
+  _test.setPollDb(fakeDb({ fail: true }));
+  const t1 = Date.now();
+  expect(await retireLiveRelay(5_000)).toBe(false);
+  expect(Date.now() - t1).toBeLessThan(500);
+  // A process that never polled has no row: nothing to write, nothing waits for it.
+  _test.reset();
+  _test.setPolling(true);
+  expect(await retireLiveRelay(200)).toBe(true);
+  expect(_test.fenced()).toBe(true);
+});
+
+test('fenced, a handoff known here holds as block "all": it may have ended, and a stricter one started, since the last read', async () => {
+  const { s, client } = await agentOn(fakeDb());
+  _test.gates.set('sbx_A', handoff({ id: 'hnd_OLD', block: 'input' }));
+  // Not fenced: block "input" lets frames and console messages through.
+  client.send(frameMsg(1));
+  expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(1);
+  _test.setLastReadAt(Date.now() - _test.FENCE_AFTER_MS - 100);
+  const n = s.toClient.length;
+  expect(client.send(frameMsg(2))).toBe(1);
+  expect(client.send(consoleMsg)).toBe(1);
+  expect(s.toClient.length).toBe(n);
+});
+
+test('gracefulShutdown retires the relay before it closes the live WebSockets, and waits for it (bounded) before the pools close', () => {
+  const src = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+  const fn = src.slice(src.indexOf('async function gracefulShutdown('), src.indexOf("process.on('SIGTERM'"));
+  const retire = fn.indexOf('const liveRetired = retireLiveRelay(1_000);');
+  const close = fn.indexOf("for (const ws of liveWS) { try { ws.close(1012, 'server restarting'); } catch {} }");
+  const wait = fn.indexOf('await liveRetired;');
+  const pools = fn.indexOf('sql.end(');
+  expect(retire, 'gracefulShutdown does not retire the live relay').toBeGreaterThan(-1);
+  expect(close).toBeGreaterThan(retire);
+  expect(wait).toBeGreaterThan(close);
+  expect(pools).toBeGreaterThan(wait);
+  // One shutdown path: SIGTERM and SIGINT both reach it through gracefulShutdown, nothing else retires.
+  expect(src).toMatch(/import \{[^}]*retireLiveRelay[^}]*\} from '\.\/browsers\/liveRelay';/);
+  expect(src.match(/retireLiveRelay\(/g)?.length).toBe(1);
+  expect(src).toContain("process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));");
 });

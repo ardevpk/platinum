@@ -8,7 +8,8 @@
 // went through, and no console message of the typing, reaches the agent: with a healthy database,
 // with region_state locked for 3.5 s after the write (no fence: the other process acks late), with
 // every poll statement's answer 2.5 s late, and on a process that starts cold during a stall. The
-// ack verdict itself is checked on real rows, and a process that went idle holds no input.
+// ack verdict itself is checked on real rows, and a process that went idle, or was shut down with
+// SIGTERM (its relay retired), holds no input.
 // PT_LIVE_XP_RUNS repeats the healthy run; the healthy runs' input latency is summed up at the end.
 // Needs DATABASE_URL (region_state) and a Chromium (PT_TEST_CHROME, or Playwright's cache).
 
@@ -160,7 +161,7 @@ async function otherProcess(env: Record<string, string> = {}) {
   const ackKey = lines.find((l) => l.startsWith('ACKKEY '))!.slice('ACKKEY '.length);
   /** Gone, and its ack row with it. A killed process's fresh row would hold the next run's input
    *  until the row goes stale (STALE_ACK_MS), as a crashed control plane's would. */
-  const stop = async () => { proc.kill(); await proc.exited; await db.execute(sql`DELETE FROM region_state WHERE key = ${ackKey}`); };
+  const stop = async () => { try { proc.kill(); } catch { /* gone */ } await proc.exited; await db.execute(sql`DELETE FROM region_state WHERE key = ${ackKey}`); };
   return { port: p, lines, proc, at, ackKey, stop };
 }
 
@@ -369,6 +370,34 @@ test.skipIf(!run)('a process that went idle (its last CDP connection closed) hol
     expect((await again.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a2)).error?.message).toContain(`a person has control of this browser (handoff ${hid})`);
     again.close(); person.close();
   } finally {
+    await cleanUp(sbx, rec);
+    await b.stop();
+  }
+}, 30_000);
+
+test.skipIf(!run)('a process shut down by SIGTERM (its relay retired, as gracefulShutdown does) says idle: a handoff started after holds no input for it', async () => {
+  const b = await otherProcess();
+  const sbx = newSandbox(), hid = `hnd_XPTERM${Date.now()}`;
+  let rec: HandoffRecord | undefined;
+  const { agent, targetId } = await agentAt(b.port, sbx);
+  try {
+    // SIGTERM with its agent still connected.
+    b.proc.kill('SIGTERM');
+    await b.proc.exited;
+    const [row] = rowsOf(await db.execute(sql`SELECT value->>'idle' AS idle FROM region_state WHERE key = ${b.ackKey}`));
+    expect(b.lines.some((l) => l.startsWith('RETIRED true '))).toBe(true);
+    expect(row?.idle).toBe('true');
+    rec = await startHere(sbx, hid);
+    firstInputAt = 0;
+    const person = await cdp(`ws://127.0.0.1:${cp.port}/?sbx=${sbx}&h=${hid}`);
+    const s = (await person.call('Target.attachToTarget', { targetId, flatten: true })).result.sessionId as string;
+    const sentAt = Date.now();
+    expect((await person.call('Input.insertText', { text: 'term' }, s)).error).toBeUndefined();
+    console.log(`[live xp] SIGTERM: the process wrote idle (${b.lines.find((l) => l.startsWith('RETIRED '))}); the person's input went through ${firstInputAt - sentAt} ms after it was sent`);
+    expect(firstInputAt - sentAt).toBeLessThan(1000);
+    person.close();
+  } finally {
+    agent.close();
     await cleanUp(sbx, rec);
     await b.stop();
   }

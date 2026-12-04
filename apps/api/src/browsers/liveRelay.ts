@@ -47,11 +47,14 @@
 //               read_at to this process's ack row, `browser.live.ack.<host>.<pid>.<boot>`. Only when
 //               that write commits does lastReadAt (this process's clock, when the read was sent)
 //               move. A failed ack write is a failed poll. A process that stops polling (no CDP
-//               connection left) clears lastReadAt and writes `idle` to its row.
+//               connection left) clears lastReadAt and writes `idle` to its row. One that shuts down
+//               (server.ts gracefulShutdown, retireLiveRelay) is fenced for good, then writes `idle`
+//               (1 s at most, never holding up the shutdown).
 //   fenced      a process whose last landed read was sent FENCE_AFTER_MS (8 s) ago or more holds
 //               every agent connection as under block "all" (events dropped, frames acked,
-//               commands refused with why and when to retry). One with no read since it started or
-//               went idle is fenced until a read lands. 8 s is an outage, not a hiccup.
+//               commands refused with why and when to retry), whatever handoff it knows of: that
+//               one may have ended and another, stricter, started since. One with no read since it
+//               started or went idle is fenced until a read lands. 8 s is an outage, not a hiccup.
 //   holdInput   a control link's input sent before its handoff's input opens waits, and this
 //               process reads the other processes' acks every ACK_CHECK_MS while it does. Input
 //               opens at the earliest of
@@ -77,7 +80,12 @@
 //     FENCE_AFTER_MS before the check, and the process is fenced whenever it lands. If the check
 //     did not see that write, it committed after the check's snapshot, so the read was sent after
 //     the handoff committed and saw it. An idle row is the same: written after lastReadAt was
-//     cleared, and followed by an ack write before the next read.
+//     cleared, and followed by an ack write before the next read. A retiring process (shutting
+//     down) is fenced for good before it writes `idle`, and no read of its counts again.
+//   - a process that dies without writing `idle` (SIGKILL, a crash, a database that did not take
+//     the write within 1 s of SIGTERM) leaves its row as it was. That row holds a handoff's input
+//     until it goes stale, STALE_ACK_MS (10 s) after its last write, and never past input_at: for
+//     about 10 s after such a death, a new handoff's input can wait up to 8.5 s.
 //   - no row: a process that never polled is a stale one; the GC deletes rows not written for 10
 //     minutes. Acks the check cannot read (a stall, a standby) hold the input until input_at.
 // Input sent through a link whose process has not read the handoff yet is not the handoff's: a page
@@ -179,6 +187,8 @@ function step<T>(f: () => Promise<T>): Promise<T> {
   steps = p.catch(() => {});
   return p;
 }
+/** Shutting down (retireLiveRelay): no more reads, fenced for good. */
+let retired = false;
 /** Handoffs whose input opened on this process before input_at: every other process acked them. */
 const opened = new Set<string>();
 /** Handoffs whose acks this process is reading, while input waits for them. */
@@ -277,7 +287,7 @@ async function poll(): Promise<void> {
   }
   // Every handoff written before readAt is in `gates` now: say so, and only then count the read.
   await writeAck(client, { readAt, idle: false });
-  if (counts && sentAt > lastReadAt) lastReadAt = sentAt;
+  if (counts && !retired && sentAt > lastReadAt) lastReadAt = sentAt;
   for (const r of expired) await expireHandoff(r.sandbox_id).catch(() => null);
   // Ended on another process: its row is read once, for the event the pages get. One that
   // reads active was started after the list above was read: it stays.
@@ -313,10 +323,34 @@ async function poll(): Promise<void> {
  *  read lands again, which an ack write precedes) and says so in its row, which then holds no
  *  handoff's input. A connection that came back meanwhile keeps it polling. */
 async function goIdle(): Promise<void> {
-  if (sockets.size || timer || !pollingOn) return;
+  if (sockets.size || timer || !pollingOn || retired) return;
   lastReadAt = 0;
   ackSentAt = -Infinity;
   await writeAck(pollDb(), { idle: true });
+}
+
+/**
+ * Shutdown (server.ts gracefulShutdown, before it closes the live WebSockets): this process stops
+ * reading the handoffs for good. From now on it holds every agent connection it still has (fenced,
+ * and no read lifts it), then its ack row says idle, so a handoff started while it goes down does
+ * not wait for the row to go stale. Bounded by `ms`: a database that does not take the write by
+ * then leaves the row as it was (STALE_ACK_MS, as after a crash). Never throws. True when the row
+ * says idle, or there is none.
+ */
+export function retireLiveRelay(ms = 1000): Promise<boolean> {
+  retired = true;
+  if (timer) { clearInterval(timer); timer = null; }
+  lastReadAt = 0;
+  ackSentAt = -Infinity;
+  if (!pollingOn) return Promise.resolve(false);
+  // Never polled: it has no row (its key is this boot's), so nothing waits for it.
+  if (!pollClient) return Promise.resolve(true);
+  // After a poll in flight, whose ack must not land after this one.
+  const wrote = step(() => writeAck(pollDb(), { idle: true })).then(() => true, (e) => {
+    console.warn('[browsers] live: idle note at shutdown failed:', (e as Error).message);
+    return false;
+  });
+  return Promise.race([wrote, new Promise<boolean>((r) => { const t = setTimeout(() => r(false), ms); t.unref?.(); })]);
 }
 
 /** Whether every other process's ack lets a handoff written at `writtenAt` (the database's clock)
@@ -335,7 +369,7 @@ let pollingOn = true;
 /** One poll at a time; a failed one leaves what was known (and is logged), and lastReadAt where it
  *  was, so the fence comes down on time. */
 function pollOnce(): Promise<void> {
-  if (!pollingOn) return Promise.resolve();
+  if (!pollingOn || retired) return Promise.resolve();
   polling ??= step(poll).catch((e) => { console.warn('[browsers] live: handoff poll failed:', (e as Error).message); })
     .finally(() => { polling = null; });
   return polling;
@@ -343,7 +377,7 @@ function pollOnce(): Promise<void> {
 
 function track(ws: Ws) {
   sockets.add(ws);
-  if (timer) return;
+  if (timer || retired) return;
   // The next poll is POLL_MS away: one now, unless the last read is younger than a poll.
   if (Date.now() - lastReadAt >= POLL_MS) void pollOnce();
   timer = setInterval(() => {
@@ -388,7 +422,7 @@ async function readSince(t: number): Promise<boolean> {
  *  FENCE_AFTER_MS ago or more (or it never read). Never while the poll is off (a test that sets
  *  the handoffs itself). */
 function fenced(now = Date.now()): boolean {
-  return pollingOn && now - lastReadAt >= FENCE_AFTER_MS;
+  return pollingOn && (retired || now - lastReadAt >= FENCE_AFTER_MS);
 }
 
 // ── the upgrade ─────────────────────────────────────────────────────────────
@@ -528,15 +562,18 @@ function activeGate(sbxId: string): HandoffRecord | undefined {
 type Hold = Gate & { who: string; again: string };
 function agentHold(sbxId: string): Hold | undefined {
   const g = activeGate(sbxId);
+  const now = Date.now();
+  const fence = fenced(now);
   if (g) {
     const who = `a person has control of this browser (handoff ${g.id})`;
-    return { id: g.id, block: g.block, who, again: 'once it ends', held: `${who}; retry once it ends` };
+    // Fenced, the handoff known here may have ended and a stricter one started since: block "all".
+    return { id: g.id, block: fence ? 'all' : g.block, who, again: 'once it ends', held: `${who}; retry once it ends` };
   }
-  const now = Date.now();
-  if (!fenced(now)) return undefined;
-  const who = 'this control plane cannot rule out that a person has control of this browser: '
-    + (lastReadAt ? `its last read of the handoffs that landed was sent ${((now - lastReadAt) / 1000).toFixed(1)} s ago` : 'it has no read of the handoffs yet')
-    + ' (its database is not answering), so it holds every agent until a read lands';
+  if (!fence) return undefined;
+  const who = 'this control plane cannot rule out that a person has control of this browser: ' + (retired
+    ? 'it is shutting down and no longer reads the handoffs, so it holds every agent'
+    : (lastReadAt ? `its last read of the handoffs that landed was sent ${((now - lastReadAt) / 1000).toFixed(1)} s ago` : 'it has no read of the handoffs yet')
+      + ' (its database is not answering), so it holds every agent until a read lands');
   return { id: 'unconfirmed', block: 'all', who, again: 'in a few seconds', held: `${who}; retry in a few seconds` };
 }
 
@@ -844,7 +881,7 @@ export const _test = {
   setPolling(on: boolean) { pollingOn = on; },
   reset() {
     gates.clear(); sockets.clear(); opened.clear(); watching.clear();
-    lastReadAt = 0; ackSentAt = -Infinity; gcAt = 0; steps = Promise.resolve();
+    lastReadAt = 0; ackSentAt = -Infinity; gcAt = 0; steps = Promise.resolve(); retired = false;
     pollingOn = true; discoveryStartMs = 10_000; polling = null; pollClient = null;
     if (timer) { clearInterval(timer); timer = null; }
   },

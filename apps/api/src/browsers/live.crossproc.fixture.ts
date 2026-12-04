@@ -10,11 +10,13 @@
 // Prints `ACKKEY <key>` (its ack row in region_state) and `READY <port>` once it serves, then
 // `GATE <sandbox> <handoff> <epoch ms>` the moment its relay first holds a handoff, `UNGATE
 // <sandbox> <epoch ms>` when it lets go, and `FENCED <epoch ms>` / `UNFENCED <epoch ms>` as it
-// starts and stops holding every agent (no read has landed for 8 s, or none yet).
+// starts and stops holding every agent (no read has landed for 8 s, or none yet). On SIGTERM it
+// retires its relay as server.ts gracefulShutdown does, prints `RETIRED <true|false> <epoch ms>`
+// and exits.
 
 import { forwardSandboxProxyMessage } from '../sandboxProxy';
 import { prepareGuestWebSocket } from '../../../edge/src/guestWebSocket';
-import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
+import { _test, cdpMessage, retireLiveRelay, tagCdpSocket } from './liveRelay';
 
 const guestPort = Number(process.env.GUEST_PORT);
 const out = (line: string) => process.stdout.write(`${line}\n`);
@@ -65,6 +67,9 @@ setInterval(() => {
   for (const [sbx, r] of _test.gates) if (known.get(sbx) !== r.id) { known.set(sbx, r.id); out(`GATE ${sbx} ${r.id} ${Date.now()}`); }
   for (const sbx of [...known.keys()]) if (!_test.gates.has(sbx)) { known.delete(sbx); out(`UNGATE ${sbx} ${Date.now()}`); }
 }, 1);
+
+// As server.ts gracefulShutdown: the relay retires (its ack row says idle, 1 s at most), then the process goes.
+process.on('SIGTERM', () => { void retireLiveRelay(1000).then((ok) => { out(`RETIRED ${ok} ${Date.now()}`); process.exit(0); }); });
 
 out(`ACKKEY ${_test.ackKey}`);
 out(`READY ${cp.port}`);
