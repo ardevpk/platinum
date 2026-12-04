@@ -41,10 +41,8 @@
 //    page". The proxy watches the targets (one discovery session of its own, which attaches to
 //    nothing) and, once there has been no page for KEEP_PAGE_MS, opens about:blank, which commits
 //    at once. A client that closes its last page and opens another within that second is never
-//    fought. And a page left on its initial empty document (URL '', no opener, for STUCK_MS: a tab
-//    whose first load was cancelled, which Playwright's connectOverCDP waits on forever) is
-//    replaced before a client's upgrade goes on: about:blank first when it is the only page, then
-//    the stuck page closed, within MEND_MS at most.
+//    fought. A page counts until Chromium destroys it: a crashed tab is still a tab. Clients and
+//    connections play no part, and the keeper never closes a page.
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -60,8 +58,6 @@ const INJECTOR_WAIT_MS = 5000;
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
 const KEEP_PAGE_MS = 1000;
-const STUCK_MS = 1500;
-const MEND_MS = 2000;
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
 
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
@@ -217,59 +213,52 @@ function startInjector() {
 
 // ── a page, always ──────────────────────────────────────────────────────────
 
-// Every page target as discovery reports it, with when it was first seen. `call` is null while the
-// session is down.
-const keeper = { pages: new Map(), call: null, timer: 0 };
-const blank = (call) => call('Target.createTarget', { url: 'about:blank' });
+// The page targets discovery has reported and Chromium has not destroyed.
+const keeper = { pages: new Set(), timer: 0, opening: false };
 
 function startKeeper() {
   const pages = keeper.pages;
-  const retry = (ms) => { keeper.call = null; pages.clear(); clearTimeout(keeper.timer); setTimeout(startKeeper, ms || 1000); };
+  let ws = null;
+  const retry = (ms) => { ws = null; pages.clear(); clearTimeout(keeper.timer); setTimeout(startKeeper, ms || 1000); };
   (async () => {
     const path = await browserPath();
     if (!path) return retry(CHROMIUM_POLL_MS);
-    const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${path}`);
+    const sock = ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${path}`);
     let id = 0;
     const pending = new Map();
     const call = (method, params) => new Promise((resolve) => {
+      if (sock.readyState !== 1) return resolve();
       pending.set(++id, resolve);
-      ws.send(JSON.stringify({ id, method, params }));
+      sock.send(JSON.stringify({ id, method, params }));
     });
-    // No page: wait KEEP_PAGE_MS (a client may be opening one), then open about:blank. Discovery
-    // replays the targets that exist in one burst, so a page among them clears the wait at once.
+    // No page: wait KEEP_PAGE_MS (a client may be opening one), then open about:blank, one at a time.
+    // Discovery replays the targets that exist in one burst, so a page among them clears the wait.
     const check = () => {
       clearTimeout(keeper.timer);
-      keeper.timer = !pages.size && setTimeout(() => { if (!pages.size) { blank(call); log('no page: opened one'); } }, KEEP_PAGE_MS);
+      keeper.timer = !pages.size && setTimeout(async () => {
+        if (pages.size || keeper.opening || ws !== sock) return;
+        keeper.opening = true;
+        await call('Target.createTarget', { url: 'about:blank' });
+        keeper.opening = false;
+        log('no page: opened one');
+      }, KEEP_PAGE_MS);
     };
-    ws.onerror = () => {};
-    ws.onclose = () => { for (const r of pending.values()) r(); pending.clear(); retry(); };
-    ws.onmessage = (m) => {
+    sock.onerror = () => {};
+    sock.onclose = () => { for (const r of pending.values()) r(); pending.clear(); if (ws === sock) retry(); };
+    sock.onmessage = (m) => {
       const msg = JSON.parse(m.data), p = msg.params || {}, t = p.targetInfo || {};
-      if (msg.id) return pending.get(msg.id)?.(msg.result);
-      if (t.type === 'page') pages.has(t.targetId) || pages.set(t.targetId, Date.now());
-      else if (/^Target\.target/.test(msg.method)) pages.delete(t.targetId || p.targetId);
+      if (msg.id) { const r = pending.get(msg.id); pending.delete(msg.id); return r?.(msg.result); }
+      if (msg.method === 'Target.targetDestroyed') pages.delete(p.targetId);
+      else if (t.type === 'page' && /^Target\.target(Created|InfoChanged)$/.test(msg.method)) pages.add(t.targetId);
       else return;
       check();
     };
-    ws.onopen = async () => {
-      await call('Target.setDiscoverTargets', { discover: true });
-      keeper.call = call;
-      check();
+    sock.onopen = async () => {
+      // A session closed before discovery answered is retried by its close, not used.
+      if (await call('Target.setDiscoverTargets', { discover: true }) && ws === sock) check();
+      else sock.close();
     };
   })().catch(() => retry());
-}
-
-/** Before a client goes on: a page stuck on its initial empty document is replaced (part 4). Its
- *  URL is read from Chromium now: a cancelled first load sends no target event. */
-async function mendStuckPages() {
-  const call = keeper.call, now = Date.now();
-  const all = call && (await call('Target.getTargets'))?.targetInfos.filter((t) => t.type === 'page');
-  const stuck = all ? all.filter((t) => t.url === '' && !t.openerId && now - (keeper.pages.get(t.targetId) || now) >= STUCK_MS) : [];
-  if (!stuck.length) return;
-  // A page of its own first when the stuck ones are all there is, so the browser is never left without one.
-  if (stuck.length === all.length) await blank(call);
-  for (const { targetId } of stuck) await call('Target.closeTarget', { targetId });
-  log('replaced a stuck page');
 }
 
 // ── clients ─────────────────────────────────────────────────────────────────
@@ -302,7 +291,6 @@ srv.on('upgrade', async (q, c, head) => {
     path = await browserPath();
   }
   if (!path) return refuse(c, '503 Service Unavailable');
-  await Promise.race([mendStuckPages().catch(() => {}), sleep(MEND_MS)]);
   // Asked last, so a filter the create wrote while this upgrade waited is the one it gets.
   const f = cdpFilter();
   if (f === false) return refuse(c, '503 Service Unavailable');

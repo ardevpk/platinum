@@ -59,6 +59,15 @@ test('every Chromium starts on about:blank, never its New Tab page, whatever the
   }
 });
 
+test('each of the proxy\'s own CDP sessions forgets an answer once it arrives', () => {
+  // A session that kept every answer grew for the life of the proxy (the keeper: +25.6 MB per 3,000
+  // connections with 11 tabs, review of #3993). Each session's map is cleared answer by answer.
+  const src = readFileSync(join(import.meta.dir, 'guest/cdp-proxy.cjs'), 'utf8');
+  const sessions = src.match(/const pending = new Map\(\);/g) ?? [];
+  expect(sessions.length).toBe(2);   // the fingerprint injector and the page keeper
+  expect((src.match(/pending\.delete\(msg\.id\)/g) ?? []).length).toBe(sessions.length);
+});
+
 test('the guest starts Chromium as the unprivileged user and nothing of the image entrypoint', () => {
   expect(BROWSER_TEMPLATE_BUILD.image).toContain('@sha256:');
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/chromium.flags) ');
@@ -353,7 +362,7 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(loop).toBeGreaterThan(proxy);
   // The warm-up never touches the customer's profile.
   const warm = BROWSER_SUPERVISOR.slice(hold, ready);
-  expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
+  expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile about:blank &');
   // The headful template is captured the same way, with its display up before the hold: the
   // image keeps the display server and window manager, and a restore starts only Chromium.
   expect(HEADFUL_TEMPLATE_BUILD).toMatchObject({ capture: 'stateful', captureCondition: BROWSER_TEMPLATE_BUILD.captureCondition,
@@ -374,7 +383,7 @@ test('the template is captured held before Chromium, with the builder env, never
   const hWarm = HEADFUL_EXPANDED.slice(hHold, hReady);
   expect(hWarm).toContain('xprop -root _NET_SUPPORTING_WM_CHECK');
   expect(hWarm).toContain('DISPLAY=:1 ');
-  expect(hWarm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
+  expect(hWarm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile about:blank &');
   // A warm-up that died (no display) ends the wait at once.
   expect(hWarm).toContain('|| ! kill -0 $c 2>/dev/null ||');
   // It is marked ready either way, loudly when the warm-up never answered: refusing would abort

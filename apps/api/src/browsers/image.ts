@@ -399,7 +399,7 @@ const READY_IF_WARM = `  [ -n "$w" ] || echo "[pt-browser] WARNING: warm-up neve
 function captureHold(display: boolean): string {
   return `if [ -n "$${CAPTURE_ENV}" ]; then
   mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
-${display ? `${HOLD_WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} &
+${display ? `${HOLD_WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} ${CHROMIUM_START_URL} &
   c=$! i=0
   until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 ${display ? '|| ! kill -0 $c 2>/dev/null ' : ''}|| [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
 ${display ? WARM_ANSWERED : ''}  kill -9 $c

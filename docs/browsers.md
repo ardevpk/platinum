@@ -141,6 +141,18 @@ context = pw.contexts[0] if pw.contexts else pw.new_context()
 
 Reuse the first context to see the cookies and storage already in the profile. A new context starts empty.
 
+### A browser always has a page
+
+A browser starts with one blank page (`about:blank`). It never starts on a New Tab page or loads a site by itself.
+
+A browser always keeps at least one page open. When the last page closes, a new blank page opens about one second later. If your client opens its own page within that second, no blank page opens.
+
+Plan for that page in your client:
+
+- `context.pages()` can list the blank page beside your own pages.
+- After you close the last page, `context.waitForEvent('page')` can return the blank page.
+- To work in a fresh page, call `context.newPage()` instead of closing every page first.
+
 ## Drive a browser from an AI agent
 
 The [MCP server](agents.md#drive-a-browser) has browser tools. An agent can create a browser, open pages, read them, click, type, and take screenshots without writing CDP or Playwright code. The server keeps the CDP URL to itself and never puts it in a tool result.
