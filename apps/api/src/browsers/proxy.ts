@@ -45,7 +45,7 @@ import { z } from 'zod';
 import { decryptWithAad, encryptWithAad } from '../secrets';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
-import { DOH_TEMPLATES, LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT, writeDohPolicyCmd } from './image';
+import { DOH_TEMPLATES, KILL_CHROMIUM, LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT, writeDohPolicyCmd } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
@@ -285,7 +285,7 @@ c=$(tr '\\0' ' ' <"$d/cmdline" 2>/dev/null); case "$c" in ''|*--[t]ype=*) contin
 case "$c" in *--disable-quic*) exit 0;; *) exit 1;; esac; done; i=$((i+1)); sleep 0.1; done; exit 2`;
 
 /** Kill Chromium; the supervisor starts it again within a second, reading the launch settings. */
-const RESTART_CHROMIUM = 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; true';
+export const RESTART_CHROMIUM = `${KILL_CHROMIUM}; true`;
 
 /** The environment Chromium starts with for this geo: its timezone, and a LANG whose language
  *  Chromium takes as its UI locale (what Intl formats with; --lang alone leaves Intl at en-US). */

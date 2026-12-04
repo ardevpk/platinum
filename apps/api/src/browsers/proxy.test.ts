@@ -19,6 +19,8 @@ import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
 import { RESIDENTIAL_DEFAULT_BYPASS } from '../residentialProxy';
+import { KILL_CHROMIUM } from './image';
+import { RESTART_CHROMIUM } from './proxy';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 const SECRET = 'hunter2-sekr3t';
@@ -341,6 +343,11 @@ test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer p
   const r = await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ server: 'http://p.example:3128' })));
   expect(r.exitIp).toBeNull();
   expect(probed).toEqual([['/var/lib/pt-browser-launch/upstream.json', GEO_LOOKUP_URL]]);
+});
+
+test('the proxy setup restarts Chromium with the shared scan, no fork per process', () => {
+  // image.test.ts holds KILL_CHROMIUM to one read per /proc entry; a copy here could fork again.
+  expect(RESTART_CHROMIUM).toBe(`${KILL_CHROMIUM}; true`);
 });
 
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {

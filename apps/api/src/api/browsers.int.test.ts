@@ -269,7 +269,7 @@ dbTest('a browser restored from the template image is handed out without waiting
   bootState = 'running';
   try {
     // Restored: once its proxy listens, which holds a client until Chromium answers, the create
-    // does not wait on the probe. The probe still runs, unawaited.
+    // answers, and no CDP probe runs in the guest beside the Chromium that is starting.
     via = 'restore'; cdpUp = false; probes = 0; listens = 0;
     const warm = await call(orgA, 'POST', '/v1/browsers', { name: 'warm' });
     expect(warm.status).toBe(201);
@@ -277,7 +277,7 @@ dbTest('a browser restored from the template image is handed out without waiting
     expect(warm.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
     expect(listens).toBe(1);
     await Bun.sleep(50);
-    expect(probes).toBe(1);
+    expect(probes).toBe(0);
     // Restored, but its proxy does not listen: the create waits for Chromium as a cold one does.
     via = 'restore'; cdpUp = true; probes = 0; listens = 0; listening = false;
     const slow = await call(orgA, 'POST', '/v1/browsers', { name: 'slow' });
@@ -294,7 +294,8 @@ dbTest('a browser restored from the template image is handed out without waiting
   } finally { via = 'cold-boot'; cdpUp = true; listening = true; }
 });
 
-// The mark the create's unawaited probe, or a read's probe, writes once Chromium answers.
+// The mark a read's probe (or a resume) writes once Chromium answers. A restored create runs no
+// probe of its own (service.ts initialize), so it never writes it.
 const answeredAt = async (id: string) =>
   (await pg`SELECT chromium_answered_at FROM browsers WHERE id = ${id}`)[0]?.chromium_answered_at ?? null;
 
@@ -315,7 +316,7 @@ dbTest('a restored browser whose Chromium has not answered yet reads starting an
     expect(made.status).toBe(201);
     expect(made.body.status).toBe('running');
     const id = made.body.id;
-    await Bun.sleep(50);   // the create's unawaited probe got no answer
+    await Bun.sleep(50);   // no probe runs at create
     expect(await answeredAt(id)).toBeNull();
 
     const early = await call(orgA, 'GET', `/v1/browsers/${id}`);
@@ -354,15 +355,22 @@ dbTest('a restored browser whose Chromium has not answered yet reads starting an
   } finally { via = 'cold-boot'; cdpUp = true; }
 }, 20_000);
 
-dbTest('a restored browser: the create\'s own probe marks Chromium answered, and a Chromium silent past the create\'s wait is unresponsive', async () => {
+dbTest('a restored browser: the create marks nothing, a read whose probe gets an answer marks Chromium answered, and a Chromium silent past the create\'s wait is unresponsive', async () => {
   await setFlag(true);
   bootState = 'running';
   try {
-    // The unawaited probe gets an answer: a later silence is a dead Chromium, not a starting one.
-    via = 'restore'; cdpUp = true;
+    // No CDP probe runs beside a restored browser's starting Chromium, so the create marks nothing,
+    // even with Chromium up.
+    via = 'restore'; cdpUp = true; probes = 0;
     const answered = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-answered' });
     expect(answered.status).toBe(201);
-    for (let i = 0; i < 100 && !await answeredAt(answered.body.id); i++) await Bun.sleep(20);
+    await Bun.sleep(50);
+    expect(probes).toBe(0);
+    expect(await answeredAt(answered.body.id)).toBeNull();
+    // A read asks the guest, and its answer marks Chromium answered: a later silence is a dead
+    // Chromium, not a starting one.
+    const up = await call(orgA, 'GET', `/v1/browsers/${answered.body.id}`);
+    expect(up.body.status).toBe('running');
     expect(await answeredAt(answered.body.id)).not.toBeNull();
     cdpUp = false;
     const dead = await call(orgA, 'GET', `/v1/browsers/${answered.body.id}`);

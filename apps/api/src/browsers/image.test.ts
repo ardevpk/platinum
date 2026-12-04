@@ -10,6 +10,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
+import { KILL_CHROMIUM, RESTART_CHROMIUM_CMD } from './image';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
@@ -407,7 +408,7 @@ test('the template is captured held before Chromium, with the builder env, never
   const hold = BROWSER_EXPANDED.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
   const ready = BROWSER_EXPANDED.indexOf(': >/run/pt-browser/warm');
   const killAll = BROWSER_EXPANDED.indexOf('kill -9', hold);
-  const loop = BROWSER_EXPANDED.indexOf('while :; do\n  for d in /proc');
+  const loop = BROWSER_EXPANDED.indexOf('while :; do\n  kc\n');
   const proxy = BROWSER_EXPANDED.indexOf('node $R/cdp-proxy.js');
   const exported = BROWSER_EXPANDED.indexOf('export "$l"');
   // The builder's Chromium is killed before the capture condition can pass, and the CDP proxy
@@ -476,7 +477,8 @@ test('the supervisor writes the DNS-over-HTTPS policy before Chromium starts, on
     const at = sup.indexOf(line);
     expect(at).toBeGreaterThan(sup.indexOf('[ -z "$PT_BROWSER_CDP_ACCESS" ]'));
     expect(at).toBeLessThan(sup.indexOf('node $R/cdp-proxy.js'));
-    expect(at).toBeLessThan(sup.indexOf('while :; do\n  for d in /proc'));
+    expect(at).toBeLessThan(sup.indexOf('\nwhile :; do\n  kc\n'));
+    expect(sup.indexOf('\nwhile :; do\n  kc\n')).toBeGreaterThan(0);
   }
   // Both holds are guest files, sourced (image.ts guestScripts), so their exports reach this line.
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
@@ -502,6 +504,74 @@ test('the supervisor writes the DNS-over-HTTPS policy before Chromium starts, on
   // A write that fails ends the supervisor before Chromium starts (the create's wait then fails).
   writeFileSync(join(d, 'doh.sh'), 'exit 3');
   expect(run({ [DOH_ENV]: '1' }).exitCode).toBe(1);
+});
+
+/** Every `/proc` scan in a script, from its `for` to its `done`. */
+const procScans = (script: string): string[] =>
+  [...script.matchAll(/for d in \/proc\/\[0-9\]\*;[\s\S]*?\bdone\b/g)].map((m) => m[0]);
+/** A scan that forks per /proc entry: a command substitution or a pipeline inside its loop (the
+ *  case pattern's `|` and an `||` are neither). */
+const forksPerEntry = (scan: string): boolean => /\$\(|`|\|/.test(scan.replace(/chromium\*\|chrome\*|\|\|/g, ''));
+
+test('every Chromium kill loop reads each name with the shell, never a fork per process', () => {
+  // The supervisor defines the scan once, as `kc`, before it sources the capture hold (hold.sh, from
+  // the guest bundle); the hold's warm-up and every Chromium start (the first included) call it. The
+  // control plane's restart for the managed policy runs the same text. A `cat` per /proc entry (about
+  // 90 in a restored guest) cost 320 ms.
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const def = sup.indexOf(`\nkc(){ ${KILL_CHROMIUM}; }\n`);
+    expect(def).toBeGreaterThan(0);
+    const loop = sup.slice(sup.indexOf('\nwhile :; do\n') + 1);
+    expect(loop).toStartWith('while :; do\n  kc\n');
+    expect(sup.indexOf('\nwhile :; do\n')).toBeGreaterThan(def);
+    expect(procScans(sup)).toEqual([KILL_CHROMIUM]);
+  }
+  for (const x of [BROWSER_EXPANDED, HEADFUL_EXPANDED]) {
+    const hold = x.slice(x.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]'));
+    expect(hold.slice(0, hold.indexOf('rm -rf /run/pt-browser/warm-profile'))).toEndWith('  kill -9 $c\n  kc\n  ');
+    expect(x.indexOf('\nkc(){')).toBeLessThan(x.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]'));
+  }
+  expect(RESTART_CHROMIUM_CMD).toEqual(['sh', '-c', `${KILL_CHROMIUM}; exit 0`]);
+  for (const script of [BROWSER_EXPANDED, HEADFUL_EXPANDED, RESTART_CHROMIUM_CMD[2]]) {
+    const scans = procScans(script);
+    expect(scans.length).toBeGreaterThan(0);
+    for (const scan of scans) expect(forksPerEntry(scan)).toBe(false);
+  }
+  // The guard sees the old loop for what it was.
+  expect(forksPerEntry('for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}";; esac; done')).toBe(true);
+  expect(forksPerEntry('for d in /proc/[0-9]*; do n=`cat $d/comm`; done')).toBe(true);
+  expect(forksPerEntry('for d in /proc/[0-9]*; do cat $d/comm | grep -q chromium && kill -9 ${d#/proc/}; done')).toBe(true);
+});
+
+test('the supervisors parse in every shell at hand', () => {
+  for (const sh of ['sh', 'bash', 'dash'].filter((x) => Bun.which(x))) {
+    for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, BROWSER_EXPANDED, HEADFUL_EXPANDED]) {
+      const r = Bun.spawnSync([sh, '-n', '-c', sup]);
+      expect(r.stderr.toString()).toBe('');
+      expect(r.exitCode).toBe(0);
+    }
+  }
+});
+
+test('the kill scan kills Chromium processes by name and nothing else', () => {
+  // On a fake /proc, in every shell at hand, as the supervisor's function: Chromium's processes are
+  // killed, nothing else is, and an entry whose name cannot be read (the process exited) is skipped
+  // quietly, never killed under the name read before it.
+  const d = mkdtempSync(join(tmpdir(), 'browser-kill-'));
+  const procs: Record<string, string | null> = { 101: 'chromium', 102: null, 103: 'node', 104: 'chrome_crashpad', 105: 'chromium-browse', 106: 'xchromium' };
+  for (const [pid, name] of Object.entries(procs)) {
+    Bun.spawnSync(['mkdir', '-p', join(d, pid)]);
+    if (name !== null) writeFileSync(join(d, pid, 'comm'), `${name}\n`);
+  }
+  const def = BROWSER_SUPERVISOR.split('\n').find((l) => l.startsWith('kc(){'))!;
+  const fake = def.replace('/proc/[0-9]*', `${d}/[0-9]*`).replace('${d#/proc/}', `\${d#${d}/}`).replace('kill -9', 'echo');
+  expect(fake).not.toBe(def);
+  for (const sh of ['sh', 'bash', 'dash'].filter((x) => Bun.which(x))) {
+    const r = Bun.spawnSync([sh, '-c', `${fake}\nkc`]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.toString().trim().split('\n')).toEqual(['101', '104', '105']);
+    expect(r.stderr.toString()).toBe('');
+  }
 });
 
 test('a released guest takes its fingerprint from the create env, each value literal', () => {
