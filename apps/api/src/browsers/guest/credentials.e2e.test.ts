@@ -17,7 +17,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../image';
@@ -126,7 +126,7 @@ async function handle(req: Request): Promise<Response> {
 // ── the guest ───────────────────────────────────────────────────────────────
 
 let nextPort = 23000 + Math.floor(Math.random() * 3000) * 2;
-let proxyUrl = '', devtools = 0, privateDir = '';
+let proxyUrl = '', proxyPort = 0, devtools = 0, privateDir = '';
 const FILTER_ONLY = join(scratch(), 'filter-only.cjs');
 writeFileSync(FILTER_ONLY, `const f = require(${JSON.stringify(FILTER)});
 module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: async () => true }) };
@@ -139,6 +139,7 @@ beforeAll(async () => {
   SITE = `https://${HOST}:${site.port}`;
   ORIGIN = SITE;
   const port = (nextPort += 2);
+  proxyPort = port;
   devtools = port + 1;
   const profile = scratch();
   privateDir = join(scratch(), 'private-contexts');
@@ -223,8 +224,9 @@ async function runLogin(over: { url?: string; password?: string; totp?: boolean;
     v: 1, origins: [ORIGIN], url: over.url ?? `${SITE}/login`, username: USERNAME, password: over.password ?? PASSWORD,
     totp: over.totp === false ? null : totpWindows(parseTotp(TOTP_SECRET)),
   }), { mode: 0o600 });
-  const p = Bun.spawn(['node', '-e', CREDENTIAL_GUEST_SCRIPT, payloadPath], {
-    env: { ...process.env, PT_CHROMIUM_PORT: String(devtools), PT_CDP_FILTER_FILE: over.filter ?? FILTER, PT_CDP_PRIVATE_DIR: privateDir } as Record<string, string>,
+  // Under umask 077, as an exec on Dev ran it: the names it writes must still be readable by the proxy.
+  const p = Bun.spawn(['sh', '-c', 'umask 077; exec node -e "$0" "$1"', CREDENTIAL_GUEST_SCRIPT, payloadPath], {
+    env: { ...process.env, PT_CHROMIUM_PORT: String(devtools), PT_PROXY_PORT: String(proxyPort), PT_CDP_FILTER_FILE: over.filter ?? FILTER, PT_CDP_PRIVATE_DIR: privateDir } as Record<string, string>,
     stdout: 'pipe', stderr: 'pipe',
   });
   const t0 = Date.now();
@@ -260,6 +262,8 @@ test.skipIf(!chrome)('a login through the private context: signed in, and a host
   expect(leaks([r.stdout, r.stderr])).toEqual([]);
   expect(r.payloadLeft).toBe(false);
   expect(readdirSync(privateDir)).toEqual([]);
+  // Named for the proxy's user whatever the umask (the run above had 077).
+  expect((statSync(privateDir).mode & 0o777).toString(8)).toBe('755');
   // The session is the browser's: the client's own tab is signed in.
   const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
   const { result: { sessionId } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
@@ -322,3 +326,32 @@ test.skipIf(!chrome)('without a restricted filter that hides the login, nothing 
   expect(missing.payloadLeft).toBe(false);
   expect(posts).toEqual([]);
 }, 30_000);
+
+test.skipIf(!chrome)('a filter that carries the mark but does not hide the login: the component proves it and types nothing', async () => {
+  // The same filter with its private-context handling cut out, behind a second proxy on this Chromium.
+  const broken = join(scratch(), 'filter-no-hiding.cjs');
+  writeFileSync(broken, readFileSync(FILTER, 'utf8').replace('const hidden = privateMessage(m, st);', 'const hidden = undefined;'));
+  expect(readFileSync(broken, 'utf8')).toContain('pt-private-contexts-v1');
+  const wrapped = join(scratch(), 'filter-no-hiding-only.cjs');
+  writeFileSync(wrapped, `const f = require(${JSON.stringify(broken)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: async () => true }) };
+`);
+  const port = (nextPort += 2);
+  const proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+    env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(devtools), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_CDP_ACCESS: 'restricted',
+      PT_CDP_FILTER_FILE: wrapped, PT_CDP_PRIVATE_DIR: privateDir } as Record<string, string>,
+    stdout: 'ignore', stderr: 'ignore',
+  });
+  procs.push(proxy);
+  for (let i = 0; i < 50 && !(await fetch(`http://127.0.0.1:${port}/`).then(() => true, () => false)); i++) await Bun.sleep(100);
+  posts.length = 0;
+  const saved = proxyPort;
+  proxyPort = port;
+  try {
+    const r = await runLogin({ filter: broken });
+    expect(r.answer).toMatchObject({ ok: false, code: 'login_not_hidden' });
+    expect(r.answer.error).toContain('a client sees its tab');
+  } finally { proxyPort = saved; proxy.kill(9); }
+  expect(posts).toEqual([]);
+  expect(readdirSync(privateDir)).toEqual([]);
+}, 60_000);

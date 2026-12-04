@@ -369,6 +369,7 @@ export type LoginResult = {
 const GUEST_CODES: Record<string, [number, string]> = {
   credentials_need_restricted_cdp: [409, 'credentials sign in only on a browser created with cdp_access "restricted" (by a release that hides the login from CDP clients); create a new browser with the credential'],
   origin_not_allowed: [400, 'the login URL is not on one of the credential\'s origins'],
+  login_not_hidden: [502, 'the browser could not prove the login hidden from CDP clients, so nothing was typed'],
   navigation_failed: [502, 'the login page did not load'],
   fill_failed: [502, 'the login form could not be filled'],
   totp_clock: [502, 'the browser\'s clock is outside the TOTP codes sent to it'],

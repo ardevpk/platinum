@@ -861,6 +861,7 @@ The answer also says what was typed (`typed.username`, `typed.password`, `typed.
 ### What keeps a login safe
 
 - **No CDP client sees it.** The browser signs in in a browser context of its own, with its own cookie jar and storage. A restricted browser's CDP filter hides that context. No client hears of its tab, attaches to it or intercepts its requests, Playwright and the live view included. A script a client planted in its own pages never runs there.
+- **Proven before it types.** Before typing anything, the browser connects to its own CDP endpoint as an agent does. If that connection can list or attach to the login's tab, nothing is typed and the call answers 502 `login_not_hidden`.
 - **Restricted CDP only.** A browser with logins is created with `cdp_access: "restricted"`. `cdp_access: "full"` with `credentials` answers 400 `credentials_need_restricted_cdp`. A full CDP client can attach to any tab, read a filled field or the request that sends it, and read the cookie jar. No filter can hide a login from it.
 - **Exact origins.** The browser types only on a page whose origin is one of the login's, over https with a valid certificate. Within the page it types only in the top frame, or in a frame of that same origin. A lookalike host, a subdomain, an `http://` page, a redirect to another site and a cross-origin iframe all get nothing.
 - **Trusted input.** The browser focuses each field and types into it with real key input. It stops if the focus moves while it types.

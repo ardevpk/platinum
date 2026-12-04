@@ -22,7 +22,9 @@
 // (Fetch.enable on the browser target), which is the one way a client could reach into another
 // context's requests. So the script refuses to run unless the browser's CDP is restricted by a
 // filter that does this (RESTRICTED_MARK in the filter file): with full CDP, a client can attach
-// to any target, read a filled field or the request that sends it.
+// to any target, read a filled field or the request that sends it. Before it types anything it
+// proves the hiding: a client of the proxy (127.0.0.1, the port agents reach) must not list the tab
+// or the context, nor attach to the tab (proveHidden; login_not_hidden otherwise).
 //
 // What it types, and where:
 //   - only into a frame whose document is on one of the credential's origins, exactly (scheme,
@@ -46,6 +48,8 @@
 // TOTP secret), other_origin (the page is on an origin the credential does not name; nothing was
 // typed there), insecure (the page is not a secure https document), navigation_failed.
 
+import { BROWSER_PORT } from './image';
+
 /** The mark a filter file carries when it hides private contexts (guest/cdp-filter.cjs). */
 export const RESTRICTED_MARK = 'pt-private-contexts-v1';
 /** Where the script names its contexts for the filter (root's; readable by the proxy's user). */
@@ -58,6 +62,8 @@ export const CREDENTIAL_GUEST_SCRIPT = String.raw`
 const fs = require('fs'), path = require('path');
 const [payloadPath] = process.argv.slice(1);
 const DEVTOOLS = Number(process.env.PT_CHROMIUM_PORT || 9222);
+/** The CDP proxy clients connect to (image.ts BROWSER_PORT), for proveHidden. */
+const PROXY_PORT = Number(process.env.PT_PROXY_PORT || ${BROWSER_PORT});
 const FILTER_FILE = process.env.PT_CDP_FILTER_FILE || '/var/lib/pt-browser-launch/cdp-filter.cjs';
 const PRIVATE_DIR = process.env.PT_CDP_PRIVATE_DIR || ${JSON.stringify(PRIVATE_DIR)};
 const MARK = ${JSON.stringify(RESTRICTED_MARK)};
@@ -116,10 +122,44 @@ function restrictedReady() {
   try { return fs.readFileSync(FILTER_FILE, 'utf8').includes(MARK); } catch { return false; }
 }
 
+// The CDP proxy runs as the browser's user, so the name must be readable by it whatever umask
+// this process inherited (an exec's 077 made the directory root's only, and the filter, unable to
+// read it, treated the context as a client's: found on Dev). Modes are set explicitly.
 function nameContext(ctx) {
   if (!/^[0-9A-Fa-f]{16,64}$/.test(ctx)) throw new Stop('browser_error', 'Chromium named an unexpected browser context');
   fs.mkdirSync(PRIVATE_DIR, { recursive: true, mode: 0o755 });
-  fs.writeFileSync(path.join(PRIVATE_DIR, ctx), '', { mode: 0o644 });
+  fs.chmodSync(PRIVATE_DIR, 0o755);
+  const file = path.join(PRIVATE_DIR, ctx);
+  fs.writeFileSync(file, '', { mode: 0o644 });
+  fs.chmodSync(file, 0o644);
+}
+
+/** Before anything is typed: a client of the CDP proxy, as an agent connects, must not see the
+ *  login's tab or context. A proof of the filter actually running, not of a file on disk: an old
+ *  filter still loaded, a name it cannot read, or a proxy that is not restricted all stop here. */
+async function proveHidden(targetId, ctx) {
+  let ws;
+  const fail = (why) => new Stop('login_not_hidden', 'the login could not be hidden from CDP clients (' + why + '); nothing was typed');
+  try {
+    ws = new WebSocket('ws://127.0.0.1:' + PROXY_PORT + '/');
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('no connection')); setTimeout(() => reject(new Error('no answer')), CALL_MS); });
+  } catch (e) { throw fail('the CDP proxy did not take a client: ' + e.message); }
+  let seq = 0;
+  const pending = new Map();
+  ws.onmessage = (ev) => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } };
+  const ask = (method, params = {}) => new Promise((resolve) => {
+    const id = ++seq; pending.set(id, resolve); ws.send(JSON.stringify({ id, method, params }));
+    setTimeout(() => { if (pending.delete(id)) resolve({ error: { message: 'no answer' } }); }, CALL_MS);
+  });
+  try {
+    const targets = await ask('Target.getTargets');
+    const contexts = await ask('Target.getBrowserContexts');
+    const attach = await ask('Target.attachToTarget', { targetId, flatten: true });
+    if (!targets.result || !contexts.result) throw fail('the proxy answered no target list');
+    if (targets.result.targetInfos.some((t) => t.targetId === targetId || t.browserContextId === ctx)) throw fail('a client sees its tab');
+    if ((contexts.result.browserContextIds || []).includes(ctx)) throw fail('a client sees its context');
+    if (!attach.error) throw fail('a client could attach to its tab');
+  } finally { try { ws.close(); } catch {} }
 }
 
 // ── cookies ─────────────────────────────────────────────────────────────────
@@ -424,7 +464,7 @@ async function login(tab, p) {
     await seedCookies(cdp, ctx, p.origins);
     const tab = await openTab(cdp, ctx);
     let r;
-    try { r = await login(tab, p); }
+    try { await proveHidden(tab.targetId, ctx); r = await login(tab, p); }
     finally { await tab.close(); }
     p.password = p.username = ''; p.totp = null;
     if (r.status === 'logged_in') r.cookies = await copyCookies(cdp, ctx);
