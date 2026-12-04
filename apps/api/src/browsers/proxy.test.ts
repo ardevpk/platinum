@@ -473,14 +473,16 @@ test('the CDP proxy is back on a restarted Chromium at the poll\'s pace, not aft
       },
     },
   });
-  const port = 39800 + Math.floor(Math.random() * 90);
+  // Below Linux's ephemeral range (#3934).
+  const port = 20000 + Math.floor(Math.random() * 90);
   const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
     stdout: 'ignore', stderr: 'ignore',
     env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome.port), PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'), PT_BROWSER_FP_FILE: join(d, 'none') },
   });
-  const until = async (ok: () => boolean) => { for (let i = 0; i < 100 && !ok(); i++) await Bun.sleep(20); };
+  const until = async (ok: () => boolean, n = 100) => { for (let i = 0; i < n && !ok(); i++) await Bun.sleep(20); };
   try {
-    await until(() => attaches.length > 0);
+    // The proxy's start (a loaded runner can take seconds); the reconnect below is what is timed.
+    await until(() => attaches.length > 0, 250);
     expect(attaches).toHaveLength(1);
     await Bun.sleep(100);
     // Chromium goes away and its successor answers at once.
@@ -500,7 +502,9 @@ test('a refused handshake is made again at the poll\'s pace, not after the try\'
   writeFileSync(join(d, 'cdp-proxy.js'), files['cdp-proxy.js']);
   writeFileSync(join(d, 'stealth.cjs'), files['stealth.cjs']);
   const fp = fingerprintFor('br_refused', { country: 'US' });
-  let upgrades = 0, firstUpgrade = 0;
+  // The page keeper (cdp-proxy.cjs part 5) opens a session of its own beside the injector's, so the first two
+  // handshakes are refused: the injector's first is one of them, whichever comes first.
+  let refused = 0, firstUpgrade = 0;
   const attached: number[] = [];
   const chrome = Bun.serve({
     port: 0,
@@ -508,7 +512,7 @@ test('a refused handshake is made again at the poll\'s pace, not after the try\'
       if (new URL(req.url).pathname === '/json/version') {
         return Response.json({ Browser: `Chrome/${fp.uaMetadata.fullVersion}`, webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
       }
-      if (++upgrades === 1) { firstUpgrade = performance.now(); return new Response('No such target id', { status: 404 }); }
+      if (refused < 2) { if (!refused++) firstUpgrade = performance.now(); return new Response('No such target id', { status: 404 }); }
       return srv.upgrade(req) ? undefined : new Response('no', { status: 400 });
     },
     websocket: {
@@ -519,7 +523,7 @@ test('a refused handshake is made again at the poll\'s pace, not after the try\'
       },
     },
   });
-  const port = 39600 + Math.floor(Math.random() * 90);
+  const port = 20100 + Math.floor(Math.random() * 90);
   const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
     stdout: 'ignore', stderr: 'ignore',
     env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome.port), PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'), PT_BROWSER_FP_FILE: join(d, 'none') },
@@ -527,7 +531,7 @@ test('a refused handshake is made again at the poll\'s pace, not after the try\'
   try {
     for (let i = 0; i < 250 && attached.length === 0; i++) await Bun.sleep(20);
     expect(attached).toHaveLength(1);
-    expect(upgrades).toBe(2);
+    expect(refused).toBe(2);
     expect(attached[0] - firstUpgrade).toBeLessThan(500);
   } finally { proxy.kill(); chrome.stop(true); }
 }, 20_000);
@@ -541,7 +545,9 @@ test('a session try that hangs (a handshake or an attach never answered) is drop
   writeFileSync(join(d, 'stealth.cjs'), files['stealth.cjs']);
   const fp = fingerprintFor('br_hang', { country: 'US' });
   for (const hang of ['handshake', 'attach'] as const) {
-    let upgrades = 0;
+    // The page keeper (cdp-proxy.cjs part 5) opens a session of its own beside the injector's: the first two
+    // handshakes hang (the injector's first is one of them), and an attach is the injector's by its method.
+    let upgrades = 0, injectorSessions = 0, hungAttach = false;
     const attached: number[] = [];
     const chrome = Bun.serve<{ n: number }>({
       port: 0,
@@ -550,21 +556,23 @@ test('a session try that hangs (a handshake or an attach never answered) is drop
           return Response.json({ Browser: `Chrome/${fp.uaMetadata.fullVersion}`, webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
         }
         upgrades++;
-        // The first handshake is never answered.
-        if (hang === 'handshake' && upgrades === 1) return new Promise<Response>(() => {});
+        // The first handshakes are never answered.
+        if (hang === 'handshake' && upgrades <= 2) return new Promise<Response>(() => {});
         return srv.upgrade(req, { data: { n: upgrades } }) ? undefined : new Response('no', { status: 400 });
       },
       websocket: {
         message(ws, m) {
           const msg = JSON.parse(String(m));
-          // The first session's attach is never answered.
-          if (hang === 'attach' && ws.data.n === 1) return;
+          const attach = msg.method === 'Target.setAutoAttach' && !msg.sessionId;
+          if (attach) injectorSessions++;
+          // The injector's first attach is never answered.
+          if (hang === 'attach' && attach && !hungAttach) { hungAttach = true; return; }
           ws.send(JSON.stringify({ id: msg.id, result: {} }));
-          if (msg.method === 'Target.setAutoAttach' && !msg.sessionId) attached.push(performance.now());
+          if (attach) attached.push(performance.now());
         },
       },
     });
-    const port = 39700 + Math.floor(Math.random() * 90);
+    const port = 20200 + Math.floor(Math.random() * 90);
     const t0 = performance.now();
     const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
       stdout: 'ignore', stderr: 'ignore',
@@ -573,7 +581,8 @@ test('a session try that hangs (a handshake or an attach never answered) is drop
     try {
       for (let i = 0; i < 300 && attached.length === 0; i++) await Bun.sleep(20);
       expect([hang, attached.length]).toEqual([hang, 1]);
-      expect(upgrades).toBe(2);
+      // A hung handshake never reached an attach; a hung attach was the first of two.
+      expect([hang, injectorSessions]).toEqual([hang, hang === 'handshake' ? 1 : 2]);
       // Back within the try's limit (3 s) and well before a client would give up on the session (5 s).
       expect(attached[0] - t0).toBeLessThan(4500);
     } finally { proxy.kill(); chrome.stop(true); }
