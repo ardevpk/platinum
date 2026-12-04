@@ -322,5 +322,9 @@ Each point has a measured or structural reason.
 - **No rollout flag.** The stream opens only for a live link on a headful
   browser of the new template. Everything else, and any stream that does
   not connect within 15 seconds, gets the CDP screencast.
-- **Not yet:** the dynamic check `browsers.live_display` (step 7). It needs
-  the template built from merged code.
+- **The dynamic check** `browsers.live_display` (step 7,
+  `verify/giga/checks_browsers_display.py`) checks the handshake and a first
+  update, a view link's key, a control link's key, and the refusal of the
+  CDP URL on the path. It leaves the 200 ms bound out: it records the time
+  as a metric and fails at 5 s. Its RFB client ran against a Dev guest with
+  the bridge put in by hand. The lane runs the whole check on the PR's head.
