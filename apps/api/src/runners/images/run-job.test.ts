@@ -260,18 +260,22 @@ describe('run-job.sh: the caches beside actions/cache', () => {
 
   test.skipIf(!Bun.which('jq'))('a template built without a mirror gets the controller\'s: daemon.json written, a plain http one listed as insecure', async () => {
     const v = vm();
-    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000/' })).code).toBe(0);
+    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000/\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
     expect(JSON.parse(read(v.root, 'etc/docker/daemon.json'))).toEqual({ 'registry-mirrors': ['http://10.42.0.1:5000'], 'insecure-registries': ['10.42.0.1:5000'] });
     // A second start changes nothing; an https mirror is never insecure.
-    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000' })).code).toBe(0);
+    expect((await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
     expect(JSON.parse(read(v.root, 'etc/docker/daemon.json'))['insecure-registries']).toEqual(['10.42.0.1:5000']);
     const s = vm();
-    expect((await runJob(s.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=https://mirror.example.com' })).code).toBe(0);
+    expect((await runJob(s.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=https://mirror.example.com\nCI_DOCKER_MIRROR_ALL=1' })).code).toBe(0);
     expect(JSON.parse(read(s.root, 'etc/docker/daemon.json'))).toEqual({ 'registry-mirrors': ['https://mirror.example.com'] });
     // Without the switch, nothing is written.
     const off = vm();
     expect((await runJob(off.root, '')).code).toBe(0);
     expect(existsSync(join(off.root, 'etc/docker/daemon.json'))).toBe(false);
+    // A mirror alone, as before CI_DOCKER_MIRROR_ALL existed: a template without a daemon.json keeps none.
+    const old = vm();
+    expect((await runJob(old.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=http://10.42.0.1:5000' })).code).toBe(0);
+    expect(existsSync(join(old.root, 'etc/docker/daemon.json'))).toBe(false);
   });
 
   const APT_CONF = 'etc/apt/apt.conf.d/00platinum-apt-proxy';
@@ -295,6 +299,13 @@ describe('run-job.sh: the caches beside actions/cache', () => {
     const detect = join(v.root, 'opt/ci/bin/apt-proxy-detect');
     const ask = () => Bun.spawnSync(['bash', detect, 'http://archive.ubuntu.com/ubuntu']).stdout.toString();
     expect(ask()).toBe(`http://127.0.0.1:${port}/\n`);
+    // Only the archives the proxy maps: under ForceManaged it answers 403 for any other host.
+    for (const u of ['http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease', 'http://de.archive.ubuntu.com/ubuntu', 'http://deb.debian.org/debian-security']) {
+      expect(Bun.spawnSync(['bash', detect, u]).stdout.toString()).toBe(`http://127.0.0.1:${port}/\n`);
+    }
+    for (const u of ['http://apt.llvm.org/noble/dists/x/InRelease', 'http://ports.ubuntu.com/ubuntu-ports', 'http://azure.archive.ubuntu.com/ubuntu', 'http://archive.ubuntu.com.evil.example/ubuntu', '']) {
+      expect(Bun.spawnSync(['bash', detect, u]).stdout.toString()).toBe('DIRECT\n');
+    }
     s.stop(true);
     expect(ask()).toBe('DIRECT\n');
   });
