@@ -73,7 +73,7 @@ export type CreateForm = {
   /** Your own proxy's country, for the timezone and languages; '' follows an exit-IP lookup. */
   proxyCountry: string;
   identity: Identity;
-  /** One of SUPPORTED_COUNTRIES, or '' for the proxy's country, else US. */
+  /** One of SUPPORTED_COUNTRIES, or '' for the proxy's country, else US in the browser's region's timezone. */
   fpCountry: string;
   fpTimezone: string;
   fpLocale: string;

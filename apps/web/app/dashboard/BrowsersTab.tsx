@@ -639,10 +639,10 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
 
       h(PanelSection, { title: 'Identity (fingerprint)' },
         seg('identity', 'Identity', [['auto', 'Automatic'], ['custom', 'Custom'], ['off', 'Off']]),
-        form.identity === 'auto' && h(Note, null, 'One consistent desktop Chrome. Every browser started from the same profile is the same machine. Its country follows the proxy’s country, else US.'),
+        form.identity === 'auto' && h(Note, null, 'One consistent desktop Chrome. Every browser started from the same profile is the same machine. Its country and timezone follow the proxy’s exit; with no proxy, US English in the timezone of where the browser runs. A profile’s browser with no proxy stays a US desktop.'),
         form.identity === 'off' && h(Note, null, 'Plain Chromium, for a client that applies a fingerprint of its own.'),
         form.identity === 'custom' && h('div', { className: 'mt-4' },
-          field('Country', select('fpCountry', [['', 'From the proxy’s country, else US'], ...countriesByName().map((c) => [c, countryLabel(c)])]),
+          field('Country', select('fpCountry', [['', 'From the proxy, else US (local timezone)'], ...countriesByName().map((c) => [c, countryLabel(c)])]),
             'Picks the languages and the timezone. Give your proxy’s exit country.'),
           h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
             field('Timezone (optional)', text('fpTimezone', { placeholder: 'Europe/Berlin' })),

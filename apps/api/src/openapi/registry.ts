@@ -1660,7 +1660,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           {
             type: 'object', additionalProperties: false,
             properties: {
-              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: the proxy\'s country, else the exit country a lookup through the proxy finds; else US.' },
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit\'s timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser\'s region reaches the internet from (us-east: America/New_York).' },
               timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
               locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
               platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },

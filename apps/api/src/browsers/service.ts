@@ -7,12 +7,14 @@
 // top: the template pin, waiting until Chromium's CDP endpoint answers, the
 // CDP URL, and a status read off the sandbox's state.
 
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes, templates } from '../db/schema';
-import { browsers } from './schema';
+import { hosts, sandboxes, templates } from '../db/schema';
+import { browserProfiles, browsers } from './schema';
+import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
@@ -22,7 +24,9 @@ import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
 import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
 import { browserUsage, usageWanted } from './usage';
-import { publicRegionForDatacenter } from '../regions';
+import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter, resolveRegionToDatacenters } from '../regions';
+import { GENERAL_POOL } from '../hostPools';
+import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
@@ -32,9 +36,14 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
-import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
-import type { Geo } from './geo';
-import { EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import {
+  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES,
+  type Fingerprint, type FingerprintInput,
+} from './fingerprint';
+import {
+  EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
+  type Follow, type ProxyRequest, type ResolvedProxy,
+} from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -163,10 +172,13 @@ const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, qu
 
 // ── template ────────────────────────────────────────────────────────────────
 
+/** The template a create runs on. Its region is the one a create that names none inherits. */
+type BrowserTemplate = { id: string; name: string; region: string | null };
+
 // Each kind (image.ts BROWSER_KINDS) has its own template and its own earlier recipes; the
 // prefixes do not overlap, so one kind's template never serves the other's create.
 async function currentTemplate(kind: BrowserKind) {
-  const [t] = await db.select({ id: templates.id, state: templates.state }).from(templates)
+  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -175,8 +187,8 @@ async function currentTemplate(kind: BrowserKind) {
 // The newest ready template of an earlier recipe of this kind (the name carries the recipe,
 // image.ts), the image before this one included. The current one is not ready
 // when this is asked, so any ready browser template of the kind is an older one.
-async function previousTemplate(kind: BrowserKind): Promise<{ id: string; name: string } | null> {
-  const [t] = await db.select({ id: templates.id, name: templates.name }).from(templates)
+async function previousTemplate(kind: BrowserKind): Promise<BrowserTemplate | null> {
+  const [t] = await db.select({ id: templates.id, name: templates.name, region: templates.region }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.state, 'ready'), or(...BROWSER_KINDS[kind].prefixes.map((p) => like(templates.name, `${p}%`)))))
     .orderBy(desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -323,10 +335,10 @@ function templateUnavailable(auth: AuthCtx, kind: BrowserKind, failure: { id: st
 // the home region (its leader normally started it at boot), and a create nothing serves waits.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
-async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<{ id: string; name: string }> {
+async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<BrowserTemplate> {
   const name = BROWSER_KINDS[kind].template;
   const t = await currentTemplate(kind);
-  if (t?.state === 'ready') return { id: t.id, name };
+  if (t?.state === 'ready') return { id: t.id, name, region: t.region };
   if (!t) void startUpgradeBuild(kind);
   const previous = await previousTemplate(kind);
   if (previous && !needsCurrent) return previous;
@@ -548,12 +560,13 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
-// of Chromium on it (none for a quick managed proxy whose switches came with the env). Its refusal (a bad password, an unreachable proxy) fails the create
+// of Chromium on it (none for a managed proxy whose switches came with the env, unless the exit's
+// zone moves the identity). Its refusal (a bad password, an unreachable proxy) fails the create
 // with its own code; the browser is cleaned up either way.
 // With a fingerprint the timezone and languages are the fingerprint's (every layer of it agrees),
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
-// that named no place, on a proxy whose country was not known before the check, is drawn again
-// for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
+// that named no place is drawn again for the exit's country and timezone (`follow`), so the whole
+// identity says where the exit is: the proxy's country when it gives one, the lookup's zone in it.
 /** Whether the browser's sandbox was made from a saved profile (the browser_profile_id its create
  *  wrote), so it shares that profile's residential exit (residentialGrants.ts browserProfileOf). */
 async function startedFromProfile(sandboxId: string): Promise<boolean> {
@@ -563,21 +576,110 @@ async function startedFromProfile(sandboxId: string): Promise<boolean> {
 }
 
 async function setUpProxy(
-  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null, launch = true,
+  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fp: Fingerprint | null,
+  follow?: Follow, ownPlace = false, launch = true,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: fp === null, follow, launch }); }
   catch (e) {
     const err = e instanceof BrowserError && e.code === 'proxy_exit_unreachable' && await startedFromProfile(sandboxId)
       ? new BrowserError(e.status, e.code, e.message.replace(EXIT_ADVICE, PROFILE_EXIT_ADVICE)) : e;
     await failAndClean(auth, id, (err as Error).message); throw err instanceof BrowserError ? err : initFailed((err as Error).message);
   }
-  await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
+  // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
+  // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
+  // zone the lookup did not name.
+  const pageZone = fp && !ownPlace ? (applied.fingerprint ?? fp).timezone : null;
+  const shown = pageZone ? { ...applied, geo: { ...applied.geo, timezone: pageZone } } : applied;
+  await db.update(browsers).set({ proxy: proxyView(proxy, shown), updatedAt: new Date() }).where(eq(browsers.id, id));
+}
+
+/** One proxy session's remembered exit: its IP, its zone, and when it was last written (epoch seconds). */
+type ExitZone = { ip: string; tz: string; at?: number };
+/** Sessions a profile remembers at most. Each custom host:port is its own session, so without a cap
+ *  a profile rotating through a proxy list would grow the row (and its replication, and every read
+ *  of it) without end. */
+const EXIT_ZONES_MAX = 16;
+/** A session whose zone is unchanged is written again only this often, to keep its `at` fresh for
+ *  eviction without a global write on every create. */
+const EXIT_ZONE_REFRESH_S = 24 * 3600;
+const validZone = (tz: unknown): tz is string => {
+  if (typeof tz !== 'string') return false;
+  try { checkFingerprintInput({ timezone: tz }); return true; } catch { return false; }
+};
+
+/** The proxy session a profile's exit belongs to, which keys its remembered zone. A managed exit
+ *  is kept per (org, profile, requested country) (residentialGrants.ts); a custom proxy is its type,
+ *  host and port (hashed, never its credentials) and requested country. Not the country the exit
+ *  lands in: a run that names no country, or another proxy, exiting in the same country would
+ *  otherwise overwrite this session's zone. */
+function exitSessionKey(proxy: ResolvedProxy, country: string): string {
+  if (proxy.type === 'managed') return `managed:${country}`;
+  const where = createHash('sha256').update(`${proxy.upstream.host.toLowerCase()}:${proxy.upstream.port}`).digest('hex').slice(0, 16);
+  return `custom:${where}:${country}`;
+}
+
+/** The zone one proxy session's exit last had for a profile's browsers (browser_profiles
+ *  exit_zones, keyed by exitSessionKey). Only that entry is read (`exit_zones -> key`), so a map of
+ *  any size costs one entry. Null when there is none, it is not a zone, or the read fails. */
+async function profileExitZone(auth: AuthCtx, profileId: string, session: string): Promise<ExitZone | null> {
+  try {
+    const [r] = await dbGlobal.select({ z: sql<unknown>`${browserProfiles.exitZones} -> ${session}::text` }).from(browserProfiles)
+      .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId))).limit(1);
+    const z = r?.z as { ip?: unknown; tz?: unknown; at?: unknown } | null | undefined;
+    if (!z || typeof z !== 'object' || typeof z.ip !== 'string' || !validZone(z.tz)) return null;
+    return { ip: z.ip, tz: z.tz, ...(typeof z.at === 'number' && Number.isFinite(z.at) ? { at: z.at } : {}) };
+  } catch (e) {
+    console.warn('[browsers] reading a profile\'s exit zone:', (e as Error).message);
+    return null;
+  }
+}
+
+/** Remembers the zone a profile's exit had, for its next browser whose lookup fails, and keeps the
+ *  map at EXIT_ZONES_MAX sessions in the same statement: this session, then the managed ones, then
+ *  the custom ones, each newest first by `at`. So a custom session is evicted before a managed one,
+ *  and the oldest first. A map already over the cap is trimmed by its next write. A failed write
+ *  costs only that memory, never the create. */
+async function rememberExitZone(auth: AuthCtx, profileId: string, session: string, exit: ExitZone): Promise<void> {
+  const entry = JSON.stringify({ [session]: { ip: exit.ip, tz: exit.tz, at: Math.floor(Date.now() / 1000) } });
+  try {
+    await dbGlobal.update(browserProfiles)
+      .set({
+        exitZones: sql`(
+          SELECT coalesce(jsonb_object_agg(kept.k, kept.v), '{}'::jsonb) FROM (
+            SELECT e.k, e.v FROM jsonb_each(coalesce(${browserProfiles.exitZones}, '{}'::jsonb) || ${entry}::jsonb) AS e(k, v)
+            ORDER BY (e.k = ${session}::text) DESC, (e.k LIKE 'managed:%') DESC,
+              (CASE WHEN e.v->>'at' ~ '^[0-9]{1,12}$' THEN (e.v->>'at')::bigint ELSE 0 END) DESC, e.k
+            LIMIT ${EXIT_ZONES_MAX}
+          ) AS kept
+        )`,
+      })
+      .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId)));
+  } catch (e) {
+    console.warn('[browsers] remembering a profile\'s exit zone:', (e as Error).message);
+  }
+}
+
+/** The country a browser with no proxy appears to be in: its region's (regions.ts
+ *  egressCountryForRegion), from the ready general-pool hosts of the region's datacenters, the ones
+ *  its sandbox create may land on (a browser names no dedicated pool). One small read of the hosts
+ *  table; a failed read leaves only the region's override and its listed datacenters to go on. */
+async function regionEgressCountry(publicRegion: string | null): Promise<string | null> {
+  if (!publicRegion) return null;
+  const dcs = resolveRegionToDatacenters(publicRegion);
+  if (!dcs?.length) return egressCountryForRegion(publicRegion);
+  try {
+    const rows = await db.select({ region: hosts.region, zone: hosts.zone }).from(hosts)
+      .where(and(inArray(hosts.region, dcs), eq(hosts.state, 'ready'), eq(hosts.pool, GENERAL_POOL)));
+    return egressCountryForRegion(publicRegion, rows);
+  } catch (e) {
+    console.warn('[browsers] reading the hosts for the egress country:', (e as Error).message);
+    return egressCountryForRegion(publicRegion);
+  }
 }
 
 async function initialize(
-  auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
+  auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
 ) {
   let sandboxId: string | null = null;
@@ -587,10 +689,28 @@ async function initialize(
     // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
-    // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
+    // A fingerprint that names no place (no country, timezone or locale) is put where the page
+    // will see its address. Behind a proxy: in the proxy's country, then redrawn at the exit's zone
+    // once the check finds it (`follow`, below). With no proxy, only the timezone moves, to the
+    // zone of the country its region's hosts are in (regionEgressCountry); the languages stay US
+    // English, which agents want and which is common with a European zone. A profile's browser
+    // with no proxy keeps the US default: a profile stores no country, and the machine it signed
+    // in as must not change with the region a browser of it lands in.
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
-    const proxyCountry = proxy?.country?.toUpperCase();
-    if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
+    const placeNamed = !!(fpIn.country || fpIn.timezone || fpIn.locale);
+    const proxyCountry = proxy?.country?.toUpperCase() ?? null;
+    if (!placeNamed && input.fingerprint !== false) {
+      if (proxy) {
+        if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry)) fpIn.country = proxyCountry;
+      } else if (!input.profileId) {
+        // The region the sandbox create lands in: the one asked for, else the template's, else this
+        // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
+        const egress = await regionEgressCountry(landingRegionFor(
+          normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION));
+        const zone = egress ? countryPlace(egress)?.timezone : undefined;
+        if (zone) fpIn.timezone = zone;
+      }
+    }
     // Headful: the screen is the virtual display's and the window is maximized on it, so the
     // fingerprint says what the page will read (image.ts HEADFUL_SCREEN) rather than a drawn size.
     const draw = (fin: FingerprintInput): Fingerprint => {
@@ -603,20 +723,39 @@ async function initialize(
       } : drawn;
     };
     const fp = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null : draw(fpIn);
-    // No place named by the caller or known from the proxy: the exit's, once the check finds it.
-    const follow = fp && !fpIn.country && !fpIn.timezone && !fpIn.locale
-      ? (geo: Geo) => geo.country && SUPPORTED_COUNTRIES.includes(geo.country)
-        ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
-        : null
+    // No place named by the caller: the exit's, once the check finds it. A proxy's country picks
+    // the country (geo.ts launchGeo keeps it over the lookup's), and the lookup the zone inside it,
+    // so a US proxy whose exit is in New York presents America/New_York, not a zone drawn for the US.
+    // The zone moves only on the lookup's word: with none (a failed lookup, or a zone outside the
+    // country), a profile keeps the zone its exit last had (exit_zones; the same IP when the lookup
+    // gave one), anyone else the zone it was drawn with. Same IP, cookies and a new zone is a strong
+    // bot signal. The memory is per proxy session (exitSessionKey), so only a proxy that names a
+    // country has one. No follow where nothing can move: a proxy country of one zone (or one the
+    // fingerprint does not know) settles the identity at create.
+    const canMove = !proxyCountry || countryZones(proxyCountry).length > 1;
+    const exitKey = proxy && proxyCountry ? exitSessionKey(proxy, proxyCountry) : null;
+    const keptExit = fp && !placeNamed && canMove && input.profileId && exitKey ? await profileExitZone(auth, input.profileId, exitKey) : null;
+    const seen: { exit?: ExitZone } = {};
+    const follow: Follow | undefined = fp && !placeNamed && canMove
+      ? (geo, lookup) => {
+        if (!geo.country || !SUPPORTED_COUNTRIES.includes(geo.country)) return null;
+        const found = lookup?.country === geo.country && geo.timezone && lookup.timezone === geo.timezone ? geo.timezone : null;
+        if (found && lookup?.ip && exitKey) seen.exit = { ip: lookup.ip, tz: found };
+        const zone = found ?? (keptExit && (!lookup?.ip || lookup.ip === keptExit.ip) ? keptExit.tz : null);
+        const next = draw({ ...fpIn, country: geo.country, ...(zone ? { timezone: zone } : {}) });
+        // Nothing changes: no redraw, and Chromium keeps the identity it started with.
+        return JSON.stringify(next) === JSON.stringify(fp) ? null : next;
+      }
       : undefined;
     const restricted = input.cdp_access === 'restricted';
-    // A managed proxy with the fingerprint on and the place known (no follow): the identity is
-    // settled before the browser starts, and all a proxy changes for Chromium is two constant
+    // A managed proxy with the fingerprint on: all a proxy changes for Chromium is two constant
     // switches (proxy.ts launchFlags). They ride on the create's env (image.ts LAUNCH_FLAGS_ENV),
     // so Chromium starts with them: no launch file, no restart (1 s of the supervisor's loop plus a
     // Chromium start), and the browser takes the restored path. The exit is still checked before
-    // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
-    const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
+    // the create answers. Chromium restarts only when the exit's zone moves the identity (`follow`
+    // redraws it); a place known at create, a country of one zone, or an exit in the zone drawn
+    // keeps it as it started. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
+    const quickProxy = proxy?.type === 'managed' && fp !== null;
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     const envVars = {
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
@@ -666,13 +805,23 @@ async function initialize(
     // (deriveStatus). Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
+    // The proxy's check (and the redraw at the exit, which restarts Chromium), then the zone the
+    // exit had into the profile's memory when it is new: on the restored path as on the waited one.
+    const setUpProxyAndRemember = async (launch: boolean) => {
+      if (!proxy) return;
+      await setUpProxy(auth, id, sid, proxy, fp, follow, placeNamed, launch);
+      const exit = seen.exit;
+      const same = keptExit && exit && keptExit.ip === exit.ip && keptExit.tz === exit.tz
+        && (keptExit.at ?? 0) > Date.now() / 1000 - EXIT_ZONE_REFRESH_S;
+      if (exit && exitKey && input.profileId && !same) await rememberExitZone(auth, input.profileId, exitKey, exit);
+    };
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
       && !input.prepare && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS)
         .then((r) => cdpProbeOk(r) ? markAnswered(id) : undefined).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      await setUpProxyAndRemember(false);
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
@@ -680,7 +829,7 @@ async function initialize(
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        await setUpProxyAndRemember(!quickProxy);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

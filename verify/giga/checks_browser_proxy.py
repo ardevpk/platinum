@@ -111,8 +111,10 @@ def _no_secret(where, body, secret):
 
 
 # Where the supervisor reads a launch file and logs a Chromium exit (apps/api/src/browsers/image.ts
-# LAUNCH_DIR, APP_LOG): a quick managed browser has neither, its switches came with the create's env.
+# LAUNCH_DIR, APP_LOG): a quick managed browser has neither, its switches came with the create's env,
+# unless the exit's zone redrew its identity (proxy.ts LAUNCH_FP_FILE, the redrawn fingerprint).
 LAUNCH_FLAGS_FILE = "/var/lib/pt-browser-launch/flags"
+LAUNCH_FP_FILE = "/var/lib/pt-browser-launch/fp"
 APP_LOG = "/var/log/pt-app.log"
 MANAGED_SWITCHES = ("--webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic")
 
@@ -221,7 +223,8 @@ def _proxy(ctx):
             ctx.metric("managed_proxy", {k: p.get(k) for k in ("exit_ip", "timezone", "locale")})
             ctx.time("managed_proxy_create", ms)
             # Chromium carries the proxy's switches from its first start: they ride on the create's
-            # env (image.ts LAUNCH_FLAGS_ENV), with no launch file and no restart.
+            # env (image.ts LAUNCH_FLAGS_ENV), with no launch file and no restart, unless the exit's
+            # zone redrew the identity (service.ts follow): then one restart, into the answer's zone.
             sid = b["sandbox_id"]
             out, end = "", time.monotonic() + 10
             while not out and time.monotonic() < end:
@@ -239,9 +242,19 @@ def _proxy(ctx):
                                  f"grep -c 'Chromium exited' {APP_LOG} 2>/dev/null; true", check_rc=False)[0].split()
             if "nolog" in seen:
                 raise Fail(f"a managed browser has no {APP_LOG}: whether Chromium restarted cannot be read")
+            redrawn = None
             if "file" in seen:
-                raise Fail(f"a managed browser has a launch file ({LAUNCH_FLAGS_FILE}): its switches did not come with the create's env")
-            if seen and seen[-1].isdigit() and int(seen[-1]) > 0:
+                fp = ctx.exec(sid, f"cat {LAUNCH_FP_FILE} 2>/dev/null; true", check_rc=False)[0].strip()
+                try:
+                    redrawn = json.loads(base64.b64decode(fp)).get("timezone") if fp else None
+                except ValueError:
+                    redrawn = None
+                if not redrawn:
+                    raise Fail(f"a managed browser has a launch file ({LAUNCH_FLAGS_FILE}) and no redrawn identity: its switches did not come with the create's env")
+                if redrawn != p.get("timezone"):
+                    raise Fail(f"a managed browser was relaunched in {redrawn}, but its answer says {p.get('timezone')}")
+                ctx.metric("managed_proxy_redrawn_zone", redrawn)
+            if seen and seen[-1].isdigit() and int(seen[-1]) > (1 if redrawn else 0):
                 raise Fail(f"a managed browser's Chromium was restarted ({seen[-1]} exit lines in {APP_LOG})")
         finally:
             ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)

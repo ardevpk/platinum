@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import {
-  CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, fingerprintEnv, fingerprintFor,
+  CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor,
 } from './fingerprint';
 
 test('the same seed draws the same machine; another seed, another one', () => {
@@ -150,4 +150,13 @@ test('every generated country draws a zone in that country and leads with its ma
       expect(Intl.getCanonicalLocales(f.languages[0])).toEqual([f.languages[0]]);
     }
   }
+});
+
+test('countryZones: the zones a country is drawn from; one zone settles every fingerprint of it', () => {
+  expect(countryZones('de')).toEqual(['Europe/Berlin']);
+  expect(countryZones('US')).toEqual(['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles']);
+  expect(countryZones('XX')).toEqual([]);
+  // A browser behind a proxy of a one-zone country needs no redraw at the exit (browsers/service.ts):
+  // every seed draws that zone.
+  for (const seed of ['brw_a', 'brw_b', 'bpf_c']) expect(fingerprintFor(seed, { country: 'FR' }).timezone).toBe('Europe/Paris');
 });
