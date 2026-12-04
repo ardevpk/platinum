@@ -422,9 +422,13 @@ def needs_full(files):
 # is a string the lane never checks. The light suite would only re-test main. Markdown under apps/web/ and docs/
 # still runs it, because the light suite builds the website from them (scripts/sync-docs.mjs). The release gate
 # still runs the whole suite on every staging commit. Owner, 2026-12-04: a colleague waited all day for
-# #4048 (three CHANGELOGs and four version bumps, the SDK release) and #4058 (one .opencode SKILL.md): both sat
-# ~50th of ~70 heads behind the whole suite, which their paths fell into.
+# #4004 (agent skills: SKILL.md/AGENTS.md, their .claude/.opencode symlinks, a .gitignore line, the PR template), queued
+# 25 h and never run, plus #4048 (CHANGELOGs + version bumps) and #4058 (one .opencode SKILL.md): ~50th of ~70
+# heads, each set for the whole suite. Agent instruction folders (.agents/, .claude/, .opencode/) are read by
+# coding agents only; a .gitignore by git only, and the lane builds from a git archive outside any repository
+# (lane-roll.sh). Markdown under apps/web/ and docs/ still runs the light suite.
 NO_LANE_DOC = re.compile(r"^(?!apps/web/|docs/)(?:[^/]+/)*[^/]+\.mdx?$")
+NO_LANE_OTHER = re.compile(r"^(?:\.agents/|\.claude/|\.opencode/)|(?:^|/)\.gitignore$")
 VERSION_FILE = re.compile(r"^packages/[^/]+/(?:package\.json|pyproject\.toml|uv\.lock)$")
 # The only line a version bump changes. A uv.lock dependency bump also changes its sdist/wheel URL and hash lines,
 # so it never passes; the package's own (editable) entry has only this line.
@@ -453,12 +457,14 @@ def no_lane_reason(files, diff=""):
     if not files:
         return None
     docs = [f for f in files if NO_LANE_DOC.match(f)]
+    other = [f for f in files if NO_LANE_OTHER.search(f) and f not in docs]
     versions = [f for f in files if VERSION_FILE.match(f)]
-    if len(docs) + len(versions) != len(files) or (versions and not version_only(diff, versions)):
+    if len(docs) + len(other) + len(versions) != len(files) or (versions and not version_only(diff, versions)):
         return None
-    parts = [f"{len(docs)} Markdown file(s)"] if docs else []
-    parts += [f"version strings in {len(versions)} file(s)"] if versions else []
-    return " and ".join(parts)
+    parts = [f"{len(docs)} .md"] if docs else []
+    parts += [f"{len(other)} agent-config/.gitignore"] if other else []
+    parts += [f"version lines in {len(versions)}"] if versions else []
+    return ", ".join(parts) + " file(s)"
 
 
 TRIAGE_RETRY_S = 600
@@ -505,8 +511,8 @@ def settled_without_lane(pr, sha, path, now=None):
     if not reason:
         _triage[sha] = 0        # needs the lane: final for this head
         return False
-    write_result(pr, sha, "success", f"✅ no lane run: only {reason}, nothing the lane reads"
-                                     f" (the release gate runs the whole suite)", no_lane=reason)
+    write_result(pr, sha, "success", f"✅ no lane run: only {reason}, none read by the lane"
+                                     f" (release gate: whole suite)", no_lane=reason)
     log(f"#{pr} {sha[:9]}: settled without a lane run: only {reason}")
     _unlink(path)
     return True

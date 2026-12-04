@@ -307,11 +307,23 @@ class NoLane(unittest.TestCase):
     """Which non-feature PRs need no lane run: only Markdown off the website, and version strings."""
 
     def test_an_agent_skill_file_alone_needs_no_lane(self):          # #4058
-        self.assertEqual(w.no_lane_reason([".opencode/skills/platinum-flow-testing/SKILL.md"]), "1 Markdown file(s)")
+        self.assertEqual(w.no_lane_reason([".opencode/skills/platinum-flow-testing/SKILL.md"]), "1 .md file(s)")
 
     def test_an_sdk_release_needs_no_lane(self):                       # #4048
         self.assertEqual(w.no_lane_reason(SDK_RELEASE_FILES, SDK_RELEASE_DIFF),
-                         "3 Markdown file(s) and version strings in 4 file(s)")
+                         "3 .md, version lines in 4 file(s)")
+
+    def test_agent_skills_with_their_symlinks_a_gitignore_and_the_pr_template_need_no_lane(self):   # #4004
+        files = [".agents/skills/create-pr/SKILL.md", ".agents/skills/testing/SKILL.md", ".claude/skills/create-pr",
+                 ".claude/skills/testing", ".github/pull_request_template.md", ".gitignore", ".opencode/skills/create-pr",
+                 ".opencode/skills/testing", "AGENTS.md", "CLAUDE.md"]
+        self.assertEqual(w.no_lane_reason(files), "5 .md, 5 agent-config/.gitignore file(s)")
+        r = f"✅ no lane run: only {w.no_lane_reason(files + SDK_RELEASE_FILES, SDK_RELEASE_DIFF)}, none read by the lane (release gate: whole suite)"
+        self.assertLessEqual(len(r), 139, r)
+
+    def test_a_dot_folder_that_only_looks_like_an_agent_folder_runs_the_lane(self):
+        for f in (".github/workflows/tests.yml", "apps/api/.claude.ts", "x/.agents/run.sh", ".gitignore.sh", ".gitattributes"):
+            self.assertIsNone(w.no_lane_reason([f]), f)
 
     def test_the_websites_markdown_still_runs_the_light_suite(self):
         for f in ("docs/codex.md", "apps/web/blog/claude-code-remote.md", "apps/web/content/x.mdx"):
@@ -432,11 +444,11 @@ class QueueOrder(unittest.TestCase):
         old, doc = "1" * 40, "2" * 40
         self.queued_as(f"3161-{old}", 9 * 3600, "regress")
         self.queued_as(f"4048-{doc}", 60, "regress")
-        w.no_lane_of = lambda pr, sha: "3 Markdown file(s)" if pr == 4048 else None
+        w.no_lane_of = lambda pr, sha: "3 .md file(s)" if pr == 4048 else None
         self.assertEqual(self.drain(), [("pr", 3161, old)])          # 4048 never took the lane
         r = json.load(open(os.path.join(self.res, f"{doc}.json")))
         self.assertEqual(r["state"], "success")
-        self.assertIn("no lane run: only 3 Markdown file(s)", r["description"])
+        self.assertIn("no lane run: only 3 .md file(s)", r["description"])
         self.assertLessEqual(len(r["description"]), 139)
         self.assertFalse(os.path.exists(os.path.join(self.q, f"4048-{doc}")))
 
@@ -444,7 +456,7 @@ class QueueOrder(unittest.TestCase):
         f = "f" * 40
         self.queued_as(f"4100-{f}", 60, "")
         asked = []
-        w.no_lane_of = lambda pr, sha: asked.append(pr) or "1 Markdown file(s)"
+        w.no_lane_of = lambda pr, sha: asked.append(pr) or "1 .md file(s)"
         self.assertEqual(self.drain(), [("pr", 4100, f)])
         self.assertEqual(asked, [])
 
@@ -460,7 +472,7 @@ class QueueOrder(unittest.TestCase):
         self.assertFalse(w.settled_without_lane(4200, r, os.path.join(self.q, f"4200-{r}"), now=1000))
         self.assertFalse(w.settled_without_lane(4200, r, os.path.join(self.q, f"4200-{r}"), now=1000 + 60))
         self.assertEqual(calls, [4200])                                # not again within the retry window
-        w.no_lane_of = lambda pr, sha: "1 Markdown file(s)"
+        w.no_lane_of = lambda pr, sha: "1 .md file(s)"
         self.assertTrue(w.settled_without_lane(4200, r, os.path.join(self.q, f"4200-{r}"),
                                                now=1000 + w.TRIAGE_RETRY_S))
 
