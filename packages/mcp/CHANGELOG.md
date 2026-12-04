@@ -6,6 +6,8 @@
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:
   these tools read cookies over CDP.
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
+  `console_events: true` to turn them on.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
   hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
 - `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with

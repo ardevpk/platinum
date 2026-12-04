@@ -636,6 +636,8 @@ export function registerBrowserTools(
         + 'verify signed agents recognise it as an automated agent. It says the browser is automated: leave it off unless the user asks.'),
       cdp_access: z.enum(['full', 'restricted']).optional().describe('restricted: every CDP client of the browser, these tools '
         + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
+      console_events: z.boolean().optional().describe('true: CDP clients get the page\'s console calls and uncaught errors, and pages can '
+        + 'tell a client is attached (sites flag "developer tools open"). Off by default, so sites cannot tell. Fixed at create.'),
       profile_id: profileId.optional().describe('A saved profile (bpf_…) to start from, signed in: its cookies and localStorage, or its whole profile directory. '
         + 'Sealed profiles are refused here: these tools read cookies over CDP.'),
       persist: z.boolean().optional().describe('With profile_id: every pause, delete, idle pause and maximum-run-time stop saves the browser into '
@@ -644,7 +646,7 @@ export function registerBrowserTools(
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, profile_id, persist }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, profile_id, persist }, extra) => {
     try {
       // A sealed profile's state never reaches a client that reads cookies over CDP, as these tools do.
       if (profile_id && (await client.browsers.profiles.get(profile_id)).exportable === false) {
@@ -654,7 +656,7 @@ export function registerBrowserTools(
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, profile_id, persist, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, profile_id, persist, ...(country ? { fingerprint: { country } } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
