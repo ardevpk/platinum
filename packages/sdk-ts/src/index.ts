@@ -246,6 +246,16 @@ export interface NetworkConfig {
 export interface ResidentialProxyConfig {
   /** ISO 3166-1 alpha-2 exit country, e.g. `'us'`. Absent = any country. */
   country?: string;
+  /** ISO 3166-2 exit state or region, e.g. `'US-CA'`. Targeting: off until the deployment turns it on. */
+  state?: string;
+  /** Exit city as commonly spelled in English, e.g. `'New York'`. Needs a country or a state. */
+  city?: string;
+  /** Autonomous system number of the exit's network, e.g. `7922` or `'AS7922'`. */
+  asn?: number | string;
+  /** `'residential'` (the default) or `'mobile'`. */
+  network?: 'residential' | 'mobile';
+  /** `true`: refuse an exit the lookup places outside the state or city (502 `proxy_exit_outside_target`). */
+  strict_target?: boolean;
   /** Hosts dialed directly, exact or `*.wildcard`. Added to the defaults. */
   bypass?: string[];
 }
