@@ -26,7 +26,7 @@ import { cfgNumber, K } from '../config';
 import { recordingStore, type RecordingStore } from './recordingStore';
 import { newDataKey, openDataKey, recordingAad, sealChunk, sealDataKey } from './recordingSeal';
 import {
-  CHUNK_RE, GUEST_ID_RE, PLACE_FILES_CMD, PREPARE_DIR_CMD, REC_CONFIG_FILE, REC_DIR, REC_JS, REC_JS_FILE,
+  CHUNK_RE, GUEST_ID_RE, PLACE_FILES_CMD, PREPARE_DIR_CMD, REC_CONFIG_FILE, REC_DIR, REC_JS, REC_JS_FILE, RELEASE_PAUSE_HOLD_CMD,
   RECORDER_DEFAULTS, chunkFile, guestDir, holdCmd, metaFile, parseMeta, readyCmd, recorderConfig, releaseCmd,
   type GuestMeta, type HoldReason, type RecorderSettings,
 } from './recordingGuest';
@@ -108,6 +108,13 @@ export async function holdRecorder(sandboxId: string, h: { until: number; reason
 export async function releaseRecorder(sandboxId: string, nonce: string): Promise<void> {
   try { await execInvm(sandboxId, releaseCmd(nonce), 10_000); }
   catch (e) { console.warn(`[browsers] recording hold ${nonce} on ${sandboxId}: release failed (${(e as Error).message}); it runs out by itself`); }
+}
+
+/** Best effort, after a resume: a pause's hold left in the guest is removed (recordingGuest.ts
+ *  RELEASE_PAUSE_HOLD_CMD), so the resumed browser records at once. One left behind runs out. */
+export async function releasePauseHold(sandboxId: string): Promise<void> {
+  try { await execInvm(sandboxId, RELEASE_PAUSE_HOLD_CMD, 10_000); }
+  catch (e) { console.warn(`[browsers] recording on ${sandboxId}: the pause's hold was not released (${(e as Error).message}); it runs out by itself`); }
 }
 
 /** A pause's hold lasts this long, so a pause that fails does not stop the recording for good. */

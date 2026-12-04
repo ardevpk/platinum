@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import {
   CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, fingerprintEnv, fingerprintFor,
+  HEADLESS_FRAME_HEIGHT, VIEWPORT_LIMITS, viewportEnv, viewportError, withViewport,
 } from './fingerprint';
 
 test('the same seed draws the same machine; another seed, another one', () => {
@@ -150,4 +151,41 @@ test('every generated country draws a zone in that country and leads with its ma
       expect(Intl.getCanonicalLocales(f.languages[0])).toEqual([f.languages[0]]);
     }
   }
+});
+
+test('a viewport sizes the window around it, on a screen that holds the window in its work area', () => {
+  for (const platform of PLATFORMS) for (let i = 0; i < 40; i++) {
+    const fp = fingerprintFor(`brw_vp_${i}`, { platform });
+    for (const vp of [{ width: 1280, height: 720 }, { width: 500, height: 300 }, { width: 1920, height: 1080 }, { width: 1366, height: 768 }]) {
+      const v = withViewport(fp, vp);
+      expect(v.window).toEqual({ width: vp.width, height: vp.height + HEADLESS_FRAME_HEIGHT });
+      expect(v.screen.width).toBeGreaterThanOrEqual(v.window.width);
+      expect(v.screen.height - v.workArea.top - v.workArea.bottom).toBeGreaterThanOrEqual(v.window.height);
+      // Only the screen and window move: the rest of the machine is the one drawn.
+      const { screen, window, ...rest } = v;
+      const { screen: s0, window: w0, ...rest0 } = fp;
+      expect(rest).toEqual(rest0);
+      // The drawn screen stays whenever it fits.
+      if (fp.screen.width >= v.window.width && fp.screen.height - fp.workArea.top - fp.workArea.bottom >= v.window.height) expect(screen).toEqual(fp.screen);
+    }
+  }
+  // A Linux 1366x768 draw asked for 1280x720 moves to the smallest common screen that holds 1280x863: 1600x900.
+  const small = { ...fingerprintFor('brw_vp_x', { platform: 'linux' }), screen: { width: 1366, height: 768 } };
+  expect(withViewport(small, { width: 1280, height: 720 }).screen).toEqual({ width: 1600, height: 900 });
+  // Nothing common is tall enough for 1920x1080 plus the frame on a Mac with its menu bar: a screen made to fit.
+  const mac = withViewport(fingerprintFor('brw_vp_y', { platform: 'mac' }), { width: 1920, height: 1080 });
+  expect(mac.screen).toEqual({ width: 2560, height: 1440 });
+  const env = fingerprintEnv(withViewport(small, { width: 1280, height: 720 }));
+  expect(env.PT_BROWSER_WINDOW).toBe(`1280,${720 + HEADLESS_FRAME_HEIGHT}`);
+  expect(env.PT_BROWSER_SCREEN).toBe('{0,0 1600x900 workAreaTop=32 workAreaBottom=0}');
+  expect(viewportEnv({ width: 800, height: 600 })).toEqual({ PT_BROWSER_SCREEN: `{0,0 800x${600 + HEADLESS_FRAME_HEIGHT} workAreaTop=0 workAreaBottom=0}`, PT_BROWSER_WINDOW: `800,${600 + HEADLESS_FRAME_HEIGHT}` });
+});
+
+test('a viewport outside what headless Chromium draws is refused, and said why', () => {
+  const L = VIEWPORT_LIMITS;
+  expect(viewportError({ width: L.minWidth, height: L.minHeight })).toBeNull();
+  expect(viewportError({ width: L.maxWidth, height: L.maxHeight })).toBeNull();
+  expect(viewportError({ width: 390, height: 844 })).toContain('viewport.width');
+  expect(viewportError({ width: 1280, height: 4000 })).toContain('viewport.height');
+  expect(viewportError({ width: 1280.5, height: 720 })).toContain('integer');
 });

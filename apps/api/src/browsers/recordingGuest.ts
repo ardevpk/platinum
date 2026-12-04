@@ -90,6 +90,13 @@ export function releaseCmd(nonce: string): string[] {
   return ['sh', '-c', 'grep -q "\\"nonce\\":\\"$1\\"" "$2" 2>/dev/null && rm -f "$2"; exit 0', 'recording-release', nonce, HOLD];
 }
 
+/** Root, after a resume: a pause's hold removed (a handoff's stays). A pause that kept the guest's
+ *  memory resumes the recorder with that hold still on the disk under the same boot, and it would
+ *  record nothing until the hold ran out (the recorder drops it itself when it sees the clock
+ *  stepped; a pause too short to see is this one's). */
+export const RELEASE_PAUSE_HOLD_CMD: string[] = ['sh', '-c',
+  'grep -q -E "\\"reason\\":\\"(paused|deleted)\\"" "$1" 2>/dev/null && rm -f "$1"; exit 0', 'recording-resume', HOLD];
+
 /** The meta.json the recorder keeps per recording, as far as the control plane reads it. Every
  *  value is the guest's, so each is checked and bounded before it is used. */
 export type GuestMeta = {

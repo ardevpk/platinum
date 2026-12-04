@@ -218,8 +218,12 @@ export const COMPONENTS: Record<string, JSON> = {
       updated_at: { type: 'string' },
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
       record: { type: 'boolean', description: 'Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.' },
+      viewport: {
+        type: ['object', 'null'], description: 'The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.',
+        properties: { width: { type: 'integer' }, height: { type: 'integer' } }, required: ['width', 'height'],
+      },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata', 'record'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata', 'record', 'viewport'],
   },
   BrowserRecording: {
     type: 'object',
@@ -1698,8 +1702,19 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       record: {
         type: 'boolean', default: false,
         description: 'Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser\'s own recorder outside every page, '
-          + 'so no page can detect it. A still tab costs nothing; a changing one is taken at up to 5 frames a second. Recordings are kept 7 days after they end. '
+          + 'so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. '
           + 'Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.',
+      },
+      viewport: {
+        type: 'object', additionalProperties: false,
+        description: 'The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen '
+          + 'the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing '
+          + 'is emulated, so a page reads the same size from every API. Default: the fingerprint\'s drawn window. 400 for a headful browser, whose window fills its 1920x1080 display.',
+        properties: {
+          width: { type: 'integer', minimum: 500, maximum: 1920, description: 'CSS pixels. Headless Chromium draws no window narrower than 500.' },
+          height: { type: 'integer', minimum: 300, maximum: 1080 },
+        },
+        required: ['width', 'height'],
       },
     },
   },

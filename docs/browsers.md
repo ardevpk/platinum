@@ -102,6 +102,8 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `web_bot_auth: { key_id }` | Signs under one of your organization's own keys instead. See [Web Bot Auth](#web-bot-auth). |
 | `web_bot_auth` | `true` signs every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the platform's key. Keys are published at `/.well-known/http-message-signatures-directory`. `400 web_bot_auth_unavailable` when the installation has no key. |
 | `metadata` | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](#tag-browsers-and-profiles). CLI: `--metadata key=value`, repeatable. |
+| `record` | `true` records the browser's screen as an MP4 while it runs. See [Record a session](#record-a-session). Default `false`. CLI: `--record`. |
+| `viewport` | `{ "width", "height" }`: the page's viewport in a headless browser. See [Viewport](#viewport). CLI: `--viewport 1280x720`. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
 ### Headful browsers
@@ -117,6 +119,26 @@ browser = client.browsers.create(headful=True)
 ```bash
 pt browser create --headful
 ```
+
+### Viewport
+
+`viewport` sets the size a page reads as its viewport (`window.innerWidth` x `innerHeight`), in CSS pixels. The width is 500 to 1920 and the height 300 to 1080.
+
+```ts
+const browser = await client.browsers.create({ viewport: { width: 1280, height: 720 } });
+```
+```python
+browser = client.browsers.create(viewport={"width": 1280, "height": 720})
+```
+```bash
+pt browser create --viewport 1280x720
+```
+
+Platinum sizes the browser's window around the viewport. Nothing is emulated, so the first tab, every new tab and every new browser context (Playwright's `newContext()`) open at that size. A page reads the same size from every API: `innerWidth`, the layout viewport and CSS media queries. The screen the [fingerprint](#fingerprint) reports always holds the window. It keeps its drawn screen when the window fits, and otherwise takes the smallest common screen that does.
+
+A viewport needs a headless browser. A [headful](#headful-browsers) browser's window fills its 1920x1080 display, so `viewport` with `headful: true` answers `400`. `get` and `list` return the `viewport` you asked for, or `null`.
+
+If your client sets a viewport itself, such as Playwright's default 1280x720 for `newContext()`, it overrides this one in that context with emulation. Pass `viewport: null` to `newContext()` to keep the browser's.
 
 ### Browser images
 
@@ -585,6 +607,75 @@ A session on one of Chromium's own pages (`chrome://`, the new tab page), a `fil
 Two more methods are answered by Platinum, not Chromium. `Platinum.getLiveInfo` returns the link's mode, expiry and active handoff. `Platinum.completeHandoff` with `{"result": "done"}` ends the handoff from its own link. The link also receives `Platinum.handoffStarted` and `Platinum.handoffEnded` events.
 
 The live view uses CDP screencast frames, so it shows page content only. Native pickers, permission prompts and file choosers do not appear.
+
+## Record a session
+
+A browser created with `record: true` records what its screen shows while it runs: the tab your agent is on, as an H.264 MP4. Watch it later to see what the agent did.
+
+```ts
+const browser = await client.browsers.create({ record: true });
+// ... drive it, then pause or delete it ...
+const { rows } = await client.browsers.recordings.list(browser.id);
+const rec = await client.browsers.recordings.get(browser.id, rows[0].id);
+// rec.url plays in a <video> element, or downloads, until rec.url_expires_at.
+```
+```python
+browser = client.browsers.create(record=True)
+# ... drive it, then pause or delete it ...
+rows = client.browsers.recordings.list(browser["id"])["rows"]
+rec = client.browsers.recordings.get(browser["id"], rows[0]["id"])
+# rec["url"] plays in a <video> element, or downloads, until rec["url_expires_at"].
+```
+```bash
+pt browser create --record
+pt browser recording list brw_01...
+pt browser recording download brw_01... brec_01... --out session.mp4
+```
+```curl
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID/recordings" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID/recordings/$RECORDING_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+### What is recorded
+
+The recording shows the tab the agent last opened, navigated or retitled, and follows it to a new tab. It is the picture the [live view](#live-view) shows, scaled to fit 1280x800. While the tab changes, the recorder takes up to 5 frames a second. While it stays the same, the recorder looks every 2 seconds and stores nothing new. Recording costs CPU: on a browser's 2 vCPUs, a page that animates without pause used about 0.4 of a core more, and a still page about 0.1. Most of it is the video encoder, which runs at the lowest priority and yields to Chromium. While the browser's CPU is busy, the recorder takes one frame a second.
+
+Pages cannot detect the recording. The recorder runs in the browser beside Chromium, outside every page. It takes screenshots of the tab as Chromium drew it. It runs no script in any page, enables no CDP domain, never starts a screencast (which slows a page that animates) and never emulates a size (which a page can see). With and without the recorder, a page sees the same events (visibility, focus, resize, its visual viewport), the same `visibilityState`, `hasFocus()`, size and globals, and it draws its animation frames at the same rate.
+
+### When a recording starts and ends
+
+A recording starts when the browser starts running, and ends when:
+
+- the browser is paused, by you, its idle timeout or its maximum run time. Resuming starts a new recording.
+- a [handoff](#hand-off-to-a-person) with `block: "all"` starts. Nothing is recorded while the person types, and a new recording starts when the handoff ends. If the recording cannot be paused, the handoff is refused with `502 browser_recording_hold_failed`, so nothing the person types is recorded.
+- it reaches 240 minutes or 1 GiB. The next one starts at once.
+- the browser is deleted. Its recordings are kept until they expire.
+
+| Field | Meaning |
+|---|---|
+| `status` | `recording` while the browser runs (the MP4 holds what is stored so far), then `ready`. |
+| `end_reason` | `paused`, `deleted`, `handoff`, `limit`, or `error` if the recorder failed. `null` while recording. |
+| `duration_ms`, `size_bytes`, `width`, `height` | The MP4's length, size and frame size. |
+| `url` | The MP4, on `get` only. It works without a credential until `url_expires_at`, 6 hours later, and serves byte ranges, so players can seek. Add `&download=1` to download it as a file. `null` until anything is stored. |
+| `expires_at` | When the recording is deleted: 7 days after it ended. |
+
+While the browser runs, its video is stored within about a minute. When you pause or delete a browser, the rest is stored before it stops. A browser paused by its idle timeout or maximum run time may keep its last seconds in the browser. They are added to the recording the next time it runs.
+
+### Delete a recording
+
+`DELETE /v1/browsers/{id}/recordings/{recording_id}` deletes a recording at once. Each recording's video is encrypted under its own key, and deleting the recording erases the key first.
+
+```ts
+await client.browsers.recordings.delete(browser.id, rec.id);
+```
+```python
+client.browsers.recordings.delete(browser["id"], rec["id"])
+```
+```bash
+pt browser recording rm brw_01... brec_01...
+```
+
+Anyone who can read a browser (`browsers:read`) can list and watch its recordings. Deleting one needs `browsers:write`. A recording URL is a credential for its 6 hours: share it only with people who may watch the session. Recordings work with [restricted CDP](#restricted-cdp), proxies and saved profiles. They hold the screen only, never cookies, storage or request bodies. Storage of recordings is metered and appears in your billing events, currently at $0.
 
 ## Delete a browser
 
@@ -1147,6 +1238,9 @@ Errors use the standard `{ error, code }` shape.
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
+| `browser_recording_failed` | 502 | `record: true`, and the recorder did not start in the new browser. Nothing is left behind. |
+| `browser_recording_hold_failed` | 502 | A handoff with `block: "all"` on a recorded browser, and the recording could not be paused. The handoff was not started. |
+| `browser_recording_unavailable` | 503 | `record: true`, and the region cannot reach the object storage that recordings are kept in. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
 | `browser_template_unavailable` | 503 | The [browser image](#browser-images) is still being built, which takes a few minutes, or its build failed and is being retried. Retry after `Retry-After` seconds. |
@@ -1167,5 +1261,8 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Metadata filter keys per `list` | 5 |
+| Viewport | 500 to 1920 wide, 300 to 1080 high, headless only |
+| Recording | Up to 5 frames a second, scaled to fit 1280x800; 240 minutes or 1 GiB each; kept 7 days after it ends |
+| Recording URL lifetime | 6 hours |
 
 A browser is billed as a sandbox of its size. See [billing](billing.md).

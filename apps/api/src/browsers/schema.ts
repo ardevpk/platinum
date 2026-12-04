@@ -53,6 +53,8 @@ export const browsers = pgTable('browsers', {
   metadata: jsonb('metadata').$type<Record<string, string>>(),
   // Created with record: true (browsers/recordings.ts): the guest runs the recorder.
   record: boolean('record').notNull().default(false),
+  // The page's viewport the create asked for (fingerprint.ts withViewport); null: the drawn one.
+  viewport: jsonb('viewport').$type<{ width: number; height: number }>(),
   // Who reads the guest's recordings out right now (recordings.ts collect): one control-plane
   // process at a time per browser, until this passes.
   recordingLeaseUntil: timestamp('recording_lease_until', { withTimezone: true }),

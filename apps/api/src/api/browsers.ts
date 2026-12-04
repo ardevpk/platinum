@@ -56,6 +56,9 @@ const CreateFields = z.object({
   metadata: MetadataBody.optional(),
   // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
   record: z.boolean().optional(),
+  // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
+  // withViewport); bounds are checked by the create, which words them.
+  viewport: z.object({ width: z.number().int(), height: z.number().int() }).strict().optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own

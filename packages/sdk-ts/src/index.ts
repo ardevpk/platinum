@@ -1023,6 +1023,17 @@ export interface Browser {
   updated_at: string;
   /** The tags the create gave (`{}` for none). List one end user's browsers with `list({ metadata })`. */
   metadata: Record<string, string>;
+  /** Created with `record: true`: its running periods are recorded (`browsers.recordings`). */
+  record?: boolean;
+  /** The page viewport the create asked for; null: the window its fingerprint drew. */
+  viewport?: BrowserViewport | null;
+}
+
+/** A headless browser's page viewport (`window.innerWidth` x `innerHeight`), in CSS pixels:
+ *  width 500-1920, height 300-1080. */
+export interface BrowserViewport {
+  width: number;
+  height: number;
 }
 
 /** An estimate of a browser's usage and cost since it was created (`browsers.get`). Running time
@@ -1191,6 +1202,9 @@ export interface BrowserCreateOptions {
   /** Record every running period as an H.264 MP4: the pixels of the tab the agent is on, taken
    *  outside every page, so no page can detect it (`browsers.recordings`). Default false. */
   record?: boolean;
+  /** The page viewport of a headless browser (`window.innerWidth` x `innerHeight`). The window is
+   *  sized around it, nothing is emulated, and every tab opens at it. Default: the fingerprint's. */
+  viewport?: BrowserViewport;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1776,6 +1790,7 @@ export class Platinum {
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       if (opts?.record !== undefined) body.record = opts.record;
+      if (opts?.viewport !== undefined) body.viewport = opts.viewport;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,

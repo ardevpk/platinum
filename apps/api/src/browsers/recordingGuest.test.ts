@@ -4,7 +4,10 @@
 
 import { expect, test } from 'bun:test';
 import { createRequire } from 'node:module';
-import { parseMeta, holdCmd, releaseCmd, GUEST_ID_RE, REC_JS, recorderConfig, RECORDER_DEFAULTS } from './recordingGuest';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseMeta, holdCmd, releaseCmd, GUEST_ID_RE, REC_JS, recorderConfig, RECORDER_DEFAULTS, RELEASE_PAUSE_HOLD_CMD } from './recordingGuest';
 
 const rec = createRequire(import.meta.url)('./guest/recorder.cjs');
 const now = Date.now();
@@ -36,9 +39,13 @@ test('a hold names its nonce and reason as arguments, never in the script; a bad
 });
 
 test('the recorder ships as written and takes its settings from one JSON file', () => {
-  expect(REC_JS).toContain('Page.startScreencast');
-  // Never anything that reaches a page's script context.
-  for (const domain of ['Runtime.enable', 'Debugger.enable', 'addScriptToEvaluateOnNewDocument', 'Runtime.evaluate', 'Page.addScriptToEvaluate']) expect(REC_JS).not.toContain(domain);
+  // Frames are screenshots of the viewport as drawn. Never a screencast (it copies every frame a page
+  // draws: an animating page lost a third of its frame rate on the guest), never a clip or any
+  // emulation (a page can see those change), never anything that reaches a page's script context.
+  const sent = [...REC_JS.matchAll(/send\('([A-Za-z]+\.[A-Za-z]+)'/g)].map((m) => m[1]).sort();
+  expect([...new Set(sent)]).toEqual(['Page.captureScreenshot', 'Target.attachToTarget', 'Target.detachFromTarget', 'Target.getTargets', 'Target.setDiscoverTargets']);
+  const code = REC_JS.split('\n').filter((l) => !l.trimStart().startsWith('//') && !l.trimStart().startsWith('*')).join('\n');
+  for (const never of ['startScreencast', 'Emulation.', 'clip:', 'Runtime.', 'Debugger.', 'DOM.', 'Page.enable', 'addScriptToEvaluate']) expect(code).not.toContain(never);
   expect(JSON.parse(recorderConfig(RECORDER_DEFAULTS))).toEqual({ dir: '/var/lib/pt-recorder', ...RECORDER_DEFAULTS });
 });
 
@@ -73,4 +80,31 @@ test('whole MP4 boxes: a chunk is cut only after a whole fragment, and a torn bo
   // A size field smaller than a box header ends the walk.
   const bad = Buffer.from(stream); bad.writeUInt32BE(3, 12 + 28);
   expect(rec.wholeBoxes(bad, true)).toBe(0);
+});
+
+test('a resume removes a pause\'s hold, never a handoff\'s; the file is an argument', () => {
+  expect(RELEASE_PAUSE_HOLD_CMD.slice(3)).toEqual(['recording-resume', '/var/lib/pt-recorder/hold']);
+  const dir = mkdtempSync(join(tmpdir(), 'rec-hold-')), hold = join(dir, 'hold');
+  const left = (reason: string) => {
+    writeFileSync(hold, JSON.stringify({ until: now + 60_000, reason, nonce: 'n1', boot: 'b' }));
+    expect(Bun.spawnSync([...RELEASE_PAUSE_HOLD_CMD.slice(0, 4), hold]).exitCode).toBe(0);
+    return existsSync(hold);
+  };
+  expect({ paused: left('paused'), deleted: left('deleted'), handoff: left('handoff') }).toEqual({ paused: false, deleted: false, handoff: true });
+  rmSync(hold, { force: true });
+  expect(Bun.spawnSync([...RELEASE_PAUSE_HOLD_CMD.slice(0, 4), hold]).exitCode).toBe(0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('a pause that kept memory: a wall clock stepped away from the monotonic one ends the recording where the guest stopped', () => {
+  const limit = 5000;
+  // 250 ms later on both clocks, or an event loop stalled 30 s (both moved): no step.
+  expect(rec.stepOf(now, 1000, now + 250, 1250, limit)).toBe(0);
+  expect(rec.stepOf(now, 1000, now + 30_000, 31_000, limit)).toBe(0);
+  // Frozen for an hour and stepped forward on resume: the time the guest had reached before it.
+  expect(rec.stepOf(now, 1000, now + 3_600_000 + 400, 1400, limit)).toBe(now + 400);
+  // Stepped back as far, the same; a slew of a second or two is not a step.
+  expect(rec.stepOf(now, 1000, now - 60_000, 1100, limit)).toBe(now + 100);
+  expect(rec.stepOf(now, 1000, now + 2250, 1250, limit)).toBe(0);
+  expect(REC_JS).toContain('checkClock();');
 });

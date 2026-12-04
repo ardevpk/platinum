@@ -189,6 +189,8 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser live-url <id> [--mode view\|control] [--ttl seconds] [--cdp]` | Print a live link's page, or its scoped CDP URL with `--cdp`. See [Live view](browsers.md#live-view). |
 | `pt browser revoke-live-url <id> <link-id>` | Revoke one live link. Open connections on it close. |
 | `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | Hand the browser to a person and back. `start` prints their control link. |
+| `pt browser create --record` / `--viewport WIDTHxHEIGHT` | Record the browser's screen while it runs / set a headless browser's page viewport. See [Record a session](browsers.md#record-a-session) and [Viewport](browsers.md#viewport). |
+| `pt browser recording list <id>` / `get <id> <recording-id>` / `download <id> <recording-id> [--out file]` / `rm <id> <recording-id>` | List a browser's recordings / print one's MP4 URL / write its MP4 to a file (mode 0600; `-` for stdout) / delete it. |
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |
 | `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
 | `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manage saved profiles. `--sealed` makes a profile that no key can download. |

@@ -637,7 +637,8 @@ class _AsyncBrowsers:
                metadata: Optional[Dict[str, str]] = None,
                max_duration_minutes: Optional[int] = None,
                on_expire: Optional[str] = None,
-               record: Optional[bool] = None) -> dict[str, Any]:
+               record: Optional[bool] = None,
+               viewport: Optional[Dict[str, int]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -665,13 +666,17 @@ class _AsyncBrowsers:
         the server pauses it, or deletes it with ``on_expire="delete"``. The clock starts when it
         is ready and again at each resume. Omitted: no limit.
         ``record=True`` records every running period as an H.264 MP4 of the tab the agent is on,
-        taken outside every page so no page can detect it (``browsers.recordings``)."""
+        taken outside every page so no page can detect it (``browsers.recordings``).
+        ``viewport`` (``{"width": 1280, "height": 720}``, width 500-1920, height 300-1080) is a headless
+        browser's page viewport (``window.innerWidth`` x ``innerHeight``): the window is sized around
+        it, nothing is emulated, and every tab opens at it. Omitted: the fingerprint's window."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
-                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record}),
+                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record,
+                           "viewport": viewport}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

@@ -1,5 +1,5 @@
 {
-  "id": "54ea1672-318d-4213-bd12-f8e2e02a58a3",
+  "id": "44e33c54-0e3f-45a0-bfc3-2444b83c591d",
   "prevId": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "version": "7",
   "dialect": "postgresql",
@@ -4921,6 +4921,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "viewport": {
+          "name": "viewport",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         },
         "recording_lease_until": {
           "name": "recording_lease_until",

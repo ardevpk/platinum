@@ -5,7 +5,9 @@
 // so its recording ends, reads the chunks out, then pauses (and releases the hold if the pause
 // fails); a delete does the same and ends what is still open as deleted. A handoff with block "all"
 // holds the recorder before the person gets the link and releases it when it ends; one that cannot
-// hold it is not started. The sandbox layer is faked at internalRequest, the guest at invmAgent.
+// hold it is not started. A resume removes a pause's hold left in the guest. A viewport is kept,
+// returned, and sizes the window the guest's Chromium starts with; headful or out of bounds is a 400
+// before anything exists. The sandbox layer is faked at internalRequest, the guest at invmAgent.
 //
 // Installs module mocks: run in its own process (scripts/test-isolated.sh does).
 
@@ -16,6 +18,7 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { BROWSER_TEMPLATE } from './image';
 import { REC_CONFIG_FILE, REC_JS, REC_JS_FILE } from './recordingGuest';
+import { HEADLESS_FRAME_HEIGHT } from './fingerprint';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 process.env.EDGE_HMAC_SECRET ??= 'rec-life-test-' + 'x'.repeat(40);
@@ -23,12 +26,14 @@ process.env.EDGE_HMAC_SECRET ??= 'rec-life-test-' + 'x'.repeat(40);
 const pg = intPg();
 const steps: { op: string; args?: string[]; path?: string; body?: string }[] = [];
 let readyExit = 0, holdExit = 0, pauseStatus = 200;
+let lastCreate: any = null;
 const guest = new Map<string, Uint8Array>();
 
 mock.module('../compat/core/dispatch', () => ({
   internalRequestRaw: async () => { throw new Error('unused'); },
   internalRequest: async (auth: any, method: string, path: string, body?: any, _query?: any, service?: any) => {
     if (method === 'POST' && path === '/') {
+      lastCreate = body;
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
       await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([3000])},
                  metadata = ${pg.json({ ...(service ?? {}), exposures: { 3000: { public: false, has_token: true, generation: 0 } } })} WHERE id = ${id}`;
@@ -39,6 +44,11 @@ mock.module('../compat/core/dispatch', () => ({
       if (pauseStatus >= 400) return { status: pauseStatus, body: { error: 'host refused', code: 'host_error' } };
       await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${path.split('/')[1]}`;
       return { status: 200, body: { state: 'stopped' } };
+    }
+    if (method === 'POST' && path.endsWith('/resume')) {
+      steps.push({ op: 'resume' });
+      await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: { state: 'running' } };
     }
     if (method === 'DELETE' && !path.includes('/expose/')) {
       steps.push({ op: 'delete' });
@@ -56,6 +66,7 @@ mock.module('../invmAgent', () => ({
     // args: [until, reason, nonce]
     if (cmd[3] === 'recording-hold') { steps.push({ op: 'hold', args: cmd.slice(5, 8) }); return { ok: true, exit_code: holdExit, stdout: '' }; }
     if (cmd[3] === 'recording-release') { steps.push({ op: 'release', args: cmd.slice(4) }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[3] === 'recording-resume') { steps.push({ op: 'release-pause', args: cmd.slice(4) }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (script.includes('/var/lib/pt-recorder') && script.includes('chown -h nobody')) { steps.push({ op: 'prepare-dir' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (script.includes(`mv -f ${REC_JS_FILE}.new ${REC_JS_FILE}`)) { steps.push({ op: 'place', body: script }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (script.includes('/var/lib/pt-recorder/.ready')) { steps.push({ op: 'ready' }); return { ok: true, exit_code: readyExit, stdout: '' }; }
@@ -240,4 +251,60 @@ dbTest('a handoff with block "all" holds the recorder before the person gets the
   expect(e.code).toBe('browser_recording_hold_failed');
   const [state] = await pg`SELECT value FROM region_state WHERE key = ${`browser.handoff.${b.sandbox_id}`}`;
   expect(state.value.status).toBe('failed');
+});
+
+dbTest('a resume of a recorded browser removes the pause\'s hold, so it records again at once; an unrecorded one is left alone', async () => {
+  reset();
+  const b = (await call('POST', '/v1/browsers', { record: true })).body;
+  finished('paused');
+  expect((await call('POST', `/v1/browsers/${b.id}/pause`)).status).toBe(200);
+  steps.length = 0;
+  const r = await call('POST', `/v1/browsers/${b.id}/resume`);
+  expect(r.status).toBe(200);
+  expect(ops()).toEqual(['resume', 'release-pause']);
+  expect(steps[1]!.args).toEqual(['/var/lib/pt-recorder/hold']);
+
+  reset();
+  const plain = (await call('POST', '/v1/browsers', {})).body;
+  expect((await call('POST', `/v1/browsers/${plain.id}/pause`)).status).toBe(200);
+  steps.length = 0;
+  expect((await call('POST', `/v1/browsers/${plain.id}/resume`)).status).toBe(200);
+  expect(ops()).toEqual(['resume']);
+});
+
+dbTest('a viewport is kept, returned, and sizes the window Chromium starts with; headful or out of bounds is refused before anything exists', async () => {
+  reset();
+  const r = await call('POST', '/v1/browsers', { viewport: { width: 1280, height: 720 } });
+  expect(r.status).toBe(201);
+  expect(r.body.viewport).toEqual({ width: 1280, height: 720 });
+  expect((await call('GET', `/v1/browsers/${r.body.id}`)).body.viewport).toEqual({ width: 1280, height: 720 });
+  const env = lastCreate.envVars;
+  expect(env.PT_BROWSER_WINDOW).toBe(`1280,${720 + HEADLESS_FRAME_HEIGHT}`);
+  const [, sw, sh, top, bottom] = /^\{0,0 (\d+)x(\d+) workAreaTop=(\d+) workAreaBottom=(\d+)\}$/.exec(env.PT_BROWSER_SCREEN)!.map(Number);
+  expect(sw).toBeGreaterThanOrEqual(1280);
+  expect(sh - top - bottom).toBeGreaterThanOrEqual(720 + HEADLESS_FRAME_HEIGHT);
+  // The whole fingerprint the CDP proxy reads carries the same window.
+  expect(JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString()).window).toEqual({ width: 1280, height: 720 + HEADLESS_FRAME_HEIGHT });
+  expect((await call('POST', '/v1/browsers', {})).body.viewport).toBeNull();
+
+  // fingerprint: false: the window, on a screen exactly its size; nothing else of a fingerprint.
+  const bare = await call('POST', '/v1/browsers', { viewport: { width: 1024, height: 640 }, fingerprint: false });
+  expect(bare.status).toBe(201);
+  expect(lastCreate.envVars.PT_BROWSER_WINDOW).toBe(`1024,${640 + HEADLESS_FRAME_HEIGHT}`);
+  expect(lastCreate.envVars.PT_BROWSER_SCREEN).toBe(`{0,0 1024x${640 + HEADLESS_FRAME_HEIGHT} workAreaTop=0 workAreaBottom=0}`);
+  expect(lastCreate.envVars.PT_BROWSER_FP).toBeUndefined();
+
+  const before = (await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${org}`)[0].n;
+  for (const [body, says] of [
+    [{ viewport: { width: 1280, height: 720 }, headful: true }, 'headless'],
+    [{ viewport: { width: 390, height: 844 } }, 'viewport.width'],
+    [{ viewport: { width: 1280, height: 2000 } }, 'viewport.height'],
+    [{ viewport: { width: 1280 } }, 'viewport'],
+    [{ viewport: { width: 1280, height: 720, scale: 2 } }, 'viewport'],
+  ] as const) {
+    const bad = await call('POST', '/v1/browsers', body);
+    expect([bad.status, bad.body.code]).toEqual([400, 'bad_request']);
+    expect(bad.body.error).toContain(says);
+  }
+  expect((await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${org}`)[0].n).toBe(before);
 });

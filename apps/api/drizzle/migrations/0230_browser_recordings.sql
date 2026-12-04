@@ -1,9 +1,10 @@
--- Session recordings of browsers created with record: true (browsers/recordings.ts). Expand-only.
+-- Session recordings of browsers created with record: true (browsers/recordings.ts), and the
+-- viewport a create may choose (browsers/fingerprint.ts withViewport). Expand-only.
 --
 -- browser_recordings and browser_recording_chunks are REGIONAL (db/ownership.ts), with the
 -- browsers they record; the video is in the region's bucket, sealed per recording. browsers gains
--- two columns: `record` (false for every existing browser, a catalog-only ADD COLUMN with a
--- constant default) and the collector's lease (nullable, no default).
+-- three columns: `record` (false for every existing browser, a catalog-only ADD COLUMN with a
+-- constant default), the collector's lease and the create's `viewport` (both nullable, no default).
 --
 -- Storage billing: a recording's sealed bytes bill as stored GiB-hours through the volume meter,
 -- like a Worker folder: resource_kind 'browser_recording', source 'browser_recordings', at
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS "browser_recordings" (
 --> statement-breakpoint
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "record" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "recording_lease_until" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "viewport" jsonb;--> statement-breakpoint
 DO $$ BEGIN
  ALTER TABLE "browser_recording_chunks" ADD CONSTRAINT "browser_recording_chunks_recording_id_browser_recordings_id_fk" FOREIGN KEY ("recording_id") REFERENCES "public"."browser_recordings"("id") ON DELETE no action ON UPDATE no action;
 EXCEPTION

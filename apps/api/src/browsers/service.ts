@@ -32,11 +32,14 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
-import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
+import {
+  checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, viewportEnv, viewportError, withViewport,
+  type Fingerprint, type FingerprintInput, type Viewport,
+} from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
-import { finishRecording, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
+import { finishRecording, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
 import { recordingStore } from './recordingStore';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -100,6 +103,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     metadata: metadataView(b.metadata),
     // Created with record: true: its running periods are recorded (recordings.ts).
     record: b.record,
+    // The page's viewport the create asked for; null: the fingerprint's drawn window.
+    viewport: b.viewport ?? null,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
@@ -468,6 +473,8 @@ type CreateInput = {
   metadata?: Metadata;
   /** Record every running period as video (recordings.ts). */
   record?: boolean;
+  /** The page's viewport, headless only (fingerprint.ts withViewport). */
+  viewport?: Viewport;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -494,13 +501,18 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
+  if (input.viewport) {
+    if (input.headful) throw new BrowserError(400, 'bad_request', 'viewport is for headless browsers: a headful browser\'s window fills its 1920x1080 display');
+    const why = viewportError(input.viewport);
+    if (why) throw new BrowserError(400, 'bad_request', why);
+  }
   // Recordings are stored in this region's bucket: without one, refused before anything is made.
   if (input.record && !recordingStore()) {
     throw new BrowserError(503, 'browser_recording_unavailable', 'session recording needs object storage, which this region cannot reach right now');
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  // A proxy, request signing, restricted CDP and recording all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.record);
+  // A proxy, request signing, restricted CDP, recording and a viewport all need the current recipe's guest.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.record || !!input.viewport);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
@@ -508,7 +520,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    metadata: input.metadata ?? null, record: !!input.record,
+    metadata: input.metadata ?? null, record: !!input.record, viewport: input.viewport ?? null,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -563,7 +575,7 @@ async function initialize(
         screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
         workArea: { top: 0, bottom: 0 },
         window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
-      } : drawn;
+      } : input.viewport ? withViewport(drawn, input.viewport) : drawn;
     };
     const fp = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null : draw(fpIn);
     // No place named by the caller or known from the proxy: the exit's, once the check finds it.
@@ -582,7 +594,8 @@ async function initialize(
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     const envVars = {
-      ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
+      ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
+      ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
     };
     const res = await sbxCall(auth, 'POST', '/', {
@@ -831,6 +844,8 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   } catch (e) {
     throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
   }
+  // A pause that kept memory resumes the recorder under the pause's hold: it records again at once.
+  if (row.record) await releasePauseHold(sid);
   return withCdp(await loadView(auth, id), await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
 

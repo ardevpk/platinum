@@ -1917,6 +1917,11 @@ export interface components {
             };
             /** @description Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings. */
             record: boolean;
+            /** @description The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew. */
+            viewport: {
+                width: number;
+                height: number;
+            } | null;
         };
         /** @description One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete. */
         BrowserRecording: {
@@ -5131,10 +5136,16 @@ export interface operations {
                         [key: string]: string;
                     };
                     /**
-                     * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A still tab costs nothing; a changing one is taken at up to 5 frames a second. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
+                     * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
                      * @default false
                      */
                     record?: boolean;
+                    /** @description The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing is emulated, so a page reads the same size from every API. Default: the fingerprint's drawn window. 400 for a headful browser, whose window fills its 1920x1080 display. */
+                    viewport?: {
+                        /** @description CSS pixels. Headless Chromium draws no window narrower than 500. */
+                        width: number;
+                        height: number;
+                    };
                 };
             };
         };
