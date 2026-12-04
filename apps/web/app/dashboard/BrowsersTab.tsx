@@ -13,6 +13,8 @@ import { AddIcon } from '@/components/add-icon';
 import { reportPageError } from '@/lib/page-error';
 import { keyParams, mouseParams, wheelParams } from './live-session';
 import { useLiveView } from './use-live';
+import { ScreenView } from './screen-view';
+import { showScreen } from './screen';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
 //
@@ -84,6 +86,11 @@ const topToast = (text, sub) => pushTop?.(text, sub);
 // the embeddable page (app/live) runs. It connects with a control live link, not the browser's
 // CDP URL: the panel never holds a credential that can read cookies, and a person driving from
 // here is not held back by a handoff, as the browser's own CDP clients are.
+//
+// A headful browser's screen is its display stream instead (screen-view.tsx: noVNC, the whole
+// window at the display's pace), once it connects; the CDP socket stays for the tab strip, the
+// address bar and the activity, and stops screencasting. A browser whose stream does not connect
+// (headless, or started before display streaming) keeps the CDP screencast.
 
 function Fav({ url }) {
   const host = /^https?:/i.test(url || '') ? hostOf(url) : '';
@@ -97,9 +104,31 @@ function useLive(api, browser) {
     active: browser.status === 'running',
     mint: async () => {
       const r = await api.post(`/v1/browsers/${browser.id}/live-url`, { mode: 'control', ttl_seconds: 900 }, { quiet: true });
-      return { url: r.cdp_url, exp: r.expires_at };
+      return { url: r.cdp_url, exp: r.expires_at, screen: r.screen_url ?? null };
     },
   });
+}
+
+// The display stream's state for one browser's live view (screen.ts), shared by the panel and the
+// enlarged window, which never both hold a stream: the panel's closes while the window is open.
+// A new URL (a reconnect) starts over. Once the stream is live the CDP view stops screencasting;
+// once it has failed the screencast is the view.
+function useScreen(live, running) {
+  const [st, setSt] = useState({ url: null, state: 'off' });
+  const state = st.url === live.screenUrl ? st.state : 'off';
+  const on = running && showScreen(live.screenUrl, state);
+  useEffect(() => { live.setScreenShown(on && state === 'live'); }, [on, state]);   // eslint-disable-line react-hooks/exhaustive-deps
+  return on ? { url: live.screenUrl, state, onState: (s) => setSt({ url: live.screenUrl, state: s }) } : null;
+}
+
+// The display stream over the screen's box; a cover takes the clicks while it is not driven
+// (noVNC keeps every mouse event it sees, even view only).
+function ScreenLayer({ screen, control, cover, onCover }) {
+  const shown = screen.state === 'live';
+  return h(React.Fragment, null,
+    h(ScreenView, { url: screen.url, control, onState: screen.onState,
+      style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, background: shown ? '#000' : 'transparent' } }),
+    cover && h('div', { style: { position: 'absolute', inset: 0 }, onClick: onCover }));
 }
 
 // A canvas that receives every frame; a newly mounted one starts on the newest frame.
@@ -119,7 +148,7 @@ const dotClass = (live, status) => 'brw-dot ' + (status !== 'running' ? 'off' : 
 
 // The screen in the panel: a slim bar naming the watched tab above the whole
 // page, scaled to fit; a click enlarges it.
-function LiveScreen({ live, browser, onOpen }) {
+function LiveScreen({ live, browser, onOpen, screen }) {
   const running = browser.status === 'running';
   const cur = live.tabs.find((t) => t.id === live.watched);
   const isLive = running && live.state === 'live';
@@ -133,7 +162,8 @@ function LiveScreen({ live, browser, onOpen }) {
     h('div', { className: 'brw-screen' + (isLive ? ' is-live' : ' is-dim'), role: isLive ? 'button' : undefined, tabIndex: isLive ? 0 : -1,
       'aria-label': isLive ? 'enlarge live view' : undefined,
       onClick: () => isLive && onOpen(), onKeyDown: (e) => { if (isLive && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } } },
-      h(LiveCanvas, { live, className: 'brw-canvas' }),
+      h(LiveCanvas, { live, className: 'brw-canvas', style: screen?.state === 'live' ? { visibility: 'hidden' } : undefined }),
+      screen && h(ScreenLayer, { screen, control: false, cover: true, onCover: () => isLive && onOpen() }),
       isLive && !live.switching && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'enlarge'),
       msg && h('div', { className: 'brw-msg' },
         running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
@@ -211,7 +241,7 @@ function AddressBar({ live, enabled, inputRef }) {
     nav('New tab', 'plus', () => live.openTab().then(() => inputRef.current?.focus()), !enabled));
 }
 
-function LiveWindow({ live, browser, onClose }) {
+function LiveWindow({ live, browser, onClose, screen }) {
   const addrRef = useRef(null);
   const [interact, setInteract] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -287,9 +317,10 @@ function LiveWindow({ live, browser, onClose }) {
           h('div', { className: 'brw-seg' },
             h('button', { className: live.follow ? 'on' : '', title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), 'Follow agent'),
             h('button', { className: interact ? 'on' : '', disabled: !isLive, title: 'Send your mouse and keyboard to the page', onClick: () => setInteract(!interact) }, h(Svg, { n: 'pointer', s: 13 }), 'Take control'))),
-        h('div', { className: 'relative' },
+        h('div', { className: 'relative', style: screen?.state === 'live' ? { aspectRatio: '16 / 9' } : undefined },
+          screen && h(ScreenLayer, { screen, control: interact, cover: !interact }),
           h(LiveCanvas, { live, innerRef: cvRef, tabIndex: 0, className: 'brw-canvas block w-full',
-            style: { cursor: interact ? 'crosshair' : 'default', outline: 'none', opacity: isLive ? 1 : 0.4 },
+            style: { cursor: interact ? 'crosshair' : 'default', outline: 'none', opacity: isLive ? 1 : 0.4, ...(screen?.state === 'live' ? { display: 'none' } : {}) },
             onMouseDown: mouse('mousePressed'), onMouseUp: mouse('mouseReleased'), onMouseMove: mouse('mouseMoved'),
             onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
             onKeyDown: key('keyDown'), onKeyUp: key('keyUp') }),
@@ -375,6 +406,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
   }, [b]);
 
   const live = useLive(api, b || { id, status: 'starting' });
+  const screen = useScreen(live, b?.status === 'running');
   const busy = pending[id];
   const status = busy ? busy.replace('…', '') : b?.status;
   const ram = sbx ? (sbx.ramMb ?? sbx.ram_mb) : null;
@@ -397,7 +429,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     err && h('div', { className: 'text-[13px] text-red-300' }, err),
     !b && !err && h('div', { className: 'text-[13px] text-zinc-500' }, 'loading…'),
     b && h(React.Fragment, null,
-      b.status !== 'failed' && h(LiveScreen, { live, browser: b, onOpen: () => setBig(true) }),
+      b.status !== 'failed' && h(LiveScreen, { live, browser: b, onOpen: () => setBig(true), screen: big ? null : screen }),
       b.status === 'failed' && h(UiAlert, { variant: 'destructive' }, b.last_error || 'the browser failed to start'),
       h('div', { className: 'brw-meta' },
         b.region && h('span', null, h(Svg, { n: 'globe' }), b.region),
@@ -410,7 +442,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
       h('div', { className: 'brw-ids' },
         h('button', { title: 'copy browser id', onClick: () => copyId('Browser id', b.id) }, h('span', null, b.id), h(Svg, { n: 'copy', s: 12 })),
         b.sandbox_id && h('button', { title: 'copy sandbox id', onClick: () => copyId('Sandbox id', b.sandbox_id) }, h('span', null, b.sandbox_id), h(Svg, { n: 'copy', s: 12 }))),
-      big && h(LiveWindow, { live, browser: b, onClose: () => setBig(false) }),
+      big && h(LiveWindow, { live, browser: b, onClose: () => setBig(false), screen }),
       saving && h(SaveProfileModal, { api, ui, browser: b, onClose: () => setSaving(false) }),
     ),
   );

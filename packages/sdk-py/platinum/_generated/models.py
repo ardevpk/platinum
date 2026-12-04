@@ -149,6 +149,7 @@ class BrowserLiveUrl(BaseModel):
     mode: BrowserLiveMode
     url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
     cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
+    screen_url: str | None = Field(..., description="wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. The control plane filters it to the link's mode: a view link's keys and pointer never reach the browser; a control link's pointer presses land on the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast.")
     expires_at: str
 
 

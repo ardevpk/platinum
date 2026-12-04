@@ -11,9 +11,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import {
-  BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
-  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
-  cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
+  BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
+  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, RESTRICTED_POLICY_FILE,
+  SCREEN_BRIDGE, SCREEN_POLICY_FILE, SCREEN_SOCKET, cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
+  restrictedPolicy, screenPolicy,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
@@ -274,9 +275,9 @@ test('the headful supervisor reaches the guest unchanged and starts its display 
   expect(Bun.spawnSync(['sh', '-n', '-c', HEADFUL_SUPERVISOR]).exitCode).toBe(0);
   expect(Bun.spawnSync(['sh', '-n', '-c', HEADFUL_EXPANDED]).exitCode).toBe(0);
   expect(HEADFUL_TEMPLATE).toMatch(/^headful-browser-de0a4992-[0-9a-f]{8}$/);
-  expect(HEADFUL_TEMPLATE_BUILD.image).toContain('onkernel/chromium-headful@sha256:');
+  expect(HEADFUL_TEMPLATE_BUILD.base_image).toContain('onkernel/chromium-headful@sha256:');
   const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups --';
-  const xvfb = HEADFUL_EXPANDED.indexOf(`${asBrowser} Xvfb :1 -screen 0 1920x1080x24 -dpi 96 -ac -nolisten tcp`);
+  const xvfb = HEADFUL_EXPANDED.indexOf(`${asBrowser} Xtigervnc :1 -geometry 1920x1080 -depth 24 -dpi 96 -ac -nolisten tcp `);
   const wm = HEADFUL_EXPANDED.indexOf(`DISPLAY=:1 ${asBrowser} openbox --sm-disable`);
   const chromium = HEADFUL_EXPANDED.indexOf(`DISPLAY=:1 TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${asBrowser} /usr/bin/chromium $(cat $R/chromium.flags)`);
   expect(xvfb).toBeGreaterThan(0);
@@ -344,11 +345,11 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
   // The headful template is captured the same way, with its display up before the hold: the
   // image keeps the display server and window manager, and a restore starts only Chromium.
-  expect(HEADFUL_TEMPLATE_BUILD).toMatchObject({ capture: 'stateful', captureCondition: BROWSER_TEMPLATE_BUILD.captureCondition,
+  expect(HEADFUL_TEMPLATE_BUILD).toMatchObject({ capture: 'stateful', capture_condition: BROWSER_TEMPLATE_BUILD.captureCondition,
     capture_env: BROWSER_TEMPLATE_BUILD.capture_env });
   const hHold = HEADFUL_EXPANDED.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
   const hReady = HEADFUL_EXPANDED.indexOf(': >/run/pt-browser/warm');
-  const hDisplay = HEADFUL_EXPANDED.indexOf(' Xvfb :1 ');
+  const hDisplay = HEADFUL_EXPANDED.indexOf(' Xtigervnc :1 ');
   const hWm = HEADFUL_EXPANDED.indexOf('openbox --sm-disable');
   const hProxy = HEADFUL_EXPANDED.indexOf('node $R/cdp-proxy.js');
   const hExported = HEADFUL_EXPANDED.indexOf('export "$l"');
@@ -445,3 +446,82 @@ test.skipIf(bashMajor < 4)('a held guest waits through the builder env and start
   const none = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'absent'));
   expect(Bun.spawnSync(['sh', '-c', `${none}; true`]).exitCode).toBe(0);
 }, 30_000);
+
+// ── the display stream (live view, docs/internal/browser-live-view-display.md) ──
+
+test('the headful display is TigerVNC\'s Xvnc: Xvfb\'s screen, RFB on a Unix socket of the browser user only, no TCP', () => {
+  const display = guestFiles(HEADFUL_SUPERVISOR)['display.sh'];
+  const line = display.split('\n').find((l) => l.includes(' Xtigervnc '))!;
+  // The screen the fingerprint reads, as Xvfb drew it: 1920x1080, depth 24, 96 dpi.
+  expect(line).toContain('Xtigervnc :1 -geometry 1920x1080 -depth 24 -dpi 96 -ac -nolisten tcp ');
+  // RFB on the socket only (no TCP port, no listen address), no password, no clipboard either way,
+  // no resize by a viewer, and every viewer shared.
+  for (const f of ['-rfbport -1', `-rfbunixpath ${SCREEN_SOCKET}`, '-rfbunixmode 0600', '-SecurityTypes None', '-SendCutText 0', '-AcceptCutText 0',
+    '-SendPrimary 0', '-SetPrimary 0', '-AcceptSetDesktopSize 0', '-AlwaysShared']) expect(line).toContain(` ${f}`);
+  expect(line).not.toMatch(/-interface|-localhost|-websocket|-httpd|-rfbauth|-PasswordFile/);
+  // Its directory is made afresh by root and handed to the browser user; a stale socket goes.
+  expect(display).toContain('rm -rf $X /tmp/.X1-lock $S; mkdir -m 1777 $X && mkdir -m 700 $S && chown -h kernel:kernel $S || exit 1');
+  expect(display).toContain(`rm -f $X/X1 /tmp/.X1-lock ${SCREEN_SOCKET}`);
+  expect(SCREEN_SOCKET).toBe('/run/pt-browser/screen/rfb');
+  expect(BROWSER_SUPERVISOR).not.toMatch(/Xtigervnc|screen\.cjs|NODE_OPTIONS/);
+});
+
+test('the headful CDP proxy loads the display bridge ahead of itself; its command line is every browser\'s', () => {
+  const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups --';
+  expect(HEADFUL_SUPERVISOR).toContain(`  NODE_OPTIONS=--require=${SCREEN_BRIDGE} ${asBrowser} node $R/cdp-proxy.js\n`);
+  expect(BROWSER_SUPERVISOR).toContain(`  ${asBrowser} node $R/cdp-proxy.js\n`);
+  // The watch restarts a proxy by its command line, which the bridge leaves as it is.
+  expect(watchSh()).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'");
+  // The proxy itself, every browser's, knows nothing of the screen.
+  expect(guestFiles(HEADFUL_SUPERVISOR)['cdp-proxy.js']).toBe(guestFiles(BROWSER_SUPERVISOR)['cdp-proxy.js']);
+  expect(guestFiles(HEADFUL_SUPERVISOR)['cdp-proxy.js']).not.toContain('.pt/screen');
+});
+
+test('the headful template is a spec build: TigerVNC pinned by sha256 and ldd, no terminal, the bridge, policy and openbox', () => {
+  expect(BROWSER_KINDS.headful.route).toBe('/from-spec');
+  expect(BROWSER_KINDS.headless.route).toBe('/from-image');
+  const [run, bridge, policy, openbox] = HEADFUL_TEMPLATE_BUILD.steps;
+  expect(run.op).toBe('run');
+  const cmd = (run as { cmd: string }).cmd;
+  // One line: the host writes a single-line cmd as `RUN <cmd>`.
+  expect(cmd).not.toMatch(/[\r\n]/);
+  expect(cmd).toStartWith('set -e; ');
+  const deb = 'pool/universe/t/tigervnc/tigervnc-standalone-server_1.12.0+dfsg-4ubuntu0.22.04.1_amd64.deb';
+  expect(cmd).toContain(`for u in 'https://snapshot.ubuntu.com/ubuntu/20261117T193803Z/${deb}' 'http://archive.ubuntu.com/ubuntu/${deb}'; do `);
+  // Whichever source answers, the bytes are the pinned ones, or the build fails.
+  const sum = "echo '1a232f6a8b584a46dd9e86e0576a659f63d07fdcb0324118165a7fccbaecad01  '$D/x.deb | sha256sum -c -";
+  expect(cmd).toContain(`curl -fsSL --retry 5 --retry-all-errors -o $D/x.deb "$u" && ${sum} && break; rm -f $D/x.deb; done; ${sum}; `);
+  expect(cmd).toContain('install -m 755 $D/x/usr/bin/Xtigervnc /usr/bin/Xtigervnc');
+  // A missing library fails the build (a `! cmd` would not, under set -e).
+  expect(cmd).toContain("if ldd /usr/bin/Xtigervnc | grep 'not found'; then exit 1; fi");
+  for (const t of ['xterm', 'lxterm', 'uxterm', 'koi8rxterm', 'x-terminal-emulator']) expect(cmd).toContain(` ${t}`);
+  expect(cmd).toContain('rm -rf /usr/bin/neko /etc/neko /etc/alternatives/x-terminal-emulator');
+  // The script's own sh parses it.
+  expect(Bun.spawnSync(['sh', '-n', '-c', cmd]).exitCode).toBe(0);
+  const content = (s: unknown) => Buffer.from((s as { content_b64: string }).content_b64, 'base64').toString('utf8');
+  expect(bridge).toMatchObject({ op: 'copy', dst: SCREEN_BRIDGE, mode: '644' });
+  expect(content(bridge)).toBe(readFileSync(join(import.meta.dir, 'guest', 'screen.cjs'), 'utf8'));
+  expect(policy).toMatchObject({ op: 'copy', dst: SCREEN_POLICY_FILE, mode: '644' });
+  expect(JSON.parse(content(policy))).toEqual(screenPolicy(9222));
+  expect(openbox).toMatchObject({ op: 'copy', dst: '/etc/xdg/openbox/rc.xml', mode: '644' });
+  expect(content(openbox)).toContain('<application class="*">\n      <maximized>yes</maximized>');
+  expect(content(openbox)).not.toContain('A-Left');
+  // The host writes the entrypoint as one Containerfile line, JSON-quoted: podman reads lines up to 65535 bytes.
+  expect(`CMD ["sh", "-c", ${JSON.stringify(HEADFUL_TEMPLATE_BUILD.entrypoint)}]`.length).toBeLessThan(65535);
+  expect(HEADFUL_TEMPLATE_BUILD.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
+});
+
+test('the display\'s policy blocks all the restricted policy does and more, allows the same, and wins over it', () => {
+  const r = restrictedPolicy(9222), p = screenPolicy(9222);
+  for (const u of r.URLBlocklist) expect(p.URLBlocklist).toContain(u);
+  for (const u of ['view-source:*', 'javascript://*', 'devtools://*', 'chrome://*', 'file://*', '*:9222']) expect(p.URLBlocklist).toContain(u);
+  expect(p.URLAllowlist).toEqual(r.URLAllowlist);
+  expect(p.AllowFileSelectionDialogs).toBe(false);
+  // One directory (the image links /etc/opt/chrome_for_testing/policies to /etc/chromium/policies);
+  // Chromium takes a policy set in two files from the last name in byte order.
+  const base = (f: string) => f.slice(f.lastIndexOf('/') + 1);
+  expect(SCREEN_POLICY_FILE.startsWith('/etc/chromium/policies/managed/')).toBe(true);
+  expect(RESTRICTED_POLICY_FILE.startsWith('/etc/opt/chrome_for_testing/policies/managed/')).toBe(true);
+  expect(Buffer.compare(Buffer.from(base(SCREEN_POLICY_FILE)), Buffer.from(base(RESTRICTED_POLICY_FILE)))).toBe(1);
+  expect(Buffer.compare(Buffer.from(base(SCREEN_POLICY_FILE)), Buffer.from('policy.json'))).toBe(1);
+});

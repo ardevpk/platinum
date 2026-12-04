@@ -1105,6 +1105,10 @@ export interface BrowserLiveUrl {
   url: string;
   /** The same link as a CDP WebSocket URL, for a viewer of your own. */
   cdp_url: string;
+  /** A headful browser's whole screen for the same link: RFB (VNC) in a WebSocket, subprotocol
+   *  `binary`, for noVNC or any RFB 3.8 client, filtered to the link's mode by the control plane.
+   *  null for a headless browser, whose view is the CDP screencast. */
+  screen_url: string | null;
   /** New connections are refused after this; an open one stays until closed, revoked or rotated. */
   expires_at: string;
 }

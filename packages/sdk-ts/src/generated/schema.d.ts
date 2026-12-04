@@ -1831,6 +1831,8 @@ export interface components {
             url: string;
             /** @description wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error. */
             cdp_url: string;
+            /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. The control plane filters it to the link's mode: a view link's keys and pointer never reach the browser; a control link's pointer presses land on the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast. */
+            screen_url: string | null;
             expires_at: string;
         };
         /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */

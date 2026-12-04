@@ -106,7 +106,9 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 ### Headful browsers
 
-With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
+With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`. Its [live view](#the-display-stream) streams the whole display.
+
+A headful browser blocks `file://`, `chrome://`, `devtools://` and `view-source:` pages and typed `javascript:` URLs, as a managed policy. A person on a live link uses its real keyboard and mouse, and the policy keeps them out of Chromium's settings, its DevTools and the guest's files. The policy applies to CDP clients too: a navigation to one of those pages fails with `net::ERR_BLOCKED_BY_ADMINISTRATOR`. CDP clients still attach, navigate to web pages, run script and read cookies.
 
 ```ts
 const browser = await client.browsers.create({ headful: true });
@@ -461,10 +463,11 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
   -d '{"mode": "view", "ttl_seconds": 600}'
 ```
 
-The answer has four fields you use:
+The answer has five fields you use:
 
 - `url` is the page to show or embed.
 - `cdp_url` is the same link as a CDP WebSocket URL, for a viewer of your own.
+- `screen_url` is the same link as a [display stream](#the-display-stream), for a headful browser. It is `null` for a headless browser.
 - `expires_at` ends new connections. A connection already open stays open.
 - `id` names the link, so you can revoke it.
 
@@ -484,6 +487,54 @@ Use the `url` from the answer as `src`. The page shows the browser's tabs and fo
 Any site may frame the page. The link rides in the URL fragment, which no server receives. Whoever holds the URL has the link, so treat it as a secret.
 
 The page posts messages to its parent window. Each is `{ type: "platinum.live", event }`, where `event` is `connected`, `disconnected` or `handoff_ended`. A `handoff_ended` message also carries `status`.
+
+### The display stream
+
+A headful browser's live view streams its whole display: the window, its tabs and its address bar, as Chromium draws them. The live page uses it by itself and falls back to the CDP screencast when the stream does not connect. A headless browser has no display, so its live view stays a CDP screencast.
+
+| Live view | Key to pixel | Frames a second while a page scrolls | What the browser keeps of its own frame rate |
+|---|---|---|---|
+| Display stream (headful) | 31 ms | about 32 | most of it (32 of 40) |
+| CDP screencast | 110 ms | about 13 | 13 of 40 |
+
+Medians of six runs on one region, a heavy news page scrolling without stop. The stream sends 18 to 45 Mbit/s while a heavy page scrolls, and nothing while the screen is still. At rest the picture is exact to the pixel.
+
+`screen_url` is RFB (the VNC protocol, version 3.8) inside a WebSocket with the subprotocol `binary`. Use noVNC or any RFB 3.8 client. The control plane reads every message both ways and applies the link's mode:
+
+- A `view` link's keys and pointer never reach the browser.
+- A `control` link's pointer presses land on the page only, never on the tab strip, the address bar or the window's buttons. Moves, drags and releases go anywhere. The mouse's back button and the wheel with Ctrl held (zoom) never reach the browser.
+- A `control` link's keys reach the browser, except function keys, Alt, Meta, Super, Menu and media keys. With Ctrl held, only A, C, V, X, Y, Z, F and the editing keys reach it.
+- The clipboard never crosses, either way. The screen size never changes.
+- A message outside the protocol's allowed set closes the stream.
+
+```ts
+const link = await client.browsers.liveUrl(browser.id, { mode: "control" });
+console.log(link.screen_url); // null for a headless browser
+```
+```python
+link = client.browsers.live_url(browser["id"], mode="control")
+print(link["screen_url"])  # None for a headless browser
+```
+```bash
+pt browser live-url brw_01... --mode control --screen
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "control"}'
+# The answer's screen_url is the display stream.
+```
+
+With noVNC 1.6:
+
+```js
+import RFB from "@novnc/novnc/core/rfb.js";
+const rfb = new RFB(element, link.screen_url, { shared: true, wsProtocols: ["binary"] });
+rfb.viewOnly = link.mode === "view";
+rfb.scaleViewport = true;
+```
+
+The stream closes when its link expires for new connections, is revoked, or ends with its handoff, as a CDP link does. The browser's CDP URL never opens it: the control plane answers 404 on its path to any token that is not a live link. The stream opens only on browsers started after the display stream shipped. On an older headful browser it closes within 10 seconds, and the live page shows the screencast.
 
 ### Hand off to a person
 
@@ -582,9 +633,9 @@ A `control` link never steps through history: it refuses `Page.navigateToHistory
 
 A session on one of Chromium's own pages (`chrome://`, the new tab page), a `file://` page or Chromium's DevTools port takes no command. A tab is judged by where it is now. The control plane turns on target discovery on every link's connection itself, so it learns of each move, whether by a page script, a redirect or a history step, whether or not your viewer asks. Your viewer receives discovery events only after it calls `Target.setDiscoverTargets`, which the control plane answers itself, without applying its `filter`. Pages on any host count as web pages, `localhost` included, so a link can show an app the agent runs in its sandbox. On a [restricted browser](#restricted-cdp) the browser's own rules apply underneath, so its tabs on `localhost` or a private address take no command either. A link to a restricted browser connects only once the browser has proven its policy in force, as any client does. Until then the connection waits, and if the proof fails it gets a 503.
 
-Two more methods are answered by Platinum, not Chromium. `Platinum.getLiveInfo` returns the link's mode, expiry and active handoff. `Platinum.completeHandoff` with `{"result": "done"}` ends the handoff from its own link. The link also receives `Platinum.handoffStarted` and `Platinum.handoffEnded` events.
+Two more methods are answered by Platinum, not Chromium. `Platinum.getLiveInfo` returns the link's mode, expiry and active handoff, and `screen: true` when the browser streams its display. `Platinum.completeHandoff` with `{"result": "done"}` ends the handoff from its own link. The link also receives `Platinum.handoffStarted` and `Platinum.handoffEnded` events.
 
-The live view uses CDP screencast frames, so it shows page content only. Native pickers, permission prompts and file choosers do not appear.
+On a headless browser the live view uses CDP screencast frames, so it shows page content only: native pickers and permission prompts do not appear. A headful browser's [display stream](#the-display-stream) shows them. File choosers never open on a headful browser: its policy turns them off.
 
 ## Delete a browser
 

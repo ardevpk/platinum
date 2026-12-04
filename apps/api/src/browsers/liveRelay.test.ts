@@ -3,7 +3,8 @@
 // active, the page's own Platinum.* calls, and the guest's events on their way to a link.
 
 import { beforeEach, expect, test } from 'bun:test';
-import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
+import { _test, cdpMessage, screenPathLike, screenRefusal, tagCdpSocket } from './liveRelay';
+import { RFB_VERSION } from './rfbScope';
 import type { HandoffRecord, LiveClaims } from './live';
 
 type Sent = { toGuest: string[]; toClient: string[]; closed?: [number, string] };
@@ -422,4 +423,165 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   _test.gates.delete('sbx_A');
   client.send(msg({ id: late, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 8, sessionId: 'S', result: {} });
+});
+
+// ── the display stream (rfbScope.ts) ────────────────────────────────────────
+
+/** A display stream's socket: what reaches the guest and the viewer, as bytes. */
+function screenSocket(sbx = 'sbx_A') {
+  const s = { toGuest: [] as Uint8Array[], toClient: [] as (string | Uint8Array)[], closed: undefined as [number, string] | undefined };
+  const data: any = {
+    kind: 'sandbox-proxy', sbxId: sbx, previewPort: 3000, pendingFromClient: [], pendingBytes: 0,
+    upstream: { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (m: Uint8Array) => s.toGuest.push(m) },
+  };
+  const ws: any = {
+    data, readyState: 1,
+    send: (m: string | Uint8Array) => { s.toClient.push(m); return m.length; },
+    close: (code: number, reason: string) => { s.closed = [code, reason]; ws.readyState = 3; },
+    getBufferedAmount: () => 0,
+  };
+  return { ws, s };
+}
+const B = (...x: number[]) => Uint8Array.from(x);
+const V = new TextEncoder().encode(RFB_VERSION);
+const cat = (...p: Uint8Array[]) => { const o = new Uint8Array(p.reduce((a, x) => a + x.length, 0)); let i = 0; for (const x of p) { o.set(x, i); i += x.length; } return o; };
+const serverInit = () => { const b = new Uint8Array(24 + 7); const v = new DataView(b.buffer); v.setUint16(0, 1920); v.setUint16(2, 1080);
+  b.set([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8], 4); v.setUint32(20, 7); b.set(new TextEncoder().encode('browser'), 24); return b; };
+const key = (k: number, down = true) => { const b = new Uint8Array(8); b[0] = 4; b[1] = down ? 1 : 0; new DataView(b.buffer).setUint32(4, k); return b; };
+const ptr = (mask: number, x: number, y: number) => { const b = new Uint8Array(6); const v = new DataView(b.buffer); b[0] = 5; b[1] = mask; v.setUint16(2, x); v.setUint16(4, y); return b; };
+/** A display stream through its handshake, as noVNC and Xvnc make it. */
+async function openScreen(mode: 'view' | 'control', over: Partial<LiveClaims> = {}) {
+  const { ws, s } = screenSocket();
+  await tagCdpSocket(ws.data, link({ m: mode, ...over }), { screen: true });
+  const guest = ws.data.wrapClient(ws);
+  guest.send(V);
+  cdpMessage(ws, V);
+  guest.send(B(1, 1));
+  cdpMessage(ws, B(1));
+  guest.send(B(0, 0, 0, 0));
+  cdpMessage(ws, B(0));
+  guest.send(serverInit());
+  s.toGuest.length = 0; s.toClient.length = 0;
+  return { ws, s, guest };
+}
+
+test('a display stream: RFB both ways through the filter, the client\'s shared flag forced, never a CDP message', async () => {
+  const { ws, s } = screenSocket();
+  await tagCdpSocket(ws.data, link({ m: 'view' }), { screen: true });
+  const guest = ws.data.wrapClient(ws);
+  expect(guest.send(V)).toBe(V.length);
+  expect(cdpMessage(ws, V)).toBe(true);
+  guest.send(B(2, 2, 1));
+  expect(s.toClient.slice(-1)).toEqual([B(1, 1)]);
+  cdpMessage(ws, B(1));
+  guest.send(B(0, 0, 0, 0));
+  cdpMessage(ws, B(0));
+  expect(s.toGuest).toEqual([V, B(1), B(1)]);
+  expect(s.toClient.every((m) => typeof m !== 'string')).toBe(true);
+  expect(_test.sockets.has(ws)).toBe(true);
+});
+
+test('a view stream drops the viewer\'s keys, pointer and clipboard; a control stream sends keys and presses on the page only', async () => {
+  const view = await openScreen('view');
+  cdpMessage(view.ws, cat(key(0x61), key(0x61, false), ptr(1, 600, 600), ptr(0, 600, 600)));
+  const cut = cat(B(6, 0, 0, 0, 0, 0, 0, 4), new TextEncoder().encode('pass'));
+  cdpMessage(view.ws, cut);
+  expect(view.s.toGuest).toEqual([]);
+  expect(view.s.closed).toBeUndefined();
+
+  const control = await openScreen('control');
+  // The guest reports the page's rectangle: taken here, never shown to the viewer.
+  expect(control.guest.send('{"pt":"page","x":0,"y":143,"w":1920,"h":937}')).toBe(1);
+  expect(control.s.toClient).toEqual([]);
+  cdpMessage(control.ws, cat(key(0x61), key(0x61, false), key(0xffc9), ptr(1, 1900, 10), ptr(0, 1900, 10), ptr(1, 600, 600)));
+  expect(cat(...control.s.toGuest)).toEqual(cat(key(0x61), key(0x61, false), ptr(0, 1900, 10), ptr(0, 1900, 10), ptr(1, 600, 600)));
+  cdpMessage(control.ws, cut);
+  expect(cat(...control.s.toGuest)).toEqual(cat(key(0x61), key(0x61, false), ptr(0, 1900, 10), ptr(0, 1900, 10), ptr(1, 600, 600)));
+});
+
+test('the page\'s clipboard never reaches a viewer: the guest\'s ServerCutText is dropped, the bell beside it goes', async () => {
+  const { s, guest } = await openScreen('control');
+  const text = new TextEncoder().encode('copied secret');
+  const cut = cat(B(3, 0, 0, 0), (() => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, text.length); return b; })(), text);
+  // Split: the cut's header in one frame, its text and a Bell in the next.
+  expect(guest.send(cut.subarray(0, 5))).toBe(1);
+  guest.send(cat(cut.subarray(5), B(2)));
+  expect(s.toClient).toEqual([B(2)]);
+});
+
+test('a text frame from the viewer, or a message type off the list, closes the stream', async () => {
+  const a = await openScreen('control');
+  cdpMessage(a.ws, '{"id":1,"method":"Runtime.evaluate","params":{"expression":"document.cookie"}}');
+  expect(a.s.closed).toEqual([1003, 'display stream: RFB is binary']);
+  expect(a.s.toGuest).toEqual([]);
+  const b = await openScreen('control');
+  cdpMessage(b.ws, B(255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+  expect(b.s.closed).toEqual([1008, 'display stream: client message type 255 is not allowed']);
+  expect(b.s.toGuest).toEqual([]);
+});
+
+test('a display stream closes when its link is revoked, and when its handoff ends; another link\'s stays', async () => {
+  const a = await openScreen('control', { k: 'lvl_R' });
+  _test.revoked('sbx_A', 'lvl_R');
+  expect(a.s.closed).toEqual([1008, 'live link revoked']);
+
+  _test.gates.set('sbx_A', handoff());
+  const own = await openScreen('control', { k: 'lvl_H', h: 'hnd_A' });
+  const other = await openScreen('control', { k: 'lvl_O' });
+  _test.ended(handoff({ status: 'done' }));
+  expect(own.s.closed).toEqual([1000, 'handoff done']);
+  expect(other.s.closed).toBeUndefined();
+  // A stream carries RFB only: no Platinum.* text reaches it.
+  expect(other.s.toClient.filter((m) => typeof m === 'string')).toEqual([]);
+});
+
+test('a display stream is never held by a handoff: it is the person\'s, like a live link', async () => {
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  const { ws, s, guest } = await openScreen('control');
+  guest.send('{"pt":"page","x":0,"y":143,"w":1920,"h":937}');
+  cdpMessage(ws, cat(key(0x62), ptr(1, 600, 600)));
+  expect(cat(...s.toGuest)).toEqual(cat(key(0x62), ptr(1, 600, 600)));
+  guest.send(B(2));
+  expect(s.toClient).toEqual([B(2)]);
+});
+
+test('a browser whose display does not answer RFB (an older template) closes the stream', async () => {
+  _test.setScreenGreetingMs(30);
+  const { ws, s } = screenSocket();
+  await tagCdpSocket(ws.data, link({ m: 'view' }), { screen: true });
+  ws.data.wrapClient(ws);
+  await Bun.sleep(80);
+  expect(s.closed?.[0]).toBe(1011);
+  // And a CDP endpoint answering in its place is not RFB either.
+  const b = screenSocket();
+  await tagCdpSocket(b.ws.data, link({ m: 'view' }), { screen: true });
+  b.ws.data.wrapClient(b.ws).send(new TextEncoder().encode('{"id":1,"result":{}}'));
+  expect(b.s.closed).toEqual([1011, 'display stream: the browser\'s display does not speak RFB 3.8']);
+});
+
+test('the display stream\'s path opens for a live link only: a preview token there is refused, in any spelling', () => {
+  const req = (path: string, host = '3000-01kxa0000000000000000000aa.sbx.example', headers: Record<string, string> = {}) =>
+    new Request(`https://${host}${path}`, { headers: { host, upgrade: 'websocket', ...headers } });
+  for (const p of ['/.pt/screen?t=preview.sig', '/.pt/screen', '/.PT/screen?t=x', '/.pt/%73creen?t=x', '/x/%2e%70%74/screen?t=x', '/.pt%2fscreen?t=x', '/a/.pt']) {
+    const r = screenRefusal(req(p, undefined, { 'x-pt-token': 'preview.sig' }));
+    expect(r?.status).toBe(404);
+    expect(r?.headers.get('x-pt-edge-verdict')).toBe('live-screen-needs-live-link');
+  }
+  // CDP paths, another port, and a live token (liveUpgrade's to judge) are not this check's.
+  expect(screenRefusal(req('/devtools/browser/x?t=preview.sig'))).toBeNull();
+  expect(screenRefusal(req('/?t=preview.sig'))).toBeNull();
+  expect(screenRefusal(req('/.pt/screen?t=p', '8080-01kxa0000000000000000000aa.sbx.example'))).toBeNull();
+  expect(screenRefusal(req('/.pt/screen?t=lv1.a.b'))).toBeNull();
+  expect(screenPathLike('/.ptx/screen')).toBe(false);
+  expect(screenPathLike('/apt/screen')).toBe(false);
+});
+
+test('Platinum.getLiveInfo says whether the browser streams its display', async () => {
+  for (const display of [true, false]) {
+    const { ws, s } = socket();
+    await tagCdpSocket(ws.data, link(), { display });
+    openLive(ws, s);
+    cdpMessage(ws, msg({ id: 7, method: 'Platinum.getLiveInfo' }));
+    expect(JSON.parse(s.toClient.at(-1)!).result.screen).toBe(display);
+  }
 });

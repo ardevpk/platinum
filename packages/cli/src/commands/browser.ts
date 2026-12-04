@@ -158,10 +158,12 @@ const oneOf = (flag: string, v: unknown, allowed: string[]) => {
   if (!allowed.includes(String(v))) throw new CliError(`--${flag} must be ${allowed.join(' or ')}`);
   return String(v);
 };
-/** In table mode, the page URL alone on stdout (or the CDP URL with --cdp), so it pipes; it is a credential. */
-function printLive(ctx: { output: string }, r: any, cdp: boolean): void {
+/** In table mode, the page URL alone on stdout (or the CDP URL with --cdp, the display stream's with
+ *  --screen), so it pipes; it is a credential. A headless browser has no display stream. */
+function printLive(ctx: { output: string }, r: any, cdp: boolean, screen = false): void {
   if (ctx.output !== 'table') return render(r, ctx.output);
-  process.stdout.write(String(cdp ? r.cdp_url : r.url) + '\n');
+  if (screen && !r.screen_url) throw new CliError('this browser is headless: it has no display stream (use --cdp for the screencast)');
+  process.stdout.write(String(screen ? r.screen_url : cdp ? r.cdp_url : r.url) + '\n');
 }
 const liveUrl = defineCommand({
   meta: { name: 'live-url', description: 'A link to the browser\'s screen: view (watch) or control (watch and type). Prints the page to embed.' },
@@ -171,13 +173,14 @@ const liveUrl = defineCommand({
     mode: { type: 'string', description: 'view (default) or control' },
     ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
+    screen: { type: 'boolean', description: 'Print the display stream\'s URL (RFB in a WebSocket; headful browsers) instead of the page' },
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
     const mode = oneOf('mode', args.mode, ['view', 'control']);
     if (mode) body.mode = mode;
     if (args.ttl) body.ttl_seconds = Number(args.ttl);
-    printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp);
+    printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp, !!args.screen);
   }),
 });
 const revokeLiveUrl = defineCommand({

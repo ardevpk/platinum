@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- A live link of a headful browser carries `screen_url`: its whole screen as RFB (VNC) in a WebSocket, for noVNC or any
+  RFB 3.8 client, filtered to the link's mode. `None` for a headless browser.
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.

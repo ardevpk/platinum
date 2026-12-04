@@ -2,14 +2,15 @@
 // The live view as a React hook: a live session (live-session.ts) plus the canvases it paints.
 // The dashboard's viewer (BrowsersTab.tsx) and the embeddable page (app/live) both use it.
 //
-// `mint` returns the socket's URL (a live link's cdp_url). It is held only in this hook's refs
-// and the socket, never rendered, stored or logged; a fresh one is minted when the last has
-// under 30 s left.
+// `mint` returns the socket's URL (a live link's cdp_url), and for a headful browser its display
+// stream's URL (screen_url, screen-view.tsx). They are held only in this hook's refs and state, the
+// sockets and noVNC, never rendered into the page, stored or logged; a fresh pair is minted when
+// the last has under 30 s left.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openLiveSession, type LiveSession, type LiveSnapshot, type SocketLike } from './live-session';
 
-export type Mint = () => Promise<{ url: string; exp?: string | null }>;
+export type Mint = () => Promise<{ url: string; exp?: string | null; screen?: string | null }>;
 export type LiveView = LiveSnapshot & {
   follow: boolean;
   setFollow: (on: boolean) => void;
@@ -34,6 +35,11 @@ export type LiveView = LiveSnapshot & {
   last: { current: HTMLCanvasElement | null };
   /** The watched page's CSS viewport, for scaling input. */
   sess: { readonly current: { w: number; h: number } };
+  /** The display stream's URL for this link (a headful browser), or null: draw ScreenView with it. */
+  screenUrl: string | null;
+  /** The display stream is what the person sees: the CDP session stops screencasting, and a tab
+   *  the view shows is brought to the front (the display shows only that one). */
+  setScreenShown: (on: boolean) => void;
 };
 
 const IDLE: LiveSnapshot = { state: 'idle', note: '', tabs: [], watched: null, switching: false, agent: null, trail: [] };
@@ -60,7 +66,9 @@ export function useLiveView(opts: {
   const canvases = useRef(new Set<HTMLCanvasElement>());
   const last = useRef<HTMLCanvasElement | null>(null);
   const sessionRef = useRef<LiveSession | null>(null);
-  const secretRef = useRef<{ url: string; exp?: string | null } | null>(null);
+  const secretRef = useRef<{ url: string; exp?: string | null; screen?: string | null } | null>(null);
+  const [screenUrl, setScreenUrl] = useState<string | null>(null);
+  const screenRef = useRef(false);
   const followRef = useRef(true);
   const genRef = useRef(0);                            // bumps on every start/stop: a stale start gives up
   const optsRef = useRef(opts);
@@ -83,6 +91,7 @@ export function useLiveView(opts: {
     const s = secretRef.current;
     if (s && (!s.exp || new Date(s.exp).getTime() - Date.now() > 30000)) return s.url;
     secretRef.current = await optsRef.current.mint();
+    setScreenUrl(secretRef.current.screen ?? null);
     return secretRef.current.url;
   };
 
@@ -99,6 +108,8 @@ export function useLiveView(opts: {
         onChange: (p) => { if (sessionRef.current === session) patch(p); },
         onClear: clear,
         following: () => followRef.current,
+        screencast: () => !screenRef.current,
+        front: () => screenRef.current,
         onPlatinum: (m, p) => optsRef.current.onPlatinum?.(m, p),
         onOpen: () => optsRef.current.onOpen?.((method, params) => session.call(method, params)),
         // A frame decoded after the view moved to another tab is dropped, never painted.
@@ -123,7 +134,7 @@ export function useLiveView(opts: {
   // or `active` false, drops the socket.
   useEffect(() => () => stop(), [stop]);
   useEffect(() => {
-    stop(); setSnap(IDLE); secretRef.current = null; last.current = null;
+    stop(); setSnap(IDLE); secretRef.current = null; last.current = null; setScreenUrl(null);
   }, [opts.key, stop]);
   useEffect(() => {
     if (opts.active) void start(); else { stop(); patch({ state: 'idle' }); }
@@ -148,5 +159,11 @@ export function useLiveView(opts: {
     canvases,
     last,
     sess: { get current() { return sessionRef.current?.viewport ?? { w: 1920, h: 1080 }; } },
+    screenUrl,
+    setScreenShown: (on) => {
+      if (screenRef.current === on) return;
+      screenRef.current = on;
+      sessionRef.current?.setScreencast(!on);
+    },
   };
 }

@@ -27,6 +27,14 @@
 // the new tab page) is reported and re-judged whether or not the client asked for discovery. The
 // client sees discovery events only once it turns discovery on itself, as from Chromium.
 //
+// A headful browser's display stream (SCREEN_PATH, rfbScope.ts) comes in the same way, with the
+// same token and the same checks, and is relayed byte for byte through an RfbSession, both ways:
+// the link's mode decides what input goes on, and the guest's page-rectangle reports (text frames,
+// guest/screen.cjs) are taken here, never shown to the viewer. A preview token is refused on that
+// path (screenRefusal), so an agent holding the browser's CDP URL cannot drive the screen while a
+// person holds a handoff. The stream is a person's view: like a CDP live link it is never gated by
+// a handoff, and it closes on revoke, on its handoff's end, and through the same poll.
+//
 // Every decision on a message, either way, is made on the object JSON.parse reads from it
 // (liveScope.ts parseMessage), never on its text: a JSON escape (\u0073 for s, \u002e for a dot)
 // spells the same method or key, and must never change what is decided.
@@ -45,8 +53,10 @@ import { db } from '../db/client';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
-import { BROWSER_PORT } from './image';
+import { BROWSER_PORT, SCREEN_PATH, kindOfTemplate } from './image';
 import { browsers } from './schema';
+import { sandboxes, templates } from '../db/schema';
+import { RfbSession, bytesOf, concatBytes, type RfbMode } from './rfbScope';
 import {
   activeHandoffs, endHandoff, expireHandoff, handoffKey, isLiveToken, onHandoffChange, readLiveToken, revocationKey,
   type HandoffRecord, type HandoffResult, type LiveClaims,
@@ -61,6 +71,8 @@ let discoveryStartMs = 10_000;
 /** A poll older than this is not trusted for a new connection: it reads again first. */
 const FRESH_MS = 2500;
 const CONNECT_READ_TIMEOUT_MS = 2000;
+/** How long a display stream waits for the display's RFB greeting before it closes. */
+let screenGreetingMs = 10_000;
 
 type Ws = import('bun').ServerWebSocket<SandboxProxyWSData>;
 type TargetInfo = { targetId: string; type?: string; url?: string; [k: string]: unknown };
@@ -77,13 +89,19 @@ type LiveState = {
   /** The id of the relay's own Target.setDiscoverTargets, and its deadline. */
   discoverId?: number;
   discoverTimer?: ReturnType<typeof setTimeout>;
+  /** The browser is headful: the same link opens its display stream (Platinum.getLiveInfo). */
+  screen: boolean;
 };
+/** A display stream's connection: its link and the session that filters it (rfbScope.ts). */
+type ScreenState = { link: LiveClaims; rfb: RfbSession; greeted: boolean; timer?: ReturnType<typeof setTimeout> };
 /** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
  *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
  *  the relay's own (negative, from the same counter) and mapped back to the agent's on answer. */
 type Own = { next: number; pending: Set<number>; remap: Map<number, unknown> };
-type CdpTag = { live?: LiveState; agent?: true; own: Own };
+type CdpTag = { live?: LiveState; screen?: ScreenState; agent?: true; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
+/** The live link a socket came in with: a CDP live link's, or a display stream's. */
+const linkOf = (ws: Ws): LiveClaims | undefined => { const t = tagOf(ws); return t?.live?.link ?? t?.screen?.link; };
 
 // ── what this process knows ─────────────────────────────────────────────────
 
@@ -110,18 +128,19 @@ function started(r: HandoffRecord) {
 function ended(r: HandoffRecord) {
   if (gates.get(r.sandbox_id)?.id === r.id) gates.delete(r.sandbox_id);
   for (const ws of [...sockets]) {
-    const live = tagOf(ws)?.live;
-    if (ws.data.sbxId !== r.sandbox_id || !live) continue;
-    send(ws, { method: 'Platinum.handoffEnded', params: { id: r.id, status: r.status, note: r.note } });
+    const link = linkOf(ws);
+    if (ws.data.sbxId !== r.sandbox_id || !link) continue;
+    // A display stream carries RFB only: it hears of the end on its CDP link's page.
+    if (tagOf(ws)?.live) send(ws, { method: 'Platinum.handoffEnded', params: { id: r.id, status: r.status, note: r.note } });
     // The handoff's own link controlled the browser for the handoff only.
-    if (live.link.h === r.id) closeWs(ws, 1000, `handoff ${r.status}`);
+    if (link.h === r.id) closeWs(ws, 1000, `handoff ${r.status}`);
   }
 }
 
 function revoked(sandboxId: string, linkId: string) {
   for (const ws of [...sockets]) {
-    const live = tagOf(ws)?.live;
-    if (live && ws.data.sbxId === sandboxId && live.link.k === linkId) closeWs(ws, 1008, 'live link revoked');
+    const link = linkOf(ws);
+    if (link && ws.data.sbxId === sandboxId && link.k === linkId) closeWs(ws, 1008, 'live link revoked');
   }
 }
 onHandoffChange({ started, ended, revoked });
@@ -145,9 +164,9 @@ async function poll(): Promise<void> {
   // Revoked on another process.
   const keys = new Map<string, Ws[]>();
   for (const ws of sockets) {
-    const live = tagOf(ws)?.live;
-    if (!live) continue;
-    const k = revocationKey(live.link.b, live.link.k);
+    const link = linkOf(ws);
+    if (!link) continue;
+    const k = revocationKey(link.b, link.k);
     keys.set(k, [...(keys.get(k) ?? []), ws]);
   }
   if (keys.size) {
@@ -191,23 +210,52 @@ const refused = (reason: string, status = 404) => new Response('Live link refuse
   status, headers: { 'x-pt-edge-verdict': `live-${reason}`, 'cache-control': 'no-store' },
 });
 
+/** A path the guest could take for its display stream. The guest takes SCREEN_PATH exactly as it
+ *  receives it (guest/screen.cjs); this judges loosely (any `.pt` segment, any case, decoded), so
+ *  no spelling an edge or a proxy might normalize on the way reaches the screen unchecked. */
+export function screenPathLike(pathname: string): boolean {
+  let p = pathname;
+  for (let i = 0; i < 3; i++) { try { const d = decodeURIComponent(p); if (d === p) break; p = d; } catch { break; } }
+  return /(^|[/\\])\.pt([/\\?#;]|$)/i.test(p);
+}
+
+/** An upgrade toward a browser's display stream that carries no live link (a preview token in the
+ *  query or a header): refused, before any edge leg. Null for anything else. */
+export function screenRefusal(req: Request): Response | null {
+  const host = parseSandboxHost(req.headers.get('host') ?? '');
+  if (!host || host.port !== BROWSER_PORT) return null;
+  const url = new URL(req.url);
+  if (!screenPathLike(url.pathname) || isLiveToken(url.searchParams.get('t'))) return null;
+  return refused('screen-needs-live-link');
+}
+
 /**
  * A preview upgrade carrying a live token: the request to send on instead (same host and path,
- * this process's preview token in `?t=`), with the link; or the refusal. Null for any other
- * request. Every refusal is a 404 that names its reason only in x-pt-edge-verdict.
+ * this process's preview token in `?t=`), with the link, and whether it is the display stream; or
+ * the refusal. Null for any other request, except one toward the display stream without a live
+ * link, which is refused (screenRefusal). Every refusal is a 404 that names its reason only in
+ * x-pt-edge-verdict.
  */
-export async function liveUpgrade(req: Request): Promise<{ req: Request; link: LiveClaims } | Response | null> {
+export async function liveUpgrade(req: Request): Promise<{ req: Request; link: LiveClaims; screen: boolean; display: boolean } | Response | null> {
   const url = new URL(req.url);
   const token = url.searchParams.get('t');
-  if (!isLiveToken(token)) return null;
+  if (!isLiveToken(token)) return screenRefusal(req);
   const host = parseSandboxHost(req.headers.get('host') ?? '');
   const link = readLiveToken(token);
   if (!link || !host) return refused('bad-token');
   if (host.port !== BROWSER_PORT || host.shortId !== link.s.replace(/^sbx_/, '').toLowerCase()) return refused('wrong-host');
+  // The display stream is SCREEN_PATH exactly, as the guest matches it; any other spelling of it
+  // would reach the guest as a CDP path, so it is refused rather than sent on.
+  const screen = url.pathname === SCREEN_PATH;
+  if (!screen && screenPathLike(url.pathname)) return refused('bad-screen-path');
   try {
-    const [row] = await db.select({ id: browsers.id }).from(browsers)
+    const [row] = await db.select({ id: browsers.id, template: templates.name }).from(browsers)
+      .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
       .where(and(eq(browsers.id, link.b), eq(browsers.orgId, link.o), eq(browsers.sandboxId, link.s), isNull(browsers.deletedAt))).limit(1);
     if (!row) return refused('no-browser');
+    const display = kindOfTemplate(row.template) === 'headful';
+    // A headless browser has no display to stream: its view is the CDP screencast.
+    if (screen && !display) return refused('no-display');
     const rev = await db.execute(sql`SELECT 1 FROM token_revocations WHERE token = ${revocationKey(link.b, link.k)} LIMIT 1`) as any[];
     if (rev.length) return refused('revoked');
     if (link.h) {
@@ -223,7 +271,7 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     url.searchParams.set('t', inner);
     const headers = new Headers(req.headers);
     for (const h of ['x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) headers.delete(h);
-    return { req: new Request(url.toString(), { method: req.method, headers }), link };
+    return { req: new Request(url.toString(), { method: req.method, headers }), link, screen, display };
   } catch (e) {
     console.warn('[browsers] live: link check failed:', (e as Error).message);
     return refused('unavailable', 503);
@@ -231,12 +279,28 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
 }
 
 /** Marks an upgraded socket's data before its edge leg is prepared. Async: an agent's waits for
- *  a fresh read of the handoffs (ensureFresh). */
-export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims): Promise<void> {
+ *  a fresh read of the handoffs (ensureFresh). `opts` is liveUpgrade's: whether the link opened
+ *  the display stream, and whether the browser has one. */
+export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, opts: { screen?: boolean; display?: boolean } = {}): Promise<void> {
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
+  if (link && opts.screen) {
+    const screen: ScreenState = { link, rfb: new RfbSession(link.m as RfbMode), greeted: false };
+    d.cdp = { screen, own: { next: -1, pending: new Set(), remap: new Map() } };
+    d.wrapClient = (ws) => {
+      track(ws);
+      screen.timer = setTimeout(() => {
+        if (!screen.greeted) closeWs(ws, 1011, 'display stream: the browser\'s display did not answer (a browser started before display streaming has none)');
+      }, screenGreetingMs);
+      screen.timer.unref?.();
+      return screenClient(ws, screen);
+    };
+    return;
+  }
   if (link) {
     const sessions = new Map();
-    const live: LiveState = { link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false };
+    const live: LiveState = {
+      link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false, screen: !!opts.display,
+    };
     const own: Own = { next: -1, pending: new Set(), remap: new Map() };
     d.cdp = { live, own };
     d.wrapClient = (ws) => {
@@ -366,6 +430,39 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
   };
 }
 
+/** What the edge leg delivers a display stream's guest messages to: RFB through the session (what
+ *  it lets through goes to the viewer, and client bytes it held for this step go to the guest),
+ *  and the guest's page-rectangle reports, taken here. A message that sends nothing counts as
+ *  delivered (1 byte), so the leg does not take it for a dead client. */
+function screenClient(ws: Ws, screen: ScreenState) {
+  return {
+    data: ws.data,
+    send: (m: string | Uint8Array) => {
+      if (typeof m === 'string') {
+        const o = parseMessage(m);
+        if (o?.pt === 'page') screen.rfb.setPageRect({ x: o.x, y: o.y, w: o.w, h: o.h });
+        return 1;
+      }
+      if (!screen.greeted) { screen.greeted = true; clearTimeout(screen.timer); }
+      const v = screen.rfb.fromServer(bytesOf(m));
+      if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));
+      const sent = v.toClient.length ? ws.send(concatBytes(v.toClient)) : 1;
+      if (v.close) closeWs(ws, v.close.code, v.close.reason);
+      return sent;
+    },
+    close: (code?: number, reason?: string) => ws.close(code, reason),
+    getBufferedAmount: () => ws.getBufferedAmount(),
+  };
+}
+
+/** A display stream's client message: through the session; what it lets through goes on. */
+function screenMessage(ws: Ws, screen: ScreenState, message: string | Buffer | ArrayBuffer | Uint8Array) {
+  if (typeof message === 'string') { closeWs(ws, 1003, 'display stream: RFB is binary'); return; }
+  const v = screen.rfb.fromClient(bytesOf(message));
+  if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));
+  if (v.close) closeWs(ws, v.close.code, v.close.reason);
+}
+
 /** The relay's own discovery is on (or failed, which closes the link): the held messages go. */
 function discoveryAnswered(ws: Ws, live: LiveState, m: any) {
   clearTimeout(live.discoverTimer);
@@ -415,6 +512,7 @@ const text = (m: string | Buffer | ArrayBuffer | Uint8Array) =>
 export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint8Array): boolean {
   const tag = (ws.data as { kind?: string }).kind === 'sandbox-proxy' ? tagOf(ws) : undefined;
   if (!tag) return false;
+  if (tag.screen) { screenMessage(ws, tag.screen, message); return true; }
   if (tag.live) {
     const t = text(message);
     // Decided on the parsed message, never on its text (parseMessage).
@@ -438,7 +536,8 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
 
 /**
  * The live page's own calls, answered here and never sent to Chromium:
- *   Platinum.getLiveInfo      the link's mode and expiry, and the handoff, if any
+ *   Platinum.getLiveInfo      the link's mode and expiry, the handoff, if any, and whether the
+ *                             browser streams its display (`screen`: the same token on SCREEN_PATH)
  *   Platinum.completeHandoff  {result: "done"|"failed", note?}, on a handoff's link only
  */
 function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
@@ -451,7 +550,7 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
     reply({
       result: {
         mode: link.m, link_id: link.k, browser_id: link.b, expires_at: new Date(link.x * 1000).toISOString(),
-        handoff: handoffInfo(gate), own_handoff: !!link.h && gate?.id === link.h,
+        handoff: handoffInfo(gate), own_handoff: !!link.h && gate?.id === link.h, screen: live.screen,
       },
     });
     return true;
@@ -475,7 +574,11 @@ export const _test = {
   gates, sockets, pollOnce, started, ended, revoked,
   markFresh() { lastPoll = Date.now(); },
   setDiscoveryStartMs(ms: number) { discoveryStartMs = ms; },
+  setScreenGreetingMs(ms: number) { screenGreetingMs = ms; },
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */
   setPolling(on: boolean) { pollingOn = on; },
-  reset() { gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; discoveryStartMs = 10_000; if (timer) { clearInterval(timer); timer = null; } },
+  reset() {
+    gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; discoveryStartMs = 10_000; screenGreetingMs = 10_000;
+    if (timer) { clearInterval(timer); timer = null; }
+  },
 };

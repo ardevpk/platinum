@@ -10,7 +10,7 @@ import {
 type Sent = { id: number; method: string; params: any; sessionId?: string };
 
 /** A CDP browser socket that answers from `reply` and records what the session sent. */
-function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: number } = {}) {
+function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: number; screen?: { on: boolean } } = {}) {
   const sent: Sent[] = [];
   const timers: Array<() => void> = [];
   const frames: Array<[string, string]> = [];
@@ -37,6 +37,7 @@ function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: numbe
     onFrame: (b64, sid) => frames.push([b64, sid]),
     onPlatinum: (m, p) => platinum.push([m, p]),
     following: () => follow,
+    ...(opts.screen ? { screencast: () => !opts.screen!.on, front: () => opts.screen!.on } : {}),
     now: () => opts.now ?? 10_000,
     setTimeout: (fn) => { timers.push(fn); return 0; },
     random: () => 0.5,
@@ -253,4 +254,26 @@ test('with no tab shown, an address opens a new tab on it; a refused tab says wh
   assert.equal(h.state.watched, 'T');
   assert.equal(await h.session.openTab('https://no.example/'), null);
   assert.match(String(h.state.note), /could not open a tab: refused by the filter/);
+});
+
+test('a headful browser\'s display stream shown: no screencast, one still, and a shown tab is brought to the front', async () => {
+  const screen = { on: true };
+  const h = harness({ reply: browser, screen });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  const tail = h.sent.slice(-3);
+  assert.deepEqual(tail.map((m) => [m.method, m.sessionId]), [['Target.attachToTarget', undefined], ['Page.bringToFront', 's-A'], ['Page.captureScreenshot', 's-A']]);
+  assert.equal(h.sent.some((m) => m.method === 'Page.startScreencast'), false);
+  // The still still makes the view live: the tab is there.
+  h.session.painted('s-A');
+  assert.equal(h.state.state, 'live');
+  // The stream fails: the screencast comes back on the watched tab, and the next attach screencasts.
+  screen.on = false;
+  h.session.setScreencast(true);
+  assert.deepEqual([h.sent.at(-1)!.method, h.sent.at(-1)!.sessionId], ['Page.startScreencast', 's-A']);
+  h.session.watch('B');
+  for (let i = 0; i < 5; i++) await h.settle();
+  assert.deepEqual(h.sent.slice(-2).map((m) => [m.method, m.sessionId]), [['Page.startScreencast', 's-B'], ['Page.captureScreenshot', 's-B']]);
+  h.session.setScreencast(false);
+  assert.deepEqual([h.sent.at(-1)!.method, h.sent.at(-1)!.sessionId], ['Page.stopScreencast', 's-B']);
 });

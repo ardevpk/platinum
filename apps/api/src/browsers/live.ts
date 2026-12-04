@@ -15,6 +15,10 @@
 // as a CDP URL does), on rotate (POST /cdp-url {rotate}: the generation moves), when revoked
 // (token_revocations, by link), and, for a handoff's link, when the handoff ends.
 //
+// A headful browser's link also opens its display stream (rfbScope.ts): the same token on the same
+// host, path SCREEN_PATH (`screen_url`). The relay takes it as it takes the CDP link, and filters
+// RFB to the link's mode instead of CDP. A browser's CDP URL never opens it through a control plane.
+//
 // The handoff: a person takes the browser for a while. POST /handoff mints a control link bound
 // to it, and until it ends (complete, or its timeout) the connections made with the browser's CDP
 // URL (the agent's) lose what would race the person (liveScope.ts handoffRefuses). Its state is
@@ -27,7 +31,7 @@ import { ulid } from 'ulid';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { tokenRevocations } from '../db/schema';
+import { sandboxes, templates, tokenRevocations } from '../db/schema';
 import { browsers } from './schema';
 import { orgScope } from '../api/_helpers';
 import { previewTokenSecret } from '../hmac';
@@ -35,6 +39,7 @@ import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
 import { BrowserError, cdpUrl } from './service';
+import { kindOfTemplate, SCREEN_PATH } from './image';
 import type { HandoffBlock, LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
@@ -89,7 +94,9 @@ export const revocationKey = (browserId: string, linkId: string) => `live:${brow
 
 // ── links ───────────────────────────────────────────────────────────────────
 
-export type LiveUrl = { id: string; mode: LiveMode; url: string; cdp_url: string; expires_at: string };
+/** `screen_url`: a headful browser's display stream for the same link (rfbScope.ts); null for a
+ *  headless browser, whose view is the CDP screencast. */
+export type LiveUrl = { id: string; mode: LiveMode; url: string; cdp_url: string; screen_url: string | null; expires_at: string };
 
 /** The page that shows a link (apps/web app/live): the CDP URL rides in the fragment, which no
  *  server sees, so the token is never in an access log or a Referer. */
@@ -101,6 +108,20 @@ export async function getBrowserRow(auth: AuthCtx, id: string): Promise<BrowserR
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.deletedAt))).limit(1);
   if (!row || !row.sandboxId) throw new BrowserError(404, 'not_found', 'browser not found');
   return row;
+}
+
+/** Whether a browser's sandbox runs a headful template, whose display a live link can stream. */
+export async function isHeadful(sandboxId: string): Promise<boolean> {
+  const [r] = await db.select({ name: templates.name }).from(sandboxes)
+    .leftJoin(templates, eq(templates.id, sandboxes.templateId)).where(eq(sandboxes.id, sandboxId)).limit(1);
+  return kindOfTemplate(r?.name) === 'headful';
+}
+
+/** The display stream's URL for a link's CDP URL: the same host and token, SCREEN_PATH. */
+export function screenUrlOf(cdp: string): string {
+  const u = new URL(cdp);
+  u.pathname = SCREEN_PATH;
+  return u.toString();
 }
 
 /** The generation a preview token was minted at (its payload's `g`): this control plane minted it. */
@@ -126,7 +147,8 @@ export async function createLiveUrl(
   const x = handoff ? handoff.expiresAt : Math.floor(Date.now() / 1000) + ttlS;
   host.searchParams.set('t', mintLiveToken({ s: row.sandboxId!, b: row.id, o: row.orgId, m: mode, k: linkId, g, x, ...(handoff ? { h: handoff.id } : {}) }));
   const cdp = host.toString();
-  return { id: linkId, mode, url: livePageUrl(cdp), cdp_url: cdp, expires_at: new Date(x * 1000).toISOString() };
+  const screen = await isHeadful(row.sandboxId!) ? screenUrlOf(cdp) : null;
+  return { id: linkId, mode, url: livePageUrl(cdp), cdp_url: cdp, screen_url: screen, expires_at: new Date(x * 1000).toISOString() };
 }
 
 /**

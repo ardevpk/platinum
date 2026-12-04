@@ -313,7 +313,7 @@ async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = fa
  *  (admin only, checked there too). Optional: the home region builds it by itself. Elsewhere it
  *  only reads it: a build there would pin every create that names no region to that region. */
 export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless'): Promise<{ status: number; body: any }> {
-  const { template: name, build } = BROWSER_KINDS[kind];
+  const { template: name, build, route } = BROWSER_KINDS[kind];
   const t = await currentTemplate(kind);
   if (t) return { status: 200, body: { id: t.id, name, state: t.state } };
   if (!isHomeRegion()) {
@@ -323,7 +323,7 @@ export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless
   const app = new Hono<any>();
   app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
   app.route('/', templatesRoute);
-  const res = await app.request('/from-image', {
+  const res = await app.request(route, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(build),
   });
   return { status: res.status, body: await res.json().catch(() => ({})) };

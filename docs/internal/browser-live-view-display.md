@@ -6,8 +6,9 @@ page, and the control plane relays and filters the stream with the same live
 links and handoff lock it uses for CDP today. Headless browsers keep the CDP
 screencast.
 
-Status (2026-12-04): design, with prototype measurements on Dev. Nothing here
-has shipped. The bench that produced the numbers is `verify/live-view/`.
+Status (2026-12-04): implemented in PR #4018 (see "What the PR does
+differently" at the end). The numbers below are the prototype's, on Dev. The
+bench that produced them is `verify/live-view/`.
 
 ## The decision
 
@@ -281,3 +282,45 @@ own pages (`docs/browsers.md`, Live view), so the stream needs four guards.
   of every headful viewport today).
 - **neko in the image.** Our supervisor never starts it. The template step
   could delete it with the terminals.
+
+## What the PR does differently
+
+Each point has a measured or structural reason.
+
+- **The guest bridge is its own file, preloaded.** `guest/screen.cjs` loads
+  into the CDP proxy's process through `NODE_OPTIONS=--require` in the
+  headful supervisor only. `cdp-proxy.cjs` is unchanged, so the headless
+  template, its name and its entrypoint stay as they are. The headless
+  entrypoint had 435 characters left under the 16,384 cap (bun 1.3.14).
+  The proxy's command line is unchanged too, so the watch still kills it by
+  name.
+- **The bridge, the policy and the openbox config ship in the image.** The
+  headful recipe is a spec build: one `run` step for Xtigervnc and three
+  `copy` steps. The entrypoint grew by the Xvnc command line only: 15,934
+  characters under bun 1.4.2. The deb comes from the snapshot first and
+  Ubuntu's archive second. The snapshot answered 500, 502 and 503 between
+  successes on Dev. The sha256 pins the bytes either way.
+- **The policy is static and named `pt-screen.json`.** Chromium takes a
+  policy set in two files from the last file name in byte order (measured:
+  `pt-screen.json` won over `pt-restricted-cdp.json`). Its block list holds
+  the restricted policy's and more. Its allow list is the restricted
+  policy's (`chrome://top-chrome` only). The new tab page still loads,
+  because the image's `NewTabPageLocation` is a web page. It also blocks
+  `javascript://*`: on Dev a typed `javascript:` URL ran without it and did
+  not run with it.
+- **The page rectangle comes from a CDP connection of the bridge's own.**
+  `Browser.getWindowForTarget` and `Page.getLayoutMetrics` for every page,
+  intersected. On Dev it read `{x: 0, y: 143, w: 1920, h: 937}`, the window
+  less its tab strip, toolbar and infobar.
+- **The control plane follows the server's stream too.** It cuts
+  `SetEncodings` to what it can parse (Raw, CopyRect, RRE, Tight, ZRLE and
+  the pseudo encodings without clipboard, QEMU, XVP or extended buttons). It
+  then parses every server message, so `ServerCutText` is dropped in every
+  mode, not only by Xvnc's `-SendCutText 0`. Through the real Dev gateway it
+  followed 107,703,932 bytes of Xtigervnc output in 24,267 WebSocket frames
+  without losing sync.
+- **No rollout flag.** The stream opens only for a live link on a headful
+  browser of the new template. Everything else, and any stream that does
+  not connect within 15 seconds, gets the CDP screencast.
+- **Not yet:** the dynamic check `browsers.live_display` (step 7). It needs
+  the template built from merged code.

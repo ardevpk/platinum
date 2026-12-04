@@ -19,16 +19,34 @@ const BROWSER_IMAGE = 'docker.io/onkernel/chromium-headless@sha256:3d8e0ae1995b0
  *  (about thirty font packages against the headless image's four). amd64 only. */
 const HEADFUL_IMAGE = 'docker.io/onkernel/chromium-headful@sha256:de0a4992b546f880ce13a1aa58235be11b9e1185133fde5ec790b8fad0de0559';
 
+/** TigerVNC's X server, the headful browser's display (HEADFUL_DISPLAY): Ubuntu jammy-updates'
+ *  package, fetched from Ubuntu's snapshot service and checked by its sha256, so the build gets
+ *  these bytes or fails. Only Xtigervnc is taken out of it: every library it needs is already in
+ *  the headful image (apt's plan on a fresh guest added only perl, for the tigervncserver wrapper,
+ *  which is not used), and `ldd` proves it in the build. 1.12.0, measured on Dev for the live view
+ *  (docs/internal/browser-live-view-display.md). */
+const TIGERVNC_POOL = 'pool/universe/t/tigervnc/tigervnc-standalone-server_1.12.0+dfsg-4ubuntu0.22.04.1_amd64.deb';
+const TIGERVNC_DEB = {
+  /** The snapshot first; Ubuntu's archive if the snapshot fails (it answered 500, 502 and 503
+   *  between successes on Dev, 2026-12-04). The checksum makes either the same bytes. */
+  urls: [`https://snapshot.ubuntu.com/ubuntu/20261117T193803Z/${TIGERVNC_POOL}`, `http://archive.ubuntu.com/ubuntu/${TIGERVNC_POOL}`],
+  sha256: '1a232f6a8b584a46dd9e86e0576a659f63d07fdcb0324118165a7fccbaecad01',
+} as const;
+
 /** A browser is headless (the default) or headful: a real Chromium window on a virtual display. */
 export type BrowserKind = 'headless' | 'headful';
 
 /** The CDP endpoint clients reach through the edge. The only port exposed, and only privately. */
 export const BROWSER_PORT = 3000;
+/** A headful browser's display stream, on the same port (guest/screen.cjs): a WebSocket carrying
+ *  RFB, opened by the control plane for a live link only (liveRelay.ts, rfbScope.ts). */
+export const SCREEN_PATH = '/.pt/screen';
 
 /** Inside the default org caps. */
 export const BROWSER_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
 /** The headful browser's sandbox: the same, measured to fit. The display costs about 80 MiB:
- *  Xvfb about 66 MiB PSS (its 1920x1080x24 framebuffer included) and openbox 10 MiB, with
+ *  Xvfb about 66 MiB PSS (its 1920x1080x24 framebuffer included; Xtigervnc, which replaced it,
+ *  holds the same framebuffer) and openbox 10 MiB, with
  *  Chromium's own processes about the same as headless (Linux, 8 vCPU, same flags, same
  *  Chromium; idle 321 MiB against 235 MiB, three news pages 500 against 463, 2026-11-29). A
  *  bigger size would also put headful past the default per-sandbox RAM cap (2048 MiB,
@@ -268,26 +286,62 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
 `;
 
+/** A headful browser's managed policy, in its image (HEADFUL_STEPS): its display is a live view's
+ *  (guest/screen.cjs), and the display carries real keyboard and mouse input, which reaches
+ *  Chromium's own UI and not only the page. On Dev, with no such policy, F12 opened DevTools, a
+ *  typed chrome://settings/passwords and file:///var/lib/platinum-browser/ loaded, a typed
+ *  javascript: URL ran in the page, and Ctrl+O opened a native file dialog. With this one, none
+ *  did (2026-12-04), and CDP clients still attach, navigate, evaluate and read cookies.
+ *
+ *  It blocks what the restricted policy blocks and more (view-source:, typed javascript: URLs)
+ *  and allows the same (the omnibox's own popups; a new tab still opens: the image's new tab page
+ *  is a web page, NewTabPageLocation), so the restricted policy's guarantees hold in a restricted
+ *  headful browser whichever file Chromium reads last: it reads every file in the directory and,
+ *  for a policy set in more than one, the last name in byte order wins (measured, Chrome for
+ *  Testing 159); this one is named to come after RESTRICTED_POLICY_FILE. It applies to every
+ *  headful browser, so a CDP client of a headful browser cannot open file://, chrome:// or
+ *  view-source: pages either (docs/browsers.md). */
+export const SCREEN_POLICY_FILE = '/etc/chromium/policies/managed/pt-screen.json';
+export const screenPolicy = (devtoolsPort: number) => {
+  const r = restrictedPolicy(devtoolsPort);
+  return { URLBlocklist: [...r.URLBlocklist, 'view-source:*', 'javascript://*'], URLAllowlist: r.URLAllowlist, AllowFileSelectionDialogs: false };
+};
+
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
 const X_SOCKETS = '/tmp/.X11-unix';
 /** Bounded (10 s): a Chromium started without a display exits, and the loop starts it again. */
 const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && DISPLAY=${X_DISPLAY} xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`;
 
+/** The display server's RFB socket (Xtigervnc -rfbunixpath), in a directory of the browser user's
+ *  own inside the run directory: the CDP proxy, which runs as that user, bridges it
+ *  (guest/screen.cjs); nothing listens for RFB on any TCP port. */
+const SCREEN_DIR = `${RUN_DIR}/screen`;
+export const SCREEN_SOCKET = `${SCREEN_DIR}/rfb`;
+/** The display stream's guest side: in the image (HEADFUL_STEPS), root's, loaded into the CDP
+ *  proxy's process ahead of the proxy (NODE_OPTIONS in the headful supervisor). */
+export const SCREEN_BRIDGE = '/opt/pt-browser/screen.cjs';
+
 /**
- * The headful browser's display: Xvfb (a framebuffer X server: no GPU, no input devices, no
- * listening port, only its socket in the guest) and openbox, the window manager, so Chromium's
- * window is maximized and focused as on a desktop (with none, a page reads document.hasFocus()
- * false). Both as the browser user, each restarted on its own when it exits; a lost display
- * takes Chromium with it, and Chromium's loop waits for the display before starting it again.
- * The socket directory is made afresh by root (a symlink left there is removed, not followed).
+ * The headful browser's display: TigerVNC's Xvnc, an X server that is also the display stream's
+ * source (live links, guest/screen.cjs), and openbox, the window manager, so Chromium's window is
+ * maximized and focused as on a desktop (with none, a page reads document.hasFocus() false). The
+ * screen is Xvfb's (1920x1080, depth 24, 96 dpi): on Dev, screen, colour depth, devicePixelRatio,
+ * window and viewport sizes, WebGL strings and fonts read the same on both (2026-12-04). Xvnc
+ * listens for RFB on a Unix socket only (SCREEN_SOCKET, 0600, the browser user's) and on no TCP
+ * port, asks no password (the socket is the boundary; only the control plane's filtered relay
+ * reaches the bridge), and never sends or takes the clipboard, never resizes the screen for a
+ * viewer, and treats every viewer as shared, so one never disconnects another. Both as the
+ * browser user, each restarted on its own when it exits; a lost display takes Chromium with it,
+ * and Chromium's loop waits for the display before starting it again. The socket directories are
+ * made afresh by root (a symlink left there is removed, not followed).
  */
-const HEADFUL_DISPLAY = `X=${X_SOCKETS}
-rm -rf $X /tmp/.X1-lock; mkdir -m 1777 $X || exit 1
+const HEADFUL_DISPLAY = `X=${X_SOCKETS} S=${SCREEN_DIR}
+rm -rf $X /tmp/.X1-lock $S; mkdir -m 1777 $X && mkdir -m 700 $S && chown -h kernel:kernel $S || exit 1
 (while :; do
-  ${AS_BROWSER} Xvfb ${X_DISPLAY} -screen 0 ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height}x${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp
+  ${AS_BROWSER} Xtigervnc ${X_DISPLAY} -geometry ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height} -depth ${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp -rfbport -1 -rfbunixpath ${SCREEN_SOCKET} -rfbunixmode 0600 -SecurityTypes None -SendCutText 0 -AcceptCutText 0 -SendPrimary 0 -SetPrimary 0 -AcceptSetDesktopSize 0 -AlwaysShared -desktop browser
   echo "[pt-browser] the display server exited ($?); starting it again"
-  rm -f $X/X1 /tmp/.X1-lock
+  rm -f $X/X1 /tmp/.X1-lock ${SCREEN_SOCKET}
   sleep 0.5
 done) &
 (while :; do
@@ -447,7 +501,9 @@ const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, '
  * removed, and ownership is set with `chown -h`.
  *
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
- * The headful browser's adds its display (HEADFUL_DISPLAY) and starts Chromium on it.
+ * The headful browser's adds its display (HEADFUL_DISPLAY), starts Chromium on it, and loads the
+ * display stream's bridge (SCREEN_BRIDGE) into the CDP proxy's process, ahead of the proxy, whose
+ * own code and command line stay those of every browser (the watch kills a proxy by them).
  *
  * A restricted browser (CDP_ACCESS_ENV in its env) starts Chromium on about:blank rather than
  * its New Tab page, which is one of Chromium's own pages: its CDP filter takes no command on
@@ -480,7 +536,7 @@ bash $R/watch.sh logs &
   sleep 1
 done) &
 ${display ? `. $R/display.sh\n` : ''}${capture ? (display ? `. $R/hold.sh\n` : CAPTURE_HOLD) : ''}${WRITE_RESTRICTED_POLICY}(while :; do
-  ${AS_BROWSER} node $R/cdp-proxy.js
+  ${display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : ''}${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
 done) &
@@ -562,10 +618,38 @@ export const BROWSER_TEMPLATE = `${BROWSER_TEMPLATE_PREFIXES[0]}${BROWSER_IMAGE.
 /** Body for POST /v1/templates/from-image (global, admin only). */
 export const BROWSER_TEMPLATE_BUILD = { global: true, name: BROWSER_TEMPLATE, ...BROWSER_RECIPE } as const;
 
-/** The headful template: its own image and supervisor, the same sandbox shape. Bigger than the
- *  headless one by the image (2.67 GB unpacked against 2.21 GB). */
+/** The headful template's build steps on its image (a spec build, POST /v1/templates/from-spec):
+ *  - Xtigervnc out of TIGERVNC_DEB, checked by sha256 and by ldd, and the image's terminals and
+ *    neko (a WebRTC streamer with default passwords, which nothing here starts) removed, so
+ *    nothing on the display opens a shell;
+ *  - the display stream's bridge (SCREEN_BRIDGE), the managed policy (SCREEN_POLICY_FILE) and the
+ *    window manager's config (guest/openbox-rc.xml), root's and 0644.
+ *  In the build, not the entrypoint: nothing is fetched at boot, and the entrypoint's cap
+ *  (TEMPLATE_CMD_MAX) is not touched by any of it. */
+const b64 = (s: string) => Buffer.from(s).toString('base64');
+const HEADFUL_STEPS = [
+  {
+    op: 'run',
+    cmd: `set -e; D=/tmp/pt-xvnc; mkdir -p $D; for u in ${TIGERVNC_DEB.urls.map((u) => `'${u}'`).join(' ')}; do `
+      + `curl -fsSL --retry 5 --retry-all-errors -o $D/x.deb "$u" && echo '${TIGERVNC_DEB.sha256}  '$D/x.deb | sha256sum -c - && break; rm -f $D/x.deb; done; `
+      + `echo '${TIGERVNC_DEB.sha256}  '$D/x.deb | sha256sum -c -; dpkg-deb -x $D/x.deb $D/x; `
+      + 'install -m 755 $D/x/usr/bin/Xtigervnc /usr/bin/Xtigervnc; rm -rf $D; '
+      + "if ldd /usr/bin/Xtigervnc | grep 'not found'; then exit 1; fi; "
+      + 'rm -rf /usr/bin/neko /etc/neko /etc/alternatives/x-terminal-emulator; '
+      + 'for t in xterm lxterm uxterm koi8rxterm x-terminal-emulator; do rm -f /usr/bin/$t; done',
+  },
+  { op: 'copy', content_b64: b64(guestFile('screen.cjs')), dst: SCREEN_BRIDGE, mode: '644' },
+  { op: 'copy', content_b64: b64(JSON.stringify(screenPolicy(CHROMIUM_CDP_PORT))), dst: SCREEN_POLICY_FILE, mode: '644' },
+  { op: 'copy', content_b64: b64(guestFile('openbox-rc.xml')), dst: '/etc/xdg/openbox/rc.xml', mode: '644' },
+] as const;
+
+/** The headful template: its own image and supervisor, the same sandbox shape, built from the
+ *  image and HEADFUL_STEPS (POST /v1/templates/from-spec, which reads the capture condition as
+ *  capture_condition only). Bigger than the headless one by the image (2.67 GB unpacked against
+ *  2.21 GB). */
 const HEADFUL_RECIPE = {
-  image: HEADFUL_IMAGE,
+  base_image: HEADFUL_IMAGE,
+  steps: HEADFUL_STEPS,
   entrypoint: forDoubleQuotes(HEADFUL_SUPERVISOR),
   default_cpu: HEADFUL_SANDBOX.cpu,
   default_ram_mb: HEADFUL_SANDBOX.ram_mb,
@@ -575,7 +659,7 @@ const HEADFUL_RECIPE = {
   // the display already up (HEADFUL_CAPTURE_HOLD), and a create restores that memory image instead
   // of booting. A cold boot took 6-7 s per create on Dev, 60 s on a host's first (2026-12-03).
   capture: 'stateful',
-  captureCondition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
+  capture_condition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
   capture_env: { [CAPTURE_ENV]: '1' },
 } as const;
 
@@ -590,10 +674,10 @@ export const HEADFUL_TEMPLATE = `${HEADFUL_TEMPLATE_PREFIXES[0]}${HEADFUL_IMAGE.
 export const HEADFUL_TEMPLATE_BUILD = { global: true, name: HEADFUL_TEMPLATE, ...HEADFUL_RECIPE } as const;
 
 /** Everything a create of one kind needs: the template it runs on, the names an earlier recipe
- *  of that kind had, the build body, and the sandbox size. */
+ *  of that kind had, the build body and the templates route it goes to, and the sandbox size. */
 export const BROWSER_KINDS = {
-  headless: { template: BROWSER_TEMPLATE, prefixes: BROWSER_TEMPLATE_PREFIXES, build: BROWSER_TEMPLATE_BUILD, sandbox: BROWSER_SANDBOX },
-  headful: { template: HEADFUL_TEMPLATE, prefixes: HEADFUL_TEMPLATE_PREFIXES, build: HEADFUL_TEMPLATE_BUILD, sandbox: HEADFUL_SANDBOX },
+  headless: { template: BROWSER_TEMPLATE, prefixes: BROWSER_TEMPLATE_PREFIXES, build: BROWSER_TEMPLATE_BUILD, route: '/from-image', sandbox: BROWSER_SANDBOX },
+  headful: { template: HEADFUL_TEMPLATE, prefixes: HEADFUL_TEMPLATE_PREFIXES, build: HEADFUL_TEMPLATE_BUILD, route: '/from-spec', sandbox: HEADFUL_SANDBOX },
 } as const satisfies Record<BrowserKind, unknown>;
 
 /** The kind a browser is, read off its sandbox's template name. */
