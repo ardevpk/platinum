@@ -116,7 +116,8 @@ const INJECTOR_WAIT_MS = 5000;
  *  (CONSOLE_EVENTS_FILE), read at each client and each target: a guest restored from the template's
  *  image may start this proxy before the host wrote the create's env (image.ts CAPTURE_HOLD). */
 const CONSOLE_EVENTS_FILE = process.env.PT_CONSOLE_EVENTS_FILE || '/var/lib/pt-browser-launch/console-events';
-const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || require('fs').existsSync(CONSOLE_EVENTS_FILE);
+const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || require('fs').existsSync(CONSOLE_EVENTS_FILE)
+  || (LIVE && liveOpts().PT_BROWSER_CONSOLE_EVENTS === '1');
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
 const KEEP_PAGE_MS = 1000;
@@ -127,16 +128,45 @@ const LIVE = !!process.env.PT_BROWSER_LIVE_CLASS;
 const RUN_DIR = process.env.PT_RUN_DIR || '/run/pt-browser';
 const LIVE_RELEASED = `${RUN_DIR}/released`;
 const LIVE_MODE = `${RUN_DIR}/live-mode`;
+/** The create's options as the supervisor wrote them at the release (PT_BROWSER_CDP_ACCESS,
+ *  PT_BROWSER_CONSOLE_EVENTS lines): a live proxy's own env is the builder's, which has none. */
+const LIVE_OPTS = `${RUN_DIR}/live-opts`;
+/** Made by the supervisor for this proxy (the browser user's, in the root-owned run directory):
+ *  LIVE_APPLIED says the identity went on. A proxy started again after that (the watch's restart, a
+ *  crash) must never apply it again: that closes every page, the client's included. */
+const LIVE_APPLIED = `${RUN_DIR}/live/applied`;
+/** The window a new page of the builder's Chromium gets (its --window-size: the class's
+ *  PT_BROWSER_WINDOW). A page whose window has it is given the fingerprint's instead (prepare). */
+const BUILDER_WINDOW = String(process.env.PT_BROWSER_WINDOW || '').split(',').map(Number);
 /** How often a held live session looks for the release. */
 const LIVE_POLL_MS = 5;
 const released = () => !LIVE || require('fs').existsSync(LIVE_RELEASED);
 const liveMode = () => { try { return require('fs').readFileSync(LIVE_MODE, 'utf8').trim(); } catch { return ''; } };
-/** The live identity went on (or this proxy has none to apply): once per image. */
-let liveDone = !LIVE;
+let opts = null;
+function liveOpts() {
+  if (opts) return opts;
+  let t = '';
+  try { t = require('fs').readFileSync(LIVE_OPTS, 'utf8'); } catch { /* none written */ }
+  const o = Object.fromEntries(t.split('\n').filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+  if (released()) opts = o;
+  return o;
+}
+/** The live identity went on (or this proxy has none to apply): once per image, across restarts. */
+let liveDone = !LIVE || require('fs').existsSync(LIVE_APPLIED);
+const markApplied = () => {
+  liveDone = true;
+  try { require('fs').writeFileSync(LIVE_APPLIED, ''); } catch (e) { log('live image: the applied mark was not written:', e.message); }
+};
 /** The browser target of the image's own Chromium, seen before the release: one the supervisor is
  *  replacing ("restart") never takes clients. */
 let imageBrowser = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** n bytes from the kernel's pool, which the host reseeds at every restore. */
+function urandom(n) {
+  const fs = require('fs'), b = Buffer.alloc(n), fd = fs.openSync('/dev/urandom', 'r');
+  try { for (let o = 0; o < n;) o += fs.readSync(fd, b, o, n - o, null); } finally { fs.closeSync(fd); }
+  return b;
+}
 
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
 const local = (s) => s.remoteAddress === s.localAddress || /^(::ffff:)?127\./.test(s.remoteAddress || '') || s.remoteAddress === '::1';
@@ -262,10 +292,10 @@ function startInjector() {
       if (LIVE && !liveDone) {
         const mode = liveMode();
         // Being replaced by a Chromium with the browser's own switches: this one takes no client.
-        if (mode !== 'live') { if (v.path === imageBrowser) { log(`live image: ${mode || 'no mode'}; waiting for the new Chromium`); return; } liveDone = true; }
+        if (mode !== 'live') { if (v.path === imageBrowser) { log(`live image: ${mode || 'no mode'}; waiting for the new Chromium`); return; } markApplied(); }
         else {
-          liveDone = true;
           if (f && !await liveApply(f)) return;
+          markApplied();
         }
       }
       log(`injector attached (${v.product})`);
@@ -327,6 +357,18 @@ function startInjector() {
     if (!f) { if (waitingForDebugger) q('Runtime.runIfWaitingForDebugger').catch(() => {}); return; }
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
     const all = [], { page: pageScript, worker: workerScript } = scripts[consoleEvents() ? 1 : 0];
+    // A live image's Chromium gives every new window its builder's size (its --window-size): a new
+    // tab in a new window, a new browser context's page, the page the keeper reopens, a popup
+    // opened with no size. Such a window gets the fingerprint's size and place before its page
+    // runs, as a Chromium started with the browser's own --window-size would have made it. A
+    // window of any other size (a popup that asked for one, one the client set) is left alone.
+    const resize = LIVE && t.type === 'page' ? (async () => {
+      const w = await send(ws, 'Browser.getWindowForTarget', { targetId: t.targetId });
+      const b = w && w.bounds;
+      if (!b || b.width !== BUILDER_WINDOW[0] || b.height !== BUILDER_WINDOW[1]) return;
+      if (b.width === f.window.width && b.height === f.window.height && b.left === 0 && b.top === f.workArea.top) return;
+      await send(ws, 'Browser.setWindowBounds', { windowId: w.windowId, bounds: { left: 0, top: f.workArea.top, width: f.window.width, height: f.window.height } });
+    })() : null;
     if (t.type === 'page' || t.type === 'iframe') {
       all.push(
         q('Emulation.setUserAgentOverride', ua),
@@ -349,7 +391,7 @@ function startInjector() {
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
     }
-    if (waitingForDebugger) all.push(q('Runtime.runIfWaitingForDebugger'));
+    if (waitingForDebugger) all.push(resize ? resize.then(() => q('Runtime.runIfWaitingForDebugger')) : q('Runtime.runIfWaitingForDebugger'));
     Promise.all(all).catch(() => {});
   }
 }
@@ -501,7 +543,9 @@ function hide(c, u, first) {
   const close = (e) => { if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG); c.destroy(); u.destroy(); };
   const key = (sessionId, id) => `${sessionId || ''} ${id}`;
   // What a binding's stand-in (stubFor) answers with its queue: no page knows it.
-  const secret = require('crypto').randomBytes(16).toString('hex');
+  // From the kernel, never node's own generator: in a live image this process was started in the
+  // builder, so its generator's state is every clone's (image.ts LIVE_SH).
+  const secret = urandom(16).toString('hex');
   // Backpressure: a destination that buffers pauses its source until it drains.
   const write = (to, from, ...bufs) => {
     let ok = true;
@@ -693,7 +737,7 @@ function cdpFilter() {
     catch (e) { log('restricted CDP: the filter does not load:', e.message); }
     return false;
   }
-  return process.env.PT_BROWSER_CDP_ACCESS === 'restricted' ? false : null;
+  return process.env.PT_BROWSER_CDP_ACCESS === 'restricted' || (LIVE && liveOpts().PT_BROWSER_CDP_ACCESS === 'restricted') ? false : null;
 }
 
 const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
@@ -705,8 +749,15 @@ srv.on('upgrade', async (q, c, head) => {
   // A live image before its release lets a client from inside the guest through at once (the
   // builder's watch: it must never count a miss there), and after it holds every client until its
   // identity is applied, up to UPGRADE_WAIT_MS (a Chromium the supervisor restarts takes about 2 s).
-  if (!(LIVE && local(c) && !released())) {
+  // A client from outside before the release is refused: until then nothing says what the browser
+  // is (its options and its filter come with the create's env), and its identity is not on.
+  const builderWatch = LIVE && local(c) && !released();
+  if (LIVE && !builderWatch && !released()) return refuse(c, '503 Service Unavailable');
+  if (!builderWatch) {
     for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
+    // A live browser whose identity is still not on never fails open: the image's identity is not
+    // the browser's (a regular one lets a client through without its fingerprint, as before).
+    if (LIVE && !injector.ok) return refuse(c, '503 Service Unavailable');
   }
   let path = await browserPath();
   for (const end = Date.now() + UPGRADE_WAIT_MS; !path && Date.now() < end && !c.destroyed;) {
@@ -714,8 +765,10 @@ srv.on('upgrade', async (q, c, head) => {
     path = await browserPath();
   }
   if (!path) return refuse(c, '503 Service Unavailable');
-  // Asked last, so a filter the create wrote while this upgrade waited is the one it gets.
-  const f = cdpFilter(), events = consoleEvents();
+  // Asked last, so a filter the create wrote while this upgrade waited is the one it gets. The
+  // builder's watch (a live image before its release) goes through unfiltered: nothing is a
+  // browser's yet.
+  const f = builderWatch ? null : cdpFilter(), events = builderWatch ? false : consoleEvents();
   if (f === false) return refuse(c, '503 Service Unavailable');
   let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:' + CHROMIUM_PORT + '\r\n';
   for (let i = 0; i < q.rawHeaders.length; i += 2) {

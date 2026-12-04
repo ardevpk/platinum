@@ -543,20 +543,43 @@ fi
  * browser only when all hold: the env is whole; the control plane chose this image for it
  * (LIVE_ENV); its launch identity is the class's, byte for byte (what only a launch sets: the UA,
  * --lang, --accept-lang, the proxy's switches); no restricted CDP or console events; the image's
- * profile passed its audit; this guest's CPU vendor (/proc/cpuinfo vendor_id) is one the control
- * plane listed as proven (LIVE_VENDORS_ENV, liveImage.ts) or the create is the randomness self-test
- * (LIVE_SELFTEST_ENV); and the image is no older than LIVE_MAX_AGE_ENV seconds (its capture time is
- * in the image). Otherwise the image's Chromium is killed and its profile wiped, and the loop
- * starts a fresh Chromium with the browser's own switches and TZ: what the regular template does.
+ * profile passed its audit; this guest's CPU is Intel (/proc/cpuinfo vendor_id GenuineIntel) with
+ * RDRAND; the guest's clock has caught up with the control plane's (LIVE_NOW_ENV, the create's time:
+ * the host steps a restored guest's clock, and until then it reads the capture's time); and the
+ * image is no older than LIVE_MAX_AGE_ENV seconds by that time (its capture time is in the image).
+ * Otherwise the image's Chromium is killed and its profile wiped, and the loop starts a fresh
+ * Chromium with the browser's own switches and TZ: what the regular template does.
  *
  * Random state. The kernel's pool is reseeded at every restore (host clone hygiene), and a process
  * started after it draws from it. So the renderers and the network service are always killed at
  * the restore (about +0.12 s first CDP): Chromium starts them again, as new processes, so pages'
  * crypto.getRandomValues, Math.random and randomUUID and the TLS ClientHello random and key shares
  * are each clone's own. The browser process cannot be started again that way: its random state
- * (BoringSSL's DRBG, base::RandBytes) is the image's, captured in the builder. On Intel, BoringSSL
- * mixes RDRAND into every draw, and three clones on Dev repeated no value (2026-12-04, Haswell);
- * other vendors are refused until the giga check browsers.live_image_randomness passes there.
+ * (BoringSSL's DRBG, base::RandBytes) is the image's, captured in the builder. On Intel with RDRAND,
+ * BoringSSL mixes RDRAND into every draw, and three clones on Dev repeated no value (2026-12-04,
+ * Haswell). Anywhere else it mixes no fresh input (with fork detection on, as here, the additional
+ * data is zero), so each thread's stream is the same in every clone until its reseed, every 4096
+ * draws: no test can prove that safe, only miss it. So every other CPU is refused outright, by the
+ * control plane (liveImage.ts) and here; the giga check browsers.live_image_randomness guards Intel.
+ *
+ * What stays shared (the residual risk of a live image). Every process the restore does not start
+ * again is a copy of the image's: the browser process, the zygote (every renderer is forked from it,
+ * as in any Chromium), the GPU and storage utility processes, and the CDP proxy's node. So each one's
+ * address-space layout (ASLR) is the same in every clone of one host's image: a tenant who reads its
+ * own browser's /proc/<pid>/maps knows where those processes' code and heaps sit in every other
+ * tenant's browser restored from that image, which spares an exploit chain against them its ASLR
+ * bypass. Their user-space random state is cloned too: the browser process's as above; node's
+ * OpenSSL state in the proxy, which therefore draws its one secret from /dev/urandom
+ * (guest/cdp-proxy.cjs hide). No tenant can make a sandbox of its own from a live template
+ * (api/sandboxes.ts: the browsers service only), and the image is baked again within
+ * browsers.live_image_max_age_hours, which bounds how long one layout is shared.
+ *
+ * Network state. The builder's Chromium makes startup requests (on CfT 159 locally: the spelling
+ * dictionary from gvt1.com, www.google.com/async/folae, whose answer carries Report-To) and keeps
+ * what they leave. Before the capture the builder clears its cookies and HTTP cache over CDP and
+ * kills its network service (live-profile.js clean, KILL_NETWORK: the in-memory Reporting and NEL
+ * state, sockets and network quality go), and the audit refuses an image whose profile still holds
+ * a cookie, a cache entry, or a NEL or Reporting row.
  *
  * Profile. What Chromium wrote into its profile in the builder is every clone's: no UMA client id
  * (the image's Chromium runs without --metrics-recording-only), browser sign-in off by managed
@@ -571,14 +594,14 @@ fi
 export const LIVE_CLASS_ENV = 'PT_BROWSER_LIVE_CLASS';
 /** In the env of a create the control plane gave a live image ("1"). */
 export const LIVE_ENV = 'PT_BROWSER_LIVE';
-/** The CPU vendors (vendor_id) on which the live Chromium may serve, comma-separated. */
-export const LIVE_VENDORS_ENV = 'PT_BROWSER_LIVE_VENDORS';
 /** The oldest the image may be, in seconds since its capture. */
 export const LIVE_MAX_AGE_ENV = 'PT_BROWSER_LIVE_MAX_AGE_S';
-/** The randomness self-test (giga browsers.live_image_randomness): the live Chromium serves on any
- *  vendor, so its clones can be compared there. Only on a sandbox made from the template directly;
- *  the browser service never sets it. */
-export const LIVE_SELFTEST_ENV = 'PT_BROWSER_LIVE_SELFTEST';
+/** The control plane's clock at the create, in Unix seconds: the image's age is counted to it, and
+ *  the guest's clock must have caught up with it (within LIVE_CLOCK_SLACK_S) before the release. */
+export const LIVE_NOW_ENV = 'PT_BROWSER_LIVE_NOW';
+const LIVE_CLOCK_SLACK_S = 30;
+/** How long the restore waits for the host to step the guest's clock, in 20 ms reads (5 s). */
+const LIVE_CLOCK_READS = 250;
 /** Browser sign-in off: the profile's sign-in device id, the same in every clone, never goes out. */
 export const LIVE_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-live.json';
 export const LIVE_POLICY = { BrowserSignin: 0 } as const;
@@ -589,11 +612,19 @@ export const LIVE_BUILDER_KEYS = ['PT_BROWSER_UA', 'PT_BROWSER_LANG', 'PT_BROWSE
 const LIVE_ENV_LOAD = `unset ${LIVE_BUILDER_KEYS.join(' ')}; while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <$R/env`;
 /** How long the builder lets Chromium's first-run work settle before the capture (the prototype's). */
 const LIVE_SETTLE_S = 10;
+/** Until Chromium has written its profile's Preferences (about 10 s after its start, CfT 159 locally:
+ *  ImportantFileWriter's delay), at most 30 s: the audit reads the files, not Chromium's memory. */
+export const liveProfileWait = (dir: string) =>
+  `i=0; until [ -f ${dir}/Default/Preferences ] && [ -f "${dir}/Local State" ] || [ $i -ge 300 ]; do sleep 0.1; i=$((i + 1)); done`;
 /** Builtins only: a fork per process cost 0.55 s at a restore (2026-12-04). */
 const KILL_CHROMIUM_FN = `pt_kc() { for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*) kill -9 \${d#/proc/} 2>/dev/null;; esac; done; }`;
+/** Chromium's processes whose command line has one of `patterns` (grep -F), killed. */
+const killChromium = (patterns: string[]) => `p=; for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*|exe) p="$p $d/cmdline";; esac; done
+  [ -n "$p" ] && for f in $(grep -l -a -F ${patterns.map((x) => `-e ${x}`).join(' ')} $p 2>/dev/null); do f=\${f#/proc/}; kill -9 \${f%/cmdline} 2>/dev/null; done`;
 /** The renderers and the network service, by their command lines (LIVE_SH: always at a restore). */
-export const KILL_RESEEDED = `p=; for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*|exe) p="$p $d/cmdline";; esac; done
-  [ -n "$p" ] && for f in $(grep -l -a -F -e --type=renderer -e network.mojom.NetworkService $p 2>/dev/null); do f=\${f#/proc/}; kill -9 \${f%/cmdline} 2>/dev/null; done`;
+export const KILL_RESEEDED = killChromium(['--type=renderer', 'network.mojom.NetworkService']);
+/** The network service alone (the builder, before the capture: its in-memory state goes). */
+export const KILL_NETWORK = killChromium(['network.mojom.NetworkService']);
 /** The live decision (LIVE_SH): why the image's Chromium may not serve this browser, empty when it
  *  may. Reads the exported create env, $cls (the builder's identity), $whole and $R. */
 export const LIVE_WHY = `why=
@@ -602,12 +633,17 @@ export const LIVE_WHY = `why=
   [ "$PT_BROWSER_UA|$PT_BROWSER_LANG|$PT_BROWSER_ACCEPT_LANG|$${LAUNCH_FLAGS_ENV}" = "$cls" ] || why="$why class"
   [ -z "$${CDP_ACCESS_ENV}$${CONSOLE_EVENTS_ENV}" ] || why="$why options"
   [ -f $R/live-unsafe ] && why="$why profile"
-  v=$(sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1) ok=
-  [ -n "$v" ] && case ",$${LIVE_VENDORS_ENV}," in *",$v,"*) ok=1;; esac
-  [ -n "$ok" ] || { [ "$${LIVE_SELFTEST_ENV}" = 1 ] && [ -n "$v" ]; } || why="$why vendor:\${v:-unknown}"
-  b=$(cat $R/live-built 2>/dev/null) a=
-  [ -n "$b" ] && a=$(($(date +%s) - b))
+  v=$(sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1)
+  [ "$v" = GenuineIntel ] || why="$why vendor:\${v:-unknown}"
+  grep '^flags' /proc/cpuinfo | grep -qw rdrand || why="$why no-rdrand"
+  n=$${LIVE_NOW_ENV} b=$(cat $R/live-built 2>/dev/null) a=
+  case $n in ''|*[!0-9]*) n= why="$why clock:none";; *) [ -n "$clock" ] || why="$why clock:behind";; esac
+  [ -n "$b" ] && [ -n "$n" ] && a=$((n - b))
   [ -n "$a" ] && [ "$a" -le "\${${LIVE_MAX_AGE_ENV}:-0}" ] 2>/dev/null || why="$why age:\${a:-unknown}s"`;
+/** Until the guest's clock reads the control plane's time (LIVE_NOW_ENV) less LIVE_CLOCK_SLACK_S,
+ *  at most LIVE_CLOCK_READS reads 20 ms apart; $clock says whether it did. */
+export const LIVE_CLOCK = `clock= i=0
+  case $${LIVE_NOW_ENV} in ''|*[!0-9]*) ;; *) while :; do [ "$(date +%s)" -ge $(($${LIVE_NOW_ENV} - ${LIVE_CLOCK_SLACK_S})) ] && { clock=1; break; }; i=$((i + 1)); [ $i -ge ${LIVE_CLOCK_READS} ] && break; sleep 0.02; done;; esac`;
 /** The timezone the create drew, as /etc/localtime (renamed into place, so a reader never sees it
  *  missing); a name that is not a zone file is UTC, as Chromium takes an unknown TZ. */
 export const LIVE_ZONE = `z=$PT_BROWSER_TZ; case $z in ''|/*|*..*) z=UTC;; esac; [ -f /usr/share/zoneinfo/$z ] || z=UTC
@@ -616,6 +652,7 @@ const LIVE_SH = `${KILL_CHROMIUM_FN}
 for f in /proc/sys/net/ipv6/conf/*/accept_dad; do echo 0 >$f; done 2>/dev/null
 mkdir -p ${LIVE_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(LIVE_POLICY)}' >${LIVE_POLICY_FILE} || exit 1
 sed 's/--metrics-recording-only//' $R/chromium.flags >$R/live.flags || exit 1
+mkdir -m 700 $R/live && chown kernel:kernel $R/live || exit 1
 cls="$PT_BROWSER_UA|$PT_BROWSER_LANG|$PT_BROWSER_ACCEPT_LANG|$${LAUNCH_FLAGS_ENV}"
 (while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
@@ -653,7 +690,10 @@ done) &
 i=0; until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
 sleep ${LIVE_SETTLE_S}
 node $R/live-profile.js close ${CHROMIUM_CDP_PORT}
+node $R/live-profile.js clean ${CHROMIUM_CDP_PORT}
+${KILL_NETWORK}
 sleep 2
+${liveProfileWait(PROFILE_DIR)}
 ${AS_BROWSER} node $R/live-profile.js audit ${PROFILE_DIR} >$R/live-unsafe 2>&1 && rm -f $R/live-unsafe
 [ -f $R/live-unsafe ] && echo "[pt-browser] WARNING: this live image's profile is not safe to share; every restore starts a fresh Chromium: $(cat $R/live-unsafe)"
 date +%s >$R/live-built
@@ -666,12 +706,14 @@ rm -f ${CAPTURE_GO}
 whole=; pt_env_ok "$pt_env" && whole=1
 (umask 077; printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >$R/env)
 ${LIVE_ENV_LOAD}
+${LIVE_CLOCK}
 ${LIVE_ZONE}
 ${LIVE_WHY}
 if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart
 else m=live; ${KILL_RESEEDED}
 fi
 printf '%s\\n' "$PT_BROWSER_FP" >$L/fp.new && mv -f $L/fp.new $L/fp
+grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
 echo $m >$R/live-mode
 : >$R/released
 [ $m = restart ] && pt_kc

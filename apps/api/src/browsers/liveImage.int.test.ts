@@ -15,7 +15,7 @@
 // Installs module mocks: run in its own process.
 //
 // Run: `bun test src/browsers/liveImage.int.test.ts`
-import { afterAll, afterEach, beforeAll, describe, expect, mock } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, setSystemTime } from 'bun:test';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 
@@ -31,6 +31,8 @@ mock.module('../cpRegion', () => ({ ...realCpRegion, isHomeRegion: () => home })
 
 const requests: { method: string; path: string; body: any; auth: any }[] = [];
 const inUse = new Set<string>();
+// When set, the derive route refuses (as with no healthy host), without a row.
+let refuseDerive = false;
 const realTemplates = await import('../api/templates');
 mock.module('../api/templates', () => ({
   ...realTemplates,
@@ -38,6 +40,7 @@ mock.module('../api/templates', () => ({
     .post('/:id/derive', async (c: any) => {
       const body = await c.req.json();
       requests.push({ method: 'POST', path: c.req.path, body, auth: c.get('auth') });
+      if (refuseDerive) return c.json({ error: 'no healthy host available', code: 'unavailable' }, 503);
       const id = `tpl_zztest_${run}_live_${Math.random().toString(36).slice(2, 10)}`;
       await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, capture, capture_env, created_at)
                VALUES (${id}, ${body.name}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 2, 2048, 10, 'ready', 'stateful', ${pg.json(body.capture_env)}, now())`;
@@ -52,7 +55,7 @@ mock.module('../api/templates', () => ({
     }),
 }));
 
-const { keepLiveTemplates, liveTemplateNow, liveRecipe, liveRecipeId, LIVE_CLASSES, LIVE_REBAKE_LEAD_MS } = await import('./liveImage');
+const { keepLiveTemplates, liveTemplateNow, liveRecipe, liveRecipeId, LIVE_CLASSES, LIVE_REBAKE_LEAD_MS, __setFleetForTest, __resetKeeperForTest } = await import('./liveImage');
 const { K, __setConfigValueForTest, loadConfig } = await import('../config');
 
 const HOUR = 3_600_000;
@@ -74,8 +77,14 @@ beforeAll(async () => {
   // This file's DB sees no live template but its own.
   await pg`UPDATE templates SET state = 'deprecated' WHERE org_id IS NULL AND name LIKE 'live-browser-%'`;
 });
+// Every ready host qualifies (Intel with RDRAND) unless a test says otherwise.
+beforeEach(() => { __setFleetForTest([true]); __resetKeeperForTest(); });
 afterEach(async () => {
   for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE, K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS]) __setConfigValueForTest(k, undefined);
+  __setFleetForTest(null);
+  __resetKeeperForTest();
+  setSystemTime();
+  refuseDerive = false;
   home = true;
   requests.length = 0;
   inUse.clear();
@@ -166,10 +175,69 @@ describe('the home region keeps one live template per class', () => {
     expect(current.length).toBe(2);
     __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
     requests.length = 0;
+    // Off everywhere: the ones just baked stay until an hour old (the operator path or a check may
+    // be using one), then go.
+    await keepLiveTemplates();
+    expect(requests).toEqual([]);
+    await pg`UPDATE templates SET created_at = now() - interval '2 hours' WHERE id IN ${pg(current)}`;
+    __resetKeeperForTest();
     await keepLiveTemplates();
     expect(derives()).toEqual([]);
     expect(deletes().sort()).toEqual([...current].sort());
     expect((await live()).filter((r) => r.state === 'ready')).toEqual([]);
+  });
+
+  dbTest('off everywhere, the keeper looks for live templates at boot and then every 6 h, not every pass', async () => {
+    await seed(PARENT, HOUR);
+    await keepLiveTemplates();
+    const stale = await seed(`live-browser-${liveRecipeId('us-en-bare')}-202612010000`, 3 * HOUR);
+    await keepLiveTemplates();
+    expect(deletes()).toEqual([]);
+    setSystemTime(new Date(Date.now() + 6 * HOUR + 60_000));
+    await keepLiveTemplates();
+    expect(deletes()).toEqual([stale]);
+  });
+
+  dbTest('no bake where a host does not qualify (AMD, or Intel without RDRAND): no create could use it, and every host would capture it', async () => {
+    on();
+    await seed(PARENT, HOUR);
+    for (const fleet of [[false], [true, false], []]) {
+      __setFleetForTest(fleet);
+      await keepLiveTemplates();
+      expect(derives()).toEqual([]);
+    }
+    __setFleetForTest([true, true]);
+    await keepLiveTemplates();
+    expect(derives().length).toBe(2);
+  });
+
+  dbTest('a refused bake waits 10 min before the next, then 20; a headless template still building is no refusal', async () => {
+    on();
+    // Still building: waited for, then baked at once when ready.
+    await keepLiveTemplates();
+    expect(derives()).toEqual([]);
+    await seed(PARENT, HOUR);
+    refuseDerive = true;
+    const T = Date.now(), at = (min: number) => setSystemTime(new Date(T + min * 60_000));
+    await keepLiveTemplates();
+    expect(derives().length).toBe(2);
+    requests.length = 0;
+    await keepLiveTemplates();
+    at(9);
+    await keepLiveTemplates();
+    expect(derives()).toEqual([]);
+    at(11);
+    await keepLiveTemplates();
+    expect(derives().length).toBe(2);
+    requests.length = 0;
+    at(11 + 15);
+    await keepLiveTemplates();
+    expect(derives()).toEqual([]);
+    refuseDerive = false;
+    at(11 + 21);
+    await keepLiveTemplates();
+    expect(derives().length).toBe(2);
+    expect((await live()).filter((r) => r.state === 'ready').length).toBe(2);
   });
 
   dbTest('the operator path names the class\'s newest live template, and bakes one when there is none, whatever the flag', async () => {

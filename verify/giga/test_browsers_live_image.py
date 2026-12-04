@@ -12,27 +12,21 @@ class LiveImageChecks(unittest.TestCase):
             self.assertTrue(spec.serial, name)
             self.assertEqual((spec.kind, spec.cost), ("correctness", "heavy"), name)
 
-    def test_env_sum_is_the_browser_services(self):
-        # withEnvSum (apps/api/src/browsers/service.ts) on the same env, 2026-12-04.
-        got = c.env_sum({"PT_BROWSER_START": "1", "PT_BROWSER_UA": "Mozilla/5.0 (X11; Linux x86_64)", "PT_BROWSER_TZ": "America/Chicago",
-                         "PT_BROWSER_LIVE": "1", "PT_BROWSER_Z": "é", "OTHER": "x"})
-        self.assertEqual(got["PT_BROWSER_START"], "2")
-        self.assertEqual(got["PT_BROWSER_SUM"], "d9cf46ef811dfaa6fbcc5370a2ddf789f741c20c55f08d5711ec8353ef3b8939")
-        self.assertEqual(got["OTHER"], "x")
+    def test_the_probe_draws_64_browser_process_ids(self):
+        self.assertEqual(c.CONTEXTS, 64)
+        self.assertIn("for (let i = 0; i < 64; i++)", c._RNG_JS)
+        self.assertIn("Target.createBrowserContext", c._RNG_JS)
 
-    def test_clone_env_is_the_browsers_with_the_self_test_and_the_class(self):
-        base = {"PT_BROWSER_START": "2", "PT_BROWSER_SUM": "old", "PT_BROWSER_FP": "e30=", "PT_BROWSER_UA": "UA",
-                "PT_BROWSER_LAUNCH_FLAGS": "--disable-quic"}
-        bare = c.clone_env(base, "us-en-bare")
-        self.assertNotIn("PT_BROWSER_LAUNCH_FLAGS", bare)
-        self.assertEqual((bare["PT_BROWSER_LIVE"], bare["PT_BROWSER_LIVE_SELFTEST"], bare["PT_BROWSER_FP"]), ("1", "1", "e30="))
-        self.assertEqual(bare, c.env_sum(bare))
-        managed = c.clone_env(base, "us-en-managed")
-        self.assertEqual(managed["PT_BROWSER_LAUNCH_FLAGS"], c.MANAGED_FLAGS)
-        self.assertNotEqual(managed["PT_BROWSER_SUM"], bare["PT_BROWSER_SUM"])
+    def test_only_intel_with_rdrand_qualifies(self):
+        self.assertTrue(c.qualifies({"vendor": "GenuineIntel", "rdrand": "1"}))
+        for g in ({"vendor": "GenuineIntel", "rdrand": "0"}, {"vendor": "AuthenticAMD", "rdrand": "1"}, {}):
+            self.assertFalse(c.qualifies(g))
+        self.assertTrue(c.resumed_live({"log": ["[pt-browser] restored from a live image: live"]}))
+        self.assertFalse(c.resumed_live({"log": ["[pt-browser] restored from a live image: restart vendor:AuthenticAMD"]}))
 
     def _clone(self, i, **over):
         v = {"newTarget": f"T{i}", "rand": f"r{i}", "math": f"m{i}", "uuid": f"u{i}", "firstTab": f"f{i}",
+             "contexts": [f"C{i}-{k}" for k in range(64)],
              "hellos": [{"random": f"h{i}a", "share": f"s{i}a"}, {"random": f"h{i}b", "share": f"s{i}b"}]}
         v.update(over)
         return v
@@ -49,8 +43,14 @@ class LiveImageChecks(unittest.TestCase):
         self.assertEqual(c.repeats([one, self._clone(1)]), {})
 
     def test_a_value_not_drawn_is_named(self):
-        self.assertEqual(c.missing([self._clone(0, rand=None), self._clone(1, hellos=[{"random": "a", "share": "b"}])]),
-                         ["clone 0: rand", "clone 1: 1 TLS ClientHellos"])
+        self.assertEqual(c.missing([self._clone(0, rand=None), self._clone(1, hellos=[{"random": "a", "share": "b"}]),
+                                    self._clone(2, contexts=["x"] * 10)]),
+                         ["clone 0: rand", "clone 1: 1 TLS ClientHellos", "clone 2: 10 browser context ids"])
+
+    def test_any_browser_process_id_two_clones_share_fails(self):
+        # One of 65 ids: a context id of one clone equal to another clone's new-tab id.
+        clones = [self._clone(0), self._clone(1, newTarget="C0-17")]
+        self.assertEqual(c.repeats(clones), {"browser-process id": ["C0-17"]})
 
     def test_guest_lines(self):
         self.assertEqual(c._kv("mode=live\nvendor=AuthenticAMD\nboot=abc\nlog=one\nlog=two\n"),

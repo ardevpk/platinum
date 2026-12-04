@@ -12,7 +12,8 @@ import { afterAll, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, KILL_RESEEDED, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_ZONE } from '../image';
+import net from 'node:net';
+import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, KILL_NETWORK, KILL_RESEEDED, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_ZONE, liveProfileWait } from '../image';
 import { liveClassEnv } from '../liveImage';
 import { type Fingerprint, fingerprintFor } from '../fingerprint';
 
@@ -57,7 +58,7 @@ const answers = async (port: number) => !!(await fetch(`http://127.0.0.1:${port}
 async function builder(port: number) {
   const T = mkdtempSync(join(tmpdir(), 'pt-live-'));
   dirs.push(T);
-  for (const d of ['etc', 'run', 'launch', 'profile']) mkdirSync(join(T, d));
+  for (const d of ['etc', 'run', 'run/live', 'launch', 'profile']) mkdirSync(join(T, d));
   Bun.spawnSync(['cp', '-a', '/etc/.', join(T, 'etc')]);
   const pol = join(T, 'etc', LIVE_POLICY_FILE.replace(/^\/etc\//, ''));
   mkdirSync(pol.replace(/\/[^/]+$/, ''), { recursive: true });
@@ -66,9 +67,22 @@ async function builder(port: number) {
     .map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}` : f.startsWith('--user-data-dir=') ? `--user-data-dir=${T}/profile` : f)
     .map((f) => `'${f}'`).join(' ');
   const list = `for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*|exe) t=$(tr '\\0' ' ' <$d/cmdline | grep -o -e '--type=[a-z-]*' -e 'utility-sub-type=[a-zA-Z.]*' | tr '\\n' ' '); echo "\${d#/proc/} \${t:-browser}";; esac; done`;
+  // The builder as LIVE_SH runs it: Chromium on the class's identity with no TZ, settled (it watches
+  // /etc/localtime only from about 3 s after its start: an after-startup task; local Chromium 159,
+  // 2026-12-04: a swap at 2 s was never seen, at 4 s always), its tabs closed, its network state
+  // cleared and its network service killed, its profile audited; then held until the restore.
+  const tool = `node ${join(import.meta.dir, 'live-profile.cjs')}`;
   const script = `mount --bind ${T}/etc /etc || exit 9
 '${chrome}' ${flags} about:blank ${FINGERPRINT_FLAGS} >/dev/null 2>&1 &
 echo $! >${T}/chrome.pid
+i=0; until curl -sf -m 1 http://127.0.0.1:${port + 1}/json/version >/dev/null 2>&1 || [ $i -ge 200 ]; do sleep 0.1; i=$((i + 1)); done
+sleep 5
+${tool} close ${port + 1}
+${tool} clean ${port + 1}
+${KILL_NETWORK}
+sleep 2
+${liveProfileWait(`${T}/profile`)}
+${tool} audit ${T}/profile >${T}/audit 2>&1; echo $? >${T}/built
 until [ -f ${T}/swap ]; do sleep 0.02; done
 PT_BROWSER_TZ=$(cat ${T}/swap)
 (${list}) >${T}/before
@@ -83,30 +97,33 @@ sleep 600`;
   const ns = Bun.spawn(['unshare', '-rmpf', '--mount-proc', '--kill-child', 'sh', '-c', script], { env, stdout: 'ignore', stderr: 'inherit' });
   procs.push(ns);
   let log = '';
-  const proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-    env: { PATH: env.PATH, ...liveClassEnv('us-en-bare'), PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1',
-      PT_RUN_DIR: join(T, 'run'), PT_BROWSER_FP_FILE: join(T, 'launch', 'fp'), PT_CONSOLE_EVENTS_FILE: join(T, 'launch', 'console-events'),
-      PT_CDP_FILTER_FILE: join(T, 'launch', 'cdp-filter.cjs') },
-    stdout: 'pipe', stderr: 'inherit',
-  });
-  procs.push(proxy);
-  (async () => { for await (const b of proxy.stdout as any) log += Buffer.from(b).toString(); })();
-  expect(await until(() => answers(port + 1), 20_000)).toBe(true);
-  // The builder lets Chromium settle (LIVE_SETTLE_S): it watches /etc/localtime only from about 3 s
-  // after its start (an after-startup task; local Chromium 159, 2026-12-04: a swap at 2 s was never
-  // seen, at 4 s always).
-  await Bun.sleep(5000);
-  // The builder closes every tab before the capture (live-profile.cjs close).
-  expect(Bun.spawnSync(['node', join(import.meta.dir, 'live-profile.cjs'), 'close', String(port + 1)]).exitCode).toBe(0);
+  let proxy: ReturnType<typeof Bun.spawn> | null = null;
+  // The CDP proxy, in live mode from the builder on; started again as the supervisor's loop does.
+  const startProxy = () => {
+    const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+      env: { PATH: env.PATH, ...liveClassEnv('us-en-bare'), PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1',
+        PT_RUN_DIR: join(T, 'run'), PT_BROWSER_FP_FILE: join(T, 'launch', 'fp'), PT_CONSOLE_EVENTS_FILE: join(T, 'launch', 'console-events'),
+        PT_CDP_FILTER_FILE: join(T, 'launch', 'cdp-filter.cjs') },
+      stdout: 'pipe', stderr: 'inherit',
+    });
+    procs.push(p);
+    (async () => { for await (const b of p.stdout as any) log += Buffer.from(b).toString(); })();
+    return p;
+  };
+  proxy = startProxy();
+  expect(await until(() => existsSync(join(T, 'built')), 40_000)).toBe(true);
   return {
     T, log: () => log,
-    async restore(zone: string, fp: Fingerprint, mode: 'live' | 'restart') {
+    audit: () => ({ exit: readFileSync(join(T, 'built'), 'utf8').trim(), out: readFileSync(join(T, 'audit'), 'utf8').trim() }),
+    async restore(zone: string, fp: Fingerprint, mode: 'live' | 'restart', opts = '') {
       writeFileSync(join(T, 'swap'), zone);
       expect(await until(() => existsSync(join(T, 'swapped')), 10_000)).toBe(true);
       writeFileSync(join(T, 'launch', 'fp'), Buffer.from(JSON.stringify(fp)).toString('base64') + '\n');
+      writeFileSync(join(T, 'run', 'live-opts'), opts);
       writeFileSync(join(T, 'run', 'live-mode'), `${mode}\n`);
       writeFileSync(join(T, 'run', 'released'), '');
     },
+    async restartProxy() { proxy!.kill(9); await proxy!.exited; log = ''; proxy = startProxy(); },
     procs: async () => {
       expect(await until(() => existsSync(join(T, 'listed')), 10_000)).toBe(true);
       const parse = (f: string) => readFileSync(join(T, f), 'utf8').trim().split('\n').map((l) => { const [pid, ...t] = l.trim().split(/\s+/); return { pid, type: t.join(' ') }; });
@@ -115,6 +132,21 @@ sleep 600`;
     chromeExited: () => existsSync(join(T, 'chrome-exited')),
   };
 }
+
+/** The status line an upgrade at the proxy is answered with (within `ms`), or '' when none. */
+function upgradeStatus(port: number, ms: number): Promise<string> {
+  return new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1');
+    let b = '';
+    const done = (v: string) => { clearTimeout(t); s.destroy(); resolve(v); };
+    const t = setTimeout(() => done(''), ms);
+    s.on('connect', () => s.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'));
+    s.on('data', (d) => { b += d.toString('latin1'); if (b.includes('\r\n')) done(b.split('\r\n')[0]); });
+    s.on('error', () => done(''));
+  });
+}
+const outer = async (c: Awaited<ReturnType<typeof cdp>>, targetId: string) => (await audit(c, targetId)).outer;
 
 /** What a page reads of the identity, in the page target given. */
 const AUDIT = `({ ua: navigator.userAgent, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, screen: [screen.width, screen.height],
@@ -129,6 +161,8 @@ const PORT = 24000 + Math.floor(Math.random() * 1500) * 2;
 
 test.skipIf(!ok)('a live restore: renderers and the network service start again, then the zone, screen, window and first tab are the browser\'s before a client gets through', async () => {
   const g = await builder(PORT);
+  // The builder cleared its network state and killed its network service: its profile is fit to share.
+  expect(g.audit()).toEqual({ exit: '0', out: '' });
   // Before the release a client from inside the guest (the builder's watch) gets through at once.
   const pre = await cdp(`ws://127.0.0.1:${PORT}/`);
   expect((await pre.send('Browser.getVersion')).product).toContain('Chrome/');
@@ -189,17 +223,102 @@ test.skipIf(!ok)('released for a restart, the image\'s Chromium takes no client 
   const fp = fingerprintFor('live-e2e-restart', { country: 'US' }, chromeVersion());
   await g.restore('UTC', fp, 'restart');
   // A client waits for the Chromium that replaces it (the supervisor's loop starts one): none here.
-  let through = false;
-  const w = new WebSocket(`ws://127.0.0.1:${PORT + 4}/`);
-  w.onopen = () => { through = true; };
-  await Bun.sleep(2500);
-  expect(through).toBe(false);
-  w.close();
+  // It never gets the image's Chromium: past the wait (15 s) it is refused, not let through.
+  const t0 = Date.now();
+  expect(await upgradeStatus(PORT + 4, 20_000)).toBe('HTTP/1.1 503 Service Unavailable');
+  expect(Date.now() - t0).toBeGreaterThan(14_000);
   expect(g.log()).toContain('live image: restart; waiting for the new Chromium');
   expect(g.log()).not.toContain('identity applied');
   // The image's Chromium never got a tab from the proxy.
   const list = await fetch(`http://127.0.0.1:${PORT + 5}/json/list`).then((r) => r.json()) as { type: string }[];
   expect(list.filter((t) => t.type === 'page').length).toBe(0);
+}, 90_000);
+
+test.skipIf(!ok)('every new window of the live Chromium gets the fingerprint\'s size before its page runs: a new window, a new context, a popup, the page reopened after the last closed', async () => {
+  const g = await builder(PORT + 6);
+  const fp = { ...fingerprintFor('live-e2e-win', { country: 'US' }, chromeVersion()),
+    screen: { width: 1536, height: 864 }, workArea: { top: 32, bottom: 0 }, window: { width: 1536, height: 832 } };
+  await g.restore(fp.timezone, fp, 'live');
+  // A site: what a page reads is read in its own document, which the injector holds until the
+  // window is sized (a CDP client could read the initial about:blank before; no site ever runs there).
+  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('<title>site</title><p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
+  procs.push({ kill: () => site.stop(true) });
+  const url = `http://127.0.0.1:${site.port}/`;
+  const c = await cdp(`ws://127.0.0.1:${PORT + 6}/`);
+  const onSite = async (targetId: string) => {
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+    let r: any = null;
+    for (let i = 0; i < 100; i++) {
+      r = (await c.send('Runtime.evaluate', { expression: `document.title === 'site' && [outerWidth, outerHeight]`, returnByValue: true }, sessionId)).result?.value;
+      if (r) return r;
+      await Bun.sleep(50);
+    }
+    return r;
+  };
+  const want = [1536, 832];
+  const first = (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.type === 'page');
+  expect(await outer(c, first.targetId)).toEqual(want);
+  // A new tab in a new window (Puppeteer's newPage in a new window, a target=_blank click).
+  const win = await c.send('Target.createTarget', { url, newWindow: true });
+  expect(await onSite(win.targetId)).toEqual(want);
+  // A page in a new browser context (Playwright's newContext, Puppeteer's createBrowserContext).
+  const { browserContextId } = await c.send('Target.createBrowserContext');
+  const inCtx = await c.send('Target.createTarget', { url, browserContextId });
+  expect(await onSite(inCtx.targetId)).toEqual(want);
+  // A popup gets the fingerprint's size, with a size of its own or none: a regular Chromium started
+  // with the fingerprint's --window-size and --screen-info gives a popup that asked for 500x400 its
+  // 1536x832 too (CfT 159 locally, 2026-12-04; without --screen-info it gives 800x600).
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId: first.targetId, flatten: true });
+  const known = new Set([first.targetId, win.targetId, inCtx.targetId]);
+  const opened = async (features: string) => {
+    await c.send('Runtime.evaluate', { expression: `window.open(${JSON.stringify(url)}, '_blank', ${JSON.stringify(features)}); 1`, userGesture: true }, sessionId);
+    let t: any = null;
+    await until(async () => { t = (await c.send('Target.getTargets')).targetInfos.find((x: any) => x.type === 'page' && !known.has(x.targetId)); return !!t; }, 5000);
+    known.add(t.targetId);
+    return onSite(t.targetId);
+  };
+  expect(await opened('popup')).toEqual(want);
+  expect(await opened('popup,width=500,height=400')).toEqual(want);
+  // Every page closed: the proxy reopens one (part 5), in a window of the fingerprint's size too.
+  for (const t of (await c.send('Target.getTargets')).targetInfos.filter((t: any) => t.type === 'page')) await c.send('Target.closeTarget', { targetId: t.targetId });
+  let reopened: any = null;
+  expect(await until(async () => { reopened = (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.type === 'page'); return !!reopened; }, 5000)).toBe(true);
+  await Bun.sleep(300);
+  const { sessionId: rs } = await c.send('Target.attachToTarget', { targetId: reopened.targetId, flatten: true });
+  await c.send('Page.navigate', { url }, rs);
+  expect(await onSite(reopened.targetId)).toEqual(want);
+  c.close();
+}, 90_000);
+
+test.skipIf(!ok)('a live proxy started again after the identity went on keeps every tab and applies nothing twice', async () => {
+  const g = await builder(PORT + 8);
+  const fp = fingerprintFor('live-e2e-restart-proxy', { country: 'US' }, chromeVersion());
+  await g.restore(fp.timezone, fp, 'live');
+  const c = await cdp(`ws://127.0.0.1:${PORT + 8}/`);
+  for (const t of ['cart', 'checkout']) await c.send('Target.createTarget', { url: `data:text/html,<title>${t}</title>` });
+  await Bun.sleep(500);
+  const before = (await c.send('Target.getTargets')).targetInfos.filter((t: any) => t.type === 'page').map((t: any) => t.targetId).sort();
+  expect(before.length).toBe(3);
+  c.close();
+  expect(existsSync(join(g.T, 'run', 'live', 'applied'))).toBe(true);
+  // What the watch does when the proxy stops answering (KILL_PROXY), or a crash.
+  await g.restartProxy();
+  let c2: Awaited<ReturnType<typeof cdp>> | null = null;
+  for (let i = 0; i < 100 && !c2; i++) { await Bun.sleep(100); c2 = await cdp(`ws://127.0.0.1:${PORT + 8}/`).catch(() => null); }
+  if (!c2) throw new Error('the started-again proxy never took a client');
+  const after = (await c2.send('Target.getTargets')).targetInfos.filter((t: any) => t.type === 'page').map((t: any) => t.targetId).sort();
+  c2.close();
+  expect(after).toEqual(before);
+  expect(g.log()).toContain('injector attached');
+  expect(g.log()).not.toContain('identity applied');
+}, 90_000);
+
+test.skipIf(!ok)('a live restore whose create asked for restricted CDP: no client gets through without the filter (the live proxy\'s env is the builder\'s)', async () => {
+  const g = await builder(PORT + 12);
+  const fp = fingerprintFor('live-e2e-restricted', { country: 'US' }, chromeVersion());
+  await g.restore(fp.timezone, fp, 'live', 'PT_BROWSER_CDP_ACCESS=restricted\n');
+  expect(await until(() => g.log().includes('identity applied'), 15_000)).toBe(true);
+  expect(await upgradeStatus(PORT + 12, 20_000)).toBe('HTTP/1.1 503 Service Unavailable');
 }, 90_000);
 
 /** Chromium on `dir` for a few seconds (in the namespace with the live policy when `policy`), then stopped. */
@@ -237,6 +356,10 @@ test.skipIf(!ok)('the image\'s profile: no UMA client id, sign-in off, its audit
   expect(typeof image.guid).toBe('string');
   expect(typeof image.device).toBe('string');
   expect(typeof image.entropy).toBe('string');
+  // Its startup requests' cache entries (the builder clears them over CDP: the restore test above);
+  // with Chromium stopped here, the files go.
+  rmSync(join(a, 'Default', 'Cache'), { recursive: true, force: true });
+  expect(tool('audit', a).stdout.toString()).toBe('');
   expect(tool('audit', a).exitCode).toBe(0);
   // A restart after the restore: scrubbed, then Chromium makes its own.
   expect(tool('scrub', a).exitCode).toBe(0);

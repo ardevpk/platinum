@@ -29,6 +29,8 @@ let via = 'cold-boot';
 // while the sandbox is still being made.
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 let lastSandbox = '';
+// A template the faked create answers 404 template_not_found for (it went between a lookup and the create).
+let goneTemplate: string | null = null;
 let templateId = '';
 // Templates a test made besides templateId, removed once their sandboxes are.
 const moreTemplates: string[] = [];
@@ -51,6 +53,9 @@ mock.module('../compat/core/dispatch', () => ({
   // the real create adds after it strips the caller's (sandboxes.ts serviceMetadataOf).
   internalRequest: async (auth: any, method: string, path: string, body?: any, _query?: any, service?: any) => {
     calls.push({ orgId: auth.orgId, method, path, body, service });
+    if (method === 'POST' && path === '/' && goneTemplate && body.template === goneTemplate) {
+      return { status: 404, body: { error: 'template not found', code: 'template_not_found', template: body.template } };
+    }
     if (method === 'POST' && path === '/') {
       const { browser_id: _callerTag, browser_profile_id: _callerProfile, ...callerMeta } = body.metadata ?? {};
       const metadata = { ...callerMeta, ...(service ?? {}) };
@@ -1017,7 +1022,7 @@ dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that
 
 dbTest('live images: off (the default), an in-class create takes the regular template with no live line in its env', async () => {
   const { __setConfigValueForTest } = await import('../config');
-  const { __setFleetVendorsForTest, liveTemplateName } = await import('../browsers/liveImage');
+  const { __setFleetForTest, liveTemplateName } = await import('../browsers/liveImage');
   await setFlag(true);
   bootState = 'running'; via = 'restore'; calls.length = 0;
   await pg`UPDATE templates SET state = 'deprecated' WHERE org_id IS NULL AND name LIKE 'live-browser-%'`;
@@ -1026,7 +1031,7 @@ dbTest('live images: off (the default), an in-class create takes the regular tem
   moreTemplates.push(live);
   await pg`UPDATE templates SET name = ${liveTemplateName('us-en-bare', new Date(Date.now() - 20 * 60_000))}, org_id = NULL, state = 'ready',
              created_at = now() - interval '20 minutes' WHERE id = ${live}`;
-  __setFleetVendorsForTest(['GenuineIntel']);
+  __setFleetForTest([true]);
   try {
     const r = await call(orgA, 'POST', '/v1/browsers', {});
     expect(r.status).toBe(201);
@@ -1045,14 +1050,14 @@ dbTest('live images: off (the default), an in-class create takes the regular tem
     await call(orgA, 'DELETE', `/v1/browsers/${r2.body.id}`);
   } finally {
     __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
-    __setFleetVendorsForTest(null);
+    __setFleetForTest(null);
     via = 'cold-boot';
   }
 }, 30_000);
 
-dbTest('live images: on for the org, an in-class create takes the newest live template a host holds, with the guest\'s checks in its summed env; out of class, a template no host holds or too old, or an unproven CPU vendor: the regular template', async () => {
+dbTest('live images: on for the org, an in-class create takes the live template most hosts hold, with the guest\'s checks in its summed env; out of class, a template no host holds or too old, or any host that is not Intel with RDRAND: the regular template', async () => {
   const { __setConfigValueForTest } = await import('../config');
-  const { __setFleetVendorsForTest, liveTemplateName, liveRecipeId } = await import('../browsers/liveImage');
+  const { __setFleetForTest, liveTemplateName } = await import('../browsers/liveImage');
   await setFlag(true);
   bootState = 'running'; via = 'restore';
   // A ready host, whose heartbeat lists the live images the seed baker captured there.
@@ -1082,11 +1087,16 @@ dbTest('live images: on for the org, an in-class create takes the newest live te
   const fresh = await seedLive('us-en-bare', 2 * 60_000, false);
   const managed = await seedLive('us-en-managed', 60_000);
   __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: true } });
-  __setFleetVendorsForTest(['GenuineIntel', 'GenuineIntel']);
+  __setFleetForTest([true, true]);
   try {
+    const t0 = Math.floor(Date.now() / 1000);
     const c = await created({});
     expect(c.template).toBe(bare);
-    expect(c.envVars).toMatchObject({ PT_BROWSER_LIVE: '1', PT_BROWSER_LIVE_VENDORS: 'GenuineIntel', PT_BROWSER_LIVE_MAX_AGE_S: '86400', PT_BROWSER_START: '2' });
+    expect(c.envVars).toMatchObject({ PT_BROWSER_LIVE: '1', PT_BROWSER_LIVE_MAX_AGE_S: '86400', PT_BROWSER_START: '2' });
+    // The control plane's clock, which the guest counts the image's age to and waits for.
+    expect(Number(c.envVars.PT_BROWSER_LIVE_NOW)).toBeGreaterThanOrEqual(t0);
+    expect(Number(c.envVars.PT_BROWSER_LIVE_NOW)).toBeLessThanOrEqual(t0 + 5);
+    expect(Object.keys(c.envVars).filter((k) => /LIVE_(VENDORS|SELFTEST)/.test(k))).toEqual([]);
     // The live lines are in the whole-env sum the guest checks before it uses the live Chromium.
     const { PT_BROWSER_SUM: _s, ...rest } = c.envVars;
     expect(c.envVars).toEqual(withEnvSum(rest));
@@ -1101,30 +1111,67 @@ dbTest('live images: on for the org, an in-class create takes the newest live te
       expect(x.template).toBe(templateId);
       expect(Object.keys(x.envVars ?? {}).filter((k) => k.startsWith('PT_BROWSER_LIVE'))).toEqual([]);
     }
-    // A host of a vendor with no proof: refused everywhere; with the proof for this recipe: served.
-    __setFleetVendorsForTest(['GenuineIntel', 'AuthenticAMD']);
+    // One ready host that does not qualify (AMD, or Intel without RDRAND, or not reported): the
+    // regular template for every create; there is no way to let it in.
+    __setFleetForTest([true, false]);
     expect((await created({})).template).toBe(templateId);
-    __setFleetVendorsForTest([null]);
+    __setFleetForTest([]);
     expect((await created({})).template).toBe(templateId);
-    __setFleetVendorsForTest(['GenuineIntel', 'AuthenticAMD']);
-    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_RNG_PROOF, { AuthenticAMD: { 'us-en-bare-00000000': { at: new Date().toISOString(), clones: 3 } } });
-    expect((await created({})).template).toBe(templateId);
-    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_RNG_PROOF, { AuthenticAMD: { [liveRecipeId('us-en-bare')]: { at: new Date().toISOString(), clones: 3 } } });
-    const amd = await created({});
-    expect(amd.template).toBe(bare);
-    expect(amd.envVars.PT_BROWSER_LIVE_VENDORS).toBe('GenuineIntel,AuthenticAMD');
-    // Once a host holds the newest one, it serves.
-    baked.push(fresh);
-    await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: baked.map((t) => ({ name: `stateful-${t}` })) })} WHERE id = ${host}`;
-    expect((await created({})).template).toBe(fresh);
+    __setFleetForTest([true, true]);
+    // The newest one, captured on one host while the one before is on two: the one before serves
+    // (no herd onto the first host); once as many hold the newest, it does.
+    const other = await makeHost(pg, { state: 'ready' });
+    try {
+      baked.push(fresh);
+      await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: baked.map((t) => ({ name: `stateful-${t}` })) })} WHERE id = ${host}`;
+      await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: [{ name: `stateful-${bare}` }] })} WHERE id = ${other}`;
+      expect((await created({})).template).toBe(bare);
+      await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: [{ name: `stateful-${bare}` }, { name: `stateful-${fresh}` }] })} WHERE id = ${other}`;
+      expect((await created({})).template).toBe(fresh);
+    } finally { await pg`DELETE FROM hosts WHERE id = ${other}`; }
     // The org switched off while the flag is on: the regular template.
     __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE, true);
     __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: false } });
     expect((await created({})).template).toBe(templateId);
   } finally {
     await pg`DELETE FROM hosts WHERE id = ${host}`;
-    for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE, K.BROWSERS_LIVE_IMAGE_RNG_PROOF]) __setConfigValueForTest(k, undefined);
-    __setFleetVendorsForTest(null);
+    for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE]) __setConfigValueForTest(k, undefined);
+    __setFleetForTest(null);
     via = 'cold-boot';
   }
 }, 60_000);
+
+dbTest('live images: a live template gone between the lookup and the create (404, 409): the browser starts on the regular template, with the env of a create without live images', async () => {
+  const { __setConfigValueForTest } = await import('../config');
+  const { __setFleetForTest, liveTemplateName } = await import('../browsers/liveImage');
+  await setFlag(true);
+  bootState = 'running'; via = 'restore';
+  await pg`UPDATE templates SET state = 'deprecated' WHERE org_id IS NULL AND name LIKE 'live-browser-%'`;
+  const host = await makeHost(pg, { state: 'ready' });
+  const live = await makeTemplate(pg);
+  moreTemplates.push(live);
+  await pg`UPDATE templates SET name = ${liveTemplateName('us-en-bare', new Date(Date.now() - 3_600_000))}, org_id = NULL, state = 'ready',
+             created_at = now() - interval '1 hour' WHERE id = ${live}`;
+  await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: [{ name: `stateful-${live}` }] })} WHERE id = ${host}`;
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: true } });
+  __setFleetForTest([true]);
+  goneTemplate = live;
+  try {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(r.status).toBe(201);
+    expect(r.body.status).toBe('running');
+    const creates = calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body);
+    expect(creates.map((c) => c.template)).toEqual([live, templateId]);
+    expect(Object.keys(creates[1].envVars).filter((k) => k.startsWith('PT_BROWSER_LIVE'))).toEqual([]);
+    const { PT_BROWSER_SUM: _s, ...rest } = creates[1].envVars;
+    expect(creates[1].envVars).toEqual(withEnvSum(rest));
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    goneTemplate = null;
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    __setFleetForTest(null);
+    via = 'cold-boot';
+    await pg`DELETE FROM hosts WHERE id = ${host}`;
+  }
+}, 30_000);

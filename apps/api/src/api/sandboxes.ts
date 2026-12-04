@@ -769,6 +769,11 @@ export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; b
   return typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_id: id, browser_profile_id: profile } : { browser_id: id };
 }
 
+/** A create from a live browser template (browsers/liveImage.ts LIVE_TEMPLATE_PREFIX) that is not
+ *  the browsers service's own: refused (the create route). */
+export const liveBrowserTemplateRefusal = (name: string | null | undefined, service: { browser_id: string } | null): boolean =>
+  String(name ?? '').startsWith('live-browser-') && !service;
+
 /** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
 const AUTO_STOP_MAX_MINUTES = 43200;
 const AUTO_DAYS_MAX = 365;
@@ -4847,6 +4852,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const tplRefusal = cellTemplateRefusal(runtime, tpl.name ?? raw.template);
     if (tplRefusal) {
       return c.json({ error: tplRefusal, code: 'runtime_template_mismatch', runtime }, 400);
+    }
+    // A live browser template's image holds a running Chromium and CDP proxy (browsers/liveImage.ts):
+    // every sandbox restored from it continues their memory, so their address-space layout and their
+    // user-space random state are the same in each. Only the browsers service creates from one (its
+    // browser_id), whose guest decides what of that may serve; a sandbox of the caller's own from it
+    // would hand it a copy to read. Admins included: the platform makes its builders elsewhere.
+    if (liveBrowserTemplateRefusal(tpl.name, serviceMeta)) {
+      return err(c, 403, 'template_reserved', 'this template is reserved for Platinum Browsers; create a browser with POST /v1/browsers');
     }
     // THE RUNNER IS PLATINUM'S. A by-name lookup ranks the org's own row first,
     // so an org template named pt-celld made every new cell of the org, in any

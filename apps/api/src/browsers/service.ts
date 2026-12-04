@@ -615,10 +615,9 @@ async function initialize(
       proxy: proxy?.type ?? null, quickProxy,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
-    const envVars = withEnvSum({ ...baseEnv, ...(live?.env ?? {}) });
-    const res = await sbxCall(auth, 'POST', '/', {
-      template: (live ?? template).id,
-      envVars: Object.keys(envVars).length ? envVars : undefined,
+    const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
+      template: tpl.id,
+      envVars: Object.keys(env).length ? env : undefined,
       // A restricted browser's CDP port is exposed only once its filter is in and proven (the
       // mint at the end exposes it): a guest restored without the create's env serves full CDP
       // until the filter is written, and no URL can reach it before then.
@@ -634,6 +633,13 @@ async function initialize(
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
     }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
+    let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
+    // The live template went between the lookup and the create (the keeper retired it, or it is no
+    // longer ready): the regular template, with the env a create without live images sends.
+    if (live && !(res.body?.id ?? res.body?.sandbox_id) && (res.status === 404 || res.status === 409)) {
+      console.log(`[browsers] ${id}: live image ${live.name} gone (${res.status} ${res.body?.code ?? res.body?.error ?? ''}); the regular template`);
+      res = await createOn(template, withEnvSum(baseEnv));
+    }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with

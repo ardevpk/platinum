@@ -6,16 +6,18 @@ import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync, exis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_PREFIXES, KILL_RESEEDED, LIVE_BUILDER_KEYS,
-  LIVE_CLASS_ENV, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_WHY, LIVE_ZONE, guestFiles, kindOfTemplate,
+  BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_PREFIXES, KILL_NETWORK, KILL_RESEEDED, LIVE_BUILDER_KEYS,
+  LIVE_CLASS_ENV, LIVE_CLOCK, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_WHY, LIVE_ZONE, guestFiles, kindOfTemplate,
 } from './image';
 import {
-  LIVE_CLASSES, LIVE_IDENTITY_KEYS, LIVE_TEMPLATE_PREFIX, PROVEN_VENDORS, liveClassEnv, liveClassOf, liveEligible, liveRecipe,
-  liveRecipeId, liveTemplateName, pickLiveTemplate, provenVendors, vendorOfCpuModel,
+  LIVE_CLASSES, LIVE_IDENTITY_KEYS, LIVE_TEMPLATE_PREFIX, bakeWaitMs, hostQualifies, liveClassEnv, liveClassOf, liveEligible, liveRecipe,
+  liveRecipeId, liveTemplateName, pickLiveTemplate, vendorOfCpuModel,
 } from './liveImage';
 import { fingerprintEnv, fingerprintFor } from './fingerprint';
 import { launchFlags } from './proxy';
-import { K, __setConfigValueForTest, browserLiveImageAnywhere, browserLiveImageOn, validateLiveImageRngProof } from '../config';
+import { K, __setConfigValueForTest, browserLiveImageAnywhere, browserLiveImageOn } from '../config';
+import { liveBrowserTemplateRefusal } from '../api/sandboxes';
+import { Database } from 'bun:sqlite';
 
 const MANAGED = { PT_BROWSER_LAUNCH_FLAGS: launchFlags(null, 'managed').join(' ') };
 const envOf = (input: Parameters<typeof fingerprintFor>[1], extra: Record<string, string> = {}) =>
@@ -79,25 +81,27 @@ describe('on which hosts', () => {
     for (const m of ['', 'Neoverse-V2', undefined, null, 42]) expect(vendorOfCpuModel(m)).toBeNull();
   });
 
-  test('Intel serves with no record; any other vendor only with a passed check for this very recipe', () => {
-    expect([...PROVEN_VENDORS]).toEqual(['GenuineIntel']);
-    const rid = liveRecipeId('us-en-bare');
-    expect(provenVendors({}, rid)).toEqual(['GenuineIntel']);
-    expect(provenVendors(null, rid)).toEqual(['GenuineIntel']);
-    expect(provenVendors({ AuthenticAMD: { [rid]: { at: '2026-12-04T00:00:00Z', clones: 3 } } }, rid)).toEqual(['GenuineIntel', 'AuthenticAMD']);
-    expect(provenVendors({ AuthenticAMD: { [liveRecipeId('us-en-managed')]: { at: '2026-12-04T00:00:00Z', clones: 3 } } }, rid)).toEqual(['GenuineIntel']);
-    expect(provenVendors({ AuthenticAMD: { 'us-en-bare-00000000': { at: '2026-12-04T00:00:00Z', clones: 3 } } }, rid)).toEqual(['GenuineIntel']);
+  test('a host qualifies only as Intel offering its guests RDRAND; AMD never, whatever it offers; not reported, never', () => {
+    const intel = 'Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz', amd = 'AMD EPYC 8434P 48-Core Processor';
+    const ecx = (rdrand: boolean) => ({ '0x1.0.ecx': (rdrand ? 1 << 30 : 0) | 0x7ffa3203 & ~(1 << 30), '0x7.0.ebx': 0x029c6fbf });
+    expect(hostQualifies({ cpuModel: intel, cpuFeatures: ecx(true) })).toBe(true);
+    expect(hostQualifies({ cpuModel: intel, cpuFeatures: ecx(false) })).toBe(false);
+    expect(hostQualifies({ cpuModel: amd, cpuFeatures: ecx(true) })).toBe(false);
+    expect(hostQualifies({ cpuModel: intel })).toBe(false);
+    expect(hostQualifies({ cpuFeatures: ecx(true) })).toBe(false);
+    for (const m of [null, undefined, {}, 'x']) expect(hostQualifies(m)).toBe(false);
   });
 
-  test('the proof config holds vendors, recipes, a time and at least three clones', () => {
-    const at = '2026-12-04T18:00:00.000Z';
-    expect(validateLiveImageRngProof({})).toBeNull();
-    expect(validateLiveImageRngProof({ AuthenticAMD: { 'us-en-bare-1a2b3c4d': { at, clones: 3, boot_id: 'x', host: 'h1' } } })).toBeNull();
-    expect(validateLiveImageRngProof([])).toContain('OBJECT');
-    expect(validateLiveImageRngProof({ 'Authentic AMD': {} })).toContain('CPU vendor');
-    expect(validateLiveImageRngProof({ AuthenticAMD: { 'US EN': { at, clones: 3 } } })).toContain('live recipe id');
-    expect(validateLiveImageRngProof({ AuthenticAMD: { r: { at: 'yesterday', clones: 3 } } })).toContain('ISO time');
-    expect(validateLiveImageRngProof({ AuthenticAMD: { r: { at, clones: 2 } } })).toContain('at least 3');
+  test('a create from a live template is the browsers service\'s alone', () => {
+    const name = liveTemplateName('us-en-bare', new Date());
+    expect(liveBrowserTemplateRefusal(name, null)).toBe(true);
+    expect(liveBrowserTemplateRefusal(name, { browser_id: 'brw_01M9195JHZ2FQ5GDZ40YYMY3J7' })).toBe(false);
+    expect(liveBrowserTemplateRefusal(BROWSER_TEMPLATE, null)).toBe(false);
+    expect(liveBrowserTemplateRefusal(null, null)).toBe(false);
+  });
+
+  test('a refused bake waits 10 min, doubling, up to 6 h', () => {
+    expect([1, 2, 3, 6, 7, 20].map((n) => bakeWaitMs(n) / 60_000)).toEqual([10, 20, 40, 320, 360, 360]);
   });
 });
 
@@ -116,21 +120,23 @@ describe('from which template', () => {
     expect(liveRecipe('us-en-bare').capture_env).toEqual({ PT_BROWSER_CAPTURE: '1', ...liveClassEnv('us-en-bare') });
   });
 
-  test('the newest ready one of the class\'s current recipe that a host holds, within the maximum age', () => {
+  test('of the ready ones of the class\'s current recipe within the maximum age, the one the most hosts hold, then the newest', () => {
     const now = Date.parse('2026-12-04T20:00:00Z'), H = 3_600_000;
-    const row = (cls: 'us-en-bare' | 'us-en-managed', ageMs: number, baked = true, state = 'ready', id = `${cls}-${ageMs}`) =>
-      ({ id, name: liveTemplateName(cls, new Date(now - ageMs)), state, createdAt: new Date(now - ageMs), baked });
-    const rows = [row('us-en-bare', 25 * H), row('us-en-bare', 3 * H), row('us-en-bare', 2 * H),
+    const row = (cls: 'us-en-bare' | 'us-en-managed', ageMs: number, hosts = 3, state = 'ready', id = `${cls}-${ageMs}`) =>
+      ({ id, name: liveTemplateName(cls, new Date(now - ageMs)), state, createdAt: new Date(now - ageMs), hosts });
+    const rows = [row('us-en-bare', 25 * H, 9), row('us-en-bare', 3 * H), row('us-en-bare', 2 * H),
       // Just baked: no host holds its image yet.
-      row('us-en-bare', 60_000, false),
-      row('us-en-managed', H), row('us-en-bare', 30 * 60_000, true, 'building'),
-      { id: 'old-recipe', name: 'live-browser-us-en-bare-00000000-202612041900', state: 'ready', createdAt: new Date(now - H), baked: true }];
+      row('us-en-bare', 60_000, 0),
+      row('us-en-managed', H), row('us-en-bare', 30 * 60_000, 9, 'building'),
+      { id: 'old-recipe', name: 'live-browser-us-en-bare-00000000-202612041900', state: 'ready', createdAt: new Date(now - H), hosts: 9 }];
     expect(pickLiveTemplate(rows, 'us-en-bare', now, 24 * H)?.id).toBe(`us-en-bare-${2 * H}`);
     expect(pickLiveTemplate(rows, 'us-en-managed', now, 24 * H)?.id).toBe(`us-en-managed-${H}`);
-    // Used from its first host's capture on.
-    expect(pickLiveTemplate([row('us-en-bare', 60_000, false)], 'us-en-bare', now, 24 * H)).toBeNull();
-    expect(pickLiveTemplate([row('us-en-bare', 60_000, true)], 'us-en-bare', now, 24 * H)?.id).toBe('us-en-bare-60000');
-    // Past the maximum age: none.
+    // A new bake on its first host does not take every create onto it: the one most hosts hold does.
+    expect(pickLiveTemplate([row('us-en-bare', 20 * H, 5), row('us-en-bare', 10 * 60_000, 1)], 'us-en-bare', now, 24 * H)?.id).toBe(`us-en-bare-${20 * H}`);
+    expect(pickLiveTemplate([row('us-en-bare', 20 * H, 5), row('us-en-bare', 10 * 60_000, 5)], 'us-en-bare', now, 24 * H)?.id).toBe('us-en-bare-600000');
+    // One no host holds never serves; past the maximum age, none.
+    expect(pickLiveTemplate([row('us-en-bare', 60_000, 0)], 'us-en-bare', now, 24 * H)).toBeNull();
+    expect(pickLiveTemplate([row('us-en-bare', 60_000, 1)], 'us-en-bare', now, 24 * H)?.id).toBe('us-en-bare-60000');
     expect(pickLiveTemplate([row('us-en-bare', 2 * H)], 'us-en-bare', now, H)).toBeNull();
     expect(LIVE_TEMPLATE_PREFIX).toBe('live-browser-');
   });
@@ -178,7 +184,15 @@ describe('the guest at the restore (image.ts LIVE_SH)', () => {
     expect(at('accept_dad')).toBeLessThan(at('node $R/cdp-proxy.js'));
     expect(at('node $R/cdp-proxy.js')).toBeLessThan(at('sleep 10\n'));
     expect(at('sleep 10\n')).toBeLessThan(at('live-profile.js close 9222'));
-    expect(at('live-profile.js close 9222')).toBeLessThan(at('live-profile.js audit'));
+    // The builder's network state: cookies and HTTP cache cleared, then the network service killed
+    // (its in-memory Reporting and NEL state), before the audit.
+    expect(at('live-profile.js close 9222')).toBeLessThan(at('live-profile.js clean 9222'));
+    expect(at('live-profile.js clean 9222')).toBeLessThan(live.indexOf(KILL_NETWORK));
+    expect(live.indexOf(KILL_NETWORK)).toBeLessThan(at('live-profile.js audit'));
+    expect(KILL_NETWORK).toContain('-e network.mojom.NetworkService');
+    expect(KILL_NETWORK).not.toContain('--type=renderer');
+    // The proxy's own state directory (its applied mark), made before the proxy starts.
+    expect(at('mkdir -m 700 $R/live && chown kernel:kernel $R/live')).toBeLessThan(at('node $R/cdp-proxy.js'));
     expect(at('live-profile.js audit')).toBeLessThan(at('date +%s >$R/live-built'));
     expect(at('date +%s >$R/live-built')).toBeLessThan(at(': >/run/pt-browser/warm'));
     // The audit and the scrub run as the browser user, which owns the profile.
@@ -203,6 +217,11 @@ describe('the guest at the restore (image.ts LIVE_SH)', () => {
     expect(released).toBeGreaterThan(kills);
     expect(at('printf \'%s\\n\' "$PT_BROWSER_FP" >$L/fp.new')).toBeLessThan(released);
     expect(at('echo $m >$R/live-mode')).toBeLessThan(released);
+    // The create's options for the live proxy, whose own env is the builder's.
+    expect(at("grep -E '^(PT_BROWSER_CDP_ACCESS|PT_BROWSER_CONSOLE_EVENTS)=' $R/env >$R/live-opts.new")).toBeLessThan(released);
+    // The clock first: the decision counts the age to the control plane's time.
+    expect(live.indexOf(LIVE_CLOCK)).toBeGreaterThan(at('pt_env_ok "$pt_env" && whole=1'));
+    expect(live.indexOf(LIVE_CLOCK)).toBeLessThan(decide);
     expect(at('[ $m = restart ] && pt_kc')).toBeGreaterThan(released);
     // A restart wipes the image's profile; every Chromium after the release starts on a scrubbed one.
     expect(live).toContain('if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart');
@@ -210,14 +229,16 @@ describe('the guest at the restore (image.ts LIVE_SH)', () => {
   });
 
   /** LIVE_WHY in sh, with /proc/cpuinfo and the run directory of a test's own. */
-  function why(env: Record<string, string>, o: { vendor?: string; builtAgoS?: number | null; whole?: boolean; unsafe?: boolean } = {}) {
+  const FLAGS = 'fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c';
+  function why(env: Record<string, string>, o: { vendor?: string; rdrand?: boolean; builtAgoS?: number | null; whole?: boolean; unsafe?: boolean; clock?: boolean } = {}) {
     const d = mkdtempSync(join(tmpdir(), 'live-why-'));
-    writeFileSync(join(d, 'cpuinfo'), o.vendor === undefined ? 'processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n'
-      : o.vendor ? `processor\t: 0\nvendor_id\t: ${o.vendor}\n` : 'processor\t: 0\n');
+    const flags = `flags\t\t: ${FLAGS}${o.rdrand === false ? '' : ' rdrand'} hypervisor lahf_lm abm\n`;
+    writeFileSync(join(d, 'cpuinfo'), o.vendor === undefined ? `processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n${flags}`
+      : o.vendor ? `processor\t: 0\nvendor_id\t: ${o.vendor}\n${flags}` : 'processor\t: 0\n');
     if (o.builtAgoS !== null) writeFileSync(join(d, 'live-built'), String(Math.floor(Date.now() / 1000) - (o.builtAgoS ?? 60)));
     if (o.unsafe) writeFileSync(join(d, 'live-unsafe'), 'a UMA client id');
     const cls = liveClassEnv('us-en-bare');
-    const script = `R=${d}; cls='${cls.PT_BROWSER_UA}|en-US|en-US,en|'; whole=${o.whole === false ? '' : '1'}
+    const script = `R=${d}; cls='${cls.PT_BROWSER_UA}|en-US|en-US,en|'; whole=${o.whole === false ? '' : '1'}; clock=${o.clock === false ? '' : '1'}
 ${LIVE_WHY.replaceAll('/proc/cpuinfo', join(d, 'cpuinfo'))}
 printf '%s' "$why"`;
     const r = Bun.spawnSync(['sh', '-c', script], { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env } });
@@ -226,7 +247,8 @@ printf '%s' "$why"`;
   }
   const ok = () => {
     const { PT_BROWSER_UA, PT_BROWSER_LANG, PT_BROWSER_ACCEPT_LANG } = liveClassEnv('us-en-bare');
-    return { PT_BROWSER_UA, PT_BROWSER_LANG, PT_BROWSER_ACCEPT_LANG, PT_BROWSER_LIVE: '1', PT_BROWSER_LIVE_VENDORS: 'GenuineIntel', PT_BROWSER_LIVE_MAX_AGE_S: '86400' };
+    return { PT_BROWSER_UA, PT_BROWSER_LANG, PT_BROWSER_ACCEPT_LANG, PT_BROWSER_LIVE: '1', PT_BROWSER_LIVE_MAX_AGE_S: '86400',
+      PT_BROWSER_LIVE_NOW: String(Math.floor(Date.now() / 1000)) };
   };
 
   test('the live Chromium serves only when every check holds; each failing one is named', () => {
@@ -244,15 +266,33 @@ printf '%s' "$why"`;
     expect(why({ ...ok(), PT_BROWSER_LIVE: '', PT_BROWSER_LANG: 'de-DE' }, { whole: false })).toBe('env not-chosen class');
   });
 
-  test('a CPU vendor the control plane did not list (AMD with no proof) is refused; listed, or the self-test, it serves; an unknown one never', () => {
+  test('any CPU but Intel with RDRAND is refused, whatever the env says; an unknown one too', () => {
     expect(why(ok(), { vendor: 'AuthenticAMD' })).toBe('vendor:AuthenticAMD');
-    expect(why({ ...ok(), PT_BROWSER_LIVE_VENDORS: 'GenuineIntel,AuthenticAMD' }, { vendor: 'AuthenticAMD' })).toBe('');
-    expect(why({ ...ok(), PT_BROWSER_LIVE_VENDORS: '' }, { vendor: 'GenuineIntel' })).toBe('vendor:GenuineIntel');
-    // A listed name is matched whole, not as a part of another.
-    expect(why({ ...ok(), PT_BROWSER_LIVE_VENDORS: 'XGenuineIntelX' }, { vendor: 'GenuineIntel' })).toBe('vendor:GenuineIntel');
-    expect(why({ ...ok(), PT_BROWSER_LIVE_SELFTEST: '1' }, { vendor: 'AuthenticAMD' })).toBe('');
-    expect(why(ok(), { vendor: '' })).toBe('vendor:unknown');
-    expect(why({ ...ok(), PT_BROWSER_LIVE_SELFTEST: '1' }, { vendor: '' })).toBe('vendor:unknown');
+    // The old enable paths are gone: neither a vendor list nor a self-test switch lets AMD in.
+    expect(why({ ...ok(), PT_BROWSER_LIVE_VENDORS: 'GenuineIntel,AuthenticAMD', PT_BROWSER_LIVE_SELFTEST: '1' }, { vendor: 'AuthenticAMD' })).toBe('vendor:AuthenticAMD');
+    expect(why(ok(), { vendor: 'HygonGenuine' })).toBe('vendor:HygonGenuine');
+    expect(why(ok(), { rdrand: false })).toBe('no-rdrand');
+    expect(why(ok(), { vendor: '' })).toBe('vendor:unknown no-rdrand');
+  });
+
+  test('the age is counted to the control plane\'s time, and a guest clock that has not caught up refuses', () => {
+    // The guest's clock frozen at the capture (the host steps it later): the age by the create's time.
+    const now = Math.floor(Date.now() / 1000);
+    expect(why({ ...ok(), PT_BROWSER_LIVE_NOW: String(now + 90_000) })).toBe('age:90060s');
+    expect(why(ok(), { clock: false })).toBe('clock:behind');
+    expect(why({ ...ok(), PT_BROWSER_LIVE_NOW: '' })).toBe('clock:none age:unknowns');
+    expect(why({ ...ok(), PT_BROWSER_LIVE_NOW: '17964x' })).toBe('clock:none age:unknowns');
+  });
+
+  test('the clock wait: done once the guest reads the create\'s time less 30 s, else not after its reads', () => {
+    const run = (nowS: string) => Bun.spawnSync(['sh', '-c', `${LIVE_CLOCK.replace('-ge 250 ]', '-ge 5 ]')}\nprintf '%s' "$clock"`],
+      { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', PT_BROWSER_LIVE_NOW: nowS } }).stdout.toString();
+    const now = Math.floor(Date.now() / 1000);
+    expect(run(String(now))).toBe('1');
+    expect(run(String(now + 25))).toBe('1');
+    expect(run(String(now + 3600))).toBe('');
+    expect(run('')).toBe('');
+    expect(LIVE_CLOCK).toContain('-ge 250 ]');
   });
 
   test('the zone: the browser\'s zone file, renamed into /etc/localtime; anything that is not a zone is UTC', () => {
@@ -292,6 +332,39 @@ describe('the image\'s profile (guest/live-profile.cjs)', () => {
     const none = tool('audit', mkdtempSync(join(tmpdir(), 'live-prof-')));
     expect(none.exitCode).toBe(1);
     expect(none.stdout.toString()).toContain('no profile');
+  });
+
+  test('audit: network state the builder kept (a cookie, an HTTP cache entry, a NEL policy, a Reporting endpoint) is named; empty tables pass', () => {
+    const sqlite = (file: string, ddl: string[], rows: [string, number][]) => {
+      const db = new Database(file, { create: true });
+      for (const d of ddl) db.run(d);
+      db.transaction(() => { for (const [table, n] of rows) for (let i = 0; i < n; i++) db.run(`INSERT INTO ${table} DEFAULT VALUES`); })();
+      db.close();
+    };
+    const COOKIES = ['CREATE TABLE meta(key TEXT, value TEXT)', 'CREATE TABLE cookies(host_key TEXT DEFAULT \'.google.com\', name TEXT DEFAULT \'NID\', value TEXT DEFAULT \'x\')'];
+    const NEL = ['CREATE TABLE meta(key TEXT, value TEXT)', 'CREATE TABLE nel_policies(origin TEXT DEFAULT \'https://www.google.com\')',
+      'CREATE TABLE reporting_endpoints(url TEXT DEFAULT \'https://csp.withgoogle.com/csp/report-to/gws/none\')', 'CREATE TABLE reporting_endpoint_groups(g TEXT)'];
+    const clean = profile({ localState: LS, prefs: PREFS });
+    sqlite(join(clean, 'Default', 'Cookies'), COOKIES, []);
+    sqlite(join(clean, 'Default', 'Reporting and NEL'), NEL, []);
+    mkdirSync(join(clean, 'Default', 'Cache', 'Cache_Data', 'index-dir'), { recursive: true });
+    writeFileSync(join(clean, 'Default', 'Cache', 'Cache_Data', 'index'), 'x');
+    expect(tool('audit', clean).exitCode).toBe(0);
+    const dirty = profile({ localState: LS, prefs: PREFS });
+    mkdirSync(join(dirty, 'Default', 'Network'));
+    // 3000 cookies: the table spans more than one page, so its b-tree has interior pages.
+    sqlite(join(dirty, 'Default', 'Network', 'Cookies'), COOKIES, [['cookies', 3000]]);
+    sqlite(join(dirty, 'Default', 'Reporting and NEL'), NEL, [['nel_policies', 1], ['reporting_endpoints', 2]]);
+    mkdirSync(join(dirty, 'Default', 'Cache', 'Cache_Data'), { recursive: true });
+    for (const f of ['476c681087b1b29f_0', 'e068284c066e7a24_0', 'index']) writeFileSync(join(dirty, 'Default', 'Cache', 'Cache_Data', f), 'x');
+    const r = tool('audit', dirty);
+    expect(r.exitCode).toBe(1);
+    expect(r.stdout.toString().trim()).toBe('3000 cookies (Default/Network/Cookies); 1 NEL policy (Default/Reporting and NEL); '
+      + '2 Reporting endpoints (Default/Reporting and NEL); 2 HTTP cache entries');
+    // A file that is not SQLite is not taken for empty.
+    const odd = profile({ localState: LS, prefs: PREFS });
+    writeFileSync(join(odd, 'Default', 'Cookies'), 'not a database');
+    expect(tool('audit', odd).stdout.toString()).toContain('an unreadable Cookies (Default/Cookies)');
   });
 
   test('scrub: each identifier and the GCM store go; everything else stays', () => {
