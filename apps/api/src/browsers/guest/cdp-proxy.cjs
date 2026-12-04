@@ -1,5 +1,5 @@
 // The CDP proxy on the browser's one exposed port (image.ts BROWSER_PORT), run by node from the
-// image as the browser user. Three jobs:
+// image as the browser user. Four jobs:
 //
 // 1. Clients. Chromium's DevTools server stays on 127.0.0.1 and accepts a WebSocket only at
 //    /devtools/browser/<id>, with a Host of an IP or localhost; a client's URL is the edge's host
@@ -36,13 +36,25 @@
 //    Named by the env but no filter loaded yet (the create writes it once the guest runs), or
 //    a filter that does not load: every upgrade answers 503, so no client gets through unfiltered.
 //
+// 4. Downloads (browsers/files.ts serves them). A file a page downloads lands in DL: the
+//    injector session sets the default context's download behavior there, with events on, before
+//    any client is let through, so no client has to (a restricted client's own choice is pinned
+//    there too: cdp-filter.cjs). A client may still point its own context elsewhere (Playwright's
+//    connectOverCDP sends a directory of its own machine and asks for GUID names), and every
+//    session with events on hears of every download, so a finished one that is not in
+//    DL under a name of its own is copied (or, from DL, renamed) there under
+//    the name the site suggested. Kept: at most DL_FILE_MAX bytes a file and DL_TOTAL_MAX in
+//    all. A download past either is cancelled (the default context's) and is
+//    not kept when it finishes. A name already taken gets " (1)", " (2)", ... before its extension.
+//    This runs with fingerprint: false too (the session then attaches to nothing).
+//
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
 // Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
 // for Chromium up to UPGRADE_WAIT_MS before it answers 503.
 
 'use strict';
-const http = require('http'), net = require('net'), path = require('path');
+const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
 
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
 const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
@@ -86,6 +98,41 @@ const loadFp = () => {
   return process.env.PT_BROWSER_FP ? decode(process.env.PT_BROWSER_FP, 'PT_BROWSER_FP') : null;
 };
 let fp = loadFp();
+
+// ── downloads (part 4 above) ────────────────────────────────────────────────
+
+/** Empty: no downloads session (a test's stand-in Chromium that speaks no CDP). */
+const DL = process.env.PT_CDP_DOWNLOAD_DIR ?? '/var/lib/platinum-browser/downloads';
+const DL_FILE_MAX = 256 * 2 ** 20, DL_TOTAL_MAX = 2 ** 30;
+/** Bytes of the files in DL now. */
+const dlUsed = () => {
+  let n = 0;
+  try { for (const f of fs.readdirSync(DL)) try { n += fs.lstatSync(path.join(DL, f)).size; } catch { /* gone */ } } catch { /* none yet */ }
+  return n;
+};
+/** guid -> { the suggested name as one file name (no control characters, no leading dot), bytes in DL when it began, cut }. */
+const dls = new Map();
+function onDownload(send, method, p) {
+  if (method === 'Browser.downloadWillBegin') {
+    return void dls.set(p.guid, { name: path.basename(String(p.suggestedFilename)).replace(/[\x00-\x1f\x7f]/g, '').replace(/^\.+/, '') || 'download', used: dlUsed() });
+  }
+  const d = dls.get(p.guid), f = p.filePath, here = !!f && path.dirname(f) === DL;
+  if (!d) return;
+  const over = p.receivedBytes > DL_FILE_MAX || d.used + p.receivedBytes > DL_TOTAL_MAX;
+  if (p.state === 'inProgress') return void (over && !d.cut && (d.cut = send('Browser.cancelDownload', { guid: p.guid })));
+  dls.delete(p.guid);
+  if (p.state !== 'completed' || !f || (here && !over && path.basename(f) !== p.guid)) return;
+  // Over a cap: not kept. Else under a temporary name first (a dot name is never listed), then the first free name.
+  const tmp = path.join(DL, '.pt-' + p.guid), ext = path.extname(d.name), base = d.name.slice(0, d.name.length - ext.length);
+  try {
+    if (over) throw Error(`${p.receivedBytes} bytes is over the cap`);
+    if (here) fs.renameSync(f, tmp); else fs.copyFileSync(f, tmp, fs.constants.COPYFILE_EXCL);
+    for (let i = 0; ; i++) {
+      try { fs.linkSync(tmp, path.join(DL, i ? `${base} (${i})${ext}` : d.name)); break; } catch (e) { if (e.code !== 'EEXIST' || i > 999) throw e; }
+    }
+  } catch (e) { log(`download "${d.name}" not kept:`, e.message); if (here) fs.rm(f, () => {}); }
+  fs.rm(tmp, () => {});
+}
 
 // Beside this file, found from the path node was given (the guest ships this file minified, and
 // a minified module has no directory name of its own).
@@ -139,7 +186,7 @@ resetReady();
 
 function startInjector() {
   fp = loadFp();
-  if (!fp) { markReady(); return; }
+  if (!fp && !DL) { markReady(); return; }
   let id = 0;
   const pending = new Map();
   const send = (ws, method, params, sessionId) => new Promise((resolve) => {
@@ -153,19 +200,24 @@ function startInjector() {
   (async () => {
     const v = await browserVersion();
     if (!v) return retry(CHROMIUM_POLL_MS);
-    const f = matchVersion(fp, v.product);
+    const f = fp && matchVersion(fp, v.product);
     const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
     ws.onerror = () => {};
     ws.onclose = () => { for (const r of pending.values()) r(null); pending.clear(); log('the injector session closed; opening it again'); retry(); };
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
-      if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params);
+      if (msg.method === 'Target.attachedToTarget' && f) prepare(ws, f, msg.params);
+      else if (DL && !msg.sessionId && /^Browser\.download/.test(msg.method)) onDownload((m2, p2) => send(ws, m2, p2), msg.method, msg.params || {});
     };
     ws.onopen = async () => {
       injector.ws = ws;
-      const r = await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
-      if (!r) { ws.close(); return; }
+      // Before the fingerprint's attach, so no client is let through before either is in place.
+      if (DL) {
+        try { fs.mkdirSync(DL, { recursive: true }); } catch (e) { log('downloads:', e.message); }
+        if (!await send(ws, 'Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DL, eventsEnabled: true })) log('downloads: Chromium refused the download directory');
+      }
+      if (f && !await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })) { ws.close(); return; }
       log(`injector attached (${v.product})`);
       markReady();
     };

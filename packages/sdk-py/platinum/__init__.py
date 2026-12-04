@@ -957,6 +957,19 @@ def _resource_id_segment(value: str, label: str = "resource id") -> str:
     return resource_id
 
 
+def _file_name_segment(name: str) -> str:
+    """A browser file's name (one name: no slash, no leading dot, no control character, at most
+    255 bytes), percent-encoded into one URL segment. Refused here before any request."""
+    from urllib.parse import quote
+    value = str(name or "")
+    if (not value or value[0] == "." or "/" in value or len(value.encode()) > 255
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value)):
+        raise ValidationError(0, {"field": "name"},
+                              "a file name is one name of at most 255 bytes, without a slash, a leading dot or a control character",
+                              "invalid_file_name")
+    return quote(value, safe="")
+
+
 def _port_segment(value: Any) -> str:
     """Validate a numeric TCP port before using it as a URL path segment."""
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
@@ -1333,6 +1346,57 @@ class _BrowserHandoff:
             json=_compact({"result": result, "note": note})))
 
 
+class _BrowserDownloads:
+    """What the browser's pages downloaded. The browser sets this up itself: every file a page
+    downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
+    directory and stays there through pause and resume until deleted. At most 256 MiB a file
+    and 1 GiB in all are kept."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def list(self, browser_id: str) -> dict[str, Any]:
+        """``{downloads: [{name, size, mime, created_at, sha256}], total_bytes, max_file_bytes,
+        max_total_bytes, truncated}``, newest first. Needs a running browser."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads"))
+
+    def read(self, browser_id: str, name: str, timeout: Optional[float] = None) -> bytes:
+        """One download's bytes, whole. Needs ``browsers:write`` (a file's bytes are page content)."""
+        return cast("bytes", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}",
+            raw=True, timeout=timeout))
+
+    def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}"))
+
+
+class _BrowserUploads:
+    """Files put into the browser for a page to upload. ``create`` answers with ``path``, the
+    file's place in the browser: put it on a file input with ``browsers.set_file_input`` (or
+    CDP ``DOM.setFileInputFiles``, Puppeteer's ``uploadFile(path)``). At most 100 MiB a file
+    and 1 GiB in all."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, browser_id: str, name: str, body: _Bytes, timeout: Optional[float] = None) -> dict[str, Any]:
+        """``{name, path, size, sha256, mime, created_at}``. A file of the same name is replaced.
+        ``name`` is one file name: no slash, no leading dot."""
+        _file_name_segment(name)  # a name the server refuses is refused here, before the bytes are sent
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads",
+            query={"name": name}, content=body, headers={"content-type": "application/octet-stream"}, timeout=timeout))
+
+    def list(self, browser_id: str) -> dict[str, Any]:
+        """``{uploads: [{name, path, size, mime, created_at, sha256}], total_bytes, ...}``, newest first."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads"))
+
+    def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads/{_file_name_segment(name)}"))
+
+
 class _Browsers:
     """Headless Chromium with a persistent profile, driven over CDP. Off until
     the operator enables it; every call 404s while it is off."""
@@ -1340,6 +1404,8 @@ class _Browsers:
         self._c = client
         self.profiles = _BrowserProfiles(client)
         self.signing_keys = _BrowserSigningKeys(client)
+        self.downloads = _BrowserDownloads(client)
+        self.uploads = _BrowserUploads(client)
 
     def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
@@ -1452,6 +1518,19 @@ class _Browsers:
     def handoff(self) -> "_BrowserHandoff":
         """Hand the browser to a person and back: ``start``, ``get``, ``complete``."""
         return _BrowserHandoff(self._c)
+
+    def set_file_input(self, cdp: Any, selector: str, paths: Union[str, List[str]]) -> None:
+        """Put files the browser holds (``uploads.create``'s ``path``) on the file input ``selector``
+        matches, over a CDP session you hold on the page: Playwright's
+        ``page.context.new_cdp_session(page)``. Sends ``DOM.setFileInputFiles``, which a
+        restricted browser takes for uploaded files only. The page sees the files as if a person
+        had chosen them."""
+        files = [paths] if isinstance(paths, str) else list(paths)
+        doc = cdp.send("DOM.getDocument", {"depth": 0})
+        found = cdp.send("DOM.querySelector", {"nodeId": doc["root"]["nodeId"], "selector": selector})
+        if not found.get("nodeId"):
+            raise ValueError(f"no element matches {selector!r}")
+        cdp.send("DOM.setFileInputFiles", {"nodeId": found["nodeId"], "files": files})
 
 
 class _BrowserProfiles:

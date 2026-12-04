@@ -749,6 +749,16 @@ export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView
   return { ...v, usage: u };
 }
 
+/** A running browser's sandbox and organization, for another module's guest steps (files.ts): the
+ *  row read as every read reads it (orgScope), 409 browser_not_running (`hint` after the status)
+ *  unless it runs. Chromium is not asked. */
+export async function runningBrowserSandbox(auth: AuthCtx, id: string, hint: string): Promise<{ sandboxId: string; orgId: string }> {
+  const { row, sbx } = await load(auth, id);
+  const { status } = deriveStatus(row, sbx);
+  if (status !== 'running' || !row.sandboxId) throw new BrowserError(409, 'browser_not_running', `browser is ${status}; ${hint}`);
+  return { sandboxId: row.sandboxId, orgId: row.orgId };
+}
+
 /** The view right after an operation that already knows where Chromium stands. */
 async function loadView(auth: AuthCtx, id: string): Promise<BrowserView> {
   const { row, sbx } = await load(auth, id);

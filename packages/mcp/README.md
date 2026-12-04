@@ -47,7 +47,8 @@ Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (40 tools)
 `sandbox_set_egress` (`block_all`/`allow_only`/`block`/`allow_all`),
 `secret_bind`, `secret_unbind`, `secret_delete`
 
-**browsers** (when the server has browsers on) — read: `browser_list`, `browser_get`;
+**browsers** (when the server has browsers on) — read: `browser_list`, `browser_get`, `browser_downloads`,
+`browser_download_read` (text, or base64 for a binary file, paged); write: `browser_upload` (and, with `selector`, onto a file input);
 exec: `browser_navigate`, `browser_read_page` (text / links / html, paged), `browser_screenshot` (JPEG ≤ 1 MB),
 `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`,
 `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`,

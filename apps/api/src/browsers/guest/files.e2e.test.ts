@@ -1,0 +1,451 @@
+// A browser's files end to end: a real Chromium with the guest's switches behind the real CDP
+// proxy (cdp-proxy.cjs, which points downloads at the downloads directory), and the API's routes
+// (api/browserFiles.ts) over the real guest script (filesGuest.ts), run here as the guest would
+// run it. The guest is this test's own directory tree: every guest path (/var/lib/...) is put
+// under GUEST, and Chromium's user is the user running the test. Skipped where no Chromium is
+// found (PT_TEST_CHROME, or Playwright's cache).
+//
+// Installs module mocks: run in its own process (scripts/test-isolated.sh does).
+
+import { afterAll, expect, mock, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir, userInfo } from 'node:os';
+import { join } from 'node:path';
+import { Hono } from 'hono';
+import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../image';
+import { fingerprintEnv, fingerprintFor } from '../fingerprint';
+
+function findChrome(): string | null {
+  if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
+  if (process.platform !== 'linux') return null;
+  for (const cache of [process.env.PLAYWRIGHT_BROWSERS_PATH, join(homedir(), '.cache/ms-playwright')]) {
+    if (!cache || !existsSync(cache)) continue;
+    for (const d of readdirSync(cache).filter((x) => /^chromium-\d+$/.test(x)).sort().reverse()) {
+      const p = join(cache, d, 'chrome-linux64/chrome');
+      if (existsSync(p)) return p;
+    }
+  }
+  return null;
+}
+const chrome = findChrome();
+
+const scratch: string[] = [];
+const procs: { kill: (s?: number) => void }[] = [];
+afterAll(() => { for (const p of procs) p.kill(9); for (const d of scratch) rmSync(d, { recursive: true, force: true }); });
+const tmp = () => { const d = realpathSync(mkdtempSync(join(tmpdir(), 'pt-files-e2e-'))); scratch.push(d); return d; };
+
+/** The guest's file system, under this directory. */
+const GUEST = tmp();
+const inGuest = (p: string) => (p.startsWith('/var/lib/') ? join(GUEST, p) : p);
+const ME = userInfo().username;
+
+// The guest, as the control plane reaches it: the script runs here with the guest's paths put
+// under GUEST and both root and Chromium's user (`kernel`) as this one; files are read, written and removed here.
+const execs: string[][] = [];
+const realInvm = await import('../../invmAgent');
+mock.module('../../invmAgent', () => {
+  return {
+    ...realInvm,
+    execInvm: async (_sid: string, argv: string[]) => {
+      execs.push(argv);
+      // Root and Chromium's user are both this test's user here.
+      const local = argv.map((a, i) => (i < 3 ? a : a === 'kernel' || a === 'root' ? ME : inGuest(a)));
+      const p = Bun.spawnSync(local, { stdout: 'pipe', stderr: 'pipe' });
+      return { ok: true, exit_code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
+    },
+    readFileStream: async (_sid: string, path: string) => {
+      const f = Bun.file(inGuest(path));
+      const size = f.size;
+      return { size, mode: 0o644, body: f.stream(), stream: f.stream(), returned: size, eof: true };
+    },
+    writeFileStream: async (_sid: string, path: string, body: ReadableStream<Uint8Array>, size: number) => {
+      const p = inGuest(path);
+      mkdirSync(p.slice(0, p.lastIndexOf('/')), { recursive: true });
+      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+      if (bytes.byteLength !== size) throw new Error(`write_file got ${bytes.byteLength} bytes, ${size} declared`);
+      writeFileSync(p, bytes, { mode: 0o644 });
+      return { ok: true, size };
+    },
+    deletePath: async (_sid: string, path: string) => { rmSync(inGuest(path), { force: true }); return { ok: true }; },
+  };
+});
+// The browser row: one running browser of org_a.
+class BrowserError extends Error {
+  constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
+}
+mock.module('../service', () => ({
+  BrowserError,
+  runningBrowserSandbox: async (auth: any, id: string) => {
+    if (id !== 'brw_1') throw new BrowserError(404, 'not_found', 'browser not found');
+    return { sandboxId: 'sbx_1', orgId: 'org_a' };
+  },
+}));
+const audits: { action: string; status: string; metadata?: any }[] = [];
+mock.module('../../audit', () => ({ audit: async (_c: any, action: string, e: any) => { audits.push({ action, status: e.status, metadata: e.metadata }); } }));
+
+const { browserFilesRoute } = await import('../../api/browserFiles');
+const files = await import('../files');
+const filter = require('./cdp-filter.cjs');
+
+const DL = inGuest(files.DOWNLOAD_DIR);
+const UPLOADS = inGuest(files.UPLOAD_DIR);
+const api = (auth: Record<string, unknown> = { orgId: 'org_a', role: 'member' }) => {
+  const app = new Hono<any>();
+  app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
+  app.route('/v1/browsers', browserFilesRoute);
+  return (path: string, init?: RequestInit) => app.request(`/v1/browsers${path}`, init);
+};
+const call = api();
+const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
+
+// ── the guest: Chromium and the CDP proxy ───────────────────────────────────
+
+const PORT = 23000 + Math.floor(Math.random() * 3000) * 2;
+const SITE_BYTES = new Uint8Array(Array.from({ length: 200_000 }, (_, i) => (i * 31 + 7) & 0xff));
+let bigServed = 0;
+const site = Bun.serve({
+  port: 0, hostname: '127.0.0.1',
+  fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === '/report') return new Response(SITE_BYTES, { headers: { 'content-type': 'application/pdf', 'content-disposition': 'attachment; filename="Q3 report.pdf"' } });
+    if (u.pathname === '/again') return new Response('second', { headers: { 'content-disposition': 'attachment; filename="Q3 report.pdf"' } });
+    if (u.pathname === '/sneaky') return new Response('x', { headers: { 'content-disposition': 'attachment; filename="../../.bashrc"' } });
+    if (u.pathname === '/small') return new Response(`small ${u.search}`, { headers: { 'content-disposition': `attachment; filename="small${u.searchParams.get('n') ?? ''}.txt"` } });
+    if (u.pathname === '/big') {
+      // One byte over the file cap, in 1 MiB chunks.
+      let left = files.DOWNLOAD_FILE_MAX + 1;
+      const chunk = new Uint8Array(1 << 20);
+      return new Response(new ReadableStream({
+        pull(c) { if (left <= 0) return c.close(); const n = Math.min(left, chunk.length); left -= n; bigServed += n; c.enqueue(chunk.subarray(0, n)); },
+      }), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="big.bin"', 'content-length': String(files.DOWNLOAD_FILE_MAX + 1) } });
+    }
+    if (u.pathname === '/form') {
+      return new Response(`<input type="file" id="f"><script>
+        window.read = () => new Promise((res) => { const f = document.getElementById('f').files[0]; if (!f) return res(null);
+          f.arrayBuffer().then((b) => crypto.subtle.digest('SHA-256', b)).then((d) => res({ name: f.name, size: f.size,
+            sha256: [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, '0')).join('') })); });
+      </script>`, { headers: { 'content-type': 'text/html' } });
+    }
+    return new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } });
+  },
+});
+procs.push({ kill: () => site.stop(true) });
+const SITE = `http://127.0.0.1:${site.port}`;
+
+let guestUp: Promise<string> | null = null;
+/** Chromium as the supervisor starts it, and the proxy in front with the guest's downloads directory. */
+function startGuest(): Promise<string> {
+  guestUp ??= (async () => {
+    const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
+    const env = { ...process.env, ...fingerprintEnv(fingerprintFor('files-e2e', { country: 'US' }, version)) } as Record<string, string>;
+    const profile = tmp();
+    const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${PORT + 1}`
+      : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+    procs.push(Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env: { ...env, HOME: profile }, stdout: 'ignore', stderr: 'ignore' }));
+    procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+      env: { ...env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(PORT + 1), PT_PROXY_HOST: '127.0.0.1', PT_CDP_DOWNLOAD_DIR: DL },
+      stdout: 'ignore', stderr: 'inherit',
+    }));
+    for (let i = 0; i < 100; i++) {
+      await Bun.sleep(100);
+      if (await fetch(`http://127.0.0.1:${PORT + 1}/json/version`).then((r) => r.ok, () => false)) break;
+    }
+    return `ws://127.0.0.1:${PORT}/`;
+  })();
+  return guestUp;
+}
+
+type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
+async function cdp(url: string) {
+  const w = new WebSocket(url);
+  await new Promise((r, j) => { w.onopen = r; w.onerror = () => j(new Error(`no connection to ${url}`)); });
+  let id = 0;
+  const pend = new Map<number, (m: Msg) => void>();
+  const events: Msg[] = [];
+  w.onmessage = (e) => { const m = JSON.parse(String(e.data)) as Msg; if (m.id && pend.has(m.id)) { pend.get(m.id)!(m); pend.delete(m.id); } else events.push(m); };
+  const call = (method: string, params: object = {}, sessionId?: string) => new Promise<Msg>((r) => {
+    const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
+  });
+  /** A page on `url`, attached (flat), with Page and Runtime on. */
+  const page = async (url: string, browserContextId?: string) => {
+    const t = await call('Target.createTarget', { url: 'about:blank', ...(browserContextId ? { browserContextId } : {}) });
+    const a = await call('Target.attachToTarget', { targetId: t.result.targetId, flatten: true });
+    const s = a.result.sessionId as string;
+    await call('Page.enable', {}, s);
+    await call('Runtime.enable', {}, s);
+    await call('Page.navigate', { url }, s);
+    return s;
+  };
+  return { call, page, events, close: () => w.close() };
+}
+const until = async (ok: () => boolean, ms = 10_000) => { for (const end = Date.now() + ms; !ok() && Date.now() < end;) await Bun.sleep(50); return ok(); };
+const listed = async () => (await (await call('/brw_1/downloads')).json()) as Awaited<ReturnType<typeof files.listDownloads>>;
+
+// ── downloads ───────────────────────────────────────────────────────────────
+
+test.skipIf(!chrome)('a page downloads a file: it lands in the downloads directory, and the API lists it and returns identical bytes', async () => {
+  const c = await cdp(await startGuest());
+  const s = await c.page(`${SITE}/`);
+  // A link the page follows, as a person would click it.
+  await c.call('Runtime.evaluate', { expression: `(() => { const a = document.createElement('a'); a.href = '/report'; document.body.append(a); a.click(); })()` }, s);
+  expect(await until(() => existsSync(join(DL, 'Q3 report.pdf')))).toBe(true);
+  // The proxy set the directory before this client connected: the client asked for nothing.
+  const l = await listed();
+  const f = l.downloads.find((d) => d.name === 'Q3 report.pdf')!;
+  expect(f).toEqual({ name: 'Q3 report.pdf', size: SITE_BYTES.length, mime: 'application/pdf', sha256: sha(SITE_BYTES), created_at: expect.any(String) });
+  expect(l.max_file_bytes).toBe(files.DOWNLOAD_FILE_MAX);
+  expect(l.max_total_bytes).toBe(files.DOWNLOAD_TOTAL_MAX);
+
+  const res = await call(`/brw_1/downloads/${encodeURIComponent('Q3 report.pdf')}`);
+  expect(res.status).toBe(200);
+  expect(res.headers.get('content-type')).toBe('application/pdf');
+  expect(res.headers.get('content-length')).toBe(String(SITE_BYTES.length));
+  expect(res.headers.get('content-disposition')).toBe(`attachment; filename="Q3 report.pdf"; filename*=UTF-8''Q3%20report.pdf`);
+  expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+  const got = new Uint8Array(await res.arrayBuffer());
+  expect(sha(got)).toBe(sha(SITE_BYTES));
+  // The stream's staged link is gone once it was read.
+  await until(() => readdirSync(inGuest(`${files.FILES_DIR}/.stage`)).length === 0);
+  expect(readdirSync(inGuest(`${files.FILES_DIR}/.stage`))).toEqual([]);
+  expect(audits.at(-1)).toEqual({ action: 'browser.download', status: 'ok', metadata: { name: 'Q3 report.pdf', bytes: SITE_BYTES.length } });
+
+  // The same name again: numbered by the proxy (Chromium's own "allow" would write over the
+  // first), and the listing is newest first.
+  await c.call('Runtime.evaluate', { expression: `(() => { const a = document.createElement('a'); a.href = '/again'; document.body.append(a); a.click(); })()` }, s);
+  expect(await until(() => existsSync(join(DL, 'Q3 report (1).pdf')))).toBe(true);
+  expect(readFileSync(join(DL, 'Q3 report (1).pdf'), 'utf8')).toBe('second');
+  expect(sha(readFileSync(join(DL, 'Q3 report.pdf')))).toBe(sha(SITE_BYTES));
+  expect((await listed()).downloads.map((d) => d.name).slice(0, 2)).toEqual(['Q3 report (1).pdf', 'Q3 report.pdf']);
+  c.close();
+}, 60_000);
+
+test.skipIf(!chrome)('a client that sends downloads to a directory of its own (Playwright) still has them kept, under the site\'s name', async () => {
+  const c = await cdp(await startGuest());
+  const own = tmp();
+  // What Playwright's connectOverCDP sends for the default context and for every context it makes.
+  expect((await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: own, eventsEnabled: true })).error).toBeUndefined();
+  const ctx = (await c.call('Target.createBrowserContext', {})).result.browserContextId as string;
+  expect((await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: own, eventsEnabled: true, browserContextId: ctx })).error).toBeUndefined();
+  for (const [n, context] of [['1', undefined], ['2', ctx]] as const) {
+    const s = await c.page(`${SITE}/`, context);
+    await c.call('Runtime.evaluate', { expression: `(() => { const a = document.createElement('a'); a.href = '/small?n=${n}'; document.body.append(a); a.click(); })()` }, s);
+    expect(await until(() => existsSync(join(DL, `small${n}.txt`)))).toBe(true);
+    expect(readFileSync(join(DL, `small${n}.txt`), 'utf8')).toBe(`small ?n=${n}`);
+  }
+  // The client's own files are where it asked, under GUID names, untouched.
+  expect(readdirSync(own).filter((f) => /^[0-9a-f-]{36}$/.test(f)).length).toBe(2);
+  // The client gets its own events as before.
+  expect(c.events.filter((e) => e.method === 'Browser.downloadProgress' && e.params.state === 'completed').length).toBe(2);
+  // Its default context back to the guest's directory, as the proxy left it.
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: DL, eventsEnabled: false });
+  c.close();
+}, 60_000);
+
+test.skipIf(!chrome)('a restricted client\'s GUID-named download in the directory is renamed to the site\'s name', async () => {
+  const c = await cdp(await startGuest());
+  // What the restricted filter makes of Playwright's call: the path pinned to the directory.
+  expect((await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DL, eventsEnabled: true })).error).toBeUndefined();
+  const s = await c.page(`${SITE}/`);
+  await c.call('Runtime.evaluate', { expression: `(() => { const a = document.createElement('a'); a.href = '/small?n=3'; document.body.append(a); a.click(); })()` }, s);
+  expect(await until(() => existsSync(join(DL, 'small3.txt')))).toBe(true);
+  await Bun.sleep(300);
+  expect(readdirSync(DL).filter((f) => /^[0-9a-f-]{36}$/.test(f) || f.startsWith('.pt-'))).toEqual([]);
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: DL, eventsEnabled: false });
+  c.close();
+}, 60_000);
+
+test.skipIf(!chrome)('a suggested name cannot leave the directory or hide in it', async () => {
+  const c = await cdp(await startGuest());
+  const s = await c.page(`${SITE}/`);
+  const before = new Set(readdirSync(DL));
+  await c.call('Runtime.evaluate', { expression: `(() => { const a = document.createElement('a'); a.href = '/sneaky'; document.body.append(a); a.click(); })()` }, s);
+  expect(await until(() => readdirSync(DL).some((f) => !before.has(f) && !f.endsWith('.crdownload')))).toBe(true);
+  const added = readdirSync(DL).filter((f) => !before.has(f));
+  expect(added.length).toBe(1);
+  // Chromium's own rule: whatever it keeps of "../../.bashrc", it is one name inside the directory.
+  expect(added[0]).not.toContain('/');
+  expect(existsSync(join(DL, '..', '.bashrc'))).toBe(false);
+  expect(existsSync(join(DL, '..', '..', '.bashrc'))).toBe(false);
+  c.close();
+}, 60_000);
+
+test.skipIf(!chrome)('caps: a download over the file cap is cancelled and not kept; none is kept past the total cap', async () => {
+  const c = await cdp(await startGuest());
+  // This client hears of downloads too (the proxy's own setting, events on for this client).
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DL, eventsEnabled: true });
+  const ended = (name: string) => () => c.events.some((e) => e.method === 'Browser.downloadProgress' && e.params.state !== 'inProgress'
+    && c.events.some((w) => w.method === 'Browser.downloadWillBegin' && w.params.guid === e.params.guid && w.params.suggestedFilename === name));
+  const s = await c.page(`${SITE}/`);
+  await c.call('Runtime.evaluate', { expression: `(() => { const a = document.createElement('a'); a.href = '/big'; document.body.append(a); a.click(); })()` }, s);
+  // While it downloads, its file is Chromium's partial one, which no listing shows.
+  expect(await until(() => readdirSync(DL).some((f) => f.endsWith('.crdownload')))).toBe(true);
+  expect((await listed()).downloads.some((d) => d.name.endsWith('.crdownload') || d.name.startsWith('big'))).toBe(false);
+  expect(await until(ended('big.bin'), 60_000)).toBe(true);
+  const leftover = () => readdirSync(DL).filter((f) => f.startsWith('big') || f.endsWith('.crdownload'));
+  expect(await until(() => leftover().length === 0)).toBe(true);
+  expect(bigServed).toBeGreaterThan(files.DOWNLOAD_FILE_MAX / 2);
+
+  // The total: a file that fills the directory to its cap (sparse: no disk), then any download.
+  const filler = join(DL, 'filler.bin');
+  writeFileSync(filler, '');
+  truncateSync(filler, files.DOWNLOAD_TOTAL_MAX);
+  await c.call('Runtime.evaluate', { expression: `(() => { const a = document.createElement('a'); a.href = '/small?n=4'; document.body.append(a); a.click(); })()` }, s);
+  expect(await until(ended('small4.txt'))).toBe(true);
+  expect(await until(() => !existsSync(join(DL, 'small4.txt')) && leftover().length === 0)).toBe(true);
+  await Bun.sleep(300);
+  expect(existsSync(join(DL, 'small4.txt'))).toBe(false);
+  rmSync(filler);
+  c.close();
+}, 90_000);
+
+// ── the guest steps: what Chromium's user puts in the directory leads root nowhere ──
+
+test('a listing and a download take only regular files of Chromium\'s user, and never follow a link out', async () => {
+  mkdirSync(DL, { recursive: true });
+  const other = tmp();
+  writeFileSync(join(other, 'secret'), 'not yours');
+  // A link out, a directory, a FIFO (a read would block), a hidden file, a partial download.
+  symlinkSync(join(other, 'secret'), join(DL, 'link.txt'));
+  mkdirSync(join(DL, 'adir'));
+  Bun.spawnSync(['mkfifo', join(DL, 'pipe')]);
+  writeFileSync(join(DL, '.hidden'), 'h');
+  writeFileSync(join(DL, 'half.pdf.crdownload'), 'h');
+  writeFileSync(join(DL, 'plain.txt'), 'plain');
+  const names = (await listed()).downloads.map((d) => d.name);
+  expect(names).toContain('plain.txt');
+  // The steps' own directories are root's alone; the one above them stays open, so Chromium's
+  // user reaches the uploads directory beside them.
+  expect(statSync(inGuest(files.FILES_DIR)).mode & 0o777).toBe(0o755);
+  for (const d of ['.sums', '.sums/downloads']) expect(statSync(inGuest(`${files.FILES_DIR}/${d}`)).mode & 0o777).toBe(d === '.sums' ? 0o755 : 0o700);
+  for (const n of ['link.txt', 'adir', 'pipe', '.hidden', 'half.pdf.crdownload']) expect(names).not.toContain(n);
+  for (const n of ['link.txt', 'adir', 'pipe']) expect((await call(`/brw_1/downloads/${n}`)).status).toBe(404);
+  for (const n of ['.hidden', 'half.pdf.crdownload']) expect((await call(`/brw_1/downloads/${n}`)).status).toBe(400);
+  // A file of another user (as the proxy credentials are nobody's): the step sees only `kernel`'s.
+  const asRoot = Bun.spawnSync(['node', '-e', (await import('../filesGuest')).FILES_GUEST_SCRIPT, 'stage', DL, 'root', 'plain.txt', inGuest(`${files.FILES_DIR}/.stage`), 'x1']);
+  expect(JSON.parse(asRoot.stdout.toString())).toEqual({ ok: false, code: 'not_found', error: 'no such file' });
+  // The directory itself swapped for a link to another place.
+  const real = `${DL}.real`;
+  Bun.spawnSync(['mv', DL, real]);
+  symlinkSync(other, DL);
+  try {
+    const r = await call('/brw_1/downloads');
+    expect(r.status).toBe(502);
+    expect((await r.json() as any).error).toContain('a link to another place');
+    expect((await call('/brw_1/downloads/secret')).status).toBe(502);
+  } finally { rmSync(DL); Bun.spawnSync(['mv', real, DL]); }
+  for (const n of ['link.txt', 'pipe', '.hidden', 'half.pdf.crdownload', 'plain.txt']) rmSync(join(DL, n));
+  rmSync(join(DL, 'adir'), { recursive: true });
+  // A hard link of a file of Chromium's user is that user's file: listed like any.
+  linkSync(join(other, 'secret'), join(DL, 'hard.txt'));
+  expect((await listed()).downloads.map((d) => d.name)).toContain('hard.txt');
+  rmSync(join(DL, 'hard.txt'));
+});
+
+test('names that try to leave the directory are refused before the guest is asked', async () => {
+  const n = execs.length;
+  // A bare `..` or `.` segment never reaches a route: the URL itself drops it. These are one segment each.
+  for (const bad of ['..%2F..%2Fetc%2Fpasswd', '%2Fetc%2Fpasswd', 'a%2Fb', '.bashrc', '..%2F.bashrc', 'x%00y', 'a%0Ab', `${'a'.repeat(256)}`, 'x.crdownload']) {
+    for (const method of ['GET', 'HEAD', 'DELETE']) {
+      const r = await call(`/brw_1/downloads/${bad}`, { method });
+      expect(r.status).toBe(400);
+      if (method !== 'HEAD') expect((await r.json() as any).code).toBe('bad_name');
+    }
+    expect((await call(`/brw_1/uploads/${bad}`, { method: 'DELETE' })).status).toBe(400);
+  }
+  // Every one of those was answered here, before the guest was asked.
+  expect(execs.length).toBe(n);
+  for (const name of ['../x', '../../etc/passwd', '/etc/passwd', '.x', 'a/b', 'a\nb', '']) {
+    const r = await call(`/brw_1/uploads?name=${encodeURIComponent(name)}`, { method: 'POST', body: 'x' });
+    expect(r.status).toBe(400);
+  }
+  expect(execs.length).toBe(n);
+  expect(readdirSync(GUEST, { recursive: true }).filter((f) => String(f).endsWith('passwd'))).toEqual([]);
+});
+
+// ── uploads ─────────────────────────────────────────────────────────────────
+
+test.skipIf(!chrome)('an upload goes into the browser; DOM.setFileInputFiles with its path, and the page reads the same bytes', async () => {
+  const bytes = new Uint8Array(Array.from({ length: 50_000 }, (_, i) => (i * 13) & 0xff));
+  // multipart, as curl -F file=@résumé.pdf sends it.
+  const form = new FormData();
+  form.append('file', new File([bytes], 'résumé.pdf', { type: 'application/pdf' }));
+  const up = await call('/brw_1/uploads', { method: 'POST', body: form });
+  expect(up.status).toBe(201);
+  const u = await up.json() as any;
+  expect(u).toEqual({ name: 'résumé.pdf', path: `${files.UPLOAD_DIR}/résumé.pdf`, size: bytes.length, sha256: sha(bytes), mime: 'application/pdf', created_at: expect.any(String) });
+  expect(audits.at(-1)).toEqual({ action: 'browser.upload', status: 'ok', metadata: { name: 'résumé.pdf', bytes: bytes.length } });
+  // Raw, with ?name=.
+  const raw = await call('/brw_1/uploads?name=notes.txt', { method: 'POST', body: 'hello notes', headers: { 'content-type': 'application/octet-stream' } });
+  expect(raw.status).toBe(201);
+  expect((await raw.json() as any).sha256).toBe(sha('hello notes'));
+  const l = await (await call('/brw_1/uploads')).json() as any;
+  expect(l.uploads.map((f: any) => [f.name, f.path, f.size])).toEqual(expect.arrayContaining([
+    ['résumé.pdf', `${files.UPLOAD_DIR}/résumé.pdf`, bytes.length], ['notes.txt', `${files.UPLOAD_DIR}/notes.txt`, 11]]));
+
+  const c = await cdp(await startGuest());
+  const s = await c.page(`${SITE}/form`);
+  await Bun.sleep(300);
+  const doc = await c.call('DOM.getDocument', { depth: 0 }, s);
+  const input = await c.call('DOM.querySelector', { nodeId: doc.result.root.nodeId, selector: '#f' }, s);
+  // The path the API answered, in the guest (here, under GUEST).
+  expect((await c.call('DOM.setFileInputFiles', { nodeId: input.result.nodeId, files: [inGuest(u.path)] }, s)).error).toBeUndefined();
+  const read = await c.call('Runtime.evaluate', { expression: 'window.read()', awaitPromise: true, returnByValue: true }, s);
+  expect(read.result.result.value).toEqual({ name: 'résumé.pdf', size: bytes.length, sha256: sha(bytes) });
+  c.close();
+
+  // The restricted filter takes exactly these paths in a file input, and no other.
+  const ok = (files: string[]) => !filter.command(JSON.stringify({ id: 1, method: 'DOM.setFileInputFiles', params: { nodeId: 1, files }, sessionId: 'S' }),
+    new Map([['S', { targetId: 'T', type: 'page', url: 'https://example.com/' }]])).reply;
+  expect(ok([u.path])).toBe(true);
+  expect(ok([`${files.DOWNLOAD_DIR}/Q3 report.pdf`])).toBe(false);
+  expect(ok([`${files.UPLOAD_DIR}/../../platinum-browser/profile/Default/Cookies`])).toBe(false);
+
+  // Removed: gone from the listing and from the browser.
+  expect((await call(`/brw_1/uploads/${encodeURIComponent('résumé.pdf')}`, { method: 'DELETE' })).status).toBe(200);
+  expect(existsSync(join(UPLOADS, 'résumé.pdf'))).toBe(false);
+  expect((await call(`/brw_1/uploads/${encodeURIComponent('résumé.pdf')}`, { method: 'DELETE' })).status).toBe(404);
+}, 60_000);
+
+test('upload caps: one file over the cap is refused before its body is read; the total is kept', async () => {
+  const n = execs.length;
+  const over = await call('/brw_1/uploads?name=big.bin', { method: 'POST', body: 'x', headers: { 'content-length': String(files.uploadFileMax() + 1) } });
+  expect(over.status).toBe(413);
+  expect((await over.json() as any).code).toBe('payload_too_large');
+  expect(execs.length).toBe(n);
+  // The browser's uploads at the total cap (a sparse file: no disk): the next one is refused.
+  mkdirSync(UPLOADS, { recursive: true });
+  writeFileSync(join(UPLOADS, 'filler.bin'), '');
+  truncateSync(join(UPLOADS, 'filler.bin'), files.UPLOAD_TOTAL_MAX);
+  try {
+    const full = await call('/brw_1/uploads?name=one-more.txt', { method: 'POST', body: 'x' });
+    expect(full.status).toBe(413);
+    expect((await full.json() as any).code).toBe('uploads_full');
+    expect(existsSync(join(UPLOADS, 'one-more.txt'))).toBe(false);
+    // Replacing a file of the same name counts only the new bytes.
+    const same = await call('/brw_1/uploads?name=filler.bin', { method: 'POST', body: 'small now' });
+    expect(same.status).toBe(201);
+  } finally { rmSync(join(UPLOADS, 'filler.bin'), { force: true }); }
+  // More than one part, and no part at all.
+  const two = new FormData();
+  two.append('a', new File(['1'], 'a.txt'));
+  two.append('b', new File(['2'], 'b.txt'));
+  const r2 = await call('/brw_1/uploads', { method: 'POST', body: two });
+  expect(r2.status).toBe(400);
+  expect((await r2.json() as any).error).toContain('one file per upload');
+});
+
+test('who may: another organization\'s key (an admin\'s too) and a browsers:read key for the bytes are refused', async () => {
+  const other = api({ orgId: 'org_b', role: 'admin' });
+  for (const [path, method] of [['/brw_1/downloads', 'GET'], ['/brw_1/downloads/plain.txt', 'GET'], ['/brw_1/uploads', 'GET'], ['/brw_1/uploads?name=x.txt', 'POST']] as const) {
+    const r = await other(path, { method, ...(method === 'POST' ? { body: 'x' } : {}) });
+    expect(r.status).toBe(403);
+    expect((await r.json() as any).code).toBe('forbidden');
+  }
+  const reader = api({ orgId: 'org_a', role: 'member', scopes: ['browsers:read'] });
+  expect((await reader('/brw_1/downloads')).status).toBe(200);
+  const bytes = await reader('/brw_1/downloads/anything.pdf');
+  expect(bytes.status).toBe(403);
+  expect((await bytes.json() as any).error).toBe('reading a download needs browsers:write');
+  expect((await call('/brw_404/downloads')).status).toBe(404);
+});

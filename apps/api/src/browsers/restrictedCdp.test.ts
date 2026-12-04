@@ -5,7 +5,7 @@
 import { expect, test } from 'bun:test';
 import {
   BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, HEADFUL_SUPERVISOR,
-  HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, RESTRICTED_POLICY_FILE, guestFiles, restrictedCdpProbeCmd, restrictedPolicy,
+  HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, RESTRICTED_POLICY_FILE, expandedSupervisor, guestFiles, restrictedCdpProbeCmd, restrictedPolicy,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
@@ -50,11 +50,9 @@ test('a restricted browser\'s Chromium starts under a managed policy that blocks
   expect(restrictedPolicy(port).URLAllowlist).toEqual(['chrome://top-chrome']);
   // Chrome for Testing reads this directory (the image links it to /etc/chromium/policies).
   expect(RESTRICTED_POLICY_FILE.startsWith('/etc/opt/chrome_for_testing/policies/managed/')).toBe(true);
-  // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
-  // HEADFUL_FILES): read the script it runs, those files put back where they are sourced.
-  const files = guestFiles(HEADFUL_SUPERVISOR);
-  const headful = HEADFUL_SUPERVISOR.replace('. $R/display.sh\n', files['display.sh']).replace('. $R/hold.sh\n', files['hold.sh']);
-  for (const sup of [BROWSER_SUPERVISOR, headful]) {
+  // Each supervisor sources its boot steps and capture hold (the headful one its display too) from
+  // the guest bundle: read the script each runs, those files put back where they are sourced.
+  for (const sup of [expandedSupervisor(BROWSER_SUPERVISOR), expandedSupervisor(HEADFUL_SUPERVISOR)]) {
     const lines = sup.split('\n');
     const write = lines.findIndex((l) => l.includes(RESTRICTED_POLICY_FILE));
     expect(write).toBeGreaterThan(-1);

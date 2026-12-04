@@ -13,6 +13,7 @@ credential, browsers_on() switches them on for these checks.
 """
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -1232,6 +1233,185 @@ def _large_screenshot(ctx):
     finally:
         if cdp:
             cdp.close()
+        code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    if code != 200:
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# ── files: a page's downloads, and files put in for a page to upload ─────────
+
+FILES_PORT = 18126
+FILES_HOST = "giga-files.test"
+FILES_SITE = f"http://{FILES_HOST}:{FILES_PORT}"
+FILES_BYTES = 300_000
+UPLOAD_DIR = "/var/lib/pt-browser-files/uploads"
+
+# Runs in the guest as root, detached: a site with a download (deterministic bytes from a seed, as
+# _files_bytes makes them) and a form with a file input whose page reads the chosen file's sha256.
+_FILES_SERVER = r"""
+const http = require('http');
+const [seed, name] = [Number(process.argv[2]), process.argv[3]];
+const body = Buffer.alloc(%d); for (let i = 0; i < body.length; i++) body[i] = (i * 31 + seed) & 255;
+http.createServer((q, r) => {
+  if (q.url === '/file') { r.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="' + name + '"' }); return r.end(body); }
+  if (q.url === '/form') {
+    r.writeHead(200, { 'content-type': 'text/html' });
+    return r.end('<input type=file id=f><script>window.read = () => new Promise((res) => { const f = document.getElementById("f").files[0];'
+      + ' if (!f) return res(null); f.arrayBuffer().then((b) => crypto.subtle.digest("SHA-256", b)).then((d) => res(JSON.stringify({ name: f.name, size: f.size,'
+      + ' sha256: [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, "0")).join("") }))); });</script>');
+  }
+  r.writeHead(200, { 'content-type': 'text/html' }); r.end('<a id=d href=/file>get</a>');
+}).listen(%d, '127.0.0.1', () => require('fs').writeFileSync('/tmp/giga-files.ready', ''));
+setTimeout(() => process.exit(0), 600000);
+""" % (FILES_BYTES, FILES_PORT)
+
+
+def _files_bytes(seed):
+    return bytes((i * 31 + seed) & 255 for i in range(FILES_BYTES))
+
+
+def _files_restricted(ctx):
+    """A restricted browser, its sandbox adopted at once. A 503 while the current template builds
+    is waited out (restricted CDP needs the current image)."""
+    end = time.monotonic() + TEMPLATE_READY_S
+    while True:
+        try:
+            return _create_running(ctx, {"cdp_access": "restricted"})
+        except Skip:
+            if time.monotonic() > end:
+                raise
+            time.sleep(15)
+
+
+@check("browsers.files", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_files(ctx):
+    """A browser's files, as an agent with only a restricted CDP URL and its owner with the API see them:
+    a page's download (the agent sets nothing up) is listed with its sha256 and read back byte for byte,
+    and is still there after a pause and a resume; a file the owner uploads is set on a page's file
+    input over that CDP URL and the page reads the same bytes, while any other path in a file input
+    is refused; names that try to leave the directory are refused; both files can be deleted."""
+    with browsers_on(ctx), failure_metric(ctx):
+        _files(ctx)
+
+
+def _files(ctx):
+    bid, sid, cdp_url = _files_restricted(ctx)
+    c = None
+    try:
+        tag, seed = os.urandom(4).hex(), int.from_bytes(os.urandom(1), "big")
+        name, want = f"giga-{tag} report.bin", _files_bytes(seed)
+        script = base64.b64encode(_FILES_SERVER.encode()).decode()
+        # setsid: the server outlives the exec session that starts it; a restricted client may not
+        # send the browser to the guest's loopback, so the site is a name /etc/hosts maps to it.
+        out, _, _ = ctx.exec(sid, f"rm -f /tmp/giga-files.ready && echo {script} | base64 -d > /tmp/giga-files.js"
+                             f" && (grep -q ' {FILES_HOST}$' /etc/hosts || echo '127.0.0.1 {FILES_HOST}' >> /etc/hosts)"
+                             f" && (setsid node /tmp/giga-files.js {seed} '{name}' </dev/null >/tmp/giga-files.out 2>&1 &)"
+                             " && i=0; until [ -f /tmp/giga-files.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done;"
+                             " [ -f /tmp/giga-files.ready ] && echo up || (echo down; tail -c 400 /tmp/giga-files.out)",
+                             timeout_ms=30000, check_rc=False)
+        if "up" not in str(out).split():
+            raise Fail(f"the guest's site is not listening on {FILES_PORT}: {str(out)[:300]}")
+
+        # The agent: a page on the site, a click on its download link. It sets no download behavior.
+        c = _Cdp(cdp_url)
+        target = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+        s = (c.call("Target.attachToTarget", {"targetId": target.get("targetId"), "flatten": True}) or {}).get("sessionId")
+        if not s:
+            raise Fail("no page session through the restricted CDP URL")
+        c.call("Runtime.enable", session=s)
+        c.call("Page.navigate", {"url": f"{FILES_SITE}/"}, session=s)
+        time.sleep(1.5)
+        t0 = clock()
+        c.call("Runtime.evaluate", {"expression": "document.getElementById('d').click()"}, session=s)
+        listed = None
+        while clock() - t0 < 30:
+            code, l, _ = ctx.req("GET", f"/v1/browsers/{bid}/downloads")
+            if code != 200 or not isinstance(l, dict):
+                raise Fail(f"GET downloads -> {code}: {str(l)[:200]}")
+            listed = next((f for f in l.get("downloads", []) if f.get("name") == name), None)
+            if listed:
+                break
+            time.sleep(0.5)
+        if not listed:
+            raise Fail(f"the page's download was not listed within 30 s: {[f.get('name') for f in l.get('downloads', [])]}")
+        ctx.time("download_listed_after_click", (clock() - t0) * 1000)
+        sha = hashlib.sha256(want).hexdigest()
+        if (listed.get("size"), listed.get("sha256"), listed.get("mime")) != (FILES_BYTES, sha, "application/octet-stream"):
+            raise Fail(f"the listing says {listed}, want size {FILES_BYTES}, sha256 {sha[:12]}…, application/octet-stream")
+        path = f"/v1/browsers/{bid}/downloads/{urllib.parse.quote(name, safe='')}"
+        code, got, ms = ctx.req("GET", path, raw=True, timeout=120)
+        ctx.time("download_read", ms)
+        if code != 200 or got != want:
+            raise Fail(f"GET {path} -> {code}, {len(got) if isinstance(got, bytes) else got!r} bytes, not the {FILES_BYTES} the site sent")
+
+        # The owner puts a file in; the agent sets it on the page's file input; the page reads it.
+        up_bytes = (f"giga {tag} upload\n" * 4000).encode()
+        code, up, ms = ctx.req("POST", f"/v1/browsers/{bid}/uploads?name=giga-{tag}.txt", data=up_bytes,
+                               headers={"Content-Type": "application/octet-stream"}, timeout=120)
+        ctx.time("upload", ms)
+        if code != 201 or not isinstance(up, dict) or up.get("path") != f"{UPLOAD_DIR}/giga-{tag}.txt" \
+                or up.get("sha256") != hashlib.sha256(up_bytes).hexdigest():
+            raise Fail(f"POST uploads -> {code}: {str(up)[:200]}")
+        c.call("Page.navigate", {"url": f"{FILES_SITE}/form"}, session=s)
+        time.sleep(1.5)
+        root = ((c.call("DOM.getDocument", {"depth": 0}, session=s) or {}).get("root") or {}).get("nodeId")
+        node = (c.call("DOM.querySelector", {"nodeId": root, "selector": "#f"}, session=s) or {}).get("nodeId")
+        if not node:
+            raise Fail("no file input on the form page")
+        tried = {p: c.call("DOM.setFileInputFiles", {"nodeId": node, "files": [p]}, session=s, error=True)
+                 for p in ("/var/lib/platinum-browser/profile/Default/Cookies", f"/var/lib/platinum-browser/downloads/{name}",
+                           f"{UPLOAD_DIR}/../../platinum-browser/profile/Default/Cookies")}
+        let_in = [p for p, a in tried.items() if not (isinstance(a, dict) and 'cdp_access "restricted"' in str((a.get("error") or {}).get("message", "")))]
+        ctx.metric("file_input_other_paths_refused", f"{len(tried) - len(let_in)}/{len(tried)}")
+        if let_in:
+            raise Fail(f"a restricted client set a file input to {let_in}")
+        set_up = c.call("DOM.setFileInputFiles", {"nodeId": node, "files": [up["path"]]}, session=s, error=True)
+        if set_up != {}:
+            raise Fail(f"DOM.setFileInputFiles with the uploaded file's path -> {set_up}")
+        read = c.call("Runtime.evaluate", {"expression": "window.read()", "awaitPromise": True, "returnByValue": True}, session=s) or {}
+        seen = json.loads(((read.get("result") or {}).get("value")) or "null")
+        if seen != {"name": f"giga-{tag}.txt", "size": len(up_bytes), "sha256": hashlib.sha256(up_bytes).hexdigest()}:
+            raise Fail(f"the page read {seen} from its file input")
+        ctx.metric("page_read_upload", True)
+        c.close()
+        c = None
+
+        # Names that try to leave the directory.
+        bad = {f"/v1/browsers/{bid}/downloads/..%2F..%2Fetc%2Fpasswd": "GET", f"/v1/browsers/{bid}/downloads/.bashrc": "GET",
+               f"/v1/browsers/{bid}/uploads?name=..%2Fprofile%2Fx": "POST"}
+        answers = {p: ctx.req(m, p, data=b"x" if m == "POST" else None, headers={"Content-Type": "application/octet-stream"})[0] for p, m in bad.items()}
+        if any(v != 400 for v in answers.values()):
+            raise Fail(f"a name that leaves the directory was not refused with 400: {answers}")
+
+        # A pause keeps them: refused while paused, there again after the resume.
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=120)
+        _want(code, b, "paused", "pause")
+        code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}/downloads")
+        if code != 409 or (b or {}).get("code") != "browser_not_running":
+            raise Fail(f"GET downloads of a paused browser -> {code}: {str(b)[:160]}")
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=240)
+        _want(code, b, "running", "resume")
+        code, got, _ = ctx.req("GET", path, raw=True, timeout=120)
+        if code != 200 or got != want:
+            raise Fail(f"after a pause and a resume GET {path} -> {code}, not the same bytes")
+        code, l, _ = ctx.req("GET", f"/v1/browsers/{bid}/uploads")
+        if code != 200 or f"giga-{tag}.txt" not in [f.get("name") for f in (l or {}).get("uploads", [])]:
+            raise Fail(f"after a pause and a resume the upload is not listed: {code} {str(l)[:160]}")
+        ctx.metric("kept_through_pause", True)
+
+        for p in (path, f"/v1/browsers/{bid}/uploads/giga-{tag}.txt"):
+            code, b, _ = ctx.req("DELETE", p)
+            if code != 200 or (b or {}).get("deleted") is not True:
+                raise Fail(f"DELETE {p} -> {code}: {str(b)[:160]}")
+        code, got, _ = ctx.req("GET", path, raw=True)
+        if code != 404:
+            raise Fail(f"a deleted download still reads ({code})")
+    except Fail:
+        _record_browser_log(ctx, sid)
+        raise
+    finally:
+        if c:
+            c.close()
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")

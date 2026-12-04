@@ -59,13 +59,13 @@ The client starts `pt mcp start` from this entry. The server reads your keychain
 
 ### Tools and permissions
 
-Tools register in five groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (40 tools).
+Tools register in five groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (43 tools).
 
 | Group | Default grant | Tools |
 |---|---|---|
-| **read** | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `browser_list`, `browser_get` |
+| **read** | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `browser_list`, `browser_get`, `browser_downloads`, `browser_download_read` |
 | **exec** | yes | `run_command` (shell), `run_code` (python / node / bash / sh), and the browser page tools: `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`, `browser_captcha_detect` |
-| **write** | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull` |
+| **write** | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull`, `browser_upload` |
 | **manage** | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `browser_create`, `browser_delete` |
 | **solve** | no | `browser_captcha_solve` |
 
@@ -88,7 +88,8 @@ When [browsers](browsers.md) are on, an agent can create a browser and drive it 
 3. `browser_read_page` returns the visible text, the links, or the HTML, in pages of up to 50 KB. `browser_screenshot` returns a JPEG of at most 1 MB.
 4. `browser_click`, `browser_type`, and `browser_press_key` send real mouse and keyboard events. `browser_evaluate` runs JavaScript in the page.
 5. `browser_pause` stops billing. `browser_delete` removes the browser and its profile.
-6. `browser_captcha_detect` reports a CAPTCHA on the page. With the `solve` group, `browser_captcha_solve` tries to pass Cloudflare Turnstile. See [CAPTCHAs](browsers.md#captchas).
+6. `browser_downloads` lists the files the browser's pages downloaded, and `browser_download_read` reads one. `browser_upload` puts a file into the browser and, with `selector`, on a file input of the current tab. See [Files](browsers.md#files-downloads-and-uploads).
+7. `browser_captcha_detect` reports a CAPTCHA on the page. With the `solve` group, `browser_captcha_solve` tries to pass Cloudflare Turnstile. See [CAPTCHAs](browsers.md#captchas).
 
 The tools never show a CDP URL. The server mints a short-lived URL when it needs one. It keeps the connection for the session, and reconnects after a drop or when the URL expires. A page tool wakes a paused browser. When browsers are off, every browser tool returns one message that says so.
 

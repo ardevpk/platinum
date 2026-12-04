@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Added
+- `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
+  pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
+  `path` there; `browsers.setFileInput(cdp, selector, paths)` sets those paths on a file input over a CDP session you hold.
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
   uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
   `web_bot_auth_key_id`.

@@ -176,11 +176,11 @@ What a restricted browser refuses:
 - Cookie and auth headers in network events. `Cookie`, `Set-Cookie`, `Authorization` and `Proxy-Authorization` are removed, with the cookie lists of the `ExtraInfo` events.
 - Request bodies: `postData` is removed from network events, and `Network.getRequestPostData` is refused. A login form's password stays out of network logs.
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
-- The browser's files: file uploads by path (`DOM.setFileInputFiles`) and navigation to `file://`.
+- The browser's files: file uploads by path (`DOM.setFileInputFiles`), except [files you uploaded](#uploads), and navigation to `file://`.
 - The browser's own machine. Navigation, new tabs and rewritten requests cannot go to `localhost`, loopback, private or link-local addresses.
 - Chromium's DevTools port, on any host, and Chromium's own pages, such as `chrome://` settings. A restricted browser starts on `about:blank`.
 - Response bodies of anything but the public web, and sessions on a page that moved off it.
-- Downloads outside one fixed folder. A client's `downloadPath` is replaced.
+- Downloads outside one fixed folder. A client's `downloadPath` is replaced. You read them with the [downloads API](#downloads).
 - History steps to entries the client has not listed. Playwright's and Puppeteer's `goBack` list them first and work.
 - Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
 
@@ -282,7 +282,7 @@ The idle timer counts new connections, HTTP requests, and every message your cli
 
 ### What a pause keeps
 
-The profile on disk always survives a pause. Anything the browser wrote to it before the pause is there after the resume.
+The profile on disk always survives a pause. Anything the browser wrote to it before the pause is there after the resume. So do its [downloads and uploads](#files-downloads-and-uploads).
 
 Memory may not survive. Plan for these to be lost:
 
@@ -602,6 +602,75 @@ pt browser rm brw_01...
 ```curl
 curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
+
+## Files: downloads and uploads
+
+A browser keeps the files its pages download, and takes files from you for a page to upload. Both stay on the browser's disk through pause and resume, and go when the browser is deleted.
+
+### Downloads
+
+You do not set anything up. Every file a page downloads lands in the browser's downloads folder, whatever drives the browser: Playwright, Puppeteer, raw CDP, the MCP tools or a person in the live view. A client that points downloads somewhere else, as Playwright's `connectOverCDP` does, still gets a copy kept there under the name the site gave it. A second file of the same name is kept as `name (1).ext`.
+
+List them, read one, delete one:
+
+```ts
+const { downloads } = await client.browsers.downloads.list(browser.id);
+// [{ name: "invoice-12.pdf", size: 48213, mime: "application/pdf", created_at: "...", sha256: "..." }]
+const bytes = await client.browsers.downloads.read(browser.id, "invoice-12.pdf");
+await client.browsers.downloads.delete(browser.id, "invoice-12.pdf");
+```
+```python
+downloads = client.browsers.downloads.list(browser["id"])["downloads"]
+data = client.browsers.downloads.read(browser["id"], "invoice-12.pdf")
+client.browsers.downloads.delete(browser["id"], "invoice-12.pdf")
+```
+```curl
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID/downloads" -H "Authorization: Bearer $PT_TOKEN"
+curl -o invoice-12.pdf "$PT_API_URL/v1/browsers/$BROWSER_ID/downloads/invoice-12.pdf" -H "Authorization: Bearer $PT_TOKEN"
+curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID/downloads/invoice-12.pdf" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The list is newest first, at most 1000 files. A file still downloading is not listed. A download is kept up to 256 MiB, and a browser keeps 1 GiB of downloads in all. A download past either limit is cancelled and not kept. Delete files you have read to make room.
+
+### Uploads
+
+Put a file into the browser, then set its `path` on the page's file input. The page sees the file as if a person had chosen it.
+
+```ts
+const up = await client.browsers.uploads.create(browser.id, "resume.pdf", await readFile("resume.pdf"));
+// up.path: "/var/lib/pt-browser-files/uploads/resume.pdf"
+const cdp = await page.context().newCDPSession(page);   // Playwright
+await client.browsers.setFileInput(cdp, "input[type=file]", up.path);
+await page.click("button[type=submit]");
+```
+```python
+up = client.browsers.uploads.create(browser["id"], "resume.pdf", open("resume.pdf", "rb").read())
+cdp = page.context.new_cdp_session(page)   # Playwright
+client.browsers.set_file_input(cdp, "input[type=file]", up["path"])
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/uploads?name=resume.pdf" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/octet-stream" --data-binary @resume.pdf
+# or multipart, one file:
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/uploads" -H "Authorization: Bearer $PT_TOKEN" -F file=@resume.pdf
+```
+
+`setFileInput` sends the CDP command `DOM.setFileInputFiles` with the path. Over raw CDP, send it yourself. In Puppeteer, `(await page.$("input[type=file]")).uploadFile(up.path)` does the same. Playwright's own `setInputFiles` sends the file's bytes from your machine instead, up to 50 MB; it works too, without this API.
+
+An upload of the same name replaces the file. `GET /uploads` lists them with their paths, and `DELETE /uploads/{name}` removes one. One upload is at most 100 MiB, and a browser holds 1 GiB of uploads.
+
+A file name is one name of at most 255 bytes: no `/`, no leading `.`, no control character. Any other name is refused with `400 bad_name`; nothing is renamed for you.
+
+### Who can reach a browser's files
+
+- Only your organization's keys. Another organization's keys see no browser, and a Platinum operator's admin key gets `403 forbidden`.
+- Listing needs `browsers:read`. Reading a file's bytes, uploading and deleting need `browsers:write`, like a CDP URL: a downloaded file is page content.
+- Every read of a file's bytes, upload and delete is in the audit log, with the file's name.
+- A live link never reaches files. It carries no API key, and its CDP scope has no file command.
+- A [restricted](#restricted-cdp) browser's CDP clients cannot read either folder. `DOM.setFileInputFiles` works for files you uploaded, and for no other path.
+- A browser started from a [sealed profile](#sealed-profiles) works the same way. The seal keeps the profile's cookies and storage from being downloaded. A page's download is not that state, and the browser's cookie database is never a file in either folder.
+
+The browser must be running: a paused browser answers `409 browser_not_running`. Resume it, and its files are still there.
 
 ## Saved profiles
 
@@ -1120,7 +1189,11 @@ Errors use the standard `{ error, code }` shape.
 |---|---|---|
 | `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
-| `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
+| `bad_name` | 400 | Not a file name: one name of at most 255 bytes, without `/`, a leading `.` or a control character. |
+| `forbidden` | 403 | Downloading a profile's state, or reading a browser's file, needs `browsers:write`; another organization's key cannot reach a browser's files. |
+| `file_not_found` | 404 | No such file in the browser's downloads or uploads. |
+| `uploads_full` | 413 | The upload would take the browser past 1 GiB of uploads. Delete some first. |
+| `browser_files_failed` | 502 | The browser's files could not be read or written. Retry. |
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
 | `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
@@ -1128,7 +1201,7 @@ Errors use the standard `{ error, code }` shape.
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
 | `profile_sealed` | 409 | You cannot make a sealed profile exportable again. |
-| `payload_too_large` | 413 | The profile state is over 4 MiB. |
+| `payload_too_large` | 413 | The profile state is over 4 MiB, or an upload is over 100 MiB. |
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
@@ -1164,6 +1237,8 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Idle timeout | 0 (never) to 43200 minutes |
 | Signing keys per organization | 20, retired keys included |
 | Saved profile size | 4 MiB of state JSON |
+| Downloads kept | 256 MiB a file, 1 GiB per browser |
+| Uploads | 100 MiB a file, 1 GiB per browser |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Metadata filter keys per `list` | 5 |

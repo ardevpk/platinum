@@ -67,6 +67,7 @@ from . import (
     # org secrets — one definition of the projections, shared with the sync
     # client, so the two can never disagree about what is (never) returned.
     _check_allow,
+    _file_name_segment,
     _port_segment,
     _resource_id_segment,
     _resume_query,
@@ -594,6 +595,57 @@ class _AsyncBrowserHandoff:
             json=_compact({"result": result, "note": note})))
 
 
+class _AsyncBrowserDownloads:
+    """What the browser's pages downloaded. The browser sets this up itself: every file a page
+    downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
+    directory and stays there through pause and resume until deleted. At most 256 MiB a file
+    and 1 GiB in all are kept."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def list(self, browser_id: str) -> dict[str, Any]:
+        """``{downloads: [{name, size, mime, created_at, sha256}], total_bytes, max_file_bytes,
+        max_total_bytes, truncated}``, newest first. Needs a running browser."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads"))
+
+    async def read(self, browser_id: str, name: str, timeout: Optional[float] = None) -> bytes:
+        """One download's bytes, whole. Needs ``browsers:write`` (a file's bytes are page content)."""
+        return cast("bytes", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}",
+            raw=True, timeout=timeout))
+
+    async def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}"))
+
+
+class _AsyncBrowserUploads:
+    """Files put into the browser for a page to upload. ``create`` answers with ``path``, the
+    file's place in the browser: put it on a file input with ``browsers.set_file_input`` (or
+    CDP ``DOM.setFileInputFiles``, Puppeteer's ``uploadFile(path)``). At most 100 MiB a file
+    and 1 GiB in all."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def create(self, browser_id: str, name: str, body: _Bytes, timeout: Optional[float] = None) -> dict[str, Any]:
+        """``{name, path, size, sha256, mime, created_at}``. A file of the same name is replaced.
+        ``name`` is one file name: no slash, no leading dot."""
+        _file_name_segment(name)  # a name the server refuses is refused here, before the bytes are sent
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads",
+            query={"name": name}, content=body, headers={"content-type": "application/octet-stream"}, timeout=timeout))
+
+    async def list(self, browser_id: str) -> dict[str, Any]:
+        """``{uploads: [{name, path, size, mime, created_at, sha256}], total_bytes, ...}``, newest first."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads"))
+
+    async def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads/{_file_name_segment(name)}"))
+
+
 class _AsyncBrowsers:
     """Headless Chromium with a persistent profile, driven over CDP. Off until
     the operator enables it; every call 404s while it is off."""
@@ -601,6 +653,8 @@ class _AsyncBrowsers:
         self._c = client
         self.profiles = _AsyncBrowserProfiles(client)
         self.signing_keys = _AsyncBrowserSigningKeys(client)
+        self.downloads = _AsyncBrowserDownloads(client)
+        self.uploads = _AsyncBrowserUploads(client)
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
@@ -713,6 +767,19 @@ class _AsyncBrowsers:
     def handoff(self) -> "_AsyncBrowserHandoff":
         """Hand the browser to a person and back: ``start``, ``get``, ``complete``."""
         return _AsyncBrowserHandoff(self._c)
+
+    async def set_file_input(self, cdp: Any, selector: str, paths: Union[str, List[str]]) -> None:
+        """Put files the browser holds (``uploads.create``'s ``path``) on the file input ``selector``
+        matches, over a CDP session you hold on the page: Playwright's
+        ``page.context.new_cdp_session(page)`` (async API). Sends ``DOM.setFileInputFiles``, which a
+        restricted browser takes for uploaded files only. The page sees the files as if a person
+        had chosen them."""
+        files = [paths] if isinstance(paths, str) else list(paths)
+        doc = await cdp.send("DOM.getDocument", {"depth": 0})
+        found = await cdp.send("DOM.querySelector", {"nodeId": doc["root"]["nodeId"], "selector": selector})
+        if not found.get("nodeId"):
+            raise ValueError(f"no element matches {selector!r}")
+        await cdp.send("DOM.setFileInputFiles", {"nodeId": found["nodeId"], "files": files})
 
 
 class _AsyncBrowserProfiles:

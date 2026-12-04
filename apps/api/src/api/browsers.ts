@@ -5,6 +5,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
+import { browserFilesRoute } from './browserFiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
@@ -103,6 +104,8 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
   .route('/signing-keys', browserSigningKeysRoute)
+  // A browser's downloads and uploads (browsers/files.ts).
+  .route('/', browserFilesRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');

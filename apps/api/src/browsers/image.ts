@@ -308,9 +308,12 @@ const minifier = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, 
  *  whose function names a page can read). */
 const shrinker = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: true } } as TranspilerOpts);
 /** Every guest file the supervisor writes into the run directory, in one packed JSON object
- *  that the image's node unpacks: one stream compresses across the files. */
+ *  that the image's node unpacks: one stream compresses across the files. boot.sh is the first
+ *  thing the supervisor runs once they are unpacked: the image's CA dropped and its permission
+ *  blocks lifted, before anything starts. */
 const guestBundle = (flags: readonly string[], extra: Record<string, string> = {}) => brotliCompressSync(JSON.stringify({
   'chromium.flags': flags.join(' '),
+  'boot.sh': `${DROP_IMAGE_CA}\n${UNBLOCK_PERMISSIONS}\n`,
   'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
   'stealth.cjs': minifier.transformSync(STEALTH_JS),
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
@@ -411,9 +414,19 @@ const HEADFUL_CAPTURE_HOLD = captureHold(true);
 /** The headful supervisor's display and capture hold, as files of the guest bundle (brotli, then
  *  base64) that it sources from the run directory, which is root's and made afresh at every start:
  *  inline, they put the headful entrypoint over TEMPLATE_CMD_MAX (16384 characters) once the
- *  restricted-CDP policy joined it. Sourced, the hold's exports reach the supervisor as inline. The
- *  headless supervisor keeps its hold inline, so its text and template name are unchanged. */
+ *  restricted-CDP policy joined it. Sourced, the hold's exports reach the supervisor as inline. */
 const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, 'hold.sh': HEADFUL_CAPTURE_HOLD };
+/** The headless supervisor's capture hold, sourced the same way (and, for both kinds, the boot
+ *  steps: boot.sh in guestBundle) since the CDP proxy took on downloads (guest/cdp-proxy.cjs part
+ *  4): inline, they put both entrypoints over TEMPLATE_CMD_MAX. */
+const HEADLESS_FILES: Record<string, string> = { 'hold.sh': CAPTURE_HOLD };
+
+/** The script a supervisor runs, its sourced files (boot.sh, display.sh, hold.sh) put back where
+ *  it sources them: what a reader (or a test) checks the order and content of. */
+export function expandedSupervisor(supervisorText: string): string {
+  const f = guestFiles(supervisorText);
+  return supervisorText.replace(/^\. \$R\/(boot|display|hold)\.sh\n/gm, (_m, name: string) => f[`${name}.sh`]!);
+}
 
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
@@ -464,14 +477,13 @@ const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, '
 function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
   return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR} L=${LAUNCH_DIR}
-${DROP_IMAGE_CA}
-${UNBLOCK_PERMISSIONS}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 [ -L ${WBA_DIR} ] && rm -f ${WBA_DIR}
 mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
 chmod 711 $L
 chmod 700 ${WBA_DIR}
-echo ${guestBundle(flags, display ? HEADFUL_FILES : {})} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
+echo ${guestBundle(flags, display ? HEADFUL_FILES : HEADLESS_FILES)} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
+. $R/boot.sh
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &
@@ -479,7 +491,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? (display ? `. $R/hold.sh\n` : CAPTURE_HOLD) : ''}${WRITE_RESTRICTED_POLICY}(while :; do
+${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${WRITE_RESTRICTED_POLICY}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5

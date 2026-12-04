@@ -13,17 +13,21 @@ import net from 'node:net';
 import {
   BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
-  cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
+  cdpProbeCmd, cdpProbeOk, expandedSupervisor, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
-// The headful supervisor sources its display and capture hold from the guest bundle (image.ts
-// HEADFUL_FILES); this is the script it runs, those files put back where they are sourced.
+// Each supervisor sources its boot steps and capture hold (and the headful one its display) from
+// the guest bundle (image.ts HEADFUL_FILES, HEADLESS_FILES, boot.sh); this is the script each runs,
+// those files put back where they are sourced.
 const HEADFUL_EXPANDED = (() => {
-  const f = guestFiles(HEADFUL_SUPERVISOR);
-  expect(HEADFUL_SUPERVISOR).toContain('. $R/display.sh\n');
-  expect(HEADFUL_SUPERVISOR).toContain('. $R/hold.sh\n');
-  return HEADFUL_SUPERVISOR.replace('. $R/display.sh\n', f['display.sh']).replace('. $R/hold.sh\n', f['hold.sh']);
+  for (const f of ['boot', 'display', 'hold']) expect(HEADFUL_SUPERVISOR).toContain(`. $R/${f}.sh\n`);
+  return expandedSupervisor(HEADFUL_SUPERVISOR);
+})();
+const BROWSER_EXPANDED = (() => {
+  for (const f of ['boot', 'hold']) expect(BROWSER_SUPERVISOR).toContain(`. $R/${f}.sh\n`);
+  expect(BROWSER_SUPERVISOR).not.toContain('. $R/display.sh');
+  return expandedSupervisor(BROWSER_SUPERVISOR);
 })();
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
@@ -113,13 +117,13 @@ test('without pressure the watch asks every second until the first answer', asyn
 }, 10_000);
 
 test('root never writes through a path the browser user could have redirected', () => {
-  expect(BROWSER_SUPERVISOR).toContain('rm -rf $R; [ -L /var/lib/platinum-browser/profile ] && rm -f /var/lib/platinum-browser/profile');
-  expect(BROWSER_SUPERVISOR).toContain('chown -h kernel:kernel');
-  expect(BROWSER_SUPERVISOR).not.toMatch(/chown (?!-h)/);
+  expect(BROWSER_EXPANDED).toContain('rm -rf $R; [ -L /var/lib/platinum-browser/profile ] && rm -f /var/lib/platinum-browser/profile');
+  expect(BROWSER_EXPANDED).toContain('chown -h kernel:kernel');
+  expect(BROWSER_EXPANDED).not.toMatch(/chown (?!-h)/);
 });
 
 test('the image\'s policy stops blocking notifications and geolocation, and stays valid JSON', () => {
-  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('policies/managed/policy.json'))!;
+  const line = BROWSER_EXPANDED.split('\n').find((l) => l.includes('policies/managed/policy.json'))!;
   const f = join(dir, 'policy.json');
   writeFileSync(f, '{\n  "PasswordManagerEnabled": false,\n  "DefaultNotificationsSetting": 2,\n  "DefaultGeolocationSetting": 2,\n  "TranslateEnabled": false\n}\n');
   expect(Bun.spawnSync(['sh', '-c', line.replaceAll('/etc/chromium/policies/managed/policy.json', f)]).exitCode).toBe(0);
@@ -127,7 +131,7 @@ test('the image\'s policy stops blocking notifications and geolocation, and stay
 });
 
 test('the image\'s proxy CA leaves the system bundle and nothing else is dropped', () => {
-  const m = BROWSER_SUPERVISOR.match(/awk -v k="\$k" '([^']+)'/);
+  const m = BROWSER_EXPANDED.match(/awk -v k="\$k" '([^']+)'/);
   expect(m).not.toBeNull();
   const pem = (body: string) => `-----BEGIN CERTIFICATE-----\n${body}\nMORE\n-----END CERTIFICATE-----\n`;
   const bundle = pem('AAA') + pem('IMAGECA') + pem('BBB');
@@ -196,9 +200,10 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
       s.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
     });
   }).listen(CHROME, '127.0.0.1');
-  // No fingerprint in the env: the proxy only joins sockets (the stand-in speaks no CDP).
+  // No fingerprint and no downloads directory in the env: the proxy only joins sockets (the
+  // stand-in speaks no CDP).
   proxy = Bun.spawn(['node', join(dir, 'cdp-proxy.js')], {
-    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(PROXY), PT_CHROMIUM_PORT: String(CHROME), PT_BROWSER_FP: '' },
+    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(PROXY), PT_CHROMIUM_PORT: String(CHROME), PT_BROWSER_FP: '', PT_CDP_DOWNLOAD_DIR: '' },
   });
   for (let i = 0; i < 100; i++) {
     const up = await new Promise<boolean>((ok) => {
@@ -232,7 +237,7 @@ test('an upgrade waits for a Chromium that is still starting instead of answerin
   writeFileSync(join(dir, 'cdp-proxy.js'), proxyJs());
   writeFileSync(join(dir, 'stealth.cjs'), guestJs('stealth.cjs'));
   const late = Bun.spawn(['node', join(dir, 'cdp-proxy.js')], {
-    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome), PT_BROWSER_FP: '' },
+    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome), PT_BROWSER_FP: '', PT_CDP_DOWNLOAD_DIR: '' },
   });
   let stand: net.Server | null = null;
   try {
@@ -286,9 +291,9 @@ test('the headful supervisor reaches the guest unchanged and starts its display 
   expect(HEADFUL_EXPANDED).toContain("xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]");
   // The rest is the headless supervisor's: the same watch, proxy, log cap and restart loop.
   const watchOf = (sup: string) => sup.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/watch\.sh/)?.[1];
-  expect(watchOf(HEADFUL_EXPANDED)).toBe(watchOf(BROWSER_SUPERVISOR)!);
+  expect(watchOf(HEADFUL_EXPANDED)).toBe(watchOf(BROWSER_EXPANDED)!);
   for (const line of ['bash $R/watch.sh $c &', 'bash $R/watch.sh logs &', 'node $R/cdp-proxy.js']) expect(HEADFUL_EXPANDED).toContain(line);
-  expect(BROWSER_SUPERVISOR).not.toMatch(/DISPLAY=|openbox/);
+  expect(BROWSER_EXPANDED).not.toMatch(/DISPLAY=|openbox/);
 });
 
 test('headful Chromium draws a maximized X11 window with WebGL, and keeps every other headless flag', () => {
@@ -314,7 +319,7 @@ test('a headful template never serves a headless create, nor the other way round
 
 /** The wait a captured guest holds in, as the supervisor runs it, on paths under a temp dir. */
 function holdWait(d: string): string[] {
-  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes("bash -c 'exec 4<>"))!;
+  const line = BROWSER_EXPANDED.split('\n').find((l) => l.includes("bash -c 'exec 4<>"))!;
   const cmd = /bash -c '([^']*)'/.exec(line)![1];
   return ['bash', '-c', cmd.replaceAll('/run/pt-browser/go', join(d, 'go')).replaceAll('/etc/pt-env', join(d, 'pt-env'))];
 }
@@ -325,12 +330,12 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(BROWSER_TEMPLATE_BUILD.capture).toBe('stateful');
   expect(BROWSER_TEMPLATE_BUILD.capture_env).toEqual({ PT_BROWSER_CAPTURE: '1' });
   expect(BROWSER_TEMPLATE_BUILD.captureCondition.cmd).toBe('test -f /run/pt-browser/warm');
-  const hold = BROWSER_SUPERVISOR.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
-  const ready = BROWSER_SUPERVISOR.indexOf(': >/run/pt-browser/warm');
-  const killAll = BROWSER_SUPERVISOR.indexOf('kill -9', hold);
-  const loop = BROWSER_SUPERVISOR.indexOf('while :; do\n  for d in /proc');
-  const proxy = BROWSER_SUPERVISOR.indexOf('node $R/cdp-proxy.js');
-  const exported = BROWSER_SUPERVISOR.indexOf('export "$l"');
+  const hold = BROWSER_EXPANDED.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
+  const ready = BROWSER_EXPANDED.indexOf(': >/run/pt-browser/warm');
+  const killAll = BROWSER_EXPANDED.indexOf('kill -9', hold);
+  const loop = BROWSER_EXPANDED.indexOf('while :; do\n  for d in /proc');
+  const proxy = BROWSER_EXPANDED.indexOf('node $R/cdp-proxy.js');
+  const exported = BROWSER_EXPANDED.indexOf('export "$l"');
   // The builder's Chromium is killed before the capture condition can pass, and the CDP proxy
   // and the customer-facing Chromium loop start only after the hold, with the create's env.
   expect(hold).toBeGreaterThan(0);
@@ -340,7 +345,7 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(proxy).toBeGreaterThan(exported);
   expect(loop).toBeGreaterThan(proxy);
   // The warm-up never touches the customer's profile.
-  const warm = BROWSER_SUPERVISOR.slice(hold, ready);
+  const warm = BROWSER_EXPANDED.slice(hold, ready);
   expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
   // The headful template is captured the same way, with its display up before the hold: the
   // image keeps the display server and window manager, and a restore starts only Chromium.
@@ -370,16 +375,16 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(HEADFUL_EXPANDED).toContain('[ -n "$w" ] || echo "[pt-browser] WARNING: warm-up never answered"');
   // boot_id is read before the image is taken, so every copy of one image shares it.
   expect(HEADFUL_EXPANDED.slice(HEADFUL_EXPANDED.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  cat \/proc\/sys\/kernel\/random\/boot_id >\/dev\/null\n  : >\/run\/pt-browser\/warm\n/);
-  expect(BROWSER_SUPERVISOR).not.toContain('kill -0 $c');
+  expect(BROWSER_EXPANDED).not.toContain('kill -0 $c');
   // The headless supervisor has no display.
-  expect(BROWSER_SUPERVISOR).not.toContain('Xvfb');
+  expect(BROWSER_EXPANDED).not.toContain('Xvfb');
   // Both still fit the template entrypoint cap.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
 });
 
 test('a released guest takes its fingerprint from the create env, each value literal', () => {
   // The builder's env has no fingerprint; the proxy and Chromium read it from their env.
-  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('export "$l"'))!;
+  const line = BROWSER_EXPANDED.split('\n').find((l) => l.includes('export "$l"'))!;
   const d = mkdtempSync(join(tmpdir(), 'browser-env-'));
   const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   writeFileSync(join(d, 'pt-env'), [

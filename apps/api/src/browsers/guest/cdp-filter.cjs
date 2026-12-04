@@ -30,9 +30,12 @@
 //   - other channels: Target.exposeDevToolsProtocol (a page script gets an unfiltered session),
 //     Target.sendMessageToTarget and non-flat attach (messages tunnelled inside a string),
 //     openDevTools, setRemoteLocations, Tethering, Extensions, Tracing, HeapProfiler, Memory;
-//   - the guest's files: DOM.setFileInputFiles and drag data with file paths (the profile's
-//     cookie database is a file), and navigation to anything but the public web, data: and
-//     about:blank (file://, chrome://, devtools://, view-source:);
+//   - the guest's files: drag data with file paths (the profile's cookie database is a file),
+//     DOM.setFileInputFiles with any file but one the browser's owner put in through the API
+//     (UPLOAD_DIR/<name>: root's directory, which neither Chromium's user nor a client can
+//     write to, so nothing else can be named or linked there; browsers/files.ts), and
+//     navigation to anything but the public web, data: and about:blank (file://, chrome://,
+//     devtools://, view-source:);
 //   - the guest itself: navigation, a new tab or a rewritten intercepted request may not go to a
 //     loopback, private, link-local or guest address, a localhost name, or Chromium's DevTools
 //     port on any host. A page on that port's origin could open tabs on file:// through its
@@ -43,7 +46,8 @@
 //     and none of a session's page reads while its main frame is navigating;
 //   - drops of URL lists naming anything but web pages (a drop navigates the tab);
 //   - downloads anywhere but one directory: Browser.setDownloadBehavior's path is replaced with
-//     DOWNLOAD_DIR, so a download cannot land in the profile or anywhere a page loads from;
+//     DOWNLOAD_DIR (and its names are Chromium's GUIDs, which the CDP proxy renames), so a download
+//     cannot land in the profile or anywhere a page loads from;
 //   - the browser's own pages: a session on a target that is not a web page, frame or worker
 //     (chrome://newtab, the omnibox popup, an extension's worker, file://, the DevTools origin)
 //     takes no command but the release of a target paused at its start. Those pages run with
@@ -89,7 +93,7 @@ const ALLOWED = {
     + 'pushNodeByPathToFrontend pushNodesByBackendIdsToFrontend querySelector querySelectorAll getTopLayerElements getElementByRelation '
     + 'redo removeAttribute removeNode requestChildNodes requestNode resolveNode setAttributeValue setAttributesAsText '
     + 'setNodeStackTracesEnabled getNodeStackTraces getDetachedDomNodes setInspectedNode setNodeName setNodeValue setOuterHTML undo '
-    + 'getFrameOwner getContainerForNode getQueryingDescendantsForContainer getAnchorElement',
+    + 'getFrameOwner getContainerForNode getQueryingDescendantsForContainer getAnchorElement setFileInputFiles',
   DOMDebugger: 'getEventListeners',
   DOMSnapshot: 'disable enable getSnapshot captureSnapshot',
   Emulation: 'canEmulate clearDeviceMetricsOverride clearGeolocationOverride resetPageScaleFactor setFocusEmulationEnabled '
@@ -140,6 +144,13 @@ const os = require('os'), http = require('http');
 const DEVTOOLS_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 /** Where every download of a restricted browser lands: beside the profile, never inside it. */
 const DOWNLOAD_DIR = process.env.PT_CDP_DOWNLOAD_DIR || '/var/lib/platinum-browser/downloads';
+/** Where the API puts the files a browser's owner uploads (browsers/files.ts UPLOAD_DIR). */
+const UPLOAD_DIR = process.env.PT_CDP_UPLOAD_DIR || '/var/lib/pt-browser-files/uploads';
+/** One file the API uploaded: exactly UPLOAD_DIR/<name>, the name as the API allows one (no
+ *  slash, no leading dot, no control character, at most 255 bytes), so no spelling reaches
+ *  another directory. */
+const uploadPath = (s) => typeof s === 'string' && s.startsWith(UPLOAD_DIR + '/')
+  && /^[^/.\x00-\x1f\x7f][^/\x00-\x1f\x7f]*$/.test(s.slice(UPLOAD_DIR.length + 1)) && Buffer.byteLength(s.slice(UPLOAD_DIR.length + 1)) <= 255;
 
 const v4 = (h) => { const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h); return m ? m.slice(1).map(Number) : null; };
 /** An IPv6 literal as 8 numbers ("[::1]" or a bare "::1"), or null. */
@@ -263,6 +274,8 @@ const CHECKS = new Map([
   ['Target.setAutoAttach', (p) => !p.autoAttach || p.flatten === true],
   // Drag data may name files by path, which the page could then read, or a file:// URL to drop.
   ['Input.dispatchDragEvent', dragOk],
+  // A file input takes only files the owner uploaded through the API (uploadPath).
+  ['DOM.setFileInputFiles', (p) => Array.isArray(p.files) && p.files.every(uploadPath)],
   // Bodies of the guest's files or the DevTools origin's pages never come back, even on a page
   // that moved to file:// before this connection heard of it: the resource's own URL decides,
   // and a request this session's Network events did not name is refused.
@@ -333,8 +346,10 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   const check = policy.checks.get(m.method);
   if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
   if (m.method === 'Browser.setDownloadBehavior') {
-    // Pinned: a client's path (Playwright sends one of its own machine's) is replaced.
-    if (p.behavior === 'allow' || p.behavior === 'allowAndName') p.downloadPath = DOWNLOAD_DIR; else delete p.downloadPath;
+    // Pinned: a client's path (Playwright sends one of its own machine's) is replaced, and files
+    // are named by Chromium's GUID, which the CDP proxy renames to the site's name, numbered when
+    // it is taken (cdp-proxy.cjs part 4): Chromium's own "allow" writes over a file of that name.
+    if (p.behavior === 'allow' || p.behavior === 'allowAndName') { p.behavior = 'allowAndName'; p.downloadPath = DOWNLOAD_DIR; } else delete p.downloadPath;
     m.params = p;
   } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), 1);
   else if (SETTLES.has(m.method)) st.paused.delete(key(m.sessionId, p.requestId));
@@ -744,5 +759,5 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 
 module.exports = {
   relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
-  METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
+  METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT,
 };

@@ -21,6 +21,7 @@ const filter = require('./cdp-filter.cjs') as {
   METHODS: Set<string>;
   MAX_CLIENT_MESSAGE: number;
   DOWNLOAD_DIR: string;
+  UPLOAD_DIR: string;
 };
 
 // Sessions on web pages, as their attach announced them.
@@ -64,7 +65,7 @@ const CREDENTIAL_EXPORT = [
   'Target.exposeDevToolsProtocol', 'Target.sendMessageToTarget', 'Target.setRemoteLocations', 'Target.openDevTools',
   'Target.getDevToolsTarget', 'Target.autoAttachRelated', 'Tethering.bind', 'Browser.executeBrowserCommand',
   'Browser.getBrowserCommandLine', 'Extensions.getStorageItems', 'Extensions.loadUnpacked', 'Tracing.start',
-  'HeapProfiler.takeHeapSnapshot', 'Memory.getDOMCounters', 'DOM.setFileInputFiles', 'DOM.getFileInfo', 'IO.resolveBlob',
+  'HeapProfiler.takeHeapSnapshot', 'Memory.getDOMCounters', 'DOM.getFileInfo', 'IO.resolveBlob',
   'WebAuthn.getCredentials', 'Autofill.trigger', 'ServiceWorker.enable', 'SystemInfo.getInfo', 'Schema.getDomains',
 ];
 
@@ -256,11 +257,12 @@ test('Fetch.continueRequest cannot send a paused request to the guest, nor turn 
   expect(refusal(go({ requestId: 'unseen', method: 'PUT' }))?.error.code).toBe(-32602);
 });
 
-test('downloads land in one directory, whatever path the client names', () => {
+test('downloads land in one directory, whatever path the client names, under GUID names the proxy renames', () => {
   for (const downloadPath of ['/var/lib/platinum-browser/profile/Default', '/tmp/playwright-artifacts-x', '../../etc']) {
     for (const behavior of ['allow', 'allowAndName']) {
       const v = cmd({ id: 7, method: 'Browser.setDownloadBehavior', params: { behavior, downloadPath, eventsEnabled: true } });
-      expect(JSON.parse(v.forward!)).toEqual({ id: 7, method: 'Browser.setDownloadBehavior', params: { behavior, downloadPath: filter.DOWNLOAD_DIR, eventsEnabled: true } });
+      // Chromium's "allow" writes over a file of the same name; GUID names never collide.
+      expect(JSON.parse(v.forward!)).toEqual({ id: 7, method: 'Browser.setDownloadBehavior', params: { behavior: 'allowAndName', downloadPath: filter.DOWNLOAD_DIR, eventsEnabled: true } });
     }
     const deny = cmd({ id: 8, method: 'Browser.setDownloadBehavior', params: { behavior: 'deny', downloadPath } });
     expect(JSON.parse(deny.forward!).params).toEqual({ behavior: 'deny' });
@@ -268,6 +270,27 @@ test('downloads land in one directory, whatever path the client names', () => {
   expect(filter.DOWNLOAD_DIR.startsWith('/var/lib/platinum-browser/profile')).toBe(false);
   // Page.setDownloadBehavior, the old per-page form, stays refused.
   expect(refusal(cmd({ id: 9, method: 'Page.setDownloadBehavior', params: { behavior: 'allow', downloadPath: '/x' }, sessionId: 'S' }))?.error.code).toBe(-32601);
+});
+
+test('a file input takes only files the owner uploaded through the API, by their exact path', () => {
+  const up = (name: string) => `${filter.UPLOAD_DIR}/${name}`;
+  const set = (files: unknown) => cmd({ id: 7, method: 'DOM.setFileInputFiles', params: { nodeId: 4, files }, sessionId: 'S' });
+  for (const files of [[up('résumé (1).pdf')], [up('a.txt'), up('b.png')], []]) {
+    expect(JSON.parse(set(files).forward!)).toEqual({ id: 7, method: 'DOM.setFileInputFiles', params: { nodeId: 4, files }, sessionId: 'S' });
+  }
+  // The profile's cookie database, a download, the guest's files, and every spelling that leaves the directory.
+  for (const files of [
+    ['/var/lib/platinum-browser/profile/Default/Cookies'], [`${filter.DOWNLOAD_DIR}/x.pdf`], ['/etc/passwd'],
+    [up('../../platinum-browser/profile/Default/Cookies')], [up('..')], [up('.hidden')], [up('a/b')], [`${filter.UPLOAD_DIR}//a`],
+    [`${filter.UPLOAD_DIR}/./a`], [`${filter.UPLOAD_DIR}x/a`], [up('a\nb')], [up('a'.repeat(256))], [up('a.txt'), '/etc/passwd'],
+    [`file://${up('a.txt')}`], 'x', [1], undefined,
+  ]) {
+    const r = refusal(set(files));
+    expect(r?.error.code).toBe(-32602);
+    expect(r?.error.message).toBe('DOM.setFileInputFiles with these parameters is refused: this browser was created with cdp_access "restricted"');
+  }
+  expect(filter.UPLOAD_DIR).toBe('/var/lib/pt-browser-files/uploads');
+  expect(filter.UPLOAD_DIR.startsWith('/var/lib/platinum-browser')).toBe(false);
 });
 
 test('malformed messages are answered, never forwarded', () => {
