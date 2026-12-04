@@ -35,12 +35,12 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/compat/browsers (contract.test.ts with the real SDKs and Playwright, core.test.ts, browserbase/map.test.ts, steel/map.test.ts, routes.test.ts, mount.test.ts)",
+      "id": "apps/api/src/compat/browsers (contract.test.ts with the real SDKs and Playwright, core, review, browserbase/map, steel/map, routes, mount) and api/browsers.reservedMetadata.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 117 pass, 0 fail across 6 files at 14a1cbcda076 (contract.test.ts with Playwright against Chromium 1255)",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/ src/api/browsers.reservedMetadata.test.ts: 146 pass, 0 fail across 8 files at 16c026ed0d00 (contract.test.ts with Playwright against Chromium 1255); 117 pass across 6 files at 14a1cbcda076",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the Browserbase router reading the key from another header (x-browserbase-key), contract.test.ts fails 7 of 13: the SDK's X-BB-API-Key goes unread. With createSession's native-field fallback removed, contract.test.ts and core.test.ts fail 8 of 35: persist and profile saves, refusals by vendor field name."
+      "without_change": "With the Browserbase router reading the key from another header (x-browserbase-key), contract.test.ts fails 7 of 13. With the sources of review head 6bf0a8fad: routes.test 5 of 12 fail (read-only key charged, list and release-all uncharged, no region hand-off, malformed ids forwarded), contract.test 3 of 16 (operator token accepted, a failed save hidden by the SDK retry, a second profile per retried create), reservedMetadata 2 of 4 (pt.compat. keys accepted natively), a 3 MiB page list read whole, a forwarded refusal cached."
     },
     {
       "id": "verify/giga/checks_compat_browsers.py::compat.browserbase_steel_sdk",
