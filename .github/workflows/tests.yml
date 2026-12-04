@@ -300,7 +300,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
-    timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
+    timeout-minutes: 22 # a hung DB test must not hold the required check for the 6h default; 15 cancelled 2 of 10 green PR runs (12-04: a full pass takes ~11 min, sharedfsListing.int alone 235-390 s)
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
