@@ -294,11 +294,14 @@ dbTest('another process: a handoff started or ended elsewhere reaches this one b
   // Ended by the other process: only the row says so.
   await pg`UPDATE region_state SET value = value || ${pg.json({ status: 'done', ended_at: new Date().toISOString(), note: null })}
            WHERE key = ${`browser.handoff.${sandboxId}`}`;
+  // Ends and revokes are read just after the poll, off its path.
   await _test.pollOnce();
+  await _test.tidied();
   expect(_test.gates.has(sandboxId)).toBe(false);
   expect(got.map((m) => JSON.parse(m))).toContainEqual({ method: 'Platinum.handoffEnded', params: { id: h.body.handoff.id, status: 'done', note: null } });
   // Revoked by the other process: the catalogue row closes this process's socket on the next poll.
   await pg`INSERT INTO token_revocations (token, reason) VALUES (${`live:${browserId}:${v.body.id}`}, 'test') ON CONFLICT DO NOTHING`;
   await _test.pollOnce();
+  await _test.tidied();
   expect(closed).toEqual([1008, 'live link revoked']);
 });

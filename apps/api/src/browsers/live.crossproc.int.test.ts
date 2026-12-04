@@ -23,7 +23,7 @@ import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from './image';
 import { forwardSandboxProxyMessage } from '../sandboxProxy';
 import { prepareGuestWebSocket } from '../../../edge/src/guestWebSocket';
 import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
-import { DB_TIME, HANDOFF_POLL_MS, handoffKey, insertHandoff, openHandoffInput, type HandoffRecord, type LiveClaims } from './live';
+import { DB_TIME, expireHandoffs, HANDOFF_POLL_MS, handoffKey, insertHandoff, openHandoffInput, pollHandoffs, type HandoffRecord, type LiveClaims } from './live';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -277,26 +277,33 @@ async function personTypes(name: string, env: Record<string, string>, during: Du
   }
 }
 
-test.skipIf(!hasDb)('the ack verdict on real rows: a read that began at or after the write, idle, or no write for STALE_ACK_MS lets input open; anything else holds it', async () => {
+test.skipIf(!hasDb)('the ack verdict on real rows: a read that began at or after the write, idle, or no write for STALE_ACK_MS lets input open, and so does the database\'s clock past input_at; anything else holds it', async () => {
   await db.execute(sql`DELETE FROM region_state WHERE key LIKE ${`${ACK}%`}`);
+  const sbx = newSandbox(), hid = `hnd_XPV${Date.now()}`;
   const [t] = rowsOf(await db.execute(sql`SELECT ${DB_TIME('now()')} AS w, ${DB_TIME("now() - interval '1 microsecond'")} AS before,
-                                                 ${DB_TIME("now() - interval '60 seconds'")} AS old`));
+                                                 ${DB_TIME("now() - interval '60 seconds'")} AS old, ${DB_TIME("now() + interval '1 hour'")} AS later,
+                                                 ${DB_TIME("now() - interval '1 second'")} AS past`));
   const put = (key: string, value: object, agoMs = 0) => db.execute(sql`
     INSERT INTO region_state (key, value, updated_by, updated_at)
     VALUES (${key}, ${JSON.stringify(value)}::jsonb, 'test', now() - ${sql.raw(`interval '${agoMs} milliseconds'`)})
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`);
-  const allow = () => _test.acksAllow(t.w);
+  // The handoff's own row: written at t.w, its input_at an hour away.
+  const handoffRow = (o: { input_at?: string; written_at?: string; status?: string; id?: string } = {}) =>
+    put(handoffKey(sbx), { id: hid, status: 'active', sandbox_id: sbx, written_at: t.w, input_at: t.later, ...o });
+  const allow = async () => (await _test.acksAllow(sbx, hid)).allow;
   try {
+    await handoffRow();
     // This process's own row is not waited for: it knows the handoffs it holds input for.
     await put(_test.ackKey, { read_at: t.old, idle: false });
     expect(await allow()).toBe(true);
+    // The row's own times come back with the verdict.
+    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: true, writtenAt: t.w, inputAt: t.later });
     // Another process whose last read began a microsecond before the write: held; at the write: open.
     await put(`${ACK}xp.a`, { read_at: t.before, idle: false });
     expect(await allow()).toBe(false);
     await put(`${ACK}xp.a`, { read_at: t.w, idle: false });
     expect(await allow()).toBe(true);
     // A row written just now whose read is a minute old (written before a read, after a pause): held.
-    // The read it precedes may still land, unfenced, without the handoff.
     await put(`${ACK}xp.b`, { read_at: t.old, idle: false });
     expect(await allow()).toBe(false);
     // Not written for a second less than STALE_ACK_MS: held; for STALE_ACK_MS: fenced or idle there.
@@ -310,10 +317,87 @@ test.skipIf(!hasDb)('the ack verdict on real rows: a read that began at or after
     // A process's first write, before its first read: held.
     await put(`${ACK}xp.d`, { idle: false });
     expect(await allow()).toBe(false);
+    // The database's clock past input_at: open, whatever the acks say.
+    await handoffRow({ input_at: t.past });
+    expect(await allow()).toBe(true);
+    // A row read before openHandoffInput wrote its times (input_at is the expiry): held.
+    await handoffRow({ written_at: undefined as never, input_at: t.later });
+    await put(`${ACK}xp.d`, { read_at: t.w, idle: false });
+    expect(await allow()).toBe(false);
+    // Another handoff on the row, or this one ended: never.
+    await handoffRow({ input_at: t.past, id: 'hnd_OTHER' });
+    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: false });
+    await handoffRow({ input_at: t.past, status: 'done' });
+    expect(await allow()).toBe(false);
   } finally {
-    await db.execute(sql`DELETE FROM region_state WHERE key LIKE ${`${ACK}%`}`);
+    await db.execute(sql`DELETE FROM region_state WHERE key LIKE ${`${ACK}%`} OR key = ${handoffKey(sbx)}`);
   }
 });
+
+test.skipIf(!hasDb)('a read counts on the database\'s clock: it must begin within ACK_GAP_MS of the ack time it is given; and the answer comes from the primary', async () => {
+  const [t] = rowsOf(await db.execute(sql`SELECT ${DB_TIME(`now() - interval '${_test.ACK_GAP_MS - 600} milliseconds'`)} AS near,
+                                                 ${DB_TIME(`now() - interval '${_test.ACK_GAP_MS + 100} milliseconds'`)} AS far`));
+  const near = await pollHandoffs(db, { after: t.near, gapMs: _test.ACK_GAP_MS });
+  expect(near.counts).toBe(true);
+  expect(near.standby).toBe(false);
+  expect((await pollHandoffs(db, { after: t.far, gapMs: _test.ACK_GAP_MS })).counts).toBe(false);
+  expect((await pollHandoffs(db, { after: null, gapMs: _test.ACK_GAP_MS })).counts).toBe(false);
+});
+
+test.skipIf(!hasDb)('expiry is one statement for any number of handoffs, and ends only the ones past their timeout', async () => {
+  const at = Date.now();
+  const recs = Array.from({ length: 4 }, (_, i) => ({
+    id: `hnd_XPEXP${at}${i}`, browser_id: 'brw_XP', org_id: 'org_xp', sandbox_id: `sbx_01KXPEXP${at}${i}`, status: 'active', block: 'all',
+    instructions: null, link_id: 'lvl_XP', started_at: new Date(at - 120_000).toISOString(), ended_at: null, note: null,
+    expires_at: new Date(i < 3 ? at - 1000 : at + 60_000).toISOString(),
+  })) as HandoffRecord[];
+  const statements: string[] = [];
+  const counted = { execute: (q: any) => { statements.push('x'); return db.execute(q); } };
+  try {
+    for (const r of recs) await db.execute(sql`INSERT INTO region_state (key, value, updated_by) VALUES (${handoffKey(r.sandbox_id)}, ${JSON.stringify(r)}::jsonb, 'test')`);
+    const ended = await expireHandoffs(recs.map((r) => r.sandbox_id), counted);
+    expect(statements.length).toBe(1);
+    expect(ended.map((r) => r.id).sort()).toEqual(recs.slice(0, 3).map((r) => r.id).sort());
+    expect(ended.every((r) => r.status === 'timeout')).toBe(true);
+    const rows = rowsOf(await db.execute(sql`SELECT value->>'status' AS status FROM region_state WHERE key = ${handoffKey(recs[3]!.sandbox_id)}`));
+    expect(rows[0].status).toBe('active');
+  } finally {
+    for (const r of recs) await db.execute(sql`DELETE FROM region_state WHERE key = ${handoffKey(r.sandbox_id)}`);
+  }
+});
+
+test.skipIf(!hasDb)('a request pool full of slow statements and an expired handoff: the poll never waits on either, and this process is never fenced', async () => {
+  const dbc = await import('../db/client');
+  const sid = newSandbox();
+  const past = new Date(Date.now() - 60_000).toISOString();
+  const rec = { id: `hnd_XPPOOL${Date.now()}`, browser_id: 'brw_XP', org_id: 'org_xp', sandbox_id: sid, status: 'active', block: 'all',
+    instructions: null, link_id: 'lvl_XP', started_at: past, expires_at: past, ended_at: null, note: null, input_at: past };
+  await db.execute(sql`INSERT INTO region_state (key, value, updated_by) VALUES (${handoffKey(sid)}, ${JSON.stringify(rec)}::jsonb, 'test')`);
+  // The request pool, full: every connection in a 10 s statement (one round: the pool's size, as
+  // PT_DB_POOL_MAX sets it, 8 by default), so anything on it waits past FENCE_AFTER_MS.
+  const raw = dbc.sql as any;
+  const sleepers = Array.from({ length: Number(process.env.PT_DB_POOL_MAX ?? 8) }, () => raw`select pg_sleep(10)`.catch(() => null));
+  try {
+    await Bun.sleep(300);
+    const t0 = Date.now();
+    const slowest: number[] = [];
+    // A poll a second, as the timer runs them, past FENCE_AFTER_MS.
+    while (Date.now() - t0 < _test.FENCE_AFTER_MS + 1000) {
+      const before = _test.lastReadAt(), p0 = Date.now();
+      await Promise.race([_test.pollOnce(), Bun.sleep(1500)]);
+      slowest.push(Date.now() - p0);
+      expect(_test.lastReadAt()).toBeGreaterThan(before);
+      expect(_test.fenced()).toBe(false);
+      await Bun.sleep(1000 - (Date.now() - p0) % 1000);
+    }
+    console.log(`[live xp] request pool full for ${Date.now() - t0} ms with an expired handoff: ${slowest.length} polls, the slowest ${Math.max(...slowest)} ms; never fenced`);
+    expect(Math.max(...slowest)).toBeLessThan(1000);
+  } finally {
+    await Promise.all(sleepers);
+    await Promise.race([_test.tidied(), Bun.sleep(5000)]);
+    await db.execute(sql`DELETE FROM region_state WHERE key = ${handoffKey(sid)}`);
+  }
+}, 45_000);
 
 test.skipIf(!run)('a healthy database: the other process reads and acks the handoff before the person\'s input goes through, about a second after the write', async () => {
   for (let i = 0; i < RUNS; i++) {

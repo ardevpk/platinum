@@ -201,29 +201,39 @@ export function onHandoffChange(h: { started: typeof onStarted; ended: typeof on
   onStarted = h.started; onEnded = h.ended; onRevoked = h.revoked;
 }
 
-const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
-const asRecord = (v: unknown): HandoffRecord | null => {
+export const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
+export const asRecord = (v: unknown): HandoffRecord | null => {
   const o = typeof v === 'string' ? JSON.parse(v) : v;
   return o && typeof o === 'object' && typeof (o as HandoffRecord).id === 'string' ? (o as HandoffRecord) : null;
 };
 
-/** An active handoff past its timeout ends as `timeout`; one process wins the update and records it. */
-export async function expireHandoff(sandboxId: string): Promise<HandoffRecord | null> {
+/** Keys as one parameter (a JSON array), however many: one statement for any number of handoffs. */
+export const keysIn = (keys: string[]) => sql`(SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb))`;
+
+/** Active handoffs past their timeout end as `timeout`, in one statement; one process wins each
+ *  update and records it. The ones this call ended. */
+export async function expireHandoffs(sandboxIds: string[], client: { execute(q: SQL): Promise<unknown> } = db): Promise<HandoffRecord[]> {
+  if (!sandboxIds.length) return [];
   const now = new Date().toISOString();
-  const r = rowsOf(await db.execute(sql`
+  const r = rowsOf(await client.execute(sql`/* live.expire */
     UPDATE region_state SET value = value || jsonb_build_object('status', 'timeout', 'ended_at', value->>'expires_at'),
                             updated_at = now(), updated_by = 'browsers'
-    WHERE key = ${handoffKey(sandboxId)} AND value->>'status' = 'active' AND (value->>'expires_at') < ${now}
+    WHERE key IN ${keysIn(sandboxIds.map(handoffKey))} AND value->>'status' = 'active' AND (value->>'expires_at') < ${now}
     RETURNING value`));
-  const ended = r[0] ? asRecord(r[0].value) : null;
-  if (ended) {
+  const ended = r.map((x) => asRecord(x.value)).filter((x): x is HandoffRecord => !!x);
+  for (const e of ended) {
     await auditRaw({
-      orgId: ended.org_id, action: 'browser.handoff_complete', resourceType: 'browser', resourceId: ended.browser_id,
-      actorType: 'system', status: 'ok', metadata: { handoff_id: ended.id, status: 'timeout' },
+      orgId: e.org_id, action: 'browser.handoff_complete', resourceType: 'browser', resourceId: e.browser_id,
+      actorType: 'system', status: 'ok', metadata: { handoff_id: e.id, status: 'timeout' },
     });
-    onEnded?.(ended);
+    onEnded?.(e);
   }
   return ended;
+}
+
+/** An active handoff past its timeout ends as `timeout`; one process wins the update and records it. */
+export async function expireHandoff(sandboxId: string): Promise<HandoffRecord | null> {
+  return (await expireHandoffs([sandboxId]))[0] ?? null;
 }
 
 /** The browser's handoff as it stands: the active one, or the last one to end. Null when none. */
@@ -237,17 +247,28 @@ export async function readHandoff(sandboxId: string, browserId: string): Promise
 /** The database's clock as text, to the microsecond (a JS Date keeps milliseconds). */
 export const DB_TIME = (expr: string) => sql.raw(`to_char((${expr}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`);
 
-/** What one poll reads (liveRelay.ts): every active handoff of this region, and the start of the
- *  reading transaction on the database's clock (now(), taken before the statement's snapshot), on
- *  the primary. Few rows: one per browser at most. */
-export async function pollHandoffs(client: { execute(q: SQL): Promise<unknown> } = db): Promise<{ readAt: string; standby: boolean; records: HandoffRecord[] }> {
+/**
+ * What one poll reads (liveRelay.ts): every active handoff of this region; read_at, the start of the
+ * reading transaction on the database's clock (now(), taken before the statement's snapshot); and
+ * whether it began within `gapMs` of `after` (the poll's last ack write, the same clock), which is
+ * when the read counts. `standby` is true unless the database says, strictly, that it is the
+ * primary. Few rows: one per browser at most.
+ */
+export async function pollHandoffs(client: { execute(q: SQL): Promise<unknown> } = db, opts: { after?: string | null; gapMs?: number } = {}): Promise<{
+  readAt: string; standby: boolean; counts: boolean; records: HandoffRecord[];
+}> {
+  const gap = Math.max(0, Math.floor(opts.gapMs ?? 0));
   const [r] = rowsOf(await client.execute(sql`/* live.poll */
-    SELECT ${DB_TIME('now()')} AS read_at, pg_is_in_recovery() AS standby,
+    SELECT COALESCE(now() - ${opts.after ?? null}::timestamptz < ${sql.raw(`interval '${gap} milliseconds'`)}, false) AS counts,
+           ${DB_TIME('now()')} AS read_at, pg_is_in_recovery() AS standby,
            COALESCE((SELECT jsonb_agg(value) FROM region_state
                       WHERE key LIKE ${`${HANDOFF_KEY_PREFIX}%`} AND value->>'status' = 'active'), '[]'::jsonb) AS active`));
   const active = typeof r?.active === 'string' ? JSON.parse(r.active) : r?.active;
   if (typeof r?.read_at !== 'string' || !Array.isArray(active)) throw new Error('the handoff poll returned no read time');
-  return { readAt: r.read_at, standby: r.standby === true, records: active.map(asRecord).filter((x): x is HandoffRecord => !!x) };
+  return {
+    readAt: r.read_at, standby: r.standby !== false, counts: r.counts === true,
+    records: active.map(asRecord).filter((x): x is HandoffRecord => !!x),
+  };
 }
 
 /** A new handoff's row, its input held for the whole handoff (input_at = its expiry) until
