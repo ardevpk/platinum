@@ -57,6 +57,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
+import { expiresAtJson, setExpiry, ttlRefusal, ttlSecondsSchema, withTtlCreate } from '../sandboxTtl';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -485,9 +486,11 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
   // the caller loaded it; LIST never does, so it reports [] there exactly as before.
-  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, ...s } = row as T & {
-    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null;
+  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, ...s } = row as T & {
+    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null; expiresAt?: Date | string | null;
   };
+  // The hard lifetime (ttl_seconds), when the row was read with it.
+  const lifetime = Object.hasOwn(row as object, 'expiresAt') ? { expires_at: expiresAtJson(expiresAt) } : {};
   // The spend cap in the dollars it was set in (max_cost_usd); null = none.
   const max_cost_usd = maxCostMicros == null ? null : microsToUsd(Number(maxCostMicros));
   const env_var_keys = envVarKeys ? [...envVarKeys].sort() : Object.keys(envVars ?? {}).sort();
@@ -502,7 +505,7 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // means the next start cold-boots the disk: every process is gone.
   // restart / agent_unready_since / heal_after_s: a guest that stopped
   // answering, and what is being done about it (boxRestart.ts).
-  return { ...s, env_var_keys, max_cost_usd, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
+  return { ...s, env_var_keys, max_cost_usd, ...lifetime, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
 };
 
 /**
@@ -848,6 +851,9 @@ const CreateBody = z.object({
   // Disposable CI jobs do not need periodic recovery snapshots. Opt-in field:
   // omission preserves the existing 60-minute policy for every other caller.
   backup_interval_min: z.number().int().min(0).max(43200).optional(),
+  // Hard lifetime: past it the sandbox is deleted (sandboxTtl.ts). Stamped by
+  // the create's wrapper (sandboxTtl.ts withTtlCreate).
+  ttl_seconds:        ttlSecondsSchema.optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
   // Public region (e.g. 'eu-west' — see GET /v1/regions). Optional: absent →
   // inherit the template's region, else anywhere. Validated against the region
@@ -4208,7 +4214,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return next();
   })
 
-  .post('/', async (c) => {
+  // `ttl_seconds` is the wrapper's (sandboxTtl.ts withTtlCreate): the create below is unchanged.
+  .post('/', (c) => withTtlCreate(c, async () => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // One [create-timing] line per cold create; see createPhaseClock.ts.
@@ -7087,7 +7094,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // without letting an unused read's failure replace the original answer.
       await Promise.allSettled([createOpening?.drainSecrets?.(), tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
-  })
+  }))
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
   //
@@ -7634,6 +7641,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       maxCostMicros = v === null ? null : usdToMicros(v);
     }
+    // ttl_seconds: a new hard lifetime counted from now (sandboxTtl.ts setExpiry), 60..86400.
+    let ttlSeconds: number | undefined;
+    if ('ttl_seconds' in body) {
+      const refused = body.ttl_seconds === undefined ? 'ttl_seconds must be an integer' : ttlRefusal(body.ttl_seconds);
+      if (refused) return c.json({ error: 'invalid body', code: 'invalid_ttl', detail: refused }, 400);
+      ttlSeconds = body.ttl_seconds as number;
+    }
     const renames = 'name' in body;
     let newName: string | null = sbx.name ?? null;
     if (renames) {
@@ -7646,8 +7660,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
     const maxCostChanges = maxCostMicros !== undefined && maxCostMicros !== (sbx.maxCostMicros ?? null);
+    // A lifetime is its own statement, before the others (it never collides with a name).
+    let lifetime: { expiresAt: Date } | Record<string, never> = {};
+    if (ttlSeconds !== undefined) {
+      const at = await setExpiry(sbx.orgId, id, ttlSeconds);
+      if (!at) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      lifetime = { expiresAt: at };
+      invalidateSbx(id);
+      fireForget('audit', audit(auth, 'sandbox.ttl.update', id, c, { ttl_seconds: ttlSeconds, expires_at: at.toISOString() }));
+    }
     // Nothing to change — return the current row unchanged (idempotent PATCH).
-    if (!nameChanges && !autoResumeChanges && !maxCostChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
+    if (!nameChanges && !autoResumeChanges && !maxCostChanges) return c.json({ ...withPublicRegion({ ...sbx, ...lifetime } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
     if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
@@ -7677,7 +7700,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
     if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
     if (maxCostChanges) fireForget('audit', audit(auth, 'sandbox.max_cost.update', id, c, { max_cost_usd: maxCostMicros == null ? null : microsToUsd(maxCostMicros) }));
-    return c.json({ ...withPublicRegion({ ...sbx, ...patch } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
+    return c.json({ ...withPublicRegion({ ...sbx, ...patch, ...lifetime } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
   })
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
