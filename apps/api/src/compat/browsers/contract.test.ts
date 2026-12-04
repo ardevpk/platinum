@@ -24,6 +24,7 @@ import { browserbaseRoutes } from './browserbase/router';
 import { steelRoutes } from './steel/router';
 
 const KEY = 'pt_live_contract_key';
+const OPERATOR = 'operator-token-contract';
 const ORG = 'org_contract';
 
 function findChrome(): string | null {
@@ -82,7 +83,8 @@ beforeAll(async () => {
   });
   fake = new FakeBackend({ orgId: ORG, cdp: cdp || undefined, chromium: !!cdp, serves: ['viewport'] });
   const deps: VendorDeps = {
-    authenticate: async (_req, token) => (token === KEY ? { orgId: ORG, apiKeyId: 'key_contract', role: 'org', orgRole: 'owner' } : null),
+    authenticate: async (_req, token) => (token === KEY ? { orgId: ORG, apiKeyId: 'key_contract', role: 'org', orgRole: 'owner' }
+      : token === OPERATOR ? { orgId: 'org_operator', apiKeyId: null, role: 'admin' } : null),
     backend: () => fake,
   };
   const app = new Hono();
@@ -370,3 +372,41 @@ test('Chromium for the Playwright steps', () => {
   console.log(chrome ? `contract: Playwright steps ran against ${chrome}` : 'contract: no Chromium found, Playwright steps skipped');
   expect(true).toBe(true);
 });
+
+describe('review fixes, through the real SDKs', () => {
+  test('M1: an operator credential is refused, typed as the SDK types a 403', async () => {
+    const opBB = await new Browserbase({ apiKey: OPERATOR, baseURL: bb.baseURL, maxRetries: 0 }).sessions.list().catch((e) => e);
+    expect(opBB).toBeInstanceOf(Browserbase.PermissionDeniedError);
+    const opSteel = await new Steel({ steelAPIKey: OPERATOR, baseURL: steel.baseURL, maxRetries: 0 }).sessions.releaseAll().catch((e) => e);
+    expect([opSteel.status, opSteel.error?.code]).toEqual([403, 'operator_credential_refused']);
+  });
+
+  test('L2: a release whose save failed stays failed through the SDKs\' own retries', async () => {
+    // Default retries (2): without x-should-retry: false the retry finds the browser gone and succeeds.
+    const bbRetry = new Browserbase({ apiKey: KEY, baseURL: bb.baseURL });
+    const ctx = await bb.contexts.create({ name: 'retry-save' });
+    const s = await bb.sessions.create({ keepAlive: true, browserSettings: { context: { id: ctx.id, persist: true } } });
+    fake.opts.failSave = new BrowserCompatError(502, 'guest timeout', { code: 'browser_profile_save_failed' });
+    const before = fake.ops().filter((o) => o === 'delete').length;
+    const err = await bbRetry.sessions.update(s.id, { status: 'REQUEST_RELEASE' }).catch((e) => e);
+    expect([err.status, err.error?.code]).toEqual([502, 'profile_save_failed']);
+    expect(fake.ops().filter((o) => o === 'delete').length - before).toBe(1);
+
+    const steelRetry = new Steel({ steelAPIKey: KEY, baseURL: steel.baseURL });
+    const p = await steel.sessions.create({ persistProfile: true });
+    fake.opts.failSave = new BrowserCompatError(502, 'guest timeout', { code: 'browser_profile_save_failed' });
+    const sErr = await steelRetry.sessions.release(p.id).catch((e) => e);
+    expect([sErr.status, sErr.error?.code]).toEqual([502, 'profile_save_failed']);
+  }, 30_000);
+
+  test('L8: a persistProfile create retried with its Idempotency-Key makes one profile and one session', async () => {
+    const profilesBefore = fake.profiles.size;
+    const opts = { idempotencyKey: `steel-retry-${Date.now()}` };
+    const a = await steel.sessions.create({ persistProfile: true }, opts);
+    const b = await steel.sessions.create({ persistProfile: true }, opts);
+    expect([b.id, b.profileId]).toEqual([a.id, a.profileId]);
+    expect(fake.profiles.size - profilesBefore).toBe(1);
+    await steel.sessions.release(a.id);
+  });
+});
+

@@ -2,7 +2,7 @@
 // browser's metadata, caller metadata rules, durations, regions, proxies, live-link lifetimes and
 // the field-by-field refusal of what Platinum does not serve. No I/O here.
 
-import { badRequest, unsupported } from './errors';
+import { BrowserCompatError, badRequest, unsupported } from './errors';
 import type { NativeBrowser, NativeProxyRequest } from './types';
 
 // ── bookkeeping in the browser's metadata ───────────────────────────────────
@@ -32,6 +32,9 @@ export const BOOK = {
   interactive: 'pt.compat.interactive',
   /** "off": the browser runs without its fingerprint (Steel skipFingerprintInjection). */
   fingerprint: 'pt.compat.fingerprint',
+  /** On a profile this layer made for a session (Steel persistProfile without profileId): a hash
+   *  of the caller and the create's Idempotency-Key, so a retried create finds the same profile. */
+  idempotency: 'pt.compat.idempotency',
   /** The viewport the vendor asked for (WxH), echoed when the native read has none. */
   viewport: 'pt.compat.viewport',
 } as const;
@@ -180,6 +183,22 @@ export function linkTtlSeconds(b: Pick<NativeBrowser, 'expires_at'>, askedS?: nu
 
 /** A status a live link or CDP URL can be minted for (browsers/service.ts cdpUrl). */
 export const LINKABLE = new Set(['running', 'paused', 'pausing', 'resuming']);
+
+// ── ids ─────────────────────────────────────────────────────────────────────
+
+/** Platinum's own ids: a prefix and a ULID. A path id that is not one is a 404 here, never
+ *  forwarded to the native API. */
+const ID_RE = { brw: /^brw_[0-9A-Za-z]{26}$/, bpf: /^bpf_[0-9A-Za-z]{26}$/ } as const;
+
+export function sessionId(id: string): string {
+  if (!ID_RE.brw.test(id)) throw new BrowserCompatError(404, 'browser not found', { code: 'not_found' });
+  return id;
+}
+
+export function profileId(id: string): string {
+  if (!ID_RE.bpf.test(id)) throw new BrowserCompatError(404, 'browser profile not found', { code: 'not_found' });
+  return id;
+}
 
 // ── what a vendor may send ──────────────────────────────────────────────────
 

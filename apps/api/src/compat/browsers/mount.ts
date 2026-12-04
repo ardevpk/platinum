@@ -12,6 +12,9 @@ import { authenticateCompatToken } from '../core/auth';
 import { cfgBool, K } from '../../config';
 import { suspendServerIdleTimeout } from '../../responseStream';
 import { orgWriteDecision } from '../../writeLimit';
+import { servedHere } from '../../crossRegionProxy';
+import { apiOriginForRegion, normalizeToPublicRegion } from '../../regions';
+import { forwardVendorCreate } from './core/regionForward';
 import { nativeBackend, type Dispatch } from './core/native';
 import type { VendorApp, VendorDeps } from './core/vendorApp';
 import { browserbaseRoutes } from './browserbase/router';
@@ -26,13 +29,18 @@ export function productionDeps(dispatch: Dispatch): VendorDeps {
   return {
     authenticate: authenticateCompatToken,
     backend: (auth, token, req) => nativeBackend({ auth, token, dispatch, from: req }),
-    // The /v1 limiter's rule (server.ts), charged once per vendor call: admins are not limited.
+    // The /v1 limiter's rule (server.ts), charged once per vendor call (vendorApp admits only
+    // organization credentials, so every caller is limited).
     chargeWrite: (auth, method) => {
-      if (auth.role === 'admin') return null;
       const d = orgWriteDecision(auth.orgId, method, '/v1/browsers');
       return d.ok ? null : d.retryAfterS ?? 1;
     },
     hold: (c) => suspendServerIdleTimeout(c.env, c.req.raw),
+    regionForward: (req, region, body) => forwardVendorCreate(req, region, body, {
+      served: servedHere,
+      origin: (r) => { const pub = normalizeToPublicRegion(r); return pub ? apiOriginForRegion(pub) : null; },
+      fetch: (url, init) => fetch(url, init),
+    }),
   };
 }
 

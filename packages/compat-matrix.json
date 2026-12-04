@@ -165,7 +165,7 @@
         },
         {
           "operation": "sessions.list",
-          "reason": "ended sessions are not listed (status COMPLETED/TIMED_OUT answers 400); q takes only user_metadata['a']['b']:'value'; newest 1000"
+          "reason": "ended sessions are not listed (status COMPLETED/TIMED_OUT answers 400); q takes only user_metadata['a']['b']:'value'; newest 1000 (400 for a multi-region organization); each native page past the first is charged as a write"
         },
         {
           "operation": "sessions.debug",
@@ -217,11 +217,11 @@
         },
         {
           "operation": "sessions.list",
-          "reason": "released sessions are not listed (status=released answers 400); rows carry no URLs; releaseReason/signal/createdAfter/createdBefore filters answer 400"
+          "reason": "released sessions are not listed (status=released answers 400); rows carry no URLs; releaseReason/signal/createdAfter/createdBefore filters answer 400; pages through the newest 2000 (400 for a multi-region organization), each native page past the first charged as a write"
         },
         {
           "operation": "sessions.releaseAll",
-          "reason": "releases only sessions made through the Steel layer"
+          "reason": "releases only sessions made through the Steel layer; each session past the first is charged as a write, and a 429 says how many were released when the budget runs out"
         }
       ],
       "unsupported": [

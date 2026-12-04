@@ -27,6 +27,8 @@ export type FakeOptions = {
   regions?: string[];
   /** Make the next saveProfile fail with this error. */
   failSave?: BrowserCompatError | null;
+  /** List pages say they merged other regions (a multi-region organization). */
+  fanout?: boolean;
 };
 
 export type Call = { op: string; args: unknown[] };
@@ -76,8 +78,14 @@ export class FakeBackend implements BrowserBackend {
     return structuredClone(v);
   }
 
+  /** Idempotency-Key → the browser its first create made: a repeat answers that browser, as the
+   *  native create replays (browsers/service.ts replay). */
+  readonly idempotent = new Map<string, string>();
+
   async create(body: NativeCreate, o?: { idempotencyKey?: string }) {
     this.log('create', body, o);
+    const replayed = o?.idempotencyKey ? this.idempotent.get(o.idempotencyKey) : undefined;
+    if (replayed) return { ...this.view(this.browser(replayed)), cdp_url: this.cdp() };
     const serves = new Set(this.opts.serves ?? []);
     const unknown = (Object.keys(body) as string[]).filter((k) => (OPTIONAL_NATIVE_FIELDS as readonly string[]).includes(k) && !serves.has(k as OptionalNativeField));
     if (unknown.length) throw new NativeFieldUnsupported(unknown as OptionalNativeField[], `body: Unrecognized key: "${unknown[0]}"`);
@@ -104,6 +112,7 @@ export class FakeBackend implements BrowserBackend {
     };
     if (body.persist && serves.has('persist')) b.persistInto = body.profile_id;
     this.browsers.set(id, b);
+    if (o?.idempotencyKey) this.idempotent.set(o.idempotencyKey, id);
     if (this.opts.chromium) {
       await cdpCall(this.cdp(), 'Storage.clearCookies');
       const p = body.profile_id ? this.profiles.get(body.profile_id) : undefined;
@@ -121,7 +130,7 @@ export class FakeBackend implements BrowserBackend {
       .filter((b) => Object.entries(q.metadata ?? {}).every(([k, v]) => b.metadata[k] === v))
       .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : a.id < b.id ? 1 : -1));
     const rows = all.slice(q.offset, q.offset + q.limit).map((b) => this.view(b));
-    return { rows, total: all.length, has_more: q.offset + rows.length < all.length };
+    return { rows, total: all.length, has_more: q.offset + rows.length < all.length, ...(this.opts.fanout ? { fanout: true } : {}) };
   }
 
   async delete(id: string) {
@@ -180,6 +189,14 @@ export class FakeBackend implements BrowserBackend {
     this.profiles.set(p.id, p);
     const { cookies: _c, ...v } = p;
     return v;
+  }
+
+  async listProfiles(q: { limit: number; metadata?: Record<string, string> }) {
+    this.log('listProfiles', q);
+    return [...this.profiles.values()]
+      .filter((p) => Object.entries(q.metadata ?? {}).every(([k, v]) => p.metadata[k] === v))
+      .slice(0, q.limit)
+      .map(({ cookies: _c, ...v }) => v);
   }
 
   async getProfile(id: string) {

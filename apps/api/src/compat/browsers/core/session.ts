@@ -4,7 +4,9 @@
 
 import { BrowserCompatError, NativeFieldUnsupported, unsupported } from './errors';
 import { BOOK, book } from './mapping';
-import type { BrowserBackend, ListPage, NativeBrowser, NativeCreate, OptionalNativeField } from './types';
+import { createHash } from 'node:crypto';
+import { ulid } from 'ulid';
+import type { AuthCtx, BrowserBackend, ListPage, NativeBrowser, NativeCreate, OptionalNativeField } from './types';
 
 /** The vendor's name for each optional native field it can send, for the refusal's message. */
 export type FieldNames = Partial<Record<OptionalNativeField, string>>;
@@ -97,32 +99,74 @@ export async function releaseSession(backend: BrowserBackend, id: string): Promi
   await backend.delete(id);
   if (saveError) {
     throw new BrowserCompatError(502, `the session was released, but its profile ${p!.profileId} was not saved: ${saveError.message}`,
-      { code: 'profile_save_failed' });
+      { code: 'profile_save_failed', final: true });
   }
   return backend.get(id);
 }
 
-/** Walks the native list (newest first) page by page, `keep`ing rows, until `want` are kept or
- *  `scanMax` rows were read. `after`: start after the row with this id (a cursor). */
+/** Rows a list walk reads at most: BROWSER_SCAN_MAX, or FANOUT_SCAN_MAX for an organization in
+ *  several regions, where every native page re-reads offset+limit rows from each peer. */
+export const SCAN_MAX = 2000;
+export const FANOUT_SCAN_MAX = 400;
+export const LIST_PAGE = 200;
+
+/**
+ * Walks the native list (newest first) page by page, `keep`ing rows, until `want` are kept or the
+ * scan cap is read. `after`: start after the row with this id (a cursor). `chargePage` runs before
+ * every native page after the first and throws to stop the walk (the org's write budget): one
+ * vendor read may cost up to SCAN_MAX / LIST_PAGE native lists, more than one native read.
+ */
 export async function walkList(
   backend: BrowserBackend,
-  opts: { metadata?: Record<string, string>; keep?: (b: NativeBrowser) => boolean; want: number; after?: string; scanMax?: number },
-): Promise<{ rows: NativeBrowser[]; more: boolean; cursorFound: boolean }> {
-  const PAGE = 200;
-  const scanMax = opts.scanMax ?? 10_000;
+  opts: {
+    metadata?: Record<string, string>; keep?: (b: NativeBrowser) => boolean; want: number; after?: string;
+    scanMax?: number; chargePage?: () => void;
+  },
+): Promise<{ rows: NativeBrowser[]; more: boolean; cursorFound: boolean; capped: boolean }> {
+  let scanMax = Math.min(opts.scanMax ?? SCAN_MAX, SCAN_MAX);
   const rows: NativeBrowser[] = [];
   let seenCursor = !opts.after;
   let offset = 0;
   for (;;) {
-    const page: ListPage<NativeBrowser> = await backend.list({ limit: PAGE, offset, metadata: opts.metadata });
+    if (offset > 0) opts.chargePage?.();
+    const page: ListPage<NativeBrowser> = await backend.list({ limit: LIST_PAGE, offset, metadata: opts.metadata });
+    if (page.fanout) scanMax = Math.min(scanMax, FANOUT_SCAN_MAX);
     for (const r of page.rows) {
       if (!seenCursor) { if (r.id === opts.after) seenCursor = true; continue; }
       if (opts.keep && !opts.keep(r)) continue;
-      if (rows.length === opts.want) return { rows, more: true, cursorFound: true };
+      if (rows.length === opts.want) return { rows, more: true, cursorFound: true, capped: false };
       rows.push(r);
     }
     offset += page.rows.length;
-    if (!page.has_more || !page.rows.length || offset >= scanMax) return { rows, more: false, cursorFound: seenCursor };
+    if (!page.has_more || !page.rows.length) return { rows, more: false, cursorFound: seenCursor, capped: false };
+    if (offset >= scanMax) return { rows, more: true, cursorFound: seenCursor, capped: true };
+  }
+}
+
+/**
+ * The profile a session saves into when the vendor asked for one to be made (Steel persistProfile
+ * without profileId). With an Idempotency-Key it is found again by a retry of the same create
+ * (BOOK.idempotency: a hash of the caller and the key), so a retried create makes no second,
+ * empty profile; the name derives from the same hash, so two racing retries make one. `made`:
+ * this call made it (and deletes it if the create then fails).
+ */
+export async function sessionProfile(
+  backend: BrowserBackend, auth: AuthCtx, idempotencyKey: string | undefined,
+): Promise<{ id: string; made: boolean }> {
+  if (!idempotencyKey) {
+    return { id: (await backend.createProfile({ name: `steel-profile-${ulid().toLowerCase()}` })).id, made: true };
+  }
+  const tag = createHash('sha256').update(`${auth.apiKeyId ?? auth.userId ?? 'org'}\n${idempotencyKey}`).digest('hex').slice(0, 32);
+  const find = async () => (await backend.listProfiles({ limit: 1, metadata: { [BOOK.idempotency]: tag } }))[0];
+  const found = await find();
+  if (found) return { id: found.id, made: false };
+  try {
+    return { id: (await backend.createProfile({ name: `steel-profile-${tag}`, metadata: { [BOOK.idempotency]: tag } })).id, made: true };
+  } catch (e) {
+    if (!(e instanceof BrowserCompatError) || e.code !== 'name_taken') throw e;
+    const raced = await find();
+    if (!raced) throw e;
+    return { id: raced.id, made: false };
   }
 }
 
