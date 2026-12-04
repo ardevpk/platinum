@@ -851,3 +851,35 @@ test.skipIf(!chrome)('a tab flipping between a page a drive link shows and a loo
   // After the flipping stops on the shown page, it is shown again (the hold ends).
   expect(w.stills.filter((c) => c === '#00aa00').length).toBeGreaterThan(0);
 }, 30_000);
+
+test.skipIf(!chrome)('the review\'s id reuse: a still and another command under one id show no still of the DevTools JSON a page redirects to', async () => {
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  const t = (await drv.call('Target.createTarget', { url: 'about:blank' })).result.targetId as string;
+  const s = await attach(drv, t);
+  await drv.call('Page.startScreencast', { format: 'jpeg', quality: 30, maxWidth: 320, maxHeight: 200 }, s);
+  const agent = await cdp('agent');
+  const { result: { sessionId: a } } = await agent.call('Target.attachToTarget', { targetId: t, flatten: true });
+  await agent.call('Page.navigate', { url: `http://${R_HOST}:${site.port}/toDevtools?port=${chromiumPort}` }, a);
+  const clip = { x: 5, y: 5, width: 1, height: 1, scale: 1 };
+  let id = 700_000;
+  const end = Date.now() + 2500;
+  while (Date.now() < end) {
+    const n = ++id;
+    void drv.raw(JSON.stringify({ id: n, method: 'Page.captureScreenshot', params: { format: 'png', clip }, sessionId: s }), n);
+    void drv.raw(JSON.stringify({ id: n, method: 'Browser.getVersion', params: {} }), n);
+    void drv.raw(JSON.stringify({ id: n, method: 'Page.getLayoutMetrics', params: {}, sessionId: s }), n);
+    await Bun.sleep(25);
+    for (const e of drv.events.splice(0)) if (e.method === 'Page.screencastFrame' && e.sessionId === s) void drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s);
+  }
+  await Bun.sleep(300);
+  const answers = drv.received.map((x) => JSON.parse(x)).filter((m) => m.id > 700_000);
+  const colours = answers.filter((m) => typeof m.result?.data === 'string').map((m) => pixelOf(m.result.data));
+  const reuseRefused = answers.filter((m) => /still waiting for its answer/.test(m.error?.message ?? '')).length;
+  const json = colours.filter((c) => c === '#ffffff').length;
+  console.log(`[live e2e] drive, id reuse during a redirect to the DevTools JSON: ${colours.length} stills shown (${json} of the JSON), ${reuseRefused} reused ids refused`);
+  expect(colours.filter((c) => c === '#00aa00').length).toBeGreaterThan(0);
+  expect(json).toBe(0);
+  await agent.call('Target.closeTarget', { targetId: t });
+  agent.close(); drv.close();
+}, 30_000);

@@ -535,3 +535,52 @@ test('after a tab was on a hidden page, its frames and stills stay held for hold
   expect(shown).toEqual(['A0', 'A1']);
   expect(stills).toEqual(['refused', 'refused', 'refused', 'refused']);
 });
+
+test('reusing a still\'s id cannot carry a hidden page\'s picture past the check', async () => {
+  _test.setHoldMs(0);
+  const port = (await import('./liveScope')).filter.DEVTOOLS_PORT;
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_reuse' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  // The review's attack: a still as id 9, then another command under id 9.
+  cdpMessage(ws, msg({ id: 9, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 9, method: 'Browser.getVersion', params: {} }));                    // browser level: another key, goes on
+  cdpMessage(ws, msg({ id: 9, method: 'Page.getLayoutMetrics', params: {}, sessionId: 'S' }));  // same session and id: refused while pending
+  expect(s.toGuest.map((m) => [JSON.parse(m).id, JSON.parse(m).method])).toEqual([[9, 'Page.captureScreenshot'], [9, 'Browser.getVersion']]);
+  // getVersion's answer comes first and must not clear the still; the tab moves; the still's answer comes.
+  client.send(msg({ id: 9, result: { product: 'Chrome/155' } }));
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: `http://127.0.0.1:${port}/json/version` } } }));
+  client.send(msg({ id: 9, sessionId: 'S', result: { data: 'DEVTOOLS-JSON' } }));
+  // Any answer that carries picture data is judged by where its tab is, recorded or not.
+  client.send(msg({ id: 4242, sessionId: 'S', result: { data: 'UNASKED' } }));
+  const answers = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id);
+  expect(answers.map((a) => [a.id, a.result?.data ?? a.result?.product ?? a.error?.message])).toEqual([
+    [9, 'id 9 is still waiting for its answer on this session; use another'],
+    [9, 'Chrome/155'],
+    [9, 'the tab is on a page this live link does not show'],
+    [4242, 'the tab is on a page this live link does not show'],
+  ]);
+  // Once answered, the id is free again: the next command under it is judged as any other (here, refused
+  // because the tab is on the DevTools page, not because of its id).
+  cdpMessage(ws, msg({ id: 9, method: 'Page.getLayoutMetrics', params: {}, sessionId: 'S' }));
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('which is not a web page');
+});
+
+test('back from a hidden page, a tab\'s stills wait for its first shown frame after the hold', async () => {
+  _test.setHoldMs(30);
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_wait' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  const at = (url: string) => client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url } } }));
+  let id = 300;
+  const still = () => { const i = ++id; cdpMessage(ws, msg({ id: i, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' })); client.send(msg({ id: i, sessionId: 'S', result: { data: `still${i}` } })); };
+  at('http://127.0.0.1:3000/'); at('https://a.example/');
+  await Bun.sleep(50);
+  still();                                                   // the hold is over, but no shown frame yet
+  client.send(msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'A', sessionId: 1, metadata: {} } }));
+  still();                                                   // after the first shown frame
+  const stills = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id > 300).map((m) => m.result?.data ?? 'refused');
+  expect(stills).toEqual(['refused', 'still302']);
+});
