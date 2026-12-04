@@ -1,0 +1,64 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sched-burst-spread",
+ "pr": 4073,
+ "commit": "c641b1f97c4aa26c4482b810c9523caad970eade",
+ "claim": "A burst of creates placed before any of its commands commit spreads 3/3/3 over three hosts, where the lottery put 19 of 20 on one Dev host.",
+ "metrics": [
+  {
+   "name": "creates on the busiest host of a 20-create burst on Dev (3 hosts)",
+   "unit": "creates",
+   "before": 19,
+   "n_before": 20,
+   "where": "dev",
+   "source": "scratch rawtti.mjs CONC=20 against stateful template bench-node22-warm on api-dev, 2026-12-04 22:20Z and twice at 22:27Z: host 867WRJ 19, 3RB8DD 1, PCEX 0 each time"
+  },
+  {
+   "name": "most placements on one host of 9 reservations with nothing committed, prod-shaped 3-host fleet",
+   "unit": "placements",
+   "after": 3,
+   "n_after": 9,
+   "where": "local",
+   "source": "bun test src/scheduler.inflight.int.test.ts -t UNCOMMITTED against a migrated Postgres 18 (bun run db:migrate + migrations/*.sql): 3/3/3; with notePendingSpawn removed the split is not 3/3/3 in 5 of 5 runs"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/scheduler.inflight.int.test.ts (THE UNCOMMITTED BURST; notes lapse)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(local migrated Postgres 18) bun test src/scheduler.inflight.int.test.ts: 10 pass; every scheduler*.test.ts file alone: 155 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the notePendingSpawn line removed: (fail) THE UNCOMMITTED BURST, Expected [3, 3, 3], 5 of 5 runs"
+  },
+  {
+   "id": "verify/giga/checks_placement_burst.py::placement.burst_spreads_over_hosts",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (load lane)",
+   "result": "not-run",
+   "fails_without_change": true,
+   "without_change": "the Dev burst above put 19 of 20 on one of 3 hosts, past the check's bound of twice the even share"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c641b1f97c4aa26c4482b810c9523caad970eade",
+   "result": "pass",
+   "detail": "scheduler*.test.ts 155 pass file by file against local Postgres 18; tsc --noEmit -p apps/api clean",
+   "source": "the commands in tests[], on the PTXP box (bun 1.3.14)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head"
+  }
+ ],
+ "rollback": "Revert this PR. The note lives only in the control plane's memory: no schema, flag or stored state.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4073",
+  "apps/api/src/scheduler.ts",
+  "verify/giga/checks_placement_burst.py"
+ ]
+}
