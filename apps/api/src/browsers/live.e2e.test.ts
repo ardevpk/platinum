@@ -67,7 +67,11 @@ const CODE = `<title>code</title><input id=pw autofocus><script>onload=()=>pw.fo
   + `pw.oninput=()=>{if(pw.value.length>=6){history.pushState(null,'','?code='+pw.value);document.title='code '+pw.value}}</script>`;
 /** A form posted from a page whose own URL carries a code, to a redirect that carries another. */
 const OTP = `<title>otp</title><form method=post action=/redirect><input id=x name=x autofocus></form><script>onload=()=>x.focus()</script>`;
-const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE, '/otp': OTP };
+/** A field with no autofocus: a click puts the caret in it. The title says how often it was pressed and
+ *  what it holds, so a live link reads both with Target.getTargetInfo. */
+const FIELD = `<title>c0:</title><style>body{margin:0}input{position:absolute;left:0;top:0;width:400px;height:120px;font-size:40px}</style>`
+  + `<input id=pw><script>let c=0;const say=()=>{document.title='c'+c+':'+pw.value};pw.onmousedown=()=>{c++;say()};pw.oninput=say</script>`;
+const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE, '/otp': OTP, '/field': FIELD };
 /** Pages a drive link watches flip between: their colour (a 1x1 still) and scroll offset (a frame's
  *  metadata) say which page a picture is of. A is on R_HOST, a public-looking name that resolves to
  *  127.0.0.1 (the by-name check shows it); B and the DevTools JSON are on 127.0.0.1 (hidden). */
@@ -915,3 +919,73 @@ test.skipIf(!chrome)('the review\'s id reuse: a still and another command under 
   await agent.call('Target.closeTarget', { targetId: t });
   agent.close(); drv.close();
 }, 30_000);
+
+test.skipIf(!chrome)('a drive link clicks and types into a page while a handoff holds the agent, under block "input" and block "all"', async () => {
+  const url = `http://${R_HOST}:${site.port}/field`;
+  // The dashboard's viewer: a drive link with no handoff of its own (apps/web browser-parts.tsx useBrowserLive).
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  const agent = await cdp('agent');
+  const titleOf = async (t: string) => (await drv.call('Target.getTargetInfo', { targetId: t })).result?.targetInfo?.title as string | undefined;
+  const waitTitle = async (t: string, want: string) => {
+    let seen = await titleOf(t);
+    for (let i = 0; i < 40 && seen !== want; i++) { await Bun.sleep(50); seen = await titleOf(t); }
+    return seen;
+  };
+  // A key as the dashboard sends it (apps/web live-session.ts keyParams): a printable key's keyDown carries its text.
+  const key = (ch: string) => {
+    const [code, vk] = ch === '-' ? ['Minus', 189] : [`Key${ch.toUpperCase()}`, ch.toUpperCase().charCodeAt(0)];
+    const base = { key: ch, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: 0 };
+    return [{ type: 'keyDown', text: ch, ...base }, { type: 'keyUp', ...base }];
+  };
+  const report: string[] = [];
+  for (const block of ['input', 'all'] as const) {
+    const text = `drive-${block}`;
+    const { result: { targetId: t } } = await agent.call('Target.createTarget', { url });
+    const a = await attach(agent, t);
+    expect(await waitTitle(t, 'c0:')).toBe('c0:');
+    const s = await attach(drv, t);
+    expect(s).toBeString();
+    const h = handoffOf({ id: `hnd_DRIVE_${block.toUpperCase()}`, block, link_id: 'lvl_drive' });
+    let held = 0, seen: string | undefined;
+    _test.started(h);
+    try {
+      // The agent is held meanwhile: its click, its text and its navigation are refused.
+      const tries = await Promise.all([
+        agent.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 60, y: 40, button: 'left', clickCount: 1 }, a),
+        agent.call('Input.insertText', { text: 'agent' }, a),
+        agent.call('Page.navigate', { url: SITE() }, a),
+      ]);
+      for (const r of tries) expect(r.error?.message).toContain(`a person has control of this browser (handoff ${h.id})`);
+      held = tries.filter((r) => r.error).length;
+      // The person, on the drive link: a click puts the caret in the field (the page counts the press), then the keys.
+      expect((await drv.call('Page.bringToFront', {}, s)).error).toBeUndefined();
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        const r = await drv.call('Input.dispatchMouseEvent', { type, x: 60, y: 40, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1, modifiers: 0 }, s);
+        expect(r.error).toBeUndefined();
+      }
+      for (const ch of text) for (const k of key(ch)) expect((await drv.call('Input.dispatchKeyEvent', k, s)).error).toBeUndefined();
+      // One press (the person's; the agent's was refused) and the text, read back from the page's title on the link.
+      seen = await waitTitle(t, `c1:${text}`);
+      expect(seen).toBe(`c1:${text}`);
+      if (block === 'input') {
+        // Under block "input" the agent keeps its reads: it sees the value in the field.
+        expect(await evalIn(agent, a, 'pw.value')).toBe(text);
+      } else {
+        // Under block "all" it does not.
+        expect((await agent.call('Runtime.evaluate', { expression: 'pw.value', returnByValue: true }, a)).error?.message).toContain(`handoff ${h.id}`);
+        expect((await agent.call('Input.dispatchKeyEvent', key('x')[0]!, a)).error?.message).toContain(`handoff ${h.id}`);
+      }
+    } finally {
+      _test.ended({ ...h, status: 'done' });
+    }
+    // Once the handoff ends, the agent reads from the page itself what the person typed, and acts again.
+    expect(await evalIn(agent, a, 'pw.value')).toBe(text);
+    expect(await evalIn(agent, a, 'document.activeElement.id')).toBe('pw');
+    expect((await agent.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }, a)).error).toBeUndefined();
+    report.push(`block ${block}: agent refused ${held}/3, page title "${seen}"`);
+    await agent.call('Target.closeTarget', { targetId: t });
+  }
+  console.log(`[live e2e] a drive link during a handoff: ${report.join('; ')}`);
+  drv.close(); agent.close();
+}, 20_000);
