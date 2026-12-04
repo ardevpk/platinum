@@ -140,10 +140,12 @@ const site = Bun.serve({
     }
     if (u.pathname === '/slow') {
       // 900 KiB in 32 KiB pieces 100 ms apart (about 3 s): several run at once, each reporting progress as it goes.
-      let left = 900 * 1024;
+      // `?kib=` sends that many KiB instead, at the same pace.
+      const size = Number(u.searchParams.get('kib') ?? 900) * 1024;
+      let left = size;
       return new Response(new ReadableStream({
         async pull(c) { if (left <= 0) return c.close(); await Bun.sleep(100); const n = Math.min(left, 32 * 1024); left -= n; c.enqueue(new Uint8Array(n).fill(7)); },
-      }), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="slow${u.searchParams.get('n') ?? ''}.bin"`, 'content-length': String(900 * 1024) } });
+      }), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="slow${u.searchParams.get('n') ?? ''}.bin"`, 'content-length': String(size) } });
     }
     if (u.pathname === '/big') {
       // One byte over the file cap, in 1 MiB chunks.
@@ -564,8 +566,10 @@ test.skipIf(!chrome)('the proxy reads the downloads folder again only when it ch
 fs.readdirSync = function (p, ...a) { if (String(p) === ${JSON.stringify(dl)}) fs.writeFileSync(${JSON.stringify(counter)}, String(++n)); return real.call(this, p, ...a); };`);
   const c = await cdp(await startGuest(`${files.DOWNLOAD_FILE_MAX},${files.DOWNLOAD_TOTAL_MAX},1000,180000`, dl, ['--require', preload]));
   await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: dl, eventsEnabled: true });
-  await clickDownload(c, '/slow?n=reads');
-  expect(await until(() => existsSync(join(dl, 'slowreads.bin')), 20_000)).toBe(true);
+  // About 8 s, so Chromium reports progress well over 10 times even on a loaded machine (it reports at most
+  // every half second or so; 3 s gave 7 reports on a box at load 32).
+  await clickDownload(c, '/slow?n=reads&kib=2560');
+  expect(await until(() => existsSync(join(dl, 'slowreads.bin')), 40_000)).toBe(true);
   const guid = c.events.find((w) => w.method === 'Browser.downloadWillBegin' && w.params.suggestedFilename === 'slowreads.bin')!.params.guid;
   const reports = c.events.filter((e) => e.method === 'Browser.downloadProgress' && e.params.guid === guid).length;
   const reads = Number(readFileSync(counter, 'utf8'));
