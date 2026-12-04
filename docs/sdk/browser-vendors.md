@@ -1,6 +1,6 @@
 ---
 title: Kernel, Browser Use, Hyperbrowser and Anchor SDK compatibility
-sidebarTitle: From Kernel / Browser Use / Hyperbrowser / Anchor
+sidebarTitle: From other browser SDKs
 description: Run the Kernel, Browser Use, Hyperbrowser or Anchor SDK against Platinum browsers by changing the base URL and the API key.
 ---
 
