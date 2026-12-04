@@ -324,11 +324,11 @@ test.skipIf(!hasDb)('the ack verdict on real rows: a read that began at or after
     await handoffRow({ written_at: undefined as never, input_at: t.later });
     await put(`${ACK}xp.d`, { read_at: t.w, idle: false });
     expect(await allow()).toBe(false);
-    // Another handoff on the row, or this one ended: never.
+    // Another handoff on the row, or this one ended: never, and the check says it is gone.
     await handoffRow({ input_at: t.past, id: 'hnd_OTHER' });
-    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: false });
+    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: false, gone: true });
     await handoffRow({ input_at: t.past, status: 'done' });
-    expect(await allow()).toBe(false);
+    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: false, gone: true });
   } finally {
     await db.execute(sql`DELETE FROM region_state WHERE key LIKE ${`${ACK}%`} OR key = ${handoffKey(sbx)}`);
   }
@@ -363,6 +363,26 @@ test.skipIf(!hasDb)('expiry is one statement for any number of handoffs, and end
     expect(rows[0].status).toBe('active');
   } finally {
     for (const r of recs) await db.execute(sql`DELETE FROM region_state WHERE key = ${handoffKey(r.sandbox_id)}`);
+  }
+});
+
+test.skipIf(!hasDb)('a new handoff keeps how the one before it ended on its row (previous), for a process that never read that end', async () => {
+  const sbx = newSandbox(), now = Date.now();
+  const rec = (id: string): HandoffRecord => ({
+    id, browser_id: 'brw_XP', org_id: 'org_xp', sandbox_id: sbx, status: 'active', block: 'all', instructions: null, link_id: 'lvl_XP',
+    started_at: new Date(now).toISOString(), expires_at: new Date(now + 60_000).toISOString(), ended_at: null, note: null,
+  });
+  try {
+    expect(await insertHandoff(rec('hnd_XPPREV1'))).toBe(true);
+    await db.execute(sql`UPDATE region_state SET value = value || ${JSON.stringify({ status: 'failed', note: 'no code', ended_at: '2026-12-04T10:00:00.000Z' })}::jsonb
+                         WHERE key = ${handoffKey(sbx)}`);
+    expect(await insertHandoff(rec('hnd_XPPREV2'))).toBe(true);
+    const [row] = rowsOf(await db.execute(sql`SELECT value FROM region_state WHERE key = ${handoffKey(sbx)}`));
+    const v = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
+    expect(v.id).toBe('hnd_XPPREV2');
+    expect(v.previous).toEqual({ id: 'hnd_XPPREV1', status: 'failed', note: 'no code', ended_at: '2026-12-04T10:00:00.000Z' });
+  } finally {
+    await db.execute(sql`DELETE FROM region_state WHERE key = ${handoffKey(sbx)}`);
   }
 });
 

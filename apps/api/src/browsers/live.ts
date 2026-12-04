@@ -173,6 +173,9 @@ export type HandoffRecord = {
   /** The database's clock (now(), to the microsecond) in the first statement sent after the row
    *  committed (openHandoffInput): a read whose transaction started at or after it sees the row. */
   written_at?: string;
+  /** The handoff this one took the row from, as it ended (insertHandoff): a process that never read
+   *  that end tells its pages from here (liveRelay.ts started). */
+  previous?: { id: string; status: HandoffStatus; note: string | null; ended_at: string | null };
 };
 /** What a read shows: no link id, no org. */
 export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id'>;
@@ -272,12 +275,16 @@ export async function pollHandoffs(client: { execute(q: SQL): Promise<unknown> }
 }
 
 /** A new handoff's row, its input held for the whole handoff (input_at = its expiry) until
- *  openHandoffInput sets when. False when another handoff is active on the browser. */
+ *  openHandoffInput sets when. It keeps how the one before it ended (previous). False when another
+ *  handoff is active on the browser. */
 export async function insertHandoff(rec: HandoffRecord): Promise<boolean> {
   const won = rowsOf(await db.execute(sql`
     INSERT INTO region_state (key, value, updated_by, updated_at)
     VALUES (${handoffKey(rec.sandbox_id)}, ${JSON.stringify({ ...rec, input_at: rec.expires_at })}::jsonb, 'browsers', now())
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value || jsonb_build_object('previous', jsonb_build_object(
+          'id', region_state.value->>'id', 'status', region_state.value->>'status',
+          'note', region_state.value->'note', 'ended_at', region_state.value->>'ended_at')),
+        updated_by = EXCLUDED.updated_by, updated_at = now()
       WHERE region_state.value->>'status' IS DISTINCT FROM 'active'
     RETURNING key`));
   return won.length > 0;

@@ -222,6 +222,12 @@ function step<T>(f: () => Promise<T>): Promise<T> {
 }
 /** Shutting down (retireLiveRelay): no more reads, fenced for good. */
 let retired = false;
+/** Each poll's number, and the last one that read each handoff active (by id): a check after a poll
+ *  never ends a handoff a later poll read active. */
+let pollSeq = 0;
+const seenIn = new Map<string, number>();
+/** The watchdog dropped the poll's connection: the next poll goes at once, not at the next tick. */
+let redo = false;
 /** Handoffs whose input opened on this process before input_at: every other process acked them. */
 const opened = new Set<string>();
 /** Handoffs whose acks this process is reading, while input waits for them. */
@@ -262,7 +268,7 @@ function watched(raw: Raw, drop: () => void): Exec {
 let pollClient: Exec | null = null;
 let sideClient: Exec | null = null;
 function pollDb(): Exec {
-  if (!pollClient) { const c = watched(rawFactory('poll'), () => { if (pollClient === c) pollClient = null; }); pollClient = c; }
+  if (!pollClient) { const c = watched(rawFactory('poll'), () => { if (pollClient === c) { pollClient = null; redo = true; } }); pollClient = c; }
   return pollClient;
 }
 function sideDb(): Exec {
@@ -280,11 +286,15 @@ const handoffInfo = (r: HandoffRecord | undefined) => r ? {
 function started(r: HandoffRecord) {
   const prev = gates.get(r.sandbox_id);
   // Another took its place: this process missed its end (between two reads, or while it did not
-  // read), so its pages are told now, its held input refused and its own link closed. Its row is
-  // gone (the new one has its key): past its timeout it timed out, else it was completed.
+  // read), so its pages are told now, its held input refused and its own link closed, with how it
+  // ended as the new row keeps it (previous). Only when the row moved on twice since this process
+  // read it is that not known: past its timeout it timed out, else it is reported done.
   if (prev && prev.id !== r.id) {
     const now = new Date().toISOString();
-    ended({ ...prev, status: prev.expires_at < now ? 'timeout' : 'done', ended_at: now });
+    const last = r.previous?.id === prev.id ? r.previous : undefined;
+    ended(last
+      ? { ...prev, status: last.status, note: last.note, ended_at: last.ended_at ?? now }
+      : { ...prev, status: prev.expires_at < now ? 'timeout' : 'done', ended_at: now });
   }
   gates.set(r.sandbox_id, r);
   // A record read again unchanged; one whose input_at is now set (live.ts startHandoff) is told again.
@@ -301,6 +311,7 @@ function started(r: HandoffRecord) {
 function ended(r: HandoffRecord) {
   if (gates.get(r.sandbox_id)?.id === r.id) gates.delete(r.sandbox_id);
   opened.delete(r.id);
+  seenIn.delete(r.id);
   for (const ws of [...sockets]) {
     const live = tagOf(ws)?.live;
     if (ws.data.sbxId !== r.sandbox_id || !live) continue;
@@ -346,6 +357,7 @@ async function writeAck(client: Exec, w: { readAt?: string; idle: boolean }): Pr
  * the poll's path (tidy): the next poll's read never waits for it.
  */
 async function poll(): Promise<void> {
+  const seq = ++pollSeq;
   const client = pollDb();
   if (!ackedAt || Date.now() - ackSentAt >= ACK_GAP_MS - MARK_EARLY_MS) await writeAck(client, { idle: false });
   const sentAt = Date.now();
@@ -359,32 +371,39 @@ async function poll(): Promise<void> {
     if (r.expires_at < now) { expired.push(r.sandbox_id); continue; }
     seen.add(r.sandbox_id);
     started(r);
+    seenIn.set(r.id, seq);
   }
   // Every handoff written before readAt is in `gates` now: say so, and only then count the read.
   await writeAck(client, { readAt, idle: false });
   if (counts && !retired && sentAt > lastReadAt) lastReadAt = sentAt;
   // In `gates` but no longer active as read: ended on another process (or started after the read).
-  tidy(expired, [...gates].filter(([sid]) => !seen.has(sid)));
+  tidy(seq, expired, [...gates].filter(([sid]) => !seen.has(sid)));
 }
 
 /** What a poll does after its ack, on the other client, one statement for each kind of thing,
  *  one round at a time: a round still running when the next poll lands leaves that poll's out
  *  (the poll after it covers the same ground). Fails alone: logged, the next round tries again. */
-function tidy(expired: string[], gone: [string, HandoffRecord][]) {
+function tidy(seq: number, expired: string[], gone: [string, HandoffRecord][]) {
   if (tidying) return;
   tidying = (async () => {
     const client = sideDb();
     // Past their timeout: one update; the process that wins each records it (and tells its pages).
     if (expired.length) await expireHandoffs(expired, client);
-    // Ended on another process: their rows read once, for the event the pages get. One that reads
-    // active was started after the poll's read: it stays.
+    // Ended on another process: their rows read once, for the event the pages get, from the primary
+    // only (a lagging answer could end a handoff a later poll read; otherwise the round is skipped).
+    // One that reads active was started after the poll's read: it stays; so does one a later poll
+    // read active.
     if (gone.length) {
-      const rows = rowsOf(await client.execute(sql`/* live.ended */
-        SELECT key, value FROM region_state WHERE key IN ${keysIn(gone.map(([sid]) => handoffKey(sid)))}`));
-      const cur = new Map(rows.map((x) => [x.key as string, asRecord(x.value)]));
+      const [res] = rowsOf(await client.execute(sql`/* live.ended */
+        SELECT pg_is_in_recovery() AS standby,
+               COALESCE((SELECT jsonb_agg(jsonb_build_object('key', key, 'value', value)) FROM region_state
+                          WHERE key IN ${keysIn(gone.map(([sid]) => handoffKey(sid)))}), '[]'::jsonb) AS rows`));
+      if (res?.standby !== false) throw new Error('the ended check did not answer as the primary');
+      const rows = (typeof res.rows === 'string' ? JSON.parse(res.rows) : res.rows) as { key: string; value: unknown }[];
+      const cur = new Map(rows.map((x) => [x.key, asRecord(x.value)]));
       const now = new Date().toISOString();
       for (const [sid, r] of gone) {
-        if (gates.get(sid)?.id !== r.id) continue;
+        if (gates.get(sid)?.id !== r.id || (seenIn.get(r.id) ?? 0) > seq) continue;
         const c = cur.get(handoffKey(sid));
         if (c?.id === r.id && c.status === 'active' && c.expires_at >= now) continue;
         ended(c?.id === r.id && c.status !== 'active' ? c : { ...r, status: 'timeout', ended_at: now });
@@ -453,7 +472,7 @@ export function retireLiveRelay(ms = 1000): Promise<boolean> {
  * the other processes' acks (the invariant above): every one allows it, or the database's clock is
  * past input_at. The row's times come back too.
  */
-async function acksAllow(sbx: string, id: string): Promise<{ allow: boolean; writtenAt?: string; inputAt?: string }> {
+async function acksAllow(sbx: string, id: string): Promise<{ allow: boolean; gone?: true; writtenAt?: string; inputAt?: string }> {
   const [r] = rowsOf(await sideDb().execute(sql`/* live.acks */
     SELECT pg_is_in_recovery() AS standby,
            COALESCE(h.value->>'id' = ${id} AND h.value->>'status' = 'active', false) AS mine,
@@ -467,7 +486,7 @@ async function acksAllow(sbx: string, id: string): Promise<{ allow: boolean; wri
       FROM (SELECT 1) AS one LEFT JOIN region_state h ON h.key = ${handoffKey(sbx)}`));
   const allow = r?.standby === false && r.mine === true && (r.due === true || Number(r.waiting) === 0);
   return {
-    allow, ...(r?.mine === true && typeof r.written_at === 'string' ? { writtenAt: r.written_at } : {}),
+    allow, ...(r?.standby === false && r.mine !== true ? { gone: true as const } : {}), ...(r?.mine === true && typeof r.written_at === 'string' ? { writtenAt: r.written_at } : {}),
     ...(r?.mine === true && typeof r.input_at === 'string' ? { inputAt: r.input_at } : {}),
   };
 }
@@ -478,7 +497,10 @@ let pollingOn = true;
 function pollOnce(): Promise<void> {
   if (!pollingOn || retired) return Promise.resolve();
   polling ??= step(poll).catch((e) => { console.warn('[browsers] live: handoff poll failed:', (e as Error).message); })
-    .finally(() => { polling = null; });
+    .finally(() => {
+      polling = null;
+      if (redo) { redo = false; void pollOnce(); }
+    });
   return polling;
 }
 
@@ -832,7 +854,9 @@ const localOpenAt = (g: HandoffRecord) => handoffInputAt(g) + (pollingOn ? local
 /** A handoff's control links take input: the database said so (opened: every other process acked
  *  it, or its clock is past input_at), or this process's clock is past localOpenAt. */
 const inputOpen = (g: HandoffRecord) => opened.has(g.id) || Date.now() >= localOpenAt(g);
-const isMove = (m: any) => m?.method === 'Input.dispatchMouseEvent' && m.params?.type === 'mouseMoved';
+/** A pointer move with no button down (a drag keeps every point of its path). */
+const isMove = (m: any) => m?.method === 'Input.dispatchMouseEvent' && m.params?.type === 'mouseMoved'
+  && (m.params.button ?? 'none') === 'none' && !m.params.buttons;
 
 /**
  * A handoff's first moments: a control link's input waits here until the handoff's input opens
@@ -841,8 +865,9 @@ const isMove = (m: any) => m?.method === 'Input.dispatchMouseEvent' && m.params?
  * process could still see what the person types, as frames, console messages and Network events.
  * It then goes on in the order it came, each judged by the scope as it goes. Once one is held,
  * every command after it waits behind it (a detach must not overtake the keys before it), but the
- * screencast's frame acks: watching goes on. A mouse move right after a held mouse move takes its
- * place (the one replaced is answered as done), so a moving pointer cannot fill the queue. Held for
+ * screencast's frame acks: watching goes on. A mouse move with no button down right after another
+ * takes its place (the one replaced is answered as done), so a moving pointer cannot fill the queue;
+ * a drag keeps every point. Held for
  * one handoff: if that one ends first, what waited for it is refused, never sent. True when `m` was
  * held (or refused: too much held).
  */
@@ -913,7 +938,9 @@ let ackCheckWarnedAt = 0;
  * relay's other client (acksAllow: the handoff's row and the acks). Once it allows it, the input
  * opens on this process and every link's held input goes on. The row's own written_at and
  * input_at are taken from the same answer, so a record this process read before they were written
- * still opens. Stops when nothing waits, the input opened, or the handoff ended. Off with the poll.
+ * still opens. A row that is no longer this handoff's (another took it, or it ended) refuses what
+ * waited, as its end does. Stops when nothing waits, the input opened, or the handoff ended. Off
+ * with the poll.
  */
 function watchAcks(sbx: string, id: string) {
   if (!pollingOn || watching.has(id)) return;
@@ -928,6 +955,14 @@ function watchAcks(sbx: string, id: string) {
           if (Date.now() - ackCheckWarnedAt > 10_000) { ackCheckWarnedAt = Date.now(); console.warn('[browsers] live: ack check failed:', (e as Error).message); }
         }
         const cur = activeGate(sbx);
+        if (v?.gone && cur?.id === id) {
+          // The row is another handoff's now, or this one ended: what waited for it never goes.
+          for (const ws of [...sockets]) {
+            const live = tagOf(ws)?.live;
+            if (live && live.inputFor === id && live.input.length) refuseInput(ws, live, `the handoff it waited for (${id}) ended before it took control`);
+          }
+          return;
+        }
         if (v && cur?.id === id) {
           if (v.writtenAt && v.inputAt && (cur.written_at !== v.writtenAt || cur.input_at !== v.inputAt)) {
             started({ ...cur, written_at: v.writtenAt, input_at: v.inputAt });
@@ -1038,6 +1073,7 @@ export const _test = {
   reset() {
     gates.clear(); sockets.clear(); opened.clear(); watching.clear();
     lastReadAt = 0; ackedAt = null; ackSentAt = -Infinity; wroteRow = false; gcAt = 0; steps = Promise.resolve(); retired = false;
+    pollSeq = 0; seenIn.clear(); redo = false;
     pollingOn = true; discoveryStartMs = 10_000; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;
     watchdogMs = POLL_DEADLINE_MS + 1000; localSlackMs = 5000;
     if (timer) { clearInterval(timer); timer = null; }

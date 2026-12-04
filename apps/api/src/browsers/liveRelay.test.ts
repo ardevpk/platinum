@@ -599,7 +599,8 @@ type AckKind = 'read' | 'mark' | 'idle';
  *             now, `ack` runs after (a slow answer; it may throw)
  *   acks      the ack check: `waiting(n)` (n: the check's number; an Error throws, 'standby' answers
  *             from a standby), `due()` (the database's clock past input_at), the row's `times()`
- *   expire / ended / revoked / ack-gc: what a poll does after its ack (`tidy(tag)` answers them; [])
+ *   expire / ended / revoked / ack-gc: what a poll does after its ack (`tidy(tag)` answers them; []);
+ *             the ended check's rows come with the primary's flag (`endedStandby()`, false)
  * `hold` holds every statement until it resolves; `ms` delays each; `fail` fails each. `log` is
  * every statement, in order.
  */
@@ -607,7 +608,7 @@ function fakeDb(o: {
   active?: () => HandoffRecord[]; pollRow?: () => Record<string, unknown>;
   ackBefore?: (k: AckKind) => unknown; ack?: (k: AckKind) => unknown;
   waiting?: (n: number) => number | Error | 'standby'; due?: () => boolean; times?: () => { written_at?: string; input_at?: string };
-  tidy?: (tag: string) => unknown; hold?: Promise<void>; ms?: number; fail?: boolean;
+  mine?: () => boolean; tidy?: (tag: string) => unknown; endedStandby?: () => unknown; hold?: Promise<void>; ms?: number; fail?: boolean;
 } = {}) {
   const log: string[] = [];
   let checks = 0;
@@ -637,9 +638,10 @@ function fakeDb(o: {
       if (tag === 'acks') {
         const w = o.waiting?.(checks++) ?? 0;
         if (w instanceof Error) throw w;
-        return [{ standby: w === 'standby', mine: true, ...o.times?.(), due: o.due?.() ?? false, waiting: w === 'standby' ? 0 : w }];
+        return [{ standby: w === 'standby', mine: o.mine?.() ?? true, ...o.times?.(), due: o.due?.() ?? false, waiting: w === 'standby' ? 0 : w }];
       }
       const rows = await o.tidy?.(tag);
+      if (tag === 'ended') return [{ standby: o.endedStandby ? o.endedStandby() : false, rows: Array.isArray(rows) ? rows : [] }];
       return Array.isArray(rows) ? rows : [];
     },
   };
@@ -1027,6 +1029,95 @@ test('a handoff replaced by another, its end missed (between reads): its pages a
   expect(own.s.closed).toEqual([1000, 'handoff done']);
   expect(viewer.s.closed).toBeUndefined();
   expect(_test.gates.get('sbx_A')?.id).toBe('hnd_SECOND');
+});
+
+// ── follow-ups: a lagging ended check, a dropped connection, a replaced handoff, a drag, a gone row ──
+
+test('the ended check answered by anything but the primary ends nothing: the round is skipped', async () => {
+  for (const standby of [true, null]) {
+    _test.reset();
+    const fake = fakeDb({ active: () => [], endedStandby: () => standby,
+      tidy: (tag) => (tag === 'ended' ? [{ key: 'browser.handoff.sbx_A', value: { ...handoff({ id: 'hnd_LAGEND' }), status: 'done' } }] : []) });
+    _test.setPolling(true);
+    _test.setPollDb(fake);
+    _test.gates.set('sbx_A', handoff({ id: 'hnd_LAGEND' }));
+    await _test.pollOnce();
+    await _test.tidied();
+    expect(fake.log).toContain('ended');
+    expect(_test.gates.get('sbx_A')?.id).toBe('hnd_LAGEND');
+  }
+});
+
+test('the ended check never ends a handoff a later poll read active', async () => {
+  const h = handoff({ id: 'hnd_LATER' });
+  let reads = 0;
+  let answer: () => void = () => {};
+  const late = new Promise<void>((r) => { answer = r; });
+  // The first poll's read misses it (a lagging read); its ended check answers only after the next poll read it active.
+  const fake = fakeDb({ active: () => (reads++ === 0 ? [] : [h]),
+    tidy: async (tag) => { if (tag !== 'ended') return []; await late; return [{ key: 'browser.handoff.sbx_A', value: { ...h, status: 'done' } }]; } });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  _test.gates.set('sbx_A', h);
+  await _test.pollOnce();
+  await Bun.sleep(5);
+  await _test.pollOnce();
+  answer();
+  await _test.tidied();
+  expect(_test.gates.get('sbx_A')?.id).toBe('hnd_LATER');
+});
+
+test('the watchdog dropped the poll\'s connection: the next poll goes at once, on a new one, not at the next tick', async () => {
+  _test.setWatchdogMs(150);
+  let polls = 0;
+  const good = fakeDb();
+  _test.setRawDb((role) => ({ db: role === 'poll' && ++polls === 1 ? { execute: () => new Promise(() => {}) } : good, end: () => {} }));
+  _test.setPolling(true);
+  const t0 = Date.now();
+  await _test.pollOnce();
+  expect(_test.lastReadAt()).toBe(0);
+  // Nobody asks for another poll: it runs by itself.
+  for (let i = 0; i < 50 && !_test.lastReadAt(); i++) await Bun.sleep(5);
+  expect(_test.lastReadAt()).toBeGreaterThan(0);
+  expect(Date.now() - t0).toBeLessThan(500);
+  expect(polls).toBe(2);
+});
+
+test('a replaced handoff is reported as it really ended: the new row keeps it (previous)', async () => {
+  const viewer = socket();
+  await tagCdpSocket(viewer.ws.data, link({ m: 'control', k: 'lvl_V' }));
+  attached(openLive(viewer.ws, viewer.s));
+  _test.started(handoff({ id: 'hnd_FAILED' }));
+  _test.started(handoff({ id: 'hnd_NEXT', previous: { id: 'hnd_FAILED', status: 'failed', note: 'could not log in', ended_at: '2026-12-04T10:00:00.000Z' } }));
+  const end = viewer.s.toClient.map((m) => JSON.parse(m)).find((m) => m.method === 'Platinum.handoffEnded');
+  expect(end.params).toEqual({ id: 'hnd_FAILED', status: 'failed', note: 'could not log in' });
+});
+
+test('a drag while input is held keeps every point: mouse moves with a button down are never merged', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 100).toISOString() }));
+  attached(openLive(ws, s));
+  const mouse = (id: number, type: string, x: number, extra: object) =>
+    cdpMessage(ws, msg({ id, method: 'Input.dispatchMouseEvent', params: { type, x, y: 1, ...extra }, sessionId: 'S' }));
+  mouse(1, 'mousePressed', 0, { button: 'left', buttons: 1, clickCount: 1 });
+  for (let i = 1; i <= 5; i++) mouse(1 + i, 'mouseMoved', i * 10, { button: 'none', buttons: 1 });
+  mouse(7, 'mouseReleased', 60, { button: 'left', buttons: 0, clickCount: 1 });
+  await Bun.sleep(150);
+  expect(s.toGuest.map((m) => [JSON.parse(m).params.type, JSON.parse(m).params.x])).toEqual([
+    ['mousePressed', 0], ['mouseMoved', 10], ['mouseMoved', 20], ['mouseMoved', 30], ['mouseMoved', 40], ['mouseMoved', 50], ['mouseReleased', 60],
+  ]);
+});
+
+test('the check says the row is no longer this handoff\'s: what waited is refused, and this process\'s clock never lets it go', async () => {
+  _test.setLocalSlackMs(100);
+  const fake = fakeDb({ active: () => [..._test.gates.values()], waiting: () => 1, mine: () => false });
+  const { ws, s } = await personOn(fake, 'hnd_TAKEN', 200);
+  type(ws, 1, 'secret');
+  await Bun.sleep(500);
+  expect(s.toGuest).toEqual([]);
+  const refused = s.toClient.map((m) => JSON.parse(m)).find((m) => m.id === 1);
+  expect(refused.error.message).toContain('the handoff it waited for (hnd_TAKEN) ended before it took control; it was not sent');
 });
 
 // ── shutdown: gracefulShutdown retires the relay (server.ts) ─────────────────────────────────
