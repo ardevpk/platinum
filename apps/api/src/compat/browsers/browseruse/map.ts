@@ -3,10 +3,12 @@
 // (https://api.browser-use.com/api/v{2,3,4}/openapi.json): the browsers and profiles resources are
 // the same in all three versions (v4 adds networkPolicyId).
 //
-// A Browser Use browser session is a Platinum browser (id = brw_…); a Browser Use profile is a
-// Platinum browser profile (bpf_…). cdpUrl is the browser's CDP URL; liveUrl a Platinum live link.
+// A Browser Use browser session is a Platinum browser; a Browser Use profile is a Platinum browser
+// profile. Browser Use ids are UUIDs (its Python SDK refuses anything else), so each id is the
+// Platinum id's ULID written as a UUID: brw_01JF… ⇄ 0193c6…-…, both 128 bits, converted both ways
+// (uuidOf, idFrom). cdpUrl is the browser's CDP URL; liveUrl a Platinum live link.
 
-import { BrowserCompatError, badRequest, reasonPhrase } from '../core/errors';
+import { BrowserCompatError, badRequest, notFound, reasonPhrase } from '../core/errors';
 import {
   BOOK, PROFILE_BOOK, book, boolField, callerMetadata, customProxy, durationMinutes, intField, managedProxy, nonEmpty,
   objectField, offOnly, onlyKnown, stringField, stringMap, withBook,
@@ -99,7 +101,8 @@ export function createBody(input: Record<string, unknown>): BrowserUseCreate {
   }
 
   // A Browser Use profile keeps what a session did: saved back when the session stops.
-  const profileId = stringField(input.profileId, 'profileId');
+  const asked = stringField(input.profileId, 'profileId');
+  const profileId = asked ? idFrom('bpf', asked) : undefined;
   if (profileId) { body.profile_id = profileId; body.persist = true; }
 
   const meta = stringMap(input.metadata, 'metadata', METADATA_MAX);
@@ -109,6 +112,34 @@ export function createBody(input: Record<string, unknown>): BrowserUseCreate {
     [BOOK.profile]: profileId,
   }, 'metadata');
   return { body, timeoutMin, soft, defaultProxy: byDefault };
+}
+
+// ── ids ─────────────────────────────────────────────────────────────────────
+
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A Platinum id (brw_ or bpf_ and a ULID) as the UUID Browser Use shows it. */
+export function uuidOf(id: string): string {
+  let n = 0n;
+  for (const ch of id.slice(4).toUpperCase()) {
+    const v = CROCKFORD.indexOf(ch);
+    if (v < 0) throw new BrowserCompatError(500, `not a ULID id: ${id.slice(0, 40)}`, { code: 'internal_error' });
+    n = (n << 5n) | BigInt(v);
+  }
+  const hex = n.toString(16).padStart(32, '0');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** A path id as the Platinum id: its UUID form (what this layer hands out), or the Platinum id
+ *  itself. Anything else is a 404 that reaches no backend. */
+export function idFrom(prefix: 'brw' | 'bpf', v: string): string {
+  if (new RegExp(`^${prefix}_[${CROCKFORD}]{26}$`).test(v)) return v;
+  if (!UUID_RE.test(v)) throw notFound(prefix === 'brw' ? 'browser' : 'browser profile');
+  let n = BigInt(`0x${v.replace(/-/g, '')}`);
+  let out = '';
+  for (let i = 0; i < 26; i++) { out = CROCKFORD[Number(n & 31n)] + out; n >>= 5n; }
+  return `${prefix}_${out}`;
 }
 
 // ── reads ───────────────────────────────────────────────────────────────────
@@ -129,7 +160,7 @@ export function sessionOf(b: NativeBrowser, urls: SessionUrls, view: 'item' | 'd
   const ended = b.status === 'deleted' || b.status === 'failed';
   const bytes = b.proxy?.type === 'managed' ? b.usage?.residential_bytes ?? 0 : b.proxy ? b.usage?.egress_bytes ?? 0 : 0;
   return {
-    id: b.id,
+    id: uuidOf(b.id),
     status: statusOf(b),
     liveUrl: urls.liveUrl,
     cdpUrl: urls.cdpUrl,
@@ -168,7 +199,7 @@ export function metadataTerms(terms: string[]): { exact: Record<string, string>;
 /** A profile as Browser Use's ProfileView: its Browser Use name and userId live in its metadata. */
 export function profileOf(p: NativeProfile): Record<string, unknown> {
   return {
-    id: p.id,
+    id: uuidOf(p.id),
     userId: p.metadata?.[PROFILE_BOOK.userId] ?? null,
     name: p.metadata?.[PROFILE_BOOK.name] ?? p.name,
     lastUsedAt: p.saved_at,

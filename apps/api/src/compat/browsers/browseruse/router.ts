@@ -7,12 +7,12 @@
 // answers 501.
 
 import { BrowserCompatError, badRequest, unsupported } from '../core/errors';
-import { LINKABLE, METADATA_FILTER_MAX, PROFILE_BOOK, bodyObject, checkCallerKey, intParam, linkTtlSeconds, onlyKnown, profileId, sessionId } from '../core/mapping';
+import { LINKABLE, METADATA_FILTER_MAX, PROFILE_BOOK, bodyObject, checkCallerKey, intParam, linkTtlSeconds, onlyKnown } from '../core/mapping';
 import { SCAN_MAX, allSessions, connectUrlFor, createSession, idempotentProfile, pageOf, releaseSession, walkProfiles } from '../core/session';
 import type { BrowserBackend, NativeBrowser } from '../core/types';
 import { canWrite, capNote, held, jsonBody, pageCharge, readCharge, vendorApp, type VendorApp, type VendorDeps } from '../core/vendorApp';
 import {
-  DEFAULT_PROXY_COUNTRY, FIELD_NAMES, LABEL, NO_URLS, VENDOR, VERSIONS, createBody, envelope, metadataTerms, profileFields,
+  DEFAULT_PROXY_COUNTRY, FIELD_NAMES, LABEL, NO_URLS, VENDOR, VERSIONS, createBody, envelope, idFrom, metadataTerms, profileFields,
   profileOf, sessionOf, status, withProfileFields,
 } from './map';
 
@@ -75,7 +75,7 @@ export function browserUseRoutes(deps: VendorDeps): VendorApp {
 
     app.get(at('/browsers/:id'), async (c) => {
       const backend = c.get('backend');
-      const b = await backend.get(sessionId(c.req.param('id')!));
+      const b = await backend.get(idFrom('brw', c.req.param('id')!));
       // URLs are minted while it runs, for a key that may mint them (browsers:write), and while
       // the org's write budget allows it.
       if (!LINKABLE.has(b.status) || !canWrite(c.get('auth')) || readCharge(c, deps) !== null) return c.json(sessionOf(b, NO_URLS));
@@ -93,7 +93,7 @@ export function browserUseRoutes(deps: VendorDeps): VendorApp {
       const body = bodyObject(await jsonBody(c));
       onlyKnown(body, ['action'], '', LABEL);
       if (body.action !== 'stop') throw badRequest('action must be stop', 'action');
-      const id = sessionId(c.req.param('id')!);
+      const id = idFrom('brw', c.req.param('id')!);
       const b = await held(c, deps, () => releaseSession(c.get('backend'), id));
       return c.json(sessionOf(b, NO_URLS));
     });
@@ -123,17 +123,17 @@ export function browserUseRoutes(deps: VendorDeps): VendorApp {
       return c.json({ items: pageOf(rows, pageNumber, pageSize).map(profileOf), totalItems: rows.length, pageNumber, pageSize });
     });
 
-    app.get(at('/profiles/:id'), async (c) => c.json(profileOf(await c.get('backend').getProfile(profileId(c.req.param('id')!)))));
+    app.get(at('/profiles/:id'), async (c) => c.json(profileOf(await c.get('backend').getProfile(idFrom('bpf', c.req.param('id')!)))));
 
     app.patch(at('/profiles/:id'), async (c) => {
       const backend = c.get('backend');
       const f = profileFields(bodyObject(await jsonBody(c)));
-      const p = await backend.getProfile(profileId(c.req.param('id')!));
+      const p = await backend.getProfile(idFrom('bpf', c.req.param('id')!));
       return c.json(profileOf(await backend.updateProfile(p.id, { metadata: withProfileFields(p.metadata ?? {}, f) })));
     });
 
     app.delete(at('/profiles/:id'), async (c) => {
-      await c.get('backend').deleteProfile(profileId(c.req.param('id')!));
+      await c.get('backend').deleteProfile(idFrom('bpf', c.req.param('id')!));
       return c.body(null, 204);
     });
   }

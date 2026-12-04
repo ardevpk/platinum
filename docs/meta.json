@@ -45,6 +45,7 @@
     "inference",
     "---Migrate---",
     "sdk/browserbase-steel",
+    "sdk/browser-vendors",
     "sdk/daytona",
     "sdk/e2b",
     "migrate-from-e2b",

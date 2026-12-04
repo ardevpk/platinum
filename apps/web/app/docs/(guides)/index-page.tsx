@@ -102,6 +102,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     label: 'Migrate',
     items: [
       { href: '/docs/sdk/browserbase-steel', title: 'From Browserbase / Steel', desc: 'Run their browser SDKs on Platinum browsers: change the base URL.' },
+      { href: '/docs/sdk/browser-vendors', title: 'From Kernel / Browser Use / Hyperbrowser / Anchor', desc: 'Run their browser SDKs on Platinum browsers: change the base URL.' },
       { href: '/docs/sdk/daytona', title: 'From Daytona', desc: 'Run the Daytona SDK against Platinum, unchanged.' },
       { href: '/docs/migrate-from-e2b', title: 'From E2B', desc: 'Map E2B calls and templates to Platinum.' },
       { href: '/docs/migrate-from-modal', title: 'From Modal', desc: 'Map Modal sandbox calls and images to Platinum.' },

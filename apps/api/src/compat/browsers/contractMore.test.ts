@@ -22,6 +22,7 @@ import { kernelRoutes } from './kernel/router';
 import { browserUseRoutes } from './browseruse/router';
 import { hyperbrowserRoutes } from './hyperbrowser/router';
 import { anchorRoutes } from './anchor/router';
+import { idFrom } from './browseruse/map';
 
 // The Kernel SDK warns once under Bun about Playwright, which runs under Node here.
 process.env.KERNEL_SUPPRESS_BUN_WARNING = 'true';
@@ -183,7 +184,9 @@ describe('Browser Use SDK (browser-use-sdk 3.12.1: v4 and v3)', () => {
   test('browsers: create → connect Playwright via cdpUrl → navigate → live URL → stop', async () => {
     const c = bu();
     const s = await c.browsers.create({ metadata: { job: 'crawl' }, proxyCountryCode: null, timeout: 15 });
-    expect(s.id).toStartWith('brw_');
+    // Browser Use ids are UUIDs (its Python SDK validates them): the browser's ULID written as one.
+    expect(s.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(fake.browsers.has(idFrom('brw', s.id))).toBe(true);
     expect(s.status).toBe('active');
     expect(s.cdpUrl).toBe(fake.opts.cdp ?? 'ws://127.0.0.1:9/devtools/browser/fake');
     expect(s.liveUrl).toContain('mode=control');
@@ -226,12 +229,13 @@ describe('Browser Use SDK (browser-use-sdk 3.12.1: v4 and v3)', () => {
   test('profiles: create → session with profileId → stop saves it → the next session starts signed in', async () => {
     const c = bu();
     const p = await c.profiles.create({ name: 'Support login', userId: 'user-7' });
-    expect([p.id.startsWith('bpf_'), p.name, p.userId]).toEqual([true, 'Support login', 'user-7']);
+    const pid = idFrom('bpf', p.id);
+    expect([pid.startsWith('bpf_'), p.name, p.userId]).toEqual([true, 'Support login', 'user-7']);
     const first = await c.browsers.create({ profileId: p.id, proxyCountryCode: null });
-    expect(fake.creates.at(-1)).toMatchObject({ profile_id: p.id });
+    expect(fake.creates.at(-1)).toMatchObject({ profile_id: pid });
     if (chrome()) await env.browse(first.cdpUrl!, '/login');
     await c.browsers.stop(first.id);
-    expect(fake.profiles.get(p.id)!.saved_at).toBeTruthy();
+    expect(fake.profiles.get(pid)!.saved_at).toBeTruthy();
     const next = await c.browsers.create({ profileId: p.id, proxyCountryCode: null });
     if (chrome()) expect((await env.browse(next.cdpUrl!, '/me')).text).toBe('session=signed-in-42');
     await c.browsers.stop(next.id);

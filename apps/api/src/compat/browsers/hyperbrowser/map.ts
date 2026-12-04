@@ -240,7 +240,9 @@ export function sessionOf(b: NativeBrowser, orgId: string, urls?: SessionUrls): 
     proxyDataConsumed: String(bytes),
     ...(urls ? {
       wsEndpoint: urls.wsEndpoint,
-      ...(urls.liveUrl ? { liveUrl: urls.liveUrl, liveDomain: new URL(urls.liveUrl).host } : {}),
+      // A SessionDetail always carries liveUrl (the Python SDK requires it): empty when none was minted.
+      liveUrl: urls.liveUrl ?? '',
+      ...(urls.liveUrl ? { liveDomain: new URL(urls.liveUrl).host } : {}),
       // The CDP URL carries its own credential: no separate token.
       token: '',
     } : {}),

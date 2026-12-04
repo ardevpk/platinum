@@ -18,8 +18,9 @@ done: 1 failed
 """
 
 
-def fake_ctx(on: dict, admin=True):
+def fake_ctx(on: dict, admin=True, probes=None):
     """A target whose compat flags start as `on`; PUTs flip them, as the admin config route does."""
+    probes = c.PROBES if probes is None else probes
     state = dict(on)
     puts = []
 
@@ -29,7 +30,7 @@ def fake_ctx(on: dict, admin=True):
             puts.append((flag, body["value"]))
             old, state[flag] = state.get(flag, False), body["value"]
             return 200, {"ok": True, "old": old}, 1
-        for flag, probe in c.PROBES.items():
+        for flag, probe in probes.items():
             if path == probe:
                 return (200, [], 1) if state.get(flag) else (404, {"code": "not_found"}, 1)
         raise AssertionError(path)
@@ -93,6 +94,32 @@ class SdkDir(unittest.TestCase):
             for p in c.PACKAGES:
                 os.makedirs(os.path.join(d, "node_modules", p.rsplit("@", 1)[0]))
             self.assertEqual(c.sdk_dir(), d)
+
+
+class MoreVendors(unittest.TestCase):
+    def test_anchor_profiles_by_name_are_parsed_for_cleanup(self):
+        r = c.parse_flow("CREATED brw_K\nANCHOR_PROFILE anchor-e2e1 x\nPASS  kernel.browsers.create\ndone: 0 failed\n")
+        self.assertEqual([r["created"], r["anchor_profiles"], len(r["passed"])], [["brw_K"], ["anchor-e2e1 x"], 1])
+
+    def test_the_four_flags_are_switched_on_and_back_by_their_own_probes(self):
+        ctx, puts, state = fake_ctx({"flags.compat_kernel_enabled": True}, probes=c.MORE_PROBES)
+        with patch.object(c, "_operator_key", return_value="op"):
+            with c.compat_on(ctx, c.MORE_PROBES):
+                self.assertTrue(all(state[f] for f in c.MORE_FLAGS))
+        self.assertEqual(sorted(f for f, v in puts if v), sorted(f for f in c.MORE_FLAGS if f != "flags.compat_kernel_enabled"))
+        self.assertEqual(sorted(f for f, v in puts if not v), sorted(f for f in c.MORE_FLAGS if f != "flags.compat_kernel_enabled"))
+
+    def test_its_own_sdk_directory(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"GIGA_COMPAT_BROWSERS_MORE_DIR": d}):
+            with self.assertRaises(Skip):
+                c.sdk_dir(c.MORE_PACKAGES, "GIGA_COMPAT_BROWSERS_MORE_DIR")
+            for p in c.MORE_PACKAGES:
+                os.makedirs(os.path.join(d, "node_modules", p.rsplit("@", 1)[0]))
+            self.assertEqual(c.sdk_dir(c.MORE_PACKAGES, "GIGA_COMPAT_BROWSERS_MORE_DIR"), d)
+
+    def test_registered(self):
+        chk = REGISTRY["compat.kernel_browseruse_hyperbrowser_anchor_sdk"]
+        self.assertEqual([chk.kind, chk.serial], ["correctness", True])
 
 
 class Registered(unittest.TestCase):

@@ -1,10 +1,18 @@
-"""The cloud-browser compat layers (/compat/browserbase, /compat/steel) driven by the OFFICIAL Browserbase and Steel
-SDKs, changed in nothing but baseURL and the key, with Playwright connecting through the URL each SDK returns: create,
-connect and navigate, the live view and its pages, a reconnect through retrieve(), a context that carries a cookie into
-the next session, release, and a refused field answered by name (verify/compat/browsers_ts.mjs is the flow).
+"""The cloud-browser compat layers driven by the OFFICIAL vendor SDKs, changed in nothing but base URL and the key,
+with Playwright connecting through the URL each SDK returns.
 
-The SDKs are the published packages, pinned (PACKAGES). GIGA_COMPAT_BROWSERS_DIR names a directory that holds them in
-node_modules (read-only to the check); without one they are installed once with npm into ~/.cache/giga-compat-browsers/.
+compat.browserbase_steel_sdk (/compat/browserbase, /compat/steel; verify/compat/browsers_ts.mjs): create, connect and
+navigate, the live view and its pages, a reconnect through retrieve(), a context that carries a cookie into the next
+session, release, and a refused field answered by name.
+
+compat.kernel_browseruse_hyperbrowser_anchor_sdk (/compat/kernel, /compat/browser-use, /compat/hyperbrowser,
+/compat/anchor; verify/compat/browsers_more_ts.mjs): per vendor, create, connect and navigate, a fresh URL on a read,
+live view or pages, end, a refused field answered in the vendor's own error shape, and (Kernel, Anchor) a profile that
+carries a cookie into the next session.
+
+The SDKs are the published packages, pinned (PACKAGES, MORE_PACKAGES). GIGA_COMPAT_BROWSERS_DIR (and
+GIGA_COMPAT_BROWSERS_MORE_DIR for the second check) names a directory that holds them in node_modules (read-only to the
+check); without one they are installed once with npm into ~/.cache/giga-compat-browsers/.
 The flow is copied into a private temp directory whose node_modules links there. No node or npm, or an install that
 fails: Skip, naming why. GIGA_COMPAT_BROWSERS_PROXY=<country> runs every session on the managed residential proxy.
 
@@ -19,6 +27,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from urllib.parse import quote
 
 from checks_browsers import _operator_key, browsers_on
 from core import Fail, Skip, check
@@ -31,33 +40,45 @@ PROBES = {"flags.compat_browserbase_enabled": "/compat/browserbase/v1/sessions",
 FLAG_OPEN_S = 90
 FLOW_TIMEOUT_S = 900
 
+MORE_FLOW = os.path.join(HERE, "..", "compat", "browsers_more_ts.mjs")
+MORE_PACKAGES = ("@onkernel/sdk@0.159.0", "browser-use-sdk@3.12.1", "@hyperbrowser/sdk@1.6.0", "anchorbrowser@1.0.0",
+                 "playwright-core@1.65.1")
+MORE_PROBES = {
+    "flags.compat_kernel_enabled": "/compat/kernel/browsers",
+    "flags.compat_browser_use_enabled": "/compat/browser-use/api/v4/browsers",
+    "flags.compat_hyperbrowser_enabled": "/compat/hyperbrowser/api/sessions",
+    "flags.compat_anchor_enabled": "/compat/anchor/v1/sessions",
+}
+MORE_FLAGS = tuple(MORE_PROBES)
+MORE_MIN_ROWS = 22
 
-def sdk_dir() -> str:
-    """A directory with the pinned SDKs in node_modules: GIGA_COMPAT_BROWSERS_DIR, else a cache keyed by the pins."""
-    given = os.environ.get("GIGA_COMPAT_BROWSERS_DIR")
+
+def sdk_dir(packages=PACKAGES, env="GIGA_COMPAT_BROWSERS_DIR") -> str:
+    """A directory with the pinned SDKs in node_modules: the directory `env` names, else a cache keyed by the pins."""
+    given = os.environ.get(env)
     if given:
-        if not all(os.path.isdir(os.path.join(given, "node_modules", p.rsplit("@", 1)[0])) for p in PACKAGES):
-            raise Skip(f"GIGA_COMPAT_BROWSERS_DIR={given} lacks one of {', '.join(PACKAGES)}")
+        if not all(os.path.isdir(os.path.join(given, "node_modules", p.rsplit("@", 1)[0])) for p in packages):
+            raise Skip(f"{env}={given} lacks one of {', '.join(packages)}")
         return given
-    d = os.path.expanduser(os.path.join("~/.cache/giga-compat-browsers", "-".join(p.replace("/", "_") for p in PACKAGES)))
-    if all(os.path.isdir(os.path.join(d, "node_modules", p.rsplit("@", 1)[0])) for p in PACKAGES):
+    d = os.path.expanduser(os.path.join("~/.cache/giga-compat-browsers", "-".join(p.replace("/", "_") for p in packages)))
+    if all(os.path.isdir(os.path.join(d, "node_modules", p.rsplit("@", 1)[0])) for p in packages):
         return d
     npm = shutil.which("npm")
     if not npm:
-        raise Skip("no npm on PATH to install " + ", ".join(PACKAGES))
+        raise Skip("no npm on PATH to install " + ", ".join(packages))
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "package.json"), "w") as f:
         f.write('{"private":true,"type":"module"}\n')
-    p = subprocess.run([npm, "install", "--no-audit", "--no-fund", "--silent", *PACKAGES], cwd=d,
+    p = subprocess.run([npm, "install", "--no-audit", "--no-fund", "--silent", *packages], cwd=d,
                        capture_output=True, text=True, timeout=300)
     if p.returncode != 0:
-        raise Skip(f"npm install {' '.join(PACKAGES)} failed: {(p.stderr or p.stdout).strip()[-300:]}")
+        raise Skip(f"npm install {' '.join(packages)} failed: {(p.stderr or p.stdout).strip()[-300:]}")
     return d
 
 
 def parse_flow(stdout: str) -> dict:
     """The flow's rows: PASS/FAIL lines, the sessions and profiles it made, its timings."""
-    out = {"passed": [], "failed": [], "created": [], "profiles": [], "times": {}}
+    out = {"passed": [], "failed": [], "created": [], "profiles": [], "anchor_profiles": [], "times": {}}
     for line in stdout.splitlines():
         if line.startswith("PASS  "):
             out["passed"].append(line[6:])
@@ -67,6 +88,8 @@ def parse_flow(stdout: str) -> dict:
             out["created"].append(line.split()[1])
         elif line.startswith("PROFILE "):
             out["profiles"].append(line.split()[1])
+        elif line.startswith("ANCHOR_PROFILE "):
+            out["anchor_profiles"].append(line.split(None, 1)[1].strip())
         elif line.startswith("TIME "):
             parts = line.split()
             if len(parts) == 3:
@@ -86,12 +109,13 @@ def _set_config(ctx, key, flag, value):
 
 
 @contextlib.contextmanager
-def compat_on(ctx):
-    """Both compat flags on for the check (each probed by its own list route), and back to how they were after."""
+def compat_on(ctx, probes=None):
+    """The compat flags on for the check (each probed by its own list route), and back to how they were after."""
+    probes = PROBES if probes is None else probes
     restore = {}
     key = None
     try:
-        for flag, probe in PROBES.items():
+        for flag, probe in probes.items():
             code, _, _ = ctx.req("GET", probe, retry_503=False, headers={"Authorization": f"Bearer {ctx.t.key}"})
             if code != 404:
                 continue
@@ -150,5 +174,50 @@ def browserbase_steel_sdk(ctx):
         detail = "; ".join(r["failed"]) or " | ".join(tail)
         raise Fail(f"{len(r['failed'])} of {len(r['passed']) + len(r['failed'])} rows failed (exit {rc}): {detail[:600]}")
     if len(r["passed"]) < 15:
+        raise Fail(f"only {len(r['passed'])} rows ran; the flow stopped early: {' | '.join(tail)[:300]}")
+    ctx.note(f"{len(r['passed'])} rows passed; {len(r['created'])} sessions made")
+
+
+@check("compat.kernel_browseruse_hyperbrowser_anchor_sdk", "compat", kind="correctness", cost="heavy", serial=True)
+def kernel_browseruse_hyperbrowser_anchor_sdk(ctx):
+    """The official Kernel, Browser Use, Hyperbrowser and Anchor SDKs against /compat/<vendor>: create, Playwright
+    through the returned CDP URL, a fresh URL on a read, live view or pages, end, a refused field in the vendor's error
+    shape, and a profile carrying a cookie into the next session (Kernel, Anchor)."""
+    node = shutil.which("node")
+    if not node:
+        raise Skip("no node on PATH")
+    d = sdk_dir(MORE_PACKAGES, "GIGA_COMPAT_BROWSERS_MORE_DIR")
+    ctx.reserve(4)
+    with browsers_on(ctx), compat_on(ctx, MORE_PROBES), tempfile.TemporaryDirectory(prefix="giga-compat-browsers-more-") as run_dir:
+        os.symlink(os.path.join(d, "node_modules"), os.path.join(run_dir, "node_modules"))
+        flow = os.path.join(run_dir, "browsers_more_ts.mjs")
+        shutil.copyfile(MORE_FLOW, flow)
+        env = {**os.environ, "PT_TOKEN": ctx.t.key, "PT_API_URL": ctx.t.api}
+        if os.environ.get("GIGA_COMPAT_BROWSERS_PROXY"):
+            env["PT_PROXY_COUNTRY"] = os.environ["GIGA_COMPAT_BROWSERS_PROXY"]
+        stdout, rc = "", None
+        try:
+            p = subprocess.run([node, flow], env=env, capture_output=True, text=True, timeout=FLOW_TIMEOUT_S, cwd=run_dir)
+            stdout, rc = p.stdout, p.returncode
+            tail = (p.stderr or "").strip().splitlines()[-3:]
+        except subprocess.TimeoutExpired as e:
+            stdout = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+            tail = [f"the flow ran past {FLOW_TIMEOUT_S} s"]
+        r = parse_flow(stdout)
+        # Whatever the flow made and did not end: deleted natively (a repeat delete is a no-op); an Anchor profile
+        # made by name, through Anchor's own route.
+        for bid in r["created"]:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", retry_503=False)
+        for pid in r["profiles"]:
+            ctx.req("DELETE", f"/v1/browsers/profiles/{pid}", retry_503=False)
+        for name in r["anchor_profiles"]:
+            ctx.req("DELETE", f"/compat/anchor/v1/profiles/{quote(name, safe='')}", retry_503=False, headers={"anchor-api-key": ctx.t.key})
+    for name, v in r["times"].items():
+        ctx.time(name, v)
+    ctx.metric("compat_browsers_more_rows_passed", len(r["passed"]))
+    if r["failed"] or rc != 0:
+        detail = "; ".join(r["failed"]) or " | ".join(tail)
+        raise Fail(f"{len(r['failed'])} of {len(r['passed']) + len(r['failed'])} rows failed (exit {rc}): {detail[:600]}")
+    if len(r["passed"]) < MORE_MIN_ROWS:
         raise Fail(f"only {len(r['passed'])} rows ran; the flow stopped early: {' | '.join(tail)[:300]}")
     ctx.note(f"{len(r['passed'])} rows passed; {len(r['created'])} sessions made")
