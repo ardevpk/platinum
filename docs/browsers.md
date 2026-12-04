@@ -141,6 +141,8 @@ context = pw.contexts[0] if pw.contexts else pw.new_context()
 
 Reuse the first context to see the cookies and storage already in the profile. A new context starts empty.
 
+To run a [browser-use](sdk/browser-use.md) agent on a browser, the Python SDK's `platinum.browser_use` adapter creates it, connects browser-use, and deletes or pauses it when the run ends.
+
 ### A browser always has a page
 
 A browser starts with one blank page (`about:blank`). It never starts on a New Tab page or loads a site by itself.
@@ -347,7 +349,7 @@ const capped = await client.browsers.create({ max_duration_minutes: 60 });
 console.log(capped.expires_at);
 ```
 ```python
-capped = client.request("POST", "/v1/browsers", json={"max_duration_minutes": 60})
+capped = client.browsers.create(max_duration_minutes=60)
 print(capped["expires_at"])
 ```
 ```bash
