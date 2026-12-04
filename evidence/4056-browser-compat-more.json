@@ -1,0 +1,92 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-compat-more",
+  "pr": 4056,
+  "commit": "357f23a7200fcd00eaffd2f83f39c7cfddf04acd",
+  "claim": "The official Kernel, Browser Use, Hyperbrowser and Anchor SDKs run on Platinum browsers by base URL alone: 26 of 26 TS and 26 of 26 Python SDK steps pass; 404 on main.",
+  "metrics": [
+    {
+      "name": "Kernel, Browser Use, Hyperbrowser and Anchor SDK + Playwright steps passing (browsers_more_ts.mjs)",
+      "unit": "rows",
+      "before": 0,
+      "n_before": 1,
+      "where_before": "dev",
+      "after": 26,
+      "n_after": 1,
+      "where_after": "local",
+      "source": "before: PT_TOKEN=(~/.config/pt-climb/dev.key) PT_API_URL=https://api-dev.platinum.dev node browsers_more_ts.mjs at Dev commit 0f287ea1cfff, 2026-12-04T19:20:26Z: all four suites FAIL with 404 no such route, done: 4 failed. after: the same flow at 357f23a72 against apps/api/src/compat/browsers/stubServer.fixture.ts with PT_STUB_CDP = a local Chromium 1255 and PT_SITE a local page: 26 PASS, done: 0 failed"
+    },
+    {
+      "name": "the four vendors' Python SDK steps passing (verify/compat/browsers_more_py.py)",
+      "unit": "rows",
+      "after": 26,
+      "n": 1,
+      "where": "local",
+      "source": "kernel 0.159.0, browser-use-sdk 3.12.1, hyperbrowser 1.16.0, anchorbrowser 1.0.1: PT_TOKEN=(stub key) PT_API_URL=(stubServer.fixture.ts) python3 -I verify/compat/browsers_more_py.py at 357f23a72: 26 PASS, done: 0 failed. The first run, before two fixes, failed the Hyperbrowser suite with pydantic ValidationError: SessionDetail liveUrl Field required"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/compat/browsers (contractMore.test.ts with the four real SDKs and Playwright, routesMore.test.ts, kernel/browseruse/hyperbrowser/anchor map.test.ts, and #4053's files)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 214 pass, 0 fail across 13 files at 357f23a72 (Playwright steps against Chromium 1255)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With createSession's soft-field fallback disabled (a vendor default the deployment does not serve is refused instead of dropped), contractMore.test.ts and routesMore.test.ts fail 13 of 35: every Browser Use create, every Anchor create, and the release and scope checks built on them."
+    },
+    {
+      "id": "verify/giga/checks_compat_browsers.py::compat.kernel_browseruse_hyperbrowser_anchor_sdk",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check compat.kernel_browseruse_hyperbrowser_anchor_sdk on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
+      "result": "not_run",
+      "fails_without_change": true,
+      "without_change": "Its flow (verify/compat/browsers_more_ts.mjs) against api-dev.platinum.dev at main 0f287ea1cfff: FAIL, the Kernel, Browser Use, Hyperbrowser and Anchor routes answer 404 no such route."
+    },
+    {
+      "id": "verify/giga/test_compat_browsers.py (12 oracle tests: flow parsing incl. Anchor profiles by name, the four flags switched on and put back, the SDK directories, both checks registered)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_compat_browsers: Ran 12 tests, OK",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/compat/browsers_more_py.py (the four Python SDKs against stubServer.fixture.ts)",
+      "kind": "e2e",
+      "command": "python3 -I verify/compat/browsers_more_py.py against bun src/compat/browsers/stubServer.fixture.ts at 357f23a72: 26 PASS, 0 FAIL",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before Hyperbrowser details always carried liveUrl, its suite failed with pydantic ValidationError (SessionDetail liveUrl Field required) on a stopped session's read."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "357f23a7200f",
+      "result": "pass",
+      "detail": "Local at this commit: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 33 src/compat unit files ok one process per file under bun 1.4.2 (521 pass, 0 fail); config, openapi and jsonBodyCap tests 96 pass; web docs, links and llms tests 14 pass.",
+      "source": "bunx tsc --noEmit -p apps/api; scripts/test-files.sh over src/compat; bun test src/config.*.test.ts src/openapi src/jsonBodyCap; bun test in apps/web/test (docs-python-calls, docs-links, app-docs-links, llms-txt, llms-corpus, docs-md-rewrites)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the lane run of compat.kernel_browseruse_hyperbrowser_anchor_sdk on this head",
+      "why": "It needs browser hosts and the change deployed; it runs once the lane takes the PR, and its result goes in tests[1] then."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs when the release train takes it, after #4053."
+    },
+    {
+      "what": "live-dev create and connect latency through the four SDKs on the managed residential proxy",
+      "why": "Development serves main until #4053 and this PR merge; the flow measures it then with PT_PROXY_COUNTRY=US (TIME rows per vendor)."
+    }
+  ],
+  "rollback": "Turn off flags.compat_kernel_enabled, flags.compat_browser_use_enabled, flags.compat_hyperbrowser_enabled and flags.compat_anchor_enabled (each prefix answers 404 at once), or revert the PR. No migration.",
+  "links": [
+    "docs/sdk/browser-vendors.md",
+    "packages/compat-matrix.json",
+    "verify/compat/browsers_more_ts.mjs",
+    "verify/compat/browsers_more_py.py",
+    "https://github.com/kortix-ai/platinum/pull/4056"
+  ]
+}
