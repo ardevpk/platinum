@@ -30,8 +30,8 @@ func TestRestorePathsResumeOnlyAnAnsweringVMM(t *testing.T) {
 
 func TestResumeAlreadyRunningIsTheOnlyForgivenAnswer(t *testing.T) {
 	for out, want := range map[string]bool{
-		"Error: VM is not Paused":   true,
-		"VM state: Running":         true,
+		"Error: VM is not Paused": true,
+		"VM state: Running":       true,
 		"[2026-12-04T22:27:48Z ERROR ch_remote] Error opening HTTP socket: Connection refused (os error 111)": false,
 		"": false,
 	} {
