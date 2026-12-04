@@ -594,15 +594,6 @@ export type MouseType = 'mousePressed' | 'mouseReleased' | 'mouseMoved';
  *  (1 left, 2 right, 4 middle). */
 export const heldButton = (buttons: number) => (buttons & 1 ? 'left' : buttons & 2 ? 'right' : buttons & 4 ? 'middle' : 'none');
 
-/**
- * Whether a mouse event on the live view takes control. Watching, a press on the page takes it
- * (and is then delivered: the person clicked the page to use it), so control is never behind a
- * toggle only. Nothing takes control while the view is not live, and a move or release never does.
- */
-export function pressTakesControl(type: MouseType, interacting: boolean, isLive: boolean): boolean {
-  return !interacting && isLive && type === 'mousePressed';
-}
-
 /** Input.dispatchMouseEvent's parameters for a press, release or move. A press carries its click
  *  count (2 for a double-click); a move carries the held button, so a drag drags. */
 export function mouseParams(type: MouseType, e: Mods & { clientX: number; clientY: number; button: number; buttons: number; detail: number }, r: Rect, v: Viewport, o: InputOpts = {}) {

@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  OWNER_CALL_MS, OWNER_METHODS, heldButton, isPasteKey, keyParams, refusal, linkFromFragment, modifiers, mouseParams, pressTakesControl, normalizeAddress, openLiveSession, ownerChannel, toPage, wheelParams,
+  OWNER_CALL_MS, OWNER_METHODS, heldButton, isPasteKey, keyParams, refusal, linkFromFragment, modifiers, mouseParams, normalizeAddress, openLiveSession, ownerChannel, toPage, wheelParams,
   type LiveSnapshot, type OwnerChannel, type SocketLike,
 } from '../app/dashboard/live-session';
 
@@ -263,14 +263,6 @@ test('with no tab shown, an address opens a new tab on it; a refused tab says wh
   // The address it was for, and the browser's own reason; the address bar shows the same words.
   assert.match(String(h.state.note), /could not open https:\/\/no\.example\/: refused by the filter/);
   assert.equal(h.state.navError, h.state.note);
-});
-
-test('watching, a press on the live page takes control; nothing else does', () => {
-  assert.equal(pressTakesControl('mousePressed', false, true), true);
-  assert.equal(pressTakesControl('mousePressed', true, true), false);   // already driving: just delivered
-  assert.equal(pressTakesControl('mousePressed', false, false), false); // not live: nothing to drive
-  assert.equal(pressTakesControl('mouseMoved', false, true), false);    // hovering only watches
-  assert.equal(pressTakesControl('mouseReleased', false, true), false);
 });
 
 test('a browser whose only page is Chromium\'s own is empty, not connecting; the first web page leaves that state', async () => {
