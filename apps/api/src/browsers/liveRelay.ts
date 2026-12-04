@@ -449,6 +449,15 @@ function announceAgain(ws: Ws, agent: AgentState, which: RefusedContext, block: 
   if (out !== null) { try { ws.send(out); } catch { /* closed */ } }
 }
 
+/** A message either way with no hold on the agent's connection: the record of contexts announced
+ *  again during the last hold is done with, so a hold that comes back under the same id (as a
+ *  fence's does) announces again. */
+function unheld(agent: AgentState) {
+  if (agent.announcedIn === undefined) return;
+  agent.announced.clear();
+  agent.announcedIn = undefined;
+}
+
 /** A withheld answer (parsed): if it answers an evaluation that named a context (noteInflight),
  *  that context announced again, at most once per context during the hold, however many answers
  *  to it are withheld. */
@@ -509,9 +518,7 @@ function agentClient(ws: Ws, own: Own, agent: AgentState) {
       if (typeof m !== 'string') return ws.send(m);
       trackContexts(agent, m);
       const gate = activeGate(ws.data.sbxId);
-      // No hold: the record of contexts announced again during one is done with (a hold that
-      // comes back under the same id, as a fence's does, starts it afresh).
-      if (!gate && agent.announcedIn !== undefined) { agent.announced.clear(); agent.announcedIn = undefined; }
+      if (!gate) unheld(agent);
       // An answer settles a noted evaluation; under block "all" it is withheld first (announceWithheld takes its note).
       if (gate?.block !== 'all') settleInflight(agent, m);
       if (!gate && !own.pending.size && !own.remap.size) return ws.send(m);
@@ -630,7 +637,7 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
   // What goes on to Chromium under the agent's own id is noted (noteInflight): all of it with no
   // hold (the gateway forwards it), and what block "input" lets through. Under block "all"
   // evaluations are refused, and what goes on does under ids of the relay's.
-  if (!gate) { if (tag.agent) noteInflight(tag.agent, t); return false; }
+  if (!gate) { if (tag.agent) { unheld(tag.agent); noteInflight(tag.agent, t); } return false; }
   const v = gateCommand(t, { id: gate.id, block: gate.block }, tag.agent?.gate);
   if ('reply' in v) {
     try { ws.send(v.reply); } catch { /* closed */ }

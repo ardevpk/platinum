@@ -31,12 +31,13 @@
 // exception, log entry, dialog text, DOM or accessibility event. Live links are never gated:
 // they are the person's (liveRelay.ts).
 //
-// Every refusal names the handoff and says to retry once it ends, in a shape the agent's client
-// passes on as it is: the agent's script (Runtime.evaluate, Runtime.callFunctionOn) is answered
-// as the script throwing it, since Playwright turns any CDP error there into "Execution context
-// was destroyed" (thrownAnswer); under block "input" a refused action carries to the lookup a
-// Playwright locator action retries with (GateState); and a context a refused Runtime.evaluate
-// named is announced again (RefusedContext), so Playwright does not keep the refusal past it.
+// Every refusal says why the agent is held (a handoff: its id) and when to retry, in a shape the
+// agent's client passes on as it is: the agent's script (Runtime.evaluate, Runtime.callFunctionOn)
+// is answered as the script throwing it, since Playwright turns any CDP error there into
+// "Execution context was destroyed" (thrownAnswer); under block "input" a refused action carries
+// to the lookup a Playwright locator action retries with (GateState); and a context a refused
+// Runtime.evaluate named is announced again (RefusedContext), so Playwright does not keep the
+// refusal past it.
 
 import type { Socket } from 'node:net';
 

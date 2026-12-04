@@ -713,3 +713,22 @@ test('block "all": the once-per-hold record of contexts announced again starts a
   expect(episode()).toEqual(['answer', 'Runtime.executionContextCreated']);
   expect(episode()).toEqual(['answer', 'Runtime.executionContextCreated']);
 });
+
+test('block "all": the once-per-hold record also starts afresh when the agent sends something with no hold, though Chromium sends it nothing meanwhile', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin: 'https://a.example', name: '', uniqueId: 'u1', auxData: { isDefault: true, type: 'default', frameId: 'F' } } }, sessionId: 'S' }));
+  const episode = (id: number) => {
+    // Sent with no hold (it is also what is noted), and nothing from Chromium between holds.
+    expect(cdpMessage(ws, msg({ id, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 1 }, sessionId: 'S' }))).toBe(false);
+    _test.gates.set('sbx_A', handoff({ id: 'unconfirmed', block: 'all' }));
+    const n = s.toClient.length;
+    client.send(msg({ id, sessionId: 'S', result: { result: { type: 'object', objectId: 'o' } } }));
+    _test.gates.delete('sbx_A');
+    return s.toClient.slice(n).map((m) => JSON.parse(m).method ?? 'answer');
+  };
+  expect(episode(7)).toEqual(['answer', 'Runtime.executionContextCreated']);
+  expect(episode(8)).toEqual(['answer', 'Runtime.executionContextCreated']);
+});
