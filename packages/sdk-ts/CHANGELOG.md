@@ -8,6 +8,9 @@
   `web_bot_auth_key_id`.
 - `browsers.create({ cdp_access: 'restricted' })` creates a browser whose CDP clients can drive pages but cannot read its
   cookies, request bodies or files. The create's answer carries `cdp_access`.
+- `browsers.liveUrl(id, { mode })` mints a live link (`url` to show or embed, `cdp_url` for your own viewer) that only
+  watches (`view`) or also sends input (`control`); `browsers.revokeLiveUrl` cuts one off. `browsers.handoff.start|get|complete`
+  hands the browser to a person and holds the agent's input until it ends.
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
 - `browsers.create({ metadata })` and `browsers.profiles.create(name, { metadata })` tag a browser or a saved profile with
@@ -20,6 +23,9 @@
   `browsers.saveProfile(id, profileId, { format: 'full' })` keep a browser's whole Chromium profile directory as versions
   (the save restarts its Chromium: `chromium_restarted`). `browsers.profiles.uploadArchive`, `downloadArchive`, `versions` and
   `rollback`. A profile carries `format` and `archive`.
+- `browsers.create({ max_duration_minutes: 60, on_expire: 'delete' })` caps how long a browser runs in one go: at
+  `expires_at` the server pauses it, or deletes it with `on_expire: 'delete'`. A browser carries `max_duration_minutes`,
+  `on_expire` and `expires_at`.
 - `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
   `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
 
