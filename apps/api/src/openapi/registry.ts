@@ -216,6 +216,11 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      started_in_ms: {
+        type: ['integer', 'null'], minimum: 0,
+        description: 'How long the create took, in milliseconds: from the request to the browser taking CDP connections. '
+          + 'null while it starts, and for a browser that never became ready.',
+      },
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
       record: { type: 'boolean', description: 'Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.' },
       viewport: {
@@ -223,7 +228,7 @@ export const COMPONENTS: Record<string, JSON> = {
         properties: { width: { type: 'integer' }, height: { type: 'integer' } }, required: ['width', 'height'],
       },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata', 'record', 'viewport'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata', 'record', 'viewport'],
   },
   BrowserRecording: {
     type: 'object',

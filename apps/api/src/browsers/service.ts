@@ -106,6 +106,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     // The page's viewport the create asked for; null: the fingerprint's drawn window.
     viewport: b.viewport ?? null,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
+    // How long its create took: from the request (the row is made first) to taking CDP connections.
+    started_in_ms: b.readyAt ? Math.max(0, b.readyAt.getTime() - b.createdAt.getTime()) : null,
   };
 }
 type BrowserView = ReturnType<typeof view>;
