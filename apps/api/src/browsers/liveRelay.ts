@@ -45,6 +45,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
+import { createWsBudget } from '../../../edge/src/wsBudget';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
 import { BROWSER_PORT } from './image';
@@ -54,7 +55,7 @@ import {
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
-  evaluationAnswer, filter, gateCommand, heldBy, judgeEvent, newGateState, parseMessage, POLICIES, screencastFrame, stripAnswer, thrownAnswer,
+  evaluationAnswer, filter, gateCommand, heldBy, judgeEvent, namedContext, newGateState, parseMessage, POLICIES, screencastFrame, stripAnswer, thrownAnswer,
   type FilterState, type GateState, type HandoffBlock, type LiveMode, type RefusedContext,
 } from './liveScope';
 
@@ -85,10 +86,18 @@ type LiveState = {
  *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
  *  the relay's own (negative, from the same counter) and mapped back to the agent's on answer. */
 type Own = { next: number; pending: Set<number>; remap: Map<number, unknown> };
-/** An agent's connection: the gate's state for it (liveScope.ts GateState), and its execution
+/** An agent's connection: the gate's state for it (liveScope.ts GateState); its execution
  *  contexts as Chromium announced them (trackContexts), by session ('' for the browser's own)
- *  and id. */
-type AgentState = { gate: GateState; contexts: Map<string, { sessionId: string; context: Context }> };
+ *  and id, each with the bytes it holds of the context budget; the bytes it holds in all, and
+ *  its sandbox, which they are charged to; its evaluations that named a context, by session and
+ *  command id (noteInflight); and the contexts announced again after a withheld answer during
+ *  the handoff `announcedIn`. */
+type AgentState = {
+  gate: GateState; sbx: string; heldBytes: number;
+  contexts: Map<string, { sessionId: string; context: Context; bytes: number }>;
+  inflight: Map<string, RefusedContext>;
+  announced: Set<string>; announcedIn?: string;
+};
 type CdpTag = { live?: LiveState; agent?: AgentState; own: Own };
 const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp;
 
@@ -173,11 +182,16 @@ function pollOnce(): Promise<void> {
   return polling;
 }
 
+/** Closed connections leave: what an agent's held of the context budget goes back. */
+function sweep() {
+  for (const s of sockets) if (s.readyState >= 2) { releaseContexts(tagOf(s)?.agent); sockets.delete(s); }
+}
+
 function track(ws: Ws) {
   sockets.add(ws);
   if (timer) return;
   timer = setInterval(() => {
-    for (const s of sockets) if (s.readyState >= 2) sockets.delete(s);
+    sweep();
     if (!sockets.size) { clearInterval(timer!); timer = null; return; }
     void pollOnce();
   }, POLL_MS);
@@ -255,7 +269,7 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   }
   if (data.previewPort !== BROWSER_PORT) return;
   const own: Own = { next: -1, pending: new Set(), remap: new Map() };
-  const agent: AgentState = { gate: newGateState(), contexts: new Map() };
+  const agent: AgentState = { gate: newGateState(), sbx: data.sbxId, heldBytes: 0, contexts: new Map(), inflight: new Map(), announced: new Set() };
   d.cdp = { agent, own };
   d.wrapClient = (ws) => { track(ws); return agentClient(ws, own, agent); };
   await ensureFresh();
@@ -309,13 +323,23 @@ const withheld = (m: any, gateId: string) => {
  *  starts so, and no other message of the agent's is parsed for this. */
 const CONTEXT_EVENT = '{"method":"Runtime.executionContext';
 const DETACHED_EVENT = '{"method":"Target.detachedFromTarget"';
-/** What one connection may keep, whatever the page or the agent names its contexts: an event
- *  larger than CONTEXT_EVENT_MAX is not kept (Chromium's own are a few hundred bytes; an isolated
- *  world's name is the agent's to choose, up to the message cap), and at most CONTEXTS_MAX
- *  contexts, the oldest going first. So a connection keeps at most CONTEXTS_MAX x
- *  CONTEXT_EVENT_MAX of them, however many sessions it attaches. */
-export const CONTEXT_EVENT_MAX = 4096;
-export const CONTEXTS_MAX = 512;
+/** What the relay keeps of an agent's contexts, whatever the page or the agent names them: an
+ *  event larger than CONTEXT_EVENT_MAX is not kept (Chromium's own are a few hundred bytes, and
+ *  the worlds Playwright and Puppeteer make have names under 64 characters; an isolated world's
+ *  name is the agent's to choose, up to the message cap); a connection keeps at most CONTEXTS_MAX,
+ *  the oldest going first; and every kept context is charged to its sandbox and to this process
+ *  (contextBudget), so neither many sessions nor many connections can grow it past
+ *  CONTEXT_BYTES_PER_SANDBOX and CONTEXT_BYTES. A context the budget refuses is not kept (it is
+ *  not announced again: its client may keep a refused set-up until the page navigates). */
+export const CONTEXT_EVENT_MAX = 1024;
+export const CONTEXTS_MAX = 256;
+export const CONTEXT_BYTES_PER_SANDBOX = 1024 * 1024;
+export const CONTEXT_BYTES = 64 * 1024 * 1024;
+const contextBudget = createWsBudget({ maxBytes: CONTEXT_BYTES, maxPerSandboxBytes: CONTEXT_BYTES_PER_SANDBOX });
+/** A kept context's charge: the event's text, and the entry around it. */
+const CONTEXT_ENTRY_BYTES = 128;
+/** Evaluations naming a context kept per connection, the latest first to stay. */
+const INFLIGHT_MAX = 256;
 
 /** An execution context as an announcement needs it: Chromium's description, its fields only. */
 type Context = { id: number; origin?: string; name?: string; uniqueId?: string; auxData?: { frameId?: string; isDefault?: boolean; type?: string } };
@@ -328,14 +352,27 @@ function slim(c: any): Context {
   };
 }
 const contextKey = (sessionId: string, id: number) => `${sessionId}\n${id}`;
-function dropSession(cx: AgentState['contexts'], sessionId: string) {
-  for (const [k, v] of cx) if (v.sessionId === sessionId) cx.delete(k);
+function forget(agent: AgentState, k: string) {
+  const v = agent.contexts.get(k);
+  if (!v) return;
+  agent.contexts.delete(k);
+  agent.heldBytes -= v.bytes;
+  contextBudget.give(agent.sbx, v.bytes);
+}
+function dropSession(agent: AgentState, sessionId: string) {
+  for (const [k, v] of agent.contexts) if (v.sessionId === sessionId) forget(agent, k);
+}
+/** A connection gone: what it held of the context budget goes back. */
+function releaseContexts(agent: AgentState | undefined) {
+  if (!agent) return;
+  for (const k of [...agent.contexts.keys()]) forget(agent, k);
+  agent.inflight.clear();
 }
 
 /** One Chromium message to an agent: its execution contexts as announced (created, destroyed,
  *  cleared, and a session's when it detaches), with or without a handoff, so a context a handoff
  *  refuses a Runtime.evaluate in, even one made before it, can be announced again. */
-function trackContexts(cx: AgentState['contexts'], text: string) {
+function trackContexts(agent: AgentState, text: string) {
   if (!text.startsWith(CONTEXT_EVENT) && !text.startsWith(DETACHED_EVENT)) return;
   const created = text.startsWith('{"method":"Runtime.executionContextCreated"');
   if (created && text.length > CONTEXT_EVENT_MAX) return;
@@ -346,38 +383,73 @@ function trackContexts(cx: AgentState['contexts'], text: string) {
     const c = m.params?.context;
     if (!c || typeof c !== 'object' || !Number.isSafeInteger(c.id)) return;
     const k = contextKey(sid, c.id);
-    cx.delete(k);
-    if (cx.size >= CONTEXTS_MAX) cx.delete(cx.keys().next().value!);
-    cx.set(k, { sessionId: sid, context: slim(c) });
+    forget(agent, k);
+    if (agent.contexts.size >= CONTEXTS_MAX) forget(agent, agent.contexts.keys().next().value!);
+    const bytes = text.length + CONTEXT_ENTRY_BYTES;
+    if (!contextBudget.take(agent.sbx, bytes)) return;
+    agent.contexts.set(k, { sessionId: sid, context: slim(c), bytes });
+    agent.heldBytes += bytes;
   } else if (m.method === 'Runtime.executionContextDestroyed') {
-    if (Number.isSafeInteger(m.params?.executionContextId)) cx.delete(contextKey(sid, m.params.executionContextId));
+    if (Number.isSafeInteger(m.params?.executionContextId)) forget(agent, contextKey(sid, m.params.executionContextId));
   } else if (m.method === 'Runtime.executionContextsCleared') {
-    dropSession(cx, sid);
+    dropSession(agent, sid);
   } else if (m.method === 'Target.detachedFromTarget' && typeof m.params?.sessionId === 'string') {
-    dropSession(cx, m.params.sessionId);
+    dropSession(agent, m.params.sessionId);
   }
 }
 
-/** Execution contexts announced again, each as Runtime.executionContextCreated as Chromium
- *  announced it, judged as any event of the handoff: the one a refused Runtime.evaluate named,
- *  right after the refusal, or every one of a session, right after a withheld evaluation's answer
- *  (which does not say which context it ran in). Playwright keeps the outcome of the evaluate
- *  that sets a context up for the context's life (liveScope.ts RefusedContext); the announcement
- *  replaces the context with a fresh one, so the refusal is reported once and the next evaluate,
- *  during the handoff or after it, sets the context up again, with no reconnect and no
- *  navigation. Playwright dispatches each CDP message in a task of its own (setImmediate), so
- *  the refusal has settled before the announcement is read. A worker's context Playwright reads
- *  once (session.once), so a worker keeps a refused set-up until it restarts. */
-function announceAgain(ws: Ws, agent: AgentState, which: RefusedContext | { session: string }, block: HandoffBlock) {
-  const sid = 'session' in which ? which.session : which.sessionId ?? '';
-  const pick = 'session' in which ? () => true
-    : which.contextId !== undefined ? (c: Context) => c.id === which.contextId : (c: Context) => c.uniqueId === which.uniqueContextId;
-  for (const { sessionId, context } of [...agent.contexts.values()]) {
-    if (sessionId !== sid || !pick(context)) continue;
-    const event = { method: 'Runtime.executionContextCreated', params: { context: structuredClone(context) }, ...(sid ? { sessionId: sid } : {}) };
-    const out = judgeEvent(event, JSON.stringify(event), block);
-    if (out !== null) { try { ws.send(out); } catch { /* closed */ } }
-  }
+/** One of the agent's commands, with or without a handoff: an evaluation that names an execution
+ *  context (liveScope.ts namedContext: how Playwright and Puppeteer set a context up) is kept by
+ *  session and command id, so that if its answer is withheld (the handoff began while it ran), the
+ *  context it named, and only that one, is announced again. Parsed only when its text names both
+ *  an evaluation and a context; the latest INFLIGHT_MAX are kept, and an answer withheld takes
+ *  its own. A spelling the text test misses (a JSON escape) is not kept, and its context is not
+ *  announced again: nothing is decided on the text but whether to parse. */
+function noteInflight(agent: AgentState, t: string) {
+  if (!(t.includes('"Runtime.evaluate"') || t.includes('"Runtime.callFunctionOn"'))) return;
+  if (!(t.includes('"contextId"') || t.includes('"uniqueContextId"') || t.includes('"executionContextId"'))) return;
+  const m = parseMessage(t);
+  const named = namedContext(m);
+  if (!named || !Number.isSafeInteger(m.id)) return;
+  const k = contextKey(named.sessionId ?? '', m.id);
+  agent.inflight.delete(k);
+  if (agent.inflight.size >= INFLIGHT_MAX) agent.inflight.delete(agent.inflight.keys().next().value!);
+  agent.inflight.set(k, named);
+}
+
+/** The execution context `which` names, announced again (Runtime.executionContextCreated as
+ *  Chromium announced it, judged as any event of the handoff), if it still exists: right after a
+ *  refused evaluation that named it, or after the withheld answer to one sent before the handoff
+ *  (noteInflight). Playwright keeps the outcome of the evaluate that sets a context up for the
+ *  context's life (liveScope.ts RefusedContext); the announcement replaces the context with a
+ *  fresh one, so the refusal is reported once and the next evaluate, during the handoff or after
+ *  it, sets the context up again, with no reconnect and no navigation. Playwright dispatches
+ *  each CDP message in a task of its own (setImmediate), so the refusal has settled before the
+ *  announcement is read. Only that context: a replaced context takes the handles Playwright
+ *  made in it (an ElementHandle the agent kept) with it. A worker's context Playwright reads once
+ *  (session.once), so a worker keeps a refused set-up until it restarts. */
+function announceAgain(ws: Ws, agent: AgentState, which: RefusedContext, block: HandoffBlock) {
+  const sid = which.sessionId ?? '';
+  const c = which.contextId !== undefined ? agent.contexts.get(contextKey(sid, which.contextId))?.context
+    : [...agent.contexts.values()].find((v) => v.sessionId === sid && v.context.uniqueId === which.uniqueContextId)?.context;
+  if (!c) return;
+  const event = { method: 'Runtime.executionContextCreated', params: { context: structuredClone(c) }, ...(sid ? { sessionId: sid } : {}) };
+  const out = judgeEvent(event, JSON.stringify(event), block);
+  if (out !== null) { try { ws.send(out); } catch { /* closed */ } }
+}
+
+/** A withheld answer (parsed) to an evaluation that named a context: that context announced
+ *  again, at most once per context during the handoff, however many answers to it are withheld. */
+function announceWithheld(ws: Ws, agent: AgentState, o: any, gateId: string) {
+  const k = contextKey(typeof o.sessionId === 'string' ? o.sessionId : '', o.id);
+  const named = Number.isSafeInteger(o.id) ? agent.inflight.get(k) : undefined;
+  if (!named) return;
+  agent.inflight.delete(k);
+  if (agent.announcedIn !== gateId) { agent.announced.clear(); agent.announcedIn = gateId; }
+  const once = JSON.stringify([named.sessionId ?? '', named.contextId, named.uniqueContextId]);
+  if (agent.announced.has(once) || agent.announced.size >= INFLIGHT_MAX) return;
+  agent.announced.add(once);
+  announceAgain(ws, agent, named, 'all');
 }
 
 /** A live link's own discovery session: Target.setDiscoverTargets on its guest connection, once
@@ -411,7 +483,7 @@ function agentClient(ws: Ws, own: Own, agent: AgentState) {
     data: ws.data,
     send: (m: string | Uint8Array) => {
       if (typeof m !== 'string') return ws.send(m);
-      trackContexts(agent.contexts, m);
+      trackContexts(agent, m);
       const gate = activeGate(ws.data.sbxId);
       if (!gate && !own.pending.size && !own.remap.size) return ws.send(m);
       const o = parseMessage(m);
@@ -427,7 +499,7 @@ function agentClient(ws: Ws, own: Own, agent: AgentState) {
         if (o !== undefined && o.method === undefined && o.id !== undefined) {
           const sent = ws.send(withheld(o, gate.id));
           // It may be the evaluate that set a context up (one in flight when the handoff began).
-          if (evaluationAnswer(o)) announceAgain(ws, agent, { session: typeof o.sessionId === 'string' ? o.sessionId : '' }, 'all');
+          if (evaluationAnswer(o)) announceWithheld(ws, agent, o, gate.id);
           return sent;
         }
       } else if (back) return ws.send(JSON.stringify(back));
@@ -524,9 +596,11 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
     else try { ws.send(v.reply!); } catch { /* closed */ }
     return true;
   }
+  const t = text(message);
+  if (tag.agent) noteInflight(tag.agent, t);
   const gate = activeGate(ws.data.sbxId);
   if (!gate) return false;
-  const v = gateCommand(text(message), { id: gate.id, block: gate.block }, tag.agent?.gate);
+  const v = gateCommand(t, { id: gate.id, block: gate.block }, tag.agent?.gate);
   if ('reply' in v) {
     try { ws.send(v.reply); } catch { /* closed */ }
     if (v.context && tag.agent) announceAgain(ws, tag.agent, v.context, gate.block);
@@ -571,10 +645,11 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
 
 /** Tests: what this process knows, and a way to start clean. */
 export const _test = {
-  gates, sockets, pollOnce, started, ended, revoked,
+  gates, sockets, pollOnce, started, ended, revoked, sweep,
+  contextBudget: () => contextBudget.diagnostics(),
   markFresh() { lastPoll = Date.now(); },
   setDiscoveryStartMs(ms: number) { discoveryStartMs = ms; },
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */
   setPolling(on: boolean) { pollingOn = on; },
-  reset() { gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; discoveryStartMs = 10_000; if (timer) { clearInterval(timer); timer = null; } },
+  reset() { for (const s of sockets) releaseContexts(tagOf(s)?.agent); gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; discoveryStartMs = 10_000; if (timer) { clearInterval(timer); timer = null; } },
 };

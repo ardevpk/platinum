@@ -226,25 +226,32 @@ export type GateState = {
    *  the handoff that refused it and when. The session's next RETRY_LOOKUP during that handoff,
    *  within CARRY_MS, is answered with the same refusal, thrown, so a Playwright locator action
    *  ends with it instead of retrying until its timeout. A lookup on another session (another
-   *  tab), a later one, or one in another handoff goes on, and drops it. An action in an
-   *  out-of-process iframe looks its element up on the iframe's session, so it is not carried
-   *  to: Playwright retries it until its timeout, as without this. */
+   *  tab) goes on and leaves it be; the session's own lookup later than CARRY_MS, or in another
+   *  handoff, goes on and drops it. An action in an out-of-process iframe looks its element up
+   *  on the iframe's session, so it is not carried to: Playwright retries it until its timeout,
+   *  as without this. */
   refusedAction: Map<string, { gate: string; message: string; at: number }>;
 };
 export const newGateState = (): GateState => ({ refusedAction: new Map() });
 const sessionOf = (m: any) => (typeof m.sessionId === 'string' ? m.sessionId : '');
 
-/** The execution context a refused Runtime.evaluate named (its session, and contextId or
- *  uniqueContextId). Playwright sends one to set a context up (its utility and injected scripts:
- *  ExecutionContext.utilityScript, FrameExecutionContext.injectedScript) and keeps the outcome
- *  for the context's life: a refusal kept there would answer every later evaluate, click or fill
- *  in that context, after the handoff too, until the page navigates. The relay announces the
- *  context again right after the refusal (liveRelay.ts), so the client starts it afresh. */
+/** The execution context an evaluation (parsed) names, with its session: a Runtime.evaluate's
+ *  contextId or uniqueContextId, a Runtime.callFunctionOn's executionContextId. Playwright sends
+ *  a Runtime.evaluate naming one to set a context up (its utility and injected scripts:
+ *  ExecutionContext.utilityScript, FrameExecutionContext.injectedScript), Puppeteer a
+ *  callFunctionOn (its PuppeteerUtil), and each keeps the outcome for the context's life: a
+ *  refusal kept there would answer every later evaluate, click or fill in that context, after
+ *  the handoff too, until the page navigates. The relay announces the context again right after
+ *  a refusal, or a withheld answer, of one (liveRelay.ts), so the client starts it afresh. A
+ *  callFunctionOn on an object names none: a client keeps no set-up on its outcome. */
 export type RefusedContext = { sessionId?: string; contextId?: number; uniqueContextId?: string };
-function refusedContext(m: any): RefusedContext | undefined {
-  const p = m.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};
-  const named = Number.isSafeInteger(p.contextId) ? { contextId: p.contextId as number }
-    : typeof p.uniqueContextId === 'string' ? { uniqueContextId: p.uniqueContextId as string } : undefined;
+export function namedContext(m: any): RefusedContext | undefined {
+  const p = m?.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};
+  const named = m?.method === 'Runtime.evaluate'
+    ? (Number.isSafeInteger(p.contextId) ? { contextId: p.contextId as number }
+      : typeof p.uniqueContextId === 'string' ? { uniqueContextId: p.uniqueContextId as string } : undefined)
+    : m?.method === 'Runtime.callFunctionOn' && p.objectId === undefined && Number.isSafeInteger(p.executionContextId)
+      ? { contextId: p.executionContextId as number } : undefined;
   return named && { ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}), ...named };
 }
 
@@ -268,7 +275,7 @@ export function gateCommand(text: string, gate: Gate, st?: GateState): { forward
   if (handoffRefuses(gate.block, m.method)) {
     const message = `${m.method} is refused: ${held}`;
     if (EVALUATIONS.has(m.method)) {
-      const context = m.method === 'Runtime.evaluate' ? refusedContext(m) : undefined;
+      const context = namedContext(m);
       return { reply: thrownAnswer(id, m.sessionId, message), ...(context ? { context } : {}) };
     }
     if (st && gate.block === 'input' && RETRIED_ACTION(m.method)) {

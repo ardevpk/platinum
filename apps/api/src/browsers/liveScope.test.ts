@@ -312,9 +312,11 @@ test('handoff block "all": a refused Runtime.evaluate names the execution contex
   };
   expect(context({ id: 1, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 5 }, sessionId: 'S' })).toEqual({ sessionId: 'S', contextId: 5 });
   expect(context({ id: 2, method: 'Runtime.evaluate', params: { expression: 'setUp()', uniqueContextId: '-77.12' } })).toEqual({ uniqueContextId: '-77.12' });
-  // None: no context named (the session's default), a callFunctionOn (it names an object), or no number.
+  // None: no context named (the session's default), a callFunctionOn on an object, or no number.
   expect(context({ id: 3, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' })).toBeUndefined();
   expect(context({ id: 4, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o', executionContextId: 9 }, sessionId: 'S' })).toBeUndefined();
+  // A callFunctionOn with no object names its context (Puppeteer sets one up so).
+  expect(context({ id: 6, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', executionContextId: 9 }, sessionId: 'S' })).toEqual({ sessionId: 'S', contextId: 9 });
   expect(context({ id: 5, method: 'Runtime.evaluate', params: { expression: '1', contextId: '5' }, sessionId: 'S' })).toBeUndefined();
 });
 

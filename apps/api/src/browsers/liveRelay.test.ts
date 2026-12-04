@@ -3,7 +3,7 @@
 // active, the page's own Platinum.* calls, and the guest's events on their way to a link.
 
 import { beforeEach, expect, setSystemTime, test } from 'bun:test';
-import { _test, cdpMessage, CONTEXT_EVENT_MAX, CONTEXTS_MAX, tagCdpSocket } from './liveRelay';
+import { _test, cdpMessage, CONTEXT_BYTES_PER_SANDBOX, CONTEXT_EVENT_MAX, CONTEXTS_MAX, tagCdpSocket } from './liveRelay';
 import type { HandoffRecord, LiveClaims } from './live';
 
 type Sent = { toGuest: string[]; toClient: string[]; closed?: [number, string] };
@@ -510,12 +510,12 @@ test('block "input": the agent\'s refused click carries to its next handle looku
   expect(s.toGuest.slice(-3).map((m) => JSON.parse(m).id)).toEqual([10, 11, 12]);
 });
 
-test('an agent\'s execution contexts are kept small: Chromium\'s fields only, no outsized event, at most CONTEXTS_MAX per connection', async () => {
+test('an agent\'s execution contexts are kept small: Chromium\'s fields only, no outsized event, at most CONTEXTS_MAX per connection, charged to its sandbox', async () => {
   const { ws } = socket();
   _test.markFresh();
   await tagCdpSocket(ws.data);
   const client = ws.data.wrapClient(ws);
-  const kept = () => [...ws.data.cdp.agent.contexts.values()] as { sessionId: string; context: any }[];
+  const kept = () => [...ws.data.cdp.agent.contexts.values()] as { sessionId: string; context: any; bytes: number }[];
   const bytes = () => kept().reduce((n, v) => n + JSON.stringify(v.context).length, 0);
   // The review's PoC: an isolated world named with 1 MiB, announced on 64 sessions (each attach + Runtime.enable re-announces).
   const name = 'W'.repeat(1 << 20);
@@ -528,7 +528,7 @@ test('an agent\'s execution contexts are kept small: Chromium\'s fields only, no
   expect(bytes()).toBeLessThan(64 * 200);
   // Only the fields an announcement needs.
   client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 3, origin: 'https://a.example', name: 'w', uniqueId: 'u', extra: 'x'.repeat(100), auxData: { isDefault: false, type: 'isolated', frameId: 'F', extra: 'y' } } }, sessionId: 'S0' }));
-  expect(kept().at(-1)).toEqual({ sessionId: 'S0', context: { id: 3, origin: 'https://a.example', name: 'w', uniqueId: 'u', auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } });
+  expect(kept().at(-1)!.context).toEqual({ id: 3, origin: 'https://a.example', name: 'w', uniqueId: 'u', auxData: { isDefault: false, type: 'isolated', frameId: 'F' } });
   // However many sessions: at most CONTEXTS_MAX, the oldest going first, each event at most CONTEXT_EVENT_MAX.
   const near = 'n'.repeat(CONTEXT_EVENT_MAX - 300);
   for (let i = 0; i < 3 * CONTEXTS_MAX; i++) {
@@ -537,14 +537,34 @@ test('an agent\'s execution contexts are kept small: Chromium\'s fields only, no
   expect(kept().length).toBe(CONTEXTS_MAX);
   expect(kept().at(-1)!.context.id).toBe(10 + 3 * CONTEXTS_MAX - 1);
   expect(bytes()).toBeLessThanOrEqual(CONTEXTS_MAX * CONTEXT_EVENT_MAX);
-  // A detached session's go with it.
-  const t5 = kept().filter((v) => v.sessionId === 'T5').length;
-  expect(t5).toBeGreaterThan(0);
+  // What it keeps is charged to its sandbox: exactly what it holds.
+  const held = kept().reduce((n, v) => n + v.bytes, 0);
+  expect(_test.contextBudget().heldBytes).toBe(held);
+  // A detached session's go with it, and their charge.
+  const t5 = kept().filter((v) => v.sessionId === 'T5');
+  expect(t5.length).toBeGreaterThan(0);
   client.send(msg({ method: 'Target.detachedFromTarget', params: { sessionId: 'T5' } }));
   expect(kept().filter((v) => v.sessionId === 'T5').length).toBe(0);
+  expect(_test.contextBudget().heldBytes).toBe(held - t5.reduce((n, v) => n + v.bytes, 0));
+  // Many connections to one sandbox: together at most CONTEXT_BYTES_PER_SANDBOX; a closed one gives its share back.
+  const more = [];
+  for (let c = 0; c < 8; c++) {
+    const o = socket();
+    await tagCdpSocket(o.ws.data);
+    const oc = o.ws.data.wrapClient(o.ws);
+    for (let i = 0; i < CONTEXTS_MAX; i++) {
+      oc.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: i, origin: '://', name: near, uniqueId: `c${c}.${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: 'S' }));
+    }
+    more.push(o.ws);
+  }
+  expect(_test.contextBudget().busiestSandboxBytes).toBeLessThanOrEqual(CONTEXT_BYTES_PER_SANDBOX);
+  expect(_test.contextBudget().refusedSandbox).toBeGreaterThan(0);
+  for (const w of [ws, ...more]) w.readyState = 3;
+  _test.sweep();
+  expect(_test.contextBudget().heldBytes).toBe(0);
 });
 
-test('block "all": a withheld evaluation\'s answer is followed by every context of its session announced again (it may have set one up)', async () => {
+test('block "all": a withheld answer is followed by the one context its evaluation named announced again, once in the handoff; other contexts, and their handles, stay', async () => {
   const { ws, s } = socket();
   _test.markFresh();
   await tagCdpSocket(ws.data);
@@ -553,19 +573,51 @@ test('block "all": a withheld evaluation\'s answer is followed by every context 
   client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'S') }, sessionId: 'S' }));
   client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(2, 'S') }, sessionId: 'S' }));
   client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: ctx(3, 'D') }, sessionId: 'D' }));
-  // In flight when the handoff starts: Playwright setting a context up on S, and a DOM read on S.
+  // In flight when the handoff starts: Playwright setting context 1 up (a Runtime.evaluate naming it),
+  // Puppeteer setting context 3 up (a callFunctionOn naming it), an evaluate on an object (no
+  // context named: Playwright's page.evaluate), and a DOM read.
   cdpMessage(ws, msg({ id: 40, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 1 }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 43, method: 'Runtime.callFunctionOn', params: { functionDeclaration: 'setUp', executionContextId: 3 }, sessionId: 'D' }));
+  cdpMessage(ws, msg({ id: 42, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'utility' }, sessionId: 'S' }));
   cdpMessage(ws, msg({ id: 41, method: 'DOM.getDocument', params: {}, sessionId: 'S' }));
   _test.started(handoff({ block: 'all' }));
-  const n = s.toClient.length;
-  client.send(msg({ id: 40, sessionId: 'S', result: { result: { type: 'object', className: 'UtilityScript', objectId: 'o1' } } }));
   const why = 'the answer is withheld: a person has control of this browser (handoff hnd_A); retry once it ends';
-  expect(s.toClient.slice(n).map((m) => JSON.parse(m))).toEqual([
-    thrown(40, why, 'S'),
-    { method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'S') }, sessionId: 'S' },
-    { method: 'Runtime.executionContextCreated', params: { context: ctx(2, 'S') }, sessionId: 'S' },
+  const out = (send: () => void) => { const n = s.toClient.length; send(); return s.toClient.slice(n).map((m) => JSON.parse(m)); };
+  expect(out(() => client.send(msg({ id: 40, sessionId: 'S', result: { result: { type: 'object', className: 'UtilityScript', objectId: 'o1' } } })))).toEqual([
+    thrown(40, why, 'S'), { method: 'Runtime.executionContextCreated', params: { context: ctx(1, 'S') }, sessionId: 'S' },
   ]);
-  // Any other answer withheld: no announcement.
-  client.send(msg({ id: 41, sessionId: 'S', result: { root: { nodeId: 1 } } }));
-  expect(s.toClient.slice(n + 3).map((m) => JSON.parse(m))).toEqual([{ id: 41, sessionId: 'S', error: { code: -32000, message: why } }]);
+  expect(out(() => client.send(msg({ id: 43, sessionId: 'D', result: { result: { type: 'object', objectId: 'u3' } } })))).toEqual([
+    thrown(43, why, 'D'), { method: 'Runtime.executionContextCreated', params: { context: ctx(3, 'D') }, sessionId: 'D' },
+  ]);
+  // No context named: nothing announced, so the handles the agent holds in its contexts stay.
+  expect(out(() => client.send(msg({ id: 42, sessionId: 'S', result: { result: { type: 'number', value: 1 } } })))).toEqual([thrown(42, why, 'S')]);
+  expect(out(() => client.send(msg({ id: 41, sessionId: 'S', result: { root: { nodeId: 1 } } })))).toEqual([{ id: 41, sessionId: 'S', error: { code: -32000, message: why } }]);
+});
+
+test('block "all": withheld answers do not amplify: many evaluations in flight naming contexts announce each context at most once in the handoff', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  // The review's withheld-amp shape: 250 worlds on one session, 1000 evaluations in flight before the handoff.
+  for (let i = 1; i <= 250; i++) client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: i, origin: '://', name: `w${i}`, uniqueId: `u${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: 'S' }));
+  for (let i = 0; i < 1000; i++) {
+    cdpMessage(ws, msg({ id: 1000 + i, method: 'Runtime.evaluate', params: { expression: 'new Promise(r => setTimeout(r, 1500))', awaitPromise: true, ...(i % 2 ? { contextId: 1 + (i % 250) } : {}) }, sessionId: 'S' }));
+  }
+  _test.started(handoff({ block: 'all' }));
+  const n = s.toClient.length;
+  for (let i = 0; i < 1000; i++) client.send(msg({ id: 1000 + i, sessionId: 'S', result: { result: { type: 'undefined' } } }));
+  const sent = s.toClient.slice(n).map((m) => JSON.parse(m));
+  const again = sent.filter((m) => m.method === 'Runtime.executionContextCreated');
+  expect(sent.length - again.length).toBe(1000);
+  // 500 named a context, the last 256 of them are kept (INFLIGHT_MAX), 125 distinct contexts among those.
+  expect(again.length).toBe(new Set(again.map((m) => m.params.context.id)).size);
+  expect(again.length).toBeLessThanOrEqual(256);
+  // A later handoff announces again: once per context per handoff.
+  _test.ended(handoff({ block: 'all', status: 'done' }));
+  cdpMessage(ws, msg({ id: 5000, method: 'Runtime.evaluate', params: { expression: '1', contextId: 7 }, sessionId: 'S' }));
+  _test.started(handoff({ id: 'hnd_B', block: 'all' }));
+  const m = s.toClient.length;
+  client.send(msg({ id: 5000, sessionId: 'S', result: { result: { type: 'number', value: 1 } } }));
+  expect(s.toClient.slice(m).map((x) => JSON.parse(x).method ?? 'answer')).toEqual(['answer', 'Runtime.executionContextCreated']);
 });

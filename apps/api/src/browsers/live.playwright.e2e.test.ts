@@ -302,3 +302,27 @@ test.skipIf(skip)('block "all": a context set up by an evaluate in flight when t
   expect(await page.evaluate<string>('document.title')).toBe('clicked');
   await page.close();
 }, 30_000);
+
+test.skipIf(skip)('block "all": handles the agent took before the handoff still work after it, past a withheld answer in their tab', async () => {
+  // The review's probe: an ElementHandle and a JSHandle taken before the handoff, and a
+  // page.evaluate in flight when it starts (withheld). Only a context whose set-up was refused or
+  // withheld is announced again; these were set up before, so their handles stay.
+  const { page } = await agentPage();
+  const el = (await page.$('#go'))!;
+  const body = await page.evaluateHandle('document.body');
+  const late = outcome(() => page.evaluate('new Promise((r) => setTimeout(() => r(1), 800))'));
+  await Bun.sleep(200);
+  const during = await handoff('hnd_PW_HANDLES', 'all', () => late);
+  await Bun.sleep(200);
+  const after = {
+    elEvaluate: await outcome(() => el.evaluate((e: any) => e.id)),
+    elClick: await outcome(() => el.click({ timeout: ACTION_TIMEOUT })),
+    bodyEvaluate: await outcome(() => body.evaluate((b: any) => b.tagName)),
+    evaluate: await outcome(() => page.evaluate('document.title')),
+  };
+  console.log(`[live pw] block all, handles: during ${told({ evaluate: during })}; after ${told(after)}`);
+  expect(during.error).toContain('the answer is withheld: a person has control of this browser (handoff hnd_PW_HANDLES); retry once it ends');
+  expect([after.elEvaluate.value, after.bodyEvaluate.value, after.evaluate.value]).toEqual(['go', 'BODY', 'clicked']);
+  expect(after.elClick.error).toBeUndefined();
+  await page.close();
+}, 30_000);
