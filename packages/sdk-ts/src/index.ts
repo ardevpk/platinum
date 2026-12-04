@@ -1054,6 +1054,8 @@ export interface BrowserLimits {
   pool: Record<'cpu' | 'ram_mb' | 'disk_gb', { used: number; cap: number }>;
   /** What a create that names no `idle_timeout_minutes` gets (0 = never). */
   default_idle_timeout_minutes: number;
+  /** The platform a create's fingerprint presents when neither it nor its profile names one. */
+  default_platform: 'linux' | 'windows' | 'mac';
   max_duration_minutes_max: number;
   /** Dollars per GiB, as billed now: through the managed (residential) proxy, both directions, on
    *  top of egress for bytes sent. */
@@ -1174,7 +1176,9 @@ export interface BrowserCreateOptions {
   profile_id?: string;
   /** The desktop the browser presents, drawn from the profile (else the browser): the same
    *  machine every time for one profile. `country` picks languages and timezone (give your
-   *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
+   *  proxy's exit country). `platform` defaults to the profile's pinned one, else
+   *  `limits().default_platform`; given, it wins for this browser only. `false`: Chromium as it
+   *  is, for a client that brings its own. */
   fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
   /** Route the browser through a proxy. Its timezone and languages follow the proxy's `country`,
    *  else the exit's country, and WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
@@ -1244,6 +1248,9 @@ export interface BrowserProfile {
   exportable: boolean;
   /** The profile's tags (`{}` for none). */
   metadata: Record<string, string>;
+  /** The machine the profile is pinned to: the first browser saved into it sets it, and browsers
+   *  started from it present it. `null` until then. */
+  fingerprint: { platform: 'linux' | 'windows' | 'mac' } | null;
 }
 
 /** Playwright's storageState JSON: what `context.storageState()` writes and

@@ -1478,6 +1478,13 @@
       "when": 1796334487438,
       "tag": "0220_volume_commit_attribution",
       "breakpoints": true
+    },
+    {
+      "idx": 229,
+      "version": "7",
+      "when": 1796388654767,
+      "tag": "0229_browser_pinned_machine",
+      "breakpoints": true
     }
   ]
 }

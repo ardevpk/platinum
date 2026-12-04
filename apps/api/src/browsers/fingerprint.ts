@@ -35,9 +35,46 @@ export type FingerprintInput = {
   timezone?: string;
   /** BCP 47, over the country's, e.g. "de-DE". */
   locale?: string;
-  /** Default linux: the guest's real OS, so its fonts, emoji and TCP stack agree with the UA. */
+  /** Left out: the profile's pinned platform, else browsers.default_platform (machineFor). */
   platform?: Platform;
 };
+
+/**
+ * The machine a browser is, apart from where it is: the seed its fingerprint is drawn from and its
+ * platform. Screen, cores, memory, GPU and OS version all follow from these two. The place
+ * (country, timezone, languages) is not part of it: it follows each browser's proxy or create.
+ *
+ * A saved profile is pinned to the machine of the first browser saved into it
+ * (browser_profiles.fingerprint), because sites tie a login to the device it was made on. A
+ * browser's own row records the machine it presents (browsers.fingerprint): `seed` is absent for
+ * one that presents Chromium as it is (no fingerprint), whose platform is the guest's own, linux.
+ */
+export type Machine = { platform: Platform; seed?: string };
+
+/** A stored machine (either column), or null for none or anything that is not one. */
+export function parseMachine(v: unknown): Machine | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const { platform, seed } = v as { platform?: unknown; seed?: unknown };
+  if (typeof platform !== 'string' || !PLATFORMS.includes(platform as Platform)) return null;
+  return typeof seed === 'string' && seed ? { platform: platform as Platform, seed } : { platform: platform as Platform };
+}
+
+/**
+ * The machine a new browser presents. The platform: the create's own fingerprint.platform, else the
+ * profile's pin, else `defaultPlatform` (browsers.default_platform). The seed: the profile's pinned
+ * seed, else the profile, else the browser. So every browser from a pinned profile is the machine
+ * the profile was saved from, and an explicit platform on a create still wins for that browser.
+ */
+export function machineFor(
+  input: { fingerprint?: FingerprintInput | false; profileId?: string; profilePin?: Machine | null },
+  browserId: string, defaultPlatform: Platform,
+): Required<Machine> {
+  const asked = input.fingerprint ? input.fingerprint.platform : undefined;
+  return {
+    seed: input.profilePin?.seed ?? input.profileId ?? browserId,
+    platform: asked ?? input.profilePin?.platform ?? defaultPlatform,
+  };
+}
 
 export type Fingerprint = {
   v: number;

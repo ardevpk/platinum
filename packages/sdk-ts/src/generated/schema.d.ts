@@ -1956,6 +1956,17 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux. */
+            fingerprint: components["schemas"]["BrowserProfileMachine"] | null;
+        };
+        /**
+         * @description The operating system a browser's fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.
+         * @enum {string}
+         */
+        BrowserPlatform: "linux" | "windows" | "mac";
+        /** @description The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile. */
+        BrowserProfileMachine: {
+            platform: components["schemas"]["BrowserPlatform"];
         };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
@@ -3245,6 +3256,8 @@ export interface components {
             pool: components["schemas"]["BrowserPoolUse"];
             /** @description The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never. */
             default_idle_timeout_minutes: number;
+            /** @description The platform a new browser's fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none. */
+            default_platform: components["schemas"]["BrowserPlatform"];
             /** @description The largest max_duration_minutes a create takes. */
             max_duration_minutes_max: number;
             prices: components["schemas"]["BrowserPrices"];
@@ -4959,7 +4972,7 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). */
                     profile_id?: string;
                     /**
                      * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
@@ -4976,7 +4989,7 @@ export interface operations {
                         /** @description BCP 47 locale such as de-DE, over the country's first language. */
                         locale?: string;
                         /**
-                         * @description Default linux: the browser's real OS, so its fonts and network stack agree with it.
+                         * @description The operating system the browser presents. Default: the profile's pinned platform (BrowserProfile.fingerprint), else the installation's default (GET /v1/browsers/limits default_platform). Given here, it wins for this browser and does not change the profile's pin.
                          * @enum {string}
                          */
                         platform?: "linux" | "windows" | "mac";

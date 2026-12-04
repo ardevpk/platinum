@@ -248,20 +248,20 @@ class CdpAccess(Enum):
     restricted = 'restricted'
 
 
-class BrowserProfile(BaseModel):
+class BrowserPlatform(Enum):
     """
-    A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
+    The operating system a browser's fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.
     """
-    id: str = Field(..., description='bpf_<ulid>')
-    name: str
-    cookie_count: int
-    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
-    state_bytes: int = Field(..., description='Size of the stored state JSON.')
-    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
-    created_at: str
-    updated_at: str
-    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
-    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
+    linux = 'linux'
+    windows = 'windows'
+    mac = 'mac'
+
+
+class BrowserProfileMachine(BaseModel):
+    """
+    The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile.
+    """
+    platform: BrowserPlatform
 
 
 class SameSite(Enum):
@@ -1635,6 +1635,23 @@ class BrowserWithCdpUrl(Browser):
     cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
 
 
+class BrowserProfile(BaseModel):
+    """
+    A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
+    """
+    id: str = Field(..., description='bpf_<ulid>')
+    name: str
+    cookie_count: int
+    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    state_bytes: int = Field(..., description='Size of the stored state JSON.')
+    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
+    created_at: str
+    updated_at: str
+    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
+    fingerprint: BrowserProfileMachine | None = Field(..., description='The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux.')
+
+
 class RootDisk(BaseModel):
     """
     Whether a sandbox that boots from a volume is saving its disk.
@@ -1788,5 +1805,6 @@ class BrowserLimits(BaseModel):
     browser_size: BrowserSize
     pool: BrowserPoolUse
     default_idle_timeout_minutes: int = Field(..., description="The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never.")
+    default_platform: BrowserPlatform = Field(..., description="The platform a new browser's fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none.")
     max_duration_minutes_max: int = Field(..., description='The largest max_duration_minutes a create takes.')
     prices: BrowserPrices

@@ -386,6 +386,7 @@ curl "$PT_API_URL/v1/browsers/limits" -H "Authorization: Bearer $PT_TOKEN"
 | `available` | Browsers that fit now, beside your other sandboxes. |
 | `pool` | `used` and `cap` of vCPU, memory and disk. |
 | `default_idle_timeout_minutes` | What a create without `idle_timeout_minutes` gets. |
+| `default_platform` | The [platform](#pick-a-platform) a create presents when neither it nor its profile names one. |
 | `prices` | Dollars per GiB, as billed now: `residential_gib_usd` through the managed proxy (both directions), on top of `egress_gib_usd` for bytes sent. |
 
 A browser is a sandbox of 2 vCPU, 2048 MB and 10 GB. Your sandboxes share the same pool. Both counts are for the region that answers.
@@ -689,7 +690,7 @@ Downloading needs an API key with `browsers:write`. The CLI writes the file with
 
 ### Manage profiles
 
-List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete` (`pt browser profile list | get | rm`). Reads show the name, cookie count, origins, size, `saved_at`, `exportable`, and `metadata`, never the values. Deleting a profile does not change browsers already started from it.
+List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete` (`pt browser profile list | get | rm`). Reads show the name, cookie count, origins, size, `saved_at`, `exportable`, `metadata`, and the [pinned machine](#keep-a-profile-on-one-machine) (`fingerprint`), never the values. Deleting a profile does not change browsers already started from it.
 
 | A profile holds | A profile does not hold |
 |---|---|
@@ -822,7 +823,7 @@ otherwise. So every browser you start from one profile is the same machine.
 | `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. Default: the proxy's `country` when you give one, else the country a lookup through the proxy finds. Either must be in this list; otherwise `US`. |
 | `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
 | `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
-| `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
+| `platform` | `windows`, `mac` or `linux`. Default: the profile's pinned platform, else `default_platform` from [`limits`](#running-browsers-and-your-limit) (`linux` today). |
 
 The fingerprint covers 200 countries. That is every ISO country of 100,000 people or more, and all
 of the EU and EEA. Each country leads with its main language, then English. Its timezones are
@@ -844,6 +845,35 @@ With a [proxy](#use-a-proxy), the fingerprint's `country` defaults to the proxy'
 While the fingerprint is on, `console.table` reaches your client as a `console.log` message. And
 while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives as its
 `Name: message` text. The page sees no difference.
+
+### Pick a platform
+
+Use `windows` when your agent visits many different sites. Windows is the most common desktop, so sites expect it. Some sites refuse or challenge a Linux desktop on the first request.
+
+```ts
+const browser = await client.browsers.create({ fingerprint: { platform: "windows" } });
+```
+```python
+browser = client.browsers.create(fingerprint={"platform": "windows"})
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"fingerprint": {"platform": "windows"}}'
+```
+
+The user agent, client hints, screen, GPU and speech voices all match the platform you pick. A create without `platform` presents `default_platform`, which `limits` returns.
+
+### Keep a profile on one machine
+
+Sites tie a login to the device it was made on. So a saved profile is pinned to one machine.
+
+- The first browser you save into a profile pins it. Later browsers from the profile present that platform, screen and hardware.
+- A later change to the default platform never moves a pinned profile.
+- Profiles made before pinning existed are pinned to `linux`, the default they were used under.
+- A `fingerprint.platform` on `create` wins for that browser only. The profile stays pinned to its first machine.
+- An uploaded state pins nothing. The first browser saved into the profile does.
+
+Profile reads show the pin as `fingerprint`, such as `{"platform": "linux"}`. It is `null` until a browser saves into the profile.
 
 ## CAPTCHAs
 

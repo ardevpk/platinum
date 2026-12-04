@@ -24,7 +24,7 @@ import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, 
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { cfgBool, K } from '../config';
+import { browserDefaultPlatform, cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -32,7 +32,10 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
-import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
+import {
+  checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES,
+  type Fingerprint, type FingerprintInput, type Machine,
+} from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
@@ -446,10 +449,13 @@ export type CdpAccess = 'full' | 'restricted';
 
 type CreateInput = {
   name?: string; idle_timeout_minutes?: number; region?: string;
-  /** Omitted: the default fingerprint (fingerprint.ts); false: none. */
+  /** Omitted: the default fingerprint (fingerprint.ts); false: none. Its platform, when given,
+   *  wins over the profile's pinned one for this browser (and does not re-pin the profile). */
   fingerprint?: FingerprintInput | false;
-  /** The saved profile the browser starts from: its fingerprint's seed. */
+  /** The saved profile the browser starts from: its fingerprint's seed, unless pinned to another. */
   profileId?: string;
+  /** The machine that profile is pinned to (profiles.ts profileForCreate), null when none yet. */
+  profilePin?: Machine | null;
   /** Paused (or deleted) once it has run this long in one go (limits.ts). */
   max_duration_minutes?: number; on_expire?: OnExpire;
   /** Checked by the route (proxy.ts checkProxy); resolved here once the browser has its id. */
@@ -496,11 +502,16 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
+  // The machine it presents (fingerprint.ts machineFor), drawn only for the current recipe's
+  // guest. It goes on the row for a save to pin; a browser without one presents Chromium as it
+  // is, on the guest's own OS.
+  const machine = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template
+    ? null : machineFor(input, id, browserDefaultPlatform());
   const inserted = await db.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    metadata: input.metadata ?? null,
+    metadata: input.metadata ?? null, fingerprint: machine ?? { platform: 'linux' },
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -511,7 +522,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
   }
-  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine) };
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
@@ -533,23 +544,25 @@ async function setUpProxy(
 
 async function initialize(
   auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
-  proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
+  proxy: ResolvedProxy | null = null, wbaToken: string | null = null, machine: Required<Machine> | null = null,
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
     // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
-    // The seed is the profile, so every browser started from it is the same machine; a browser
-    // without one is its own. Only the current recipe's guest reads the fingerprint's env.
+    // The machine (seed and platform) is the profile's pinned one, else the profile with the
+    // default platform, so every browser started from it is the same machine; a browser without
+    // one is its own (createBrowser, fingerprint.ts machineFor). Only the current recipe's guest
+    // reads the fingerprint's env: no machine, no fingerprint.
     // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
-    const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
+    const fpIn: FingerprintInput = { ...(input.fingerprint || {}), ...(machine ? { platform: machine.platform } : {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
     if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
     // Headful: the screen is the virtual display's and the window is maximized on it, so the
     // fingerprint says what the page will read (image.ts HEADFUL_SCREEN) rather than a drawn size.
     const draw = (fin: FingerprintInput): Fingerprint => {
-      const drawn = fingerprintFor(input.profileId ?? id, fin);
+      const drawn = fingerprintFor(machine?.seed ?? id, fin);
       return kind === 'headful' ? {
         ...drawn,
         screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
@@ -557,7 +570,7 @@ async function initialize(
         window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
       } : drawn;
     };
-    const fp = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null : draw(fpIn);
+    const fp = machine ? draw(fpIn) : null;
     // No place named by the caller or known from the proxy: the exit's, once the check finds it.
     const follow = fp && !fpIn.country && !fpIn.timezone && !fpIn.locale
       ? (geo: Geo) => geo.country && SUPPORTED_COUNTRIES.includes(geo.country)
@@ -749,6 +762,15 @@ export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView
   const usage = usageWanted() ? browserUsage(row, sbx?.cpu ?? null).catch(() => null) : Promise.resolve(null);
   const [v, u] = await Promise.all([checkedView(row, sbx), usage]);
   return { ...v, usage: u };
+}
+
+/** The machine a browser presents (its row's fingerprint, fingerprint.ts Machine), for a save to
+ *  pin on its profile. Null for a browser made before the row recorded it. 404 like a get. */
+export async function browserMachine(auth: AuthCtx, id: string): Promise<Machine | null> {
+  const [r] = await db.select({ fingerprint: browsers.fingerprint }).from(browsers)
+    .where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
+  if (!r) throw notFound();
+  return parseMachine(r.fingerprint);
 }
 
 /** The view right after an operation that already knows where Chromium stands. */

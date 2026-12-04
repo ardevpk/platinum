@@ -13,7 +13,12 @@
 //     the guest against Chromium's own DevTools endpoint;
 //   - export: a profile made or marked non-exportable (`exportable: false`, a
 //     "sealed profile" to the API) still loads, saves and uploads, but its
-//     state never leaves through a download, whoever asks. The mark is one way.
+//     state never leaves through a download, whoever asks. The mark is one way;
+//   - the pinned machine (fingerprint.ts Machine): the first save from a
+//     browser records the machine that browser presents (seed and platform), and
+//     every browser started from the profile presents it, so a site sees the
+//     login come back on the device it was made on whatever
+//     browsers.default_platform says later. Sealed or not, the same.
 // browsers/service.ts knows only that a create may carry a step to run before
 // the browser is handed out (prepare).
 //
@@ -23,7 +28,7 @@
 
 import { ulid } from 'ulid';
 import { z } from 'zod';
-import { and, count, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { orgScope } from '../api/_helpers';
@@ -32,7 +37,8 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import type { AuthCtx } from '../auth';
 import { browserProfiles } from './schema';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
-import { BrowserError, getBrowser } from './service';
+import { BrowserError, browserMachine, getBrowser } from './service';
+import { parseMachine, type Machine } from './fingerprint';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
 
@@ -113,11 +119,17 @@ const openState = (row: Row): string =>
 
 // ── store ───────────────────────────────────────────────────────────────────
 
+/** The pinned machine as reads show it: its platform only; null until a browser saves into it. */
+function machineView(r: Row): { platform: Machine['platform'] } | null {
+  const m = parseMachine(r.fingerprint);
+  return m ? { platform: m.platform } : null;
+}
+
 function view(r: Row) {
   return {
     id: r.id, name: r.name,
     cookie_count: r.cookieCount, origins: r.origins, state_bytes: r.stateBytes,
-    exportable: r.exportable, metadata: metadataView(r.metadata),
+    exportable: r.exportable, metadata: metadataView(r.metadata), fingerprint: machineView(r),
     saved_at: r.savedAt?.toISOString() ?? null,
     created_at: r.createdAt.toISOString(), updated_at: r.updatedAt.toISOString(),
   };
@@ -131,12 +143,16 @@ async function load(auth: AuthCtx, id: string): Promise<Row> {
   return r;
 }
 
-async function store(row: Row, state: StorageState, json: string): Promise<ProfileView> {
+/** `machine`: the saving browser's (a save; none for an upload). It pins the profile only when
+ *  nothing pinned it yet, in the same write as the state, so a profile never holds a login
+ *  without the machine it came from once a browser has saved into it. */
+async function store(row: Row, state: StorageState, json: string, machine: Machine | null = null): Promise<ProfileView> {
   const now = new Date();
   const [r] = await dbGlobal.update(browserProfiles).set({
     stateEnc: encryptWithAad(json, profileAad(row.orgId, row.id)),
     stateBytes: Buffer.byteLength(json), cookieCount: state.cookies.length,
     origins: state.origins.map((o) => o.origin), savedAt: now, updatedAt: now,
+    ...(machine ? { fingerprint: sql`coalesce(${browserProfiles.fingerprint}, ${JSON.stringify(machine)}::jsonb)` } : {}),
   }).where(eq(browserProfiles.id, row.id)).returning();
   // Deleted between the read and the write.
   if (!r) throw notFound();
@@ -226,10 +242,11 @@ function guestAnswer(r: { ok?: boolean; exit_code?: number; stdout?: string; err
   return { ok: false, error: r.error ? `the browser could not run the step (${r.error})` : `the step exited ${r.exit_code ?? 'without a status'}` };
 }
 
-/** Capture the running browser's cookies and localStorage into the profile. */
+/** Capture the running browser's cookies and localStorage into the profile, and pin the profile
+ *  to the browser's machine if nothing pinned it yet (store). */
 export async function saveProfile(auth: AuthCtx, browserId: string, profileId: string): Promise<ProfileView> {
   const row = await load(auth, profileId);
-  const b = await getBrowser(auth, browserId);
+  const [b, machine] = await Promise.all([getBrowser(auth, browserId), browserMachine(auth, browserId)]);
   if (b.status !== 'running' || !b.sandbox_id) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);
   }
@@ -242,19 +259,21 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   }
   if (!answer.ok) throw new BrowserError(502, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
-  return store(row, state, json);
+  return store(row, state, json, machine);
 }
 
 /**
  * For a create with a profile: checks the profile now (404 before any sandbox
- * exists) and returns the step that loads it into the new browser once
+ * exists) and returns, from that one read, the machine the profile is pinned
+ * to (null while none is) and the step that loads it into the new browser once
  * Chromium answers. A profile with nothing saved yet has no step.
  */
-export async function profileLoader(auth: AuthCtx, profileId: string): Promise<((sandboxId: string) => Promise<void>) | undefined> {
+export async function profileLoader(auth: AuthCtx, profileId: string): Promise<{ pin: Machine | null; prepare?: (sandboxId: string) => Promise<void> }> {
   const row = await load(auth, profileId);
-  if (!row.stateEnc) return undefined;
+  const pin = parseMachine(row.fingerprint);
+  if (!row.stateEnc) return { pin };
   const json = openState(row);
-  return async (sandboxId) => {
+  return { pin, prepare: async (sandboxId) => {
     // The guest exec takes argv only, so the state goes in as a file the
     // script reads and deletes first; deleted here too if the script never ran.
     const path = `/tmp/pt-profile-${ulid()}.json`;
@@ -269,5 +288,5 @@ export async function profileLoader(auth: AuthCtx, profileId: string): Promise<(
       await deletePath(sandboxId, path).catch(() => {});
       throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
     }
-  };
+  } };
 }
