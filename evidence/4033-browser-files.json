@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-files",
   "pr": 4033,
-  "commit": "f2bfea81ce40403b5d9b40e25a768a0c4c28b2c9",
+  "commit": "aa6e50c1d13f3183f97d5b167a23776ce94ba349",
   "claim": "A browser keeps every file its pages download (2 of 2 Playwright downloads kept, 0 before) within its caps and serves it by API; files put in by API go on a file input, restricted CDP included.",
   "metrics": [
     {
@@ -42,6 +42,15 @@
       "source": "apps/api: bun test src/browsers/guest/files.e2e.test.ts -t 'a client that set a download behavior': at 0450179b2 the download went to $HOME/Downloads and stayed there (copied, not moved); at f2bfea81ce40 the injector set its behavior again after the close, and the folder is empty"
     },
     {
+      "name": "downloads folder reads by the proxy during one 900 KiB download with 11 progress reports",
+      "unit": "reads",
+      "before": 11,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/guest/files.e2e.test.ts -t 'reads the downloads folder again' (a node --require preload counts readdirSync on the folder): cdp-proxy.cjs at f08592b5c read it on every report (Received 11, Expected <= 6); at aa6e50c1d13f, 3 runs, 3 reads each"
+    },
+    {
       "name": "GET /v1/browsers/:id/downloads on a running browser",
       "unit": "http status",
       "before": 404,
@@ -63,20 +72,20 @@
     {
       "name": "headful template entrypoint length under bun 1.4.2 (TEMPLATE_CMD_MAX 16384)",
       "unit": "characters",
-      "after": 15613,
+      "after": 16101,
       "n": 1,
       "where": "local",
-      "source": "mise exec bun@1.4.2 -- bun -e printing HEADFUL_TEMPLATE_BUILD.entrypoint.length at f2bfea81ce40 (headless 15304): Chromium's loop, the boot steps and the restricted policy's write are sourced from the guest bundle; image.test.ts asserts both stay within the cap"
+      "source": "mise exec bun@1.4.2 -- bun -e printing HEADFUL_TEMPLATE_BUILD.entrypoint.length at aa6e50c1d13f (headless 15780): Chromium's loop, the boot steps and the restricted policy's write are sourced from the guest bundle; image.test.ts asserts both stay within the cap"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/browsers/guest/files.e2e.test.ts",
       "kind": "e2e",
-      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1200/chrome-linux64/chrome (Chrome for Testing 143) mise exec bun@1.4.2 -- bun test src/browsers/guest/files.e2e.test.ts (15 pass, 0 fail)",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1200/chrome-linux64/chrome (Chrome for Testing 143) mise exec bun@1.4.2 -- bun test src/browsers/guest/files.e2e.test.ts (18 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With cdp-proxy.cjs from gh/main the page's download never reached the downloads directory (Expected true, Received false). With the code at 0450179b2, 5 of the 15 fail: parallel caps (4608000 bytes kept, Expected <= 2097152), a client's reset, a .crdownload name, the guest-side cut, the listing scope."
+      "without_change": "With cdp-proxy.cjs from gh/main the page's download never reached the downloads directory. At 0450179b2, 5 of 15 fail (parallel caps 4608000 bytes kept, Expected <= 2097152). At f08592b5c, the 3 newer fail: 4 stalled downloads held the file cap, no running list to cancel from, 11 folder reads for 11 reports."
     },
     {
       "id": "apps/api/src/browsers/files.test.ts",
@@ -113,7 +122,7 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "f2bfea81ce40",
+      "commit": "aa6e50c1d13f",
       "result": "pass",
       "detail": "Local at this commit (bun 1.4.2): apps/api tsc clean but for the known main-only fingerprint.test.ts:143; emit-openapi --check up to date; sdk-ts gen and sdk-py gen without drift; sdk-parity 151/151; 9 browser int files 92 pass; sdk-ts unit 110 pass; sdk-py test_unit 159 passed; mcp 264 pass 32 skip.",
       "source": "commands and counts listed in the PR body's Tests table (bun 1.4.2, Postgres 18 on 127.0.0.1:55433, Python 3.12)"
