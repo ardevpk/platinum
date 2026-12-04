@@ -769,7 +769,17 @@ dbTest('a headful create runs on the headful template alone and reads back headf
   const list = (await call(orgA, 'GET', '/v1/browsers')).body.rows as any[];
   expect(list.find((b) => b.id === r.body.id)?.headful).toBe(true);
   expect(list.find((b) => b.id === plain.body.id)?.headful).toBe(false);
-  for (const b of [r.body, plain.body]) expect((await call(orgA, 'DELETE', `/v1/browsers/${b.id}`)).status).toBe(200);
+  // A Windows one keeps its drawn taskbar (48 px at the bottom), which the display then keeps free
+  // (image.ts workarea.sh): its env names it, and its window is maximized above it.
+  const win = await call(orgA, 'POST', '/v1/browsers', { name: 'headful-windows', headful: true, fingerprint: { platform: 'windows' } });
+  expect(win.status).toBe(201);
+  const winCreate = calls.filter((c) => c.method === 'POST' && c.path === '/').at(-1)!;
+  expect(winCreate.body.template).toBe(headfulId);
+  const winFp = JSON.parse(Buffer.from(winCreate.body.envVars.PT_BROWSER_FP, 'base64').toString());
+  expect([winFp.screen, winFp.workArea, winFp.window]).toEqual([{ width: 1920, height: 1080 }, { top: 0, bottom: 48 }, { width: 1920, height: 1032 }]);
+  expect(winCreate.body.envVars.PT_BROWSER_SCREEN).toBe('{0,0 1920x1080 workAreaTop=0 workAreaBottom=48}');
+  expect(winCreate.body.envVars.PT_BROWSER_FONTS).toMatch(/^windows(-11)?$/);
+  for (const b of [r.body, plain.body, win.body]) expect((await call(orgA, 'DELETE', `/v1/browsers/${b.id}`)).status).toBe(200);
 }, 20_000);
 
 dbTest('the operator builds the headful template with {"headful": true}, once', async () => {
