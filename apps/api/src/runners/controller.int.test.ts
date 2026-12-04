@@ -633,6 +633,22 @@ dbTest('the spawn rate limit of a restricted org caps the VMs a pass starts; the
   }
 }, 30_000);
 
+dbTest("a paced spawn gives its spawn-rate grant back: retrying it does not use up a restricted org's minute", async () => {
+  await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, 1, 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue(1);
+    paceCreates = 3;
+    for (let i = 0; i < 3; i++) await pass();             // three creates, each paced: no VM
+    expect(await vms()).toHaveLength(0);
+    await pass();                                          // the one spawn of the minute is still there
+    expect((await vms()).map((v: any) => v.state)).toEqual(['idle']);
+  } finally {
+    await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, 1000, 'controller.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
 dbTest('a suspended org starts no runner VM', async () => {
   const { _resetOrgSuspensionCache } = await import('../orgSuspension');
   await pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${org}, 'abuse: test', now() + interval '1 day')`;

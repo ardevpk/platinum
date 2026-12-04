@@ -94,7 +94,7 @@ import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './stic
 import { stickyVolumes } from './stickyVolumes';
 import { held, holdUntil } from './debugShell';
 import { SAFETY_POLL_MS, resetSafetyPoll, safetyPoll } from './poll';
-import { grantSpawns, resetSpawnRate, spawnRoom } from './abuseResponse';
+import { grantSpawns, resetSpawnRate, returnSpawn, spawnRoom } from './abuseResponse';
 import { agentEnvFor } from './tests/service';
 import { cacheSwitches } from './caches';
 import { isOrgSuspended } from '../orgSuspension';
@@ -512,6 +512,8 @@ async function pace(vm: Vm, answer: string): Promise<void> {
   span(vm.traceId, 'spawn.paced', Date.now(), { orgId: vm.orgId, attrs: { answer: answer.slice(0, 200) } });
   if (vm.traceId) { pacedTraces.add(vm.traceId); if (pacedTraces.size > 1_000) pacedTraces.delete(pacedTraces.values().next().value!); }
   await db.delete(runnerVms).where(and(eq(runnerVms.sandboxId, vm.sandboxId), eq(runnerVms.state, 'creating')));
+  // It started nothing: its grant of the spawn rate goes back (abuseResponse.ts).
+  returnSpawn(vm.orgId);
   const ms = retryPaced(vm.orgId);
   console.log(`[runners] spawn of ${vm.runnerName} (${vm.repo} ${vm.label}) paced, tried again within ${ms / 1000}s: ${answer}`);
 }
