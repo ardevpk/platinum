@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
+  starts, or when it never became ready).
 - `browsers.liveUrl(id, { mode: 'drive' })`: a live link that also opens, closes and moves tabs on the public web (an
   address, back, forward, stop). `view` and `control` are unchanged.
 - `POST /v1/browsers/{id}/handoff/complete` takes `handoff_id` (in the generated types): it ends only that handoff.
