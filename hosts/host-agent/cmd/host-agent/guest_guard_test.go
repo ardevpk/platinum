@@ -474,6 +474,11 @@ func TestGuestEnvWriteTellsTheGuardItIsABrowser(t *testing.T) {
 	if strings.Contains(other, "guard.kind") {
 		t.Errorf("another env write sets the guard's kind:\n%s", other)
 	}
+	for name, src := range map[string]string{"browser": browser, "other": other} {
+		if !strings.Contains(src, "mv -f /etc/pt-env.new /etc/pt-env") {
+			t.Errorf("%s: the env write is not a temp file and a rename:\n%s", name, src)
+		}
+	}
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
