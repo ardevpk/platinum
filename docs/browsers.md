@@ -236,6 +236,8 @@ What a restricted browser refuses:
 - Downloads outside one fixed folder. A client's `downloadPath` is replaced.
 - History steps to entries the client has not listed. Playwright's and Puppeteer's `goBack` list them first and work.
 - Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
+- Request interception for the whole browser: `Fetch.enable` on the browser target. Intercept per page, as Playwright's and Puppeteer's routes do.
+- The tab a [saved login](#saved-logins) signs in with. A client never sees it, attaches to it or names it.
 
 Two layers enforce this. A Chromium policy keeps every page off `file://`, Chromium's own pages and its DevTools port, however the page got there. The CDP filter allows listed methods only and strips cookie data from events. The filter answers no client until it has proven the policy in force; otherwise every connection gets a 503. On its own, the filter cannot stop a page's own script or a redirect from moving it. It checks addresses by name, so a public name that points at the browser's machine passes.
 
@@ -785,6 +787,94 @@ Reads show a sealed profile with `exportable: false`.
 | `delete` | Deletes the profile and its state. |
 
 Sealing stops downloads through the API. Code that drives a browser started from the profile can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
+
+## Saved logins
+
+A saved login lets a browser sign in to a site by itself. You store a username, a password and, optionally, a TOTP secret once. Your agent then asks the browser to sign in and never sees any of them.
+
+A login is a credential of your organization. It names the exact https origins it may be typed on. `https://example.com` does not cover `https://www.example.com`, `http://example.com` or `https://example.com:8443`. The username, the password and the TOTP secret are write-only: no read returns them, and they are stored encrypted.
+
+### Save a login
+
+```ts
+await client.browsers.credentials.create({
+  name: "shop",
+  origins: ["https://shop.example.com"],
+  login_url: "https://shop.example.com/signin",
+  username: process.env.SHOP_USER!,
+  password: process.env.SHOP_PASSWORD!,
+  totp_secret: process.env.SHOP_TOTP, // optional: the base32 secret, or an otpauth:// URI
+});
+```
+```python
+client.browsers.credentials.create(
+    "shop", ["https://shop.example.com"], os.environ["SHOP_USER"], os.environ["SHOP_PASSWORD"],
+    totp_secret=os.environ.get("SHOP_TOTP"), login_url="https://shop.example.com/signin",
+)
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/credentials" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "shop", "origins": ["https://shop.example.com"], "login_url": "https://shop.example.com/signin",
+       "username": "'"$SHOP_USER"'", "password": "'"$SHOP_PASSWORD"'", "totp_secret": "'"$SHOP_TOTP"'"}'
+```
+
+The TOTP secret is the base32 text a site shows beside its QR code, or the `otpauth://totp/` link the QR code holds. SHA-1, SHA-256 and SHA-512, 6 to 8 digits, and periods of 15 to 120 seconds work.
+
+A read shows `name`, `origins`, `login_url`, `has_totp`, and the last login's time and outcome. `PATCH /v1/browsers/credentials/{name}` changes any field. `DELETE` removes the login.
+
+### Sign a browser in
+
+Name the logins a browser may use when you create it, then call `login`.
+
+```ts
+const browser = await client.browsers.create({ credentials: ["shop"] });
+const r = await client.browsers.login(browser.id, { credential: "shop" });
+console.log(r.status); // "logged_in"
+// Every tab of the browser is now signed in; give browser.cdp_url to the agent.
+```
+```python
+browser = client.browsers.create(credentials=["shop"])
+r = client.browsers.login(browser["id"], "shop")
+print(r["status"])  # logged_in
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/login" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"credential": "shop"}'
+```
+
+`url` starts somewhere else on the login's origins. Without it, the login starts at `login_url`, else at the first origin. `POST /v1/browsers/{id}/credentials` attaches logins to a running browser, and `DELETE /v1/browsers/{id}/credentials/{name}` detaches one. An agent on the [MCP server](agents.md#drive-a-browser) calls `browser_login`, and `browser_credential_list` shows it the names.
+
+The browser opens the page in a tab of its own, types the username and the password, and submits. It answers a TOTP step with the current code, and handles a username page followed by a password page. Then it copies the session's cookies into the browser, so every tab is signed in.
+
+| `status` | Meaning |
+|---|---|
+| `logged_in` | Typed, and no login form is left. The browser carries the session. |
+| `no_login_form` | Nothing to type. The browser is already signed in, or the page needs a click to show its form. |
+| `login_failed` | The site showed the same form after a submit, such as for a wrong password. It is never retried. |
+| `needs_code` | The site asks for a code the login cannot answer. [Hand off](#hand-off-to-a-person) to a person. |
+| `other_origin` | The page went to an origin the login does not name. Nothing was typed there. |
+| `insecure` | The page is not a secure https page. Nothing was typed. |
+
+The answer also says what was typed (`typed.username`, `typed.password`, `typed.totp`), never the values.
+
+### What keeps a login safe
+
+- **No CDP client sees it.** The browser signs in in a browser context of its own, with its own cookie jar and storage. A restricted browser's CDP filter hides that context. No client hears of its tab, attaches to it or intercepts its requests, Playwright and the live view included. A script a client planted in its own pages never runs there.
+- **Restricted CDP only.** A browser with logins is created with `cdp_access: "restricted"`. `cdp_access: "full"` with `credentials` answers 400 `credentials_need_restricted_cdp`. A full CDP client can attach to any tab, read a filled field or the request that sends it, and read the cookie jar. No filter can hide a login from it.
+- **Exact origins.** The browser types only on a page whose origin is one of the login's, over https with a valid certificate. Within the page it types only in the top frame, or in a frame of that same origin. A lookalike host, a subdomain, an `http://` page, a redirect to another site and a cross-origin iframe all get nothing.
+- **Trusted input.** The browser focuses each field and types into it with real key input. It stops if the focus moves while it types.
+- **The TOTP secret never enters the browser.** Platinum computes the codes for the minutes around the login and sends only those. The browser types the one that is current at that moment.
+- **A login cannot be moved.** Its encryption covers its origins and login URL. A database write that adds an origin leaves the login unreadable, so the password is never sent to the new origin.
+- **Every login is recorded.** Each call writes a `browser.login` row to the [audit log](audit.md), with the login, the browser and the outcome. Creating, changing, attaching and deleting a login are recorded too, never with a value.
+- **Paced.** A login runs at most 10 times in 10 minutes (429 with `Retry-After`). After 3 refusals in a row it stops with 409 `credential_refused` until you update it, so an agent that retries cannot lock the account.
+
+What a login cannot do:
+
+- Restricted CDP still lets a page's own script read what the page can, and the agent acts as the signed-in user while it drives the browser.
+- A site that keeps its session in `localStorage` or `sessionStorage` instead of cookies is signed in only in the login's own tab, which closes. Sign in through the agent's tab and [save a profile](#saved-profiles) instead.
+- Passkeys, SMS and email codes are not typed. Hand those steps to a person.
+- A headful browser's login window is minimized, but a screen recording of the display may show the username and the code while they are typed. The password shows as dots.
 
 ## Tag browsers and profiles
 

@@ -601,6 +601,7 @@ class _AsyncBrowsers:
         self._c = client
         self.profiles = _AsyncBrowserProfiles(client)
         self.signing_keys = _AsyncBrowserSigningKeys(client)
+        self.credentials = _AsyncBrowserCredentials(client)
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
@@ -613,7 +614,8 @@ class _AsyncBrowsers:
                metadata: Optional[Dict[str, str]] = None,
                max_duration_minutes: Optional[int] = None,
                on_expire: Optional[str] = None,
-               console_events: Optional[bool] = None) -> dict[str, Any]:
+               console_events: Optional[bool] = None,
+               credentials: Optional[List[str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -643,14 +645,17 @@ class _AsyncBrowsers:
         ``list(metadata=...)`` finds the browsers that carry it.
         ``max_duration_minutes`` (1 to 10080) caps how long it runs in one go: at ``expires_at``
         the server pauses it, or deletes it with ``on_expire="delete"``. The clock starts when it
-        is ready and again at each resume. Omitted: no limit."""
+        is ready and again at each resume. Omitted: no limit.
+        ``credentials`` (names or ``bcr_`` ids, ``browsers.credentials``) are the logins the browser
+        may sign in with (``browsers.login``). They need restricted CDP: left out, ``cdp_access`` is
+        ``"restricted"``."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
                            "max_duration_minutes": max_duration_minutes, "on_expire": on_expire,
-                           "console_events": console_events}),
+                           "console_events": console_events, "credentials": credentials}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -692,6 +697,25 @@ class _AsyncBrowsers:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
             json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
+
+    async def login(self, browser_id: str, credential: str, url: Optional[str] = None) -> dict[str, Any]:
+        """Sign the browser in with one of its credentials (by name or id). The browser types the
+        username, the password and a TOTP code in a tab no CDP client can see, on the credential's
+        exact origins only, and the session's cookies become the browser's. Answers
+        ``{status, credential_id, origin, typed, steps, cookies, duration_ms}``; ``status`` is
+        ``logged_in``, ``no_login_form``, ``login_failed``, ``needs_code``, ``other_origin`` or ``insecure``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/login",
+            json=_compact({"credential": credential, "url": url}), timeout=_browser_wait(self._c)))
+
+    async def attach_credentials(self, browser_id: str, credentials: List[str]) -> dict[str, Any]:
+        """Let the browser sign in with more credentials (names or ids)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials", json={"credentials": credentials}))
+
+    async def detach_credential(self, browser_id: str, credential: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials/{_resource_id_segment(credential, 'credential')}"))
 
     async def save_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
         """Overwrite the profile with this running browser's cookies and
@@ -764,6 +788,47 @@ class _AsyncBrowserProfiles:
         """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
         (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
+
+
+class _AsyncBrowserCredentials:
+    """Logins your browsers sign in with (``browsers.login``): a username, a password and an
+    optional TOTP secret for exact https origins. They are write-only: reads show the name,
+    the origins, the login URL and ``has_totp``, never a value."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def create(self, name: str, origins: List[str], username: str, password: str,
+               totp_secret: Union[str, dict[str, Any], None] = None, login_url: Optional[str] = None) -> dict[str, Any]:
+        """``origins`` are exact https origins (``https://host[:port]``, no wildcard). ``totp_secret``
+        is the base32 secret shown beside a QR code, an ``otpauth://totp/`` URI, or
+        ``{"secret", "digits", "period", "algorithm"}``."""
+        return cast("dict[str, Any]", await self._c.request("POST", "/v1/browsers/credentials", json=_compact({
+            "name": name, "origins": origins, "login_url": login_url, "username": username, "password": password, "totp_secret": totp_secret})))
+
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers/credentials", query={"limit": limit, "offset": offset}))
+
+    async def get(self, credential: str) -> dict[str, Any]:
+        """By name or id."""
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}"))
+
+    async def update(self, credential: str, *, name: Optional[str] = None, origins: Optional[List[str]] = None,
+               login_url: Optional[str] = None, username: Optional[str] = None, password: Optional[str] = None,
+               totp_secret: Union[str, dict[str, Any], None] = None, remove_totp: bool = False,
+               remove_login_url: bool = False) -> dict[str, Any]:
+        """Any field. A new password also lifts the stop after refused logins."""
+        body: dict[str, Any] = _compact({"name": name, "origins": origins, "login_url": login_url, "username": username,
+                                          "password": password, "totp_secret": totp_secret})
+        if remove_totp:
+            body["totp_secret"] = None
+        if remove_login_url:
+            body["login_url"] = None
+        return cast("dict[str, Any]", await self._c.request(
+            "PATCH", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}", json=body))
+
+    async def delete(self, credential: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}"))
 
 
 class _AsyncBrowserSigningKeys:

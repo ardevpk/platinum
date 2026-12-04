@@ -97,6 +97,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     // The org's own key it signs with; null = the platform's key (or not signing).
     web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    // The org's login credentials it may sign in with (credentials.ts): ids, never a value.
+    credential_ids: b.credentialIds ?? [],
     metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
     // How long its create took: from the request (the row is made first) to taking CDP connections.
@@ -469,6 +471,8 @@ type CreateInput = {
   web_bot_auth?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
+  /** The org's login credentials the browser may sign in with (credentials.ts), checked by the route. */
+  credentialIds?: string[];
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -506,6 +510,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     metadata: input.metadata ?? null,
+    ...(input.credentialIds?.length ? { credentialIds: input.credentialIds } : {}),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,

@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/browsers/credentials/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersCredentialsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersCredentialsId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1BrowsersCredentialsId"];
+        trace?: never;
+    };
     "/v1/browsers/profiles/{id}": {
         parameters: {
             query?: never;
@@ -47,6 +63,22 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["deleteV1BrowsersId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/credentials/{credential}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdCredentialsCredential"];
         options?: never;
         head?: never;
         patch?: never;
@@ -366,6 +398,22 @@ export interface paths {
         get: operations["getV1Browsers"];
         put?: never;
         post: operations["postV1Browsers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersCredentials"];
+        put?: never;
+        post: operations["postV1BrowsersCredentials"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1076,6 +1124,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCredentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/handoff": {
         parameters: {
             query?: never;
@@ -1118,6 +1182,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersIdLiveurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLogin"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1874,6 +1954,8 @@ export interface components {
             web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
+            /** @description The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value. */
+            credential_ids?: string[];
             last_error: string | null;
             /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
             proxy?: components["schemas"]["BrowserProxyView"] | null;
@@ -2020,6 +2102,64 @@ export interface components {
             retires_at: string | null;
             /** Format: date-time */
             created_at: string;
+        };
+        /** @description A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser's own login step, in a tab no CDP client can see (POST /v1/browsers/{id}/login). */
+        BrowserCredential: {
+            /** @description bcr_<ulid> */
+            id: string;
+            /** @description Unique in the organization; credentials are named by it or by id. */
+            name: string;
+            /** @description The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted. */
+            origins: string[];
+            /** @description Where a login starts when the call names no url; on one of the origins. */
+            login_url: string | null;
+            /** @description Whether it holds a TOTP secret, so a login answers a code step by itself. */
+            has_totp: boolean;
+            /** Format: date-time */
+            last_used_at: string | null;
+            /** @description The last login's status (BrowserLogin.status), or error:<code>. */
+            last_outcome: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login. */
+        BrowserCredentialTotp: string | {
+            secret: string;
+            /** @default 6 */
+            digits: number;
+            /** @default 30 */
+            period: number;
+            /**
+             * @default SHA1
+             * @enum {string}
+             */
+            algorithm: "SHA1" | "SHA256" | "SHA512";
+        };
+        /**
+         * @description logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name; nothing was typed there. insecure: not a secure https page; nothing was typed.
+         * @enum {string}
+         */
+        BrowserLoginStatus: "logged_in" | "no_login_form" | "login_failed" | "needs_code" | "other_origin" | "insecure";
+        BrowserLogin: {
+            status: components["schemas"]["BrowserLoginStatus"];
+            credential_id: string;
+            /** @description The credential's name. */
+            credential: string;
+            /** @description The origin the login tab ended on. */
+            origin: string | null;
+            /** @description What was typed (never the values). */
+            typed: {
+                username: boolean;
+                password: boolean;
+                totp: boolean;
+            };
+            /** @description Forms submitted (a username page, a password page and a code page are three). */
+            steps: number;
+            /** @description Cookies copied into the browser's own context on logged_in. */
+            cookies: number;
+            duration_ms: number;
         };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
@@ -3283,6 +3423,110 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    origins?: string[];
+                    /** @description null removes it. */
+                    login_url?: string | null;
+                    username?: string;
+                    password?: string;
+                    /** @description null removes it. */
+                    totp_secret?: components["schemas"]["BrowserCredentialTotp"] | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersProfilesId: {
         parameters: {
             query?: never;
@@ -3500,6 +3744,39 @@ export interface operations {
                         id: string;
                         /** @enum {string} */
                         status: "deleted";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdCredentialsCredential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                credential: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        credential_ids: string[];
                     };
                 };
             };
@@ -5006,6 +5283,8 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. An unknown one, 404 credential_not_found. */
+                    credentials?: string[];
                 };
             };
         };
@@ -5026,6 +5305,83 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersCredentials: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserCredential"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Unique in the organization: 1-64 letters, digits, "_" and "-". */
+                    name: string;
+                    /** @description Exact https origins the password may be typed on: https://host[:port], no path, no wildcard. https://example.com does not cover https://www.example.com. */
+                    origins: string[];
+                    /** @description Where a login starts by default: https, on one of the origins. Omitted: the first origin. */
+                    login_url?: string;
+                    /** @description Write-only. */
+                    username: string;
+                    /** @description Write-only. */
+                    password: string;
+                    totp_secret?: components["schemas"]["BrowserCredentialTotp"];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
                 };
             };
             /** @description Unauthorized */
@@ -7379,6 +7735,45 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersIdCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Names or bcr_ ids. */
+                    credentials: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        credential_ids: string[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersIdHandoff: {
         parameters: {
             query?: never;
@@ -7504,6 +7899,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserLiveUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description An attached credential, by name or bcr_ id. */
+                    credential: string;
+                    /** @description Where to start: https, on one of its origins. Omitted: its login_url, else its first origin. */
+                    url?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserLogin"];
                 };
             };
             /** @description Unauthorized */

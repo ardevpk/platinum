@@ -578,3 +578,23 @@ describe('page-controlled sizes', () => {
     } finally { await t.close(); delete (globalThis as Record<string, unknown>).__runs; }
   });
 });
+
+describe('saved logins', () => {
+  it('browser_credential_list shows names and sites, never a value; browser_login reports what was typed and says not to retry a refusal', async () => {
+    const { m, c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/credentials', respond: () => ({ status: 200, json: { rows: [{ id: 'bcr_1', name: 'shop', origins: ['https://shop.example.com'], login_url: null, has_totp: true, last_used_at: null, last_outcome: null, created_at: 'x', updated_at: 'x' }], total: 1, has_more: false } }) },
+      { method: 'POST', path: '/v1/browsers/brw_1/login', respond: () => ({ status: 200, json: { status: 'login_failed', credential_id: 'bcr_1', credential: 'shop', origin: 'https://shop.example.com', typed: { username: true, password: true, totp: false }, steps: 1, cookies: 0, duration_ms: 900 } }) },
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const list = await call('browser_credential_list', {});
+    expect(list.structuredContent.credentials).toEqual([{ id: 'bcr_1', name: 'shop', origins: ['https://shop.example.com'], login_url: null, has_totp: true }]);
+    expect(list.text).toContain('shop  https://shop.example.com  (TOTP)');
+    const login = await call('browser_login', { browser_id: 'brw_1', credential: 'shop' });
+    expect(login.structuredContent).toMatchObject({ status: 'login_failed', typed: { username: true, password: true, totp: false } });
+    expect(login.text).toMatch(/do not retry/);
+    expect(m.calls.find((x: any) => x.path === '/v1/browsers/brw_1/login').body).toEqual({ credential: 'shop' });
+    await call('browser_create', { credentials: ['shop'] });
+    expect(m.calls.find((x: any) => x.method === 'POST' && x.path === '/v1/browsers').body).toMatchObject({ credentials: ['shop'] });
+    await c.close();
+  });
+});

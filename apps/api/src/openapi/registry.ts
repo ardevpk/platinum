@@ -209,6 +209,10 @@ export const COMPONENTS: Record<string, JSON> = {
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
+      credential_ids: {
+        type: 'array', items: { type: 'string' },
+        description: 'The organization\'s login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.',
+      },
       last_error: { type: ['string', 'null'] },
       proxy: {
         oneOf: [ref('BrowserProxyView'), { type: 'null' }],
@@ -379,6 +383,64 @@ export const COMPONENTS: Record<string, JSON> = {
       created_at: { type: 'string', format: 'date-time' },
     },
     required: ['id', 'name', 'public_key', 'source', 'signature_agent', 'directory_url', 'status', 'replaces', 'replaced_by', 'retires_at', 'created_at'],
+  },
+  BrowserCredential: {
+    type: 'object',
+    description: 'A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. '
+      + 'Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser\'s own login step, '
+      + 'in a tab no CDP client can see (POST /v1/browsers/{id}/login).',
+    properties: {
+      id: { type: 'string', description: 'bcr_<ulid>' },
+      name: { type: 'string', description: 'Unique in the organization; credentials are named by it or by id.' },
+      origins: { type: 'array', items: { type: 'string' }, description: 'The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted.' },
+      login_url: { type: ['string', 'null'], description: 'Where a login starts when the call names no url; on one of the origins.' },
+      has_totp: { type: 'boolean', description: 'Whether it holds a TOTP secret, so a login answers a code step by itself.' },
+      last_used_at: { type: ['string', 'null'], format: 'date-time' },
+      last_outcome: { type: ['string', 'null'], description: 'The last login\'s status (BrowserLogin.status), or error:<code>.' },
+      created_at: { type: 'string', format: 'date-time' },
+      updated_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'origins', 'login_url', 'has_totp', 'last_used_at', 'last_outcome', 'created_at', 'updated_at'],
+  },
+  BrowserCredentialTotp: {
+    description: 'A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. '
+      + 'Never returned; the browser is sent only the codes of the 30-second windows around a login.',
+    oneOf: [
+      { type: 'string', maxLength: 2048 },
+      {
+        type: 'object', additionalProperties: false,
+        properties: {
+          secret: { type: 'string', maxLength: 512 }, digits: { type: 'integer', default: 6 }, period: { type: 'integer', default: 30 },
+          algorithm: { type: 'string', enum: ['SHA1', 'SHA256', 'SHA512'], default: 'SHA1' },
+        },
+        required: ['secret'],
+      },
+    ],
+  },
+  BrowserLoginStatus: {
+    type: 'string', enum: ['logged_in', 'no_login_form', 'login_failed', 'needs_code', 'other_origin', 'insecure'],
+    description: 'logged_in: typed, and no login form is left (the session\'s cookies are now the browser\'s). no_login_form: nothing to type (already signed in, '
+      + 'or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked '
+      + 'for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential '
+      + 'does not name; nothing was typed there. insecure: not a secure https page; nothing was typed.',
+  },
+  BrowserLogin: {
+    type: 'object',
+    properties: {
+      status: ref('BrowserLoginStatus'),
+      credential_id: { type: 'string' },
+      credential: { type: 'string', description: 'The credential\'s name.' },
+      origin: { type: ['string', 'null'], description: 'The origin the login tab ended on.' },
+      typed: {
+        type: 'object', description: 'What was typed (never the values).',
+        properties: { username: { type: 'boolean' }, password: { type: 'boolean' }, totp: { type: 'boolean' } },
+        required: ['username', 'password', 'totp'],
+      },
+      steps: { type: 'integer', description: 'Forms submitted (a username page, a password page and a code page are three).' },
+      cookies: { type: 'integer', description: 'Cookies copied into the browser\'s own context on logged_in.' },
+      duration_ms: { type: 'integer' },
+    },
+    required: ['status', 'credential_id', 'credential', 'origin', 'typed', 'steps', 'cookies', 'duration_ms'],
   },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
@@ -1686,7 +1748,51 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
+      credentials: {
+        type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20,
+        description: 'Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). '
+          + 'Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. An unknown one, 404 credential_not_found.',
+      },
     },
+  },
+  'POST /v1/browsers/credentials': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the organization: 1-64 letters, digits, "_" and "-".' },
+      origins: {
+        type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10,
+        description: 'Exact https origins the password may be typed on: https://host[:port], no path, no wildcard. https://example.com does not cover https://www.example.com.',
+      },
+      login_url: { type: 'string', description: 'Where a login starts by default: https, on one of the origins. Omitted: the first origin.' },
+      username: { type: 'string', maxLength: 1024, description: 'Write-only.' },
+      password: { type: 'string', minLength: 1, maxLength: 1024, description: 'Write-only.' },
+      totp_secret: ref('BrowserCredentialTotp'),
+    },
+    required: ['name', 'origins', 'username', 'password'],
+  },
+  'PATCH /v1/browsers/credentials/{id}': {
+    type: 'object', additionalProperties: false, description: 'Give at least one field. Resets the stop after refused logins.',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      origins: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10 },
+      login_url: { type: ['string', 'null'], description: 'null removes it.' },
+      username: { type: 'string', maxLength: 1024 },
+      password: { type: 'string', minLength: 1, maxLength: 1024 },
+      totp_secret: { oneOf: [ref('BrowserCredentialTotp'), { type: 'null' }], description: 'null removes it.' },
+    },
+  },
+  'POST /v1/browsers/{id}/credentials': {
+    type: 'object', additionalProperties: false,
+    properties: { credentials: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'Names or bcr_ ids.' } },
+    required: ['credentials'],
+  },
+  'POST /v1/browsers/{id}/login': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      credential: { type: 'string', description: 'An attached credential, by name or bcr_ id.' },
+      url: { type: 'string', description: 'Where to start: https, on one of its origins. Omitted: its login_url, else its first origin.' },
+    },
+    required: ['credential'],
   },
   'POST /v1/browsers/profiles': {
     type: 'object',
@@ -2217,6 +2323,26 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['id', 'status'],
     },
   },
+  'POST /v1/browsers/credentials': { '201': ref('BrowserCredential') },
+  'GET /v1/browsers/credentials': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserCredential') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/credentials/{id}': { '200': ref('BrowserCredential') },
+  'PATCH /v1/browsers/credentials/{id}': { '200': ref('BrowserCredential') },
+  'DELETE /v1/browsers/credentials/{id}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+  },
+  'POST /v1/browsers/{id}/credentials': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, credential_ids: { type: 'array', items: { type: 'string' } } }, required: ['id', 'credential_ids'] },
+  },
+  'DELETE /v1/browsers/{id}/credentials/{credential}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, credential_ids: { type: 'array', items: { type: 'string' } } }, required: ['id', 'credential_ids'] },
+  },
+  'POST /v1/browsers/{id}/login': { '200': ref('BrowserLogin') },
   'POST /v1/browsers/signing-keys': { '201': ref('BrowserSigningKey') },
   'GET /v1/browsers/signing-keys': {
     '200': {
@@ -2754,6 +2880,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/credentials': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),

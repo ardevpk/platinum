@@ -6,6 +6,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
+import { CredentialRefs, browserCredentialUseRoute, browserCredentialsRoute } from './browserCredentials';
+import { credentialIdsFor } from '../browsers/credentials';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
@@ -56,6 +58,9 @@ const CreateFields = z.object({
   web_bot_auth: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // The org's login credentials it may sign in with (browsers/credentials.ts), by name or id.
+  // Restricted CDP only: left out, cdp_access is "restricted"; "full" with credentials is refused.
+  credentials: CredentialRefs.optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
@@ -106,6 +111,8 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
   .route('/signing-keys', browserSigningKeysRoute)
+  .route('/credentials', browserCredentialsRoute)
+  .route('/', browserCredentialUseRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');
@@ -126,13 +133,21 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, credentials, ...input } = parsed.data;
+      // Credentials sign in where no CDP client can see (browsers/credentialGuest.ts), which only a
+      // restricted browser's filter guarantees. Checked, like a key, before anything is made.
+      if (credentials && input.cdp_access === 'full') {
+        throw new BrowserError(400, 'credentials_need_restricted_cdp',
+          'credentials sign in only on a browser with cdp_access "restricted": a full CDP client can read a filled field and the request that sends it. Leave cdp_access out, or set it to "restricted"');
+      }
+      if (credentials) input.cdp_access = 'restricted';
+      const credentialIds = credentials ? await credentialIdsFor(auth, credentials) : undefined;
       // An org key is checked before anything is made: another org's or a retired one is refused here.
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare, credentialIds }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

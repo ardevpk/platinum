@@ -51,6 +51,9 @@ export const browsers = pgTable('browsers', {
   proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // The org's login credentials (browser_credentials.id) this browser may sign in with
+  // (browsers/credentials.ts, POST /v1/browsers/:id/login). Null or [] = none.
+  credentialIds: jsonb('credential_ids').$type<string[]>(),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -86,6 +89,41 @@ export const browserProfiles = pgTable('browser_profiles', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgName: uniqueIndex('browser_profiles_org_name_uniq').on(t.orgId, t.name),
+}));
+
+// A login an organization's browsers may sign in with (browsers/credentials.ts): a username,
+// a password and an optional TOTP secret, for an exact set of https origins. Org-owned and used
+// by browsers in any region, so a global table, read and written through dbGlobal like
+// browser_profiles.
+//
+// The secret fields are stored only sealed: `secret_enc` is secrets.ts's AES-256-GCM
+// `{ v: 2, n, c }` over {username, password, totp?}, its AAD naming the org, the credential and
+// the origin set and login URL (where the password may be typed): a write to `origins` alone makes
+// the row unopenable rather than sending the password somewhere new. Never returned, logged or
+// audited. `has_totp` is what reads show of the TOTP secret.
+export const browserCredentials = pgTable('browser_credentials', {
+  id: text('id').primaryKey(),                                   // bcr_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  name: text('name').notNull(),
+  // Exact https origins (scheme, host, port), canonical and sorted.
+  origins: jsonb('origins').$type<string[]>().notNull(),
+  // Where a login starts when the call names no URL; on one of `origins`.
+  loginUrl: text('login_url'),
+  secretEnc: jsonb('secret_enc').$type<{ v: 2; n: string; c: string }>().notNull(),
+  hasTotp: boolean('has_totp').notNull().default(false),
+  // The login pace (credentials.ts LOGIN_PACE): logins started in the current window.
+  windowStart: timestamp('window_start', { withTimezone: true }),
+  windowUses: integer('window_uses').notNull().default(0),
+  // Logins in a row the site refused. At LOGIN_REFUSALS_MAX the credential stops logging in
+  // until it is updated, so an agent's retries cannot lock the account.
+  refusals: integer('refusals').notNull().default(0),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+  lastOutcome: text('last_outcome'),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgName: uniqueIndex('browser_credentials_org_name_uniq').on(t.orgId, t.name),
 }));
 
 // An organization's own Web Bot Auth signing key (browsers/signingKeys.ts): an Ed25519 key

@@ -1015,6 +1015,8 @@ export interface Browser {
   web_bot_auth: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
+  /** The login credentials (`bcr_…`) it may sign in with (`browsers.login`). Ids only, never a value. */
+  credential_ids?: string[];
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   /** The browser's proxy, or null. Never carries its username or password. */
@@ -1197,6 +1199,9 @@ export interface BrowserCreateOptions {
    *  and pages can tell a client is attached. Off by default: pages cannot tell, `page.on('pageerror')`
    *  never fires and `page.on('console')` hears only Chrome's own log entries. Fixed at create. */
   console_events?: boolean;
+  /** Login credentials (names or `bcr_` ids, `browsers.credentials.create`) the browser may sign in
+   *  with (`browsers.login`). Needs restricted CDP: left out, `cdp_access` is `restricted`. */
+  credentials?: string[];
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1272,6 +1277,64 @@ export interface BrowserCdpUrlOptions {
 }
 
 /** An organization's own Web Bot Auth signing key. Reads show the public key only. */
+/** A login your browsers sign in with. Reads never show the username, the password or the TOTP secret. */
+export interface BrowserCredential {
+  id: string;
+  name: string;
+  /** Exact https origins the password may be typed on. */
+  origins: string[];
+  login_url: string | null;
+  has_totp: boolean;
+  last_used_at: string | null;
+  /** The last login's status, or `error:<code>`. */
+  last_outcome: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A TOTP secret: base32 (as shown beside the QR code), an `otpauth://totp/` URI, or an object. */
+export type BrowserCredentialTotp = string | { secret: string; digits?: number; period?: number; algorithm?: 'SHA1' | 'SHA256' | 'SHA512' };
+
+export interface BrowserCredentialCreateOptions {
+  /** Unique in the organization. */
+  name: string;
+  /** Exact https origins (`https://host[:port]`): no wildcard, no path. */
+  origins: string[];
+  /** Where a login starts by default; on one of the origins. */
+  login_url?: string;
+  /** Write-only. */
+  username: string;
+  /** Write-only. */
+  password: string;
+  /** Write-only. The browser is sent only the codes of the windows around a login. */
+  totp_secret?: BrowserCredentialTotp;
+}
+
+export interface BrowserCredentialUpdateOptions {
+  name?: string;
+  origins?: string[];
+  /** null removes it. */
+  login_url?: string | null;
+  username?: string;
+  password?: string;
+  /** null removes it. */
+  totp_secret?: BrowserCredentialTotp | null;
+}
+
+export interface BrowserLoginResult {
+  /** `logged_in`, `no_login_form` (already signed in, or the form needs a click), `login_failed` (the
+   *  same form came back; never retried), `needs_code` (no TOTP secret: hand off), `other_origin`
+   *  (nothing typed there), `insecure`. */
+  status: 'logged_in' | 'no_login_form' | 'login_failed' | 'needs_code' | 'other_origin' | 'insecure';
+  credential_id: string;
+  credential: string;
+  origin: string | null;
+  typed: { username: boolean; password: boolean; totp: boolean };
+  steps: number;
+  cookies: number;
+  duration_ms: number;
+}
+
 export interface BrowserSigningKey {
   /** The key's JWK thumbprint: the `keyid` sites see, and the `key_id` for `browsers.create`. */
   id: string;
@@ -1755,6 +1818,7 @@ export class Platinum {
       if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+      if (opts?.credentials !== undefined) body.credentials = opts.credentials;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
@@ -1853,6 +1917,35 @@ export class Platinum {
        *  A sealed profile refuses it (403 `profile_sealed`). */
       download: async (id: string): Promise<BrowserStorageState> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`),
+    },
+    /** POST /v1/browsers/:id/login — sign the browser in with one of its credentials. The browser
+     *  types the username, the password and a TOTP code in a tab no CDP client can see (restricted
+     *  CDP), on the credential's exact origins only, and its cookies become the browser's. */
+    login: async (id: string, opts: { credential: string; url?: string }): Promise<BrowserLoginResult> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/login`, opts, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+    /** POST /v1/browsers/:id/credentials — let a browser sign in with more credentials (names or ids). */
+    attachCredentials: async (id: string, credentials: string[]): Promise<{ id: string; credential_ids: string[] }> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/credentials`, { credentials }),
+    /** DELETE /v1/browsers/:id/credentials/:credential */
+    detachCredential: async (id: string, credential: string): Promise<{ id: string; credential_ids: string[] }> =>
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/credentials/${resourceIdSegment(credential, 'credential')}`),
+    /** Logins your browsers sign in with: write-only usernames, passwords and TOTP secrets. */
+    credentials: {
+      /** POST /v1/browsers/credentials */
+      create: async (opts: BrowserCredentialCreateOptions): Promise<BrowserCredential> =>
+        this.request('POST', '/v1/browsers/credentials', opts),
+      /** GET /v1/browsers/credentials — one page. */
+      list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserCredential[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/credentials', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      /** GET /v1/browsers/credentials/:id — by id or name. */
+      get: async (id: string): Promise<BrowserCredential> =>
+        this.request('GET', `/v1/browsers/credentials/${resourceIdSegment(id, 'credential')}`),
+      /** PATCH /v1/browsers/credentials/:id — any field; a new password also lifts the stop after refused logins. */
+      update: async (id: string, opts: BrowserCredentialUpdateOptions): Promise<BrowserCredential> =>
+        this.request('PATCH', `/v1/browsers/credentials/${resourceIdSegment(id, 'credential')}`, opts),
+      /** DELETE /v1/browsers/credentials/:id */
+      delete: async (id: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/credentials/${resourceIdSegment(id, 'credential')}`),
     },
     /** Your organization's own Web Bot Auth keys. Sign with one: `create({ web_bot_auth: { key_id } })`. */
     signingKeys: {
