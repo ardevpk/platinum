@@ -10,7 +10,8 @@
 -- browser_signing_keys (docs/multi-region-db.md).
 --
 -- api_keys.oidc_trust_id is nullable with no default: a catalog-only ADD COLUMN,
--- null for every existing key. The index is partial, so it holds only OIDC keys.
+-- null for every existing key. Its partial index (only OIDC keys) is built
+-- CONCURRENTLY by migrations/2026-12-04-api-keys-oidc-trust-index.sql.
 -- Expand-only.
 --
 -- sandboxes.expires_at: set by ttl_seconds on POST /v1/sandboxes and PATCH
@@ -51,7 +52,6 @@ END $$;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "oidc_trusts_issuer_idx" ON "oidc_trusts" USING btree ("issuer");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "oidc_trusts_org_idx" ON "oidc_trusts" USING btree ("org_id");--> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "api_keys_oidc_trust_id_idx" ON "api_keys" USING btree ("oidc_trust_id") WHERE "api_keys"."oidc_trust_id" is not null;--> statement-breakpoint
 ALTER TABLE "runner_sticky_leases" ADD COLUMN IF NOT EXISTS "mount_path" text;--> statement-breakpoint
 ALTER TABLE "runner_sticky_leases" ADD COLUMN IF NOT EXISTS "finished_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "expires_at" timestamp with time zone;
