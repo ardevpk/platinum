@@ -57,6 +57,37 @@ For any other MCP client, run `pt mcp config`. Paste the printed snippet into th
 
 The client starts `pt mcp start` from this entry. The server reads your keychain key at run time.
 
+### Connect over HTTP
+
+Platinum also hosts the MCP server at `https://api.platinum.dev/mcp`, for clients that cannot start a local process. Add it with an [API key](api-keys.md) in the `Authorization` header:
+
+```bash
+claude mcp add --transport http platinum https://api.platinum.dev/mcp --header "Authorization: Bearer $PT_TOKEN"
+```
+
+For another client, put the URL and the header in its config:
+
+```json
+{
+  "mcpServers": {
+    "platinum": {
+      "type": "http",
+      "url": "https://api.platinum.dev/mcp",
+      "headers": { "Authorization": "Bearer <your API key>" }
+    }
+  }
+}
+```
+
+| Behavior | Hosted server |
+|---|---|
+| Tools | The same tools as `pt mcp start` with the default `read,exec,write` grant |
+| Access | The key's scopes: a tool call outside them returns the API's `403 insufficient_scope` as a tool error |
+| Sandbox | `run_code` and `run_command` without a `sandbox_id` reuse or create a small default sandbox. It stops after about 15 idle minutes and resumes on the next call. |
+| Transport | Streamable HTTP, one `POST` per message, no session kept between calls |
+
+The client config holds the key. Mint one with only the scopes the agent needs.
+
 ### Tools and permissions
 
 Tools register in five groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (40 tools).
