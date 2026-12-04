@@ -27,6 +27,8 @@
 # And, without the runner cache:
 #   CI_DOCKER_MIRROR=url   the Docker Hub mirror a template was built with, kept
 #                          (without it the mirror comes out before dockerd starts)
+#   CI_APT_PROXY=url       the host's apt proxy (http://host:port) for http://
+#                          archives, used by each apt run only while it answers
 # RUN_JOB_ROOT (empty in a VM) prefixes every absolute path, so the tests
 # (run-job.test.ts and its neighbours) run this under a temporary root with stubs.
 set -euo pipefail
@@ -48,7 +50,7 @@ agent_env=
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     PT_TESTS_URL=*|PT_TESTS_TOKEN=*) agent_env="$agent_env$line"$'\n' ;;
-    CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*)
+    CI_GIT_MIRROR=*|CI_ACTION_CACHE=*|CI_RELEASE_CACHE=*|CI_RELEASE_REDIRECT=*|CI_ESLINT_CACHE=*|CI_DOCKER_MIRROR=*|CI_APT_PROXY=*)
       if [[ "$line" =~ ^([A-Z_]+)=([A-Za-z0-9:/._-]{0,200})$ ]]; then export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"; fi ;;
   esac
 done
@@ -244,6 +246,39 @@ ci_docker_mirror() {
 }
 ci_docker_mirror || echo "run-job: warn: docker mirror setup failed; continuing" >&2
 unset CI_DOCKER_MIRROR
+
+# The host's apt proxy (infra/scripts/install-apt-proxy.sh): http:// archive
+# fetches of every apt run in the VM go through it, so repeated package
+# downloads come from the host instead of the internet. apt asks a detect
+# script before each run, which names the proxy only while it accepts a
+# connection (1 s at most) and says DIRECT otherwise: a proxy that is down,
+# or goes down during the job, costs a second, never a failed install.
+# https:// sources (third-party repositories) always go directly. Only for
+# the job's apt in the VM: containers and docker builds are not changed.
+# Idempotent, never fatal; nothing without CI_APT_PROXY.
+ci_apt_proxy() {
+  local proxy="${CI_APT_PROXY:-}" conf="$ROOT/etc/apt/apt.conf.d/00platinum-apt-proxy" detect="$ROOT/opt/ci/bin/apt-proxy-detect"
+  proxy="${proxy%/}"
+  if [ -n "$proxy" ] && ! [[ "$proxy" =~ ^http://[A-Za-z0-9.-]{1,80}:[0-9]{1,5}$ ]]; then
+    echo "run-job: CI_APT_PROXY ignored: not http://host:port" >&2; proxy=
+  fi
+  if [ -z "$proxy" ]; then rm -f "$conf"; return 0; fi
+  [[ "$proxy" =~ ^http://([A-Za-z0-9.-]+):([0-9]+)$ ]] || return 0
+  [ -d "$ROOT/etc/apt/apt.conf.d" ] || return 0
+  local host="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}"
+  mkdir -p "$(dirname "$detect")" || return 1
+  cat > "$detect.new" <<DETECT || return 1
+#!/bin/bash
+# apt's Acquire::http::Proxy-Auto-Detect (run-job.sh ci_apt_proxy): the host's apt proxy while it answers, else DIRECT.
+if timeout 1 bash -c 'exec 3<>/dev/tcp/$host/$port' 2>/dev/null; then echo '$proxy/'; else echo DIRECT; fi
+DETECT
+  chmod 0755 "$detect.new" && mv -f "$detect.new" "$detect" || return 1
+  printf '%s\n' "Acquire::http::Proxy-Auto-Detect \"/opt/ci/bin/apt-proxy-detect\";" 'Acquire::https::Proxy "DIRECT";' > "$conf.new" \
+    && chmod 0644 "$conf.new" && mv -f "$conf.new" "$conf" || return 1
+  echo "run-job: apt proxy $proxy" >&2
+}
+ci_apt_proxy || echo "run-job: warn: apt proxy setup failed; apt goes direct" >&2
+unset CI_APT_PROXY
 
 # Warm template images: OCI archives a warm template carries under
 # /opt/ci/warm/images (no Docker daemon runs in a template build). Each one

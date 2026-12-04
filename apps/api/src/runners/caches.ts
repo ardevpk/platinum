@@ -30,6 +30,8 @@
 //            (cacheBinding.ts), so a VM whose job turns out to be another
 //            repository's gets no lint results it is not opted in for.
 //   docker   the Docker Hub mirror the templates were built with, when set.
+//   apt      the host's apt proxy, when set: every repository (the proxy
+//            serves public Ubuntu and Debian archives only).
 
 import { and, eq, gt, isNotNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -46,7 +48,7 @@ export function runnerCaches(): RunnerCaches {
   const d = RUNNER_CACHES_DEFAULT;
   return {
     git: { ...d.git, ...v.git }, actions: { ...d.actions, ...v.actions }, releases: { ...d.releases, ...v.releases },
-    eslint: { ...d.eslint, ...v.eslint }, dockerMirror: v.dockerMirror ?? d.dockerMirror,
+    eslint: { ...d.eslint, ...v.eslint }, dockerMirror: v.dockerMirror ?? d.dockerMirror, aptProxy: v.aptProxy ?? d.aptProxy,
     warm: { ...d.warm, ...v.warm },
   };
 }
@@ -138,6 +140,7 @@ export async function cacheSwitches(r: RepoIds & { repoOnly: boolean }): Promise
   const mode = eslintCacheMode(r, c);
   if (mode) out.CI_ESLINT_CACHE = mode;
   if (c.dockerMirror) out.CI_DOCKER_MIRROR = c.dockerMirror;
+  if (c.aptProxy) out.CI_APT_PROXY = c.aptProxy;
   return out;
 }
 

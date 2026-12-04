@@ -257,4 +257,39 @@ describe('run-job.sh: the caches beside actions/cache', () => {
     expect(JSON.parse(read(on.root, 'etc/docker/daemon.json'))['registry-mirrors']).toEqual(['https://other.example.com']);
     expect(read(on.root, 'home/runner/.docker/buildx/buildkitd.default.toml')).toBe(toml);
   });
+
+  const APT_CONF = 'etc/apt/apt.conf.d/00platinum-apt-proxy';
+  const aptVm = () => { const v = vm(); mkdirSync(join(v.root, 'etc/apt/apt.conf.d'), { recursive: true }); return v; };
+
+  test('CI_APT_PROXY: apt asks the detect script for http:// archives; https:// sources stay direct; nothing reaches the runner', async () => {
+    const v = aptVm();
+    const r = await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_APT_PROXY=http://10.42.0.1:3142/' });
+    expect(r.code).toBe(0);
+    expect(read(v.root, APT_CONF)).toBe('Acquire::http::Proxy-Auto-Detect "/opt/ci/bin/apt-proxy-detect";\nAcquire::https::Proxy "DIRECT";\n');
+    expect(statSync(join(v.root, 'opt/ci/bin/apt-proxy-detect')).mode & 0o777).toBe(0o755);
+    expect(r.environ).not.toContain('CI_APT_PROXY');
+    expect(r.runnerEnv).not.toContain('3142');
+  });
+
+  test('the detect script names the proxy while it accepts connections, DIRECT once it does not', async () => {
+    const v = aptVm();
+    const s = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+    const port = s.port;
+    expect((await runJob(v.root, '', { jit: `ENCODED-JIT\nCI_APT_PROXY=http://127.0.0.1:${port}` })).code).toBe(0);
+    const detect = join(v.root, 'opt/ci/bin/apt-proxy-detect');
+    const ask = () => Bun.spawnSync(['bash', detect, 'http://archive.ubuntu.com/ubuntu']).stdout.toString();
+    expect(ask()).toBe(`http://127.0.0.1:${port}/\n`);
+    s.stop(true);
+    expect(ask()).toBe('DIRECT\n');
+  });
+
+  test('CI_APT_PROXY that is not http://host:port, or none at all: no apt configuration (a stale one is removed)', async () => {
+    for (const jit of ['ENCODED-JIT\nCI_APT_PROXY=https://10.42.0.1:3142', 'ENCODED-JIT\nCI_APT_PROXY=http://10.42.0.1', 'ENCODED-JIT']) {
+      const v = aptVm();
+      writeFileSync(join(v.root, APT_CONF), 'stale\n');
+      expect((await runJob(v.root, '', { jit })).code).toBe(0);
+      expect(existsSync(join(v.root, APT_CONF))).toBe(false);
+      expect(existsSync(join(v.root, 'opt/ci/bin/apt-proxy-detect'))).toBe(false);
+    }
+  });
 });
