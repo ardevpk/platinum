@@ -7,7 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 import {
-  HELD_BATCH, HELD_EXPIRE_MS, HELD_FENCE_CODE, HELD_FENCE_MS, HELD_STALE_MS, HELD_STEP_TIMEOUT_MS,
+  HELD_BATCH, HELD_BEAT_TIMEOUT_MS, HELD_EXPIRE_MS, HELD_FENCE_CODE, HELD_FENCE_MS, HELD_STALE_MS,
   HELD_TOUCH_MS, IDLE_END_CACHE_MS, heldActivity, type HeldDeps, type HeldOpts, type HeldSocket,
 } from './heldActivity';
 import { fencedRefusal } from '../../browsers/liveRelay';
@@ -46,10 +46,10 @@ const flush = () => new Promise<void>((r) => setImmediate(r));
 async function run(ms: number, step = 250) {
   for (let t = 0; t < ms; t += step) { jest.advanceTimersByTime(step); await flush(); await flush(); }
 }
-async function onFakeTimers(fn: () => Promise<void>) {
+async function onFakeTimers<T>(fn: () => Promise<T>): Promise<T> {
   Date.now = realNow;
   jest.useFakeTimers();
-  try { await fn(); } finally { jest.useRealTimers(); }
+  try { return await fn(); } finally { jest.useRealTimers(); }
 }
 const after = <T>(ms: number, v: T) => new Promise<T>((r) => setTimeout(() => r(v), ms));
 const hang = () => new Promise<never>(() => {});
@@ -118,19 +118,32 @@ describe('heldActivity', () => {
     h.stop();
   });
 
-  test('a lookup that fails holds the socket only until a lookup answers: one that says "no" drops it', async () => {
+  test('a socket whose lookup fails is listed (never ended in use) but not refreshed until a lookup answers', async () => {
     let answer: 'fail' | boolean = 'fail';
+    const beats: (string[] | 'all')[] = [];
     const { h, touched } = make({
       endsOnIdle: async (ids) => { if (answer === 'fail') throw new Error('db blip'); return answer ? new Set(ids) : new Set(); },
-    });
-    await h.hold(sock('sbx_native'));
-    expect([touched, h.held.size]).toEqual([['sbx_native'], 1]);
-    // Still failing: still held (never ended in use), and asked again next pass (nothing cached).
+      heartbeat: async (ids) => { beats.push(ids); },
+    }, { coalesceMs: 0 });
+    await h.hold(sock('sbx_x'));
+    expect([touched, h.held.size, beats.at(-1)]).toEqual([[], 1, ['sbx_x']]);
+    // Still failing: still listed, asked again next pass (nothing cached), still not refreshed.
     await later(() => h.sweep());
-    expect([touched.length, h.held.size]).toEqual([2, 1]);
+    expect([touched.length, h.held.size]).toEqual([0, 1]);
+    answer = true;
+    await later(() => h.sweep());
+    expect([touched, h.held.size]).toEqual([['sbx_x'], 1]);
+    h.stop();
+  });
+
+  test('a socket whose lookup says "no" is dropped once it answers', async () => {
+    let answer: 'fail' | boolean = 'fail';
+    const { h, touched } = make({ endsOnIdle: async (ids) => { if (answer === 'fail') throw new Error('db blip'); return answer ? new Set(ids) : new Set(); } });
+    await h.hold(sock('sbx_plain'));
+    expect(h.held.size).toBe(1);
     answer = false;
     await later(() => h.sweep());
-    expect([touched.length, h.held.size]).toEqual([2, 0]);
+    expect([touched.length, h.held.size]).toEqual([0, 0]);
     h.stop();
   });
 
@@ -191,7 +204,7 @@ describe('the registry beat', () => {
   test('a beat that hangs gives up after its timeout: the tick ends, and the next one runs', async () => {
     Date.now = realNow;
     let beats = 0;
-    const h = heldActivity({ endsOnIdle: everyOne, touch: async (ids) => ids, heartbeat: () => { beats++; return new Promise(() => {}); } }, { stepTimeoutMs: 20 });
+    const h = heldActivity({ endsOnIdle: everyOne, touch: async (ids) => ids, heartbeat: () => { beats++; return new Promise(() => {}); } }, { beatTimeoutMs: 20 });
     await h.hold(sock('sbx_1'));
     await h.tick();
     await h.tick();
@@ -251,7 +264,7 @@ describe('the registry beat', () => {
       down = true;
       const t0 = Date.now();
       const asked = calls.lookup + calls.touch;
-      const bound = HELD_FENCE_MS + HELD_TOUCH_MS + HELD_STEP_TIMEOUT_MS;
+      const bound = HELD_FENCE_MS + HELD_TOUCH_MS + HELD_BEAT_TIMEOUT_MS;
       await run(bound);
       expect(fences.length).toBe(1);
       const [closed, since, at] = fences[0];
@@ -265,6 +278,49 @@ describe('the registry beat', () => {
       expect(h.stats.quietPasses).toBeGreaterThanOrEqual(6);
       h.stop();
     });
+  });
+});
+
+describe('what counts as a landed beat', () => {
+  // A shared control pool can make the beat commit late while the row it writes stays fresh: the
+  // fence goes by whether the row was written, not by how long the client waited.
+  const landing = (commitMs: number | 'never' | 'not-written') => onFakeTimers(async () => {
+    const fences: number[] = [];
+    const closes: [string, number][] = [];
+    const h = heldActivity({
+      endsOnIdle: everyOne,
+      touch: async (ids) => ids,
+      heartbeat: () => (commitMs === 'never' ? hang() : commitMs === 'not-written' ? Promise.resolve(false) : after(commitMs, true)),
+      onFence: (n) => { fences.push(n); },
+    });
+    h.start();
+    const hold = h.hold(closable('sbx_k', closes));
+    await run(10 * 60_000, 500);
+    await hold;
+    const out = { fences: fences.length, closes: closes.length, late: h.stats.lateBeats, failures: h.stats.beatFailures, fenced: h.fenced() };
+    h.stop();
+    return out;
+  });
+
+  test('a beat that commits in 9 s, inside the client\'s wait: never fenced', async () => {
+    const out = await landing(9_000);
+    expect(out).toEqual({ fences: 0, closes: 0, late: 0, failures: 0, fenced: false });
+  });
+
+  test('a beat that commits in 12 s, after the client stopped waiting: it landed, so never fenced', async () => {
+    const out = await landing(12_000);
+    expect(out.fences).toBe(0);
+    expect(out.closes).toBe(0);
+    expect(out.fenced).toBe(false);
+    expect(out.late).toBeGreaterThan(30);
+    expect(HELD_BEAT_TIMEOUT_MS).toBeGreaterThanOrEqual(10_000);
+  });
+
+  test('a beat that never commits, or writes nothing, fences', async () => {
+    for (const how of ['never', 'not-written'] as const) {
+      const out = await landing(how);
+      expect([how, out.fences, out.closes, out.fenced]).toEqual([how, 1, 1, true]);
+    }
   });
 });
 
@@ -333,7 +389,7 @@ describe('a graceful shutdown', () => {
     const { h } = make({
       heartbeat: () => { events.push('sent'); return hang(); },
       dropBeat: async () => { events.push('retired'); },
-    }, { stepTimeoutMs: 60 });
+    }, { stepTimeoutMs: 60, beatTimeoutMs: 60 });
     h.start();
     const t0 = realNow();
     await h.drop();
@@ -345,7 +401,7 @@ describe('a graceful shutdown', () => {
 describe('the self-fence', () => {
   test('the fence comes well before a silent process stops protecting what it holds', () => {
     expect(HELD_FENCE_MS).toBeGreaterThan(HELD_STALE_MS);
-    expect(HELD_FENCE_MS + HELD_TOUCH_MS + HELD_STEP_TIMEOUT_MS).toBeLessThan(HELD_EXPIRE_MS / 2);
+    expect(HELD_FENCE_MS + HELD_TOUCH_MS + HELD_BEAT_TIMEOUT_MS).toBeLessThan(HELD_EXPIRE_MS / 2);
     expect([1012, 1013]).toContain(HELD_FENCE_CODE);
   });
 
@@ -377,11 +433,15 @@ describe('the self-fence', () => {
     expect(h.held.size).toBe(0);
     expect([native.readyState, plumbing.readyState]).toEqual([1, 1]);
     expect(h.stats.fenced).toBe(2);
-    // Still failing: a socket that arrives now is fenced on the next tick too.
+    // Still failing: a reconnect to a browser known to end on idle is fenced on the next tick too;
+    // one to a sandbox no lookup has answered for is listed and left alone.
+    const kernelA2 = closable('sbx_kA', closes);
     const kernelC = closable('sbx_kC', closes);
+    await h.hold(kernelA2);
     await h.hold(kernelC);
     await later(() => h.tick());
-    expect(closes.at(-1)).toEqual(['sbx_kC', HELD_FENCE_CODE]);
+    expect(closes.at(-1)).toEqual(['sbx_kA', HELD_FENCE_CODE]);
+    expect(kernelC.readyState).toBe(1);
     // The beat recovers: the next socket is held and kept, tick after tick.
     failing = false;
     const kernelD = closable('sbx_kD', closes);
@@ -389,13 +449,47 @@ describe('the self-fence', () => {
     const before = closes.length;
     for (let i = 0; i < 12; i++) await later(() => h.tick());
     expect(closes.length).toBe(before);
-    expect(kernelD.readyState).toBe(1);
-    expect([...h.held.keys()]).toEqual(['sbx_kD']);
+    expect([kernelC.readyState, kernelD.readyState]).toEqual([1, 1]);
+    expect([...h.held.keys()].sort()).toEqual(['sbx_kC', 'sbx_kD']);
     expect(fences.length).toBe(2);
     h.stop();
   });
 
-  test('a native browser\'s socket opened while its lookup cannot answer is held as unknown, so fenced with the rest', async () => {
+  test('a plain sandbox\'s port-3000 socket (a dev server\'s HMR) is never closed or refused during a fence; a Kernel browser\'s is', async () => {
+    let failing = false;
+    const closes: [string, number][] = [];
+    const beats: (string[] | 'all')[] = [];
+    const { h, touched } = make({
+      endsOnIdle: only((s) => s.startsWith('sbx_k')),
+      heartbeat: async (ids) => { if (failing) throw new Error('db down'); beats.push(ids); },
+    }, { coalesceMs: 0 });
+    h.start();
+    const kernel = closable('sbx_k1', closes);
+    const plainBefore = closable('sbx_plain1', closes);
+    await h.hold(kernel);
+    await h.hold(plainBefore);
+    // Asked while the beat lands: the plain sandbox is no browser, so it is not even held.
+    expect([...h.held.keys()]).toEqual(['sbx_k1']);
+    failing = true;
+    await later(() => h.tick());
+    // Opened after a beat failed: nothing is asked, so it is unknown: listed, never touched.
+    const plainDuring = closable('sbx_plain2', closes);
+    await h.hold(plainDuring);
+    expect(h.held.has('sbx_plain2')).toBe(true);
+    for (let t = HELD_TOUCH_MS; t <= HELD_FENCE_MS; t += HELD_TOUCH_MS) await later(() => h.tick());
+    expect(h.fenced()).toBe(true);
+    expect(closes).toEqual([['sbx_k1', HELD_FENCE_CODE]]);
+    expect([plainBefore.readyState, plainDuring.readyState]).toEqual([1, 1]);
+    const data = (sbxId: string) => ({ sbxId, plumbing: false }) as unknown as SandboxProxyWSData;
+    expect((await fencedRefusal(data('sbx_k1'), h))?.status).toBe(503);
+    expect(await fencedRefusal(data('sbx_plain1'), h)).toBeNull();
+    expect(await fencedRefusal(data('sbx_plain2'), h)).toBeNull();
+    expect(await fencedRefusal(data('sbx_plain3'), h)).toBeNull();
+    expect(touched).not.toContain('sbx_plain2');
+    h.stop();
+  });
+
+  test('a socket opened while its lookup cannot answer is listed but never closed or refused (it may be a plain sandbox)', async () => {
     let lookups: 'fail' | 'ok' = 'ok';
     let failing = false;
     const closes: [string, number][] = [];
@@ -405,12 +499,14 @@ describe('the self-fence', () => {
     }, { coalesceMs: 0 });
     h.start();
     lookups = 'fail';
-    const native = closable('sbx_native', closes);
-    await h.hold(native);
+    const unknown = closable('sbx_native', closes);
+    await h.hold(unknown);
     expect(h.held.has('sbx_native')).toBe(true);
     failing = true;
-    for (let t = 0; t < HELD_FENCE_MS; t += HELD_TOUCH_MS) await later(() => h.tick());
-    expect(closes).toEqual([['sbx_native', HELD_FENCE_CODE]]);
+    for (let t = 0; t <= HELD_FENCE_MS; t += HELD_TOUCH_MS) await later(() => h.tick());
+    expect(h.fenced()).toBe(true);
+    expect(closes).toEqual([]);
+    expect(await h.refuses('sbx_native')).toBe(false);
     h.stop();
   });
 
@@ -425,39 +521,60 @@ describe('the self-fence', () => {
     h.stop();
   });
 
-  test('a process that never beat (a script that imports the relay) is never fenced', () => {
+  test('a process that never beat (a script that imports the relay) is never fenced and refuses nothing', async () => {
     const { h } = make({ heartbeat: async () => {} });
     now += 60 * 60_000;
     expect(h.fenced()).toBe(false);
-    expect(h.refuses('sbx_k')).toBe(false);
+    expect(await h.refuses('sbx_k')).toBe(false);
   });
 
-  test('fenced, a new CDP or live connection is refused with 503 unless its browser is known not to end on idle', async () => {
+  test('before its first beat lands, a process refuses a new Kernel or Anchor connection (it is in no registry), never a plain sandbox\'s', async () => {
+    let land!: () => void;
+    let asked = 0;
+    const { h } = make({
+      endsOnIdle: async (ids) => { asked++; return new Set(ids.filter((s) => s.startsWith('sbx_k'))); },
+      heartbeat: () => new Promise<void>((r) => { land = r; }),
+    });
+    h.start();
+    const data = (sbxId: string) => ({ sbxId, plumbing: false }) as unknown as SandboxProxyWSData;
+    // Never asked before: looked up at the upgrade.
+    expect((await fencedRefusal(data('sbx_k1'), h))?.status).toBe(503);
+    expect(await fencedRefusal(data('sbx_plain'), h)).toBeNull();
+    expect(asked).toBe(2);
+    land();
+    await Promise.resolve(); await Promise.resolve();
+    expect(await fencedRefusal(data('sbx_k1'), h)).toBeNull();
+    h.stop();
+  });
+
+  test('fenced, a new CDP or live connection is refused with 503 only when its browser is known to end on idle', async () => {
     let failing = false;
     const { h } = make({
       endsOnIdle: only((s) => s.startsWith('sbx_k')),
       heartbeat: async () => { if (failing) throw new Error('db down'); },
     }, { coalesceMs: 0 });
     h.start();
+    // Both looked up while the beat lands: one a Kernel session, one not idle-ending.
+    await h.hold(sock('sbx_k1'));
     await h.hold(sock('sbx_native'));
     const data = (sbxId: string, plumbing = false) => ({ sbxId, plumbing }) as unknown as SandboxProxyWSData;
-    expect(fencedRefusal(data('sbx_k1'), h)).toBeNull();
+    expect(await fencedRefusal(data('sbx_k1'), h)).toBeNull();
     failing = true;
     for (let t = 0; t < HELD_FENCE_MS; t += HELD_TOUCH_MS) await later(() => h.tick());
     expect(h.fenced()).toBe(true);
-    const r = fencedRefusal(data('sbx_k1'), h)!;
+    const r = (await fencedRefusal(data('sbx_k1'), h))!;
     expect(r.status).toBe(503);
     expect(r.headers.get('retry-after')).toBe('1');
     expect(((await r.json()) as { error: string }).error).toBe('control_plane_fenced');
-    // Never answered: it may be a Kernel or Anchor session, so refused too.
-    expect(fencedRefusal(data('sbx_unknown'), h)?.status).toBe(503);
+    // Never answered (nothing is asked while fenced): left alone, it may be a plain sandbox.
+    expect(await fencedRefusal(data('sbx_unknown'), h)).toBeNull();
     // Known not to end on idle, or plumbing: never refused.
-    expect(fencedRefusal(data('sbx_native'), h)).toBeNull();
-    expect(fencedRefusal(data('sbx_k1', true), h)).toBeNull();
+    expect(await fencedRefusal(data('sbx_native'), h)).toBeNull();
+    expect(await fencedRefusal(data('sbx_k1', true), h)).toBeNull();
     failing = false;
     await later(() => h.tick());
-    expect(fencedRefusal(data('sbx_k1'), h)).toBeNull();
-    expect(h.stats.refused).toBe(2);
+    expect(await fencedRefusal(data('sbx_k1'), h)).toBeNull();
+    expect(h.stats.refused).toBe(1);
     h.stop();
   });
 });

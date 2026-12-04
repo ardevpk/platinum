@@ -180,12 +180,13 @@ export const idleEndHold = heldActivity({
   },
 });
 
-/** A process fenced from the held-socket registry (its beat has not landed for HELD_FENCE_MS)
- *  refuses a new CDP or live-view connection it could not register: 503, so the client's retry
- *  lands on a process that can. A browser known not to end on idle, and a plumbing socket, are
- *  never refused. */
-export function fencedRefusal(data: SandboxProxyWSData, hold: Pick<typeof idleEndHold, 'refuses'> = idleEndHold): Response | null {
-  if (data.plumbing || !hold.refuses(data.sbxId)) return null;
+/** A process that cannot list a new connection in the held-socket registry (fenced: its beat has
+ *  not landed for HELD_FENCE_MS; or its first beat has not landed yet) refuses one to a browser
+ *  known to end on idle (a Kernel or Anchor session): 503, so the client's retry lands on a
+ *  process that can. Any other sandbox's socket (a plain sandbox's port 3000 too), one no lookup
+ *  answered for, and a plumbing socket, are never refused. */
+export async function fencedRefusal(data: SandboxProxyWSData, hold: Pick<typeof idleEndHold, 'refuses'> = idleEndHold): Promise<Response | null> {
+  if (data.plumbing || !(await hold.refuses(data.sbxId))) return null;
   return new Response(JSON.stringify({
     error: 'control_plane_fenced',
     message: 'This control plane cannot register the connection right now. Retry: it lands on one that can.',
@@ -262,7 +263,7 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
 export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims): Promise<Response | undefined> {
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
   if (link || data.previewPort === BROWSER_PORT) {
-    const refused = fencedRefusal(data);
+    const refused = await fencedRefusal(data);
     if (refused) return refused;
   }
   if (link) {

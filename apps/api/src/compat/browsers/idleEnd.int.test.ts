@@ -157,12 +157,25 @@ dbTest('a beat that commits after the shutdown retired the row does not bring it
     await writeHeldBeat('all');
     expect(await selected()).toEqual([]);
     await dropHeldBeat();
-    // Sent before the shutdown, committed after it.
-    await writeHeldBeat('all');
+    // Sent before the shutdown, committed after it: written nothing, and says so.
+    expect(await writeHeldBeat('all')).toBe(false);
     expect((await selected()).sort()).toEqual(ALL_SELECTED);
     expect(await beatsFresh()).toBe(true);
     const [row] = await pg`SELECT value FROM region_state WHERE key = ${heldKey()}`;
     expect((row.value as { gone?: boolean; at: number }).gone).toBe(true);
+  } finally {
+    await pg`DELETE FROM region_state WHERE key = ${heldKey()}`;
+  }
+});
+
+dbTest('a beat says whether it landed, and one sent earlier that commits after a newer one writes nothing', async () => {
+  try {
+    expect(await writeHeldBeat([sbx.anchorIdle], 1_000_000)).toBe(true);
+    expect(await writeHeldBeat('all', 999_999)).toBe(false);
+    // The newer beat's list stands: only the browser it lists is kept.
+    expect((await selected()).sort()).toEqual(ALL_SELECTED.filter((n) => n !== 'anchorIdle'));
+    expect(await writeHeldBeat('all', 1_000_001)).toBe(true);
+    expect(await selected()).toEqual([]);
   } finally {
     await pg`DELETE FROM region_state WHERE key = ${heldKey()}`;
   }
