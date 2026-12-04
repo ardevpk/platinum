@@ -279,11 +279,19 @@ class BrowserUpload(BrowserFile):
     path: str = Field(..., description="Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input.")
 
 
+class RunningItem(BaseModel):
+    name: str
+    received_bytes: int
+    total_bytes: int = Field(..., description='0 when the site gave no length.')
+    started_at: AwareDatetime | None
+
+
 class BrowserDownloads(BaseModel):
     """
     What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.
     """
     downloads: list[BrowserFile]
+    running: list[RunningItem] = Field(..., description='Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.')
     total_bytes: int
     max_file_bytes: int = Field(..., description='A download over it is cancelled and not kept.')
     max_total_bytes: int = Field(..., description='A download that would take the total over it, running ones counted, is cancelled and not kept.')

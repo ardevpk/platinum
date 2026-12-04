@@ -2040,6 +2040,15 @@ export interface components {
         /** @description What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed. */
         BrowserDownloads: {
             downloads: components["schemas"]["BrowserFile"][];
+            /** @description Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it. */
+            running: {
+                name: string;
+                received_bytes: number;
+                /** @description 0 when the site gave no length. */
+                total_bytes: number;
+                /** Format: date-time */
+                started_at: string | null;
+            }[];
             total_bytes: number;
             /** @description A download over it is cancelled and not kept. */
             max_file_bytes: number;
@@ -3662,7 +3671,8 @@ export interface operations {
                     "application/json": {
                         name: string;
                         /** @enum {boolean} */
-                        deleted: true;
+                        deleted?: true;
+                        cancelled?: number;
                     };
                 };
             };

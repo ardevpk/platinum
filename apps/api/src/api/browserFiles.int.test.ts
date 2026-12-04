@@ -165,11 +165,11 @@ dbTest('the owner lists a page\'s downloads, reads one whole, and removes it; ea
   const l = await json(orgA, 'GET', `/v1/browsers/${b.id}/downloads`);
   expect(l.status).toBe(200);
   expect(l.body).toEqual({
-    downloads: [{ name: 'Invoice 12.pdf', size: PDF.length, mime: 'application/pdf', created_at: '2026-12-04T10:00:00.000Z', sha256: sha(PDF) }],
+    downloads: [{ name: 'Invoice 12.pdf', size: PDF.length, mime: 'application/pdf', created_at: '2026-12-04T10:00:00.000Z', sha256: sha(PDF) }], running: [],
     total_bytes: PDF.length, max_file_bytes: 256 * 2 ** 20, max_total_bytes: 2 ** 30, max_files: 1000, truncated: false,
   });
   // The steps ran against this browser's own sandbox, on the downloads directory as Chromium's user.
-  expect(guestSteps.at(-1)).toEqual({ sandboxId: b.sandbox_id, argv: ['list', '/var/lib/platinum-browser/downloads', 'kernel', '/var/lib/pt-browser-files/.sums/downloads', '1000'] });
+  expect(guestSteps.at(-1)).toEqual({ sandboxId: b.sandbox_id, argv: ['list', '/var/lib/platinum-browser/downloads', 'kernel', '/var/lib/pt-browser-files/.sums/downloads', '1000', '/var/lib/platinum-browser/.pt-running.json'] });
 
   const got = await req(orgA, 'GET', `/v1/browsers/${b.id}/downloads/${encodeURIComponent('Invoice 12.pdf')}`);
   expect(got.status).toBe(200);

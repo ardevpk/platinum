@@ -632,7 +632,7 @@ curl -o invoice-12.pdf "$PT_API_URL/v1/browsers/$BROWSER_ID/downloads/invoice-12
 curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID/downloads/invoice-12.pdf" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The list is newest first, at most 1000 files. A file still downloading is not listed. A download is kept up to 256 MiB, and a browser keeps 1 GiB and 1000 files of downloads in all, counting the downloads still running. A download that would pass a limit is cancelled and not kept. Delete files you have read to make room.
+The list is newest first, at most 1000 files. Downloads still in progress are listed apart, under `running`, with the bytes received so far. A download is kept up to 256 MiB, and a browser keeps 1 GiB and 1000 files of downloads in all, counting the downloads still running. A download that would pass a limit is cancelled and not kept. A download that makes no progress for 3 minutes is cancelled too, and stops counting. Delete files you have read to make room. Deleting the name of a running download cancels it, and answers `{ "name": ..., "cancelled": 1 }`.
 
 ### Uploads
 

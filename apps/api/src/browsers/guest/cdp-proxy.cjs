@@ -46,7 +46,9 @@
 //    the name the site suggested, made one the API lists (dlName). Kept: at most DL_FILE_MAX bytes a
 //    file, DL_TOTAL_MAX and DL_FILES_MAX in all, every running download counted: one that would
 //    pass a cap is cancelled (in whichever context) and not kept when it finishes. A name already
-//    taken gets " (1)", " (2)", ... before its extension. Chromium resets the default context's
+//    taken gets " (1)", " (2)", ... before its extension. A download without progress for DL_STALL_MS
+//    is cancelled and counts no more. The running ones are written to DL_RUNNING for the API to list
+//    and cancel. Chromium resets the default context's
 //    behavior when a client that set one disconnects, so the session sets it again after every
 //    client's close. This runs with fingerprint: false too (the session then attaches to nothing).
 //
@@ -105,11 +107,14 @@ let fp = loadFp();
 
 /** Empty: no downloads session (a test's stand-in Chromium that speaks no CDP). */
 const DL = process.env.PT_CDP_DOWNLOAD_DIR ?? '/var/lib/platinum-browser/downloads';
-/** Bytes a file, bytes in all, files in all (browsers/files.ts DOWNLOAD_FILE_MAX, ...; a test sets smaller ones). */
-const [DL_FILE_MAX, DL_TOTAL_MAX, DL_FILES_MAX] = (process.env.PT_CDP_DOWNLOAD_CAPS || '268435456,1073741824,1000').split(',').map(Number);
+/** Bytes a file, bytes in all, files in all, and how long a download may go without progress
+ *  (browsers/files.ts DOWNLOAD_FILE_MAX, ...; a test sets smaller ones). */
+const [DL_FILE_MAX, DL_TOTAL_MAX, DL_FILES_MAX, DL_STALL_MS] = (process.env.PT_CDP_DOWNLOAD_CAPS || '268435456,1073741824,1000,180000').split(',').map(Number);
 /** Chromium's own folder, where a download goes once a client's behavior was reset (outside the guest the
  *  managed policy points it at DL too). A download that lands there is moved, never copied. */
 const DL_HOME = path.join(process.env.HOME || '/', 'Downloads');
+/** The running downloads, for the API to list and cancel (browsers/files.ts): beside DL, not in it. */
+const DL_RUNNING = path.join(path.dirname(DL), '.pt-running.json');
 /** A name the API lists and deletes (browsers/files.ts fileName). */
 const dlOk = (n) => /^[^/.\x00-\x1f\x7f][^/\x00-\x1f\x7f]*$/.test(n) && Buffer.byteLength(n) <= 255 && !n.endsWith('.crdownload');
 /** The site's name as one dlOk takes, with room for " (999)": its last part, no control character or
@@ -121,19 +126,46 @@ function dlName(s) {
   while (Buffer.byteLength(b.join('') + e) > 248) b.pop();
   return b.length ? b.join('') + e : 'download' + e;
 }
-/** guid -> { name, got: bytes received, cut }: every download Chromium has not finished. */
+/** guid -> { name, got: bytes received, total, t0: begun, at: last progress, cut }: every download Chromium has not finished. */
 const dls = new Map();
+/** The injector session's send, once it is open. */
+let dlSend = null;
+/** The listable files ([name, size]) as last read, and the folder's mtime then: read again only when it changed. */
+let dlSeen = { m: -1n, files: [] };
 /** Bytes and count of the files the API lists; a running download's (its GUID name, or `skip`) is counted as running. */
 function dlKept(skip) {
-  let bytes = 0, n = 0;
-  try { for (const f of fs.readdirSync(DL)) if (f !== skip && !dls.has(f) && dlOk(f)) try { const st = fs.lstatSync(path.join(DL, f)); if (st.isFile()) { bytes += st.size; n++; } } catch { /* gone */ } } catch { /* none yet */ }
+  let m = -2n, bytes = 0, n = 0;
+  try { m = fs.statSync(DL, { bigint: true }).mtimeNs; } catch { /* none yet */ }
+  if (m !== dlSeen.m) {
+    const files = [];
+    try { for (const f of fs.readdirSync(DL)) if (dlOk(f)) try { const st = fs.lstatSync(path.join(DL, f)); if (st.isFile()) files.push([f, st.size]); } catch { /* gone */ } } catch { /* none yet */ }
+    dlSeen = { m, files };
+  }
+  for (const [f, size] of dlSeen.files) if (f !== skip && !dls.has(f)) { bytes += size; n++; }
   return { bytes, n };
 }
-function onDownload(send, method, p) {
-  if (method === 'Browser.downloadWillBegin') return void dls.set(p.guid, { name: dlName(p.suggestedFilename), got: 0 });
+/** Cancel in every context: a download of a context a client made is cancelled only with its id. */
+const dlCancel = (guid) => dlSend && dlSend('Target.getBrowserContexts').then((r) => {
+  for (const c of [0, ...((r && r.browserContextIds) || [])]) dlSend('Browser.cancelDownload', c ? { guid, browserContextId: c } : { guid });
+});
+/** The running downloads as the API shows them, written whole (a reader never sees half). */
+function dlShow() {
+  try {
+    fs.writeFileSync(DL_RUNNING + '~', JSON.stringify([...dls].filter(([, x]) => !x.cut).map(([guid, x]) => ({ guid, name: x.name, received_bytes: x.got, total_bytes: x.total, started_at: new Date(x.t0).toISOString() }))));
+    fs.renameSync(DL_RUNNING + '~', DL_RUNNING);
+  } catch { /* no folder yet */ }
+}
+// A download without progress for DL_STALL_MS (a server that stopped sending) is cancelled and counts no more.
+setInterval(() => {
+  for (const [guid, x] of dls) if (Date.now() - x.at > DL_STALL_MS) { log(`download "${x.name}" made no progress in ${DL_STALL_MS} ms: cancelled`); dlCancel(guid); dls.delete(guid); dlShow(); }
+}, Math.min(30000, DL_STALL_MS / 4)).unref();
+function onDownload(method, p) {
+  if (method === 'Browser.downloadWillBegin') return void (dls.set(p.guid, { name: dlName(p.suggestedFilename), got: 0, total: 0, t0: Date.now(), at: Date.now() }), dlShow());
   const d = dls.get(p.guid), f = p.filePath, here = !!f && path.dirname(f) === DL, mine = here || (!!f && path.dirname(f) === DL_HOME);
   if (!d) return;
+  if ((p.receivedBytes || 0) > d.got) d.at = Date.now();
   d.got = p.receivedBytes || 0;
+  d.total = p.totalBytes || 0;
   // Every download still running counts (one already cancelled no more), so parallel ones cannot pass the total
   // together; one that finished before its cancel landed is judged again, as it is.
   const k = dlKept(here ? path.basename(f) : '');
@@ -141,14 +173,11 @@ function onDownload(send, method, p) {
   for (const x of dls.values()) if (!x.cut || x === d) { active += x.got; n++; }
   const over = d.got > DL_FILE_MAX || k.bytes + active > DL_TOTAL_MAX || k.n + n > DL_FILES_MAX;
   if (p.state === 'inProgress') {
-    // In every context: a download of a context a client made is cancelled only with its id.
-    if (over && !d.cut) {
-      d.cut = 1;
-      send('Target.getBrowserContexts').then((r) => { for (const c of [0, ...((r && r.browserContextIds) || [])]) send('Browser.cancelDownload', c ? { guid: p.guid, browserContextId: c } : { guid: p.guid }); });
-    }
-    return;
+    if (over && !d.cut) { d.cut = 1; dlCancel(p.guid); }
+    return dlShow();
   }
   dls.delete(p.guid);
+  dlShow();
   if (p.state !== 'completed' || !f || (here && !over && dlOk(path.basename(f)) && path.basename(f) !== p.guid)) return;
   // Over a cap: not kept. Else under a temporary name first (a dot name is never listed), then the first free name.
   const tmp = path.join(DL, '.pt-' + p.guid), ext = path.extname(d.name), base = d.name.slice(0, d.name.length - ext.length);
@@ -160,6 +189,7 @@ function onDownload(send, method, p) {
     }
   } catch (e) { log(`download "${d.name}" not kept:`, e.message); if (mine) fs.rm(f, () => {}); }
   fs.rm(tmp, () => {});
+  dlSeen.m = -1n;
 }
 
 // Beside this file, found from the path node was given (the guest ships this file minified, and
@@ -237,7 +267,7 @@ function startInjector() {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
       if (msg.method === 'Target.attachedToTarget' && f) prepare(ws, f, msg.params);
-      else if (DL && !msg.sessionId && /^Browser\.download/.test(msg.method)) onDownload((m2, p2) => send(ws, m2, p2), msg.method, msg.params || {});
+      else if (DL && !msg.sessionId && /^Browser\.download/.test(msg.method)) onDownload(msg.method, msg.params || {});
     };
     ws.onopen = async () => {
       injector.ws = ws;
@@ -247,6 +277,7 @@ function startInjector() {
         // Chromium puts the default context back to its own behavior when ANY client that set one
         // disconnects (every Playwright connectOverCDP, a restricted client's pinned call): set again then.
         injector.dl = () => send(ws, 'Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DL, eventsEnabled: true });
+        dlSend = (m, p) => send(ws, m, p);
         if (!await injector.dl()) log('downloads: Chromium refused the download directory');
       }
       if (f && !await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })) { ws.close(); return; }

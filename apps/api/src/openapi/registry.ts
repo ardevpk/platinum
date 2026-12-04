@@ -337,13 +337,25 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.',
     properties: {
       downloads: { type: 'array', items: ref('BrowserFile') },
+      running: {
+        type: 'array',
+        description: 'Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' }, received_bytes: { type: 'integer' }, total_bytes: { type: 'integer', description: '0 when the site gave no length.' },
+            started_at: { type: ['string', 'null'], format: 'date-time' },
+          },
+          required: ['name', 'received_bytes', 'total_bytes', 'started_at'],
+        },
+      },
       total_bytes: { type: 'integer' },
       max_file_bytes: { type: 'integer', description: 'A download over it is cancelled and not kept.' },
       max_total_bytes: { type: 'integer', description: 'A download that would take the total over it, running ones counted, is cancelled and not kept.' },
       max_files: { type: 'integer', description: 'Files kept in all; one more is cancelled and not kept.' },
       truncated: { type: 'boolean', description: 'More than 1000 files: the newest 1000 are listed.' },
     },
-    required: ['downloads', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'max_files', 'truncated'],
+    required: ['downloads', 'running', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'max_files', 'truncated'],
   },
   BrowserUploads: {
     type: 'object',
@@ -2241,7 +2253,12 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers/{id}/downloads': { '200': ref('BrowserDownloads') },
   'GET /v1/browsers/{id}/downloads/{name}': { '200': { type: 'string', format: 'binary', description: 'The file, whole, as an attachment (Content-Type from its name).' } },
   'DELETE /v1/browsers/{id}/downloads/{name}': {
-    '200': { type: 'object', properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['name', 'deleted'] },
+    '200': {
+      type: 'object',
+      description: 'deleted: the file is gone. cancelled: no file had that name, and this many running downloads of that name were cancelled.',
+      properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] }, cancelled: { type: 'integer', minimum: 1 } },
+      required: ['name'],
+    },
   },
   'GET /v1/browsers/{id}/uploads': { '200': ref('BrowserUploads') },
   'POST /v1/browsers/{id}/uploads': { '201': ref('BrowserUpload') },

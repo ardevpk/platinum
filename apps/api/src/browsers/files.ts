@@ -33,10 +33,12 @@ import { deletePath, execInvm, maxWriteFilePayloadBytes, readFileStream, writeFi
 // and a named import of one they leave out would fail every module that loads this one.
 import * as service from './service';
 import { listFilesCmd, removeFileCmd, stageFileCmd } from './filesGuest';
-import { CDP_FILTER_FILE } from './image';
+import { CDP_FILTER_FILE, CHROMIUM_CDP_PORT } from './image';
 
 /** Where a page's downloads land (guest/cdp-proxy.cjs DL, guest/cdp-filter.cjs DOWNLOAD_DIR). */
 export const DOWNLOAD_DIR = '/var/lib/platinum-browser/downloads';
+/** The downloads still running, as the guest's CDP proxy writes them (cdp-proxy.cjs DL_RUNNING). */
+const RUNNING_FILE = '/var/lib/platinum-browser/.pt-running.json';
 /** Root's directory of the guest steps and of uploads: outside Chromium's home, so its user cannot rename it. */
 export const FILES_DIR = '/var/lib/pt-browser-files';
 /** Where uploads go (guest/cdp-filter.cjs UPLOAD_DIR). */
@@ -54,6 +56,8 @@ export const DOWNLOAD_FILE_MAX = 256 * 2 ** 20;
 export const DOWNLOAD_TOTAL_MAX = 2 ** 30;
 /** Files kept in all (guest/cdp-proxy.cjs DL_FILES_MAX): a listing shows them all. */
 export const DOWNLOAD_FILES_MAX = 1000;
+/** A download without progress for this long is cancelled, and counts toward the caps no more (DL_STALL_MS). */
+export const DOWNLOAD_STALL_MS = 3 * 60_000;
 /** One upload, and all of a browser's uploads together. */
 export const UPLOAD_FILE_MAX = 100 * 2 ** 20;
 export const UPLOAD_TOTAL_MAX = 2 ** 30;
@@ -139,8 +143,11 @@ async function refuseSealedFullAccess(sid: string): Promise<void> {
 export async function listDownloads(auth: AuthCtx, id: string) {
   const sid = await ownSandbox(auth, id);
   await refuseSealedFullAccess(sid);
-  const { files, total_bytes, truncated } = listing(await step(sid, listFilesCmd(DOWNLOAD_DIR, BROWSER_USER, `${SUMS_DIR}/downloads`, FILES_LIST_MAX), LIST_TIMEOUT_MS));
-  return { downloads: files, total_bytes, max_file_bytes: DOWNLOAD_FILE_MAX, max_total_bytes: DOWNLOAD_TOTAL_MAX, max_files: DOWNLOAD_FILES_MAX, truncated };
+  const a = await step(sid, listFilesCmd(DOWNLOAD_DIR, BROWSER_USER, `${SUMS_DIR}/downloads`, FILES_LIST_MAX, RUNNING_FILE), LIST_TIMEOUT_MS);
+  const { files, total_bytes, truncated } = listing(a);
+  // Still downloading: they count toward the caps, and DELETE of one's name cancels it.
+  const running = (Array.isArray(a.running) ? a.running : []) as Array<{ name: string; received_bytes: number; total_bytes: number; started_at: string | null }>;
+  return { downloads: files, running, total_bytes, max_file_bytes: DOWNLOAD_FILE_MAX, max_total_bytes: DOWNLOAD_TOTAL_MAX, max_files: DOWNLOAD_FILES_MAX, truncated };
 }
 
 /** GET /v1/browsers/:id/uploads */
@@ -168,13 +175,18 @@ export async function openDownload(auth: AuthCtx, id: string, rawName: string, s
   } catch (e) { done(); throw e; }
 }
 
-/** DELETE /v1/browsers/:id/downloads/:name and /uploads/:name */
+/** DELETE /v1/browsers/:id/downloads/:name and /uploads/:name. With no download of that name, the running
+ *  downloads of that name are cancelled ({ name, cancelled: n }). */
 export async function removeFile(auth: AuthCtx, id: string, kind: 'downloads' | 'uploads', rawName: string) {
   const name = fileName(rawName);
   if (!name) throw badName();
   const sid = await ownSandbox(auth, id);
-  await step(sid, removeFileCmd(kind === 'downloads' ? DOWNLOAD_DIR : UPLOAD_DIR, name));
-  return { name, deleted: true as const };
+  if (kind === 'uploads') {
+    await step(sid, removeFileCmd(UPLOAD_DIR, name));
+    return { name, deleted: true as const };
+  }
+  const a = await step(sid, removeFileCmd(DOWNLOAD_DIR, name, { runningFile: RUNNING_FILE, owner: BROWSER_USER, port: CHROMIUM_CDP_PORT }));
+  return typeof a.cancelled === 'number' ? { name, cancelled: a.cancelled as number } : { name, deleted: true as const };
 }
 
 /** The most one upload may be: UPLOAD_FILE_MAX, or less where the host transport takes less in one write. */

@@ -46,7 +46,7 @@ export const PROFILE_DIR = '/var/lib/platinum-browser/profile';
  *  sign a certificate Chromium accepts for any site. A fresh HOME starts with an empty one. */
 const HOME_DIR = '/var/lib/platinum-browser';
 /** Chromium's own DevTools port. Bound to 127.0.0.1 by Chromium; profile capture and load use it. */
-const CHROMIUM_CDP_PORT = 9222;
+export const CHROMIUM_CDP_PORT = 9222;
 const RUN_DIR = '/run/pt-browser';
 /** Per-browser launch settings, written by the control plane (browsers/proxy.ts) and read by the
  *  supervisor at each Chromium start. Root's, on the root disk so a pause or a cold boot keeps it:

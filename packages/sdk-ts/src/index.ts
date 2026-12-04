@@ -1263,6 +1263,9 @@ export interface BrowserUpload extends BrowserFile {
 export interface BrowserDownloads {
   /** Newest first. */
   downloads: BrowserFile[];
+  /** Still running: they count toward the caps, one without progress for 3 minutes is cancelled, and
+   *  `downloads.delete` of one's name cancels it. */
+  running: Array<{ name: string; received_bytes: number; total_bytes: number; started_at: string | null }>;
   total_bytes: number;
   /** A download over it is cancelled and not kept. */
   max_file_bytes: number;
@@ -1894,8 +1897,9 @@ export class Platinum {
           if (sig) sig.removeEventListener('abort', onAbort);
         }
       },
-      /** DELETE /v1/browsers/:id/downloads/:name */
-      delete: async (id: string, name: string): Promise<{ name: string; deleted: true }> =>
+      /** DELETE /v1/browsers/:id/downloads/:name — `{ deleted: true }`; with no file of that name, the running
+       *  downloads of that name are cancelled: `{ cancelled: n }`. */
+      delete: async (id: string, name: string): Promise<{ name: string; deleted?: true; cancelled?: number }> =>
         this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/downloads/${fileNameSegment(name)}`),
     },
     /** Files put into the browser for a page to upload. `create` answers with `path`, the file's

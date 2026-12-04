@@ -41,7 +41,8 @@ const inGuest = (p: string) => (p.startsWith('/var/lib/') ? join(GUEST, p) : p);
 const ME = userInfo().username;
 
 // The guest, as the control plane reaches it: the script runs here with the guest's paths put
-// under GUEST and both root and Chromium's user (`kernel`) as this one; files are read, written and removed here.
+// under GUEST, both root and Chromium's user (`kernel`) as this one, and Chromium's DevTools port the default
+// guest's; files are read, written and removed here.
 const execs: string[][] = [];
 const realInvm = await import('../../invmAgent');
 mock.module('../../invmAgent', () => {
@@ -50,7 +51,7 @@ mock.module('../../invmAgent', () => {
     execInvm: async (_sid: string, argv: string[]) => {
       execs.push(argv);
       // Root and Chromium's user are both this test's user here.
-      const local = argv.map((a, i) => (i < 3 ? a : a === 'kernel' || a === 'root' ? ME : inGuest(a)));
+      const local = argv.map((a, i) => (i < 3 ? a : a === 'kernel' || a === 'root' ? ME : a === '9222' ? String(PORT + 1) : inGuest(a)));
       const p = Bun.spawnSync(local, { stdout: 'pipe', stderr: 'pipe' });
       return { ok: true, exit_code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
     },
@@ -120,6 +121,13 @@ const site = Bun.serve({
     if (u.pathname === '/small') return new Response(`small ${u.search}`, { headers: { 'content-disposition': `attachment; filename="small${u.searchParams.get('n') ?? ''}.txt"` } });
     // A name of the site's choosing: any name, as Content-Disposition carries it.
     if (u.pathname === '/named') return new Response(`named ${u.search}`, { headers: { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(u.searchParams.get('as') ?? 'x')}` } });
+    if (u.pathname === '/hang') {
+      // 16 bytes, then nothing more, the connection held open (a server that stalled).
+      let sent = false;
+      return new Response(new ReadableStream({
+        async pull(c) { if (!sent) { sent = true; c.enqueue(new Uint8Array(16).fill(9)); return; } await new Promise(() => {}); },
+      }), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="hang${u.searchParams.get('n') ?? ''}.bin"`, 'content-length': String(2 ** 20) } });
+    }
     if (u.pathname === '/slow') {
       // 900 KiB in 32 KiB pieces 100 ms apart (about 3 s): several run at once, each reporting progress as it goes.
       let left = 900 * 1024;
@@ -153,7 +161,7 @@ const guestsUp = new Map<string, Promise<string>>();
 let HOME_DIR = '';
 /** Chromium as the supervisor starts it, and the proxy in front with the guest's downloads directory.
  *  `caps` (bytes a file, bytes in all, files in all) and `dl` make a guest of their own. */
-function startGuest(caps = '', dl = DL): Promise<string> {
+function startGuest(caps = '', dl = DL, nodeArgs: string[] = []): Promise<string> {
   const key = `${caps} ${dl}`;
   let up = guestsUp.get(key);
   if (up) return up;
@@ -166,7 +174,7 @@ function startGuest(caps = '', dl = DL): Promise<string> {
     const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
       : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
     procs.push(Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env: { ...env, HOME: profile }, stdout: 'ignore', stderr: 'ignore' }));
-    procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+    procs.push(Bun.spawn(['node', ...nodeArgs, join(import.meta.dir, 'cdp-proxy.cjs')], {
       env: { ...env, HOME: profile, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1', PT_CDP_DOWNLOAD_DIR: dl,
         ...(caps ? { PT_CDP_DOWNLOAD_CAPS: caps } : {}) },
       stdout: 'ignore', stderr: 'inherit',
@@ -418,6 +426,59 @@ test.skipIf(!chrome)('a site\'s name is kept as one the API lists and deletes: n
     expect(names).toContain(f);
     expect((await call(`/brw_1/downloads/${encodeURIComponent(f)}`, { method: 'DELETE' })).status).toBe(200);
   }
+  c.close();
+}, 60_000);
+
+test.skipIf(!chrome)('a download without progress is cancelled after the stall time and holds the caps no more', async () => {
+  // A guest of its own: 4 files in all, and 2 s without progress is a stall.
+  const dl = join(tmp(), 'downloads'), runningFile = join(dl, '..', '.pt-running.json');
+  const c = await cdp(await startGuest(`${2 ** 20},${2 * 2 ** 20},4,2000`, dl));
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: dl, eventsEnabled: true });
+  const ended = (name: string) => c.events.find((e) => e.method === 'Browser.downloadProgress' && e.params.state !== 'inProgress'
+    && c.events.some((w) => w.method === 'Browser.downloadWillBegin' && w.params.guid === e.params.guid && w.params.suggestedFilename === name));
+  const runningNow = () => { try { return JSON.parse(readFileSync(runningFile, 'utf8')).map((x: any) => x.name).sort(); } catch { return null; } };
+  for (let i = 0; i < 4; i++) await clickDownload(c, `/hang?n=${i}`);
+  // Seen running, for the API to list.
+  expect(await until(() => JSON.stringify(runningNow()) === JSON.stringify(['hang0.bin', 'hang1.bin', 'hang2.bin', 'hang3.bin']), 5000)).toBe(true);
+  // Stalled: cancelled, and the caps are free again.
+  expect(await until(() => [0, 1, 2, 3].every((i) => ended(`hang${i}.bin`)?.params.state === 'canceled'), 15_000)).toBe(true);
+  expect(await until(() => JSON.stringify(runningNow()) === '[]')).toBe(true);
+  await clickDownload(c, '/small?n=after-stall');
+  expect(await until(() => existsSync(join(dl, 'smallafter-stall.txt')))).toBe(true);
+  c.close();
+}, 60_000);
+
+test.skipIf(!chrome)('the owner sees a running download in the listing, and DELETE of its name cancels it', async () => {
+  const c = await cdp(await startGuest());
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DL, eventsEnabled: true });
+  await clickDownload(c, '/hang?n=owner');
+  let running: any[] = [];
+  expect(await until(() => { void listed().then((l) => { running = (l as any).running ?? []; }); return running.some((r) => r.name === 'hangowner.bin' && r.received_bytes > 0); }, 10_000)).toBe(true);
+  expect(running.find((r) => r.name === 'hangowner.bin')).toEqual({ name: 'hangowner.bin', received_bytes: 16, total_bytes: expect.any(Number), started_at: expect.any(String) });
+  const del = await call('/brw_1/downloads/hangowner.bin', { method: 'DELETE' });
+  expect([del.status, await del.json()]).toEqual([200, { name: 'hangowner.bin', cancelled: 1 }]);
+  expect(await until(() => c.events.some((e) => e.method === 'Browser.downloadProgress' && e.params.state === 'canceled'
+    && c.events.some((w) => w.method === 'Browser.downloadWillBegin' && w.params.guid === e.params.guid && w.params.suggestedFilename === 'hangowner.bin')))).toBe(true);
+  expect(await until(() => { void listed().then((l) => { running = (l as any).running ?? []; }); return running.length === 0; })).toBe(true);
+  // Nothing running and no file of that name: 404.
+  expect((await call('/brw_1/downloads/hangowner.bin', { method: 'DELETE' })).status).toBe(404);
+  c.close();
+}, 60_000);
+
+test.skipIf(!chrome)('the proxy reads the downloads folder again only when it changed, not on every progress report', async () => {
+  // A guest of its own whose proxy counts its reads of the folder.
+  const dl = join(tmp(), 'downloads'), counter = join(tmp(), 'reads'), preload = join(tmp(), 'count.cjs');
+  writeFileSync(preload, `const fs = require('fs'); const real = fs.readdirSync; let n = 0;
+fs.readdirSync = function (p, ...a) { if (String(p) === ${JSON.stringify(dl)}) fs.writeFileSync(${JSON.stringify(counter)}, String(++n)); return real.call(this, p, ...a); };`);
+  const c = await cdp(await startGuest(`${files.DOWNLOAD_FILE_MAX},${files.DOWNLOAD_TOTAL_MAX},1000,180000`, dl, ['--require', preload]));
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: dl, eventsEnabled: true });
+  await clickDownload(c, '/slow?n=reads');
+  expect(await until(() => existsSync(join(dl, 'slowreads.bin')), 20_000)).toBe(true);
+  const guid = c.events.find((w) => w.method === 'Browser.downloadWillBegin' && w.params.suggestedFilename === 'slowreads.bin')!.params.guid;
+  const reports = c.events.filter((e) => e.method === 'Browser.downloadProgress' && e.params.guid === guid).length;
+  const reads = Number(readFileSync(counter, 'utf8'));
+  expect(reports).toBeGreaterThanOrEqual(10);
+  expect(reads).toBeLessThanOrEqual(6);
   c.close();
 }, 60_000);
 

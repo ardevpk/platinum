@@ -36,7 +36,8 @@ test('the folders and the caps are the same everywhere', () => {
   expect(downloadsPolicy().DownloadDirectory).toBe(files.DOWNLOAD_DIR);
   const proxy = readFileSync(join(import.meta.dir, 'guest', 'cdp-proxy.cjs'), 'utf8');
   expect(proxy).toContain(`process.env.PT_CDP_DOWNLOAD_DIR ?? '${files.DOWNLOAD_DIR}'`);
-  expect(proxy).toContain(`'${files.DOWNLOAD_FILE_MAX},${files.DOWNLOAD_TOTAL_MAX},${files.DOWNLOAD_FILES_MAX}'`);
+  expect(proxy).toContain(`'${files.DOWNLOAD_FILE_MAX},${files.DOWNLOAD_TOTAL_MAX},${files.DOWNLOAD_FILES_MAX},${files.DOWNLOAD_STALL_MS}'`);
+  expect(proxy).toContain("path.join(path.dirname(DL), '.pt-running.json')");
   // Both templates write the downloads policy at boot, before Chromium starts.
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR].map(expandedSupervisor)) {
     const lines = sup.split('\n');

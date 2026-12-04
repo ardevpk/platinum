@@ -604,8 +604,10 @@ class _AsyncBrowserDownloads:
         self._c = client
 
     async def list(self, browser_id: str) -> dict[str, Any]:
-        """``{downloads: [{name, size, mime, created_at, sha256}], total_bytes, max_file_bytes,
-        max_total_bytes, max_files, truncated}``, newest first. Needs a running browser and
+        """``{downloads: [{name, size, mime, created_at, sha256}], running: [{name, received_bytes,
+        total_bytes, started_at}], total_bytes, max_file_bytes, max_total_bytes, max_files, truncated}``,
+        newest first. A running download counts toward the caps; one without progress for 3 minutes is
+        cancelled, and ``delete`` of its name cancels it. Needs a running browser and
         ``browsers:write`` (a site picks the names). A browser started from a sealed profile with
         full CDP refuses it (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", await self._c.request(
@@ -618,6 +620,8 @@ class _AsyncBrowserDownloads:
             raw=True, timeout=timeout))
 
     async def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        """``{"name", "deleted": True}``; with no file of that name, the running downloads of that name
+        are cancelled: ``{"name", "cancelled": n}``."""
         return cast("dict[str, Any]", await self._c.request(
             "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}"))
 

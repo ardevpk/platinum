@@ -795,15 +795,21 @@ export function registerBrowserTools(
     description: 'List the files the browser\'s pages downloaded (name, size, type, time, sha256), newest first. The browser keeps every '
       + 'download by itself, whatever drives it, through pause and resume, until deleted. Read one with browser_download_read. Needs a running browser.',
     inputSchema: { browser_id: browserId },
-    outputSchema: { browser_id: z.string(), downloads: z.array(z.object(fileShape)), total_bytes: z.number().int() },
+    outputSchema: {
+      browser_id: z.string(), downloads: z.array(z.object(fileShape)), total_bytes: z.number().int(),
+      running: z.array(z.object({ name: z.string(), received_bytes: z.number().int(), total_bytes: z.number().int() })),
+    },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ browser_id }) => {
     try {
       const l = await client.browsers.downloads.list(browser_id);
       const rows = l.downloads.slice(0, 200);
+      const running = (l.running ?? []).slice(0, 50).map((r) => ({ name: r.name, received_bytes: r.received_bytes, total_bytes: r.total_bytes }));
       const notes = l.downloads.length > rows.length || l.truncated ? [`showing the newest ${rows.length} of ${l.downloads.length}${l.truncated ? '+' : ''}`] : [];
-      return out(notes, rows.length ? rows.map((f) => `${f.name}  ${f.size} bytes  ${f.mime}  ${f.created_at}`) : ['(no downloads)'],
-        { browser_id, downloads: rows, total_bytes: l.total_bytes });
+      return out(notes, [
+        ...(rows.length ? rows.map((f) => `${f.name}  ${f.size} bytes  ${f.mime}  ${f.created_at}`) : ['(no downloads)']),
+        ...running.map((r) => `(still downloading) ${r.name}  ${r.received_bytes}${r.total_bytes ? ` of ${r.total_bytes}` : ''} bytes`),
+      ], { browser_id, downloads: rows, total_bytes: l.total_bytes, running });
     } catch (e) {
       return failWithOffCheck(e, browser_id);
     }

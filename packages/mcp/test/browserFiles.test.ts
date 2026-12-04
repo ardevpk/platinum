@@ -17,7 +17,8 @@ async function setup() {
   const m = routeMock([
     { method: 'GET', path: '/v1/browsers/brw_1/downloads', respond: () => ({ json: {
       downloads: [file('notes.txt', 11, 'text/plain;charset=utf-8'), file('invoice.pdf', PDF.length, 'application/pdf')],
-      total_bytes: 11 + PDF.length, max_file_bytes: 1, max_total_bytes: 1, truncated: false,
+      running: [{ name: 'big.iso', received_bytes: 5, total_bytes: 9, started_at: '2026-12-04T10:00:00.000Z' }],
+      total_bytes: 11 + PDF.length, max_file_bytes: 1, max_total_bytes: 1, max_files: 1000, truncated: false,
     } }) },
     { method: 'GET', path: '/v1/browsers/brw_1/downloads/notes.txt', respond: () => ({ raw: 'hello notes' }) },
     { method: 'GET', path: '/v1/browsers/brw_1/downloads/invoice.pdf', respond: () => ({ raw: PDF }) },
@@ -43,6 +44,8 @@ describe('browser file tools', () => {
     const l = await t.call('browser_downloads', { browser_id: 'brw_1' });
     expect(l.isError).toBeFalsy();
     expect(l.structuredContent.downloads.map((f: any) => f.name)).toEqual(['notes.txt', 'invoice.pdf']);
+    expect(l.structuredContent.running).toEqual([{ name: 'big.iso', received_bytes: 5, total_bytes: 9 }]);
+    expect(l.text).toContain('(still downloading) big.iso  5 of 9 bytes');
     const txt = await t.call('browser_download_read', { browser_id: 'brw_1', name: 'notes.txt' });
     expect(txt.structuredContent).toMatchObject({ encoding: 'utf8', content: 'hello notes', returned: 11, next_offset: null });
     const bin = await t.call('browser_download_read', { browser_id: 'brw_1', name: 'invoice.pdf', limit: 4 });

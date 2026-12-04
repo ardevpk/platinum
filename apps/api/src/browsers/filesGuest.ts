@@ -3,11 +3,14 @@
 // or of its uploads. It depends on the image's `node` only.
 //
 //   list <dir> <owner> <sums-dir> <max>              prints {"ok":true,"files":[{name,size,created_at,sha256}],"count":n,"total_bytes":n}:
-//                                                      the newest <max> files, hashed; count and bytes of all of them
+//                                                      the newest <max> files, hashed; count and bytes of all of them;
+//                                                      with [<running-file>], "running": the proxy's running downloads
 //   stage <dir> <owner> <name> <stage-dir> <stage-id> prints {"ok":true,"path":...,"size":n}: a hard link
 //                                                      to the file in a directory only root reads, which
 //                                                      the control plane then streams and removes
-//   remove <dir> <name>                               prints {"ok":true}
+//   remove <dir> <name> [<running-file> <owner> <port>] prints {"ok":true}, or with no such file
+//                                                      {"ok":true,"cancelled":n}: the running downloads of that
+//                                                      name, cancelled over Chromium's DevTools port
 //
 // A failure prints {"ok":false,"code":...,"error":...} and exits 1. `code` is not_found for a
 // file that is not one of the directory's (or not there), bad_request for a name no file of it
@@ -60,6 +63,32 @@ function sha256(fd) {
   for (let pos = 0, n; (n = fs.readSync(fd, b, 0, b.length, pos)) > 0; pos += n) h.update(b.subarray(0, n));
   return h.digest('hex');
 }
+/** The proxy's running downloads (cdp-proxy.cjs DL_RUNNING), [{guid, name, ...}]: a regular file of uid,
+ *  opened without following a link, at most 1 MiB; none when it is missing or anything else. */
+function running(file, uid) {
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); } catch { return []; }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.uid !== uid || st.size > 1 << 20) return [];
+    const v = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    return Array.isArray(v) ? v.filter((x) => x && typeof x.guid === 'string' && /^[\w-]{1,64}$/.test(x.guid) && typeof x.name === 'string').slice(0, 1000)
+      .map((x) => ({ guid: x.guid, name: x.name.slice(0, 255), received_bytes: Number(x.received_bytes) || 0, total_bytes: Number(x.total_bytes) || 0,
+        started_at: typeof x.started_at === 'string' ? x.started_at.slice(0, 40) : null })) : [];
+  } catch { return []; } finally { fs.closeSync(fd); }
+}
+/** Cancel downloads by guid in every browser context, over Chromium's own DevTools port. */
+async function cancel(port, guids) {
+  const v = await (await fetch('http://127.0.0.1:' + port + '/json/version')).json();
+  const ws = new WebSocket(v.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('no DevTools connection')); });
+  let id = 0; const pend = new Map();
+  ws.onmessage = (m) => { const x = JSON.parse(m.data); if (pend.has(x.id)) { pend.get(x.id)(x.result || {}); pend.delete(x.id); } };
+  const call = (method, params) => new Promise((res) => { const i = ++id; pend.set(i, res); ws.send(JSON.stringify({ id: i, method, params })); setTimeout(() => res({}), 5000); });
+  const ctx = (await call('Target.getBrowserContexts', {})).browserContextIds || [];
+  for (const guid of guids) for (const c of [undefined, ...ctx]) await call('Browser.cancelDownload', c ? { guid, browserContextId: c } : { guid });
+  ws.close();
+}
 const madeAt = (st) => new Date(Number(st.birthtimeMs) > 0 ? Number(st.birthtimeMs) : Number(st.mtimeMs)).toISOString();
 /** A directory only this script's user (root) writes to, made if missing; refused if anything else is there.
  *  Only the directory itself is 0700: a parent it makes is 0755, since Chromium's user must reach the
@@ -73,10 +102,11 @@ function rootDir(d) {
 }
 
 if (mode === 'list') {
-  const [owner, sums, maxRaw] = rest;
+  const [owner, sums, maxRaw, runningFile] = rest;
   const uid = uidOf(owner), max = Number(maxRaw) || 1000;
   rootDir(sums);
-  if (!enter()) out({ ok: true, files: [], count: 0, total_bytes: 0 });
+  const now = runningFile ? running(runningFile, uid).map(({ guid, ...x }) => x) : [];
+  if (!enter()) out({ ok: true, files: [], count: 0, total_bytes: 0, running: now });
   // Every file's size and time first; only the newest max are hashed and returned.
   const all = [];
   for (const name of fs.readdirSync('.')) {
@@ -105,7 +135,7 @@ if (mode === 'list') {
     } finally { fs.closeSync(f.fd); }
   }
   for (const k of fs.readdirSync(sums)) if (!seen.has(k)) try { fs.unlinkSync(path.join(sums, k)); } catch {}
-  out({ ok: true, files, count: all.length, total_bytes: all.reduce((n, e) => n + Number(e.st.size), 0) });
+  out({ ok: true, files, count: all.length, total_bytes: all.reduce((n, e) => n + Number(e.st.size), 0), running: now });
 } else if (mode === 'stage') {
   const [owner, name, stageDir, id] = rest;
   if (!okName(name) || !/^[A-Za-z0-9]{1,64}$/.test(id || '')) fail('bad_request', 'not a file name');
@@ -134,25 +164,29 @@ if (mode === 'list') {
     out({ ok: true, path: dest, size: Number(l.size), created_at: madeAt(f.st) });
   } finally { fs.closeSync(f.fd); }
 } else if (mode === 'remove') {
-  const [name] = rest;
+  const [name, runningFile, owner, port] = rest;
   if (!okName(name)) fail('bad_request', 'not a file name');
-  if (!enter()) fail('not_found', 'no such file');
-  let st;
-  try { st = fs.lstatSync(name); } catch { fail('not_found', 'no such file'); }
-  if (st.isDirectory()) fail('not_found', 'no such file');
-  fs.unlinkSync(name);
-  out({ ok: true });
+  let st = null;
+  if (enter()) { try { st = fs.lstatSync(name); } catch {} }
+  if (st && !st.isDirectory()) { fs.unlinkSync(name); out({ ok: true }); }
+  // No such file: a running download of that name is cancelled.
+  const guids = runningFile ? running(runningFile, uidOf(owner)).filter((x) => x.name === name).map((x) => x.guid) : [];
+  if (!guids.length) fail('not_found', 'no such file');
+  cancel(port, guids).then(() => out({ ok: true, cancelled: guids.length }), (e) => fail('cancel_failed', String(e && e.message || e)));
 } else fail('bad_request', 'unknown mode');
 `;
 
-/** argv for execInvm: the directory's newest `max` files, hashed, newest first, with the count and bytes of all. */
-export const listFilesCmd = (dir: string, owner: string, sumsDir: string, max: number): string[] =>
-  ['node', '-e', FILES_GUEST_SCRIPT, 'list', dir, owner, sumsDir, String(max)];
+/** argv for execInvm: the directory's newest `max` files, hashed, newest first, with the count and bytes of all,
+ *  and (given the proxy's running file) the downloads still running. */
+export const listFilesCmd = (dir: string, owner: string, sumsDir: string, max: number, runningFile?: string): string[] =>
+  ['node', '-e', FILES_GUEST_SCRIPT, 'list', dir, owner, sumsDir, String(max), ...(runningFile ? [runningFile] : [])];
 
 /** argv for execInvm: a link to one file in `stageDir`, named `id`, for the control plane to stream. */
 export const stageFileCmd = (dir: string, owner: string, name: string, stageDir: string, id: string): string[] =>
   ['node', '-e', FILES_GUEST_SCRIPT, 'stage', dir, owner, name, stageDir, id];
 
-/** argv for execInvm: remove one file of the directory. */
-export const removeFileCmd = (dir: string, name: string): string[] =>
-  ['node', '-e', FILES_GUEST_SCRIPT, 'remove', dir, name];
+/** argv for execInvm: remove one file of the directory; with no file of that name, cancel the running
+ *  downloads of that name (the proxy's running file, owned by `owner`, over Chromium's DevTools `port`). */
+export const removeFileCmd = (dir: string, name: string, cancelRunning?: { runningFile: string; owner: string; port: number }): string[] =>
+  ['node', '-e', FILES_GUEST_SCRIPT, 'remove', dir, name,
+    ...(cancelRunning ? [cancelRunning.runningFile, cancelRunning.owner, String(cancelRunning.port)] : [])];

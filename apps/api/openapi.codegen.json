@@ -863,6 +863,38 @@
               "$ref": "#/components/schemas/BrowserFile"
             }
           },
+          "running": {
+            "type": "array",
+            "description": "Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "received_bytes": {
+                  "type": "integer"
+                },
+                "total_bytes": {
+                  "type": "integer",
+                  "description": "0 when the site gave no length."
+                },
+                "started_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "name",
+                "received_bytes",
+                "total_bytes",
+                "started_at"
+              ]
+            }
+          },
           "total_bytes": {
             "type": "integer"
           },
@@ -885,6 +917,7 @@
         },
         "required": [
           "downloads",
+          "running",
           "total_bytes",
           "max_file_bytes",
           "max_total_bytes",
@@ -5698,6 +5731,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "description": "deleted: the file is gone. cancelled: no file had that name, and this many running downloads of that name were cancelled.",
                   "properties": {
                     "name": {
                       "type": "string"
@@ -5707,11 +5741,14 @@
                       "enum": [
                         true
                       ]
+                    },
+                    "cancelled": {
+                      "type": "integer",
+                      "minimum": 1
                     }
                   },
                   "required": [
-                    "name",
-                    "deleted"
+                    "name"
                   ]
                 }
               }
