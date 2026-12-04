@@ -208,6 +208,12 @@ async function cdp(url: string) {
     await call('Page.enable', {}, s);
     await call('Runtime.enable', {}, s);
     await call('Page.navigate', { url }, s);
+    // Loaded, so a link the test adds resolves against the page (a busy machine takes a while).
+    for (const end = Date.now() + 15_000; Date.now() < end;) {
+      const r = await call('Runtime.evaluate', { expression: 'location.href + " " + document.readyState', returnByValue: true }, s);
+      if (String(r.result?.result?.value ?? '') === `${url} complete`) break;
+      await Bun.sleep(50);
+    }
     return s;
   };
   return { call, page, events, close: () => w.close() };

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
+  `console_events: true` to turn them on.
 - `browser_downloads` and `browser_download_read` (exec) list and read the files a browser's pages downloaded (text, or
   base64 for a binary file, paged); `browser_upload` (write) puts a file into a browser and, with `selector` (exec too), on
   a file input of the current tab.
