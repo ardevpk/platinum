@@ -1350,6 +1350,8 @@ class _Browsers:
                headful: Optional[bool] = None,
                web_bot_auth: Union[bool, dict[str, str], None] = None,
                metadata: Optional[Dict[str, str]] = None,
+               max_duration_minutes: Optional[int] = None,
+               on_expire: Optional[str] = None,
                console_events: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
@@ -1377,12 +1379,16 @@ class _Browsers:
         platform's key; ``web_bot_auth={"key_id": ...}`` under one of your organization's own keys
         (``browsers.signing_keys``).
         ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
-        ``list(metadata=...)`` finds the browsers that carry it."""
+        ``list(metadata=...)`` finds the browsers that carry it.
+        ``max_duration_minutes`` (1 to 10080) caps how long it runs in one go: at ``expires_at``
+        the server pauses it, or deletes it with ``on_expire="delete"``. The clock starts when it
+        is ready and again at each resume. Omitted: no limit."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
+                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire,
                            "console_events": console_events}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
