@@ -131,17 +131,17 @@ function ptStealth(fp, inWorker, workerHost) {
   // no user gesture. With a gesture the sheet opens and its user dismisses it (AbortError).
   function webShare() {
     const N = g.Navigator && g.Navigator.prototype, nav = g.navigator;
-    const ua = N && Object.getOwnPropertyDescriptor(N, 'userAgent');
-    if (!ua || 'share' in N || !g.isSecureContext || !/Windows NT|Macintosh/.test(Reflect.apply(ua.get, nav, []))) return;
+    const ua = N && gopd(N, 'userAgent');
+    if (!ua || 'share' in N || !g.isSecureContext || !/Windows NT|Macintosh/.test(apply(ua.get, nav, []))) return;
     // What a call needs, read now: nothing the page swaps later (a URL or setTimeout of its own)
     // sees a call of ours.
     const P = g.Promise, DE = g.DOMException, TE = g.TypeError, U = g.URL, later = g.setTimeout, rnd = Math.random, doc = g.document, loc = g.location;
-    const get = (C, k) => { const d = C && Object.getOwnPropertyDescriptor(C.prototype, k); return d && d.get; };
+    const get = (C, k) => { const d = C && gopd(C.prototype, k); return d && d.get; };
     const activation = get(g.Navigator, 'userActivation'), active = get(g.UserActivation, 'isActive');
     const base = get(g.Node, 'baseURI'), top = g.top;
     // The policy's default allowlist ('self'): Linux Chromium's own policy has no web-share to ask.
     const allowed = () => { try { return top === g || top.location.origin === loc.origin; } catch { return false; } };
-    const isNav = (o) => { try { Reflect.apply(ua.get, o, []); return true; } catch { return false; } };
+    const isNav = (o) => { try { apply(ua.get, o, []); return true; } catch { return false; } };
     const fail = (m, op = 'share') => `Failed to execute '${op}' on 'Navigator': ${m}`;
     const NOT_DATA = "The provided value is not of type 'ShareData'.";
     // Chrome's CanShareInternal: '' when shareable, else the TypeError's text. Members are read
@@ -154,7 +154,7 @@ function ptStealth(fp, inWorker, workerHost) {
         return 'No known share data fields supplied. If using only new fields (other than title, text and url), you must feature-detect them first.';
       }
       if (url !== undefined) {
-        let u = null; try { u = new U(String(url), Reflect.apply(base, doc, [])); } catch { /* invalid */ }
+        let u = null; try { u = new U(str(url), apply(base, doc, [])); } catch { /* invalid */ }
         if (!u || !/^https?:$/.test(u.protocol) && u.protocol !== loc.protocol) return 'Invalid URL';
       }
       return '';
@@ -168,7 +168,7 @@ function ptStealth(fp, inWorker, workerHost) {
         if (busy) return P.reject(new DE(fail('An earlier share has not yet completed.'), 'InvalidStateError'));
         const w = why(data);
         if (w) return P.reject(new TE(fail(w)));
-        if (!Reflect.apply(active, Reflect.apply(activation, nav, []), [])) return P.reject(new DE(fail('Must be handling a user gesture to perform a share request.'), 'NotAllowedError'));
+        if (!apply(active, apply(activation, nav, []), [])) return P.reject(new DE(fail('Must be handling a user gesture to perform a share request.'), 'NotAllowedError'));
         busy = true;
         return new P((_, reject) => later(() => { busy = false; reject(new DE('Share canceled', 'AbortError')); }, 1500 + rnd() * 2500));
       },
@@ -182,7 +182,7 @@ function ptStealth(fp, inWorker, workerHost) {
     };
     for (const k of ['canShare', 'share']) {
       native.set(fns[k], `function ${k}() { [native code] }`);
-      Object.defineProperty(N, k, { value: fns[k], writable: true, enumerable: true, configurable: true });
+      defineProperty(N, k, { value: fns[k], writable: true, enumerable: true, configurable: true });
     }
   }
 
