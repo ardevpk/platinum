@@ -1,6 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
@@ -769,10 +770,11 @@ export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; b
   return typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_id: id, browser_profile_id: profile } : { browser_id: id };
 }
 
-/** A create from a live browser template (browsers/liveImage.ts LIVE_TEMPLATE_PREFIX) that is not
- *  the browsers service's own: refused (the create route). */
-export const liveBrowserTemplateRefusal = (name: string | null | undefined, service: { browser_id: string } | null): boolean =>
-  String(name ?? '').startsWith('live-browser-') && !service;
+/** A create from a global live browser template (browsers/liveImage.ts LIVE_TEMPLATE_PREFIX) that is
+ *  not the browsers service's own: refused (the create route). An org's own template of such a name
+ *  is the org's, and is not one. */
+export const liveBrowserTemplateRefusal = (t: { name?: string | null; orgId?: string | null }, service: { browser_id: string } | null): boolean =>
+  isLiveBrowserTemplate(t) && !service;
 
 /** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
 const AUTO_STOP_MAX_MINUTES = 43200;
@@ -4858,7 +4860,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // user-space random state are the same in each. Only the browsers service creates from one (its
     // browser_id), whose guest decides what of that may serve; a sandbox of the caller's own from it
     // would hand it a copy to read. Admins included: the platform makes its builders elsewhere.
-    if (liveBrowserTemplateRefusal(tpl.name, serviceMeta)) {
+    if (liveBrowserTemplateRefusal(tpl, serviceMeta)) {
       return err(c, 403, 'template_reserved', 'this template is reserved for Platinum Browsers; create a browser with POST /v1/browsers');
     }
     // THE RUNNER IS PLATINUM'S. A by-name lookup ranks the org's own row first,

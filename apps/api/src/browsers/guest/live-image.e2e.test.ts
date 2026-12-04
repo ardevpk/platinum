@@ -10,7 +10,7 @@
 
 import { afterAll, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, KILL_NETWORK, KILL_RESEEDED, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_ZONE, liveProfileWait } from '../image';
@@ -31,6 +31,19 @@ function findChrome(): string | null {
 const chrome = findChrome();
 const userns = process.platform === 'linux' && Bun.spawnSync(['unshare', '-rmpf', '--mount-proc', 'true']).exitCode === 0;
 const ok = !!chrome && userns;
+// Two addresses of this machine that are not loopback, [to, from]: a client bound to `from` that
+// connects to `to` is a client from outside for the proxy (the remote address it sees is neither
+// 127.x nor its own). Found by trying each pair against a listener (node's: bun's net ignores a
+// bound source), since a NAT rule may rewrite a source (Docker masquerades 172.x on this box).
+const addrs = [...new Set(Object.values(networkInterfaces()).flat().filter((a) => a && a.family === 'IPv4' && !a.internal).map((a) => a!.address))];
+const outside: string[] = (() => {
+  if (addrs.length < 2) return [];
+  const js = `const net=require('net');const pairs=${JSON.stringify(addrs.flatMap((t) => addrs.filter((f) => f !== t).map((f) => [t, f])))};`
+    + `(async()=>{for(const [to,from] of pairs){const r=await new Promise((res)=>{const srv=net.createServer((s)=>{res(s.remoteAddress!==s.localAddress&&!/^(::ffff:)?127\\./.test(s.remoteAddress));s.destroy();srv.close();});`
+    + `srv.listen(0,'0.0.0.0',()=>{const c=net.connect({port:srv.address().port,host:to,localAddress:from});c.on('error',()=>{srv.close();res(false);});});setTimeout(()=>res(false),2000);});`
+    + `if(r){console.log(JSON.stringify([to,from]));process.exit(0)}}console.log('[]');process.exit(0)})()`;
+  try { return JSON.parse(Bun.spawnSync(['node', '-e', js], { timeout: 20_000 }).stdout.toString().trim() || '[]'); } catch { return []; }
+})();
 const chromeVersion = () => /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
 const procs: { kill: (s?: number) => void }[] = [];
 const dirs: string[] = [];
@@ -55,7 +68,7 @@ const answers = async (port: number) => !!(await fetch(`http://127.0.0.1:${port}
 /** The builder: Chromium on the class's identity, no TZ, in its namespace, and the CDP proxy in live
  *  mode in front of it. `restore(zone)` runs the supervisor's zone switch and kills, as at a restore,
  *  and lists the namespace's Chromium processes before and after. */
-async function builder(port: number) {
+async function builder(port: number, host = '127.0.0.1') {
   const T = mkdtempSync(join(tmpdir(), 'pt-live-'));
   dirs.push(T);
   for (const d of ['etc', 'run', 'run/live', 'launch', 'profile']) mkdirSync(join(T, d));
@@ -101,7 +114,7 @@ sleep 600`;
   // The CDP proxy, in live mode from the builder on; started again as the supervisor's loop does.
   const startProxy = () => {
     const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-      env: { PATH: env.PATH, ...liveClassEnv('us-en-bare'), PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1',
+      env: { PATH: env.PATH, ...liveClassEnv('us-en-bare'), PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: host,
         PT_RUN_DIR: join(T, 'run'), PT_BROWSER_FP_FILE: join(T, 'launch', 'fp'), PT_CONSOLE_EVENTS_FILE: join(T, 'launch', 'console-events'),
         PT_CDP_FILTER_FILE: join(T, 'launch', 'cdp-filter.cjs') },
       stdout: 'pipe', stderr: 'inherit',
@@ -137,9 +150,23 @@ sleep 600`;
 }
 
 /** The status line an upgrade at the proxy is answered with (within `ms`), or '' when none. */
-function upgradeStatus(port: number, ms: number): Promise<string> {
+function upgradeStatus(port: number, ms: number, host = '127.0.0.1', localAddress?: string): Promise<string> {
+  // From another source address: node's net binds it (bun's ignores localAddress, and the proxy
+  // then sees its own address, a client from inside the guest).
+  if (localAddress) {
+    const js = `const s=require('net').connect({port:${port},host:${JSON.stringify(host)},localAddress:${JSON.stringify(localAddress)}});let b='';`
+      + `const done=(v)=>{console.log(JSON.stringify([v,s.localAddress]));process.exit(0)};setTimeout(()=>done(''),${ms});`
+      + `s.on('connect',()=>s.write('GET / HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'));`
+      + `s.on('data',(d)=>{b+=d.toString('latin1');if(b.includes('\\r\\n'))done(b.split('\\r\\n')[0])});s.on('error',()=>done(''));`;
+    const p = Bun.spawn(['node', '-e', js], { stdout: 'pipe' });
+    return new Response(p.stdout).text().then((t) => {
+      const [status, from] = JSON.parse(t.trim().split('\n').pop() || '["",""]');
+      if (from && from !== localAddress) throw new Error(`the client left from ${from}, not ${localAddress}`);
+      return status;
+    });
+  }
   return new Promise((resolve) => {
-    const s = net.connect(port, '127.0.0.1');
+    const s = net.connect({ port, host });
     let b = '';
     const done = (v: string) => { clearTimeout(t); s.destroy(); resolve(v); };
     const t = setTimeout(() => done(''), ms);
@@ -346,6 +373,22 @@ test.skipIf(!ok)('the first tab is made only once Chromium no longer lists the p
   expect(Number(/identity applied in (\d+) ms/.exec(g.log())![1])).toBeGreaterThanOrEqual(3000);
   // The ones the restore killed were all gone from Chromium's list by then.
   expect(readFileSync(join(g.T, 'run', 'live-killed'), 'utf8').trim().split('\n').length).toBeGreaterThan(1);
+}, 180_000);
+
+test.skipIf(!ok || outside.length < 2)('a client from outside that connects the moment its create answers, before the release, is held until the identity is on, then let in', async () => {
+  const g = await builder(PORT + 16, '0.0.0.0');
+  const fp = fingerprintFor('live-e2e-early', { country: 'US' }, chromeVersion());
+  // The CP answers a live create once this proxy listens, which it has since the bake: the client
+  // (Playwright's connectOverCDP) can be there before the guest released (clock, zone, kills).
+  let answeredAt = 0;
+  const early = upgradeStatus(PORT + 16, 30_000, outside[0], outside[1]).then((v) => { answeredAt = Date.now(); return v; });
+  await Bun.sleep(1500);
+  expect(answeredAt).toBe(0);
+  const releasedAt = Date.now();
+  await g.restore(fp.timezone, fp, 'live');
+  expect(await early).toMatch(/^HTTP\/1\.1 101 /);
+  expect(answeredAt).toBeGreaterThanOrEqual(releasedAt);
+  expect(await until(() => g.log().includes('identity applied'), 5000)).toBe(true);
 }, 180_000);
 
 /** Chromium on `dir` for a few seconds (in the namespace with the live policy when `policy`), then stopped. */

@@ -586,9 +586,12 @@ fi
  * policy (LIVE_POLICY: no Dice header carries the profile's device id to Google), no GCM check-in;
  * the audit refuses an image that has any. The entropy sources, the enterprise profile GUID and the
  * sign-in device id are made at Chromium's start and stay in the live process's memory, shared but
- * never sent (no metrics upload, no variations header, no enterprise reporting, no Dice); every
- * Chromium started after the restore (a restart, a crash) starts on a profile they were removed
- * from (live-profile.js scrub), so it makes its own. The image is baked again before
+ * never sent (no metrics upload, no variations header, no enterprise reporting, no Dice). The live
+ * process writes them back into the profile, so every Chromium started on that profile afterwards
+ * starts on one they were removed from (live-profile.js scrub) and makes its own: a restart or a
+ * crash in the clone (this loop), and a cold boot of the browser's disk after a stop that kept no
+ * memory or an archive, which runs the regular supervisor (its loop scrubs once on LIVE_MARK, which
+ * the release leaves in the profile). The image is baked again before
  * browsers.live_image_max_age_hours (liveImage.ts).
  */
 export const LIVE_CLASS_ENV = 'PT_BROWSER_LIVE_CLASS';
@@ -602,6 +605,10 @@ export const LIVE_NOW_ENV = 'PT_BROWSER_LIVE_NOW';
 const LIVE_CLOCK_SLACK_S = 30;
 /** How long the restore waits for the host to step the guest's clock, in 20 ms reads (5 s). */
 const LIVE_CLOCK_READS = 250;
+/** Left in the profile by a live image's release (as the browser user): the regular supervisor,
+ *  which runs a cold boot of the browser's disk, scrubs the profile before its first Chromium and
+ *  removes it, so that Chromium makes identifiers of its own instead of the image's. */
+export const LIVE_MARK = `${PROFILE_DIR}/.pt-live-image`;
 /** Browser sign-in off: the profile's sign-in device id, the same in every clone, never goes out. */
 export const LIVE_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-live.json';
 export const LIVE_POLICY = { BrowserSignin: 0 } as const;
@@ -720,6 +727,7 @@ fi
 printf '%s\\n' "$PT_BROWSER_FP" >$L/fp.new && mv -f $L/fp.new $L/fp
 grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
 echo $m >$R/live-mode
+${AS_BROWSER} touch ${LIVE_MARK}
 : >$R/released
 [ $m = restart ] && pt_kc
 echo "[pt-browser] restored from a live image: $m$why"
@@ -812,6 +820,7 @@ while :; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
   rm -f ${PROFILE_DIR}/Singleton*
+  [ -f ${LIVE_MARK} ] && [ -f $R/live-profile.js ] && ${AS_BROWSER} sh -c 'node $0/live-profile.js scrub $1 && rm -f $2' $R ${PROFILE_DIR} ${LIVE_MARK}
   if [ -f $L/upstream.json ] && ! kill -0 "$fw" 2>/dev/null; then
     (while :; do
       setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json

@@ -92,12 +92,19 @@ describe('on which hosts', () => {
     for (const m of [null, undefined, {}, 'x']) expect(hostQualifies(m)).toBe(false);
   });
 
-  test('a create from a live template is the browsers service\'s alone', () => {
+  test('a create from a global live template is the browsers service\'s alone; an org\'s template of such a name is the org\'s', () => {
     const name = liveTemplateName('us-en-bare', new Date());
-    expect(liveBrowserTemplateRefusal(name, null)).toBe(true);
-    expect(liveBrowserTemplateRefusal(name, { browser_id: 'brw_01M9195JHZ2FQ5GDZ40YYMY3J7' })).toBe(false);
-    expect(liveBrowserTemplateRefusal(BROWSER_TEMPLATE, null)).toBe(false);
-    expect(liveBrowserTemplateRefusal(null, null)).toBe(false);
+    expect(liveBrowserTemplateRefusal({ name, orgId: null }, null)).toBe(true);
+    expect(liveBrowserTemplateRefusal({ name, orgId: null }, { browser_id: 'brw_01M9195JHZ2FQ5GDZ40YYMY3J7' })).toBe(false);
+    expect(liveBrowserTemplateRefusal({ name, orgId: 'org_tenant' }, null)).toBe(false);
+    expect(liveBrowserTemplateRefusal({ name: BROWSER_TEMPLATE, orgId: null }, null)).toBe(false);
+    expect(liveBrowserTemplateRefusal({ name: null, orgId: null }, null)).toBe(false);
+  });
+
+  test('the maximum age is a whole number of hours (the seed baker\'s query takes it as seconds)', () => {
+    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS, 36);
+    for (const v of [1.5, 2.25, 24.0001]) expect(() => __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS, v)).toThrow(/whole number of hours/);
+    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS, undefined);
   });
 
   test('a refused bake waits 10 min, doubling, up to 6 h', () => {
@@ -223,6 +230,8 @@ describe('the guest at the restore (image.ts LIVE_SH)', () => {
     expect(live.indexOf(LIVE_CLOCK)).toBeGreaterThan(at('pt_env_ok "$pt_env" && whole=1'));
     expect(live.indexOf(LIVE_CLOCK)).toBeLessThan(decide);
     expect(at('[ $m = restart ] && pt_kc')).toBeGreaterThan(released);
+    // The mark for a later cold boot of the browser's disk, left as the browser user before the release.
+    expect(at('setpriv --reuid=kernel --regid=kernel --init-groups -- touch /var/lib/platinum-browser/profile/.pt-live-image')).toBeLessThan(released);
     // A restart wipes the image's profile; every Chromium after the release starts on a scrubbed one.
     expect(live).toContain('if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart');
     expect(live).toContain('[ -f $R/wipe ] && rm -rf /var/lib/platinum-browser/profile/* $R/wipe');
@@ -309,6 +318,38 @@ printf '%s' "$why"`;
       expect(existsSync(join(d, 'etc', 'localtime.pt'))).toBe(false);
     }
   });
+});
+
+test('a cold boot of a live browser\'s disk (the regular supervisor) scrubs its profile once, on the mark the release left', () => {
+  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('.pt-live-image'))!;
+  expect(line).toBe("  [ -f /var/lib/platinum-browser/profile/.pt-live-image ] && [ -f $R/live-profile.js ] && "
+    + "HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups -- sh -c 'node $0/live-profile.js scrub $1 && rm -f $2' $R "
+    + '/var/lib/platinum-browser/profile /var/lib/platinum-browser/profile/.pt-live-image');
+  // It sits in the Chromium loop, before Chromium starts.
+  const loop = BROWSER_SUPERVISOR.slice(BROWSER_SUPERVISOR.indexOf('while :; do\n  for d in /proc'));
+  expect(loop.indexOf(line)).toBeGreaterThan(0);
+  expect(loop.indexOf(line)).toBeLessThan(loop.indexOf('/usr/bin/chromium'));
+  // Run as the test user, on a profile of its own.
+  const d = mkdtempSync(join(tmpdir(), 'live-cold-')), P = join(d, 'profile');
+  mkdirSync(join(P, 'Default'), { recursive: true });
+  writeFileSync(join(P, 'Local State'), JSON.stringify({ user_experience_metrics: { limited_entropy_randomization_source: 'IMAGE' } }));
+  writeFileSync(join(P, 'Default', 'Preferences'), JSON.stringify({ enterprise_profile_guid: 'IMAGE', signin: { allowed: false } }));
+  writeFileSync(join(d, 'live-profile.js'), readFileSync(join(import.meta.dir, 'guest', 'live-profile.cjs')));
+  const run = () => Bun.spawnSync(['sh', '-c', `R=${d}\n${line.replace('HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups -- ', '')
+    .replaceAll('/var/lib/platinum-browser/profile', P)}\ntrue`]);
+  expect(run().exitCode).toBe(0);
+  expect(existsSync(join(P, '.pt-live-image'))).toBe(false);
+  writeFileSync(join(P, '.pt-live-image'), '');
+  run();
+  expect(JSON.parse(readFileSync(join(P, 'Local State'), 'utf8')).user_experience_metrics).toEqual({});
+  expect(JSON.parse(readFileSync(join(P, 'Default', 'Preferences'), 'utf8')).enterprise_profile_guid).toBeUndefined();
+  expect(existsSync(join(P, '.pt-live-image'))).toBe(false);
+  // Once: Chromium's own identifiers, written later, stay.
+  writeFileSync(join(P, 'Default', 'Preferences'), JSON.stringify({ enterprise_profile_guid: 'OWN' }));
+  run();
+  expect(JSON.parse(readFileSync(join(P, 'Default', 'Preferences'), 'utf8')).enterprise_profile_guid).toBe('OWN');
+  // The headful image has no profile tool: its line never runs one.
+  expect(Object.keys(guestFiles(HEADFUL_SUPERVISOR))).not.toContain('live-profile.js');
 });
 
 describe('the image\'s profile (guest/live-profile.cjs)', () => {

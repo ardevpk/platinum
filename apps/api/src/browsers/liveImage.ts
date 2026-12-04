@@ -42,9 +42,8 @@ import { cpuFeaturesOf } from '../cpuFeatures';
 import { fingerprintEnv, fingerprintFor } from './fingerprint';
 import { launchFlags } from './proxy';
 
-/** Every live template's name starts with this. None of the browser kinds' prefixes matches it
- *  (image.ts BROWSER_TEMPLATE_PREFIXES): a live template is never taken for a kind's previous one. */
-export const LIVE_TEMPLATE_PREFIX = 'live-browser-';
+import { LIVE_TEMPLATE_PREFIX } from './liveTemplate';
+export { LIVE_TEMPLATE_PREFIX };
 
 /** The classes a live image is built for: the default fingerprint (Linux, US), on the managed proxy
  *  (its two switches) or on none. */

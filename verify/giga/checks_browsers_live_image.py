@@ -267,15 +267,32 @@ def _rng(ctx, sid):
     return r
 
 
+def _connect_now(ctx, b):
+    """What a user's client does the moment its create answers: connect and ask (ms), before anything
+    else reads the guest. A live browser's proxy listens before the guest released, so this is the
+    client that met a 503 there; it is held until the identity is on, then let in."""
+    url = b.get("cdp_url") or ""
+    if not _resolves(url):
+        return None
+    try:
+        ms, cdp = _first_cdp_ms(url)
+    except (Fail, OSError) as e:
+        raise Fail(f"a client connecting the moment its create answered was refused: {type(e).__name__}: {str(e)[:160]}")
+    cdp.close()
+    return ms
+
+
 def _until_live(ctx, name, deadline, bids):
     """Default creates until one resumed a live Chromium (a new live template serves once a host's
-    seed baker captured it): (browser, create ms, guest facts), or None past the deadline."""
+    seed baker captured it): (browser, create ms, guest facts, first CDP ms), or None past the
+    deadline. Each create's client connects first, the moment it answers."""
     while True:
         b, ms = _create_browser(ctx, {"name": name}, "a default create with live images on")
         bids.append(b["id"])
+        first = _connect_now(ctx, b)
         g = _guest_of(ctx, b)
         if resumed_live(g):
-            return b, ms, g
+            return b, ms, g, first
         if any("restored from a live image: restart" in line for line in g["log"]):
             raise Fail(f"a default create restored a live image and restarted its Chromium: {g['log']}")
         _delete_browser(ctx, b["id"])
@@ -299,7 +316,7 @@ def browsers_live_image_randomness(ctx):
 def _randomness(ctx, tpl):
     bids, groups, tries = [], {}, []
     try:
-        first, _, g = _until_live(ctx, "giga-live-rng", time.monotonic() + 30, bids) or (None, None, None)
+        first, _, g, _ = _until_live(ctx, "giga-live-rng", time.monotonic() + 30, bids) or (None, None, None, None)
         if first is None:
             b, _ = _create_browser(ctx, {"name": "giga-live-rng-gate"}, "a default create with live images on")
             bids.append(b["id"])
@@ -313,7 +330,7 @@ def _randomness(ctx, tpl):
             got = _until_live(ctx, "giga-live-rng", time.monotonic() + LIVE_WAIT_S, bids)
             if got is None:
                 raise Fail(f"no default create resumed the live image within {LIVE_WAIT_S} s ({tpl['name']})")
-            first, _, g = got
+            first, _, g, _ = got
         groups.setdefault(g.get("boot"), []).append(first["sandbox_id"])
         tries.append(g.get("boot", "")[:8])
         group = groups[g.get("boot")] if len(groups[g.get("boot")]) >= CLONES else None
@@ -418,9 +435,9 @@ def _live_e2e(ctx, tpl):
         if live is None:
             raise Fail(f"no default create took the live image within {LIVE_WAIT_S} s ({tpl['name']}, baked {tpl.get('created_at')})")
         ctx.metric("live_image_wait_s", round(time.monotonic() - t0))
-        b, ms, gl = live
+        b, ms, gl, first_ms = live
         fp = json.loads(base64.b64decode(_browser_env(ctx, b)["PT_BROWSER_FP"]))
-        first_ms, cdp = _first_cdp_ms(b["cdp_url"])
+        _, cdp = _first_cdp_ms(b["cdp_url"])
         try:
             pages = [t for t in (cdp.call("Target.getTargets") or {}).get("targetInfos", []) if t.get("type") == "page"]
             if len(pages) != 1:
@@ -439,7 +456,8 @@ def _live_e2e(ctx, tpl):
         if wrong:
             raise Fail(f"the live browser's first tab reads another identity than its fingerprint ([seen, wanted]): {wrong}")
         ctx.time("live_image_create_ms", ms)
-        ctx.time("live_image_first_cdp_ms", first_ms)
+        if first_ms is not None:
+            ctx.time("live_image_first_cdp_ms", first_ms)
         for i in range(TIMED):
             for name, body, arm in (("giga-live-t", {}, "live"), ("giga-live-r", {"fingerprint": {"locale": "fr-FR"}}, "regular")):
                 bb, cms = _create_browser(ctx, {"name": f"{name}{i}", **body}, f"a timed {arm} create")

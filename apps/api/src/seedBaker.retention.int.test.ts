@@ -111,3 +111,28 @@ dbTest('a live browser template past browsers.live_image_max_age_hours is warmed
     await wanted(regular, true);
   } finally { __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS, undefined); }
 });
+
+dbTest('a fractional browsers.live_image_max_age_hours stored by hand never fails the warm set of every stateful template', async () => {
+  const { K, loadConfig } = await import('./config');
+  // What a write before the integer rule, or a hand edit, leaves: the query took it untyped and cast
+  // "1.5" to int, which failed refreshStatefulTemplates for every template, the flag off or not.
+  await pg`INSERT INTO app_config (key, value) VALUES (${K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS}, ${pg.json(1.5)})
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  try {
+    await loadConfig();
+    await wanted(await template(0), true);
+    await wanted(await template(8), false);
+  } finally {
+    await pg`DELETE FROM app_config WHERE key = ${K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS}`;
+    await loadConfig();
+  }
+});
+
+dbTest('an org\'s own template named live-browser-... is an ordinary template: a paused sandbox keeps it warm, whatever its age', async () => {
+  const id = await makeTemplate(pg);
+  templates.push(id);
+  await pg`UPDATE templates SET org_id = ${orgId}, capture = 'stateful', name = ${`live-browser-org-own-${id.slice(-8).toLowerCase()}`},
+    created_at = now() - interval '30 days' WHERE id = ${id}`;
+  sandboxes.push(await makeSandbox(pg, { orgId, templateId: id }, { state: 'stopped' }));
+  await wanted(id, true);
+});

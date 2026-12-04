@@ -774,12 +774,13 @@ srv.on('upgrade', async (q, c, head) => {
   if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
   // A live image before its release lets a client from inside the guest through at once (the
-  // builder's watch: it must never count a miss there), and after it holds every client until its
-  // identity is applied, up to UPGRADE_WAIT_MS (a Chromium the supervisor restarts takes about 2 s).
-  // A client from outside before the release is refused: until then nothing says what the browser
-  // is (its options and its filter come with the create's env), and its identity is not on.
+  // builder's watch: it must never count a miss there). Every other client is held until the
+  // identity is applied, up to UPGRADE_WAIT_MS from its arrival: the session is marked ready only
+  // after the release (the create's whole env, the guest's clock, the zone, the kills) and the
+  // identity, so a client that connects the moment its create answers (the CP answers once this
+  // proxy listens, which a live image's has since the bake) waits for both, and a Chromium the
+  // supervisor restarts (about 2 s) too. Its options and filter are read once it is let in.
   const builderWatch = LIVE && local(c) && !released();
-  if (LIVE && !builderWatch && !released()) return refuse(c, '503 Service Unavailable');
   if (!builderWatch) {
     for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
     // A live browser whose identity is still not on never fails open: the image's identity is not
