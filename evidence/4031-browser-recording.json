@@ -70,6 +70,22 @@
   ],
   "tests": [
     {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (review round 2: busy hidden tab, popup, still tab)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/recorder.e2e.test.ts (15 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 19f46e99a's recorder.cjs: 1.8 frames a second of the visible tab behind a busy hidden one (want 3); 2 red popup frames and 0 of the agent's tab; a still tab's MP4 held 2 of its 3 frames, the last at 1.31 s of 6.47 s (ffmpeg -fflags nobuffer)."
+    },
+    {
+      "id": "apps/api/src/browsers/recordings.int.test.ts (guest-made recordings)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts on a clone of a migrated platinum_test_br4031 (9 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 19f46e99a's collect(): 42 rows (each with a sealed key) for 42 directories without a chunk; the test wants 0."
+    },
+    {
       "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (review: background tab, holds, deleted, restricted)",
       "kind": "e2e",
       "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/recorder.e2e.test.ts (12 pass 0 fail)",

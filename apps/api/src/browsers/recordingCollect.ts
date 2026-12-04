@@ -42,6 +42,11 @@ type BrowserRef = { id: string; orgId: string; sandboxId: string | null };
 type Limits = { maxSegmentMs: number; maxSegmentBytes: number };
 
 export { MAX_CHUNK_BYTES };
+/** What a guest can make the control plane keep (its root can write any directory the recorder's
+ *  would): new recordings per read-out of a browser, recordings kept per browser, new recordings
+ *  per org per hour, and guest directories looked at per read-out. Past one, the rest waits in the
+ *  guest. Mutable for the tests only. */
+export const RECORDING_CAPS = { newPerPass: 8, perBrowser: 2000, orgPerHour: 1000, dirsPerPass: 64 };
 /** How often the leader reads every running recorded browser's chunks out. */
 export const COLLECT_MS = 30_000;
 /** What one collect of one browser reads out at most; the rest waits for the next pass. */
@@ -215,6 +220,12 @@ const unlease = (browserId: string) => db.update(browsers).set({ recordingLeaseU
 /** The guest's times, kept inside what the browser's own life allows. */
 const clampTime = (t: number, notBefore: number) => Math.min(Math.max(t, notBefore), Date.now());
 
+/** Recordings not deleted that match `where`. */
+async function liveRecordings(where: ReturnType<typeof and>): Promise<number> {
+  const [r] = await db.select({ n: sql<number>`count(*)::int` }).from(browserRecordings).where(and(isNull(browserRecordings.deletedAt), where));
+  return Number(r?.n ?? 0);
+}
+
 /** The row for a recording the guest names, made the first time it is seen. */
 async function rowFor(b: BrowserRef, meta: GuestMeta, store: RecordingStore, browserCreated: number, limits: Limits): Promise<Rec> {
   const [have] = await db.select().from(browserRecordings)
@@ -263,12 +274,45 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
       .where(and(eq(browserRecordings.orgId, b.orgId), isNull(browserRecordings.deletedAt)));
     const orgCap = orgMaxBytes();
     let orgStored = Number(org?.stored ?? 0), passBytes = 0;
-    const ids = (ls.entries ?? []).filter((e) => e.is_dir && GUEST_ID_RE.test(e.name)).map((e) => e.name).sort();
+    const ids = (ls.entries ?? []).filter((e) => e.is_dir && GUEST_ID_RE.test(e.name)).map((e) => e.name).sort().slice(0, RECORDING_CAPS.dirsPerPass);
+    let made = 0, browserLive: number | null = null, orgLastHour: number | null = null;
     pass: for (const gid of ids) {
       if (Date.now() > deadline) break;
-      const meta = parseMeta(Buffer.from(await readGuestFile(sid, metaFile(gid), META_MAX_BYTES)).toString('utf8'), gid);
-      if (!meta) { console.warn(`[browsers] recording ${gid} of ${b.id}: its meta.json does not read; left in the guest`); continue; }
-      let rec = await rowFor(b, meta, store, browserCreated, limits);
+      // No meta.json yet: a directory the recorder is making (it writes one at once); next pass.
+      const metaBytes = await readGuestFile(sid, metaFile(gid), META_MAX_BYTES).catch(() => null);
+      if (!metaBytes) continue;
+      const meta = parseMeta(Buffer.from(metaBytes).toString('utf8'), gid);
+      // The recorder writes meta.json whole (renamed into place): one that does not read is not its.
+      if (!meta) { console.warn(`[browsers] recording ${gid} of ${b.id}: its meta.json does not read; removed from the guest`); await deletePath(sid, guestDir(gid), true); continue; }
+      const files = await listDir(sid, guestDir(gid));
+      const sizes = new Map<number, number>();
+      for (const e of files?.entries ?? []) if (!e.is_dir && CHUNK_RE.test(e.name)) sizes.set(Number(e.name.slice(0, 6)), e.size);
+      const [found] = await db.select().from(browserRecordings)
+        .where(and(eq(browserRecordings.browserId, b.id), eq(browserRecordings.guestId, meta.id))).limit(1);
+      let rec: Rec;
+      if (found) rec = found;
+      else {
+        // A recording is kept from its first chunk (the recorder writes one within CHUNK_MS of its
+        // first frame). One that ended with none has nothing to keep; one still without one waits.
+        if (meta.chunks === 0 || !sizes.has(0)) {
+          if (meta.ended_at !== null) await deletePath(sid, guestDir(gid), true);
+          continue;
+        }
+        // What a guest can make the control plane keep is bounded (RECORDING_CAPS): the rest waits.
+        if (made >= RECORDING_CAPS.newPerPass) { out.skipped = 'new recordings per read-out'; continue; }
+        browserLive ??= await liveRecordings(eq(browserRecordings.browserId, b.id));
+        if (browserLive >= RECORDING_CAPS.perBrowser) {
+          console.warn(`[browsers] recording read-out of ${b.id}: it keeps ${browserLive} recordings, its cap; new ones wait in the guest`);
+          out.skipped = 'recordings per browser'; break pass;
+        }
+        orgLastHour ??= await liveRecordings(and(eq(browserRecordings.orgId, b.orgId), sql`${browserRecordings.createdAt} > now() - interval '1 hour'`));
+        if (orgLastHour >= RECORDING_CAPS.orgPerHour) {
+          console.warn(`[browsers] recording read-out of ${b.id}: org ${b.orgId} made ${orgLastHour} recordings in the last hour, its cap; new ones wait in the guest`);
+          out.skipped = 'new recordings per org per hour'; break pass;
+        }
+        rec = await rowFor(b, meta, store, browserCreated, limits);
+        made++; browserLive++; orgLastHour++;
+      }
       out.recordings++;
       // Deleted (DELETE, or its retention) while part of it was still in the guest: the rest goes too.
       if (rec.deletedAt || !rec.keyEnc) { await deletePath(sid, guestDir(gid), true); continue; }
@@ -284,9 +328,6 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
       };
       const aad = recordingAad(rec.orgId, rec.browserId, rec.id);
       const key = openDataKey(rec.keyEnc, aad);
-      const files = await listDir(sid, guestDir(gid));
-      const sizes = new Map<number, number>();
-      for (const e of files?.entries ?? []) if (!e.is_dir && CHUNK_RE.test(e.name)) sizes.set(Number(e.name.slice(0, 6)), e.size);
       while (sizes.has(rec.chunks) && Date.now() <= deadline) {
         const seq = rec.chunks;
         const size = sizes.get(seq)!;

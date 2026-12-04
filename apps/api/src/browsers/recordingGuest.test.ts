@@ -114,6 +114,8 @@ test('the recorder ships as written and takes its settings from one JSON file', 
   const code = REC_JS.split('\n').filter((l) => !l.trimStart().startsWith('//') && !l.trimStart().startsWith('*')).join('\n');
   for (const never of ['startScreencast', 'Emulation.', 'clip:', 'Runtime.enable', 'Runtime.callFunctionOn', 'Debugger.', 'DOM.', 'Page.enable', 'addScriptToEvaluate', 'bringToFront', 'activateTarget']) expect(code).not.toContain(never);
   const evaluates = [...code.matchAll(/send\('Runtime\.evaluate', \{([^}]*)\}/g)].map((m) => m[1]!);
+  // Its world has a fixed name agent tooling can recognise (a page never sees it).
+  expect(code).toContain("send('Page.createIsolatedWorld', { frameId: tab.id, worldName: 'pt-recorder' }");
   expect(evaluates).toEqual([" expression: 'document.visibilityState', contextId: tab.ctx, returnByValue: true, silent: true "]);
   expect(JSON.parse(recorderConfig(RECORDER_DEFAULTS))).toEqual({ dir: '/var/lib/pt-recorder', holdsDir: HOLDS_DIR, ...RECORDER_DEFAULTS });
   expect(JSON.parse(recorderConfig(RECORDER_DEFAULTS, true))).toMatchObject({ restricted: true, filterFile: '/var/lib/pt-browser-launch/cdp-filter.cjs' });

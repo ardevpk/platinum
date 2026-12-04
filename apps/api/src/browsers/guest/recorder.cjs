@@ -14,14 +14,20 @@
 // 0.9 of a core more; screenshots at 5 a second left it at 60 (guest/recorder.e2e.test.ts holds a
 // page's view of itself, its events and its frame timing the same with and without the recorder).
 //
-// Which tab: the one the agent last opened, navigated or retitled, among the tabs that are VISIBLE.
+// Which tab: the one the agent last opened, navigated or retitled, among the tabs that are VISIBLE;
+// a tab the agent opened (over CDP, or the first one) before any tab a page opened (window.open, a
+// link to a new window: Target.targetInfo openerId), so a page cannot keep its own popup in the
+// recording by moving it. A page-opened tab is recorded when no tab the agent opened is visible
+// (a link that opens a tab in the same window hides its opener, so that one is).
 // A background tab is never taken: a screenshot of a hidden tab makes Chromium draw it, so its
 // animation frames would run while it reads itself as hidden (Chromium 131 and 159 answer such a
 // capture), and the video would show a tab nobody sees. Visibility is read in each tab in an
-// isolated world of the recorder's own (Page.createIsolatedWorld, then Runtime.evaluate of
+// isolated world of the recorder's own, named "pt-recorder" (Page.createIsolatedWorld, then Runtime.evaluate of
 // document.visibilityState there, with no domain enabled): the page's world never sees that world,
 // and nothing the page does to its own document changes what it reads. The tab is read again right
-// before every screenshot; when no tab is visible, or none answers, nothing is recorded. A
+// before every screenshot; when no tab is visible, or none answers, nothing is recorded. Another
+// tab read hidden is not asked again for HIDDEN_RECHECK_MS, and is given OTHER_TAB_TIMEOUT_MS to
+// answer, so a busy hidden page cannot slow every round by a whole timeout. A
 // restricted browser records only the tabs its CDP clients may see (guest/cdp-filter.cjs webTarget).
 //
 // The pixels: a screenshot right after the tab changed is followed by the next 1000/MAX_FPS ms
@@ -78,7 +84,7 @@ const CFG_FILE = process.argv[2] || '/var/lib/pt-browser-launch/rec.json';
 const DEFAULTS = {
   dir: '/var/lib/pt-recorder', chromiumPort: 9222, ffmpeg: 'ffmpeg',
   holdsDir: '/var/lib/pt-recorder-ctl/holds', restricted: false, filterFile: '/var/lib/pt-browser-launch/cdp-filter.cjs',
-  maxFps: 5, sustainedFps: 2, sustainedMs: 3000, pollFps: 1, stillMs: 2000, captureTimeoutMs: 2000, visibilityTimeoutMs: 2000, noTabMs: 1000, jitter: 0.2, busyPressure: 0.25, calmPressure: 0.1, maxWidth: 1280, maxHeight: 800, jpegQuality: 70, crf: 30, preset: 'veryfast',
+  maxFps: 5, sustainedFps: 2, sustainedMs: 3000, pollFps: 1, stillMs: 2000, captureTimeoutMs: 2000, visibilityTimeoutMs: 2000, otherTabTimeoutMs: 300, hiddenRecheckMs: 2000, unreadRecheckMs: 5000, noTabMs: 1000, jitter: 0.2, busyPressure: 0.25, calmPressure: 0.1, maxWidth: 1280, maxHeight: 800, jpegQuality: 70, crf: 30, preset: 'veryfast',
   chunkMs: 30000, chunkBytes: 2 * 1024 * 1024, keepaliveMs: 5000, fsyncMs: 1000, clockStepMs: 5000,
   maxSegmentMs: 4 * 3600 * 1000, maxSegmentBytes: 1024 * 1024 * 1024, maxBacklogBytes: 512 * 1024 * 1024,
 };
@@ -218,7 +224,9 @@ class Recording {
     fsyncDir(DIR);
     const { width: W, height: H } = this.size;
     // No probing of the input (its one track is declared): ffmpeg would otherwise wait for 5 s of it.
-    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-probesize', '32', '-analyzeduration', '0', '-fflags', 'nobuffer',
+    // Never -fflags nobuffer: with it ffmpeg drops the second frame and shifts every later one back
+    // by the first gap, so a recording that began on a still tab lost a frame and seconds of time.
+    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-probesize', '32', '-analyzeduration', '0',
       '-f', 'matroska', '-i', 'pipe:0', '-an',
       '-vf', `scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=bilinear,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`,
       '-c:v', 'libx264', '-preset', CFG.preset, '-tune', 'zerolatency', '-crf', String(CFG.crf), '-threads', '1',
@@ -523,7 +531,7 @@ function session(url) {
       ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
       if (timeoutMs) setTimeout(() => { if (pending.delete(i)) res(null); }, timeoutMs);
     });
-    const tabOf = (t, at) => ({ id: t.targetId, type: t.type, url: t.url || '', title: t.title || '', t: at, sid: null, ctx: null });
+    const tabOf = (t, at) => ({ id: t.targetId, type: t.type, url: t.url || '', title: t.title || '', t: at, sid: null, ctx: null, popup: t.openerId ? 1 : 0, skipUntil: 0 });
     const sessionOf = async (tab) => {
       if (tab.sid) return tab.sid;
       const r = await send('Target.attachToTarget', { targetId: tab.id, flatten: true }, undefined, 5000);
@@ -533,16 +541,16 @@ function session(url) {
       return tab.sid;
     };
     /** 'visible', 'hidden', or null when it cannot be read (no answer in time, the tab gone). */
-    const visibility = async (tab) => {
+    const visibility = async (tab, timeoutMs) => {
       const s = await sessionOf(tab);
       if (!s) return null;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (!tab.ctx) {
-          const w = await send('Page.createIsolatedWorld', { frameId: tab.id, worldName: '' }, s, CFG.visibilityTimeoutMs);
+          const w = await send('Page.createIsolatedWorld', { frameId: tab.id, worldName: 'pt-recorder' }, s, timeoutMs);
           if (!w?.executionContextId) return null;
           tab.ctx = w.executionContextId;
         }
-        const r = await send('Runtime.evaluate', { expression: 'document.visibilityState', contextId: tab.ctx, returnByValue: true, silent: true }, s, CFG.visibilityTimeoutMs);
+        const r = await send('Runtime.evaluate', { expression: 'document.visibilityState', contextId: tab.ctx, returnByValue: true, silent: true }, s, timeoutMs);
         const v = r?.result?.value;
         if (v === 'visible' || v === 'hidden') return v;
         if (!r || !r.error) return null;
@@ -550,10 +558,20 @@ function session(url) {
       }
       return null;
     };
-    // The newest activity among the visible tabs the browser may record; null when none is.
+    // The tab to record: the agent's tabs first, then the tabs pages opened, each by newest activity;
+    // the first that is visible. null when none is.
+    const rank = (a, b) => (a.popup - b.popup) || (b.t - a.t);
     const choose = async () => {
-      const order = [...tabs.values()].filter(eligible).sort((a, b) => b.t - a.t).slice(0, 32);
-      for (const tab of order) if (open && tabs.get(tab.id) === tab && await visibility(tab) === 'visible') return tab;
+      const order = [...tabs.values()].filter(eligible).sort(rank).slice(0, 32);
+      for (const tab of order) {
+        if (!open || tabs.get(tab.id) !== tab) continue;
+        if (tab.id !== watched && tab.skipUntil > now()) continue;
+        const v = await visibility(tab, tab.id === watched ? CFG.visibilityTimeoutMs : CFG.otherTabTimeoutMs);
+        if (v === 'visible') { tab.skipUntil = 0; return tab; }
+        tab.skipUntil = now() + (v === 'hidden' ? CFG.hiddenRecheckMs : CFG.unreadRecheckMs);
+        // The recorded tab went hidden: another was brought forward, so every tab is asked again.
+        if (tab.id === watched) for (const o of tabs.values()) if (o !== tab) o.skipUntil = 0;
+      }
       return null;
     };
     // The next screenshot: soon after a change, later and later while the tab stays the same. Captures

@@ -56,6 +56,8 @@ const PAGES: Record<string, string> = {
   '/anim': '<title>anim</title><body style="margin:0;background:#fff"><div id=b style="width:300px;height:300px;background:#ff0000;position:absolute"></div>'
     + '<script>let x=0;setInterval(()=>{x=(x+9)%900;b.style.left=x+"px"},50)</script></body>',
   '/probe': '<title>probe</title><body><p>probe</p></body>',
+  // Busy: its main thread blocked 1.8 s in every 2, each time followed by a move of its own URL.
+  '/busy': '<title>busy</title><body style="background:#ff0000"><script>let n=0;setInterval(()=>{const e=Date.now()+1800;while(Date.now()<e);history.replaceState(null,"","/busy?n="+(++n))},2000);</script></body>',
   '/blue': '<title>blue</title><body style="margin:0;background:#0000ff"><h1 style="color:#fff">blue</h1></body>',
   // A tab that moves itself without pause (it changes its URL every 300 ms, as a background page
   // may), red, and counts the animation frames it is given while it reads itself as hidden.
@@ -592,4 +594,72 @@ test.skipIf(skip)('a restricted browser records only the tabs its CDP clients ma
   expect(onPrivate).toBe(0);
   expect(recordings(r.dir).length).toBe(1);
   await r.stop();
+}, 30_000);
+
+/** Frames recorded between two wall times, a second each, from every recording in `dir`. */
+function rateBetween(dir: string, from: number, to: number): number {
+  let n = 0;
+  for (const id of recordings(dir)) {
+    const m = meta(dir, id);
+    for (const t of frameTimes(mp4Of(dir, id))) if (m.started_at + t * 1000 >= from && m.started_at + t * 1000 < to) n++;
+  }
+  return n / ((to - from) / 1000);
+}
+
+test.skipIf(skip)('a busy hidden tab with newer activity does not slow the recording of the visible one', async () => {
+  await go('/blue');
+  const r = await startRecorder('busy', { maxFps: 5, sustainedMs: 60_000 });
+  // Another site, so another renderer: its busy main thread is not the visible tab's.
+  const { targetId: busy } = await agent.send('Target.createTarget', { url: `http://localhost:${site.port}/busy` });
+  await Bun.sleep(500);
+  const { targetId: front } = await agent.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/anim` });
+  const from = Date.now() + 1500;
+  await Bun.sleep(7500);
+  const to = Date.now();
+  await r.stop();
+  await agent.send('Target.closeTarget', { targetId: front });
+  await agent.send('Target.closeTarget', { targetId: busy });
+  await agent.send('Target.activateTarget', { targetId: tab });
+  const rate = rateBetween(r.dir, from, to);
+  console.log(`[recorder e2e] busy hidden tab: the visible animating tab recorded at ${rate.toFixed(1)} frames a second (cap 5)`);
+  expect(rate).toBeGreaterThanOrEqual(3);
+}, 40_000);
+
+test.skipIf(skip)('a popup window a page opens and keeps moving does not take the recording from the agent\'s tab', async () => {
+  await go('/blue');
+  const r = await startRecorder('popup');
+  await Bun.sleep(800);
+  const openAt = Date.now();
+  await agent.send('Runtime.evaluate', { expression: "window.open('/red', 'pt-popup', 'popup,width=500,height=400'); 1", returnByValue: true }, session);
+  await Bun.sleep(6000);
+  await r.stop();
+  const popup = (await agent.send('Target.getTargets')).targetInfos.find((t: any) => t.type === 'page' && t.url.includes('/red'));
+  const after: { t: number; rgb: [number, number, number] }[] = [];
+  for (const id of recordings(r.dir)) {
+    const m = meta(r.dir, id);
+    for (const f of framesOf(mp4Of(r.dir, id))) if (m.started_at + f.t * 1000 > openAt + 700) after.push(f);
+  }
+  if (popup) await agent.send('Target.closeTarget', { targetId: popup.targetId });
+  await agent.send('Target.activateTarget', { targetId: tab });
+  const red = after.filter((f) => f.rgb[0] > 150 && f.rgb[2] < 100).length;
+  const blue = after.filter((f) => f.rgb[2] > 150 && f.rgb[0] < 100).length;
+  console.log(`[recorder e2e] popup: opened ${!!popup} (opener ${popup?.openerId ? 'set' : 'none'}); frames after it opened: ${blue} blue (the agent's tab), ${red} red (the popup)`);
+  expect(popup?.openerId).toBeTruthy();
+  expect(red).toBe(0);
+  expect(blue).toBeGreaterThanOrEqual(1);
+}, 30_000);
+
+test.skipIf(skip)('a still tab keeps every frame at its own time: the first, a keepalive and the last', async () => {
+  await go('/blue');
+  const r = await startRecorder('still');
+  await Bun.sleep(6500);
+  await r.stop();
+  const [id] = recordings(r.dir);
+  const m = meta(r.dir, id!);
+  const times = frameTimes(mp4Of(r.dir, id!));
+  const wall = (m.ended_at - m.started_at) / 1000;
+  console.log(`[recorder e2e] still tab: ${m.frames} frames written, ${times.length} in the MP4 at ${JSON.stringify(times.map((t) => +t.toFixed(2)))}; ${wall.toFixed(2)} s recorded`);
+  expect(times.length).toBe(m.frames);
+  expect(times.length).toBeGreaterThanOrEqual(3);
+  expect(Math.abs(times[times.length - 1]! - wall)).toBeLessThan(0.3);
 }, 30_000);

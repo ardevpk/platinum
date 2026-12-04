@@ -60,7 +60,7 @@ mock.module('../invmAgent', () => ({
 const { memoryRecordingStore, setRecordingStoreForTests } = await import('./recordingStore');
 const store = memoryRecordingStore('rec-int-bucket');
 setRecordingStoreForTests(store);
-const { collect, settleOpen, sweepExpired, eraseRecording, billStored } = await import('./recordingCollect');
+const { collect, settleOpen, sweepExpired, eraseRecording, billStored, RECORDING_CAPS } = await import('./recordingCollect');
 const { listRecordings, getRecording, deleteRecording, recordingResponse, mintRecordingToken, recordingUrl } = await import('./recordings');
 const { BrowserError } = await import('./service');
 const { K, loadConfig, setConfig, __resetPolicyForTest } = await import('../config');
@@ -180,7 +180,7 @@ dbTest('two collectors at once store each chunk once; a lying guest is bounded',
   expect(store.objects.size - before).toBe(3);
   expect((await pg`SELECT count(*)::int AS n FROM browser_recording_chunks WHERE recording_id = ${row.id}`)[0].n).toBe(3);
 
-  // A meta.json that does not parse is left alone; a chunk past the cap ends the recording.
+  // A meta.json that does not parse is not the recorder's: removed; a chunk past the cap ends the recording.
   const bad = gid();
   put(b.sandboxId, `/var/lib/pt-recorder/${bad}/meta.json`, '{"v":1,"id":"someone-else"}');
   put(b.sandboxId, chunkPath(bad, 0), randomBytes(10));
@@ -189,7 +189,8 @@ dbTest('two collectors at once store each chunk once; a lying guest is bounded',
   // Over twice the recorder's 2 MiB chunk: not one of its chunks.
   put(b.sandboxId, chunkPath(huge, 0), new Uint8Array(5 * 1024 * 1024));
   await collect(b);
-  expect(fs(b.sandboxId).has(chunkPath(bad, 0))).toBe(true);
+  expect(fs(b.sandboxId).has(chunkPath(bad, 0))).toBe(false);
+  expect((await pg`SELECT count(*)::int AS n FROM browser_recordings WHERE guest_id = ${bad}`)[0].n).toBe(0);
   const [h] = await pg`SELECT * FROM browser_recordings WHERE browser_id = ${b.id} AND guest_id = ${huge}`;
   expect(h.end_reason).toBe('error');
   expect(h.chunks).toBe(0);
@@ -219,12 +220,13 @@ dbTest('an open recording settles with its browser: paused keeps it growable, de
   await collect(gone);
   await pg`UPDATE browsers SET deleted_at = now() WHERE id = ${gone.id}`;
   await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${gone.sandboxId}`;
-  expect(await settleOpen(gone.id)).toBe(2);
+  expect(await settleOpen(gone.id)).toBe(1);
   const rows = await pg`SELECT guest_id, end_reason, deleted_at FROM browser_recordings WHERE browser_id = ${gone.id} ORDER BY guest_id`;
   const by = Object.fromEntries(rows.map((r: any) => [r.guest_id, r]));
   expect(by[g1].end_reason).toBe('deleted');
   expect(by[g1].deleted_at).toBeNull();
-  expect(by[g2].deleted_at).not.toBeNull();
+  // One with no chunk yet was never kept.
+  expect(by[g2]).toBeUndefined();
   // A deleted browser's recordings are still read by id, and listed.
   expect((await listRecordings(auth(o), gone.id)).rows.map((r) => r.end_reason)).toEqual(['deleted']);
 }, 30_000);
@@ -413,3 +415,44 @@ dbTest('a delete whose object deletes fail keeps those chunks\' rows, and the sw
   expect(store.objects.has(keys[0])).toBe(false);
   expect(store.objects.has(keys[1])).toBe(false);
 }, 30_000);
+
+dbTest('a guest cannot make the control plane keep recordings by itself: a row only from a first chunk, and only so many new per read-out, per browser and per org per hour', async () => {
+  const o = await org();
+  const b = await browser(o);
+  const base = Date.now() - 60_000;
+  const gidN = (i: number) => `${base + i}-${(i % 1296).toString(36).padStart(4, 'a')}`;
+  const rows = async (browserId: string) => (await pg`SELECT count(*)::int AS n FROM browser_recordings WHERE browser_id = ${browserId}`)[0].n;
+  // 40 directories that "ended" with no chunk, one still open with none: no row, no key, no billing;
+  // the ended ones are removed, the open one waits for its first chunk.
+  for (let i = 0; i < 40; i++) guestMeta(b.sandboxId, gidN(i), { chunks: 0, bytes: 0, ended: Date.now(), reason: 'paused' });
+  guestMeta(b.sandboxId, gidN(40), { chunks: 0, bytes: 0 });
+  // One that ended claiming a chunk it does not have (only the control plane removes chunks, once it
+  // keeps a row): not the recorder's, removed too.
+  guestMeta(b.sandboxId, gidN(41), { chunks: 1, bytes: 10, ended: Date.now(), reason: 'paused' });
+  await collect(b);
+  expect(await rows(b.id)).toBe(0);
+  const left = new Set([...fs(b.sandboxId).keys()].map((k) => k.split('/')[4]));
+  expect([...left].sort()).toEqual([gidN(40)]);
+  for (const k of [...fs(b.sandboxId).keys()]) fs(b.sandboxId).delete(k);
+
+  const saved = { ...RECORDING_CAPS };
+  try {
+    // 20 real ones: at most RECORDING_CAPS.newPerPass new rows per read-out.
+    for (let i = 100; i < 120; i++) { guestMeta(b.sandboxId, gidN(i), { chunks: 1, bytes: 10, ended: Date.now(), reason: 'paused' }); put(b.sandboxId, chunkPath(gidN(i), 0), randomBytes(10)); }
+    expect((await collect(b)).skipped).toBe('new recordings per read-out');
+    expect(await rows(b.id)).toBe(8);
+    // At most RECORDING_CAPS.perBrowser kept per browser: the rest wait in the guest.
+    RECORDING_CAPS.perBrowser = 12;
+    expect((await collect(b)).skipped).toBe('recordings per browser');
+    expect(await rows(b.id)).toBe(12);
+    // At most RECORDING_CAPS.orgPerHour new per org per hour, whichever browser.
+    RECORDING_CAPS.perBrowser = 1000; RECORDING_CAPS.orgPerHour = 14;
+    const b2 = await browser(o);
+    for (let i = 200; i < 205; i++) { guestMeta(b2.sandboxId, gidN(i), { chunks: 1, bytes: 10 }); put(b2.sandboxId, chunkPath(gidN(i), 0), randomBytes(10)); }
+    expect((await collect(b2)).skipped).toBe('new recordings per org per hour');
+    expect(await rows(b2.id)).toBe(2);
+    console.log(`[recordings int] guest-made recordings: 0 rows for 42 chunkless directories (41 removed, the open one waits); 8, then 12 (per-browser cap), then 2 more in the org (per-hour cap 14)`);
+  } finally {
+    Object.assign(RECORDING_CAPS, saved);
+  }
+}, 60_000);
