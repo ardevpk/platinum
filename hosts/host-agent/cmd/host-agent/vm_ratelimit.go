@@ -6,15 +6,33 @@ package main
 // egress tops out near 1.05 Gb/s per host) or its disk queue and starving
 // every neighbour. Cloud Hypervisor has a token-bucket rate limiter on each
 // virtio device; this turns it on for the guest NIC and the guest disks, from
-// three host-agent env flags (/etc/platinum/host.env):
+// host-agent env flags (/etc/platinum/host.env):
 //
-//	PT_VM_NET_MBPS   megabits/s, per direction (guest RX and TX each)
-//	PT_VM_DISK_MBPS  megabytes/s (10^6 bytes), per guest disk, reads+writes
-//	PT_VM_DISK_IOPS  operations/s, per guest disk, reads+writes
+//	PT_VM_NET_MBPS     megabits/s, per direction (guest RX and TX each)
+//	PT_VM_NET_RX_MBPS  megabits/s, guest RX (downloads) only; unset = PT_VM_NET_MBPS
+//	PT_VM_NET_TX_MBPS  megabits/s, guest TX (uploads) only; unset = PT_VM_NET_MBPS
+//	PT_VM_DISK_MBPS    megabytes/s (10^6 bytes), per guest disk, reads+writes
+//	PT_VM_DISK_IOPS    operations/s, per guest disk, reads+writes
 //
-// Unset, empty or 0 is OFF, and with all three off every CH argument is
+// Unset, empty or 0 is OFF, and with all of them off every CH argument is
 // byte-for-byte what it was before this existed. A value that is not a whole
-// number in range is OFF too, and logged once.
+// number in range is OFF too, and logged once. The two per-direction flags
+// differ: unset, empty or not a usable number falls back to PT_VM_NET_MBPS
+// (logged once), so a typo can never lift a cap; only an explicit 0 means
+// unlimited in that direction.
+//
+// RX and TX apart (vmNetSplit). CH has ONE rate_limiter_config per NIC and
+// builds the RX and the TX limiter of every queue pair from it
+// (virtio-devices/src/net.rs, v52.0), so CH alone cannot cap the directions
+// differently. When they are equal (the default: neither per-direction flag
+// set) CH carries that value exactly as before and nothing else is done. When
+// they differ, CH carries the higher one (none if either direction is
+// unlimited) and the lower direction gets the same token bucket again on the
+// host side of the TAP, as a tc police action (tapRateLimitCmds): a guest's TX
+// is the TAP's ingress, its RX the TAP's egress. The police bucket is CH's: the
+// same rate and a burst of one second of it, so the capped direction is never
+// looser than CH would have made it. The filter lives on the TAP, so it goes
+// with the link and needs no teardown.
 //
 // How CH applies them (v52.0, the version infra/ch pins):
 //   - --net/--disk take bw_size=<bytes>,bw_refill_time=<ms> and
@@ -48,15 +66,18 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 )
 
 const (
-	envVMNetMbps  = "PT_VM_NET_MBPS"
-	envVMDiskMBps = "PT_VM_DISK_MBPS"
-	envVMDiskIOPS = "PT_VM_DISK_IOPS"
+	envVMNetMbps   = "PT_VM_NET_MBPS"
+	envVMNetRxMbps = "PT_VM_NET_RX_MBPS"
+	envVMNetTxMbps = "PT_VM_NET_TX_MBPS"
+	envVMDiskMBps  = "PT_VM_DISK_MBPS"
+	envVMDiskIOPS  = "PT_VM_DISK_IOPS"
 
 	// vmRateRefillMs is every bucket's refill_time: size is then a per-second
 	// rate and the bucket's capacity one second of it.
@@ -71,19 +92,22 @@ const (
 
 // vmRateLimits is one host's per-sandbox caps. A zero field is no limit.
 type vmRateLimits struct {
-	NetMbps  uint64 // megabits/s, each direction
-	DiskMBps uint64 // megabytes/s (10^6), each guest disk
-	DiskIOPS uint64 // operations/s, each guest disk
+	NetRxMbps uint64 // megabits/s, guest RX (host to guest)
+	NetTxMbps uint64 // megabits/s, guest TX (guest to host)
+	DiskMBps  uint64 // megabytes/s (10^6), each guest disk
+	DiskIOPS  uint64 // operations/s, each guest disk
 }
 
 // vmRateLimitsFromEnv reads the flags. Read on every boot and restore, so a
 // change to host.env takes effect at the agent's next restart without anything
 // cached in between.
 func vmRateLimitsFromEnv() vmRateLimits {
+	net := vmRateEnv(envVMNetMbps, vmRateMaxNetMbps)
 	return vmRateLimits{
-		NetMbps:  vmRateEnv(envVMNetMbps, vmRateMaxNetMbps),
-		DiskMBps: vmRateEnv(envVMDiskMBps, vmRateMaxDiskMBps),
-		DiskIOPS: vmRateEnv(envVMDiskIOPS, vmRateMaxDiskIOPS),
+		NetRxMbps: vmRateEnvOr(envVMNetRxMbps, vmRateMaxNetMbps, net),
+		NetTxMbps: vmRateEnvOr(envVMNetTxMbps, vmRateMaxNetMbps, net),
+		DiskMBps:  vmRateEnv(envVMDiskMBps, vmRateMaxDiskMBps),
+		DiskIOPS:  vmRateEnv(envVMDiskIOPS, vmRateMaxDiskIOPS),
 	}
 }
 
@@ -105,18 +129,116 @@ func vmRateEnv(name string, max uint64) uint64 {
 	return v
 }
 
-func (l vmRateLimits) enabled() bool { return l.NetMbps > 0 || l.DiskMBps > 0 || l.DiskIOPS > 0 }
+// vmRateEnvOr reads a per-direction flag: unset, empty or unusable is fallback
+// (PT_VM_NET_MBPS), never OFF, so a typo cannot lift a cap. An explicit 0 is
+// unlimited in that direction.
+func vmRateEnvOr(name string, limit, fallback uint64) uint64 {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || v > limit {
+		if _, seen := vmRateEnvWarned.LoadOrStore(name+"="+raw, true); !seen {
+			log.Printf("[host-agent] %s=%q is not a whole number in 0..%d: using %s (%d, 0 = unlimited)",
+				name, raw, limit, envVMNetMbps, fallback)
+		}
+		return fallback
+	}
+	return v
+}
 
-// netBytesPerSec is the NIC bucket size: megabits to bytes, decimal
-// (1 Mb/s = 1,000,000 bits/s = 125,000 bytes/s).
-func (l vmRateLimits) netBytesPerSec() uint64 { return l.NetMbps * 1_000_000 / 8 }
+func (l vmRateLimits) enabled() bool {
+	return l.NetRxMbps > 0 || l.NetTxMbps > 0 || l.DiskMBps > 0 || l.DiskIOPS > 0
+}
+
+// vmNetSplit is where each direction's cap is enforced: CH's one NIC limiter
+// (both directions) and, only when RX and TX differ, a tc police action on the
+// TAP for the lower one. A zero field enforces nothing there.
+type vmNetSplit struct {
+	CHMbps    uint64 // CH's --net bucket, both directions
+	TapRxMbps uint64 // police on the TAP's egress (guest RX)
+	TapTxMbps uint64 // police on the TAP's ingress (guest TX)
+}
+
+func (l vmRateLimits) netSplit() vmNetSplit {
+	rx, tx := l.NetRxMbps, l.NetTxMbps
+	if rx == tx {
+		return vmNetSplit{CHMbps: rx}
+	}
+	var s vmNetSplit
+	if rx > 0 && tx > 0 {
+		s.CHMbps = max(rx, tx)
+	}
+	if rx > 0 && rx != s.CHMbps {
+		s.TapRxMbps = rx
+	}
+	if tx > 0 && tx != s.CHMbps {
+		s.TapTxMbps = tx
+	}
+	return s
+}
+
+// mbpsToBytes is megabits to bytes, decimal (1 Mb/s = 1,000,000 bits/s =
+// 125,000 bytes/s).
+func mbpsToBytes(mbps uint64) uint64 { return mbps * 1_000_000 / 8 }
+
+// netBytesPerSec is CH's NIC bucket size.
+func (l vmRateLimits) netBytesPerSec() uint64 { return mbpsToBytes(l.netSplit().CHMbps) }
+
+// tapRateLimitCmds is the `tc -batch` input that puts the lower direction's cap
+// on a sandbox's TAP, or nil when CH carries every cap (RX == TX, the default).
+// A police action, not a queue: like CH's bucket it holds rate bytes/s with
+// one second of burst, and what exceeds it is dropped at the TAP. Ingress is
+// what the guest sends, egress what it receives.
+func (l vmRateLimits) tapRateLimitCmds(tap string) []string {
+	s := l.netSplit()
+	if s.TapRxMbps == 0 && s.TapTxMbps == 0 {
+		return nil
+	}
+	police := func(dir string, mbps uint64) string {
+		// burst = one second at rate, as CH's bucket (size = rate, refill 1 s).
+		return fmt.Sprintf("filter add dev %s %s pref 1 matchall action police rate %dbit burst %d conform-exceed drop",
+			tap, dir, mbps*1_000_000, mbpsToBytes(mbps))
+	}
+	cmds := []string{fmt.Sprintf("qdisc add dev %s clsact", tap)}
+	if s.TapTxMbps > 0 {
+		cmds = append(cmds, police("ingress", s.TapTxMbps))
+	}
+	if s.TapRxMbps > 0 {
+		cmds = append(cmds, police("egress", s.TapRxMbps))
+	}
+	return cmds
+}
+
+// tcBatch runs tc commands, in order, in one process. A var for tests.
+var tcBatch = func(lines []string) ([]byte, error) {
+	cmd := exec.Command("tc", "-batch", "-")
+	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
+	return cmd.CombinedOutput()
+}
+
+// applyTapRateLimit puts this host's split NIC cap (if any) on a freshly
+// created TAP, before the VM can use it. Nothing runs when RX == TX. An error
+// fails the TAP's creation: a sandbox must not run with a direction uncapped
+// that the host asked to cap.
+func applyTapRateLimit(tap string) error {
+	cmds := vmRateLimitsFromEnv().tapRateLimitCmds(tap)
+	if cmds == nil {
+		return nil
+	}
+	if out, err := tcBatch(cmds); err != nil {
+		return fmt.Errorf("tap rate limit on %s: %w: %s", tap, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
 
 // diskBytesPerSec is a disk's bandwidth bucket size (1 MB/s = 1,000,000 B/s).
 func (l vmRateLimits) diskBytesPerSec() uint64 { return l.DiskMBps * 1_000_000 }
 
-// netOpts is appended to the --net spec; "" when the NIC is unlimited.
+// netOpts is appended to the --net spec; "" when CH carries no NIC cap.
 func (l vmRateLimits) netOpts() string {
-	if l.NetMbps == 0 {
+	if l.netSplit().CHMbps == 0 {
 		return ""
 	}
 	return fmt.Sprintf(",bw_size=%d,bw_refill_time=%d", l.netBytesPerSec(), vmRateRefillMs)
@@ -163,7 +285,7 @@ func tokenBucketJSON(size uint64) map[string]any {
 // netRateLimiterJSON / diskRateLimiterJSON are CH's RateLimiterConfig
 // (deny_unknown_fields: exactly bandwidth + ops), or nil for no limiter.
 func (l vmRateLimits) netRateLimiterJSON() map[string]any {
-	if l.NetMbps == 0 {
+	if l.netSplit().CHMbps == 0 {
 		return nil
 	}
 	return map[string]any{"bandwidth": tokenBucketJSON(l.netBytesPerSec()), "ops": nil}

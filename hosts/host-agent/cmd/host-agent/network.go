@@ -292,6 +292,11 @@ func createTapLink(tapName string) error {
 	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
 	}
+	// The split NIC cap's TAP half (vm_ratelimit.go); nothing when RX == TX.
+	if err := applyTapRateLimit(tapName); err != nil {
+		delLinkIfPresent(tapName)
+		return err
+	}
 	return nil
 }
 
@@ -425,6 +430,11 @@ func setupTAPDetached(tapName, mac string) error {
 		fmt.Sprintf("link set dev %s up", tapName),
 	); err != nil {
 		return fmt.Errorf("create detached %s: %w: %s", tapName, err, out)
+	}
+	// The split NIC cap's TAP half (vm_ratelimit.go); nothing when RX == TX.
+	if err := applyTapRateLimit(tapName); err != nil {
+		delLinkIfPresent(tapName)
+		return err
 	}
 	return nil
 }

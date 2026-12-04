@@ -9,10 +9,13 @@ import (
 	"testing"
 )
 
-// setVMRateEnv sets the three PT_VM_* flags for one test ("" unsets).
+// setVMRateEnv sets the three shared PT_VM_* flags for one test ("" unsets)
+// and unsets the per-direction NIC flags.
 func setVMRateEnv(t *testing.T, netMbps, diskMBps, diskIOPS string) {
 	t.Helper()
 	t.Setenv(envVMNetMbps, netMbps)
+	t.Setenv(envVMNetRxMbps, "")
+	t.Setenv(envVMNetTxMbps, "")
 	t.Setenv(envVMDiskMBps, diskMBps)
 	t.Setenv(envVMDiskIOPS, diskIOPS)
 }
@@ -61,7 +64,7 @@ func TestVMRateLimitsOffLeavesCHArgsByteForByte(t *testing.T) {
 func TestVMRateLimitsOnProduceExactCHOptions(t *testing.T) {
 	setVMRateEnv(t, "800", "200", "3000")
 	lim := vmRateLimitsFromEnv()
-	if want := (vmRateLimits{NetMbps: 800, DiskMBps: 200, DiskIOPS: 3000}); lim != want {
+	if want := (vmRateLimits{NetRxMbps: 800, NetTxMbps: 800, DiskMBps: 200, DiskIOPS: 3000}); lim != want {
 		t.Fatalf("limits = %+v, want %+v", lim, want)
 	}
 	// 800 Mb/s = 800,000,000 bit/s = 100,000,000 bytes/s.
@@ -86,14 +89,14 @@ func TestVMRateLimitsUnitConversion(t *testing.T) {
 		lim                vmRateLimits
 		netBytes, diskByte uint64
 	}{
-		{vmRateLimits{NetMbps: 1, DiskMBps: 1}, 125_000, 1_000_000},
-		{vmRateLimits{NetMbps: 8, DiskMBps: 7}, 1_000_000, 7_000_000},
-		{vmRateLimits{NetMbps: 100, DiskMBps: 50}, 12_500_000, 50_000_000},
-		{vmRateLimits{NetMbps: 1000, DiskMBps: 500}, 125_000_000, 500_000_000},
-		{vmRateLimits{NetMbps: vmRateMaxNetMbps, DiskMBps: vmRateMaxDiskMBps}, 125_000_000_000, 1_000_000_000_000},
+		{vmRateLimits{NetRxMbps: 1, NetTxMbps: 1, DiskMBps: 1}, 125_000, 1_000_000},
+		{vmRateLimits{NetRxMbps: 8, NetTxMbps: 8, DiskMBps: 7}, 1_000_000, 7_000_000},
+		{vmRateLimits{NetRxMbps: 100, NetTxMbps: 100, DiskMBps: 50}, 12_500_000, 50_000_000},
+		{vmRateLimits{NetRxMbps: 1000, NetTxMbps: 1000, DiskMBps: 500}, 125_000_000, 500_000_000},
+		{vmRateLimits{NetRxMbps: vmRateMaxNetMbps, NetTxMbps: vmRateMaxNetMbps, DiskMBps: vmRateMaxDiskMBps}, 125_000_000_000, 1_000_000_000_000},
 	} {
 		if got := tc.lim.netBytesPerSec(); got != tc.netBytes {
-			t.Errorf("%d Mb/s = %d bytes/s, want %d", tc.lim.NetMbps, got, tc.netBytes)
+			t.Errorf("%d Mb/s = %d bytes/s, want %d", tc.lim.NetRxMbps, got, tc.netBytes)
 		}
 		if got := tc.lim.diskBytesPerSec(); got != tc.diskByte {
 			t.Errorf("%d MB/s = %d bytes/s, want %d", tc.lim.DiskMBps, got, tc.diskByte)
@@ -190,7 +193,7 @@ func reencode(t *testing.T, c map[string]any) string {
 // exactly the JSON CH's RateLimiterConfig (deny_unknown_fields) accepts; the
 // module disk and the vsock are untouched.
 func TestSnapConfigGetsThisHostsRateLimits(t *testing.T) {
-	lim := vmRateLimits{NetMbps: 800, DiskMBps: 200, DiskIOPS: 3000}
+	lim := vmRateLimits{NetRxMbps: 800, NetTxMbps: 800, DiskMBps: 200, DiskIOPS: 3000}
 	c := decodeRL(t, []byte(rlSnapConfig))
 	vsockBefore := reencode(t, map[string]any{"v": c["vsock"]})
 	if !applyVMRateLimitsToSnapConfig(c, lim) {
@@ -247,7 +250,7 @@ func TestSnapConfigWithoutLimitsIsUntouchedWhenOff(t *testing.T) {
 // the flags is a working kill switch for boxes stopped while limited.
 func TestSnapConfigLimitsAreLiftedWhenOff(t *testing.T) {
 	c := decodeRL(t, []byte(rlSnapConfig))
-	applyVMRateLimitsToSnapConfig(c, vmRateLimits{NetMbps: 100, DiskMBps: 10, DiskIOPS: 100})
+	applyVMRateLimitsToSnapConfig(c, vmRateLimits{NetRxMbps: 100, NetTxMbps: 100, DiskMBps: 10, DiskIOPS: 100})
 	c = decodeRL(t, []byte(reencode(t, c))) // round-trip, as a stop-snap would
 	if !applyVMRateLimitsToSnapConfig(c, vmRateLimits{}) {
 		t.Fatal("off did not report lifting the limits")
@@ -269,7 +272,7 @@ func TestSnapConfigSkipsDevicesCHCannotLimit(t *testing.T) {
 	disks[1].(map[string]any)["vhost_user"] = true
 	disks[2].(map[string]any)["rate_limit_group"] = "grp0"
 	c["net"].([]any)[0].(map[string]any)["vhost_user"] = true
-	applyVMRateLimitsToSnapConfig(c, vmRateLimits{NetMbps: 100, DiskMBps: 10})
+	applyVMRateLimitsToSnapConfig(c, vmRateLimits{NetRxMbps: 100, NetTxMbps: 100, DiskMBps: 10})
 	if got := rlOf(t, disks[1]); got != "null" {
 		t.Errorf("vhost-user disk got a limiter: %s", got)
 	}

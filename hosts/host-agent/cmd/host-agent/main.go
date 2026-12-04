@@ -6153,8 +6153,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// leaves every spec exactly as built.
 	rateLimits := vmRateLimitsFromEnv()
 	if rateLimits.enabled() {
-		log.Printf("[host-agent] %s boot with rate limits: net=%d Mb/s each way, disk=%d MB/s %d IOPS each (0 = unlimited)",
-			sandboxID, rateLimits.NetMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)
+		log.Printf("[host-agent] %s boot with rate limits: net rx=%d tx=%d Mb/s, disk=%d MB/s %d IOPS each (0 = unlimited)",
+			sandboxID, rateLimits.NetRxMbps, rateLimits.NetTxMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)
 	}
 	diskArgs = withDiskRateLimits(diskArgs, rateLimits)
 	if spec := guestKmodDiskSpec(); spec != "" {
