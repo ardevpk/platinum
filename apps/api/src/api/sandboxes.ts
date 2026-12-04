@@ -3420,10 +3420,17 @@ const PROC_STREAM_MAX_FAILURES = 5;
 // Bun aborts an otherwise-idle request at 60s. Keep one blocking wait slice
 // below that edge; SDKs spend longer caller budgets as consecutive slices.
 const PROC_HTTP_WAIT_MAX_MS = 55_000;
-// How long a create waits for its inline-image build: inside the idle timeout
-// the create holds for it (DRAIN_IDLE_TIMEOUT_S, Bun's 255 s cap), so the
-// caller gets an answer instead of a closed socket.
-const INLINE_BUILD_WAIT_MS = (DRAIN_IDLE_TIMEOUT_S - 15) * 1000;
+// How long a create waits for its inline-image build. Bun's held idle timeout
+// (DRAIN_IDLE_TIMEOUT_S, 255 s) is not the binding limit for hosted callers:
+// the edge answers its own 504 page at ~90-100 s (the reason exec budgets
+// EXEC_REQUEST_BUDGET_MS = 88 s). An uncached image build runs 66 s p50 / 146 s
+// p90, so on Dev (2026-12-04) the first `{"image":"node:22"}` create came back
+// as Cloudflare's HTML 504. Wait inside the edge's budget, less the create's
+// own work after the build, and past it answer a retryable 503
+// (image_build_pending): the SDKs retry it, and the retry joins the same build.
+/** The pause a create answered image_build_pending asks for before its retry. */
+const INLINE_BUILD_RETRY_AFTER_S = 5;
+const INLINE_BUILD_WAIT_MS = Math.min((DRAIN_IDLE_TIMEOUT_S - 15) * 1000, 70_000);
 
 // Guest env is a KEY=VALUE array. NUL is rejected rather than truncated because
 // execve's environ is NUL-terminated: a value containing one would silently
@@ -4760,7 +4767,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
         }
       }
-      const { resolveImageSpecToTemplate, InlineBuildFailedError, InlineSpecRejectedError } = await import('./templates');
+      const { resolveImageSpecToTemplate, InlineBuildFailedError, InlineSpecRejectedError, InlineBuildPendingError } = await import('./templates');
       // A build that misses the cache (the first default create on a new
       // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
       // 60 s idleTimeout closed the connection mid-build: the caller saw a
@@ -4792,6 +4799,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (e instanceof InlineSpecRejectedError) {
           if (!defaultedImage) return c.json(e.body, e.status as any);
           return c.json({ error, code: 'image_build_unavailable', retryable: false, detail: e.body.error ?? e.message }, 503);
+        }
+        // The build is still running (or its row went away): nothing failed, and
+        // a retry joins the build or starts it again. Say so in a status whose
+        // body reaches the caller, with the pause the SDKs honour.
+        if (e instanceof InlineBuildPendingError) {
+          c.header('Retry-After', String(INLINE_BUILD_RETRY_AFTER_S));
+          return c.json({
+            error: 'the image is still building; retry the create',
+            code: 'image_build_pending', retryable: true, retry_after: INLINE_BUILD_RETRY_AFTER_S,
+            template_id: e.templateId, detail: e.message,
+          }, 503);
         }
         return c.json({ error, detail: (e as Error).message }, 502);
       } finally {
