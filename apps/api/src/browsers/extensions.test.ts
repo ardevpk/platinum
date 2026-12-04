@@ -256,17 +256,18 @@ describe('review fixes', () => {
     expect(verifyCmd(['idA', 'idB'])).toEqual(['node', '-e', VERIFY_JS, '9222', '30', 'idA', 'idB']);
   });
 
-  test('M5: the bundle packs at level 1 on the thread pool; a 34 MiB extension leaves the thread free', async () => {
-    const big = new Map([['manifest.json', Buffer.from('{}')], ...Array.from({ length: 8 }, (_, i) => {
+  test('M5: the bundle packs at level 1 on the thread pool; 8 MiB of it leaves the thread free', async () => {
+    // Text of four letters at random: about 4 to 1 deflated, the shape the review's 9.7 MiB zip had.
+    const big = new Map([['manifest.json', Buffer.from('{}')], ...Array.from({ length: 4 }, (_, i) => {
       const b = Buffer.alloc(2 * 1024 * 1024);
-      for (let j = 0; j < b.length; j++) b[j] = 97 + ((j * 2654435761) >>> 29);
+      for (let j = 0; j < b.length; j++) b[j] = 97 + ((Math.random() * 4) | 0);
       return [`f${i}`, b] as [string, Buffer];
     })]);
     let last = performance.now(), max = 0;
     const t = setInterval(() => { const n = performance.now(); max = Math.max(max, n - last); last = n; }, 1);
     const packed = await packFiles(big);
     clearInterval(t);
-    expect(unpackFiles(packed).size).toBe(9);
+    expect(unpackFiles(packed).size).toBe(5);
     // Level 9 on the thread stalled it 30 s for 34 MiB (review of #4055); here it never stops for long.
     expect(max).toBeLessThan(500);
   });
