@@ -36,6 +36,14 @@
 //    Named by the env but no filter loaded yet (the create writes it once the guest runs), or
 //    a filter that does not load: every upgrade answers 503, so no client gets through unfiltered.
 //
+// 4. A page, always. A browser with no page has nothing to show or drive: a client that closed the
+//    last tab, or a Chromium that started with none, left the dashboard's live view on "no open
+//    page". The proxy watches the targets (one discovery session of its own, which attaches to
+//    nothing) and, once there has been no page for KEEP_PAGE_MS, opens about:blank, which commits
+//    at once. A client that closes its last page and opens another within that second is never
+//    fought. A page counts until Chromium destroys it: a crashed tab is still a tab. Clients and
+//    connections play no part, and the keeper never closes a page.
+//
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
 // Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
@@ -49,6 +57,7 @@ const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 const INJECTOR_WAIT_MS = 5000;
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
+const KEEP_PAGE_MS = 1000;
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
 
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
@@ -199,6 +208,56 @@ function startInjector() {
   }
 }
 
+// ── a page, always ──────────────────────────────────────────────────────────
+
+// The page targets discovery has reported and Chromium has not destroyed.
+const keeper = { pages: new Set(), timer: 0, opening: false };
+
+function startKeeper() {
+  const pages = keeper.pages;
+  let ws = null;
+  const retry = (ms) => { ws = null; pages.clear(); clearTimeout(keeper.timer); setTimeout(startKeeper, ms || 1000); };
+  (async () => {
+    const path = await browserPath();
+    if (!path) return retry(CHROMIUM_POLL_MS);
+    const sock = ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${path}`);
+    let id = 0;
+    const pending = new Map();
+    const call = (method, params) => new Promise((resolve) => {
+      if (sock.readyState !== 1) return resolve();
+      pending.set(++id, resolve);
+      sock.send(JSON.stringify({ id, method, params }));
+    });
+    // No page: wait KEEP_PAGE_MS (a client may be opening one), then open about:blank, one at a time.
+    // Discovery replays the targets that exist in one burst, so a page among them clears the wait.
+    const check = () => {
+      clearTimeout(keeper.timer);
+      keeper.timer = !pages.size && setTimeout(async () => {
+        if (pages.size || keeper.opening || ws !== sock) return;
+        keeper.opening = true;
+        await call('Target.createTarget', { url: 'about:blank' });
+        keeper.opening = false;
+        log('no page: opened one');
+      }, KEEP_PAGE_MS);
+    };
+    sock.onerror = () => {};
+    sock.onclose = () => { for (const r of pending.values()) r(); pending.clear(); if (ws === sock) retry(); };
+    sock.onmessage = (m) => {
+      const msg = JSON.parse(m.data), p = msg.params || {}, t = p.targetInfo || {};
+      if (msg.id) { const r = pending.get(msg.id); pending.delete(msg.id); return r?.(msg.result); }
+      if (msg.method === 'Target.targetDestroyed') pages.delete(p.targetId);
+      else if (t.type === 'page' && /^Target\.target(Created|InfoChanged)$/.test(msg.method)) pages.add(t.targetId);
+      else return;
+      check();
+    };
+    sock.onopen = async () => {
+      // A session closed before discovery answered is retried by its close, not used.
+      if (await call('Target.setDiscoverTargets', { discover: true }) && ws === sock) check();
+      else sock.close();
+    };
+  })().catch(() => retry());
+}
+
 // ── clients ─────────────────────────────────────────────────────────────────
 
 const FILTER_FILE = process.env.PT_CDP_FILTER_FILE || '/var/lib/pt-browser-launch/cdp-filter.cjs';
@@ -250,3 +309,4 @@ srv.on('upgrade', async (q, c, head) => {
 });
 srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0');
 startInjector();
+startKeeper();

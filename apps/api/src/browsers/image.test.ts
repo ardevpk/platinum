@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import {
-  BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
+  BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
   UNBLOCK_PERMISSIONS,
@@ -51,6 +51,25 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_SUPERVISOR]).exitCode).toBe(0);
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_EXPANDED]).exitCode).toBe(0);
   expect(BROWSER_TEMPLATE).toMatch(/^browser-3d8e0ae1-[0-9a-f]{8}$/);
+});
+
+test('every Chromium starts on about:blank, never its New Tab page, whatever the browser\'s CDP access', () => {
+  // The New Tab page loaded start.duckduckgo.com (the image's policy); a first load cancelled left a
+  // page on its empty document (URL ''), which Playwright's connectOverCDP waited on forever.
+  expect(CHROMIUM_START_URL).toBe('about:blank');
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_EXPANDED]) {
+    expect(sup).toContain(' /usr/bin/chromium $(cat $R/chromium.flags) about:blank ');
+    expect(sup).not.toContain(':+about:blank}');
+  }
+});
+
+test('each of the proxy\'s own CDP sessions forgets an answer once it arrives', () => {
+  // A session that kept every answer grew for the life of the proxy (the keeper: +25.6 MB per 3,000
+  // connections with 11 tabs, review of #3993). Each session's map is cleared answer by answer.
+  const src = readFileSync(join(import.meta.dir, 'guest/cdp-proxy.cjs'), 'utf8');
+  const sessions = src.match(/const pending = new Map\(\);/g) ?? [];
+  expect(sessions.length).toBe(2);   // the fingerprint injector and the page keeper
+  expect((src.match(/pending\.delete\(msg\.id\)/g) ?? []).length).toBe(sessions.length);
 });
 
 test('the guest starts Chromium as the unprivileged user and nothing of the image entrypoint', () => {
@@ -223,6 +242,8 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
       head += d;
       if (!head.includes('\r\n\r\n')) return;
       if (head.startsWith('GET /json/version ')) return void s.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${version.length}\r\nConnection: close\r\n\r\n${version}`);
+      // The proxy's own session (its page keeper, node's WebSocket) is not a client's upgrade.
+      if (/^user-agent: node\r$/im.test(head)) return void s.destroy();
       seen.push(head);
       s.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
     });
@@ -372,7 +393,7 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(loop).toBeGreaterThan(proxy);
   // The warm-up never touches the customer's profile.
   const warm = BROWSER_EXPANDED.slice(hold, ready);
-  expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
+  expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile about:blank &');
   // The headful template is captured the same way, with its display up before the hold: the
   // image keeps the display server and window manager, and a restore starts only Chromium.
   expect(HEADFUL_TEMPLATE_BUILD).toMatchObject({ capture: 'stateful', capture_condition: BROWSER_TEMPLATE_BUILD.capture_condition,
@@ -393,7 +414,7 @@ test('the template is captured held before Chromium, with the builder env, never
   const hWarm = HEADFUL_EXPANDED.slice(hHold, hReady);
   expect(hWarm).toContain('xprop -root _NET_SUPPORTING_WM_CHECK');
   expect(hWarm).toContain('DISPLAY=:1 ');
-  expect(hWarm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
+  expect(hWarm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile about:blank &');
   // A warm-up that died (no display) ends the wait at once.
   expect(hWarm).toContain('|| ! kill -0 $c 2>/dev/null ||');
   // It is marked ready either way, loudly when the warm-up never answered: refusing would abort

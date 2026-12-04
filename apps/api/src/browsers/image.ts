@@ -171,6 +171,19 @@ export const HEADFUL_FLAGS = [
 ];
 
 /**
+ * The page every Chromium start opens, headless or headful, full or restricted CDP. Without one,
+ * Chromium opens its New Tab page, which the image's managed policy sends to
+ * https://start.duckduckgo.com/ (NewTabPageLocation): a network load at every start, through the
+ * browser's proxy if it has one. A first load that is cancelled leaves the tab on its initial empty
+ * document, a page target whose URL is '' that never commits, and Playwright's connectOverCDP
+ * waits for that page forever (Dev, 2026-12-03: a fresh browser in that state hung it 60 s). about:blank
+ * commits at once, without the network, so a client's first page is always a committed one. The
+ * New Tab page was also one of Chromium's own pages, which neither a restricted browser's filter
+ * nor a live link takes commands on, and the dashboard's live view does not show.
+ */
+export const CHROMIUM_START_URL = 'about:blank';
+
+/**
  * The fingerprint's switches, from the sandbox env a create passes (fingerprint.ts
  * fingerprintEnv), each expanded by the guest's sh inside double quotes, so a value is one
  * argument and is never evaluated. Without them (a create of an older API), Chromium gets the
@@ -468,7 +481,7 @@ const READY_IF_WARM = `  [ -n "$w" ] || echo "[pt-browser] WARNING: warm-up neve
 function captureHold(display: boolean): string {
   return `if [ -n "$${CAPTURE_ENV}" ]; then
   mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
-${display ? `${HOLD_WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} &
+${display ? `${HOLD_WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} ${CHROMIUM_START_URL} &
   c=$! i=0
   until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 ${display ? '|| ! kill -0 $c 2>/dev/null ' : ''}|| [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
 ${display ? WARM_ANSWERED : ''}  kill -9 $c
@@ -532,11 +545,10 @@ const guestScripts = (display: boolean, capture: boolean): Record<string, string
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
  * The headful browser's adds its display (HEADFUL_DISPLAY) and starts Chromium on it.
  *
- * A restricted browser (CDP_ACCESS_ENV in its env) starts Chromium on about:blank rather than
- * its New Tab page, which is one of Chromium's own pages: its CDP filter takes no command on
- * those (guest/cdp-filter.cjs), so a first tab that is one would be of no use to a client. Its
- * managed policy (RESTRICTED_POLICY_FILE) is written before Chromium first starts, once the
- * env is known (after the capture hold for a guest restored from the template's image).
+ * Every Chromium starts on CHROMIUM_START_URL (about:blank), never its New Tab page. A restricted
+ * browser's managed policy (RESTRICTED_POLICY_FILE) is written before Chromium first starts, once
+ * the env is known (after the capture hold for a guest restored from the template's image). The CDP
+ * proxy keeps a page open from then on (guest/cdp-proxy.cjs, part 4).
  *
  * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
  * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
@@ -582,7 +594,7 @@ while :; do
   fi
   x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) \${${CDP_ACCESS_ENV}:+about:blank} ${fingerprintFlags} $x &
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!
