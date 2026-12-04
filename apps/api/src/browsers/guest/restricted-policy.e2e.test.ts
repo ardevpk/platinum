@@ -10,7 +10,7 @@
 // script and Chromium's own port act as they would for a page that sends itself somewhere.
 
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
@@ -252,3 +252,69 @@ test.skipIf(!run)('policy: a script a client adds to a tab never runs on the Dev
   expect(await fileTabs()).toBe(before);
   c.close(); d.close();
 }, 30_000);
+
+// ── certificate warnings: no way past them ───────────────────────────────────
+
+const MITM_TITLE = 'served by the man in the middle';
+/** A site on TLS with a self-signed certificate (made here, with openssl), on SITE_HOST's name: what
+ *  a proxy's upstream or a hostile network would serve. `reached` counts the requests that got past
+ *  the handshake. Started by the test that needs it. */
+let mitm: { url: string; reached: number; stop: () => void } | null = null;
+afterAll(() => mitm?.stop());
+function selfSignedSite() {
+  if (mitm) return mitm;
+  const d = scratch();
+  const gen = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', `/CN=${SITE_HOST}`,
+    '-addext', `subjectAltName=DNS:${SITE_HOST}`, '-keyout', join(d, 'key.pem'), '-out', join(d, 'cert.pem')], { stderr: 'pipe' });
+  if (gen.exitCode !== 0) throw new Error(`openssl: ${gen.stderr.toString()}`);
+  const server = Bun.serve({
+    port: 0, hostname: '127.0.0.1', tls: { cert: readFileSync(join(d, 'cert.pem'), 'utf8'), key: readFileSync(join(d, 'key.pem'), 'utf8') },
+    fetch: (req) => {
+      if (new URL(req.url).pathname !== '/favicon.ico') self.reached++;
+      return new Response(`<title>${MITM_TITLE}</title>`, { headers: { 'content-type': 'text/html' } });
+    },
+  });
+  const self = { url: `https://${SITE_HOST}:${server.port}/`, reached: 0, stop: () => server.stop(true) };
+  return (mitm = self);
+}
+/** The keyword Chromium's certificate warning page takes as "proceed" (its script keeps it in
+ *  base64), and what typing one key of it sends over CDP. */
+const BYPASS_KEYWORD = 'thisisunsafe';
+const keyEvents = (ch: string) => {
+  const k = { key: ch, code: `Key${ch.toUpperCase()}`, windowsVirtualKeyCode: ch.toUpperCase().charCodeAt(0) };
+  return [{ type: 'keyDown', text: ch, ...k }, { type: 'keyUp', ...k }];
+};
+
+test.skipIf(!run)('policy: a certificate warning page has no way past it, for a restricted client or unfiltered', async () => {
+  // Without SSLErrorOverrideAllowed false (image.ts restrictedPolicy) both ways loaded the site,
+  // through the filter too: the warning page is on the site's URL, which the filter takes for the web.
+  const tls = selfSignedSite();
+  const seen: string[] = [];
+  for (const [who, c] of [['restricted client', await cdp(PROXY)], ['unfiltered', await direct()]] as const) {
+    for (const how of ['types the keyword', 'calls the page\'s proceed()']) {
+      const { sessionId: s } = await tab(c);
+      const nav = await c.call('Page.navigate', { url: tls.url }, s);
+      // The warning page's script is listening by then.
+      await Bun.sleep(1000);
+      // What each step did is part of the outcome: after a bypass, a step finds no warning page.
+      let did = 0 as number | string;
+      if (how === 'types the keyword') {
+        for (const ch of BYPASS_KEYWORD) for (const e of keyEvents(ch)) did = Number(did) + ((await c.call('Input.dispatchKeyEvent', e, s)).error ? 0 : 1);
+        did = `${did} key events taken`;
+      } else {
+        did = String((await c.call('Runtime.evaluate', { returnByValue: true,
+          expression: "typeof certificateErrorPageController === 'object' ? (certificateErrorPageController.proceed(), 'proceed() called') : 'no proceed()'" }, s)).result?.result?.value);
+      }
+      await Bun.sleep(1500);
+      const title = (await c.call('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, s)).result?.result?.value;
+      seen.push(`${who} ${how}: ${nav.result?.errorText ?? 'no warning'}, ${did}, ${title === MITM_TITLE ? 'the site loaded' : 'still the warning'}`);
+    }
+    c.close();
+  }
+  console.log('[restricted-cdp] certificate warning:', JSON.stringify(seen));
+  const typed = `net::ERR_CERT_AUTHORITY_INVALID, ${BYPASS_KEYWORD.length * 2} key events taken, still the warning`;
+  const proceeded = 'net::ERR_CERT_AUTHORITY_INVALID, proceed() called, still the warning';
+  expect(seen).toEqual([`restricted client types the keyword: ${typed}`, `restricted client calls the page's proceed(): ${proceeded}`,
+    `unfiltered types the keyword: ${typed}`, `unfiltered calls the page's proceed(): ${proceeded}`]);
+  expect(tls.reached).toBe(0);
+}, 60_000);

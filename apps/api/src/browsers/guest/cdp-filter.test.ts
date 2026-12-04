@@ -5,6 +5,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { createServer, connect, type Socket } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
+import { POLICIES, type Policy } from '../liveScope';
 
 type Verdict = { forward?: string; reply?: string };
 type Target = { targetId?: string; type?: string; url?: string };
@@ -12,13 +13,14 @@ type Sessions = Map<string, Target>;
 type State = { sessions: Sessions; targets: Map<string, Target>; history: Map<string, Map<number, string>>; asked: Map<string, number>; paused: Map<string, string>; requests: Map<string, string> };
 type Watch = (port: number, onReady: () => void, onLost: (why: string) => void) => { targets: Map<string, Target>; close(): void };
 const filter = require('./cdp-filter.cjs') as {
-  command(text: string, sessions: Sessions, st?: State): Verdict;
+  command(text: string, sessions: Sessions, st?: State, policy?: Policy): Verdict;
   event(text: string, sessions: Sessions, st?: State): string | null;
   historyAnswer(text: string, st: State): void;
   newState(sessions?: Sessions): State;
   relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void, opts?: { watch?: Watch; prove?: () => Promise<boolean> }): void;
   webUrl(u: unknown): boolean;
   METHODS: Set<string>;
+  NEVER: Map<string, string>;
   MAX_CLIENT_MESSAGE: number;
   DOWNLOAD_DIR: string;
 };
@@ -128,6 +130,43 @@ test('parameters that reach past the page are refused', () => {
     ['Fetch.continueRequest', { requestId: 'r', url: 'https://a.example/' }], ['Fetch.continueRequest', { requestId: 'r' }],
   ] as const;
   for (const [method, params] of allowed) expect(cmd({ id: 3, method, params }).forward).toBeDefined();
+});
+
+// Each way to turn certificate validation off, or to answer a certificate error, in the forms a
+// client sends it: Playwright's ignoreHTTPSErrors and Puppeteer's acceptInsecureCerts send the first.
+const CERT_BYPASS = [
+  ['Security.setIgnoreCertificateErrors', { ignore: true }], ['Security.setIgnoreCertificateErrors', { ignore: false }],
+  ['Security.setOverrideCertificateErrors', { override: true }], ['Security.handleCertificateError', { eventId: 1, action: 'continue' }],
+] as const;
+const CERT_REASON = 'certificate validation stays on, so no one on the network path can read this browser\'s HTTPS traffic or the cookies it carries';
+
+test('certificate validation cannot be turned off: each way is refused with its reason, on the browser and on a page', () => {
+  for (const [method, params] of CERT_BYPASS) {
+    for (const sessionId of [undefined, 'S']) {
+      const v = cmd({ id: 9, method, params, ...(sessionId ? { sessionId } : {}) });
+      expect(v.forward).toBeUndefined();
+      expect(refusal(v)).toEqual({ id: 9, error: { code: -32601, message: `${method} is refused: ${CERT_REASON}: this browser was created with cdp_access "restricted"` },
+        ...(sessionId ? { sessionId } : {}) });
+    }
+    expect(filter.METHODS.has(method)).toBe(false);
+  }
+  expect([...filter.NEVER.keys()].sort()).toEqual(['Security.handleCertificateError', 'Security.setIgnoreCertificateErrors', 'Security.setOverrideCertificateErrors']);
+  // The Security domain's events still reach a client that asks for them.
+  for (const method of ['Security.enable', 'Security.disable']) expect(cmd({ id: 1, method, params: {}, sessionId: 'S' }).forward).toBeDefined();
+});
+
+test('certificate validation cannot be turned off through a live link either, whatever its scope lists', () => {
+  for (const [mode, policy] of Object.entries(POLICIES)) {
+    for (const [method, params] of CERT_BYPASS) {
+      const m = JSON.stringify({ id: 4, method, params, sessionId: 'S' });
+      // Even a scope that listed the method would not forward it.
+      for (const p of [policy, { ...policy, methods: new Set([...policy.methods, method]) }]) {
+        const v = filter.command(m, web, undefined, p);
+        expect([mode, v.forward]).toEqual([mode, undefined]);
+        expect(refusal(v).error.message).toBe(`${method} is refused: ${CERT_REASON}: ${policy.refused}`);
+      }
+    }
+  }
 });
 
 test('Chromium gets the message as checked: a duplicate key or an escape cannot smuggle a method', () => {

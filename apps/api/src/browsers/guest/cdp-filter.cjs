@@ -42,6 +42,12 @@
 //     gave the request (a request they never named is refused), Fetch's by the paused request's;
 //     and none of a session's page reads while its main frame is navigating;
 //   - drops of URL lists naming anything but web pages (a drop navigates the tab);
+//   - turning certificate validation off: Security.setIgnoreCertificateErrors (what Playwright's
+//     ignoreHTTPSErrors and Puppeteer's acceptInsecureCerts send), setOverrideCertificateErrors
+//     and handleCertificateError. With validation off, anyone on the network path (a custom
+//     proxy's upstream, a residential exit, a hostile network) could read the browser's HTTPS
+//     traffic and the cookies in it. Refused on every connection, a live link's too (NEVER); a
+//     certificate warning page cannot be clicked or typed past either (image.ts restrictedPolicy);
 //   - downloads anywhere but one directory: Browser.setDownloadBehavior's path is replaced with
 //     DOWNLOAD_DIR, so a download cannot land in the profile or anywhere a page loads from;
 //   - the browser's own pages: a session on a target that is not a web page, frame or worker
@@ -123,7 +129,7 @@ const ALLOWED = {
   Runtime: 'awaitPromise callFunctionOn compileScript disable discardConsoleEntries enable evaluate getIsolateId getHeapUsage getProperties '
     + 'globalLexicalScopeNames queryObjects releaseObject releaseObjectGroup runIfWaitingForDebugger runScript setAsyncCallStackDepth '
     + 'setCustomObjectFormatterEnabled setMaxCallStackSizeToCapture terminateExecution addBinding removeBinding getExceptionDetails',
-  Security: 'disable enable setIgnoreCertificateErrors handleCertificateError setOverrideCertificateErrors',
+  Security: 'disable enable',
   Storage: 'setCookies clearCookies',
   // attachToBrowserTarget opens a flat session on this same connection, which this filter reads
   // like any other (Playwright's newCDPSession asks for it).
@@ -295,6 +301,11 @@ const REFUSED = 'this browser was created with cdp_access "restricted"';
 const answer = (id, sessionId, code, message) =>
   JSON.stringify({ id, error: { code, message }, ...(typeof sessionId === 'string' ? { sessionId } : {}) });
 
+/** Methods no policy forwards, whatever it lists, with the reason their refusal names: the ones
+ *  that turn certificate validation off for the browser or answer a certificate error. */
+const CERTS = 'certificate validation stays on, so no one on the network path can read this browser\'s HTTPS traffic or the cookies it carries';
+const NEVER = new Map(['setIgnoreCertificateErrors', 'setOverrideCertificateErrors', 'handleCertificateError'].map((x) => [`Security.${x}`, CERTS]));
+
 /** What a connection may send: exact methods, parameter checks, and the reason a refusal names.
  *  This file's own is the restricted browser's; a live link's view and control scopes are
  *  narrower ones built from the same parts (apps/api/src/browsers/liveScope.ts). */
@@ -312,6 +323,7 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
   if (id !== m.id) return { reply: answer(0, m.sessionId, -32600, "Message must have an integer 'id' property") };
   if (typeof m.method !== 'string') return { reply: answer(id, m.sessionId, -32600, "Message must have a string 'method' property") };
+  if (NEVER.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${NEVER.get(m.method)}: ${policy.refused}`) };
   if (!policy.methods.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${policy.refused}`) };
   if (m.sessionId !== undefined) {
     const t = typeof m.sessionId === 'string' ? sessions.get(m.sessionId) : undefined;
@@ -744,5 +756,5 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 
 module.exports = {
   relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
-  METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
+  METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
 };

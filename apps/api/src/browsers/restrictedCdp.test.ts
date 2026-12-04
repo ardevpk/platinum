@@ -4,9 +4,10 @@
 
 import { expect, test } from 'bun:test';
 import {
-  BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, HEADFUL_SUPERVISOR,
-  HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, RESTRICTED_POLICY_FILE, guestFiles, restrictedCdpProbeCmd, restrictedPolicy,
+  BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, HEADFUL_FINGERPRINT_FLAGS,
+  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, RESTRICTED_POLICY_FILE, guestFiles, restrictedCdpProbeCmd, restrictedPolicy,
 } from './image';
+import { launchFlags } from './proxy';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
 test('the proxy in the template reads the filter where the create writes it, and the env the create sets', () => {
@@ -48,6 +49,8 @@ test('a restricted browser\'s Chromium starts under a managed policy that blocks
   expect(restrictedPolicy(port).URLBlocklist).toEqual(['file://*', 'chrome://*', 'chrome-untrusted://*', 'devtools://*', `*:${port}`]);
   // Only Chromium's own top-chrome UI is let back in: never file://, a settings page or the DevTools port.
   expect(restrictedPolicy(port).URLAllowlist).toEqual(['chrome://top-chrome']);
+  // A certificate warning page cannot be clicked or typed past.
+  expect(restrictedPolicy(port).SSLErrorOverrideAllowed).toBe(false);
   // Chrome for Testing reads this directory (the image links it to /etc/chromium/policies).
   expect(RESTRICTED_POLICY_FILE.startsWith('/etc/opt/chrome_for_testing/policies/managed/')).toBe(true);
   // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
@@ -70,4 +73,14 @@ test('a restricted browser\'s Chromium starts under a managed policy that blocks
     expect(restored).toBeGreaterThan(-1);
     expect(write).toBeGreaterThan(restored);
   }
+});
+
+test('no browser\'s Chromium starts with certificate checks or the same-origin policy off', () => {
+  const launched = [
+    ...CHROMIUM_FLAGS, ...HEADFUL_FLAGS, FINGERPRINT_FLAGS, HEADFUL_FINGERPRINT_FLAGS, BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR,
+    ...Object.values(guestFiles(BROWSER_SUPERVISOR)), ...Object.values(guestFiles(HEADFUL_SUPERVISOR)),
+    ...(['custom', 'managed', null] as const).flatMap((p) => launchFlags(null, p)),
+  ];
+  const loosened = /--(?:ignore-certificate-errors|ignore-ssl-errors|allow-insecure-localhost|ignore-urlfetcher-cert-requests|disable-web-security)/;
+  expect(launched.filter((x) => loosened.test(x))).toEqual([]);
 });

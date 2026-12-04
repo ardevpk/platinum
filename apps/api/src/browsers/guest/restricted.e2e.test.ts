@@ -15,7 +15,7 @@
 // restricted-policy.e2e.test.ts runs the real proof, with the policy, where it can.
 
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
@@ -552,3 +552,80 @@ test.skipIf(!chrome)('restricted: an intercepted request cannot be sent to the D
   expect([list.length, list.some((t) => t.url.startsWith('file://'))]).toEqual([before, false]);
   c.close();
 }, 30_000);
+
+// ── certificate validation: a man in the middle sees only TLS he cannot open ─────────────────
+
+const MITM_TITLE = 'served by the man in the middle';
+/** A site on TLS with a self-signed certificate (made here, with openssl), on SITE_HOST's name: what
+ *  a proxy's upstream or a hostile network would serve. `reached` counts the requests that got past
+ *  the handshake, so a page that loaded from it cannot hide. Started by the first test that needs it. */
+let mitm: { url: string; reached: number; stop: () => void } | null = null;
+afterAll(() => mitm?.stop());
+function selfSignedSite() {
+  if (mitm) return mitm;
+  const d = scratch();
+  const gen = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', `/CN=${SITE_HOST}`,
+    '-addext', `subjectAltName=DNS:${SITE_HOST}`, '-keyout', join(d, 'key.pem'), '-out', join(d, 'cert.pem')], { stderr: 'pipe' });
+  if (gen.exitCode !== 0) throw new Error(`openssl: ${gen.stderr.toString()}`);
+  const server = Bun.serve({
+    port: 0, hostname: '127.0.0.1', tls: { cert: readFileSync(join(d, 'cert.pem'), 'utf8'), key: readFileSync(join(d, 'key.pem'), 'utf8') },
+    fetch: (req) => {
+      if (new URL(req.url).pathname !== '/favicon.ico') self.reached++;
+      return new Response(`<title>${MITM_TITLE}</title>`, { headers: { 'content-type': 'text/html' } });
+    },
+  });
+  const self = { url: `https://${SITE_HOST}:${server.port}/`, reached: 0, stop: () => server.stop(true) };
+  return (mitm = self);
+}
+const CERTS_REFUSED = (method: string) => `${method} is refused: certificate validation stays on, so no one on the network path can read this `
+  + 'browser\'s HTTPS traffic or the cookies it carries: this browser was created with cdp_access "restricted"';
+
+test.skipIf(!chrome)('restricted: a client cannot turn certificate validation off; a self-signed site still fails and web pages work', async () => {
+  const tls = selfSignedSite();
+  /** Validation turned off on the browser, then a tab sent to the self-signed site: what it shows. */
+  const attempt = async (url: string) => {
+    const c = await cdp(url);
+    const ignore = await c.call('Security.setIgnoreCertificateErrors', { ignore: true });
+    const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
+    const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
+    const before = tls.reached;
+    const nav = await c.call('Page.navigate', { url: tls.url }, s);
+    await Bun.sleep(500);
+    const title = (await c.call('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, s)).result?.result?.value;
+    return { c, s, out: { ignore: ignore.error?.message ?? 'accepted', navError: nav.result?.errorText ?? null, loaded: title === MITM_TITLE, reached: tls.reached - before } };
+  };
+  // Full access: the call turns validation off and the site loads, so this test sees a bypass when there is one.
+  const full = await attempt(await guest({}));
+  full.c.close();
+  expect(full.out).toEqual({ ignore: 'accepted', navError: null, loaded: true, reached: 1 });
+  // Restricted: refused with its reason; the site fails on its certificate and nothing gets past the handshake.
+  const r = await attempt(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' }));
+  expect(r.out).toEqual({ ignore: CERTS_REFUSED('Security.setIgnoreCertificateErrors'), navError: 'net::ERR_CERT_AUTHORITY_INVALID', loaded: false, reached: 0 });
+  // The other ways, on the browser and on the page: each refused the same, and the site still fails.
+  const { c, s } = r;
+  for (const [method, params] of [['Security.setIgnoreCertificateErrors', { ignore: true }], ['Security.setOverrideCertificateErrors', { override: true }],
+    ['Security.handleCertificateError', { eventId: 1, action: 'continue' }]] as const) {
+    for (const sessionId of [undefined, s]) expect((await c.call(method, params, sessionId)).error?.message).toBe(CERTS_REFUSED(method));
+  }
+  expect((await c.call('Page.navigate', { url: `${tls.url}again` }, s)).result?.errorText).toBe('net::ERR_CERT_AUTHORITY_INVALID');
+  // Web pages work as before: a page, its script and a click.
+  expect((await c.call('Page.navigate', { url: SITE }, s)).result?.errorText).toBeUndefined();
+  await Bun.sleep(400);
+  await c.call('Runtime.evaluate', { expression: "document.getElementById('b').click()" }, s);
+  expect((await c.call('Runtime.evaluate', { expression: "document.title + ' ' + document.getElementById('b').textContent", returnByValue: true }, s)).result.result.value).toBe('t clicked');
+  expect(tls.reached).toBe(1);
+  c.close();
+}, 60_000);
+
+test.skipIf(!chrome || !playwright)('restricted: Playwright\'s ignoreHTTPSErrors fails loudly; a self-signed site fails its goto, a web page does not', async () => {
+  const tls = selfSignedSite();
+  const browser = await playwright.chromium.connectOverCDP(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' }));
+  const insecure = await browser.newContext({ ignoreHTTPSErrors: true }).then((ctx: any) => ctx.newPage()).then(() => 'opened', (e: Error) => e.message);
+  const page = await browser.contexts()[0].newPage();
+  const webGoto = await page.goto(SITE).then((res: any) => res.status(), (e: Error) => e.message);
+  const mitmGoto = await page.goto(tls.url).then(() => 'loaded', (e: Error) => e.message);
+  await browser.close();
+  expect(insecure).toContain(CERTS_REFUSED('Security.setIgnoreCertificateErrors'));
+  expect(mitmGoto).toContain('net::ERR_CERT_AUTHORITY_INVALID');
+  expect(webGoto).toBe(200);
+}, 60_000);

@@ -264,6 +264,11 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
   // into a "page" target that Playwright adopts, and its exposeFunction fails on it (measured,
   // Chrome for Testing 159). No page or client can open one; the CDP filter refuses its session.
   URLAllowlist: ['chrome://top-chrome'],
+  // A certificate warning page has no way past it: no Proceed link, and neither its typed bypass
+  // keyword nor its page script's proceed() loads the site. A client drives the page, so without
+  // this it could click past a man in the middle, who then reads the browser's HTTPS traffic and
+  // the cookies in it (Chrome for Testing 159, a self-signed site: 6 of 6 tries got past, 0 of 6 with it).
+  SSLErrorOverrideAllowed: false,
 });
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
 `;

@@ -182,6 +182,7 @@ What a restricted browser refuses:
 - Response bodies of anything but the public web, and sessions on a page that moved off it.
 - Downloads outside one fixed folder. A client's `downloadPath` is replaced.
 - History steps to entries the client has not listed. Playwright's and Puppeteer's `goBack` list them first and work.
+- Turning certificate checks off. `Security.setIgnoreCertificateErrors` is refused, so Playwright's `ignoreHTTPSErrors` and Puppeteer's `acceptInsecureCerts` fail. A certificate warning page has no way past it. A proxy or network between the browser and a site cannot read its HTTPS traffic or the cookies sent with it.
 - Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
 
 Two layers enforce this. A Chromium policy keeps every page off `file://`, Chromium's own pages and its DevTools port, however the page got there. The CDP filter allows listed methods only and strips cookie data from events. The filter answers no client until it has proven the policy in force; otherwise every connection gets a 503. On its own, the filter cannot stop a page's own script or a redirect from moving it. It checks addresses by name, so a public name that points at the browser's machine passes.
