@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it
+  starts, or when it never became ready).
 - `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
   pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
   `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you
