@@ -97,13 +97,25 @@ async function readUpload(c: any): Promise<{ bytes: Buffer; name?: string; allow
 export const browserExtensionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
     const org = c.get('auth').orgId;
-    if ((inflight.get(org) ?? 0) >= UPLOADS_PER_ORG) return busy(c);
-    inflight.set(org, (inflight.get(org) ?? 0) + 1);
-    try { return await uploadExtension(c); }
-    finally {
-      const n = (inflight.get(org) ?? 1) - 1;
-      if (n > 0) inflight.set(org, n); else inflight.delete(org);
+    let res: Response;
+    if ((inflight.get(org) ?? 0) >= UPLOADS_PER_ORG) res = await busy(c);
+    else {
+      inflight.set(org, (inflight.get(org) ?? 0) + 1);
+      try { res = await uploadExtension(c); }
+      finally {
+        const n = (inflight.get(org) ?? 1) - 1;
+        if (n > 0) inflight.set(org, n); else inflight.delete(org);
+      }
     }
+    // One audit row per upload, here in the route (api/audit-coverage.test.ts reads it): the stored
+    // extension's id and digest, or the refusal's code.
+    const ok = res.status < 400;
+    const body = await res.clone().json().catch(() => null) as Record<string, any> | null;
+    await audit(c, 'browser.extension_create', on(ok ? body?.id ?? null : null, ok, ok && body ? {
+      chrome_id: body.chrome_id, version: body.version, sha256: body.sha256,
+      ...(body.allowed_permissions?.length ? { allowed_permissions: body.allowed_permissions } : {}),
+    } : typeof body?.code === 'string' ? { code: body.code } : undefined));
+    return res;
   })
 
   .get('/', async (c) => {
@@ -121,13 +133,12 @@ export const browserExtensionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>
     return res;
   });
 
-/** POST /: read, check, store and audit one upload (the route above holds its org's slot; this
- *  takes a parse slot once the body is in). */
-async function uploadExtension(c: any) {
+/** POST /: read, check and store one upload, answered (the route above holds its org's slot and
+ *  audits the answer; this takes a parse slot once the body is in). */
+async function uploadExtension(c: any): Promise<Response> {
   let upload: Awaited<ReturnType<typeof readUpload>>;
   try { upload = await readUpload(c); }
   catch (e) {
-    await audit(c, 'browser.extension_create', on(null, false));
     if (e instanceof JsonBodyTooLargeError) {
       return c.json({ error: `extension: over ${EXTENSION_MAX_BYTES / 1024 / 1024} MiB`, code: 'payload_too_large', max_bytes: EXTENSION_MAX_BYTES }, 413);
     }
@@ -138,25 +149,11 @@ async function uploadExtension(c: any) {
     throw e;
   }
   if (upload.name !== undefined && (upload.name.length < 1 || upload.name.length > 64)) {
-    await audit(c, 'browser.extension_create', on(null, false));
     return c.json({ error: 'name: 1 to 64 characters', code: 'bad_request' }, 400);
   }
-  if (!upload.bytes.length) {
-    await audit(c, 'browser.extension_create', on(null, false));
-    return c.json({ error: 'the body is empty: send the CRX or zip', code: 'bad_request' }, 400);
-  }
-  if (parsing >= UPLOADS_PER_NODE) {
-    await audit(c, 'browser.extension_create', on(null, false));
-    return busy(c);
-  }
+  if (!upload.bytes.length) return c.json({ error: 'the body is empty: send the CRX or zip', code: 'bad_request' }, 400);
+  if (parsing >= UPLOADS_PER_NODE) return busy(c);
   parsing++;
-  let res: Awaited<ReturnType<typeof answer>>;
-  try { res = await answer(c, () => createExtension(c.get('auth'), upload.bytes, { name: upload.name, allowPermissions: upload.allow }), 201); }
+  try { return await answer(c, () => createExtension(c.get('auth'), upload.bytes, { name: upload.name, allowPermissions: upload.allow }), 201); }
   finally { parsing--; }
-  const body = res.status < 400 ? await res.clone().json() : null;
-  await audit(c, 'browser.extension_create', on(body?.id ?? null, res.status < 400, body ? {
-    chrome_id: body.chrome_id, version: body.version, sha256: body.sha256,
-    ...(body.allowed_permissions?.length ? { allowed_permissions: body.allowed_permissions } : {}),
-  } : undefined));
-  return res;
 }

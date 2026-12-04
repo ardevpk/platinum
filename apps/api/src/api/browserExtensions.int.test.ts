@@ -70,6 +70,7 @@ const { K, loadConfig, setConfig } = await import('../config');
 const { extensionsForCreate } = await import('../browsers/extensions');
 const { EXTENSION_POLICY_FILE, extensionPolicy } = await import('../browsers/extensionsGuest');
 const { RESTART_CHROMIUM_CMD } = await import('../browsers/image');
+const { flushAudit } = await import('../audit');
 
 let orgA = '', orgB = '', templateId = '';
 /** Organizations a test makes for itself, cleaned up with the two above. */
@@ -388,4 +389,34 @@ dbTest('R3: a restricted or sealed browser refuses an extension that runs its ow
   expect(guest.filter((g) => ['install', 'restart', 'verify'].includes(g.op)).map((g) => g.op)).toEqual(['install', 'restart', 'verify']);
   expect(guest.some((g) => g.op === 'write' && g.path?.startsWith(`/tmp/pt-ext-${main.id}-`))).toBe(true);
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 30_000);
+
+dbTest('every upload writes one audit row in the route: a stored one with its id and digest, a refusal with its code', async () => {
+  const org = await makeOrg(pg);
+  extraOrgs.push(org);
+  const zip = makeZip(probeExtension());
+  const ok = await upload(org, zip);
+  expect(ok.status).toBe(201);
+  expect((await upload(org, makeZip(probeExtension({ manifest_version: 2 })))).body.code).toBe('extension_invalid');
+  expect((await call(org, 'POST', '/v1/browsers/extensions', new Uint8Array(0), { 'content-type': 'application/zip' })).body.code).toBe('bad_request');
+  // The org's slot held by a body still arriving: the next upload is a 429, and the slow one a 408 at the deadline.
+  process.env.PT_EXTENSION_UPLOAD_BODY_MS = '800';
+  try {
+    const slow = app(org).request('/v1/browsers/extensions', {
+      method: 'POST', headers: { 'content-type': 'application/zip' }, duplex: 'half',
+      body: new ReadableStream<Uint8Array>({ start(ctl) { ctl.enqueue(zip.subarray(0, 10)); } }),
+    } as any);
+    await Bun.sleep(50);
+    expect((await upload(org, zip)).status).toBe(429);
+    expect((await slow).status).toBe(408);
+  } finally { delete process.env.PT_EXTENSION_UPLOAD_BODY_MS; }
+  await flushAudit();
+  const rows = await pg`SELECT resource_id, status, metadata FROM audit_events
+                        WHERE org_id = ${org} AND action = 'browser.extension_create' ORDER BY created_at`;
+  expect(rows.map((r: any) => [r.status, r.resource_id, r.metadata.code ?? r.metadata.sha256 ?? null]).sort()).toEqual([
+    ['error', null, 'bad_request'], ['error', null, 'extension_invalid'], ['error', null, 'extension_upload_busy'], ['error', null, 'request_timeout'],
+    ['ok', ok.body.id, ok.body.sha256],
+  ].sort());
+  // None went to the safety net as an unaudited mutation.
+  expect((await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${org} AND action = 'unaudited_mutation'`)[0]!.n).toBe(0);
 }, 30_000);

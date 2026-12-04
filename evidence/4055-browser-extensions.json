@@ -89,7 +89,7 @@
     {
       "id": "apps/api/src/api/browserExtensions.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750ext mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts (13 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750ext mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts (14 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With api/browsers.ts and browsers/service.ts from gh/main: 1 pass, 6 fail (the store route is not mounted and create refuses `extensions` as an unknown key). Review fixes: with accb255eb's route, service and guest step, 8 pass, 3 fail (L8 load check, M5 one upload per org, the install sequence with its check)."
@@ -173,6 +173,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With 394402211's cdp-filter.cjs: 0 pass, 2 fail. 2,001 entries were kept after 200 cleared renderers (wanted 1), and a handle used every 4,000 objects was pushed out by 20,000 newer ones like an unused one (eviction by insertion order)."
+    },
+    {
+      "id": "apps/api/src/api/browserExtensions.int.test.ts (the upload's audit row) and apps/api/src/api/audit-coverage.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt4055r4_1796423214 mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts -t 'audit row' (1 pass) and bun test src/api/audit-coverage.test.ts (7 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 130fa1f29's route: the audit test 0 pass, 1 fail (the 429 wrote no row, refusals carried no code), and audit-coverage 6 pass, 1 fail: browserExtensions.ts:POST:/ audits only through a helper the scanner cannot see (CI run 47435162838)."
     }
   ],
   "eval": [
