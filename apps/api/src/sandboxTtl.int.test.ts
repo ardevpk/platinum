@@ -220,6 +220,38 @@ dbTest('an extension racing the sweep\'s delete: either the delete wins and the 
   }
 });
 
+// The ordering the race test above rarely reaches: the extension's UPDATE holds
+// the row (uncommitted) while the sweep's delete runs, then commits. The delete
+// must wait for it and see the new expires_at. Read without the row lock, the
+// delete would admit on the old committed value and tombstone after the commit.
+dbTest('a delete that meets an uncommitted extension waits for it and deletes nothing', async () => {
+  const { id } = await (await create({ ttl_seconds: 60 })).json() as any;
+  await pg`UPDATE sandboxes SET state = 'running', expires_at = now() - interval '1 second' WHERE id = ${id}`;
+  const [{ exact }] = await pg`SELECT expires_at::text AS exact FROM sandboxes WHERE id = ${id}` as any;
+  const auth = { orgId: org, apiKeyId: null, role: 'org', orgRole: 'owner', scopes: ['*'] } as any;
+  const reserved = await pg.reserve();
+  let del: Promise<{ status: number; body: any }> | undefined;
+  try {
+    await reserved`BEGIN`;
+    await reserved`UPDATE sandboxes SET expires_at = now() + interval '1 hour' WHERE id = ${id}`;
+    del = realDeleter(auth, id, exact);
+    // Long enough for the delete to reach the row and block on it.
+    await Bun.sleep(750);
+    await reserved`COMMIT`;
+  } catch (e) {
+    await reserved`ROLLBACK`.catch(() => {});
+    throw e;
+  } finally {
+    reserved.release();
+  }
+  const res = await del!;
+  expect(res.status, JSON.stringify(res.body)).toBe(409);
+  expect(res.body?.code).toBe('sandbox_expiry_changed');
+  const [row] = await pg`SELECT deleted_at, expires_at > now() AS live FROM sandboxes WHERE id = ${id}`;
+  expect(row!.deleted_at).toBeNull();
+  expect(row!.live).toBe(true);
+});
+
 dbTest('PATCH ttl_seconds on a deleted sandbox is a 404 and writes nothing', async () => {
   const { id } = await (await create({ ttl_seconds: 600 })).json() as any;
   const [before] = await pg`SELECT expires_at FROM sandboxes WHERE id=${id}`;
