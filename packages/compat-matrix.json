@@ -134,6 +134,106 @@
           "reason": "no volume API is served at this time, so neither volume management nor attaching a volume at create is available"
         }
       ]
+    },
+    "browserbase": {
+      "configuration": {
+        "pathBase": "/compat/browserbase",
+        "sdkBaseURL": "https://<api>/compat/browserbase",
+        "authHeader": "X-BB-API-Key",
+        "flag": "flags.compat_browserbase_enabled",
+        "sdkVersionTested": "@browserbasehq/sdk 2.30.0"
+      },
+      "supported": [
+        "sessions.create",
+        "sessions.retrieve",
+        "sessions.list",
+        "sessions.update.REQUEST_RELEASE",
+        "sessions.debug",
+        "contexts.create",
+        "contexts.retrieve",
+        "contexts.update",
+        "contexts.delete"
+      ],
+      "partial": [
+        {
+          "operation": "sessions.create",
+          "reason": "fields Platinum cannot serve answer 400 unsupported_parameter by name (see docs/sdk/browserbase-steel.md); keepAlive false still survives a disconnect: a session ends at REQUEST_RELEASE or its timeout (default 300 s, rounded up to minutes)"
+        },
+        {
+          "operation": "sessions.create.context.persist",
+          "reason": "saved at every stop where the native API serves persist (#3994); otherwise saved at REQUEST_RELEASE, which needs keepAlive: true (a 400 says so)"
+        },
+        {
+          "operation": "sessions.list",
+          "reason": "ended sessions are not listed (status COMPLETED/TIMED_OUT answers 400); q takes only user_metadata['a']['b']:'value'; newest 1000"
+        },
+        {
+          "operation": "sessions.debug",
+          "reason": "every page's URLs are the one live link (its page has a tab strip); pages is empty when the tabs cannot be read in 5 s"
+        },
+        {
+          "operation": "contexts.create",
+          "reason": "publicKey and uploadUrl are empty: user-data-dir uploads are not served (Browserbase's own uploadUrl is a sentinel)"
+        }
+      ],
+      "unsupported": [
+        {
+          "operation": "sessions.setLabels",
+          "reason": "session labels are not served; userMetadata is"
+        },
+        {
+          "operation": "sessions.logs / recording / replays / downloads / uploads",
+          "reason": "not routed: 501"
+        },
+        {
+          "operation": "extensions / certificates / projects / functions / agents / search / fetchAPI / secrets / labels / webhooks / navigationPolicies",
+          "reason": "not routed: 501"
+        }
+      ]
+    },
+    "steel": {
+      "configuration": {
+        "pathBase": "/compat/steel",
+        "sdkBaseURL": "https://<api>/compat/steel",
+        "authHeader": "steel-api-key",
+        "flag": "flags.compat_steel_enabled",
+        "sdkVersionTested": "steel-sdk 0.24.0"
+      },
+      "supported": [
+        "sessions.create",
+        "sessions.retrieve",
+        "sessions.list",
+        "sessions.release",
+        "sessions.releaseAll"
+      ],
+      "partial": [
+        {
+          "operation": "sessions.create",
+          "reason": "fields Platinum cannot serve answer 400 unsupported_parameter by name (see docs/sdk/browserbase-steel.md); headless when headless is omitted (Steel defaults to headful); default timeout 300000 ms, rounded up to minutes"
+        },
+        {
+          "operation": "sessions.create.persistProfile",
+          "reason": "saved at every stop where the native API serves persist (#3994); otherwise saved at release"
+        },
+        {
+          "operation": "sessions.list",
+          "reason": "released sessions are not listed (status=released answers 400); rows carry no URLs; releaseReason/signal/createdAfter/createdBefore filters answer 400"
+        },
+        {
+          "operation": "sessions.releaseAll",
+          "reason": "releases only sessions made through the Steel layer"
+        }
+      ],
+      "unsupported": [
+        {
+          "operation": "sessions.context / liveDetails / events / hls / logs / agentTraces / commands / computer / cost / metadata / captchas / files / credentials",
+          "reason": "not routed: 501"
+        },
+        {
+          "operation": "profiles / credentials / extensions / files / scrape / screenshot / pdf / vaults / projects / apiKeys",
+          "reason": "not routed: 501"
+        }
+      ]
     }
   }
 }

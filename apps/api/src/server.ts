@@ -96,6 +96,7 @@ import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
 import { daytonaConfig } from './compat/daytona/config';
+import { compatBrowserPrefixes, mountBrowserCompat } from './compat/browsers/mount';
 import { authenticateCompat } from './compat/core/auth';
 import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
@@ -2330,6 +2331,12 @@ app.use('/toolbox/*', compatTombstoneGate('daytona'));
 app.route('/sandbox', daytonaCompatRoute);
 app.route('/toolbox', daytonaToolboxRoute);
 
+// Cloud-browser SDK compatibility (compat/browsers): the Browserbase and Steel APIs at
+// /compat/<vendor>/v1/*, each behind flags.compat_<vendor>_enabled. Every vendor call becomes
+// /v1/browsers requests sent through this app in-process (internalRequest.ts), so the /v1
+// middleware (scopes, suspension, soft-delete, spend gates, regions, audit) applies unchanged.
+mountBrowserCompat(app, (req) => app.fetch(req));
+
 // Identity probe — UI uses this to know what the current token is allowed
 // to do (admin vs org), pick which buttons to render, etc.
 app.get('/v1/me', (c) => {
@@ -3338,6 +3345,9 @@ const hiddenApiPrefixes = (): string[] => [
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
+  // Cloud-browser vendor surfaces (compat/browsers): each vendor's own API reference describes
+  // them, so they are never in Platinum's spec or SDKs.
+  ...compatBrowserPrefixes(),
 ];
 app.get('/openapi.json', async (c) => {
   if (bootOpenApiJSON !== null) {
