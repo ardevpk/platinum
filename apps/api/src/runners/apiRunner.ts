@@ -26,8 +26,8 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
-import { orgMaxRunners, orgVolumesEnabled, runnersOn, volumesAvailable, VOLUMES_UNAVAILABLE_MESSAGE } from '../config';
-import { apiRunnerAdmission, apiRunnerPool } from './apiRunners';
+import { apiRunnerCaps, orgMaxRunners, orgVolumesEnabled, runnersOn, volumesAvailable, VOLUMES_UNAVAILABLE_MESSAGE } from '../config';
+import { apiRunnerAdmission, apiRunnerPool, liveApiRunners } from './apiRunners';
 import { readTextCapped } from '../jsonBodyCap';
 import { scopedSandboxIds } from '../sandboxScope';
 import { servedHere } from '../crossRegionProxy';
@@ -242,13 +242,37 @@ function dropReservedMeta(json: Record<string, unknown>): boolean {
 
 const reseed = (c: any, json: unknown) => { (c.req as any).bodyCache = { text: Promise.resolve(JSON.stringify(json)) }; };
 
-/** Delete a sandbox this wrapper cannot vouch for (its lifetime could not be stamped). Best effort. */
-async function failClosed(auth: AuthCtx, id: string): Promise<void> {
+/**
+ * The caps planRunner checked, asked again once the new VM's row exists. The
+ * admission count is read, not reserved, so creates racing for the last slot
+ * all pass it; counted again here, with every committed create in, a VM that
+ * finds its org over a cap is deleted and its create refused. Every racer that
+ * keeps its VM saw the org within its caps after its own row committed, so the
+ * last of them saw every survivor: the caps hold. (Racers may all refuse each
+ * other; a retry then gets in.)
+ */
+export async function overCapAfterCreate(auth: AuthCtx): Promise<Refusal | null> {
+  const max = orgMaxRunners(auth.orgId, ORG_MAX_RUNNERS);
+  const live = await liveRunners(auth.orgId);
+  if (live > max) {
+    return refuse(429, 'runner_limit', `this organization has ${live - 1} live runner VMs, its limit is ${max}: finish or delete one first`, { limit: max, live: live - 1 });
+  }
+  if (auth.role === 'admin') return null;
+  const cap = apiRunnerCaps(auth.orgId).maxConcurrent;
+  const api = await liveApiRunners(auth.orgId);
+  if (api > cap) {
+    return refuse(429, 'runner_limit_reached', `this organization has ${api - 1} live runners, its limit is ${cap}; finish or delete one, or ask support to raise it`, { cap });
+  }
+  return null;
+}
+
+/** Delete a sandbox this wrapper cannot vouch for (its lifetime could not be stamped, or it put its org over a runner cap). Best effort. */
+async function failClosed(auth: AuthCtx, id: string, why = 'its lifetime failed to stamp'): Promise<void> {
   try {
     const { internalRequest } = await import('../compat/core/dispatch');
     await internalRequest(auth, 'DELETE', `/${id}`);
   } catch (e: any) {
-    console.error(`[ttl] ${id}: could not delete after its lifetime failed to stamp: ${e?.message ?? e}`);
+    console.error(`[runners] ${id}: could not delete after ${why}: ${e?.message ?? e}`);
   }
 }
 
@@ -334,6 +358,15 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
     // A sandbox that asked for a lifetime never outlives it: one whose stamp did not land is removed.
     await failClosed(auth, id);
     return c.json({ error: 'the sandbox was created but its lifetime could not be recorded, so it was deleted; retry', code: 'ttl_unavailable', sandbox_id: id }, 503);
+  }
+  if (plan && !out.replayed) {
+    let over: Refusal | null = null;
+    try { over = await overCapAfterCreate(auth); }
+    catch (e: any) { console.warn(`[runners] ${id}: the cap recheck failed, the create stands: ${e?.message ?? e}`); }
+    if (over) {
+      await failClosed(auth, id, 'it put its org over a runner cap');
+      return c.json({ ...over.body, sandbox_id: id }, over.status as any);
+    }
   }
   const exp = expiresAtJson(expiresAt);
   const augmented = {

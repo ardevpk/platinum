@@ -185,6 +185,26 @@ dbTest('the live-runner cap counts API runners and refuses past it', async () =>
   await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
 });
 
+dbTest('creates racing for the last runner slots never leave the org over its cap', async () => {
+  await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...prev, [org]: { ...prev[org], apiRunnerMax: 2 } }, 'apiRunner.int.test');
+  await loadConfig();
+  try {
+    const rs = await Promise.all(Array.from({ length: 6 }, () => call('POST', '', { runner: { size: '2vcpu' } })));
+    const codes = await Promise.all(rs.map(async (r) => (r.status < 300 ? r.status : `${r.status} ${(await r.json() as any).code}`)));
+    for (const c of codes) expect([201, '429 runner_limit_reached']).toContain(c);
+    const live = (await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id=${org} AND deleted_at IS NULL
+                            AND state NOT IN ('deleted', 'failed-start', 'deleting') AND metadata->>'runner'='api'`)[0]!.n;
+    expect(live).toBeLessThanOrEqual(2);
+    expect(codes.filter((c) => c === 201).length).toBe(live);
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, prev, 'apiRunner.int.test');
+    await loadConfig();
+    await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  }
+});
+
 dbTest('finish: refuses a non-runner and a bad body; deletes the VM; keeps caches only on a clean success', async () => {
   const plain = await (await call('POST', '', { template: userTpl, cpu: 1, ram_mb: 512, disk_gb: 2 })).json() as any;
   expect((await call('POST', `/${plain.id}/runner/finish`, { success: true })).status).toBe(409);
