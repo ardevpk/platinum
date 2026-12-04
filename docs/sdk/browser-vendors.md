@@ -151,10 +151,11 @@ Connect with the `cdp_url` a create or `GET /v1/sessions/{id}` returns. The SDK'
 
 ## Know how a session ends
 
-A session ends when you end it through the SDK (`deleteByID`, `stop`, `deleteSession`) or when its time limit passes. Its browser is then deleted.
+A session ends when you end it through the SDK (`deleteByID`, `stop`, `deleteSession`), when it has been idle for its inactivity timeout, or when its time limit passes. Its browser is then deleted, and billing for it stops: a running session bills as a running browser until it ends, and an ended one bills nothing, neither compute nor storage.
 
-- Kernel `timeout_seconds` and Anchor `session.timeout.idle_timeout` are inactivity timeouts. On Platinum an idle browser pauses instead of ending: its memory, disk and cookies are kept, and a client connecting with a CDP URL wakes it. The timeout rounds up to whole minutes.
-- Kernel sessions have no time limit, as in Kernel. Delete them when done.
+- Kernel `timeout_seconds` (default 60 seconds) and Anchor `session.timeout.idle_timeout` (default 5 minutes, `-1` for none) end the session once no client has sent anything for that long, as in Kernel and Anchor. The timeout rounds up to whole minutes, and the session ends within a minute after it. A profile the session saves into is saved first. Activity is what the native idle timer counts: new connections, HTTP requests, and every message a client sends over CDP.
+- If that end is delayed (the control plane cannot run it), the browser pauses 5 minutes later instead of running on, and is ended as soon as the end runs again. A paused browser's profile cannot be read, so a profile Platinum saves at release is not saved then; where the deployment saves profiles at every stop, the pause saved it.
+- Kernel sessions have no time limit besides their inactivity timeout, as in Kernel.
 - Browser Use `timeout` (default 60 minutes), Hyperbrowser `timeoutMinutes` (default 30 minutes: Platinum has no team setting) and Anchor `session.timeout.max_duration` (default 20 minutes, `-1` for none) become the browser's `max_duration_minutes`, with `on_expire: "delete"`.
 - Closing the CDP connection does not end a session, unlike Hyperbrowser's default.
 - An ended session still reads by id, but list calls show only sessions that have not ended.
@@ -181,7 +182,7 @@ Where the deployment saves a profile at every stop, the profile is saved when th
 | `POST /browsers/{id}/live_view` (`scope`, `ttl_seconds`) | A live link: `read` is view-only, `control` takes input. At most 24 hours |
 | `POST /browsers/{id}/profiles` (`id` or `name`) | `POST /v1/browsers/{id}/save-profile` |
 | `POST`, `GET`, `DELETE /profiles`, `GET /profiles` (`name`, `query`) | Browser profiles |
-| `timeout_seconds` | `idle_timeout_minutes`, rounded up: the browser pauses |
+| `timeout_seconds` | Ends the session after that long idle, rounded up to minutes (profile saved first) |
 | `headless: false` | A headful browser. Omitted or `true`: headless |
 | `name`, `tags` | The browser's name (unique among active ones) and metadata |
 | `region` | `us-east`, `us-west` → `us-east`; `eu-west` → `eu-west` |
@@ -239,7 +240,7 @@ Where the deployment saves a profile at every stop, the profile is saved when th
 | `DELETE /v1/sessions/all` | Ends every session made through Anchor, each one a write against your rate limit. Other browsers are left alone |
 | `GET /v1/sessions/{id}/pages` | The open tabs; each `frontend_url` is the live link |
 | `POST /v1/profiles`, `GET`, `DELETE /v1/profiles/{name}`, `GET /v1/profiles` | Browser profiles, by name |
-| `session.timeout.max_duration`, `idle_timeout` | `max_duration_minutes`; `idle_timeout_minutes` (a pause) |
+| `session.timeout.max_duration`, `idle_timeout` | `max_duration_minutes`; the session ends after `idle_timeout` idle minutes (profile saved first) |
 | `session.proxy` (`anchor_proxy` with `country_code`, or `custom`) | The managed proxy in that country, or a custom proxy |
 | `session.tags`, `session.initial_url` | Kept on the browser; opened in the first page, best effort |
 | `session.live_view.read_only` | `live_view_url` is view-only |

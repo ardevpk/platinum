@@ -44,6 +44,9 @@ export const BOOK = {
   tags: 'pt.compat.tags',
   /** The live link lifetime the vendor asked for at create, in seconds (Hyperbrowser). */
   liveTtl: 'pt.compat.live_ttl',
+  /** Minutes without client activity after which the session ENDS (released, then deleted) rather
+   *  than pauses: Kernel timeout_seconds, Anchor idle_timeout (compat/browsers/idleEnd.ts). */
+  idleEnd: 'pt.compat.idle_end_minutes',
 } as const;
 
 /**
@@ -64,6 +67,10 @@ export const PROFILE_BOOK = {
 } as const;
 
 export const book = (b: Pick<NativeBrowser, 'metadata'>, key: string): string | undefined => b.metadata?.[key];
+
+/** How much later than a vendor's idle end (BOOK.idleEnd) the native idle pause comes: a backstop
+ *  for when the compat idle sweep (idleEnd.ts) cannot run. */
+export const IDLE_BACKSTOP_MIN = 5;
 
 /** The caller's metadata: every key but this layer's own. */
 export function callerMetadata(meta: Record<string, string> | null | undefined): Record<string, string> {

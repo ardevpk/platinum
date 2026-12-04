@@ -16,7 +16,7 @@ import { Hyperbrowser, HyperbrowserError } from '@hyperbrowser/sdk';
 import { createAnchorbrowserClient, Profiles as AnchorProfiles, Sessions as AnchorSessions, BadRequestError as AnchorBadRequest } from 'anchorbrowser';
 import { FakeBackend } from './fakeBackend.fixture';
 import { startContractEnv, type ContractEnv } from './contractEnv.fixture';
-import { BOOK } from './core/mapping';
+import { BOOK, IDLE_BACKSTOP_MIN } from './core/mapping';
 import type { VendorDeps } from './core/vendorApp';
 import { kernelRoutes } from './kernel/router';
 import { browserUseRoutes } from './browseruse/router';
@@ -71,8 +71,9 @@ describe('Kernel SDK (@onkernel/sdk 0.159.0)', () => {
     expect(b.headless).toBe(true);
     expect(b.timeout_seconds).toBe(300);
     expect(b.tags).toEqual({ team: 'growth' });
-    // Kernel's inactivity timeout is the native idle timeout (a pause), in whole minutes.
-    expect(fake.creates.at(-1)).toMatchObject({ idle_timeout_minutes: 5, metadata: { team: 'growth', [BOOK.vendor]: 'kernel' } });
+    // Kernel's inactivity timeout ENDS the session (the compat idle sweep, in whole minutes); the
+    // native idle pause comes later, only as a backstop.
+    expect(fake.creates.at(-1)).toMatchObject({ idle_timeout_minutes: 5 + IDLE_BACKSTOP_MIN, metadata: { team: 'growth', [BOOK.vendor]: 'kernel', [BOOK.idleEnd]: '5' } });
     expect(fake.creates.at(-1)!.max_duration_minutes).toBeUndefined();
 
     if (chrome()) expect((await env.browse(b.cdp_ws_url, '/kernel')).title).toBe('compat /kernel');
@@ -383,7 +384,7 @@ describe('Anchor SDK (anchorbrowser 1.0.0)', () => {
     expect(s.cdp_url).toBe(fake.opts.cdp ?? 'ws://127.0.0.1:9/devtools/browser/fake');
     expect(s.live_view_url).toContain('mode=control');
     expect(fake.creates.at(-1)).toMatchObject({
-      max_duration_minutes: 30, on_expire: 'delete', idle_timeout_minutes: 10, proxy: { type: 'managed', country: 'DE' },
+      max_duration_minutes: 30, on_expire: 'delete', idle_timeout_minutes: 10 + IDLE_BACKSTOP_MIN, proxy: { type: 'managed', country: 'DE' },
       viewport: { width: 1280, height: 720 },
     });
     // Anchor records unless told not to: asked where it is served; this deployment does not serve it.

@@ -8,7 +8,7 @@
 
 import { BrowserCompatError, badRequest, unsupported } from '../core/errors';
 import {
-  BOOK, book, boolField, callerMetadata, intField, httpUrlField, managedProxy, nonEmpty, objectField, offOnly,
+  BOOK, IDLE_BACKSTOP_MIN, book, boolField, callerMetadata, intField, httpUrlField, managedProxy, nonEmpty, objectField, offOnly,
   onlyKnown, regionFromNative, regionToNative, stringField, stringMap, viewportField, viewportOf, withBook,
 } from '../core/mapping';
 import type { FieldNames } from '../core/session';
@@ -119,9 +119,11 @@ export function createBody(input: Record<string, unknown>): KernelCreate {
 
   const t = intField(input.timeout_seconds, 'timeout_seconds', TIMEOUT_MIN_S, TIMEOUT_MAX_S);
   const timeoutS = t ?? DEFAULT_TIMEOUT_S;
-  // Kernel ends a browser after timeout_seconds with no connection; a Platinum browser pauses
-  // then (memory, disk and cookies kept), and a client connecting wakes it.
-  const body: NativeCreate = { idle_timeout_minutes: Math.ceil(timeoutS / 60) };
+  // Kernel ends a browser after timeout_seconds with no connection: so does the compat idle sweep
+  // (idleEnd.ts), in whole minutes. The native idle pause comes IDLE_BACKSTOP_MIN later, only if
+  // the sweep could not run.
+  const idleMin = Math.ceil(timeoutS / 60);
+  const body: NativeCreate = { idle_timeout_minutes: idleMin + IDLE_BACKSTOP_MIN };
 
   const name = stringField(input.name, 'name');
   if (name !== undefined) {
@@ -171,6 +173,7 @@ export function createBody(input: Record<string, unknown>): KernelCreate {
   body.metadata = withBook(stringMap(input.tags, 'tags'), {
     [BOOK.vendor]: VENDOR,
     [BOOK.timeout]: String(timeoutS),
+    [BOOK.idleEnd]: String(idleMin),
     [BOOK.profile]: body.profile_id,
     [BOOK.stealth]: stealth ? 'true' : undefined,
     [BOOK.viewport]: viewport ? `${viewport.width}x${viewport.height}` : undefined,

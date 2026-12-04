@@ -35,7 +35,7 @@ async function endSession(backend: BrowserBackend, id: string): Promise<void> {
   const b = await backend.get(id);
   const failed: string[] = [];
   if (b.status === 'running') {
-    const { rows } = await walkProfiles(backend, { metadata: { [PROFILE_BOOK.saveFrom]: id }, want: SAVE_FROM_MAX, scanMax: SAVE_FROM_MAX });
+    const { rows } = await walkProfiles(backend, { metadata: { [PROFILE_BOOK.saveFrom]: id }, want: 2 * SAVE_FROM_MAX, scanMax: 2 * SAVE_FROM_MAX });
     for (const p of rows) {
       try { await backend.saveProfile(id, p.id); }
       catch (e) { if (!(e instanceof BrowserCompatError)) throw e; failed.push(`${p.name}: ${e.message}`); }
@@ -250,6 +250,13 @@ export function anchorRoutes(deps: VendorDeps): VendorApp {
     if (sid) {
       const b = await backend.get(sid);
       if (b.status !== 'running') throw new BrowserCompatError(409, `the session is ${statusOf(b)}; a profile is made from a running session`, { code: 'browser_not_running' });
+      // The session's end saves into each profile made from it, at most SAVE_FROM_MAX: one more
+      // would be made and never saved there, so it is refused here instead.
+      const from = await walkProfiles(backend, { metadata: { [PROFILE_BOOK.saveFrom]: sid }, keep: (p) => p.name !== name, want: SAVE_FROM_MAX, scanMax: SAVE_FROM_MAX + 1 });
+      if (from.rows.length >= SAVE_FROM_MAX) {
+        throw new BrowserCompatError(400, `at most ${SAVE_FROM_MAX} profiles are made from one session on Platinum; this session already has ${SAVE_FROM_MAX}`,
+          { code: 'bad_request', param: 'session_id' });
+      }
     }
     const metadata: Record<string, string> = {};
     if (description) metadata[PROFILE_BOOK.description] = description;

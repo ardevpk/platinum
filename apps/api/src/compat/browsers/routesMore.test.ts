@@ -16,7 +16,7 @@ import type { VendorDeps } from './core/vendorApp';
 import { kernelRoutes } from './kernel/router';
 import { browserUseRoutes } from './browseruse/router';
 import { hyperbrowserRoutes } from './hyperbrowser/router';
-import { anchorRoutes } from './anchor/router';
+import { SAVE_FROM_MAX, anchorRoutes } from './anchor/router';
 import { idFrom } from './browseruse/map';
 
 const HEADERS = {
@@ -170,6 +170,25 @@ describe('a release whose profile save failed is final', () => {
     const r = await call('DELETE', `/compat/anchor/v1/sessions/${s}`);
     expect([r.status, r.headers.get('x-should-retry'), r.body.error.message, fake.browsers.get(s)!.status])
       .toEqual([502, 'false', 'the session ended, but 1 profile(s) made from it were not saved: snap: guest timeout', 'deleted']);
+  });
+});
+
+describe('Anchor profiles made from one session are capped where its end saves them', () => {
+  test(`one past ${SAVE_FROM_MAX} from one session is refused; each of the ${SAVE_FROM_MAX} is saved when the session ends`, async () => {
+    const { fake, call } = setup();
+    const s = (await call('POST', '/compat/anchor/v1/sessions', {})).body.data.id;
+    for (let i = 0; i < SAVE_FROM_MAX; i++) {
+      expect((await call('POST', '/compat/anchor/v1/profiles', { name: `snap-${i}`, source: 'session', session_id: s })).status).toBe(200);
+    }
+    const over = await call('POST', '/compat/anchor/v1/profiles', { name: 'snap-over', source: 'session', session_id: s });
+    expect([over.status, over.body.error.param, over.body.error.message]).toEqual([400, 'session_id',
+      `at most ${SAVE_FROM_MAX} profiles are made from one session on Platinum; this session already has ${SAVE_FROM_MAX}`]);
+    // Another session has its own allowance.
+    const t = (await call('POST', '/compat/anchor/v1/sessions', {})).body.data.id;
+    expect((await call('POST', '/compat/anchor/v1/profiles', { name: 'snap-t', source: 'session', session_id: t })).status).toBe(200);
+    const saves = fake.ops().filter((o) => o === 'saveProfile').length;
+    expect((await call('DELETE', `/compat/anchor/v1/sessions/${s}`)).status).toBe(200);
+    expect(fake.ops().filter((o) => o === 'saveProfile').length - saves).toBe(SAVE_FROM_MAX);
   });
 });
 

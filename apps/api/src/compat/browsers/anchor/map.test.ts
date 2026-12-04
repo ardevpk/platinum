@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import { BrowserCompatError } from '../core/errors';
-import { BOOK, PROFILE_BOOK } from '../core/mapping';
+import { BOOK, IDLE_BACKSTOP_MIN, PROFILE_BOOK } from '../core/mapping';
 import type { NativeBrowser } from '../core/types';
 import { createBody, envelope, listRowOf, profileOf, sessionOf, statusOf, tagsOfBrowser } from './map';
 
@@ -14,14 +14,17 @@ const refusal = (input: Record<string, unknown>) => {
 const browser = (over: Partial<NativeBrowser> = {}): NativeBrowser => ({
   id: 'brw_1', name: null, status: 'running', sandbox_id: 'sbx_1', headful: false, region: 'eu-west', idle_timeout_minutes: 5,
   max_duration_minutes: 20, on_expire: 'delete', expires_at: null, proxy: null,
-  metadata: { [BOOK.vendor]: 'anchor', [BOOK.timeout]: '20', [BOOK.tags]: '["a","b"]' }, last_error: null,
+  metadata: { [BOOK.vendor]: 'anchor', [BOOK.timeout]: '20', [BOOK.idleEnd]: '5', [BOOK.tags]: '["a","b"]' }, last_error: null,
   created_at: '2026-12-04T10:00:00.000Z', updated_at: '2026-12-04T10:30:00.000Z', started_in_ms: 1000, ...over,
 });
 
 describe('createBody', () => {
-  test('an empty create: Anchor\'s 20-minute limit and 5-minute idle (a pause), recording where served', () => {
+  test('an empty create: Anchor\'s 20-minute limit and 5 idle minutes that end it (the native pause a backstop), recording where served', () => {
     expect(createBody({})).toEqual({
-      body: { idle_timeout_minutes: 5, max_duration_minutes: 20, on_expire: 'delete', record: true, metadata: { [BOOK.vendor]: 'anchor', [BOOK.timeout]: '20' } },
+      body: {
+        idle_timeout_minutes: 5 + IDLE_BACKSTOP_MIN, max_duration_minutes: 20, on_expire: 'delete', record: true,
+        metadata: { [BOOK.vendor]: 'anchor', [BOOK.timeout]: '20', [BOOK.idleEnd]: '5' },
+      },
       maxDurationS: 1200, soft: ['record'], profile: undefined, initialUrl: undefined,
     });
   });

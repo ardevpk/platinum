@@ -7,7 +7,7 @@
 
 import { BrowserCompatError, badRequest } from '../core/errors';
 import {
-  BOOK, PROFILE_BOOK, book, boolField, customProxy, durationMinutes, httpUrlField, managedProxy, nonEmpty, objectField, offOnly,
+  BOOK, IDLE_BACKSTOP_MIN, PROFILE_BOOK, book, boolField, customProxy, durationMinutes, httpUrlField, managedProxy, nonEmpty, objectField, offOnly,
   onlyKnown, stringField, viewportField, viewportOf, withBook,
 } from '../core/mapping';
 import type { FieldNames } from '../core/session';
@@ -138,9 +138,10 @@ export function createBody(input: Record<string, unknown>): AnchorCreate {
   onlyKnown(t, ['max_duration', 'idle_timeout'], 'session.timeout.', LABEL);
   const maxMin = minutes(t.max_duration, 'session.timeout.max_duration', DEFAULT_MAX_DURATION_MIN);
   const idleMin = minutes(t.idle_timeout, 'session.timeout.idle_timeout', DEFAULT_IDLE_MIN);
-  // Anchor stops a session left idle; a Platinum browser pauses then (state kept), and a client
-  // connecting wakes it.
-  const body: NativeCreate = { idle_timeout_minutes: idleMin ?? 0 };
+  // Anchor stops a session left idle: so does the compat idle sweep (idleEnd.ts). The native idle
+  // pause comes IDLE_BACKSTOP_MIN later, only if the sweep could not run; with idle_timeout -1,
+  // none (max_duration alone governs).
+  const body: NativeCreate = { idle_timeout_minutes: idleMin === null ? 0 : idleMin + IDLE_BACKSTOP_MIN };
   if (maxMin !== null) {
     body.max_duration_minutes = durationMinutes(maxMin * 60, 's', 'session.timeout.max_duration');
     body.on_expire = 'delete';
@@ -182,6 +183,7 @@ export function createBody(input: Record<string, unknown>): AnchorCreate {
   body.metadata = withBook({}, {
     [BOOK.vendor]: VENDOR,
     [BOOK.timeout]: maxMin === null ? '-1' : String(maxMin),
+    [BOOK.idleEnd]: idleMin === null ? undefined : String(idleMin),
     [BOOK.tags]: tags.length ? JSON.stringify(tags) : undefined,
     [BOOK.interactive]: readOnly ? 'false' : undefined,
     [BOOK.viewport]: viewport ? `${viewport.width}x${viewport.height}` : undefined,
@@ -216,7 +218,7 @@ function configurationOf(b: NativeBrowser): Record<string, unknown> {
     session: {
       recording: { active: b.record ?? false },
       proxy: b.proxy ? { active: true, type: b.proxy.type === 'managed' ? 'anchor_proxy' : 'custom', ...(b.proxy.country ? { country_code: b.proxy.country.toLowerCase() } : {}) } : { active: false },
-      timeout: { max_duration: Number(book(b, BOOK.timeout) ?? b.max_duration_minutes ?? -1), idle_timeout: b.idle_timeout_minutes || -1 },
+      timeout: { max_duration: Number(book(b, BOOK.timeout) ?? b.max_duration_minutes ?? -1), idle_timeout: Number(book(b, BOOK.idleEnd) ?? -1) },
       live_view: { read_only: book(b, BOOK.interactive) === 'false' },
     },
     browser: {

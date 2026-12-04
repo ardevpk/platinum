@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import { BrowserCompatError } from '../core/errors';
-import { BOOK } from '../core/mapping';
+import { BOOK, IDLE_BACKSTOP_MIN } from '../core/mapping';
 import type { NativeBrowser } from '../core/types';
 import { browserOf, createBody, envelope, listedStatuses, profileName } from './map';
 
@@ -18,9 +18,9 @@ const browser = (over: Partial<NativeBrowser> = {}): NativeBrowser => ({
 });
 
 describe('createBody', () => {
-  test('an empty create: Kernel\'s 60 s inactivity timeout as a one-minute idle pause, nothing else', () => {
+  test('an empty create: Kernel\'s 60 s inactivity timeout ends it after a minute idle; the native pause is only a backstop', () => {
     expect(createBody({})).toEqual({
-      body: { idle_timeout_minutes: 1, metadata: { [BOOK.vendor]: 'kernel', [BOOK.timeout]: '60' } },
+      body: { idle_timeout_minutes: 1 + IDLE_BACKSTOP_MIN, metadata: { [BOOK.vendor]: 'kernel', [BOOK.timeout]: '60', [BOOK.idleEnd]: '1' } },
       soft: [], profileName: undefined, startUrl: undefined,
       fieldNames: { viewport: 'viewport', record: 'start_replay', solve_captchas: 'stealth', persist: 'profile.save_changes' },
     });
@@ -34,10 +34,10 @@ describe('createBody', () => {
       memory: '2GiB', gpu: false, kiosk_mode: false, platform: { os: 'linux' }, telemetry: { enabled: false }, extensions: [], vaults: [],
     });
     expect(k.body).toEqual({
-      idle_timeout_minutes: 10, name: 'bot-1', region: 'us-east', headful: true, viewport: { width: 1280, height: 720 }, record: true,
+      idle_timeout_minutes: 10 + IDLE_BACKSTOP_MIN, name: 'bot-1', region: 'us-east', headful: true, viewport: { width: 1280, height: 720 }, record: true,
       fingerprint: { platform: 'mac', locale: 'fr-FR', timezone: 'Europe/Paris' }, solve_captchas: true, proxy: { type: 'managed' },
       profile_id: 'bpf_1', persist: true,
-      metadata: { team: 'a', [BOOK.vendor]: 'kernel', [BOOK.timeout]: '600', [BOOK.profile]: 'bpf_1', [BOOK.viewport]: '1280x720' },
+      metadata: { team: 'a', [BOOK.vendor]: 'kernel', [BOOK.timeout]: '600', [BOOK.idleEnd]: '10', [BOOK.profile]: 'bpf_1', [BOOK.viewport]: '1280x720' },
     });
     expect([k.startUrl, k.soft, k.fieldNames.solve_captchas]).toEqual(['https://example.com/', [], 'captcha_solver.enabled']);
   });
@@ -50,10 +50,11 @@ describe('createBody', () => {
     expect(refusal({ stealth: true, captcha_solver: { enabled: false } })!.param).toBe('stealth');
   });
 
-  test('timeouts: seconds up to whole idle minutes, within Kernel\'s range', () => {
-    expect(createBody({ timeout_seconds: 10 }).body.idle_timeout_minutes).toBe(1);
-    expect(createBody({ timeout_seconds: 61 }).body.idle_timeout_minutes).toBe(2);
-    expect(createBody({ timeout_seconds: 259_200 }).body.idle_timeout_minutes).toBe(4320);
+  test('timeouts: seconds up to whole minutes after which the session ends, within Kernel\'s range', () => {
+    const idle = (s: number) => { const b = createBody({ timeout_seconds: s }).body; return [b.metadata![BOOK.idleEnd], b.idle_timeout_minutes]; };
+    expect(idle(10)).toEqual(['1', 1 + IDLE_BACKSTOP_MIN]);
+    expect(idle(61)).toEqual(['2', 2 + IDLE_BACKSTOP_MIN]);
+    expect(idle(259_200)).toEqual(['4320', 4320 + IDLE_BACKSTOP_MIN]);
     expect(refusal({ timeout_seconds: 5 })!.param).toBe('timeout_seconds');
   });
 
