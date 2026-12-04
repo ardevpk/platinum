@@ -44,8 +44,8 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { mintExposedPortUrl } from '../api/sandboxes';
-import { forwardSandboxProxyMessage, touchActivity, type SandboxProxyWSData } from '../sandboxProxy';
-import { heldActivity, sandboxEndsOnIdle } from '../compat/browsers/heldActivity';
+import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
+import { heldActivity, sandboxEndsOnIdle, touchHeld } from '../compat/browsers/heldActivity';
 import { BROWSER_PORT } from './image';
 import { browsers } from './schema';
 import {
@@ -169,7 +169,7 @@ function pollOnce(): Promise<void> {
 
 /** A CDP or live-view socket held open keeps a browser that ends on idle (a compat Kernel or Anchor
  *  session) in use, as those vendors count an open connection (compat/browsers/heldActivity.ts). */
-export const idleEndHold = heldActivity({ endsOnIdle: sandboxEndsOnIdle, touch: touchActivity });
+export const idleEndHold = heldActivity({ endsOnIdle: sandboxEndsOnIdle, touch: touchHeld });
 
 function track(ws: Ws) {
   void idleEndHold.hold(ws).catch(() => {});

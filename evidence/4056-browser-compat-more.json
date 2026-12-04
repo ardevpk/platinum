@@ -29,7 +29,7 @@
     {
       "id": "apps/api/src/compat/browsers (contractMore.test.ts with the four real SDKs and Playwright, routesMore.test.ts, kernel/browseruse/hyperbrowser/anchor map.test.ts, and #4053's files)",
       "kind": "unit",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 237 pass, 0 fail across 16 files at 64c20fb34 (the 5 idleEnd.int tests skip there without a database; Playwright steps against Chromium 1255)",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 242 pass, 0 fail across 16 files (the 5 idleEnd.int tests skip there without a database; Playwright steps against Chromium 1255)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With createSession's soft-field fallback disabled (a vendor default the deployment does not serve is refused instead of dropped), contractMore.test.ts and routesMore.test.ts fail 13 of 35: every Browser Use create, every Anchor create, and the release and scope checks built on them."
@@ -37,10 +37,10 @@
     {
       "id": "apps/api/src/compat/browsers/idleEnd.test.ts, idleEnd.int.test.ts, heldActivity.test.ts (idle Kernel and Anchor sessions END; an open connection, a handoff, a claim re-check keep them)",
       "kind": "integration",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.test.ts src/compat/browsers/heldActivity.test.ts: 17 pass; DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.int.test.ts: 5 pass, 0 fail",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.test.ts src/compat/browsers/heldActivity.test.ts: 22 pass; DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.int.test.ts: 5 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Each mutation fails idleEnd.int.test.ts 1 of 5: no handoff skip (a held browser is selected), no keep-paused for a profile this layer saves (selected to delete unsaved), no delete mark in the claim (a second pass claims it too), no deleted_at guard on the record (an owner's delete is recorded as an idle end); no fresh-start grace selects a just-started browser."
+      "without_change": "Mutations each fail a test: no idle slack, handoff skip, keep-paused for a profile to save, delete mark in the claim, or deleted_at guard (idleEnd.int 1 of 5); no health gate (idleEnd.test 2 of 15); tried only for a child (1 of 15); held refresh debounced before its write, or a failed lookup cached as held (heldActivity.test 1 of 7)."
     },
     {
       "id": "apps/api/src/compat/browsers/routesMore.test.ts::Anchor profiles made from one session are capped where its end saves them",
@@ -79,7 +79,7 @@
       "kind": "ci",
       "commit": "64c20fb346ab",
       "result": "pass",
-      "detail": "Local at this commit: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 35 src/compat unit files ok one process per file under bun 1.4.2 (544 pass, 0 fail); idleEnd.int.test.ts 5 pass on its own migrated Postgres 18; src/*guard*.test.ts 103 pass; liveRelay, live and browser-lifetime tests 42 pass; apps/web unit 629 pass; giga discovery 1103 OK at daed4928181e.",
+      "detail": "Local: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 35 src/compat unit files ok one process per file under bun 1.4.2 (549 pass, 0 fail); idleEnd.int.test.ts 5 pass on its own migrated Postgres 18; src/*guard*.test.ts 103 pass; liveRelay, live and browser-lifetime tests 42 pass; apps/web unit 629 pass at 64c20fb34; giga discovery 1103 OK at daed4928181e.",
       "source": "bunx tsc --noEmit -p apps/api; scripts/test-files.sh over src/compat; DATABASE_URL=(own database) bun test idleEnd.int.test.ts; bun test src/*guard*.test.ts; bun test src/browsers/liveRelay.test.ts src/browsers/live.revoke.test.ts src/browsers/liveScope.test.ts src/api/sandboxes.browser-lifetime.test.ts; cd apps/web && bun test test"
     }
   ],

@@ -258,7 +258,7 @@
       "partial": [
         {
           "operation": "browsers.create",
-          "reason": "fields Platinum cannot serve answer 400 unsupported_parameter with unsupported_fields (see docs/sdk/browser-vendors.md); timeout_seconds ends the session after that long idle (profile saved first), rounded up to minutes and ended within a minute after; headless unless headless: false; stealth asks CAPTCHA solving only where served"
+          "reason": "fields Platinum cannot serve answer 400 unsupported_parameter with unsupported_fields (see docs/sdk/browser-vendors.md); timeout_seconds ends the session after that long idle (an open CDP or live-view connection counts as activity; profile saved first), rounded up to minutes and ended one to two minutes after; headless unless headless: false; stealth asks CAPTCHA solving only where served"
         },
         {
           "operation": "browsers.create.profile.save_changes",
@@ -403,7 +403,7 @@
       "partial": [
         {
           "operation": "sessions.createSession",
-          "reason": "fields Platinum cannot serve answer 400 with error.param (see docs/sdk/browser-vendors.md); idle_timeout ends the session after that long idle (profile saved first), within a minute after; recording is asked only where served; Anchor's adblock, popup blocker, tracing and 1440x900 defaults are not applied; headless unless headless.active is false"
+          "reason": "fields Platinum cannot serve answer 400 with error.param (see docs/sdk/browser-vendors.md); idle_timeout ends the session after that long idle (an open connection counts as activity; profile saved first), one to two minutes after; recording is asked only where served; Anchor's adblock, popup blocker, tracing and 1440x900 defaults are not applied; headless unless headless.active is false"
         },
         {
           "operation": "sessions.getSession",

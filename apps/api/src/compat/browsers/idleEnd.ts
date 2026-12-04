@@ -45,6 +45,19 @@ import type { NativeBrowser } from './core/types';
 
 export { IDLE_BACKSTOP_MIN };
 export const IDLE_END_SWEEP_MS = 60_000;
+/** Idle this much longer than asked before a session is ended: the activity clock is written at
+ *  most every 30 s (and a held socket's every 15 s), so a session just past its timeout by the
+ *  clock may have been in use a moment ago. */
+export const IDLE_SLACK_MIN = 1;
+/** After any sign the database lost writes (a failed or slow pass, a gap between passes), the sweep
+ *  ends a session only once it has run healthy for that session's idle window and this much more:
+ *  activity written while the database was down is lost, and the clock reads stale until clients
+ *  write again. */
+export const HEALTH_MARGIN_MS = 60_000;
+/** A pass whose candidate read took longer than this, or that comes this long after the last
+ *  healthy one, counts as unhealthy. */
+export const HEALTH_SLOW_MS = 5_000;
+export const HEALTH_GAP_MS = 150_000;
 /** Candidates read per pass; the next pass takes the rest. */
 export const IDLE_END_BATCH = 200;
 /** A browser whose delete was refused (a live child sandbox) is tried again after this long. */
@@ -58,8 +71,9 @@ export type Claim = { mark: number; state: string };
 export type IdleOutcome = {
   id: string; ended: boolean; saved: 'saved' | 'not_saved' | 'native' | 'none';
   why?: string;
-  /** Not ended: another pass or its owner had it, or a client came back. */
-  skipped?: 'not_claimed' | 'active_again' | 'has_children' | 'not_leader';
+  /** Not ended: another pass or its owner had it, a client came back, or the sweep has not yet
+   *  run healthy for the session's idle window since the database last failed. */
+  skipped?: 'not_claimed' | 'active_again' | 'has_children' | 'not_leader' | 'unhealthy';
 };
 
 /** The browser's own org acting on its own browser, as the expiry sweep acts (browsers/expiry.ts). */
@@ -77,8 +91,8 @@ export function idleSql(): SQL {
     AND (b.metadata ->> ${BOOK.vendor}) IN ('kernel', 'anchor')
     AND (b.metadata ->> ${BOOK.idleEnd}) ~ '^[1-9][0-9]{0,4}$'
     AND s.state IN ('running', 'stopped', 'archived')
-    AND GREATEST(s.last_activity_at, s.created_at) < NOW() - make_interval(mins => ${idleMinutes})
-    AND (s.state <> 'running' OR COALESCE(s.started_at, s.created_at) < NOW() - make_interval(mins => ${idleMinutes}))
+    AND GREATEST(s.last_activity_at, s.created_at) < NOW() - make_interval(mins => ${idleMinutes} + ${IDLE_SLACK_MIN})
+    AND (s.state <> 'running' OR COALESCE(s.started_at, s.created_at) < NOW() - make_interval(mins => ${idleMinutes} + ${IDLE_SLACK_MIN}))
     AND (s.state = 'running' OR (b.metadata ->> ${BOOK.persist}) IS DISTINCT FROM 'release')
     AND NOT ${handoffActive}
     AND (s.region IS NULL OR s.region = '' OR ${regionScope(sql`s.region`)})`;
@@ -230,22 +244,68 @@ export async function endIdle(row: IdleRow, deps: IdleDeps): Promise<IdleOutcome
   }
 }
 
+/** The sweep's view of the database: since when it has run healthy, and when it last did. A
+ *  process starts unhealthy (it cannot know what came before), as does a new leader. */
+export type IdleHealth = { healthySince: number; lastHealthy: number };
+export const sweepHealth: IdleHealth = { healthySince: Date.now(), lastHealthy: 0 };
+
+/** Whether the sweep has run healthy long enough to end a session with this idle window. */
+export const healthyFor = (h: IdleHealth, idleMinutes: number, now: number) =>
+  now - h.healthySince >= idleMinutes * 60_000 + IDLE_SLACK_MIN * 60_000 + HEALTH_MARGIN_MS;
+
+/** The database deps, each marking the sweep unhealthy when it throws (a save or a delete that
+ *  fails for its own reasons does not: that browser is retried later, the others go on). */
+const DB_DEPS = ['rows', 'claim', 'stillIdle', 'release', 'record', 'tried'] as const;
+function watched(deps: IdleDeps, sick: () => void): IdleDeps {
+  const out = { ...deps } as Record<string, unknown>;
+  for (const k of DB_DEPS) {
+    const f = deps[k] as (...a: unknown[]) => Promise<unknown>;
+    out[k] = async (...a: unknown[]) => { try { return await f(...a); } catch (e) { sick(); throw e; } };
+  }
+  return out as IdleDeps;
+}
+
 let inFlight = false;
 
 /** One pass; null when a pass is still running. Stops as soon as this process no longer leads. */
-export async function endIdleSessions(deps: IdleDeps = productionIdleDeps, isLeader: () => boolean = () => true): Promise<IdleOutcome[] | null> {
+export async function endIdleSessions(
+  deps: IdleDeps = productionIdleDeps, isLeader: () => boolean = () => true,
+  health: IdleHealth = sweepHealth, now: () => number = Date.now,
+): Promise<IdleOutcome[] | null> {
   if (inFlight) return null;
   inFlight = true;
+  let sick = false;
+  const d = watched(deps, () => { sick = true; });
   try {
+    const t0 = now();
+    // Passes that did not run (a stalled leader, a lease handed over) may have missed a failure.
+    if (health.lastHealthy && t0 - health.lastHealthy > HEALTH_GAP_MS) health.healthySince = t0;
+    const rows = await d.rows();
+    if (now() - t0 > HEALTH_SLOW_MS) sick = true;
+    if (sick) health.healthySince = now();
     const out: IdleOutcome[] = [];
-    for (const row of await deps.rows()) {
+    for (const row of rows) {
       if (!isLeader()) { out.push({ id: row.id, ended: false, saved: 'none', skipped: 'not_leader' }); break; }
-      try { out.push(await endIdle(row, deps)); }
-      catch (e: any) { console.warn(`[compat-browsers] idle end of ${row.id} failed (retried next pass): ${e?.message ?? e}`); }
+      if (sick || !healthyFor(health, Number(row.metadata?.[BOOK.idleEnd] ?? 0), now())) {
+        out.push({ id: row.id, ended: false, saved: 'none', skipped: 'unhealthy' });
+        continue;
+      }
+      try { out.push(await endIdle(row, d)); }
+      catch (e: any) {
+        // Any failed end waits IDLE_END_RETRY_MS: it neither holds the head of the batch nor
+        // reads the browser's profile again every minute.
+        await d.tried(row).catch(() => {});
+        console.warn(`[compat-browsers] idle end of ${row.id} failed (retried in ${IDLE_END_RETRY_MS / 60_000} min): ${e?.message ?? e}`);
+      }
     }
+    if (sick) health.healthySince = now();
+    else health.lastHealthy = now();
     const ended = out.filter((o) => o.ended).length;
     if (ended) console.log(`[compat-browsers] idle sessions ended: ${ended}`);
     return out;
+  } catch (e) {
+    health.healthySince = now();
+    throw e;
   } finally {
     inFlight = false;
   }

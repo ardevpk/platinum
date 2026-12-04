@@ -27,8 +27,8 @@ type Make = {
 async function browser(name: string, m: Make) {
   const s = await makeSandbox(pg, { orgId, templateId, hostId }, { state: m.state ?? 'running' });
   await pg`UPDATE sandboxes SET created_at = now() - interval '3 hours',
-             last_activity_at = now() - make_interval(mins => ${m.activityMinAgo}),
-             started_at = now() - make_interval(mins => ${m.startedMinAgo})
+             last_activity_at = now() - make_interval(secs => ${m.activityMinAgo * 60}),
+             started_at = now() - make_interval(secs => ${m.startedMinAgo * 60})
            WHERE id = ${s}`;
   const id = `brw_${name}_${Date.now()}${Math.floor(Math.random() * 1e6)}`;
   const metadata: Record<string, string> = { [BOOK.vendor]: m.vendor ?? 'kernel', ...(m.meta ?? {}) };
@@ -57,6 +57,8 @@ beforeAll(async () => {
   await browser('idleRunning', { activityMinAgo: 10, startedMinAgo: 30 });
   await browser('anchorIdle', { vendor: 'anchor', activityMinAgo: 10, startedMinAgo: 30 });
   await browser('active', { activityMinAgo: 1, startedMinAgo: 30 });
+  // Past its 2 idle minutes by the clock, but within the slack the clock's write cadence needs.
+  await browser('justPast', { activityMinAgo: 2.5, startedMinAgo: 30 });
   await browser('freshStart', { activityMinAgo: 60, startedMinAgo: 1 });
   await browser('pausedIdle', { state: 'stopped', activityMinAgo: 10, startedMinAgo: 1 });
   await browser('pausedPersist', { state: 'stopped', activityMinAgo: 10, startedMinAgo: 1, meta: { [BOOK.profile]: 'bpf_X', [BOOK.persist]: 'release' } });
@@ -85,7 +87,7 @@ afterAll(async () => {
   await cleanupOrg(pg, orgId);
 });
 
-dbTest('selected: idle past the window and its fresh-start grace, or paused that long; never a held one or a paused one this layer must save', async () => {
+dbTest('selected: idle past the window, its slack and its fresh-start grace, or paused that long; never a held one or a paused one this layer must save', async () => {
   expect((await selected()).sort()).toEqual(['anchorIdle', 'idleRunning', 'pausedIdle', 'runningPersist', 'triedLongAgo']);
   // Least recently tried first: never tried ones, then the one tried an hour ago.
   expect((await selected()).at(-1)).toBe('triedLongAgo');

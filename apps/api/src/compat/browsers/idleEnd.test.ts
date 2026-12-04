@@ -6,7 +6,10 @@
 import { describe, expect, test } from 'bun:test';
 import { BrowserError } from '../../browsers/service';
 import { BOOK } from './core/mapping';
-import { endIdle, endIdleSessions, idleEndReason, type IdleDeps, type IdleRow } from './idleEnd';
+import {
+  HEALTH_GAP_MS, HEALTH_MARGIN_MS, HEALTH_SLOW_MS, IDLE_SLACK_MIN, endIdle, endIdleSessions, idleEndReason,
+  type IdleDeps, type IdleHealth, type IdleRow,
+} from './idleEnd';
 
 function deps(rows: IdleRow[], over: Partial<IdleDeps> & { checks?: boolean[] } = {}) {
   const ops: string[] = [];
@@ -92,14 +95,17 @@ describe('endIdle', () => {
   });
 });
 
+/** A sweep that has run healthy for a day: health never holds it back. */
+const healthy = (): IdleHealth => ({ healthySince: Date.now() - 86_400_000, lastHealthy: Date.now() - 1000 });
+
 describe('endIdleSessions', () => {
-  test('one failing browser does not stop the pass', async () => {
+  test('one failing browser does not stop the pass, and waits before it is tried again', async () => {
     const rows = [row('brw_1', {}), row('brw_2', {}), row('brw_3', {})];
     const { d, ops } = deps(rows, {
-      remove: async (_a, id) => { if (id === 'brw_2') throw new Error('database down'); ops.push(`delete ${id}`); },
+      remove: async (_a, id) => { if (id === 'brw_2') throw new Error('guest unreachable'); ops.push(`delete ${id}`); },
     });
-    const out = await endIdleSessions(d);
-    expect(ops.filter((o) => o.startsWith('delete'))).toEqual(['delete brw_1', 'delete brw_3']);
+    const out = await endIdleSessions(d, () => true, healthy());
+    expect(ops.filter((o) => o.startsWith('delete') || o.startsWith('tried'))).toEqual(['delete brw_1', 'tried brw_2', 'delete brw_3']);
     expect(out!.map((o) => o.id)).toEqual(['brw_1', 'brw_3']);
   });
 
@@ -107,9 +113,66 @@ describe('endIdleSessions', () => {
     const rows = [row('brw_1', {}), row('brw_2', {})];
     let leads = 1;
     const { d, ops } = deps(rows);
-    const out = await endIdleSessions(d, () => leads-- > 0);
+    const out = await endIdleSessions(d, () => leads-- > 0, healthy());
     expect(ops.filter((o) => o.startsWith('delete'))).toEqual(['delete org_1 brw_1']);
     expect(out!.at(-1)).toMatchObject({ id: 'brw_2', ended: false, skipped: 'not_leader' });
   });
 });
 
+describe('the sweep ends nothing until the database has been healthy for the idle window and more', () => {
+  const kernel1 = row('brw_K', { [BOOK.idleEnd]: '1' });
+  const window1 = 60_000 + IDLE_SLACK_MIN * 60_000 + HEALTH_MARGIN_MS;
+
+  test('after a failed pass: skipped until healthy for one idle window, the slack and the margin', async () => {
+    let t = 10_000_000;
+    const clock = () => t;
+    const h: IdleHealth = { healthySince: 0, lastHealthy: t - 60_000 };
+    // The database is down: the read fails, and the pass marks the sweep unhealthy.
+    const down = deps([], { rows: async () => { throw new Error('connection terminated'); } });
+    expect(await endIdleSessions(down.d, () => true, h, clock).catch((e) => e.message)).toBe('connection terminated');
+    expect(h.healthySince).toBe(t);
+    // Back up, the next minute: the stale clock says idle, but nothing ends yet.
+    t += 60_000;
+    const up = deps([kernel1]);
+    expect(await endIdleSessions(up.d, () => true, h, clock)).toEqual([{ id: 'brw_K', ended: false, saved: 'none', skipped: 'unhealthy' }]);
+    expect(up.ops).toEqual([]);
+    // Healthy passes every minute until the window has passed: then it ends.
+    while (t - h.healthySince < window1) {
+      t += 60_000;
+      const p = deps([kernel1]);
+      const out = await endIdleSessions(p.d, () => true, h, clock);
+      if (t - h.healthySince < window1) expect(out![0].skipped).toBe('unhealthy');
+      else expect(out![0].ended).toBe(true);
+    }
+  });
+
+  test('a slow read, a gap between passes, or a database error on one browser each count as unhealthy', async () => {
+    let t = 20_000_000;
+    const clock = () => t;
+    const h = healthy();
+    h.healthySince = t - 86_400_000; h.lastHealthy = t - 60_000;
+    // Slow: the candidate read took longer than HEALTH_SLOW_MS.
+    const slow = deps([kernel1], { rows: async () => { t += HEALTH_SLOW_MS + 1; return [kernel1]; } });
+    expect((await endIdleSessions(slow.d, () => true, h, clock))![0].skipped).toBe('unhealthy');
+    expect(h.healthySince).toBe(t);
+    // A gap: no healthy pass for longer than HEALTH_GAP_MS.
+    h.healthySince = t - 86_400_000; h.lastHealthy = t - HEALTH_GAP_MS - 1;
+    const gap = deps([kernel1]);
+    expect((await endIdleSessions(gap.d, () => true, h, clock))![0].skipped).toBe('unhealthy');
+    // A database error on the first browser: the rest of the pass ends nothing.
+    h.healthySince = t - 86_400_000; h.lastHealthy = t - 1000;
+    const rows = [row('brw_a', {}), row('brw_b', {})];
+    const partial = deps(rows, { claim: async (r) => { if (r.id === 'brw_a') throw new Error('deadlock'); return { mark: 1, state: 'running' }; } });
+    const out = await endIdleSessions(partial.d, () => true, h, clock);
+    expect(out!.map((o) => [o.id, o.skipped])).toEqual([['brw_b', 'unhealthy']]);
+    expect(partial.ops.filter((o) => o.startsWith('delete'))).toEqual([]);
+  });
+
+  test('a save or a delete that fails for its own reasons does not hold the others back', async () => {
+    const h = healthy();
+    const rows = [row('brw_a', {}), row('brw_b', {})];
+    const p = deps(rows, { remove: async (_a, id) => { if (id === 'brw_a') throw new Error('guest unreachable'); p.ops.push(`delete ${id}`); } });
+    const out = await endIdleSessions(p.d, () => true, h);
+    expect(out!.map((o) => [o.id, o.ended])).toEqual([['brw_b', true]]);
+  });
+});
