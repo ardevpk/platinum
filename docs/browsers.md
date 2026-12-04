@@ -236,6 +236,7 @@ What a restricted browser refuses:
 - Downloads outside one fixed folder. A client's `downloadPath` is replaced.
 - History steps to entries the client has not listed. Playwright's and Puppeteer's `goBack` list them first and work.
 - Turning certificate checks off. `Security.setIgnoreCertificateErrors` is refused, so Playwright's `ignoreHTTPSErrors` and Puppeteer's `acceptInsecureCerts` fail. A certificate warning page has no way past it. A proxy or network between the browser and a site cannot read its HTTPS traffic or the cookies sent with it.
+- An intercepted `https` request sent on as `http`. A rewritten request keeps its scheme, so Playwright's `route.continue({ url })` works within `http` or within `https`.
 - Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
 
 Two layers enforce this. A Chromium policy keeps every page off `file://`, Chromium's own pages and its DevTools port, however the page got there. The CDP filter allows listed methods only and strips cookie data from events. The filter answers no client until it has proven the policy in force; otherwise every connection gets a 503. On its own, the filter cannot stop a page's own script or a redirect from moving it. It checks addresses by name, so a public name that points at the browser's machine passes.
@@ -254,6 +255,10 @@ A restricted browser cannot open `localhost` or a private address, so test it ag
 So the guarantee is narrow: httpOnly cookies and stored credentials cannot be exported through CDP. Restricted CDP does not stop an agent from misusing a session it is driving.
 
 Playwright and Puppeteer work as usual. Navigate, click, type, fill forms, take screenshots, print PDFs, intercept requests and open new pages and contexts. Raw CDP sessions work too, within the same rules.
+
+A client set to ignore certificate errors now fails, rather than browse without checks. Leave the setting off: Playwright `ignoreHTTPSErrors`, Puppeteer `acceptInsecureCerts`, and crawl4ai `ignore_https_errors`. crawl4ai turns it on by default (0.9.6), so a crawl that opens its own browser context fails until you pass `ignore_https_errors=False`.
+
+A restricted browser created before an update to these rules is brought up to date the next time it is resumed, or a CDP URL or live link is made for it. Its CDP connections close and, when the policy changed, Chromium restarts once, without its open tabs. A paused restricted browser is resumed before its URL is made. If the update fails, the call fails with `browser_cdp_restrict_stale` and the browser's earlier URLs stop working. Create a new browser from the same profile.
 
 ## List and get browsers
 
@@ -1203,6 +1208,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
+| `browser_cdp_restrict_stale` | 409 | A restricted browser set up under earlier rules could not be brought up to date. Its URLs no longer work. Create a new browser from the same profile. |
 | `browser_console_events_failed` | 500 | Console events could not be turned on in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |

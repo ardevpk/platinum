@@ -48,6 +48,9 @@
 //     proxy's upstream, a residential exit, a hostile network) could read the browser's HTTPS
 //     traffic and the cookies in it. Refused on every connection, a live link's too (NEVER); a
 //     certificate warning page cannot be clicked or typed past either (image.ts restrictedPolicy);
+//   - an intercepted request sent on with another scheme (Fetch.continueRequest's url): Chromium
+//     loads the answer under the page's own URL, so an https page sent on as http would run what
+//     the network path served as the https origin, with its Secure cookies and storage;
 //   - downloads anywhere but one directory: Browser.setDownloadBehavior's path is replaced with
 //     DOWNLOAD_DIR, so a download cannot land in the profile or anywhere a page loads from;
 //   - the browser's own pages: a session on a target that is not a web page, frame or worker
@@ -222,13 +225,17 @@ const key = (sessionId, id) => `${typeof sessionId === 'string' ? sessionId : ''
 
 /** The Fetch commands that let a paused request go, after which its URL is forgotten. */
 const SETTLES = new Set(['Fetch.continueRequest', 'Fetch.failRequest', 'Fetch.fulfillRequest', 'Fetch.continueResponse']);
-/** Fetch.continueRequest: a URL it names must be public; a method, body or header change only
- *  on a request that goes to the public web (named here, or as Fetch paused it). A plain
- *  continue changes nothing and always goes on. */
+/** Fetch.continueRequest: a URL it names must be public and keep the scheme of the request Fetch
+ *  paused (one this connection never saw paused cannot be rewritten). Chromium loads a rewritten
+ *  request's answer under the page's own URL: an https page sent on as http would run what the
+ *  network path served with the https origin's Secure cookies and storage. A method, body or
+ *  header change only on a request that goes to the public web (named here, or as Fetch paused
+ *  it). A plain continue changes nothing and always goes on. */
 function continueOk(p, m, st) {
-  if (p.url !== undefined && !publicHttpUrl(p.url)) return false;
+  const was = st.paused.get(key(m.sessionId, p.requestId));
+  if (p.url !== undefined && (!publicHttpUrl(p.url) || !publicHttpUrl(was) || parse(was).protocol !== parse(p.url).protocol)) return false;
   if (p.url === undefined && p.method === undefined && p.postData === undefined && p.headers === undefined) return true;
-  return publicHttpUrl(p.url !== undefined ? p.url : st.paused.get(key(m.sessionId, p.requestId)));
+  return publicHttpUrl(p.url !== undefined ? p.url : was);
 }
 
 /** A resource whose body a client may read: one a public web page loads (http(s) on the public
@@ -486,21 +493,63 @@ function browserPathOf(port) {
 const PROOF_MS = 10000;
 /** What the proof asks Chromium to open: its own DevTools port and the guest's disk. */
 const proofUrls = (port) => [`http://127.0.0.1:${port}/json/version`, 'file:///'];
+
+/** A self-signed certificate for 127.0.0.1 and its key (PEM), made here: an ECDSA P-256 key and a
+ *  minimal X.509 v3 certificate signed by it, valid for a day. What the proof's TLS server shows
+ *  Chromium, so its tab gets a certificate warning page. No openssl in the guest, no key on disk. */
+function selfSignedCert() {
+  const crypto = require('crypto');
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const der = (tag, ...parts) => {
+    const body = Buffer.concat(parts), n = body.length;
+    return Buffer.concat([Buffer.from([tag]), Buffer.from(n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 255]), body]);
+  };
+  const hex = (h) => Buffer.from(h, 'hex');
+  const ecdsaSha256 = der(0x30, hex('06082a8648ce3d040302'));
+  const name = der(0x30, der(0x31, der(0x30, hex('0603550403'), der(0x0c, Buffer.from('pt-policy-proof')))));
+  const utc = (d) => der(0x17, Buffer.from(d.toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z'));
+  const serial = crypto.randomBytes(8); serial[0] &= 0x7f;
+  const tbs = der(0x30,
+    der(0xa0, der(0x02, hex('02'))), der(0x02, serial), ecdsaSha256, name,
+    der(0x30, utc(new Date(Date.now() - 3600e3)), utc(new Date(Date.now() + 86400e3))), name,
+    publicKey.export({ type: 'spki', format: 'der' }),
+    // subjectAltName: IP 127.0.0.1, so the one thing wrong with it is who signed it.
+    der(0xa3, der(0x30, der(0x30, hex('0603551d11'), der(0x04, der(0x30, der(0x87, hex('7f000001'))))))));
+  const cert = der(0x30, tbs, ecdsaSha256, der(0x03, hex('00'), crypto.sign('sha256', tbs, privateKey)));
+  const pem = `-----BEGIN CERTIFICATE-----\n${cert.toString('base64').replace(/.{64}/g, '$&\n')}\n-----END CERTIFICATE-----\n`;
+  return { cert: pem, key: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
+}
+/** A TLS server on 127.0.0.1 with a certificate no one signed (selfSignedCert): its URL, and close. */
+function untrustedSite() {
+  return new Promise((resolve, reject) => {
+    const s = require('https').createServer(selfSignedCert(), (q, r) => r.end('untrusted'));
+    s.on('tlsClientError', () => {});
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() }));
+  });
+}
+/** On a certificate warning page: whether it offers a way past it ("true"/"false"), as its own
+ *  script was told; anything else when the page is not one. */
+const OVERRIDABLE = "typeof loadTimeData === 'object' && loadTimeData.valueExists('overridable') ? String(loadTimeData.getValue('overridable')) : 'no warning page'";
+
 /**
  * The managed policy (image.ts restrictedPolicy) is the layer that keeps every page off file://,
- * Chromium's own pages and its DevTools port; this filter is defence in depth beside it. So no
- * client gets through until this Chromium is seen to enforce it: over a connection of the proxy's
- * own, a hidden tab is sent to the DevTools port and to file://, and both must come back blocked
- * by policy. The tab is closed after. True when proven.
+ * Chromium's own pages and its DevTools port, and every certificate warning page closed; this
+ * filter is defence in depth beside it. So no client gets through until this Chromium is seen to
+ * enforce it: over a connection of the proxy's own, a hidden tab is sent to the DevTools port and
+ * to file://, and both must come back blocked by policy; then to a TLS server of the proof's own
+ * with a self-signed certificate, whose warning page must offer no way past it
+ * (SSLErrorOverrideAllowed). The tab is closed after. True when proven.
  */
 function provePolicy(port, path) {
   return new Promise((resolve) => {
-    let ws = null, done = false, id = 0, targetId = null;
+    let ws = null, done = false, id = 0, targetId = null, site = null;
     const pend = new Map();
     const finish = (ok) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      if (site) site.close();
       try { if (targetId && ws.readyState === 1) ws.send(JSON.stringify({ id: ++id, method: 'Target.closeTarget', params: { targetId } })); } catch { /* closing */ }
       setTimeout(() => { try { ws.close(); } catch { /* closing */ } }, 100);
       resolve(ok);
@@ -533,7 +582,17 @@ function provePolicy(port, path) {
           const r = await call('Page.navigate', { url }, s);
           if (!r.result || r.result.errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') return finish(false);
         }
-        finish(true);
+        site = await untrustedSite();
+        const r = await call('Page.navigate', { url: site.url }, s);
+        if (!r.result || r.result.errorText !== 'net::ERR_CERT_AUTHORITY_INVALID') return finish(false);
+        // The warning page's script has its settings once it has loaded.
+        let overridable = '';
+        for (let i = 0; i < 40 && overridable !== 'true' && overridable !== 'false'; i++) {
+          if (i) await new Promise((w) => setTimeout(w, 25));
+          const e = await call('Runtime.evaluate', { expression: OVERRIDABLE, returnByValue: true }, s);
+          overridable = e.result && e.result.result ? e.result.result.value : '';
+        }
+        finish(overridable === 'false');
       } catch { finish(false); }
     };
   });
@@ -756,5 +815,5 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 
 module.exports = {
   relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
-  METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
+  METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT, selfSignedCert,
 };

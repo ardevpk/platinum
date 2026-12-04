@@ -15,10 +15,10 @@
 // restricted-policy.e2e.test.ts runs the real proof, with the policy, where it can.
 
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
+import { BROWSER_PORT, CHROMIUM_FLAGS, CLEAR_CERT_DECISIONS_JS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -629,3 +629,101 @@ test.skipIf(!chrome || !playwright)('restricted: Playwright\'s ignoreHTTPSErrors
   expect(mitmGoto).toContain('net::ERR_CERT_AUTHORITY_INVALID');
   expect(webGoto).toBe(200);
 }, 60_000);
+
+test.skipIf(!chrome)('restricted: an intercepted https request cannot be sent on as http; a same-scheme rewrite still goes, its certificate checked', async () => {
+  const tls = selfSignedSite();
+  const before = tls.reached;
+  /** A tab sent to the self-signed site whose request Fetch pauses and continues with `url`. */
+  const rewrite = async (url: string, to: string) => {
+    const c = await cdp(url);
+    const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
+    const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
+    await c.call('Fetch.enable', { patterns: [{ urlPattern: `${tls.url}*`, requestStage: 'Request' }] }, s);
+    c.events.length = 0;
+    const nav = c.call('Page.navigate', { url: tls.url }, s);
+    let paused: Msg | undefined;
+    for (let i = 0; i < 100 && !paused; i++) { await Bun.sleep(20); paused = c.events.find((e) => e.method === 'Fetch.requestPaused'); }
+    const rewritten = await c.call('Fetch.continueRequest', { requestId: paused!.params.requestId, url: to }, s);
+    // Refused: the request goes on as the page asked for it.
+    if (rewritten.error) await c.call('Fetch.continueRequest', { requestId: paused!.params.requestId }, s);
+    const navError = (await nav).result?.errorText ?? null;
+    await Bun.sleep(400);
+    const page = (await c.call('Runtime.evaluate', { returnByValue: true, expression: 'location.href + " " + isSecureContext + " " + document.title' }, s)).result?.result?.value;
+    c.close();
+    return { rewrite: rewritten.error?.message ?? 'went', navError, page };
+  };
+  // Full access: the plain answer runs under the https URL, a secure context (the review's spoof); the test sees it.
+  const full = await rewrite(await guest({}), SITE);
+  expect([full.rewrite, full.navError, full.page]).toEqual(['went', null, `${tls.url} true t`]);
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const r = await rewrite(url, SITE);
+  expect(r.rewrite).toBe('Fetch.continueRequest with these parameters is refused: this browser was created with cdp_access "restricted"');
+  expect([r.navError, r.page?.endsWith(' t')]).toEqual(['net::ERR_CERT_AUTHORITY_INVALID', false]);
+  // https to https goes on, and Chromium checks the certificate of where it goes.
+  const same = await rewrite(url, `${tls.url}other`);
+  expect([same.rewrite, same.navError]).toEqual(['went', 'net::ERR_CERT_AUTHORITY_INVALID']);
+  // Nothing got past the self-signed site's handshake.
+  expect(tls.reached).toBe(before);
+}, 60_000);
+
+test.skipIf(!chrome || !playwright)('restricted: Playwright\'s route.continue with a url still rewrites a request within its scheme', async () => {
+  const browser = await playwright.chromium.connectOverCDP(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' }));
+  const page = await browser.contexts()[0].newPage();
+  await page.goto(SITE);
+  await page.route('**/asked', (route: any) => route.continue({ url: `${SITE}rewritten` }));
+  // The site names the path it served in x-path.
+  const served = await page.evaluate("fetch('/asked').then((r) => r.headers.get('x-path'))");
+  await browser.close();
+  expect(served).toBe('/rewritten');
+}, 60_000);
+
+test.skipIf(!chrome)('the upgrade\'s clear: a host whose warning page someone passed warns again once its stored decision is gone', async () => {
+  const tls = selfSignedSite();
+  /** Chromium alone on `profile` (no proxy): what the tab shows on the self-signed site; `pass`
+   *  goes past its warning page first, as a client of an older filter and policy could. */
+  const visit = async (profile: string, pass: boolean) => {
+    const port = (nextPort += 2);
+    const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
+      : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+    // As the supervisor does before every start: a killed Chromium's locks go.
+    for (const f of readdirSync(profile).filter((x) => x.startsWith('Singleton'))) rmSync(join(profile, f), { force: true });
+    const p = Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS} about:blank`], { stdout: 'ignore', stderr: 'ignore' });
+    procs.push(p);
+    let ws = '';
+    for (let i = 0; i < 100 && !ws; i++) {
+      await Bun.sleep(100);
+      ws = await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json() as Promise<{ webSocketDebuggerUrl: string }>).then((v) => v.webSocketDebuggerUrl, () => '');
+    }
+    const c = await cdp(ws);
+    const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
+    const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
+    const nav = await c.call('Page.navigate', { url: tls.url }, s);
+    if (pass) {
+      await Bun.sleep(1000);
+      await c.call('Runtime.evaluate', { expression: 'certificateErrorPageController.proceed()' }, s);
+      // Chromium writes Preferences a few seconds after a change: the decision is on disk once it is.
+      const prefs = join(profile, 'Default', 'Preferences');
+      for (let i = 0; i < 150 && !/"ssl_cert_decisions":\{"/.test(existsSync(prefs) ? readFileSync(prefs, 'utf8') : ''); i++) await Bun.sleep(100);
+    }
+    await Bun.sleep(300);
+    const title = (await c.call('Runtime.evaluate', { expression: 'document.title', returnByValue: true }, s)).result?.result?.value;
+    c.close();
+    // Killed, as the upgrade does: nothing Chromium holds in memory is written back.
+    p.kill(9);
+    await p.exited;
+    await Bun.sleep(300);
+    return `${nav.result?.errorText ?? 'no warning'}, ${title === MITM_TITLE ? 'the site' : 'the warning page'}`;
+  };
+  const profile = scratch();
+  expect(await visit(profile, true)).toBe('net::ERR_CERT_AUTHORITY_INVALID, the site');
+  // As it is: the stored decision lets the host through with no warning, policy or not.
+  const kept = scratch();
+  cpSync(profile, kept, { recursive: true });
+  expect(await visit(kept, false)).toBe('no warning, the site');
+  // Cleared while Chromium is down: the host warns again, and the rest of Preferences is still Chromium's.
+  const prefs = join(profile, 'Default', 'Preferences');
+  const clear = Bun.spawnSync(['node', '-e', CLEAR_CERT_DECISIONS_JS, prefs]);
+  expect(clear.exitCode).toBe(0);
+  expect(JSON.parse(readFileSync(prefs, 'utf8')).profile.content_settings.exceptions.ssl_cert_decisions).toBeUndefined();
+  expect(await visit(profile, false)).toBe('net::ERR_CERT_AUTHORITY_INVALID, the warning page');
+}, 90_000);

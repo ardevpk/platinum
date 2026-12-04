@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_POLICY_FILE, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_POLICY_FILE, RESTRICTED_VERSION, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -25,6 +25,9 @@ let templateId = '';
 let proofExits: number[] = [0];
 let writeFails = false;
 let markFails = false;
+// What the guest's state check answers (image.ts RESTRICTED_STATE), and the upgrade's restart.
+let stateExit = 0;
+let restartExit = 0;
 // Every guest step, in order.
 const steps: { op: string; path?: string; mode?: number; body?: string }[] = [];
 
@@ -36,6 +39,8 @@ mock.module('../compat/core/dispatch', () => ({
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
       // The port is exposed by the create only when it asked (body.expose), as the sandbox layer does.
       const asked = Array.isArray(body.expose) && body.expose.some((x: any) => x.port === 3000);
+      // The env as the sandbox create keeps it (api/sandboxes.ts): what says the browser is restricted.
+      await pg`UPDATE sandboxes SET env_vars = ${pg.json(body.envVars ?? {})} WHERE id = ${id}`;
       await pg`UPDATE sandboxes SET exposed_ports = ${asked ? pg.json([3000]) : pg.json([])},
                  metadata = ${pg.json({ ...(service ?? {}), ...(asked ? { exposures: { 3000: { public: false, has_token: true, generation: 0 } } } : {}) })}
                WHERE id = ${id}`;
@@ -46,6 +51,16 @@ mock.module('../compat/core/dispatch', () => ({
       await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([3000])},
                  metadata = metadata || ${pg.json({ exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: {} };
+    }
+    if (method === 'POST' && path.endsWith('/resume')) {
+      steps.push({ op: 'resume' });
+      await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: { state: 'running' } };
+    }
+    if (method === 'DELETE' && path.endsWith('/expose/3000')) {
+      steps.push({ op: 'unexpose' });
+      await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([])}, metadata = metadata - 'exposures' WHERE id = ${path.split('/')[1]}`;
       return { status: 200, body: {} };
     }
     if (method === 'DELETE' && !path.includes('/expose/')) {
@@ -62,6 +77,10 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'node' && cmd[3] === 'load') { steps.push({ op: 'profile-load' }); return { ok: true, exit_code: 0, stdout: '{"ok":true,"cookies":1,"origins":0}\n' }; }
     if (cmd[3] === 'restricted-cdp-probe') { steps.push({ op: 'proof' }); return { ok: true, exit_code: proofExits.length > 1 ? proofExits.shift()! : proofExits[0], stdout: '' }; }
     if (cmd[3] === 'restricted-policy') { steps.push({ op: 'policy', path: cmd[6], body: cmd[5] }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[3] === 'restricted-state') { steps.push({ op: 'state' }); return { ok: true, exit_code: stateExit, stdout: '' }; }
+    if (cmd[3] === 'restricted-mark') { steps.push({ op: 'mark', body: cmd[5] }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[3] === 'restricted-unmark') { steps.push({ op: 'unmark' }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[3] === 'restricted-restart') { steps.push({ op: `restart-${cmd[4]}` }); return { ok: true, exit_code: restartExit, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('kill -9') && cmd[2]?.includes('chromium*')) { steps.push({ op: 'restart' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) { steps.push({ op: 'proxy-listening' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes(`: >${CONSOLE_EVENTS_FILE} && chmod 644 ${CONSOLE_EVENTS_FILE}`)) { steps.push({ op: 'console-events' }); return { ok: true, exit_code: markFails ? 1 : 0, stdout: '' }; }
@@ -126,7 +145,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-const reset = () => { creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; markFails = false; via = 'cold-boot'; };
+const reset = () => { creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; markFails = false; via = 'cold-boot'; stateExit = 0; restartExit = 0; };
 
 dbTest('restricted: the filter goes in before Chromium is first asked, and is proven before a profile loads', async () => {
   reset();
@@ -144,7 +163,9 @@ dbTest('restricted: the filter goes in before Chromium is first asked, and is pr
   expect(creates[0].envVars[CDP_ACCESS_ENV]).toBe('restricted');
   // The CDP port is not exposed by the sandbox create; only once the filter is in and proven.
   expect(creates[0].expose).toBeUndefined();
-  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'state-write', 'profile-load', 'expose']);
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'mark', 'state-write', 'profile-load', 'expose']);
+  // Recorded as this control plane's once proven (keepRestrictedCurrent reads it).
+  expect(steps.find((s) => s.op === 'mark')!.body).toBe(RESTRICTED_VERSION);
   const policy = steps.find((s) => s.op === 'policy')!;
   expect([policy.path, JSON.parse(policy.body!)]).toEqual([RESTRICTED_POLICY_FILE, restrictedPolicy(9222)]);
   const write = steps.find((s) => s.op === 'write')!;
@@ -233,7 +254,7 @@ dbTest('restricted: a guest restored without the create\'s env ends with the pol
   proofExits = [4, 0];
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
   expect(r.status).toBe(201);
-  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'restart', 'proof', 'expose']);
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'restart', 'proof', 'mark', 'expose']);
 });
 
 dbTest('restricted: a policy still not in force after the restart fails the create, never hands it out filter-only', async () => {
@@ -269,4 +290,78 @@ dbTest('restricted: while only the previous template is ready, the create waits 
     builds.length = 0;
     await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE} WHERE id = ${templateId}`;
   }
+});
+
+// ── an existing restricted browser kept current (service.ts keepRestrictedCurrent) ───────────
+
+/** A running restricted browser made by this control plane, and the steps reset. */
+async function restrictedBrowser(): Promise<string> {
+  reset();
+  const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
+  expect(r.status).toBe(201);
+  steps.length = 0;
+  return r.body.id;
+}
+const UPGRADE = { filter: ['unmark', 'launch-dir', 'write', 'move'], policy: ['policy'] };
+
+dbTest('restricted: a guest an older control plane set up is brought up to date before a CDP URL is handed out', async () => {
+  const id = await restrictedBrowser();
+  // Current: one look, nothing written.
+  let r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect(r.status).toBe(200);
+  expect(steps.map((s) => s.op)).toEqual(['cdp-probe', 'state']);
+  // Its policy is not this control plane's (an older create, or an older template's cold boot):
+  // the filter, the policy, a restart of the proxy and Chromium (its certificate decisions cleared), the proof, the record.
+  steps.length = 0; stateExit = 11;
+  r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, typeof r.body.cdp_url]).toEqual([200, 'string']);
+  expect(steps.map((s) => s.op)).toEqual(['cdp-probe', 'state', ...UPGRADE.filter, ...UPGRADE.policy, 'restart-policy', 'proof', 'mark']);
+  expect(steps.find((s) => s.op === 'write')!.body).toBe(CDP_FILTER_JS);
+  // Only its filter is stale: the proxy restarts, Chromium does not.
+  steps.length = 0; stateExit = 10;
+  r = await call('POST', `/v1/browsers/${id}/cdp-url`, { rotate: true });
+  expect(r.status).toBe(200);
+  expect(steps.map((s) => s.op)).toEqual(['state', ...UPGRADE.filter, 'restart-filter', 'proof', 'mark', 'unexpose', 'expose']);
+});
+
+dbTest('restricted: a guest that cannot be brought up to date loses every URL and is refused, never handed out', async () => {
+  for (const fail of ['restart', 'proof', 'write'] as const) {
+    const id = await restrictedBrowser();
+    stateExit = 11;
+    if (fail === 'restart') restartExit = 5; else if (fail === 'proof') proofExits = [3]; else writeFails = true;
+    const r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+    expect([fail, r.status, r.body.code, r.body.cdp_url]).toEqual([fail, 409, 'browser_cdp_restrict_stale', undefined]);
+    expect(r.body.error).toContain('Create a new browser');
+    const ops = steps.map((s) => s.op);
+    // Every URL minted for it revoked, nothing recorded, and no new exposure or URL.
+    expect([ops.at(-1), ops.includes('mark'), ops.includes('expose')]).toEqual(['unexpose', false, false]);
+    const [sbx] = await pg`SELECT exposed_ports FROM sandboxes s JOIN browsers b ON b.sandbox_id = s.id WHERE b.id = ${id}`;
+    expect(sbx.exposed_ports).toEqual([]);
+  }
+  // A guest that does not answer the check is not handed out either.
+  const id = await restrictedBrowser();
+  stateExit = 255;
+  const r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, r.body.code]).toEqual([503, 'browser_not_ready']);
+});
+
+dbTest('restricted: a resume, and a URL for a paused browser (which resumes it first), check and upgrade the guest; full access is never asked', async () => {
+  const id = await restrictedBrowser();
+  const pause = () => pg`UPDATE sandboxes SET state = 'stopped' WHERE id = (SELECT sandbox_id FROM browsers WHERE id = ${id})`;
+  await pause();
+  stateExit = 11;
+  let r = await call('POST', `/v1/browsers/${id}/resume`);
+  expect(r.status).toBe(200);
+  expect(steps.map((s) => s.op)).toEqual(['resume', 'cdp-probe', 'state', ...UPGRADE.filter, ...UPGRADE.policy, 'restart-policy', 'proof', 'mark']);
+  await pause();
+  steps.length = 0; stateExit = 0;
+  r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect(r.status).toBe(200);
+  expect(steps.map((s) => s.op)).toEqual(['resume', 'cdp-probe', 'state']);
+  // Full access: neither a resume nor a mint asks the guest about restricted CDP.
+  reset();
+  const full = await call('POST', '/v1/browsers', {});
+  steps.length = 0;
+  expect((await call('POST', `/v1/browsers/${full.body.id}/cdp-url`, {})).status).toBe(200);
+  expect(steps.some((s) => s.op === 'state' || s.op === 'resume')).toBe(false);
 });

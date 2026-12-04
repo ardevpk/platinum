@@ -23,6 +23,7 @@ const filter = require('./cdp-filter.cjs') as {
   NEVER: Map<string, string>;
   MAX_CLIENT_MESSAGE: number;
   DOWNLOAD_DIR: string;
+  selfSignedCert(): { cert: string; key: string };
 };
 
 // Sessions on web pages, as their attach announced them.
@@ -127,7 +128,7 @@ test('parameters that reach past the page are refused', () => {
     ['Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false }],
     ['Input.dispatchDragEvent', { type: 'drop', x: 1, y: 1, data: { items: [{ mimeType: 'text/plain', data: 'x' }], dragOperationsMask: 1 } }],
     ['Input.dispatchDragEvent', { type: 'drop', x: 1, y: 1, data: { items: [], files: [], dragOperationsMask: 1 } }],
-    ['Fetch.continueRequest', { requestId: 'r', url: 'https://a.example/' }], ['Fetch.continueRequest', { requestId: 'r' }],
+    ['Fetch.continueRequest', { requestId: 'r' }],
   ] as const;
   for (const [method, params] of allowed) expect(cmd({ id: 3, method, params }).forward).toBeDefined();
 });
@@ -293,6 +294,23 @@ test('Fetch.continueRequest cannot send a paused request to the guest, nor turn 
   expect(refusal(go({ requestId: 'web2', url: 'http://[::1]:9222/json/new', method: 'PUT' }))?.error.code).toBe(-32602);
   // A request this connection never saw paused may not be changed.
   expect(refusal(go({ requestId: 'unseen', method: 'PUT' }))?.error.code).toBe(-32602);
+});
+
+test('Fetch.continueRequest keeps the paused request\'s scheme: an https request is never sent on as http', () => {
+  const st = filter.newState(web);
+  const pause = (requestId: string, url: string) => filter.event(JSON.stringify({ method: 'Fetch.requestPaused', sessionId: 'S',
+    params: { requestId, request: { url, method: 'GET', headers: {} }, frameId: 'F', resourceType: 'Document' } }), st.sessions, st);
+  const go = (params: object) => filter.command(JSON.stringify({ id: 6, method: 'Fetch.continueRequest', params, sessionId: 'S' }), st.sessions, st);
+  pause('tls', 'https://bank.example/');
+  pause('plain', 'http://shop.example/');
+  // Chromium keeps the page's URL: the plain answer would run as https://bank.example with its Secure cookies.
+  for (const url of ['http://bank.example/', 'HTTP://bank.example/', 'http://evil.example/x']) expect(refusal(go({ requestId: 'tls', url }))?.error.code).toBe(-32602);
+  expect(refusal(go({ requestId: 'plain', url: 'https://shop.example/' }))?.error.code).toBe(-32602);
+  // A rewrite that keeps the scheme still goes on (Playwright's route.continue({ url })), and Chromium checks its certificate.
+  expect(go({ requestId: 'tls', url: 'https://bank.example/other?x=1' }).forward).toBeDefined();
+  expect(go({ requestId: 'plain', url: 'http://shop.example/other' }).forward).toBeDefined();
+  // A request this connection never saw paused cannot be rewritten at all.
+  expect(refusal(go({ requestId: 'unseen', url: 'https://a.example/' }))?.error.code).toBe(-32602);
 });
 
 test('downloads land in one directory, whatever path the client names', () => {
@@ -758,4 +776,16 @@ test('relay: Chromium messages are judged parsed, so an escaped method or key is
   const toClient = r.framesAtClient().map((f) => JSON.parse(f.payload.toString()));
   expect(toClient.find((m) => m.id === 1)?.error?.message).toContain('file:///etc/passwd, which is not a web page');
   expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([2, 3]);
+});
+
+test('the policy proof\'s certificate: self-signed for 127.0.0.1, valid now, made fresh each time', () => {
+  const { X509Certificate, createPrivateKey } = require('node:crypto') as typeof import('node:crypto');
+  const a = filter.selfSignedCert(), b = filter.selfSignedCert();
+  const x = new X509Certificate(a.cert);
+  expect([x.subject, x.issuer, x.subjectAltName, x.ca]).toEqual(['CN=pt-policy-proof', 'CN=pt-policy-proof', 'IP Address:127.0.0.1', false]);
+  expect(x.verify(x.publicKey)).toBe(true);
+  expect(x.checkPrivateKey(createPrivateKey(a.key))).toBe(true);
+  expect(new Date(x.validFrom).getTime()).toBeLessThan(Date.now());
+  expect(new Date(x.validTo).getTime()).toBeGreaterThan(Date.now() + 3600e3);
+  expect(new X509Certificate(b.cert).serialNumber).not.toBe(x.serialNumber);
 });

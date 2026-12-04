@@ -318,3 +318,37 @@ test.skipIf(!run)('policy: a certificate warning page has no way past it, for a 
     `unfiltered types the keyword: ${typed}`, `unfiltered calls the page's proceed(): ${proceeded}`]);
   expect(tls.reached).toBe(0);
 }, 60_000);
+
+/** A Chromium of its own whose managed policy is `policyFor(its DevTools port)`: in a mount
+ *  namespace of its own, so the policy directory the other guests read is left as it is. Its port. */
+async function chromiumWithPolicy(policyFor: (port: number) => object): Promise<number> {
+  const port = proxyPort + 20 + Math.floor(Math.random() * 100) * 2;
+  const prof = scratch();
+  const flags = [...CHROMIUM_FLAGS].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
+    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${prof}` : f).map((f) => `'${f}'`).join(' ');
+  procs.push(Bun.spawn(['unshare', '-m', 'sh', '-c', 'mount -t tmpfs tmpfs "$1" && printf %s "$2" >"$1/pt-restricted-cdp.json" && exec sh -c "$3"',
+    'chromium-with-policy', POLICY_DIR!, JSON.stringify(policyFor(port)), `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS} about:blank`], { stdout: 'ignore', stderr: 'ignore' }));
+  for (let i = 0; i < 100; i++) {
+    await Bun.sleep(100);
+    if (await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.ok, () => false)) break;
+  }
+  return port;
+}
+
+test.skipIf(!run)('policy: the filter\'s proof also needs certificate warnings closed; a Chromium whose policy lets them be passed fails it', async () => {
+  const f = require(FILTER) as { provePolicy(port: number, path: string): Promise<boolean> };
+  const prove = async (port: number) => {
+    const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json() as { webSocketDebuggerUrl: string };
+    const t0 = performance.now();
+    const ok = await f.provePolicy(port, new URL(webSocketDebuggerUrl).pathname);
+    return { ok, ms: Math.round(performance.now() - t0) };
+  };
+  // Everything else the restricted policy holds, held: only the warning page's override is left on.
+  const lax = await chromiumWithPolicy((port) => {
+    const { SSLErrorOverrideAllowed: _, ...rest } = restrictedPolicy(port);
+    return rest;
+  });
+  const [held, passed] = [await prove(devtools), await prove(lax)];
+  console.log(`[restricted-cdp] policy proof: SSLErrorOverrideAllowed false ${JSON.stringify(held)}, left out ${JSON.stringify(passed)}`);
+  expect([held.ok, passed.ok]).toEqual([true, false]);
+}, 60_000);

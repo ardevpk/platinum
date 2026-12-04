@@ -80,8 +80,11 @@ const StorageState = z.object({
 });
 export type StorageState = z.infer<typeof StorageState>;
 
-/** The one gate every state passes before it is stored: upload and capture alike. */
-function normalize(input: unknown): { state: StorageState; json: string } {
+/** The one gate every state passes before it is stored: upload and capture alike. Only cookies
+ *  and localStorage, each key named above: nothing else of a browser's profile (its Preferences,
+ *  and with them the hosts whose certificate warning someone passed) rides in a saved profile
+ *  into a new browser, restricted or not. */
+export function normalize(input: unknown): { state: StorageState; json: string } {
   const parsed = StorageState.safeParse(input);
   if (!parsed.success) {
     throw new BrowserError(400, 'bad_request', 'not a storage state: ' + parsed.error.issues.slice(0, 3)

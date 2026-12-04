@@ -801,6 +801,79 @@ export function writeRestrictedPolicyCmd(): string[] {
 export const RESTART_CHROMIUM_CMD: string[] = ['sh', '-c',
   'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; exit 0'];
 
+// ── restricted CDP: an existing browser's guest kept current ────────────────
+//
+// The filter and the policy go into a guest at its create, and its CDP proxy loads the filter once
+// for its life. A browser made by an older control plane keeps what that one wrote, across pauses
+// and resumes, unless it is brought up to date: so before a restricted browser's CDP URL or live
+// link is handed out, or once it resumes, its guest is asked where it stands (restrictedStateCmd)
+// and a stale one is upgraded in place (service.ts keepRestrictedCurrent).
+
+/** The managed policy as the control plane writes it (writeRestrictedPolicyCmd). */
+const RESTRICTED_POLICY_JSON = JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT));
+/** This control plane's restricted CDP: one short hash of its filter and its policy. */
+export const RESTRICTED_VERSION = createHash('sha256').update(CDP_FILTER_JS).update('\0').update(RESTRICTED_POLICY_JSON).digest('hex').slice(0, 16);
+/** Root's record, beside the filter, of the RESTRICTED_VERSION a create or an upgrade wrote into
+ *  this guest and then proved. None, or another one: a guest an older control plane set up. */
+export const RESTRICTED_MARK = `${LAUNCH_DIR}/restricted-cdp.version`;
+/** restrictedStateCmd's exits. */
+export const RESTRICTED_STATE = { current: 0, filterStale: 10, policyStale: 11 } as const;
+
+/** Where this guest's restricted CDP stands: 0 current; 10 the filter is not this control
+ *  plane's (no mark, or another one's); 11 neither is the policy file (an older create wrote it,
+ *  or an older template's supervisor wrote its own at a cold boot; a shell's $(cat) drops the
+ *  newline its echo adds). */
+export function restrictedStateCmd(): string[] {
+  return ['sh', '-c', '[ "$(cat "$3" 2>/dev/null)" = "$4" ] || exit 11; [ "$(cat "$1" 2>/dev/null)" = "$2" ] || exit 10; exit 0',
+    'restricted-state', RESTRICTED_MARK, RESTRICTED_VERSION, RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON];
+}
+/** Records RESTRICTED_VERSION once it is proven (or, with `clear`, takes the record away while
+ *  an upgrade runs, so one that stops halfway is still stale). */
+export function restrictedMarkCmd(clear = false): string[] {
+  return clear ? ['sh', '-c', 'rm -f "$1"', 'restricted-unmark', RESTRICTED_MARK]
+    : ['sh', '-c', 'printf %s "$2" >"$1.new" && chmod 644 "$1.new" && mv -f "$1.new" "$1"', 'restricted-mark', RESTRICTED_MARK, RESTRICTED_VERSION];
+}
+
+/** Takes every stored certificate decision out of a Chromium profile's Preferences (argv[1]),
+ *  the file only, written whole and renamed into place: the hosts whose warning page someone
+ *  passed. Chromium honours a stored decision whatever the policy says now (a host passed once
+ *  loads with no warning), so a policy that closes warning pages leaves them none. No file, or no
+ *  decision: nothing changes. A file that does not parse fails, rather than be left as it is. */
+export const CLEAR_CERT_DECISIONS_JS = `const fs = require('fs'), f = process.argv[1];
+let st;
+try { st = fs.lstatSync(f); } catch (e) { if (e.code === 'ENOENT') process.exit(0); throw e; }
+if (!st.isFile()) throw new Error('Preferences is not a file');
+const p = JSON.parse(fs.readFileSync(f, 'utf8'));
+const ex = p && p.profile && p.profile.content_settings && p.profile.content_settings.exceptions;
+if (!ex || !Object.prototype.hasOwnProperty.call(ex, 'ssl_cert_decisions')) process.exit(0);
+delete ex.ssl_cert_decisions;
+const t = f + '.pt-clear';
+fs.rmSync(t, { force: true });
+fs.writeFileSync(t, JSON.stringify(p), { mode: st.mode & 0o777, flag: 'wx' });
+fs.renameSync(t, f);
+`;
+
+/** The upgrade's restart. The CDP proxy always goes (it loads the filter once; the supervisor
+ *  starts it again in half a second). With `policy`, Chromium goes too, and while it is down its
+ *  stored certificate decisions are cleared (CLEAR_CERT_DECISIONS_JS, as the browser user): the
+ *  supervisor waits a second before it starts Chromium again, and the clear is done again should
+ *  a Chromium be running once it ends. Exits 5 when the clear fails, 6 when Chromium kept coming
+ *  back before it ended. */
+export function restrictedRestartCmd(policy: boolean): string[] {
+  const chromium = (act: string) => `for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) ${act};; esac; done`;
+  return ['sh', '-c', `${KILL_PROXY}
+[ "$1" = policy ] || exit 0
+i=0
+while :; do
+  ${chromium('kill -9 "${d#/proc/}" 2>/dev/null')}
+  sleep 0.2
+  ${AS_BROWSER} node -e "$2" "$3" || exit 5
+  up=; ${chromium('grep -q "^State:[[:space:]]*[ZX]" "$d/status" 2>/dev/null || up=1')}
+  [ -z "$up" ] && exit 0
+  i=$((i + 1)); [ $i -ge 3 ] && exit 6
+done`, 'restricted-restart', policy ? 'policy' : 'filter', CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`];
+}
+
 /** For a create with cdp_access "restricted", once the filter and the policy are written: the
  *  browser's proof, from inside the guest. First Chromium itself, on its own DevTools port: a hidden
  *  tab sent to that port and to file:// must be blocked by policy (exits 4 at once when either
