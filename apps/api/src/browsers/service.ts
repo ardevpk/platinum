@@ -518,7 +518,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     metadata: input.metadata ?? null, profileId: input.profileId ?? null, persist: !!input.persist,
-    sealedAt: input.sealed ? new Date() : null,
+    sealedAt: input.sealed ? new Date() : null, pristineAt: new Date(),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,

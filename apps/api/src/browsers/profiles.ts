@@ -41,7 +41,7 @@
 
 import { ulid } from 'ulid';
 import { z } from 'zod';
-import { and, count, desc, eq, isNull, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
@@ -280,15 +280,20 @@ async function markSealed(browserId: string): Promise<void> {
 /**
  * Mark a browser that a sealed profile is about to load into, only if the sandbox API never reached its
  * guest (sandbox_touched_at, sealedSandbox.ts): a process or an exposure made before the mark would
- * outlive it and read the profile through Chromium. One statement, against the gate's own (which
- * touches only an unsealed browser), so a touch and this mark never both win.
+ * outlive it and read the profile through Chromium. Only a browser created since touches are recorded
+ * (pristine_at) can be vouched for. One statement, against the gate's own (which touches only an
+ * unsealed browser), so a touch and this mark never both win.
  */
 async function markSealedForLoad(browserId: string): Promise<void> {
   const rows = await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` })
-    .where(and(eq(browsers.id, browserId), isNull(browsers.sandboxTouchedAt))).returning({ sandboxId: browsers.sandboxId });
+    .where(and(eq(browsers.id, browserId), isNotNull(browsers.pristineAt), isNull(browsers.sandboxTouchedAt)))
+    .returning({ sandboxId: browsers.sandboxId });
   if (!rows.length) {
-    throw new BrowserError(409, PROFILE_SEALED, 'this browser\'s sandbox was used through the sandbox API (exec, files, a terminal, an exposure), '
-      + 'and what that left could read the profile: a sealed profile loads only into a browser the sandbox API never reached. Create a browser from it instead');
+    const [b] = await db.select({ pristineAt: browsers.pristineAt }).from(browsers).where(eq(browsers.id, browserId)).limit(1);
+    throw new BrowserError(409, PROFILE_SEALED, b && !b.pristineAt
+      ? 'this browser predates the check that a sealed profile loads only into a browser the sandbox API never reached, so it cannot be vouched for: create a new browser for sealed profiles'
+      : 'this browser\'s sandbox was used through the sandbox API (exec, files, a terminal, an exposure), and what that left could read the profile: '
+        + 'a sealed profile loads only into a browser the sandbox API never reached. Create a browser from it instead');
   }
   for (const r of rows) noteSealedSandbox(r.sandboxId);
 }

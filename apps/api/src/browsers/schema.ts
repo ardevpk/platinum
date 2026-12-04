@@ -71,6 +71,11 @@ export const browsers = pgTable('browsers', {
   // an exposure of another port...: browsers/sealedSandbox.ts). What it did may outlive a later mark,
   // so a sealed profile never loads into a touched browser.
   sandboxTouchedAt: timestamp('sandbox_touched_at', { withTimezone: true }),
+  // Set by the create at row insert, from the release that records sandbox_touched_at on every gate
+  // pass, and never after: a row without it may have been reached before touches were recorded (made
+  // earlier, or touched through a control plane without the gate during a deploy), so a sealed profile
+  // never loads into it (browsers/profiles.ts markSealedForLoad).
+  pristineAt: timestamp('pristine_at', { withTimezone: true }),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)

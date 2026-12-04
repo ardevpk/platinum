@@ -727,3 +727,21 @@ dbTest('a sealed profile never loads into a browser whose sandbox the sandbox AP
   expect([after.status, ((await after.json()) as any).code]).toEqual([403, 'profile_sealed']);
   for (const id of [b.id, fresh.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
 });
+
+dbTest('a browser made before touches were recorded (no pristine_at) is refused a sealed load, even untouched', async () => {
+  const sealed = (await call(org, 'POST', '/v1/browsers/profiles', { name: 'pre-pristine-sealed', exportable: false })).body.id;
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  expect((await browserRow(b.id)).pristine_at).not.toBeNull();
+  // As a row from before the release, or touched during the deploy's overlap, reads: no pristine_at, no touch.
+  await pg`UPDATE browsers SET pristine_at = NULL WHERE id = ${b.id}`;
+  expect((await browserRow(b.id)).sandbox_touched_at).toBeNull();
+  log.length = 0;
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: sealed });
+  expect([r.status, r.body.code]).toEqual([409, 'profile_sealed']);
+  expect(r.body.error).toMatch(/predates/);
+  expect((await browserRow(b.id)).sealed_at).toBeNull();
+  expect(ops(b.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
+  // An exportable profile still loads into it.
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: await newProfile(org, 'pre-pristine-open') })).status).toBe(200);
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
