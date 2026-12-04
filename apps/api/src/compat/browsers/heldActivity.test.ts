@@ -476,8 +476,8 @@ test('the live relay holds every CDP and live-view socket it tracks, and a fence
   expect(tag.indexOf('fencedRefusal(data)')).toBeGreaterThan(0);
   expect(tag.indexOf('fencedRefusal(data)')).toBeLessThan(tag.indexOf('if (link) {'));
   const server = await Bun.file(new URL('../../server.ts', import.meta.url)).text();
-  expect(server.split('const fenced = await tagCdpSocket(').length - 1).toBe(2);
-  expect(server.split('if (fenced) { r.data.release?.(); return fenced; }').length - 1).toBe(2);
+  expect(server.split('const no = await tagCdpSocket(').length - 1).toBe(2);
+  expect(server.split('if (no) { r.data.release?.(); return no; }').length - 1).toBe(2);
   expect(server).not.toMatch(/\n\s*await tagCdpSocket\(/);
   // Every API process beats from boot, and retires its beat on a graceful shutdown.
   expect(server).toContain('idleEndHold.start();');

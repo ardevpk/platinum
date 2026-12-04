@@ -3875,8 +3875,7 @@ const server = Bun.serve(scopeServe({
           // rewritten Host (and the stamped x-pt-peer-ip).
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
-          const fenced = await tagCdpSocket(r.data);
-          if (fenced) { r.data.release?.(); return fenced; }
+          const no = await tagCdpSocket(r.data); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -3917,8 +3916,7 @@ const server = Bun.serve(scopeServe({
           if (live instanceof Response) return live;
           const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer);
           if (r.kind === 'response') return r.response;
-          const fenced = await tagCdpSocket(r.data, live?.link);
-          if (fenced) { r.data.release?.(); return fenced; }
+          const no = await tagCdpSocket(r.data, live?.link); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
