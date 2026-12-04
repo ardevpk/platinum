@@ -20,13 +20,16 @@
 // URL (the agent's) lose what would race the person (liveScope.ts handoffRefuses). Its state is
 // one region_state row per browser sandbox, `browser.handoff.<sandbox id>`, which every
 // control-plane process reads (liveRelay.ts polls it each second while it holds a CDP connection
-// to some browser). Only the process that starts a handoff knows of it at once, so the person's
-// input waits for the others: a control link's input sent before the record's `input_at`
-// (HANDOFF_SETTLE_MS after the start) goes on at that time, when every process holds the agent.
+// to some browser, and acks each read in `browser.live.ack.<host>.<pid>.<boot>`). Only the
+// process that starts a handoff knows of it at once, so the person's input waits for the others:
+// a control link's input goes on once every other process's ack shows a read sent after the row
+// was written (`written_at`, the database's clock), and at the latest at `input_at`
+// (HANDOFF_SETTLE_MS after `written_at`), by when a process that has not read it holds every agent
+// connection it has (liveRelay.ts, where the invariant is written out).
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ulid } from 'ulid';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { tokenRevocations } from '../db/schema';
@@ -50,10 +53,16 @@ export const HANDOFF_NOTE_MAX = 500;
 /** How often a control-plane process reads the active handoffs while it holds a CDP connection
  *  (liveRelay.ts). */
 export const HANDOFF_POLL_MS = 1000;
-/** From a handoff's start to when its control links take input: two polls and a margin, by when
- *  every control-plane process has read it and holds the agent's connections (liveRelay.ts). The
- *  margin is the poll's own time: sized for a database that answers it in well under 500 ms. */
-export const HANDOFF_SETTLE_MS = 2 * HANDOFF_POLL_MS + 500;
+/** A control-plane process whose last landed read of the handoffs was sent this long ago holds
+ *  every agent connection it has (liveRelay.ts fenced): an outage, not a hiccup. */
+export const HANDOFF_FENCE_AFTER_MS = 8000;
+/** What a process's clock and the database's may disagree by (input_at is the database's time, a
+ *  process compares it with its own), and rounding: added to every bound taken across clocks. */
+export const HANDOFF_CLOCK_MARGIN_MS = 500;
+/** From a handoff's write to when its control links take input at the latest (input_at): by then
+ *  every process has read it or is fenced. Usually much sooner: once every other process has
+ *  acked a read sent after the write (liveRelay.ts). */
+export const HANDOFF_SETTLE_MS = HANDOFF_FENCE_AFTER_MS + HANDOFF_CLOCK_MARGIN_MS;
 
 // ── the token ───────────────────────────────────────────────────────────────
 
@@ -158,14 +167,19 @@ export type HandoffStatus = 'active' | 'done' | 'failed' | 'timeout';
 export type HandoffRecord = {
   id: string; browser_id: string; org_id: string; sandbox_id: string; status: HandoffStatus; block: HandoffBlock;
   instructions: string | null; link_id: string; started_at: string; expires_at: string; ended_at: string | null; note: string | null;
-  /** When control links take input: HANDOFF_SETTLE_MS after the record was written. */
+  /** When control links take input at the latest: HANDOFF_SETTLE_MS after written_at. Until
+   *  openHandoffInput sets it, the handoff's expiry: input waits. */
   input_at?: string;
+  /** The database's clock (now(), to the microsecond) in the first statement sent after the row
+   *  committed (openHandoffInput): a read whose transaction started at or after it sees the row. */
+  written_at?: string;
 };
 /** What a read shows: no link id, no org. */
 export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id'>;
 export const handoffView = (r: HandoffRecord): HandoffView => ({
   id: r.id, status: r.status, block: r.block, instructions: r.instructions,
   started_at: r.started_at, expires_at: r.expires_at, ended_at: r.ended_at, note: r.note,
+  input_at: new Date(handoffInputAt(r)).toISOString(),
 });
 
 export const handoffKey = (sandboxId: string) => `browser.handoff.${sandboxId}`;
@@ -220,11 +234,52 @@ export async function readHandoff(sandboxId: string, browserId: string): Promise
   return rec && rec.browser_id === browserId ? rec : null;
 }
 
-/** Every active handoff of this region (liveRelay.ts polls it). Few rows: one per browser at most. */
-export async function activeHandoffs(): Promise<HandoffRecord[]> {
-  const r = rowsOf(await db.execute(sql`
-    SELECT value FROM region_state WHERE key LIKE ${`${HANDOFF_KEY_PREFIX}%`} AND value->>'status' = 'active'`));
-  return r.map((x) => asRecord(x.value)).filter((x): x is HandoffRecord => !!x);
+/** The database's clock as text, to the microsecond (a JS Date keeps milliseconds). */
+export const DB_TIME = (expr: string) => sql.raw(`to_char((${expr}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`);
+
+/** What one poll reads (liveRelay.ts): every active handoff of this region, and the start of the
+ *  reading transaction on the database's clock (now(), taken before the statement's snapshot), on
+ *  the primary. Few rows: one per browser at most. */
+export async function pollHandoffs(client: { execute(q: SQL): Promise<unknown> } = db): Promise<{ readAt: string; standby: boolean; records: HandoffRecord[] }> {
+  const [r] = rowsOf(await client.execute(sql`/* live.poll */
+    SELECT ${DB_TIME('now()')} AS read_at, pg_is_in_recovery() AS standby,
+           COALESCE((SELECT jsonb_agg(value) FROM region_state
+                      WHERE key LIKE ${`${HANDOFF_KEY_PREFIX}%`} AND value->>'status' = 'active'), '[]'::jsonb) AS active`));
+  const active = typeof r?.active === 'string' ? JSON.parse(r.active) : r?.active;
+  if (typeof r?.read_at !== 'string' || !Array.isArray(active)) throw new Error('the handoff poll returned no read time');
+  return { readAt: r.read_at, standby: r.standby === true, records: active.map(asRecord).filter((x): x is HandoffRecord => !!x) };
+}
+
+/** A new handoff's row, its input held for the whole handoff (input_at = its expiry) until
+ *  openHandoffInput sets when. False when another handoff is active on the browser. */
+export async function insertHandoff(rec: HandoffRecord): Promise<boolean> {
+  const won = rowsOf(await db.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at)
+    VALUES (${handoffKey(rec.sandbox_id)}, ${JSON.stringify({ ...rec, input_at: rec.expires_at })}::jsonb, 'browsers', now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
+      WHERE region_state.value->>'status' IS DISTINCT FROM 'active'
+    RETURNING key`));
+  return won.length > 0;
+}
+
+/**
+ * The first statement after insertHandoff's row committed: written_at, the start of its transaction
+ * on the database's clock, and input_at, HANDOFF_SETTLE_MS later. Neither the insert's round trip
+ * nor a node's clock can move them: every read whose transaction starts at or after written_at sees
+ * the handoff (liveRelay.ts acks), and a process that has not read it by input_at has had no read
+ * land for HANDOFF_FENCE_AFTER_MS and holds every agent it has (liveRelay.ts fenced). Null when the
+ * handoff is no longer active.
+ */
+export async function openHandoffInput(sandboxId: string, handoffId: string): Promise<{ input_at: string; written_at: string } | null> {
+  const set = rowsOf(await db.execute(sql`
+    UPDATE region_state
+       SET value = value || jsonb_build_object('written_at', ${DB_TIME('now()')},
+             'input_at', to_char((now() + ${sql.raw(`interval '${HANDOFF_SETTLE_MS} milliseconds'`)}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+           updated_at = now()
+     WHERE key = ${handoffKey(sandboxId)} AND value->>'id' = ${handoffId} AND value->>'status' = 'active'
+    RETURNING value->>'input_at' AS input_at, value->>'written_at' AS written_at`));
+  const r = set[0];
+  return typeof r?.input_at === 'string' && typeof r.written_at === 'string' ? { input_at: r.input_at, written_at: r.written_at } : null;
 }
 
 export type HandoffInput = { instructions?: string; timeout_seconds: number; block: HandoffBlock };
@@ -243,19 +298,22 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     id: hid, browser_id: row.id, org_id: row.orgId, sandbox_id: sid, status: 'active', block: input.block,
     instructions: input.instructions?.trim() || null, link_id: link.id,
     started_at: started.toISOString(), expires_at: new Date(expiresAt * 1000).toISOString(), ended_at: null, note: null,
-    // From the write, not the start: the link above may have taken a while.
-    input_at: new Date(Date.now() + HANDOFF_SETTLE_MS).toISOString(),
+    // Not yet: until the row says when (openHandoffInput), its control links' input waits for the whole handoff.
+    input_at: new Date(expiresAt * 1000).toISOString(),
   };
-  const won = rowsOf(await db.execute(sql`
-    INSERT INTO region_state (key, value, updated_by, updated_at)
-    VALUES (${handoffKey(sid)}, ${JSON.stringify(rec)}::jsonb, 'browsers', now())
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
-      WHERE region_state.value->>'status' IS DISTINCT FROM 'active'
-    RETURNING key`));
-  if (!won.length) {
+  if (!(await insertHandoff(rec))) {
     const cur = await readHandoff(sid, row.id);
     throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
   }
+  // If input_at cannot be written the handoff ends: until it is, its input waits for good.
+  let opened: { input_at: string; written_at: string } | null = null;
+  try { opened = await openHandoffInput(sid, hid); } catch (e) { console.warn('[browsers] handoff: input_at not written:', (e as Error).message); }
+  if (!opened) {
+    await endHandoff(sid, hid, 'failed', 'the handoff could not start', { auth, via: 'api' }).catch(() => null);
+    throw new BrowserError(503, 'handoff_unavailable', 'the handoff could not start; try again');
+  }
+  rec.input_at = opened.input_at;
+  rec.written_at = opened.written_at;
   onStarted?.(rec);
   return { handoff: handoffView(rec), ...link };
 }

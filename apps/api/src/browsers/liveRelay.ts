@@ -37,36 +37,96 @@
 //
 // Every process learns of a handoff from region_state: the one that starts or ends it at once,
 // every other one from a poll that runs every POLL_MS while this process holds a CDP connection
-// (and once at once when it starts), so within two polls. A connection opened while the poll is
-// stale waits for one read first. Until a process has read a handoff, an agent's connection there
-// is not held, so a control link's input waits (holdInput) until the record's input_at
-// (HANDOFF_SETTLE_MS, two polls and a margin, after it was written): no input of the person's
-// reaches the browser before every process holds the agent. The rest of the link (watching,
-// attaching, the screencast) is not held. A process whose poll fails keeps what it knew.
+// (and at once when it starts), on a database client of its own (pollDb). Until a process has
+// read a handoff, an agent's connection there is not held by it. So the person's input waits
+// until no process can be relaying an agent unheld:
+//
+//   acks        each poll reads the active handoffs and, in the same statement, read_at: the start
+//               of its transaction on the database's clock, which comes before the statement's
+//               snapshot (a standby's answer is refused). Once their rows are in `gates`, it writes
+//               read_at to this process's ack row, `browser.live.ack.<host>.<pid>.<boot>`. Only when
+//               that write commits does lastReadAt (this process's clock, when the read was sent)
+//               move. A failed ack write is a failed poll. A process that stops polling (no CDP
+//               connection left) clears lastReadAt and writes `idle` to its row.
+//   fenced      a process whose last landed read was sent FENCE_AFTER_MS (8 s) ago or more holds
+//               every agent connection as under block "all" (events dropped, frames acked,
+//               commands refused with why and when to retry). One with no read since it started or
+//               went idle is fenced until a read lands. 8 s is an outage, not a hiccup.
+//   holdInput   a control link's input sent before its handoff's input opens waits, and this
+//               process reads the other processes' acks every ACK_CHECK_MS while it does. Input
+//               opens at the earliest of
+//                 (a) every other ack row lets it: read_at >= the handoff's written_at (live.ts
+//                     openHandoffInput), or idle, or not written for STALE_ACK_MS;
+//                 (b) input_at: written_at + FENCE_AFTER_MS + HANDOFF_CLOCK_MARGIN_MS.
+//               It then goes on in order, judged then; input held for a handoff that ended first is
+//               refused. The rest of the link (watching, attaching, the screencast) is not held.
+//
+// The invariant: once a handoff's input is open, every process has it in `gates` or is fenced.
+//   - read_at >= written_at: written_at is the start of a statement sent after the handoff's row
+//     committed, and read_at is no later than the read's snapshot, so the read saw the row, and
+//     the row was in that process's `gates` before its ack was written. A process keeps a handoff
+//     it has read until it reads it ended.
+//   - (b): a process that has not read the handoff sent every read that landed before written_at
+//     (each read_at, no earlier than its send, is before it), and input_at less the margin is
+//     FENCE_AFTER_MS after written_at: it is fenced. The margin covers this process comparing
+//     input_at, the database's clock, with its own.
+//   - a stale row: the risk is a read sent before written_at whose ack commits after the check. A
+//     read counts (moves lastReadAt) only if it was sent within ACK_GAP_MS of the last committed
+//     ack write before it; after a longer pause a poll writes its ack row first. If that write is
+//     the one the check saw, more than STALE_ACK_MS before the check, the read was sent more than
+//     FENCE_AFTER_MS before the check, and the process is fenced whenever it lands. If the check
+//     did not see that write, it committed after the check's snapshot, so the read was sent after
+//     the handoff committed and saw it. An idle row is the same: written after lastReadAt was
+//     cleared, and followed by an ack write before the next read.
+//   - no row: a process that never polled is a stale one; the GC deletes rows not written for 10
+//     minutes. Acks the check cannot read (a stall, a standby) hold the input until input_at.
+// Input sent through a link whose process has not read the handoff yet is not the handoff's: a page
+// sends the person's input once Platinum.getLiveInfo or Platinum.handoffStarted shows the handoff.
 // Revoked links are closed by the same poll on every process (at once on the one that revoked).
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
+import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import * as dbClient from '../db/client';
 import { db } from '../db/client';
+import { LIVE_POLL_DB_MAX } from '../db/poolSize';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
 import { BROWSER_PORT } from './image';
 import { browsers } from './schema';
 import {
-  activeHandoffs, endHandoff, expireHandoff, HANDOFF_POLL_MS, handoffInputAt, handoffKey, isLiveToken, onHandoffChange,
-  readLiveToken, revocationKey, type HandoffRecord, type HandoffResult, type LiveClaims,
+  endHandoff, expireHandoff, HANDOFF_CLOCK_MARGIN_MS, HANDOFF_FENCE_AFTER_MS, HANDOFF_POLL_MS, handoffInputAt, handoffKey,
+  isLiveToken, onHandoffChange, pollHandoffs, readLiveToken, revocationKey, type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
   CONTROL_METHODS, filter, gateCommand, judgeEvent, parseMessage, POLICIES, screencastFrame, stripAnswer, VIEW_METHODS,
-  type FilterState, type LiveMode,
+  type FilterState, type Gate, type LiveMode,
 } from './liveScope';
 
 const POLL_MS = HANDOFF_POLL_MS;
 /** How long a live link waits for its own target discovery before it closes. */
 let discoveryStartMs = 10_000;
-/** A poll older than this is not trusted for a new connection: it reads again first. */
-const FRESH_MS = 2500;
+/** A read older than this is not trusted for a new connection: it reads again first. */
+const FRESH_MS = POLL_MS;
 const CONNECT_READ_TIMEOUT_MS = 2000;
+/** From this long after the last landed read was sent, this process may be missing a handoff whose
+ *  input is open: it holds every agent connection (fenced). */
+const FENCE_AFTER_MS = HANDOFF_FENCE_AFTER_MS;
+/** A read counts only if it was sent within this long of the last ack write that committed; after
+ *  a longer pause a poll writes its ack row first (the invariant above). Polls are POLL_MS apart. */
+const ACK_GAP_MS = 1500;
+/** An ack row not written for this long holds no handoff's input (the invariant above). */
+const STALE_ACK_MS = FENCE_AFTER_MS + ACK_GAP_MS + HANDOFF_CLOCK_MARGIN_MS;
+/** While a control link's input is held, how often its process reads the others' acks. */
+const ACK_CHECK_MS = 150;
+/** How often a poll deletes the ack rows of processes gone for good (not written for 10 minutes). */
+const ACK_GC_MS = 60_000;
+const ACK_PREFIX = 'browser.live.ack.';
+/** This process's ack row: host, pid and a boot nonce, so a pid reused (a container's 1) is another row. */
+const ackKey = `${ACK_PREFIX}${hostname()}.${process.pid}.${randomBytes(4).toString('hex')}`;
+/** A poll statement that has not answered by then is cancelled; the next poll tries again. */
+const POLL_DEADLINE_MS = 5000;
 
 type Ws = import('bun').ServerWebSocket<SandboxProxyWSData>;
 type TargetInfo = { targetId: string; type?: string; url?: string; [k: string]: unknown };
@@ -83,9 +143,11 @@ type LiveState = {
   /** The id of the relay's own Target.setDiscoverTargets, and its deadline. */
   discoverId?: number;
   discoverTimer?: ReturnType<typeof setTimeout>;
-  /** A control link's input sent before the handoff's input_at, in order (holdInput), and the
-   *  timer that sends it on. */
+  /** A control link's input sent before the handoff's input_at, in order (holdInput), its bytes,
+   *  the handoff it waits for, and the timer that sends it on. */
   input: string[];
+  inputBytes: number;
+  inputFor?: string;
   inputTimer?: ReturnType<typeof setTimeout>;
 };
 /** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
@@ -101,9 +163,42 @@ const tagOf = (ws: Ws) => (ws.data as SandboxProxyWSData & { cdp?: CdpTag }).cdp
 const gates = new Map<string, HandoffRecord>();
 /** Open CDP connections on this process: live links' and agents'. */
 const sockets = new Set<Ws>();
-let lastPoll = 0;
+/** When the last read of the active handoffs that landed (counted, its ack committed) was SENT
+ *  (epoch ms): every handoff written before then is in `gates`. 0: none since start or idle. */
+let lastReadAt = 0;
+/** When the last ack write that committed was sent (epoch ms); -Infinity: none since start or idle. */
+let ackSentAt = -Infinity;
+/** When a poll last deleted the ack rows of processes gone for good. */
+let gcAt = 0;
 let polling: Promise<void> | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
+/** The relay's database steps (a poll, the idle note) run one at a time, in order. */
+let steps: Promise<unknown> = Promise.resolve();
+function step<T>(f: () => Promise<T>): Promise<T> {
+  const p = steps.then(f);
+  steps = p.catch(() => {});
+  return p;
+}
+/** Handoffs whose input opened on this process before input_at: every other process acked them. */
+const opened = new Set<string>();
+/** Handoffs whose acks this process is reading, while input waits for them. */
+const watching = new Set<string>();
+
+type Exec = { execute(q: SQL): Promise<unknown> };
+let pollClient: Exec | null = null;
+/** The poll's own database client (LIVE_POLL_DB_MAX connections), outside the request pool: a
+ *  request flood or a slow request cannot hold up the read that keeps the lock current. A test's
+ *  partial stub of db/client (no makeClient) shares its db. */
+function makePollDb(): Exec {
+  const make = (dbClient as { makeClient?: typeof dbClient.makeClient }).makeClient;
+  return typeof make === 'function' && dbClient.url
+    ? make(dbClient.url, LIVE_POLL_DB_MAX, `platinum-cp-live-${process.pid}`, { statementDeadlineMs: POLL_DEADLINE_MS }).db
+    : db;
+}
+function pollDb(): Exec {
+  pollClient ??= makePollDb();
+  return pollClient;
+}
 
 const send = (ws: Ws, m: object) => { try { ws.send(JSON.stringify(m)); } catch { /* closed */ } };
 const closeWs = (ws: Ws, code: number, reason: string) => { sockets.delete(ws); try { ws.close(code, reason); } catch { /* closed */ } };
@@ -113,17 +208,27 @@ const handoffInfo = (r: HandoffRecord | undefined) => r ? {
 } : null;
 
 function started(r: HandoffRecord) {
-  const had = gates.get(r.sandbox_id)?.id === r.id;
+  const prev = gates.get(r.sandbox_id);
   gates.set(r.sandbox_id, r);
-  if (had) return;
-  for (const ws of sockets) if (ws.data.sbxId === r.sandbox_id && tagOf(ws)?.live) send(ws, { method: 'Platinum.handoffStarted', params: handoffInfo(r) });
+  if (prev && prev.id !== r.id) opened.delete(prev.id);
+  // A record read again unchanged; one whose input_at is now set (live.ts startHandoff) is told again.
+  if (prev?.id === r.id && handoffInputAt(prev) === handoffInputAt(r)) return;
+  for (const ws of sockets) {
+    const live = tagOf(ws)?.live;
+    if (ws.data.sbxId !== r.sandbox_id || !live) continue;
+    send(ws, { method: 'Platinum.handoffStarted', params: handoffInfo(r) });
+    // Held input waits for this handoff's input_at (and acks after its written_at), which just moved.
+    if (live.inputTimer) { clearTimeout(live.inputTimer); live.inputTimer = undefined; armInput(ws, live); }
+  }
 }
 
 function ended(r: HandoffRecord) {
   if (gates.get(r.sandbox_id)?.id === r.id) gates.delete(r.sandbox_id);
+  opened.delete(r.id);
   for (const ws of [...sockets]) {
     const live = tagOf(ws)?.live;
     if (ws.data.sbxId !== r.sandbox_id || !live) continue;
+    if (live.input.length && live.inputFor === r.id) refuseInput(ws, live, `the handoff it waited for (${r.id}) ended before it took control`);
     send(ws, { method: 'Platinum.handoffEnded', params: { id: r.id, status: r.status, note: r.note } });
     // The handoff's own link controlled the browser for the handoff only.
     if (live.link.h === r.id) closeWs(ws, 1000, `handoff ${r.status}`);
@@ -138,18 +243,47 @@ function revoked(sandboxId: string, linkId: string) {
 }
 onHandoffChange({ started, ended, revoked });
 
+const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
+
+/** This process's ack row: what it has read (read_at, when given; a row written without one keeps
+ *  the read it has), or that it went idle. Sets ackSentAt once the write commits, unless idle. */
+async function writeAck(client: Exec, w: { readAt?: string; idle: boolean }): Promise<void> {
+  const sent = Date.now();
+  const patch = { ...(w.readAt ? { read_at: w.readAt } : {}), idle: w.idle, host: hostname(), pid: process.pid };
+  // updated_at: the start of this transaction, no earlier than `sent` (the invariant above).
+  await client.execute(sql`/* live.ack */
+    INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${ackKey}, ${JSON.stringify(patch)}::jsonb, 'browsers', now())
+    ON CONFLICT (key) DO UPDATE SET value = region_state.value || EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`);
+  ackSentAt = w.idle ? -Infinity : sent;
+}
+
 async function poll(): Promise<void> {
+  const client = pollDb();
+  // A read counts only if it is sent within ACK_GAP_MS of the last ack write that committed: after a
+  // longer pause (a start, idle, a failed or slow poll) the row is written first.
+  if (!(Date.now() - ackSentAt < ACK_GAP_MS)) await writeAck(client, { idle: false });
+  const sentAt = Date.now();
+  const counts = sentAt - ackSentAt < ACK_GAP_MS;
+  const { readAt, standby, records } = await pollHandoffs(client);
+  // A standby's snapshot can be behind the primary's clock: its read proves nothing.
+  if (standby) throw new Error('the database answered from a standby');
+  const now = new Date().toISOString();
   const seen = new Set<string>();
-  for (const r of await activeHandoffs()) {
-    if (r.expires_at < new Date().toISOString()) { await expireHandoff(r.sandbox_id).catch(() => null); continue; }
+  const expired: HandoffRecord[] = [];
+  for (const r of records) {
+    if (r.expires_at < now) { expired.push(r); continue; }
     seen.add(r.sandbox_id);
     started(r);
   }
+  // Every handoff written before readAt is in `gates` now: say so, and only then count the read.
+  await writeAck(client, { readAt, idle: false });
+  if (counts && sentAt > lastReadAt) lastReadAt = sentAt;
+  for (const r of expired) await expireHandoff(r.sandbox_id).catch(() => null);
   // Ended on another process: its row is read once, for the event the pages get. One that
   // reads active was started after the list above was read: it stays.
   for (const [sid, r] of [...gates]) {
     if (seen.has(sid)) continue;
-    const rows = await db.execute(sql`SELECT value FROM region_state WHERE key = ${handoffKey(sid)}`) as any[];
+    const rows = rowsOf(await client.execute(sql`SELECT value FROM region_state WHERE key = ${handoffKey(sid)}`));
     const cur = rows[0]?.value as HandoffRecord | undefined;
     if (cur?.id === r.id && cur.status === 'active' && cur.expires_at >= new Date().toISOString()) continue;
     ended(cur?.id === r.id && cur.status !== 'active' ? cur : { ...r, status: 'timeout', ended_at: new Date().toISOString() });
@@ -163,17 +297,46 @@ async function poll(): Promise<void> {
     keys.set(k, [...(keys.get(k) ?? []), ws]);
   }
   if (keys.size) {
-    const rows = await db.execute(sql`SELECT token FROM token_revocations WHERE token IN (${sql.join([...keys.keys()].map((k) => sql`${k}`), sql`, `)})`) as any[];
+    const rows = rowsOf(await client.execute(sql`SELECT token FROM token_revocations WHERE token IN (${sql.join([...keys.keys()].map((k) => sql`${k}`), sql`, `)})`));
     for (const { token } of rows) for (const ws of keys.get(token) ?? []) closeWs(ws, 1008, 'live link revoked');
   }
-  lastPoll = Date.now();
+  // The ack rows of processes gone for good, at most once a minute.
+  if (Date.now() - gcAt >= ACK_GC_MS) {
+    gcAt = Date.now();
+    await client.execute(sql`/* live.ack-gc */
+      DELETE FROM region_state WHERE key LIKE ${`${ACK_PREFIX}%`} AND updated_at < now() - interval '10 minutes'`)
+      .catch((e) => console.warn('[browsers] live: ack cleanup failed:', (e as Error).message));
+  }
+}
+
+/** No CDP connection left: this process stops reading, so it forgets it has read (fenced until a
+ *  read lands again, which an ack write precedes) and says so in its row, which then holds no
+ *  handoff's input. A connection that came back meanwhile keeps it polling. */
+async function goIdle(): Promise<void> {
+  if (sockets.size || timer || !pollingOn) return;
+  lastReadAt = 0;
+  ackSentAt = -Infinity;
+  await writeAck(pollDb(), { idle: true });
+}
+
+/** Whether every other process's ack lets a handoff written at `writtenAt` (the database's clock)
+ *  take input now (the invariant above). Read on the primary only. */
+async function acksAllow(writtenAt: string): Promise<boolean> {
+  const [r] = rowsOf(await pollDb().execute(sql`/* live.acks */
+    SELECT pg_is_in_recovery() AS standby,
+           count(*) FILTER (WHERE NOT (COALESCE((value->>'read_at')::timestamptz >= ${writtenAt}::timestamptz, false)
+                                       OR value->>'idle' = 'true'
+                                       OR updated_at <= now() - ${sql.raw(`interval '${STALE_ACK_MS} milliseconds'`)}))::int AS waiting
+      FROM region_state WHERE key LIKE ${`${ACK_PREFIX}%`} AND key <> ${ackKey}`));
+  return r?.standby === false && Number(r.waiting) === 0;
 }
 
 let pollingOn = true;
-/** One poll at a time; a failed one leaves what was known (and is logged). */
+/** One poll at a time; a failed one leaves what was known (and is logged), and lastReadAt where it
+ *  was, so the fence comes down on time. */
 function pollOnce(): Promise<void> {
   if (!pollingOn) return Promise.resolve();
-  polling ??= poll().catch((e) => { console.warn('[browsers] live: handoff poll failed:', (e as Error).message); })
+  polling ??= step(poll).catch((e) => { console.warn('[browsers] live: handoff poll failed:', (e as Error).message); })
     .finally(() => { polling = null; });
   return polling;
 }
@@ -181,23 +344,51 @@ function pollOnce(): Promise<void> {
 function track(ws: Ws) {
   sockets.add(ws);
   if (timer) return;
-  // What this process knows may be up to FRESH_MS old and the next poll is POLL_MS away: one now,
-  // unless the last is younger than a poll, so a handoff is read within two polls of its write.
-  if (Date.now() - lastPoll >= POLL_MS) void pollOnce();
+  // The next poll is POLL_MS away: one now, unless the last read is younger than a poll.
+  if (Date.now() - lastReadAt >= POLL_MS) void pollOnce();
   timer = setInterval(() => {
     for (const s of sockets) if (s.readyState >= 2) sockets.delete(s);
-    if (!sockets.size) { clearInterval(timer!); timer = null; return; }
+    if (!sockets.size) {
+      clearInterval(timer!); timer = null;
+      void step(goIdle).catch((e) => { console.warn('[browsers] live: idle note failed:', (e as Error).message); });
+      return;
+    }
     void pollOnce();
   }, POLL_MS);
   timer.unref?.();
 }
 
-/** Before a CDP connection opens: what this process knows of handoffs is at most FRESH_MS old.
- *  A database that does not answer lets the connection through (logged): the lock is the
- *  owner's own tool, and refusing every CDP connection on a database blip would be an outage. */
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Before a CDP connection opens: a read of the handoffs younger than FRESH_MS, waited for up to
+ *  CONNECT_READ_TIMEOUT_MS. A database that does not answer lets the connection open, and fenced
+ *  holds it as under block "all" until a read lands: refusing every CDP connection on a database
+ *  blip would be an outage, and letting one through unheld would skip a handoff it cannot see. */
 async function ensureFresh(): Promise<void> {
-  if (Date.now() - lastPoll < FRESH_MS) return;
-  await Promise.race([pollOnce(), new Promise((r) => setTimeout(r, CONNECT_READ_TIMEOUT_MS))]);
+  if (Date.now() - lastReadAt < FRESH_MS) return;
+  await Promise.race([pollOnce(), sleep(CONNECT_READ_TIMEOUT_MS)]);
+}
+
+/** A read sent after `t` (a later millisecond) has landed: waited for up to CONNECT_READ_TIMEOUT_MS. */
+async function readSince(t: number): Promise<boolean> {
+  const end = Date.now() + CONNECT_READ_TIMEOUT_MS;
+  while (pollingOn && lastReadAt <= t) {
+    const left = end - Date.now();
+    if (left <= 0) return false;
+    // A poll sent in t's own millisecond does not count: wait out the millisecond first.
+    if (Date.now() <= t) { await sleep(1); continue; }
+    const before = lastReadAt;
+    await Promise.race([pollOnce(), sleep(left)]);
+    if (lastReadAt === before && lastReadAt <= t) await sleep(Math.min(100, Math.max(0, end - Date.now())));
+  }
+  return true;
+}
+
+/** This process may be missing a handoff whose input is open: its last read that landed was sent
+ *  FENCE_AFTER_MS ago or more (or it never read). Never while the poll is off (a test that sets
+ *  the handoffs itself). */
+function fenced(now = Date.now()): boolean {
+  return pollingOn && now - lastReadAt >= FENCE_AFTER_MS;
 }
 
 // ── the upgrade ─────────────────────────────────────────────────────────────
@@ -227,7 +418,11 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     if (rev.length) return refused('revoked');
     if (link.h) {
       await ensureFresh();
-      if (gates.get(link.s)?.id !== link.h) return refused('handoff-ended');
+      if (gates.get(link.s)?.id !== link.h) {
+        // Started on another process after this one's last read: one more read before refusing.
+        if (!(await readSince(Date.now()))) return refused('unavailable', 503);
+        if (gates.get(link.s)?.id !== link.h) return refused('handoff-ended');
+      }
     }
     // Rotate moves the port's generation: every link minted before it is gone with it.
     const minted = await mintExposedPortUrl(link.s, BROWSER_PORT, 60);
@@ -246,12 +441,14 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
 }
 
 /** Marks an upgraded socket's data before its edge leg is prepared. Async: an agent's waits for
- *  a fresh read of the handoffs (ensureFresh). */
+ *  a fresh read of the handoffs (ensureFresh), and opens fenced if none lands. */
 export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims): Promise<void> {
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
   if (link) {
     const sessions = new Map();
-    const live: LiveState = { link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false, input: [] };
+    const live: LiveState = {
+      link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false, input: [], inputBytes: 0,
+    };
     const own: Own = { next: -1, pending: new Set(), remap: new Map() };
     d.cdp = { live, own };
     d.wrapClient = (ws) => {
@@ -301,8 +498,8 @@ function remappedAnswer(own: Own, m: any): any {
 /** block "all": an answer to a command the agent sent before the handoff (a Runtime.evaluate
  *  awaiting a promise, say) resolves with what the page holds now: it is withheld, with an error
  *  the agent's client can retry on, so nothing waits for it forever. */
-const withheld = (m: any, gateId: string) => JSON.stringify({
-  id: m.id, error: { code: -32000, message: `the answer is withheld: a person has control of this browser (handoff ${gateId}); send the command again once it ends` },
+const withheld = (m: any, hold: Hold) => JSON.stringify({
+  id: m.id, error: { code: -32000, message: `the answer is withheld: ${hold.who}; send the command again ${hold.again}` },
   ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
 });
 
@@ -326,8 +523,25 @@ function activeGate(sbxId: string): HandoffRecord | undefined {
   return g && g.expires_at >= new Date().toISOString() ? g : undefined;
 }
 
-/** An agent's client: Chromium's messages as they came, but while a handoff is active, through
- *  liveScope.ts gateEvent. A dropped message counts as delivered (1 byte), as on a live link.
+/** What holds an agent's connection, and how it reads: the handoff active on its browser, or,
+ *  while this process is fenced, a hold of its own under block "all". */
+type Hold = Gate & { who: string; again: string };
+function agentHold(sbxId: string): Hold | undefined {
+  const g = activeGate(sbxId);
+  if (g) {
+    const who = `a person has control of this browser (handoff ${g.id})`;
+    return { id: g.id, block: g.block, who, again: 'once it ends', held: `${who}; retry once it ends` };
+  }
+  const now = Date.now();
+  if (!fenced(now)) return undefined;
+  const who = 'this control plane cannot rule out that a person has control of this browser: '
+    + (lastReadAt ? `its last read of the handoffs that landed was sent ${((now - lastReadAt) / 1000).toFixed(1)} s ago` : 'it has no read of the handoffs yet')
+    + ' (its database is not answering), so it holds every agent until a read lands';
+  return { id: 'unconfirmed', block: 'all', who, again: 'in a few seconds', held: `${who}; retry in a few seconds` };
+}
+
+/** An agent's client: Chromium's messages as they came, but while a handoff is active (or this
+ *  process is fenced), through liveScope.ts gateEvent. A dropped message counts as delivered (1 byte), as on a live link.
  *  Under block "all" a screencast frame (one the agent started before the handoff, or Playwright's
  *  video) is dropped and acked by the relay, so Chromium keeps its stream going for after. The
  *  answers to the relay's own acks never reach the agent, during the handoff or after it. */
@@ -335,7 +549,7 @@ function agentClient(ws: Ws, own: Own) {
   return {
     data: ws.data,
     send: (msg: string | Uint8Array) => {
-      const gate = activeGate(ws.data.sbxId);
+      const gate = agentHold(ws.data.sbxId);
       if (!gate && !own.pending.size && !own.remap.size) return ws.send(msg);
       // Chromium sends text. A binary message is judged as the text it carries, as a live link's
       // are (cdpMessage): passed on as it came, it would skip the gate.
@@ -350,7 +564,7 @@ function agentClient(ws: Ws, own: Own) {
         // Only an answer to a command sent on during the handoff (a relay id) passes; any other
         // answer is to one sent before it, whatever id it reuses.
         if (back) return ws.send(stripAnswer(back));
-        if (o !== undefined && o.method === undefined && o.id !== undefined) return ws.send(withheld(o, gate.id));
+        if (o !== undefined && o.method === undefined && o.id !== undefined) return ws.send(withheld(o, gate));
       } else if (back) return ws.send(JSON.stringify(back));
       const out = judgeEvent(o, m, gate.block);
       return out === null ? 1 : ws.send(out);
@@ -443,9 +657,9 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
     liveCommand(ws, tag.live, t, m);
     return true;
   }
-  const gate = activeGate(ws.data.sbxId);
+  const gate = agentHold(ws.data.sbxId);
   if (!gate) return false;
-  const v = gateCommand(text(message), { id: gate.id, block: gate.block });
+  const v = gateCommand(text(message), gate);
   if ('reply' in v) { try { ws.send(v.reply); } catch { /* closed */ } }
   else forwardSandboxProxyMessage(ws, gate.block === 'all' ? remapped(tag.own, v.forward) : v.forward);
   return true;
@@ -463,52 +677,115 @@ function liveCommand(ws: Ws, live: LiveState, t: string, m: any) {
  *  front, a reload, a dialog's answer) and the history read. Derived, so a method added to the
  *  control scope is held too. */
 const HANDS = new Set(CONTROL_METHODS.filter((x) => !VIEW_METHODS.includes(x)));
-/** Held input past this many messages is refused (a client sending without reading). */
+/** Held input past this many messages, or bytes, is refused (a client sending without reading).
+ *  A person's input is under 1 KiB a message. */
 const INPUT_HELD_MAX = 1024;
+const INPUT_HELD_MAX_BYTES = 256 << 10;
+
+/** A handoff's control links take input: every other process acked it (opened), or input_at. */
+const inputOpen = (g: HandoffRecord) => opened.has(g.id) || Date.now() >= handoffInputAt(g);
 
 /**
- * A handoff's first HANDOFF_SETTLE_MS: a control link's input waits here until the record's
- * input_at, when every control-plane process has read the handoff and holds the agent's
- * connections; before it, an agent connected through another process could still see what the
- * person types, as frames, console messages and Network events. It then goes on in the order it
- * came, each judged by the scope as it goes. Once one is held, the input after it waits behind it.
- * True when `m` was held (or refused: too much held).
+ * A handoff's first moments: a control link's input waits here until the handoff's input opens
+ * (inputOpen; the invariant at the top), by when every control-plane process has read the
+ * handoff or holds every agent it has (fenced); before it, an agent connected through another
+ * process could still see what the person types, as frames, console messages and Network events.
+ * It then goes on in the order it came, each judged by the scope as it goes. Once one is held, the
+ * input after it waits behind it. Held for one handoff: if that one ends first, what waited for it
+ * is refused, never sent. True when `m` was held (or refused: too much held).
  */
 function holdInput(ws: Ws, live: LiveState, t: string, m: any): boolean {
   if (live.link.m !== 'control' || typeof m?.method !== 'string' || !HANDS.has(m.method)) return false;
   if (!live.input.length) {
     const gate = activeGate(live.link.s);
-    if (!gate || Date.now() >= handoffInputAt(gate)) return false;
+    if (!gate || inputOpen(gate)) return false;
+    live.inputFor = gate.id;
   }
-  if (live.input.length >= INPUT_HELD_MAX) {
+  const bytes = Buffer.byteLength(t);
+  if (live.input.length >= INPUT_HELD_MAX || live.inputBytes + bytes > INPUT_HELD_MAX_BYTES) {
     const gate = activeGate(live.link.s);
-    const until = gate ? ` until ${new Date(handoffInputAt(gate)).toISOString()}` : '';
-    send(ws, {
-      id: Number.isSafeInteger(m.id) ? m.id : 0,
-      error: { code: -32000, message: `${m.method} is refused: a handoff is taking control of this browser, input waits${until}, and too much is waiting; send it again then` },
-      ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
-    });
+    const until = gate && gate.id === live.inputFor ? ` until ${new Date(handoffInputAt(gate)).toISOString()} at the latest` : '';
+    refuse(ws, m, `a handoff is taking control of this browser, input waits${until}, and too much is waiting; send it again then`);
     return true;
   }
   live.input.push(t);
+  live.inputBytes += bytes;
   armInput(ws, live);
   return true;
 }
 
+const refuse = (ws: Ws, m: any, why: string) => send(ws, {
+  id: Number.isSafeInteger(m?.id) ? m.id : 0, error: { code: -32000, message: `${m?.method} is refused: ${why}` },
+  ...(typeof m?.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
+});
+
+/** Held input goes on at input_at (a timer), or sooner once the acks allow it (watchAcks). */
 function armInput(ws: Ws, live: LiveState) {
   if (live.inputTimer) return;
   const gate = activeGate(live.link.s);
-  live.inputTimer = setTimeout(() => { live.inputTimer = undefined; releaseInput(ws, live); }, gate ? Math.max(0, handoffInputAt(gate) - Date.now()) : 0);
+  const mine = gate && gate.id === live.inputFor && !inputOpen(gate) ? gate : undefined;
+  const wait = mine ? Math.max(0, handoffInputAt(mine) - Date.now()) : 0;
+  live.inputTimer = setTimeout(() => { live.inputTimer = undefined; releaseInput(ws, live); }, wait);
   live.inputTimer.unref?.();
+  if (mine) watchAcks(live.link.s, mine.id);
 }
 
-/** At input_at: the held input goes on, in order. A connection gone takes it with it; a handoff
- *  started meanwhile, with a later input_at, holds it on. */
+const waitsFor = (id: string) => [...sockets].some((ws) => { const l = tagOf(ws)?.live; return !!l && l.inputFor === id && l.input.length > 0; });
+let ackCheckWarnedAt = 0;
+
+/** While input waits for a handoff, the other processes' acks every ACK_CHECK_MS (the first at once):
+ *  once they allow it, the input opens on this process and every link's held input goes on. Stops
+ *  when nothing waits, the input opened (at input_at), or the handoff ended. Off with the poll. */
+function watchAcks(sbx: string, id: string) {
+  if (!pollingOn || watching.has(id)) return;
+  watching.add(id);
+  void (async () => {
+    try {
+      for (;;) {
+        const gate = activeGate(sbx);
+        if (!gate || gate.id !== id || !gate.written_at || inputOpen(gate) || !waitsFor(id)) return;
+        let ok = false;
+        try { ok = await acksAllow(gate.written_at); } catch (e) {
+          if (Date.now() - ackCheckWarnedAt > 10_000) { ackCheckWarnedAt = Date.now(); console.warn('[browsers] live: ack check failed:', (e as Error).message); }
+        }
+        if (ok && activeGate(sbx)?.id === id) {
+          opened.add(id);
+          for (const ws of [...sockets]) {
+            const live = tagOf(ws)?.live;
+            if (!live || live.inputFor !== id || !live.input.length) continue;
+            clearTimeout(live.inputTimer);
+            live.inputTimer = undefined;
+            releaseInput(ws, live);
+          }
+          return;
+        }
+        await new Promise((r) => { const t = setTimeout(r, ACK_CHECK_MS); t.unref?.(); });
+      }
+    } finally { watching.delete(id); }
+  })();
+}
+
+/** Held input that will not go: each message answered with why, none sent. */
+function refuseInput(ws: Ws, live: LiveState, why: string) {
+  clearTimeout(live.inputTimer);
+  live.inputTimer = undefined;
+  for (const t of live.input.splice(0)) refuse(ws, parseMessage(t), `${why}; it was not sent`);
+  live.inputBytes = 0;
+  live.inputFor = undefined;
+}
+
+/** Once the input opens: the held input goes on, in order. A connection gone takes it with it; a
+ *  handoff that ended first (or was replaced) refuses it; one whose input has not opened (input_at
+ *  moved later) holds it on. */
 function releaseInput(ws: Ws, live: LiveState) {
-  if (ws.readyState >= 2) { live.input.length = 0; return; }
+  if (ws.readyState >= 2) { live.input.length = 0; live.inputBytes = 0; live.inputFor = undefined; return; }
   const gate = activeGate(live.link.s);
-  if (gate && Date.now() < handoffInputAt(gate)) { armInput(ws, live); return; }
-  for (const t of live.input.splice(0)) liveCommand(ws, live, t, parseMessage(t));
+  if (!gate || gate.id !== live.inputFor) { refuseInput(ws, live, `the handoff it waited for (${live.inputFor}) ended before it took control`); return; }
+  if (!inputOpen(gate)) { armInput(ws, live); return; }
+  const held = live.input.splice(0);
+  live.inputBytes = 0;
+  live.inputFor = undefined;
+  for (const t of held) liveCommand(ws, live, t, parseMessage(t));
 }
 
 /**
@@ -547,10 +824,28 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
 
 /** Tests: what this process knows, and a way to start clean. */
 export const _test = {
-  gates, sockets, pollOnce, started, ended, revoked,
-  markFresh() { lastPoll = Date.now(); },
+  gates, sockets, pollOnce, started, ended, revoked, opened, ackKey, acksAllow,
+  FENCE_AFTER_MS, ACK_GAP_MS, STALE_ACK_MS,
+  /** This process has just read the handoffs. */
+  markFresh() { lastReadAt = Date.now(); },
+  setLastReadAt(t: number) { lastReadAt = t; },
+  lastReadAt: () => lastReadAt,
+  setAckSentAt(t: number) { ackSentAt = t; },
+  ackSentAt: () => ackSentAt,
+  fenced: () => fenced(),
+  /** As when the last CDP connection closes. */
+  goIdle: () => step(goIdle),
+  /** The poll's database client (a fake that is slow or fails); null: the real one. */
+  setPollDb(c: Exec | null) { pollClient = c; },
+  /** A client made as the poll's own is, for a test's wrapper around it. */
+  makePollDb,
   setDiscoveryStartMs(ms: number) { discoveryStartMs = ms; },
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */
   setPolling(on: boolean) { pollingOn = on; },
-  reset() { gates.clear(); sockets.clear(); lastPoll = 0; pollingOn = true; discoveryStartMs = 10_000; if (timer) { clearInterval(timer); timer = null; } },
+  reset() {
+    gates.clear(); sockets.clear(); opened.clear(); watching.clear();
+    lastReadAt = 0; ackSentAt = -Infinity; gcAt = 0; steps = Promise.resolve();
+    pollingOn = true; discoveryStartMs = 10_000; polling = null; pollClient = null;
+    if (timer) { clearInterval(timer); timer = null; }
+  },
 };
