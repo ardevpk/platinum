@@ -36,10 +36,14 @@ const kills: (() => void)[] = [];
 afterAll(() => { for (const k of kills) { try { k(); } catch { /* gone */ } } rmSync(root, { recursive: true, force: true }); });
 const version = chrome ? /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome, '--version']).stdout.toString())?.[1] ?? '' : '';
 
+/** A port below Linux's ephemeral range (32768-60999) that nothing listens on now: an outgoing
+ *  connection of a test running beside this one takes its local port from that range (#3934). */
 function freePort(): number {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const p = l.port; l.stop(true);
-  return p;
+  for (let i = 0; i < 50; i++) {
+    const p = 30000 + Math.floor(Math.random() * 2000);
+    try { const l = Bun.listen({ hostname: '127.0.0.1', port: p, socket: { data() {} } }); l.stop(true); return p; } catch { /* taken */ }
+  }
+  throw new Error('no free port below the ephemeral range');
 }
 
 type Seen = { inner: number[]; outer: number[]; screen: number[]; layout: number[]; media: boolean };

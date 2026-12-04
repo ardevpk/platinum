@@ -3,8 +3,26 @@
   "feature": "browser-recording",
   "pr": 4031,
   "commit": "edc600b7373be293d661a58a3ab45bb6ce2b6997",
-  "claim": "Browsers record the agent's tab as H.264 MP4 with no screencast: a recorded animating page on the guest drew 54-60 fps, against 37-39 under the screencast recorder.",
+  "claim": "Browsers record the visible agent tab as H.264 MP4 with no screencast: a recorded animating page drew 54-60 fps against 37-39 before, and a hidden tab 0 frames against 188.",
   "metrics": [
+    {
+      "name": "animation frames a hidden background tab ran while recorded (Dev guest, Chromium 155.0.8059.84)",
+      "unit": "frames",
+      "before": 188,
+      "after": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "scratchpad 4031/guest-bgtab.cjs run as root in a Dev guest (managed US proxy) via /v1/sandboxes/:id/exec: a red tab calling history.replaceState every 300 ms behind a blue front tab for 6 s; before = 731511180's recorder.cjs (the head the review read), after = 9fc843210's (less its 40 ms end-frame guard, added after the run); 0 without any recorder"
+    },
+    {
+      "name": "frames of the background tab recorded after the front tab opened (Dev guest, Chromium 155)",
+      "unit": "frames",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "the same run as the row above: frames decoded and averaged to one pixel; before 2 red and 0 blue, after 0 red and 2 blue"
+    },
     {
       "name": "frames a second an animating page drew while recorded, worst 2-second window (Dev guest, Chromium 155.0.8059.84, 2 vCPU)",
       "unit": "fps",
@@ -51,6 +69,22 @@
     }
   ],
   "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (review: background tab, holds, deleted, restricted)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/recorder.e2e.test.ts (12 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 731511180's recorder.cjs the 4 new tests fail: a hidden tab ran 212 animation frames and 2 red frames were recorded; a recording was made under a handoff's hold; the recorder exited when its directory was deleted; a restricted browser recorded a 127.0.0.1 tab."
+    },
+    {
+      "id": "apps/api/src/browsers/recordings.int.test.ts and recordingLifecycle.int.test.ts (review fixes)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts src/browsers/recordingLifecycle.int.test.ts on clones of a migrated platinum_test_br4031 (8 pass 0 fail each)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each fix reverted alone fails its test: 64 MiB chunk cap, no length cut, no pass budget, no org cap, config limits, billing per chunk, rows dropped on a failed delete, no handoff re-assert on resume, no 30 s margin (9 of 9)."
+    },
     {
       "id": "apps/api/src/browsers/recordingGuest.test.ts",
       "kind": "unit",
