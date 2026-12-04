@@ -196,20 +196,33 @@ func (l vmRateLimits) tapRateLimitCmds(tap string) []string {
 	if s.TapRxMbps == 0 && s.TapTxMbps == 0 {
 		return nil
 	}
-	police := func(dir string, mbps uint64) string {
+	police := func(dir string, mbps, overhead uint64) string {
 		// burst = one second at rate, as CH's bucket (size = rate, refill 1 s).
-		return fmt.Sprintf("filter add dev %s %s pref 1 matchall action police rate %dbit burst %d conform-exceed drop",
-			tap, dir, mbps*1_000_000, mbpsToBytes(mbps))
+		return fmt.Sprintf("filter add dev %s %s pref 1 matchall action police rate %dbit burst %d overhead %d conform-exceed drop",
+			tap, dir, mbps*1_000_000, mbpsToBytes(mbps), overhead)
 	}
 	cmds := []string{fmt.Sprintf("qdisc add dev %s clsact", tap)}
 	if s.TapTxMbps > 0 {
-		cmds = append(cmds, police("ingress", s.TapTxMbps))
+		cmds = append(cmds, police("ingress", s.TapTxMbps, tapIngressOverhead))
 	}
 	if s.TapRxMbps > 0 {
-		cmds = append(cmds, police("egress", s.TapRxMbps))
+		cmds = append(cmds, police("egress", s.TapRxMbps, tapEgressOverhead))
 	}
 	return cmds
 }
+
+// The police must count a packet as CH's bucket does, or it is looser than CH
+// for small packets. CH charges every frame with the virtio-net header it moves
+// through the TAP fd (net_util/src/queue_pair.rs: the writev/readv result,
+// virtio_net_hdr_v1 = 12 bytes, v52.0). tc charges qdisc_pkt_len: on ingress
+// that is the frame WITHOUT its 14-byte Ethernet header (the kernel has already
+// pulled it), on egress the whole frame. Without these a guest's TX police at
+// N Mb/s passed 40-90% more minimum-size packets per second than CH at N Mb/s:
+// a 60-byte SYN is 86 bytes to CH and 60 to an unadjusted ingress police.
+const (
+	tapIngressOverhead = 14 + 12 // guest TX: Ethernet header + virtio-net header
+	tapEgressOverhead  = 12      // guest RX: virtio-net header
+)
 
 // tcBatch runs tc commands, in order, in one process. A var for tests.
 var tcBatch = func(lines []string) ([]byte, error) {

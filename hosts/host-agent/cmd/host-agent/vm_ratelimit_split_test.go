@@ -86,7 +86,7 @@ func TestVMNetSplitRxAboveTx(t *testing.T) {
 	}
 	want := []string{
 		"qdisc add dev " + rlTap + " clsact",
-		"filter add dev " + rlTap + " ingress pref 1 matchall action police rate 500000000bit burst 62500000 conform-exceed drop",
+		"filter add dev " + rlTap + " ingress pref 1 matchall action police rate 500000000bit burst 62500000 overhead 26 conform-exceed drop",
 	}
 	if got := lim.tapRateLimitCmds(rlTap); !reflect.DeepEqual(got, want) {
 		t.Errorf("tc = %q\n want %q", got, want)
@@ -102,7 +102,7 @@ func TestVMNetSplitTxAboveRx(t *testing.T) {
 	}
 	want := []string{
 		"qdisc add dev " + rlTap + " clsact",
-		"filter add dev " + rlTap + " egress pref 1 matchall action police rate 250000000bit burst 31250000 conform-exceed drop",
+		"filter add dev " + rlTap + " egress pref 1 matchall action police rate 250000000bit burst 31250000 overhead 12 conform-exceed drop",
 	}
 	if got := lim.tapRateLimitCmds(rlTap); !reflect.DeepEqual(got, want) {
 		t.Errorf("tc = %q\n want %q", got, want)
@@ -232,6 +232,28 @@ func TestEveryTapCreationAppliesTheSplitCap(t *testing.T) {
 	for _, fn := range []string{"func createTapLink(", "func setupTAPDetached("} {
 		if !strings.Contains(funcBody(t, src, fn), "applyTapRateLimit(tapName)") {
 			t.Errorf("%s does not call applyTapRateLimit", fn)
+		}
+	}
+}
+
+// The TAP police charges each packet what CH's bucket charges it: the frame
+// plus the 12-byte virtio-net header. tc counts an ingress packet without its
+// 14-byte Ethernet header and an egress one with it, so ingress (guest TX)
+// adds 26 and egress (guest RX) 12. Without it a TX police passed far more
+// small packets per second than CH would at the same rate.
+func TestVMNetSplitPoliceChargesLikeCH(t *testing.T) {
+	for _, c := range []struct{ net, rx, tx string }{
+		{"500", "700", ""}, {"500", "1000", ""}, {"500", "0", ""},
+		{"", "250", "700"}, {"500", "", "0"}, {"100", "900", "50"},
+	} {
+		setVMNetEnv(t, c.net, c.rx, c.tx)
+		for _, line := range vmRateLimitsFromEnv().tapRateLimitCmds(rlTap) {
+			switch {
+			case strings.Contains(line, " ingress ") && !strings.Contains(line, " overhead 26 "):
+				t.Errorf("%+v: ingress police %q lacks overhead 26", c, line)
+			case strings.Contains(line, " egress ") && !strings.Contains(line, " overhead 12 "):
+				t.Errorf("%+v: egress police %q lacks overhead 12", c, line)
+			}
 		}
 	}
 }
