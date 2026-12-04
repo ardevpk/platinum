@@ -135,6 +135,8 @@ const spawning = new Map<string, Promise<void>>();
 const reapingHere = new Set<string>();
 /** (org, pool)s whose last spawn failed: when the next may try. */
 const cooldown = new Map<string, { until: number; failures: number }>();
+/** Start traces whose spawn was paced here: the next spawn that takes one records itself as the retry (runners/trace.ts). */
+const pacedTraces = new Set<string>();
 /** (org, repo, label)s a wake named since the last pass: their spawns say 'webhook'. */
 const woken = new Set<string>();
 const keyOf = (orgId: string, repo: string, label: string) => `${orgId}|${repo}|${label}`;
@@ -349,8 +351,11 @@ async function startSpawn(orgId: string, repo: Repo, l: Label, tpl: SpawnTemplat
     decidedAt, createRequestedAt: new Date(), spawnWhy: why, ...(trace ? { traceId: trace } : {}),
   }).returning();
   // The pass that decided it (its start), and the row: the first of this VM's start trace (runners/trace.ts).
-  span(vm!.traceId, 'controller.pass', decidedAt, { orgId, attrs: { why } });
-  span(vm!.traceId, 'spawn.row', vm!.createRequestedAt, { orgId, attrs: { runner: runnerName } });
+  // A trace whose earlier spawn was paced keeps that one's spans; this one is its retry.
+  const retry = vm!.traceId ? pacedTraces.has(vm!.traceId) : false;
+  if (retry) pacedTraces.delete(vm!.traceId!);
+  span(vm!.traceId, retry ? 'spawn.retry.pass' : 'controller.pass', decidedAt, { orgId, attrs: { why } });
+  span(vm!.traceId, retry ? 'spawn.retry' : 'spawn.row', vm!.createRequestedAt, { orgId, attrs: { runner: runnerName } });
   const p = spawn(vm!, l, tpl, repo).finally(() => spawning.delete(runnerName));
   spawning.set(runnerName, p);
 }
@@ -471,6 +476,8 @@ class Paced extends Error {}
  * and the pool does not cool down.
  */
 async function pace(vm: Vm, answer: string): Promise<void> {
+  span(vm.traceId, 'spawn.paced', Date.now(), { orgId: vm.orgId, attrs: { answer: answer.slice(0, 200) } });
+  if (vm.traceId) { pacedTraces.add(vm.traceId); if (pacedTraces.size > 1_000) pacedTraces.delete(pacedTraces.values().next().value!); }
   await db.delete(runnerVms).where(and(eq(runnerVms.sandboxId, vm.sandboxId), eq(runnerVms.state, 'creating')));
   console.log(`[runners] spawn of ${vm.runnerName} (${vm.repo} ${vm.label}) paced, the next pass tries again: ${answer}`);
 }
@@ -951,7 +958,7 @@ export async function spawnsSettled(): Promise<void> {
 
 /** Forget all in-process state, as a fresh process would. */
 export function resetRunnerController(): void {
-  spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear();
+  spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear(); pacedTraces.clear();
   resetSafetyPoll(); resetSpawnRate();
   ledLastPass = false; fullDue = true;
 }

@@ -23,7 +23,8 @@ type Call = { method: string; path: string; body?: any };
 const calls: Call[] = [];
 const stdin = new Map<string, string>();                  // sandbox id → what run-job.sh was fed
 let refuseStdin = false;
-let refuseDisk = false;                                    // a create that asks for a volume answers 409 template_lacks_volume_support
+let refuseDisk = false;
+let paceCreates = 0;                                       // the next N creates answer 429 pool_exceeded                                    // a create that asks for a volume answers 409 template_lacks_volume_support
 const exited = new Set<string>();                          // sandbox ids whose run-job.sh has exited 0
 const guestTrace = new Map<string, () => string>();        // sandbox id → what the start trace's exec prints
 
@@ -33,6 +34,7 @@ mock.module('../compat/core/dispatch', () => ({
     calls.push({ method, path, body });
     const id = path.split('/')[1] ?? '';
     if (method === 'POST' && path === '/') {
+      if (paceCreates > 0) { paceCreates--; return { status: 429, body: { error: 'org resource pool exhausted', code: 'pool_exceeded' } }; }
       if (refuseDisk && body.volumes) return { status: 409, body: { error: 'no volumes on this template', code: 'template_lacks_volume_support' } };
       const sid = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
       await pg`UPDATE sandboxes SET metadata = ${pg.json(body.metadata)} WHERE id = ${sid}`;
@@ -181,7 +183,7 @@ beforeEach(async () => {
   await pg`DELETE FROM runner_sticky_leases WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_sticky_disks WHERE org_id = ${org}`;
   calls.length = 0; stdin.clear(); registered.clear(); busyAtGitHub.clear(); exited.clear(); guestTrace.clear(); refuseStdin = false;
-  refuseDisk = false; volOps.length = 0;
+  refuseDisk = false; paceCreates = 0; volOps.length = 0;
 });
 afterAll(async () => {
   globalThis.fetch = realFetch;
@@ -861,4 +863,19 @@ dbTest('a job\'s start trace: the webhook, the controller, the host command, the
   expect(by2.get('github.setup')!.at).toBe(started);
   expect(by2.get('github.first_step')!.at).toBe(new Date(sentAt + 7000).toISOString());
   expect(t2.total_ms).toBe(Date.parse(by2.get('github.first_step')!.aligned) - queuedAt);
+}, 30_000);
+
+dbTest('a paced spawn and its retry are both in the job\'s start trace', async () => {
+  const { jobTrace, flushSpans } = await import('./trace');
+  const [job] = await queue();
+  paceCreates = 1;
+  await pass();
+  expect((await vms()).length).toBe(0);
+  await pass();
+  const [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'idle', trace_id: `job-${job}` });
+  await flushSpans();
+  const names = (await jobTrace(String(job)))!.spans.map((x) => x.span);
+  for (const n of ['controller.pass', 'spawn.row', 'spawn.paced', 'spawn.retry.pass', 'spawn.retry', 'sandbox.create.answered']) expect(names).toContain(n);
+  expect(names.indexOf('spawn.paced')).toBeLessThan(names.indexOf('spawn.retry'));
 }, 30_000);

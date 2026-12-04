@@ -243,7 +243,8 @@ export async function collectTrace(vm: TracedVm, exec: Exec): Promise<void> {
 
 /** The stages in the order a start goes through them; a segment is two neighbours both present. */
 export const STAGES = [
-  'github.queued', 'webhook.received', 'job.recorded', 'controller.pass', 'spawn.row', 'sandbox.create.answered',
+  'github.queued', 'webhook.received', 'job.recorded', 'controller.pass', 'spawn.row', 'spawn.paced', 'spawn.retry.pass', 'spawn.retry',
+  'sandbox.create.answered',
   'hostcmd.queued', 'hostcmd.picked', 'host.recv', 'hostcmd.acked', 'host.materialize.start', 'host.materialize.end',
   'host.launch', 'host.launched', 'guest.kernel', 'guest.init', 'host.guest.answer', 'host.guest.ready', 'host.done',
   'hostcmd.finished', 'jit.minted', 'sandbox.running.seen', 'runjob.started', 'guest.runjob.start', 'runjob.fed',
