@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-files",
   "pr": 4033,
-  "commit": "e965b258562d8747c9ec6cb16a485377c2a852df",
-  "claim": "A browser keeps every file its pages download (2 of 2 Playwright downloads kept, 0 before) and serves it by API; files put in by API go on a file input, restricted CDP included.",
+  "commit": "f2bfea81ce40403b5d9b40e25a768a0c4c28b2c9",
+  "claim": "A browser keeps every file its pages download (2 of 2 Playwright downloads kept, 0 before) within its caps and serves it by API; files put in by API go on a file input, restricted CDP included.",
   "metrics": [
     {
       "name": "files a page downloaded (a link click, the client set no download behavior) found in the downloads directory",
@@ -12,7 +12,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "apps/api: PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1200/chrome-linux64/chrome (Chrome for Testing 143) bun test src/browsers/guest/files.e2e.test.ts -t 'a page downloads a file': with cdp-proxy.cjs from gh/main 533c85c92 the file never reached the directory in 10 s (Expected true, Received false); at e965b258562d it is listed and read back with the same sha256"
+      "source": "apps/api: PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1200/chrome-linux64/chrome (Chrome for Testing 143) bun test src/browsers/guest/files.e2e.test.ts -t 'a page downloads a file': with cdp-proxy.cjs from gh/main 533c85c92 the file never reached the directory in 10 s (Expected true, Received false); at f2bfea81ce40 it is listed and read back with the same sha256"
     },
     {
       "name": "Playwright 1.57 connectOverCDP downloads (default context and a context it made) kept in the downloads directory",
@@ -24,6 +24,24 @@
       "source": "node script (playwright-core 1.57.0, Node 22) clicking a Content-Disposition attachment link in each context against Chromium 143 behind cdp-proxy.cjs: gh/main 533c85c92 proxy 2 download events, 0 files kept; this branch 2 files kept (invoices.csv, invoices (1).csv)"
     },
     {
+      "name": "bytes kept after 5 downloads of 900 KiB ran at once under a 2 MiB total cap (test caps)",
+      "unit": "bytes",
+      "before": 4608000,
+      "after": 1843200,
+      "n": 3,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/guest/files.e2e.test.ts -t 'caps: downloads running': with cdp-proxy.cjs at 0450179b2 (each download checked against the folder as it began) all 5 kept, 4608000 bytes (Expected <= 2097152); at f2bfea81ce40, 3 runs, 1843200 bytes (2 files) each, the rest cancelled while running"
+    },
+    {
+      "name": "files left in Chromium's own download folder after a client set a download behavior and left",
+      "unit": "files",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/guest/files.e2e.test.ts -t 'a client that set a download behavior': at 0450179b2 the download went to $HOME/Downloads and stayed there (copied, not moved); at f2bfea81ce40 the injector set its behavior again after the close, and the folder is empty"
+    },
+    {
       "name": "GET /v1/browsers/:id/downloads on a running browser",
       "unit": "http status",
       "before": 404,
@@ -31,7 +49,7 @@
       "n": 1,
       "where_before": "dev",
       "where_after": "local",
-      "source": "before: verify/giga giga.py run --target dev --check browsers.files against api-dev.platinum.dev at main (run 20261204T114718-7f6a5a: GET downloads -> 404 no such route); after: apps/api bun test src/api/browserFiles.int.test.ts on Postgres 18 at e965b258562d"
+      "source": "before: verify/giga giga.py run --target dev --check browsers.files against api-dev.platinum.dev at main (run 20261204T114718-7f6a5a: GET downloads -> 404 no such route); after: apps/api bun test src/api/browserFiles.int.test.ts on Postgres 18 at f2bfea81ce40"
     },
     {
       "name": "restricted CDP DOM.setFileInputFiles naming a file uploaded by the API, forwarded to Chromium",
@@ -40,25 +58,32 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "apps/api: bun test src/browsers/guest/cdp-filter.test.ts -t 'a file input takes only': with cdp-filter.cjs from gh/main 533c85c92 the command was answered by the filter and not forwarded (JSON Parse error on the missing forward); at e965b258562d forwarded, and 17 other paths refused with -32602"
+      "source": "apps/api: bun test src/browsers/guest/cdp-filter.test.ts -t 'a file input takes only': with cdp-filter.cjs from gh/main 533c85c92 the command was answered by the filter and not forwarded (JSON Parse error on the missing forward); at f2bfea81ce40 forwarded, and 17 other paths refused with -32602"
     },
     {
       "name": "headful template entrypoint length under bun 1.4.2 (TEMPLATE_CMD_MAX 16384)",
       "unit": "characters",
-      "after": 16183,
+      "after": 15613,
       "n": 1,
       "where": "local",
-      "source": "mise exec bun@1.4.2 -- bun -e printing HEADFUL_TEMPLATE_BUILD.entrypoint.length at e965b258562d (headless 15714); image.test.ts asserts both stay within the cap"
+      "source": "mise exec bun@1.4.2 -- bun -e printing HEADFUL_TEMPLATE_BUILD.entrypoint.length at f2bfea81ce40 (headless 15304): Chromium's loop, the boot steps and the restricted policy's write are sourced from the guest bundle; image.test.ts asserts both stay within the cap"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/browsers/guest/files.e2e.test.ts",
       "kind": "e2e",
-      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1200/chrome-linux64/chrome (Chrome for Testing 143) mise exec bun@1.4.2 -- bun test src/browsers/guest/files.e2e.test.ts (10 pass, 0 fail, 155 expect calls)",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1200/chrome-linux64/chrome (Chrome for Testing 143) mise exec bun@1.4.2 -- bun test src/browsers/guest/files.e2e.test.ts (15 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With gh/main's cdp-proxy.cjs the page's download never reached the downloads directory (Expected true, Received false). With the first rootDir (recursive 0700) the files root was 0700 (Expected 493, Received 448), which would have hidden uploads from Chromium's user."
+      "without_change": "With cdp-proxy.cjs from gh/main the page's download never reached the downloads directory (Expected true, Received false). With the code at 0450179b2, 5 of the 15 fail: parallel caps (4608000 bytes kept, Expected <= 2097152), a client's reset, a .crdownload name, the guest-side cut, the listing scope."
+    },
+    {
+      "id": "apps/api/src/browsers/files.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/files.test.ts (3 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
     },
     {
       "id": "apps/api/src/browsers/guest/cdp-filter.test.ts",
@@ -71,9 +96,10 @@
     {
       "id": "apps/api/src/api/browserFiles.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt_feat_browser_files_1796385060_14616 mise exec bun@1.4.2 -- bun test src/api/browserFiles.int.test.ts (6 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt_feat_browser_files_1796388045_25827 mise exec bun@1.4.2 -- bun test src/api/browserFiles.int.test.ts (7 pass, 0 fail)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "With files.ts, browserFiles.ts, service.ts and filesGuest.ts at 0450179b2: 4 of 7 fail, among them a sealed full-access browser's downloads served (200, Expected 403 profile_sealed), a browsers:read key listing downloads, and two concurrent uploads both passing the total."
     },
     {
       "id": "verify/giga/checks_browsers.py::browsers.files",
@@ -87,9 +113,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "e965b258562d",
+      "commit": "f2bfea81ce40",
       "result": "pass",
-      "detail": "Local at this commit: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; emit-openapi --check up to date; sdk-ts gen and sdk-py gen without drift; sdk-parity 151/151; 9 browser int files 91 pass; sdk-ts unit 110 pass; sdk-py test_unit 159 passed; mcp 263 pass 32 skip.",
+      "detail": "Local at this commit (bun 1.4.2): apps/api tsc clean but for the known main-only fingerprint.test.ts:143; emit-openapi --check up to date; sdk-ts gen and sdk-py gen without drift; sdk-parity 151/151; 9 browser int files 92 pass; sdk-ts unit 110 pass; sdk-py test_unit 159 passed; mcp 264 pass 32 skip.",
       "source": "commands and counts listed in the PR body's Tests table (bun 1.4.2, Postgres 18 on 127.0.0.1:55433, Python 3.12)"
     }
   ],
