@@ -714,7 +714,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/load-profile" -H "Authorizatio
 
 Either way Chromium restarts. Open tabs close, CDP connections drop, and the response says `chromium_restarted: true`; reconnect with the same CDP URL. Nothing of what the browser held is left: no tab can write its old cookies back, and its IndexedDB, caches and service workers are gone. On a local Chromium, emptying and loading a state took about 1.6 s.
 
-The browser keeps its fingerprint and proxy exit, and `profile_id` still names the profile it was created from. A `persist` browser loads only its own profile (`409 persist_profile_mismatch`) and keeps saving into it. A sealed profile marks the browser: from then on it saves only into sealed profiles. The response is the profile, as `save-profile` returns it.
+The browser keeps its fingerprint and proxy exit, and `profile_id` still names the profile it was created from. A `persist` browser loads only its own profile (`409 persist_profile_mismatch`) and keeps saving into it. A sealed profile marks the browser: from then on it saves only into sealed profiles. A sealed profile loads only into a browser whose sandbox the sandbox API never reached: after an exec, a file call, a terminal or an exposure, it fails with `409 profile_sealed`, because what those left behind could read the profile. Create a browser from the sealed profile instead. The response is the profile, as `save-profile` returns it.
 
 ### Upload or download a profile
 
@@ -792,7 +792,7 @@ Reads show a sealed profile with `exportable: false`.
 
 Sealing stops downloads through the API, directly, through another profile, or through the browser's sandbox. A browser is marked when it starts from a sealed profile, when it saves into one, and when its profile is sealed while it runs. A marked browser never saves into an exportable profile, and its sandbox refuses every call that reads its disk. Code that drives such a browser can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
 
-A browser started from a sealed profile is marked before its sandbox exists. A mark that comes later does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed. A profile sealed in another region marks this region's browsers after replication, usually within seconds.
+A browser started from a sealed profile is marked before its sandbox exists. A mark that comes later does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed, which is why `load-profile` refuses a sealed profile for such a browser. A profile sealed in another region marks this region's browsers after replication, usually within seconds.
 
 ### Full profiles
 
@@ -1306,7 +1306,7 @@ Errors use the standard `{ error, code }` shape.
 | `archive_invalid` | 400 | The archive is not a usable profile archive. The message says why. |
 | `profile_storage_unavailable` | 503 | Full profiles need object storage, which cannot be reached. Storage-state profiles still work. |
 | `profile_archive_busy` | 429 | Your organization already runs 2 archive uploads or full saves on this API node. Retry after `Retry-After` seconds. |
-| `profile_sealed` | 409 | You cannot make a sealed profile exportable again, or save a browser that holds a sealed profile's state into an exportable one. |
+| `profile_sealed` | 409 | You cannot make a sealed profile exportable again, save a browser that holds a sealed profile's state into an exportable one, or load a sealed profile into a browser the sandbox API reached. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB, or a full profile's archive is over its limit. |
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |

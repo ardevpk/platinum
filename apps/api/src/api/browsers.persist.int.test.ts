@@ -129,6 +129,7 @@ const { reapExpiredBrowsers } = await import('../browsers/expiry');
 const { __persistTest, startPersistStop } = await import('../browsers/persist');
 const { enforceIdleStop } = await import('../reconciler');
 const { flushAudit } = await import('../audit');
+const { sandboxesRoute } = await import('./sandboxes');
 
 function appAs(orgId: string) {
   const app = new Hono<any>();
@@ -690,4 +691,39 @@ dbTest('the seal is asked again right before the store: a browser marked during 
   expect(ops(b.sandbox_id)).toContain('capture');
   expect((await call(org, 'GET', `/v1/browsers/profiles/${open}`)).body).toMatchObject({ cookie_count: 0, saved_at: null });
   await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+// ── the third review's case ─────────────────────────────────────────────────
+
+dbTest('a sealed profile never loads into a browser whose sandbox the sandbox API already reached: a planted process would read it', async () => {
+  const sealed = (await call(org, 'POST', '/v1/browsers/profiles', { name: 'touched-sealed', exportable: false })).body.id;
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${sealed}/state`, STATE)).status).toBe(200);
+  // A plain browser; then the caller reaches its guest through the sandbox API (the real route and gate).
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  const sandboxApp = new Hono<any>();
+  sandboxApp.use('*', async (c, next) => { c.set('auth', { orgId: org, apiKeyId: 'key_touch', role: 'org', orgRole: 'owner', scopes: ['*'] }); await next(); });
+  sandboxApp.route('/v1/sandboxes', sandboxesRoute);
+  await sandboxApp.request(`/v1/sandboxes/${b.sandbox_id}/processes`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', 'while :; do sleep 1; done'] }),
+  });
+  expect((await browserRow(b.id)).sandbox_touched_at).not.toBeNull();
+  log.length = 0;
+  const r = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: sealed });
+  expect([r.status, r.body.code]).toEqual([409, 'profile_sealed']);
+  expect(r.body.error).toMatch(/sandbox API/);
+  // Nothing of the profile reached it: not marked, not wiped, nothing loaded.
+  expect((await browserRow(b.id)).sealed_at).toBeNull();
+  expect(ops(b.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
+  // An exportable profile still loads into it, and a fresh browser takes the sealed one.
+  const open = await newProfile(org, 'touched-open');
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: open })).status).toBe(200);
+  const fresh = (await call(org, 'POST', '/v1/browsers', {})).body;
+  expect((await call(org, 'POST', `/v1/browsers/${fresh.id}/load-profile`, { profile_id: sealed })).status).toBe(200);
+  expect((await browserRow(fresh.id)).sealed_at).not.toBeNull();
+  // Marked, its sandbox now refuses the same call.
+  const after = await sandboxApp.request(`/v1/sandboxes/${fresh.sandbox_id}/processes`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['true'] }),
+  });
+  expect([after.status, ((await after.json()) as any).code]).toEqual([403, 'profile_sealed']);
+  for (const id of [b.id, fresh.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
 });

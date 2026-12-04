@@ -277,6 +277,22 @@ async function markSealed(browserId: string): Promise<void> {
   for (const r of rows) noteSealedSandbox(r.sandboxId);
 }
 
+/**
+ * Mark a browser that a sealed profile is about to load into, only if the sandbox API never reached its
+ * guest (sandbox_touched_at, sealedSandbox.ts): a process or an exposure made before the mark would
+ * outlive it and read the profile through Chromium. One statement, against the gate's own (which
+ * touches only an unsealed browser), so a touch and this mark never both win.
+ */
+async function markSealedForLoad(browserId: string): Promise<void> {
+  const rows = await db.update(browsers).set({ sealedAt: sql`COALESCE(${browsers.sealedAt}, now())` })
+    .where(and(eq(browsers.id, browserId), isNull(browsers.sandboxTouchedAt))).returning({ sandboxId: browsers.sandboxId });
+  if (!rows.length) {
+    throw new BrowserError(409, PROFILE_SEALED, 'this browser\'s sandbox was used through the sandbox API (exec, files, a terminal, an exposure), '
+      + 'and what that left could read the profile: a sealed profile loads only into a browser the sandbox API never reached. Create a browser from it instead');
+  }
+  for (const r of rows) noteSealedSandbox(r.sandboxId);
+}
+
 /** Mark this region's live browsers started from a profile that was just sealed. */
 async function markBrowsersOf(row: Row): Promise<void> {
   const rows = await db.execute(sql`
@@ -507,7 +523,7 @@ export async function loadProfile(auth: AuthCtx, browserId: string, profileId: s
   // Checked (a newer Chromium, no storage) before the browser is marked or touched.
   const full = row.format === 'full' ? fullLoader(row) : undefined;
   // Marked before anything of the profile reaches the browser, and kept if the load then fails.
-  if (!row.exportable) await markSealed(b.id);
+  if (!row.exportable) await markSealedForLoad(b.id);
   if (full) await full(b.sandbox_id);
   else {
     await wipe(b.sandbox_id);
