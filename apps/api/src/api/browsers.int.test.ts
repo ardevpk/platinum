@@ -1425,6 +1425,18 @@ dbTest('a state over the cap or not in the format is refused', async () => {
   expect(bad.status).toBe(400);
   const badOrigin = await call(orgA, 'PUT', `/v1/browsers/profiles/${pid}/state`, { origins: [{ origin: 'https://a.example/path', localStorage: [] }] });
   expect(badOrigin.status).toBe(400);
+
+  // More origins than a capture keeps, or a load opens in its time: refused, naming the limit.
+  // Origins with no items are dropped first, so they do not count.
+  const origins = (n: number) => Array.from({ length: n }, (_, i) => ({ origin: `https://s${i}.example`, localStorage: [{ name: 'k', value: 'v' }] }));
+  const many = await call(orgA, 'PUT', `/v1/browsers/profiles/${pid}/state`, { origins: origins(1500) });
+  expect(many.status).toBe(400);
+  expect(many.body.code).toBe('bad_request');
+  expect(many.body.error).toContain('1500 origins, over the 400');
+  const empties = Array.from({ length: 600 }, (_, i) => ({ origin: `https://e${i}.example`, localStorage: [] }));
+  const atCap = await call(orgA, 'PUT', `/v1/browsers/profiles/${pid}/state`, { origins: [...origins(400), ...empties] });
+  expect(atCap.status).toBe(200);
+  expect(atCap.body.origins.length).toBe(400);
 });
 
 dbTest('a create with a missing profile is a 404 before any sandbox is made', async () => {

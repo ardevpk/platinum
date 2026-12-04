@@ -35,6 +35,7 @@ import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { BrowserError, getBrowser } from './service';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
+import { MAX_PROFILE_ORIGINS } from './profileGuest';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
 export const MAX_PROFILE_STATE_BYTES = 4 * 1024 * 1024;
@@ -88,6 +89,11 @@ function normalize(input: unknown): { state: StorageState; json: string } {
       .map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
   }
   const state = { ...parsed.data, origins: parsed.data.origins.filter((o) => o.localStorage.length) };
+  // A load opens one page per origin inside its step time; a capture never keeps more than this.
+  if (state.origins.length > MAX_PROFILE_ORIGINS) {
+    throw new BrowserError(400, 'bad_request',
+      `the profile state has localStorage for ${state.origins.length} origins, over the ${MAX_PROFILE_ORIGINS} a profile holds`);
+  }
   const json = JSON.stringify(state);
   const bytes = Buffer.byteLength(json);
   if (bytes > MAX_PROFILE_STATE_BYTES) throw tooLarge(bytes);

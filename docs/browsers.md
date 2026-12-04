@@ -274,6 +274,7 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Idle timeout | 0 (never) to 43200 minutes |
 | Name | 1 to 64 characters |
 | Saved profile state | 4 MiB of JSON |
+| Sites with `localStorage` in a saved profile | 400 |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Signing keys per organization | 20, retired keys included |

@@ -11,7 +11,7 @@ A profile uses Playwright's [`storageState`](https://playwright.dev/docs/auth) f
 | A profile holds | A profile does not hold |
 | --- | --- |
 | Cookies, including `httpOnly` and session cookies | `sessionStorage`, IndexedDB, service workers, cache, history |
-| `localStorage` for each site that has any | |
+| `localStorage` for up to 400 sites that have any | |
 
 ## Save a login to a profile
 
@@ -43,6 +43,8 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorizatio
 ```
 
 Saving needs a `running` browser. It replaces what the profile held. The answer shows the cookie count and the origins, never the values.
+
+A save keeps the `localStorage` of up to 400 sites. It picks first the sites open in a tab, in a tab's history or in the browser's storage on disk, then the sites the browser has cookies for. A site whose tab closed in the few seconds before the save can be missed, so wait a few seconds after closing it.
 
 ## Start a browser from a profile
 
@@ -94,7 +96,7 @@ curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorizati
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
 ```
 
-An upload replaces what the profile held.
+An upload replaces what the profile held. It can hold `localStorage` for up to 400 sites.
 
 ## List and delete profiles
 
@@ -161,7 +163,7 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 
 | Code | Status | Meaning |
 | --- | --- | --- |
-| `bad_request` | 400 | The uploaded state is not a valid `storageState`. |
+| `bad_request` | 400 | The uploaded state is not a valid `storageState`, or has `localStorage` for more than 400 sites. |
 | `forbidden` | 403 | Downloading the state needs `browsers:write`. |
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
