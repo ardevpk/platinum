@@ -1,0 +1,88 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-extensions",
+  "pr": 4055,
+  "commit": "4e0e2216903ec5449128e9d105f62f8eb852b383",
+  "claim": "Orgs upload Chrome extensions (CRX or zip, MV3, up to 10 MiB) and attach up to 5 at browser create; restricted or sealed browsers refuse 5 cookie-reading classes.",
+  "rollback": "Revert this PR on main. Migration 0221 is expand-only (a new global table and a nullable browsers column) and may stay; browsers created with extensions keep their guest copy until deleted.",
+  "metrics": [
+    {
+      "name": "extensions a browser can load at create",
+      "unit": "count",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750ext mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts: create with extensions at this commit; with api/browsers.ts and browsers/service.ts from gh/main 1 pass, 6 fail"
+    },
+    {
+      "name": "runs with '*' blocked by policy in which a command-line unpacked extension loaded",
+      "unit": "count",
+      "after": 0,
+      "n": 7,
+      "where": "local",
+      "source": "Chrome for Testing 159.0.8154.6, private mount namespace over /etc/opt (sudo unshare -m): 7 runs with '*' blocked (ExtensionInstallBlocklist and/or ExtensionSettings, the ID allowed by name in 5, a wrong ID in 1, none in 1, ExtensionDeveloperModeSettings 0 in 1): content script mark null in all 7; present with '*' allowed and the Web Store update URL blocked. src/browsers/extensions.e2e.test.ts reproduces both halves"
+    },
+    {
+      "name": "giga browsers.extensions on Dev without the change",
+      "unit": "pass",
+      "before": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "python3 verify/giga/giga.py run --target dev --check browsers.extensions against Dev at git:674ef5d81dc9: FAIL 'upload of a manifest_version 3 zip -> 404', run 20261204T190601-e0afff"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/extensions.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/extensions.e2e.test.ts (2 pass, 0 fail; Chrome for Testing 159)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With pt-screen.json's block-'*' policy alone (the headful policy of #4018) the attached extension's content script does not run (mark null); the test asserts exactly that and that the extensions policy file restores it."
+    },
+    {
+      "id": "apps/api/src/api/browserExtensions.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750ext mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts (7 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With api/browsers.ts and browsers/service.ts from gh/main: 1 pass, 6 fail (the store route is not mounted and create refuses `extensions` as an unknown key)."
+    },
+    {
+      "id": "apps/api/src/browsers/extensions.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/extensions.test.ts (14 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main the modules it tests (browsers/extensions.ts, extensionsGuest.ts) do not exist: the file does not load."
+    },
+    {
+      "id": "verify/giga/checks_browser_extensions.py::browsers.extensions",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check browsers.extensions (and the PR head on the bench lane)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against Dev at gh/main 674ef5d81 (run 20261204T190601-e0afff): FAIL, the upload answers 404 no such route. The offline oracle verify/giga/test_browser_extensions.py (5 passed) fails a target without the store, one whose content script does not run, and one whose plain browser has extension files."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "674ef5d81dc9",
+      "result": "pass",
+      "detail": "Before side on Dev: POST /v1/browsers/extensions is not a route (404), so the new check fails there as designed; the check runs end to end against the live API with the Dev key and browsers on.",
+      "source": "python3 verify/giga/giga.py run --target dev --check browsers.extensions, 2026-12-04 19:06 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "create wall time with an extension attached on a deployed build",
+      "why": "This branch is not deployed; the lane's browsers.extensions run records browser_create_with_extension. The design adds one in-guest exec and one Chromium restart (about a second) only to creates with extensions."
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "Runs on the bench lane for this PR head; not run from this box."
+    }
+  ]
+}
