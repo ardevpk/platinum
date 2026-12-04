@@ -540,6 +540,10 @@
             },
             "maxProperties": 50,
             "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none."
+          },
+          "record": {
+            "type": "boolean",
+            "description": "Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings."
           }
         },
         "required": [
@@ -554,7 +558,105 @@
           "last_error",
           "created_at",
           "updated_at",
-          "metadata"
+          "metadata",
+          "record"
+        ]
+      },
+      "BrowserRecording": {
+        "type": "object",
+        "description": "One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block \"all\" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "brec_<ulid>"
+          },
+          "browser_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "recording",
+              "ready"
+            ],
+            "description": "recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "When its first frame was taken."
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When its last frame was taken; null while recording."
+          },
+          "end_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "paused",
+              "deleted",
+              "handoff",
+              "limit",
+              "error",
+              null
+            ],
+            "description": "Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block \"all\" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The MP4's size."
+          },
+          "width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The video's width in pixels: the tab's, scaled down to fit 1280x800."
+          },
+          "height": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "video/mp4"
+            ]
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it is erased (its retention after it ended). null while recording."
+          }
+        },
+        "required": [
+          "id",
+          "browser_id",
+          "status",
+          "started_at",
+          "ended_at",
+          "end_reason",
+          "duration_ms",
+          "size_bytes",
+          "width",
+          "height",
+          "content_type",
+          "expires_at"
         ]
       },
       "BrowserProxyView": {
@@ -5543,6 +5645,131 @@
         }
       }
     },
+    "/v1/browsers/{id}/recordings/{rid}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersIdRecordingsRid",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersIdRecordingsRid",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/BrowserRecording"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored."
+                        },
+                        "url_expires_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "url",
+                        "url_expires_at"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}": {
       "delete": {
         "operationId": "deleteV1SandboxesId",
@@ -7827,6 +8054,11 @@
                     },
                     "maxProperties": 50,
                     "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it."
+                  },
+                  "record": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A still tab costs nothing; a changing one is taken at up to 5 frames a second. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access \"restricted\". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage."
                   }
                 }
               }
@@ -8196,6 +8428,57 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserSigningKey"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/recordings": {
+      "get": {
+        "operationId": "getV1BrowsersIdRecordings",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserRecording"
+                      },
+                      "description": "Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50)."
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "has_more"
+                  ]
                 }
               }
             }

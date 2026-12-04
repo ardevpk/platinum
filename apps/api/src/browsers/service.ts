@@ -36,6 +36,8 @@ import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInput
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { finishRecording, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
+import { recordingStore } from './recordingStore';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -96,6 +98,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
     metadata: metadataView(b.metadata),
+    // Created with record: true: its running periods are recorded (recordings.ts).
+    record: b.record,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
@@ -281,7 +285,7 @@ async function lastFailure(kind: BrowserKind): Promise<{ id: string | null; reas
  *  it. Nobody is told to build anything: it builds itself (startUpgradeBuild). After a failed
  *  build, everyone reads that it failed and is retried; an admin also reads why. */
 function templateUnavailable(auth: AuthCtx, kind: BrowserKind, failure: { id: string | null; reason: string } | null, needsCurrent: boolean) {
-  const what = needsCurrent ? 'Browsers with a proxy, request signing or restricted CDP' : kind === 'headful' ? 'Headful browsers' : 'Browsers';
+  const what = needsCurrent ? 'Browsers with a proxy, request signing, restricted CDP or recording' : kind === 'headful' ? 'Headful browsers' : 'Browsers';
   if (!failure) {
     return new BrowserError(503, 'browser_template_unavailable', needsCurrent
       ? `${what} are being set up. Try again in a minute.`
@@ -462,6 +466,8 @@ type CreateInput = {
   web_bot_auth?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
+  /** Record every running period as video (recordings.ts). */
+  record?: boolean;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -488,9 +494,13 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
+  // Recordings are stored in this region's bucket: without one, refused before anything is made.
+  if (input.record && !recordingStore()) {
+    throw new BrowserError(503, 'browser_recording_unavailable', 'session recording needs object storage, which this region cannot reach right now');
+  }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  // A proxy, request signing and restricted CDP all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
+  // A proxy, request signing, restricted CDP and recording all need the current recipe's guest.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.record);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
@@ -498,7 +508,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    metadata: input.metadata ?? null,
+    metadata: input.metadata ?? null, record: !!input.record,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -624,6 +634,15 @@ async function initialize(
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
+    // Recording from before anything is loaded: a create that asked for it fails rather than hand
+    // out a browser that does not record.
+    if (input.record) {
+      try { await startRecorder(sid); }
+      catch (e) {
+        await failAndClean(auth, id, `session recording could not start: ${(e as Error).message}`);
+        throw new BrowserError(502, 'browser_recording_failed', `session recording could not start in the browser: ${(e as Error).message}`);
+      }
+    }
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
@@ -773,7 +792,11 @@ const touch = (id: string) => db.update(browsers).set({ updatedAt: new Date() })
 export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
+  // A recording ends with the running period: the recorder finishes it and its chunks are read
+  // out before the guest stops (bounded; what does not make it is read out at the next run).
+  const hold = row.record ? await finishRecording(row, 'paused') : null;
   const res = await sbxCall(auth, 'POST', `/${row.sandboxId}/pause`, {}, { wait_for_state: 'stopped', wait_timeout_ms: 60_000 });
+  if (res.status >= 400 && hold) void releaseRecorder(row.sandboxId!, hold);
   if (res.status === 409 && res.body?.code === 'sandbox_not_running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
   if (res.status >= 400) throw passthrough(res);
   await touch(id);
@@ -821,6 +844,11 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
 export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: string; status: 'deleted' }> {
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
   if (!row) throw notFound();
+  // A running recorded browser's last recording is finished and read out before its guest goes.
+  if (row.record && !row.deletedAt && row.sandboxId) {
+    const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, row.sandboxId)).limit(1);
+    if (s?.state === 'running') await finishRecording(row, 'deleted');
+  }
   // Always sweep the sandboxes, even for a browser already marked deleted: a
   // repeated DELETE is how a leftover sandbox gets removed.
   await deleteSandboxes(auth, row);
@@ -828,6 +856,8 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
     const now = new Date();
     await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
   }
+  // Its recordings stay (until their retention); one still open ended with it.
+  if (row.record) await settleOpen(id).catch((e) => console.warn(`[browsers] recordings of ${id}: ${(e as Error).message}`));
   return { id, status: 'deleted' };
 }
 

@@ -105,6 +105,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
+  // a browser's recordings and their chunks: with the browser, in its region's bucket
+  'browser_recordings', 'browser_recording_chunks',
   // a runner VM is its sandbox plus a GitHub job: written where the sandbox is.
   // The org's GitHub link and repositories sit with them, so one transaction
   // covers a webhook delivery; runners run in the region that holds the link.

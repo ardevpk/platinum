@@ -411,6 +411,16 @@ const HEADFUL_CAPTURE_HOLD = captureHold(true);
  *  headless supervisor keeps its hold inline, so its text and template name are unchanged. */
 const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, 'hold.sh': HEADFUL_CAPTURE_HOLD };
 
+/** Session recording (recordings.ts): while the create's recorder file is in the launch directory
+ *  (recordingGuest.ts REC_JS_FILE, root's), it runs as `nobody` at the lowest CPU priority node
+ *  can be given here, restarted on its own; a guest without the file starts nothing. After the
+ *  capture hold, so a template's builder never has one. */
+const RECORDER_LOOP = `(while :; do
+  [ -f $L/rec.js ] && { setpriv --reuid=nobody --regid=nogroup --clear-groups -- nice -n 10 node $L/rec.js $L/rec.json; echo "[pt-browser] the recorder exited ($?)"; }
+  sleep 1
+done) &
+`;
+
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
@@ -475,7 +485,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? (display ? `. $R/hold.sh\n` : CAPTURE_HOLD) : ''}${WRITE_RESTRICTED_POLICY}(while :; do
+${display ? `. $R/display.sh\n` : ''}${capture ? (display ? `. $R/hold.sh\n` : CAPTURE_HOLD) : ''}${WRITE_RESTRICTED_POLICY}${RECORDER_LOOP}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5

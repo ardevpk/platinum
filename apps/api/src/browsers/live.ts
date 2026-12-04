@@ -35,6 +35,7 @@ import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
 import { BrowserError, cdpUrl } from './service';
+import { holdRecorder, releaseRecorder } from './recordingCollect';
 import type { HandoffBlock, LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
@@ -174,6 +175,14 @@ const asRecord = (v: unknown): HandoffRecord | null => {
   return o && typeof o === 'object' && typeof (o as HandoffRecord).id === 'string' ? (o as HandoffRecord) : null;
 };
 
+/** After a handoff ends: a block "all" hold on a recorded browser's recorder is released (best
+ *  effort; the hold runs out at the handoff's timeout by itself). */
+async function releaseRecording(r: HandoffRecord): Promise<void> {
+  if (r.block !== 'all') return;
+  const [b] = await db.select({ record: browsers.record }).from(browsers).where(eq(browsers.id, r.browser_id)).limit(1);
+  if (b?.record) await releaseRecorder(r.sandbox_id, r.id);
+}
+
 /** An active handoff past its timeout ends as `timeout`; one process wins the update and records it. */
 export async function expireHandoff(sandboxId: string): Promise<HandoffRecord | null> {
   const now = new Date().toISOString();
@@ -189,6 +198,7 @@ export async function expireHandoff(sandboxId: string): Promise<HandoffRecord | 
       actorType: 'system', status: 'ok', metadata: { handoff_id: ended.id, status: 'timeout' },
     });
     onEnded?.(ended);
+    void releaseRecording(ended).catch(() => {});
   }
   return ended;
 }
@@ -235,6 +245,17 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     const cur = await readHandoff(sid, row.id);
     throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
   }
+  // block "all" is for what the agent must not see, so a recording must not see it either: the
+  // recorder ends its recording and records nothing until the handoff ends (recordings.ts). The
+  // link is answered only once it has acknowledged, so nothing the person does is recorded. A
+  // recorder that does not acknowledge fails the handoff rather than record it.
+  if (input.block === 'all' && row.record) {
+    try { await holdRecorder(sid, { until: expiresAt * 1000, reason: 'handoff', nonce: hid }); }
+    catch (e) {
+      await endHandoff(sid, hid, 'failed', 'the session recording could not be paused', { orgId: row.orgId, via: 'api' }).catch(() => null);
+      throw new BrowserError(502, 'browser_recording_hold_failed', `the handoff was not started: the browser's session recording could not be paused (${(e as Error).message})`);
+    }
+  }
   onStarted?.(rec);
   return { handoff: handoffView(rec), ...link };
 }
@@ -264,6 +285,7 @@ export async function endHandoff(
     metadata: { handoff_id: ended.id, status: result, via: actor.via },
   });
   onEnded?.(ended);
+  void releaseRecording(ended).catch(() => {});
   return ended;
 }
 

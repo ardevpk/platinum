@@ -18,6 +18,7 @@ import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
 import { MetadataBody, metadataFilter } from '../browsers/metadata';
+import { deleteRecording, getRecording, listRecordings } from '../browsers/recordings';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -53,6 +54,8 @@ const CreateFields = z.object({
   web_bot_auth: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
+  record: z.boolean().optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
@@ -215,6 +218,22 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const v = await getBrowser(c.get('auth'), c.req.param('id'));
     return { ...v, handoff: await handoffField(v) };
   }))
+
+  // Session recordings (browsers/recordings.ts): newest first, `before` (a started_at) pages back.
+  .get('/:id/recordings', (c) => answer(c, async () => {
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
+    const before = c.req.query('before');
+    if (before !== undefined && Number.isNaN(Date.parse(before))) throw new BrowserError(400, 'bad_request', 'before must be a timestamp (a recording\'s started_at)');
+    return listRecordings(c.get('auth'), c.req.param('id'), limit, before);
+  }))
+  // One recording, with a URL to its MP4 that plays without a credential until url_expires_at.
+  .get('/:id/recordings/:rid', (c) => answer(c, () => getRecording(c.get('auth'), c.req.param('id'), c.req.param('rid'))))
+  .delete('/:id/recordings/:rid', async (c) => {
+    const id = c.req.param('id');
+    const res = await answer(c, () => deleteRecording(c.get('auth'), id, c.req.param('rid')));
+    await audit(c, 'browser.recording_delete', { ...on(id, res.status < 400), metadata: { recording_id: c.req.param('rid') } });
+    return res;
+  })
 
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');
