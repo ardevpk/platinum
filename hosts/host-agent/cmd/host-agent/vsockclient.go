@@ -332,9 +332,16 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			log.Printf("[host-agent] guest %s not ready after %s (last: %v)", sandboxID, timeout, lastErr)
 			return false
 		}
-		time.Sleep(250 * time.Millisecond)
+		// Between attempts only: each dial already retries every 5 ms for 2 s,
+		// so this pause runs once per 2 s of a slow boot (or after a failed
+		// ping). At 250 ms it was up to a quarter second between the guest
+		// answering and the host noticing.
+		time.Sleep(guestReadyRetryPause)
 	}
 }
+
+// guestReadyRetryPause is waitForGuestReady's pause between dial+ping attempts.
+const guestReadyRetryPause = 25 * time.Millisecond
 
 func guestExec(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
