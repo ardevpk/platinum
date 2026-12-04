@@ -245,6 +245,8 @@ An organization enabled for several [regions](regions.md) sees the browsers of a
 
 `last_error` is set when the status is `failed` or `unresponsive`.
 
+A create that fails leaves nothing behind: its sandbox is deleted, and the browser is not in `list` or its `total`. `get` by id still reads it as `failed`, with `last_error`. Only when that cleanup itself fails does the `failed` browser stay in `list`; `delete` it to finish the cleanup.
+
 A browser whose sandbox is deleted through the sandbox API shows as `deleted`. About 10 minutes later it leaves `list` and its `total`. `get` still returns it by id, with `last_error` naming the cause.
 
 ### When a browser runs out of memory

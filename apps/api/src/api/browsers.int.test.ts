@@ -28,6 +28,11 @@ let via = 'cold-boot';
 // while the sandbox is still being made.
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 let lastSandbox = '';
+// A create that lands its sandbox without the port-3000 exposure, so the create's last step
+// (minting the CDP URL) fails after Chromium answered.
+let unexposed = false;
+// The sandbox route refuses a delete (a host that does not answer): a failed create's cleanup fails.
+let sandboxDeleteRefused = false;
 let templateId = '';
 // Templates a test made besides templateId, removed once their sandboxes are.
 const moreTemplates: string[] = [];
@@ -55,8 +60,8 @@ mock.module('../compat/core/dispatch', () => ({
       const metadata = { ...callerMeta, ...(service ?? {}) };
       if (duringCreate) { const f = duringCreate; duringCreate = null; await f(metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
-      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb,
-                 metadata = ${pg.json({ ...metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
+      await pg`UPDATE sandboxes SET exposed_ports = ${unexposed ? pg.json([]) : pg.json([3000])},
+                 metadata = ${pg.json(unexposed ? metadata : { ...metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${id}`;
       lastSandbox = id;
       // A create whose hold saw the box running exposes the port and says so.
@@ -64,6 +69,7 @@ mock.module('../compat/core/dispatch', () => ({
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
+      if (sandboxDeleteRefused) return { status: 500, body: { error: 'the host did not answer', code: 'internal_error' } };
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
     }
@@ -366,6 +372,75 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   // It never became ready: no start time.
   expect(got.body.started_in_ms).toBeNull();
 }, 20_000);
+
+// A failed create leaves nothing behind (docs/browsers.md): its sandbox is deleted, and no list
+// or total shows it, since its caller got an error and never its id. Browser Arena on Dev
+// (2026-12-04) found 6 `failed` rows under its own tag after creates that had answered errors.
+// A read by id still says failed and why.
+dbTest('a failed create is not listed or counted, leaves no sandbox, and still reads failed by id', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; calls.length = 0;
+  proxyAnswer = '{"ok":true,"status":0,"body":null}';
+  exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit-tagged', metadata: { run: 'failed-create' }, proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBeGreaterThanOrEqual(400);
+    expect(r.body.code).toBe('proxy_exit_unreachable');
+    const [row] = await pg`SELECT id, sandbox_id, failed_at, deleted_at FROM browsers WHERE org_id = ${orgA} AND name = 'dead-exit-tagged'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(row.deleted_at).toBeTruthy();
+    const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+    expect(sbx.deleted_at).toBeTruthy();
+    const listed = await call(orgA, 'GET', '/v1/browsers?metadata[run]=failed-create');
+    expect([listed.status, listed.body.total, listed.body.rows.length]).toEqual([200, 0, 0]);
+    const all = await call(orgA, 'GET', '/v1/browsers?limit=200');
+    expect(all.body.rows.map((b: any) => b.id)).not.toContain(row.id);
+    const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
+    expect(got.body.status).toBe('failed');
+    expect(got.body.last_error).toContain('residential exit carries no connection');
+  } finally {
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  }
+}, 30_000);
+
+// The create's last step fails after Chromium answered (here its CDP URL cannot be minted): it
+// answered an error and left the browser running, with an id its caller never got.
+dbTest('a create whose last step fails after Chromium answered cleans up like any failed create', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; calls.length = 0; unexposed = true;
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'mint-fails', metadata: { run: 'mint-fails' } });
+    expect(r.status).toBeGreaterThanOrEqual(400);
+    expect(r.body.code).toBeTruthy();
+    const [row] = await pg`SELECT id, sandbox_id, ready_at, failed_at, deleted_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = 'mint-fails'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(row.deleted_at).toBeTruthy();
+    expect(String(row.last_error)).toContain('could not be exposed');
+    const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+    expect(sbx.deleted_at).toBeTruthy();
+    expect((await call(orgA, 'GET', '/v1/browsers?metadata[run]=mint-fails')).body.total).toBe(0);
+  } finally { unexposed = false; }
+}, 30_000);
+
+// A cleanup the sandbox route refuses leaves the failed browser listed and undeleted, so its owner
+// sees it and DELETE retries the cleanup; once that succeeds it is gone.
+dbTest('a failed create whose cleanup is refused stays listed as failed until DELETE cleans it up', async () => {
+  await setFlag(true);
+  bootState = 'failed-start'; calls.length = 0; sandboxDeleteRefused = true;
+  let id = '';
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'cleanup-refused', metadata: { run: 'cleanup-refused' } });
+    expect(r.body.code).toBe('browser_init_failed');
+    const [row] = await pg`SELECT id, sandbox_id, failed_at, deleted_at FROM browsers WHERE org_id = ${orgA} AND name = 'cleanup-refused'`;
+    id = row.id;
+    expect([!!row.failed_at, row.deleted_at]).toEqual([true, null]);
+    const listed = await call(orgA, 'GET', '/v1/browsers?metadata[run]=cleanup-refused');
+    expect(listed.body.rows.map((b: any) => [b.id, b.status])).toEqual([[id, 'failed']]);
+  } finally { sandboxDeleteRefused = false; bootState = 'running'; }
+  expect((await call(orgA, 'DELETE', `/v1/browsers/${id}`)).status).toBe(200);
+  expect((await call(orgA, 'GET', '/v1/browsers?metadata[run]=cleanup-refused')).body.total).toBe(0);
+}, 30_000);
 
 dbTest('a browser deleted while it starts leaves no sandbox behind', async () => {
   await setFlag(true);

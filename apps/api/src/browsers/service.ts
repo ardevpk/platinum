@@ -9,7 +9,7 @@
 
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNotNull, isNull, like, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, templates } from '../db/schema';
 import { browsers } from './schema';
@@ -63,10 +63,11 @@ const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browse
 const NOT_ANSWERING_RETRY_S = 5;
 
 /** The one place status is decided: the browser's own markers first, then its sandbox's
- *  state, then (when the caller asked the guest) whether Chromium answers. */
+ *  state, then (when the caller asked the guest) whether Chromium answers. A failed create is
+ *  also marked deleted once it is cleaned up (failAndClean), and still reads `failed`, with why. */
 function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { status: BrowserStatus; lastError: string | null } {
-  if (b.deletedAt) return { status: 'deleted', lastError: b.lastError };
   if (b.failedAt) return { status: 'failed', lastError: b.lastError };
+  if (b.deletedAt) return { status: 'deleted', lastError: b.lastError };
   if (!b.readyAt) {
     return now - b.createdAt.getTime() > STARTING_STALE_MS
       ? { status: 'failed', lastError: b.lastError ?? INTERRUPTED }
@@ -425,19 +426,29 @@ async function deleteSandboxes(auth: AuthCtx, b: Row): Promise<void> {
 const deletedWhileStarting = () => new BrowserError(404, 'not_found', 'the browser was deleted while it was starting');
 async function cleanIfDeleted(auth: AuthCtx, id: string): Promise<boolean> {
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
-  if (row && !row.deletedAt) return false;
+  // A failed create's own cleanup marks it deleted too (failAndClean): that is its failure, not a DELETE.
+  if (row && (!row.deletedAt || row.failedAt)) return false;
   if (row) await deleteSandboxes(auth, row);
   return true;
 }
 
-// Failed first, then cleaned: if the cleanup is refused the row still says
-// failed, and DELETE /v1/browsers/:id retries it.
+// Failed first, then cleaned, then deleted: a failed create leaves nothing behind. Its sandbox
+// goes, and the row is marked deleted, so no list shows it and no `total` counts it: its caller
+// got an error, never its id (Browser Arena on Dev 2026-12-04 found 6 such `failed` rows under
+// its tag, each after a create that had answered an error). A read by id still says `failed` and
+// why (deriveStatus). If the cleanup is refused the row stays undeleted and still says failed, so
+// a list shows it and DELETE /v1/browsers/:id retries the cleanup.
 async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<void> {
   const now = new Date();
   await db.update(browsers).set({ failedAt: now, lastError: why, updatedAt: now })
     .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
-  if (row) await deleteSandboxes(auth, row).catch((e) => console.warn('[browsers] cleanup', id, (e as Error).message));
+  if (!row) return;
+  try { await deleteSandboxes(auth, row); }
+  catch (e) { console.warn('[browsers] cleanup', id, (e as Error).message); return; }
+  const done = new Date();
+  await db.update(browsers).set({ deletedAt: done, updatedAt: done })
+    .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNotNull(browsers.failedAt)));
 }
 
 // ── operations ──────────────────────────────────────────────────────────────
@@ -660,10 +671,18 @@ async function initialize(
     throw initFailed(why);
   }
   if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
-  const { row, sbx } = await load(auth, id);
-  const v = view(row, sbx);
-  if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+  // The last steps can still fail (the sandbox is no longer running, or its CDP port cannot be
+  // exposed): the create then answers an error, so it cleans up like any failed create rather
+  // than leave a running browser whose id its caller never got.
+  try {
+    const { row, sbx } = await load(auth, id);
+    const v = view(row, sbx);
+    if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
+    return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+  } catch (e) {
+    await failAndClean(auth, id, (e as Error).message);
+    throw e instanceof BrowserError ? e : initFailed((e as Error).message);
+  }
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */
