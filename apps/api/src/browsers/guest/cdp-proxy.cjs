@@ -131,6 +131,10 @@ const LIVE_MODE = `${RUN_DIR}/live-mode`;
 /** The create's options as the supervisor wrote them at the release (PT_BROWSER_CDP_ACCESS,
  *  PT_BROWSER_CONSOLE_EVENTS lines): a live proxy's own env is the builder's, which has none. */
 const LIVE_OPTS = `${RUN_DIR}/live-opts`;
+/** The pids of the image's renderers and network service the supervisor killed at the release. */
+const LIVE_KILLED = `${RUN_DIR}/live-killed`;
+/** The longest liveApply waits for Chromium to stop listing them before it makes the first tab. */
+const LIVE_DEATHS_MS = 3000;
 /** Made by the supervisor for this proxy (the browser user's, in the root-owned run directory):
  *  LIVE_APPLIED says the identity went on. A proxy started again after that (the watch's restart, a
  *  crash) must never apply it again: that closes every page, the client's included. */
@@ -140,6 +144,8 @@ const LIVE_APPLIED = `${RUN_DIR}/live/applied`;
 const BUILDER_WINDOW = String(process.env.PT_BROWSER_WINDOW || '').split(',').map(Number);
 /** How often a held live session looks for the release. */
 const LIVE_POLL_MS = 5;
+/** The longest liveApply waits for its first tab to answer the zone read (a few ms when it does). */
+const LIVE_READ_MS = 3000;
 const released = () => !LIVE || require('fs').existsSync(LIVE_RELEASED);
 const liveMode = () => { try { return require('fs').readFileSync(LIVE_MODE, 'utf8').trim(); } catch { return ''; } };
 let opts = null;
@@ -274,6 +280,7 @@ function startInjector() {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
       if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params);
+      else if (msg.method === 'Target.detachedFromTarget') { for (const [t, ses] of pageSessions) if (ses === msg.params.sessionId) pageSessions.delete(t); }
     };
     ws.onopen = async () => {
       injector.ws = ws;
@@ -306,6 +313,8 @@ function startInjector() {
   // With and without the console guard (only for a browser created with console_events).
   const scriptsFor = (x) => [false, true].map((guard) => ({ page: scriptFor(x, false, guard), worker: scriptFor(x, true, guard) }));
   let scripts = fp ? scriptsFor(fp) : null;
+  /** The injector's session on each page it prepared, by target: liveApply reads its first tab there. */
+  const pageSessions = new Map();
 
   /**
    * A live image's identity, on the Chromium it resumed (the header above): what the launch
@@ -330,19 +339,36 @@ function startInjector() {
         workAreaInsets: { top: x.workArea.top, bottom: x.workArea.bottom } });
       if (!u) return restart('the screen could not be set');
     }
+    // The first tab only once Chromium has seen the killed renderers go (image.ts KILL_RESEEDED):
+    // made before, it can land in the dead spare renderer and never load.
+    let killed = [];
+    try { killed = require('fs').readFileSync(LIVE_KILLED, 'utf8').split('\n').map(Number).filter(Boolean); } catch { /* none */ }
+    for (const end = Date.now() + LIVE_DEATHS_MS; killed.length;) {
+      const pi = await q('SystemInfo.getProcessInfo');
+      const left = pi ? (pi.processInfo || []).filter((p) => killed.includes(p.id)).length : 0;
+      if (!left) break;
+      if (Date.now() >= end) { log(`live image: Chromium still lists ${left} of the processes killed at the restore after ${LIVE_DEATHS_MS} ms; making the first tab`); break; }
+      await sleep(CHROMIUM_POLL_MS);
+    }
     const before = ((await q('Target.getTargets'))?.targetInfos || []).filter((t) => t.type === 'page');
     const tab = await q('Target.createTarget', { url: 'about:blank' });
     if (!tab || !tab.targetId) return restart('no first tab');
     for (const p of before) q('Target.closeTarget', { targetId: p.targetId });
+    // prepare sized the tab's window before it ran; it is set here only when it was not (sized
+    // again to the same bounds, the tab stopped answering 1 time in 7, CfT 159 locally).
     const win = await q('Browser.getWindowForTarget', { targetId: tab.targetId });
-    const bounds = win && await q('Browser.setWindowBounds', { windowId: win.windowId,
-      bounds: { left: 0, top: x.workArea.top, width: x.window.width, height: x.window.height } });
+    const wb = win && win.bounds, want = { left: 0, top: x.workArea.top, width: x.window.width, height: x.window.height };
+    const sized = wb && wb.left === want.left && wb.top === want.top && wb.width === want.width && wb.height === want.height;
+    const bounds = sized || (win && await q('Browser.setWindowBounds', { windowId: win.windowId, bounds: want }));
     if (!bounds) return restart('the window could not be sized');
-    const a = await q('Target.attachToTarget', { targetId: tab.targetId, flatten: true });
-    const zone = a && await q('Runtime.evaluate', { returnByValue: true, expression: `(() => { const w = ${JSON.stringify(x.timezone)}; let c = w;
+    // Read in the tab through the session the injector already holds on it (auto-attached, prepared
+    // and released): a second session attached for the read hung it 1 time in 5 under load (CfT 159
+    // locally). Bounded: a tab that does not answer is a restart, never a client held for good.
+    const ses = pageSessions.get(tab.targetId);
+    const zone = ses && await Promise.race([q('Runtime.evaluate', { returnByValue: true, expression: `(() => { const w = ${JSON.stringify(x.timezone)}; let c = w;
       try { c = new Intl.DateTimeFormat('en-US', { timeZone: w }).resolvedOptions().timeZone; } catch {}
-      return [Intl.DateTimeFormat().resolvedOptions().timeZone, c]; })()` }, a.sessionId);
-    if (a) q('Target.detachFromTarget', { sessionId: a.sessionId });
+      return [Intl.DateTimeFormat().resolvedOptions().timeZone, c]; })()` }, ses), sleep(LIVE_READ_MS).then(() => null)]);
+    if (!zone) return restart(`the first tab did not answer the zone read in ${LIVE_READ_MS} ms`);
     const got = zone && zone.result && zone.result.value;
     if (!Array.isArray(got) || got[0] !== got[1]) return restart(`the first tab reads the zone ${JSON.stringify(got && got[0])}, not ${JSON.stringify(x.timezone)}`);
     log(`live image: identity applied in ${Date.now() - t0} ms (zone ${got[0]}, screen ${x.screen.width}x${x.screen.height}, window ${x.window.width}x${x.window.height})`);
@@ -353,6 +379,7 @@ function startInjector() {
    *  release last. A command a target type does not have answers an error, which is ignored. */
   function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }) {
     const q = (method, params) => send(ws, method, params, s);
+    if (t.type === 'page') pageSessions.set(t.targetId, s);
     // A live image before its release: nothing of a browser's own yet.
     if (!f) { if (waitingForDebugger) q('Runtime.runIfWaitingForDebugger').catch(() => {}); return; }
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };

@@ -618,11 +618,16 @@ export const liveProfileWait = (dir: string) =>
   `i=0; until [ -f ${dir}/Default/Preferences ] && [ -f "${dir}/Local State" ] || [ $i -ge 300 ]; do sleep 0.1; i=$((i + 1)); done`;
 /** Builtins only: a fork per process cost 0.55 s at a restore (2026-12-04). */
 const KILL_CHROMIUM_FN = `pt_kc() { for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*) kill -9 \${d#/proc/} 2>/dev/null;; esac; done; }`;
-/** Chromium's processes whose command line has one of `patterns` (grep -F), killed. */
-const killChromium = (patterns: string[]) => `p=; for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*|exe) p="$p $d/cmdline";; esac; done
-  [ -n "$p" ] && for f in $(grep -l -a -F ${patterns.map((x) => `-e ${x}`).join(' ')} $p 2>/dev/null); do f=\${f#/proc/}; kill -9 \${f%/cmdline} 2>/dev/null; done`;
-/** The renderers and the network service, by their command lines (LIVE_SH: always at a restore). */
-export const KILL_RESEEDED = killChromium(['--type=renderer', 'network.mojom.NetworkService']);
+/** Chromium's processes whose command line has one of `patterns` (grep -F), killed; with `record`,
+ *  each killed pid is written to that file too. */
+const killChromium = (patterns: string[], record?: string) => `p=; for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*|exe) p="$p $d/cmdline";; esac; done
+  [ -n "$p" ] && for f in $(grep -l -a -F ${patterns.map((x) => `-e ${x}`).join(' ')} $p 2>/dev/null); do f=\${f#/proc/}; f=\${f%/cmdline}; kill -9 $f 2>/dev/null${record ? ` && echo $f >>${record}` : ''}; done`;
+/** The renderers and the network service, by their command lines (LIVE_SH: always at a restore).
+ *  Their pids go to $R/live-killed: the CDP proxy makes the first tab only once Chromium no longer
+ *  lists them (guest/cdp-proxy.cjs liveApply). A tab made before Chromium has seen its spare
+ *  renderer die can be put in that dead process and never load (3 creates in 7 under load, CfT 159
+ *  locally, 2026-12-04; none with the wait). */
+export const KILL_RESEEDED = killChromium(['--type=renderer', 'network.mojom.NetworkService'], '$R/live-killed');
 /** The network service alone (the builder, before the capture: its in-memory state goes). */
 export const KILL_NETWORK = killChromium(['network.mojom.NetworkService']);
 /** The live decision (LIVE_SH): why the image's Chromium may not serve this browser, empty when it

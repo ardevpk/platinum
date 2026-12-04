@@ -84,7 +84,7 @@ sleep 2
 ${liveProfileWait(`${T}/profile`)}
 ${tool} audit ${T}/profile >${T}/audit 2>&1; echo $? >${T}/built
 until [ -f ${T}/swap ]; do sleep 0.02; done
-PT_BROWSER_TZ=$(cat ${T}/swap)
+R=${T}/run PT_BROWSER_TZ=$(cat ${T}/swap)
 (${list}) >${T}/before
 ${LIVE_ZONE}
 ${KILL_RESEEDED}
@@ -115,9 +115,10 @@ sleep 600`;
   return {
     T, log: () => log,
     audit: () => ({ exit: readFileSync(join(T, 'built'), 'utf8').trim(), out: readFileSync(join(T, 'audit'), 'utf8').trim() }),
-    async restore(zone: string, fp: Fingerprint, mode: 'live' | 'restart', opts = '') {
+    async restore(zone: string, fp: Fingerprint, mode: 'live' | 'restart', opts = '', afterKills?: () => void) {
       writeFileSync(join(T, 'swap'), zone);
       expect(await until(() => existsSync(join(T, 'swapped')), 10_000)).toBe(true);
+      afterKills?.();
       writeFileSync(join(T, 'launch', 'fp'), Buffer.from(JSON.stringify(fp)).toString('base64') + '\n');
       writeFileSync(join(T, 'run', 'live-opts'), opts);
       writeFileSync(join(T, 'run', 'live-mode'), `${mode}\n`);
@@ -319,6 +320,21 @@ test.skipIf(!ok)('a live restore whose create asked for restricted CDP: no clien
   await g.restore(fp.timezone, fp, 'live', 'PT_BROWSER_CDP_ACCESS=restricted\n');
   expect(await until(() => g.log().includes('identity applied'), 15_000)).toBe(true);
   expect(await upgradeStatus(PORT + 12, 20_000)).toBe('HTTP/1.1 503 Service Unavailable');
+}, 90_000);
+
+test.skipIf(!ok)('the first tab is made only once Chromium no longer lists the processes killed at the restore', async () => {
+  const g = await builder(PORT + 14);
+  const fp = fingerprintFor('live-e2e-deaths', { country: 'US' }, chromeVersion());
+  // The renderers and network service the restore killed are in live-killed (KILL_RESEEDED); one
+  // pid Chromium never stops listing (its browser process) holds the first tab the whole wait.
+  const orig = g.restore.bind(g);
+  await orig(fp.timezone, fp, 'live', '', () => writeFileSync(join(g.T, 'run', 'live-killed'),
+    readFileSync(join(g.T, 'run', 'live-killed'), 'utf8') + readFileSync(join(g.T, 'chrome.pid'), 'utf8')));
+  expect(await until(() => g.log().includes('identity applied'), 15_000)).toBe(true);
+  expect(g.log()).toContain('live image: Chromium still lists 1 of the processes killed at the restore after 3000 ms; making the first tab');
+  expect(Number(/identity applied in (\d+) ms/.exec(g.log())![1])).toBeGreaterThanOrEqual(3000);
+  // The ones the restore killed were all gone from Chromium's list by then.
+  expect(readFileSync(join(g.T, 'run', 'live-killed'), 'utf8').trim().split('\n').length).toBeGreaterThan(1);
 }, 90_000);
 
 /** Chromium on `dir` for a few seconds (in the namespace with the live policy when `policy`), then stopped. */
