@@ -128,10 +128,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
-      const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
+      const { sealed, prepare } = profile_id ? await profileLoader(auth, profile_id) : { sealed: false, prepare: undefined };
       // The request's own signal: a create without an Idempotency-Key whose client disconnects
       // before it answers is stopped and leaves nothing behind (browsers/service.ts abandon).
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey, c.req.raw.signal));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare, sealed }, idemKey, c.req.raw.signal));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

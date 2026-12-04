@@ -160,8 +160,9 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
-import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestSharesFromCaps, sharedfsServed } from '../vol/sharedfs';
-import { drainBeforeRefusal } from '../drainBody';
+import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
+import { discardUnreadBody, drainBeforeRefusal } from '../drainBody';
+import { browserSandboxSealed, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
@@ -4233,6 +4234,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return next();
   })
 
+  // A browser that holds a sealed profile's state (browsers/sealedSandbox.ts): every route that
+  // reads, writes or copies its sandbox's disk, or runs code in it, is refused for every key, an
+  // admin key included, and recorded. The in-process dispatcher mounts this router, so the compat
+  // planes meet it too. Same cached row as the gate above; a sandbox that is no browser's costs nothing.
+  .use('/:id/*', async (c, next) => {
+    const what = sealedRouteFor(c.req.method, gatePathOf(c));
+    if (!what) return next();
+    const { sbx, id } = await loadSbxCached(c);
+    if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next();
+    const refusal = sealedRefusal(what);
+    await discardUnreadBody(c.req.raw);
+    await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
+    return c.json(refusal.body, refusal.status);
+  })
+
   .post('/', async (c) => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
@@ -5347,10 +5363,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           }
           preparedMounts = preparedMounts.filter((p) => !p.optional || !mismatch(p));
           // A shared volume on a template whose guest agent predates shared
-          // volumes (its caps, as observed, lack the share cap): the guest
-          // answers every share mount 'unknown op'. Refused up front; an
-          // optional one is held failed and the create goes on.
-          if (preparedMounts.some((p) => p.sharedfs) && guestSharesFromCaps(tpl.guestCaps) === false) {
+          // volumes (its caps, as observed, lack the share cap) and cannot be
+          // moved onto the host's agent: the guest answers every share mount
+          // 'unknown op'. Refused up front; an optional one is held failed and
+          // the create goes on.
+          if (preparedMounts.some((p) => p.sharedfs) && (await templateGuestShares(tpl.guestCaps)) === false) {
             if (preparedMounts.some((p) => p.sharedfs && !p.optional)) {
               return err(c, 409, GUEST_LACKS_SHARE as any, `template ${tpl.name ?? tpl.id}: ${GUEST_LACKS_SHARE_MSG}`, { template_id: tpl.id });
             }
@@ -12561,6 +12578,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // database egress).
     const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A sealed browser's sandbox (browsers/sealedSandbox.ts) publishes its own CDP port, privately,
+    // and nothing else (Chromium's own DevTools port would hand out its cookies). After the org-scoped read.
+    // The browser's own port, privately, is never asked about (the browsers service re-exposes it).
+    const sealed = sealedExposeRefusal(body);
+    if (sealed && await browserSandboxSealed(id, undefined, { touch: true })) {
+      await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: sealed.body.code, what: 'expose' } });
+      return c.json(sealed.body, sealed.status);
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
     // celld's internal listener on a cell is never published. The runtime is
     // read only for those two ports, so the narrow row every re-expose reads

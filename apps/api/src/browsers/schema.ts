@@ -51,6 +51,13 @@ export const browsers = pgTable('browsers', {
   proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // Set when the browser was created from a sealed profile (exportable: false), and never cleared:
+  // it holds that profile's state, so it saves only into sealed profiles (browsers/profiles.ts).
+  sealedAt: timestamp('sealed_at', { withTimezone: true }),
+  // Set the first time the sandbox API lets a call reach this browser's guest (exec, files, a terminal,
+  // an exposure of another port...: browsers/sealedSandbox.ts). What it did may outlive a later mark,
+  // so a sealed profile never loads into a touched browser.
+  sandboxTouchedAt: timestamp('sandbox_touched_at', { withTimezone: true }),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)

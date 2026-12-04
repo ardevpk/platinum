@@ -734,13 +734,17 @@ Reads show a sealed profile with `exportable: false`.
 
 | Call | On a sealed profile |
 |---|---|
-| `create` with `profile_id` | Loads the state, as for any profile. |
-| `save-profile`, `upload` | Replace the state, as for any profile. |
+| `create` with `profile_id` | Loads the state, as for any profile. The browser is marked as holding a sealed profile's state, for good. |
+| `save-profile`, `upload` | Replace the state, as for any profile. A `save-profile` marks the browser too. |
+| `save-profile` from a marked browser | Saves only into a sealed profile. Into an exportable one it fails with `409 profile_sealed`, and the audit log records the refusal. |
+| The sandbox API on a marked browser's sandbox | Exec, files, terminal, processes, environment, snapshots, fork, clone, backups, volumes, and any expose but the browser's own CDP port fail with `403 profile_sealed` for every API key, an admin key included. Each refusal is audited. Reads, pause, resume and delete still work. |
 | `download` | Fails with `403 profile_sealed` for every API key. The audit log records each refusal. |
 | `update` with `exportable: true` | Fails with `409 profile_sealed`. A sealed profile stays sealed. |
 | `delete` | Deletes the profile and its state. |
 
-Sealing stops downloads through the API. Code that drives a browser started from the profile can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
+Sealing stops downloads through the API, directly, through another profile, or through the browser's sandbox. A browser is marked when it starts from a sealed profile, when it saves into one, and when its profile is sealed while it runs. A marked browser never saves into an exportable profile, and its sandbox refuses every call that reads its disk. Code that drives such a browser can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
+
+A browser started from a sealed profile is marked before its sandbox exists. A mark that comes later does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed. A profile sealed in another region marks this region's browsers after replication, usually within seconds.
 
 ## Tag browsers and profiles
 
@@ -1146,13 +1150,13 @@ Errors use the standard `{ error, code }` shape.
 | `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
 | `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
-| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state, or read it through the sandbox of a browser that holds it. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
 | `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
-| `profile_sealed` | 409 | You cannot make a sealed profile exportable again. |
+| `profile_sealed` | 409 | You cannot make a sealed profile exportable again, or save a browser that holds a sealed profile's state into an exportable one. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB. |
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
