@@ -358,7 +358,7 @@ The idle timer counts messages your client sends over CDP, so a script that is w
 
 ### Running browsers and your limit
 
-`list` sends an `X-Total-Running` header: how many of your browsers are running now. `limits` returns that count against how many browsers your resource pool fits.
+`list` sends an `X-Total-Running` header: how many of your browsers are running now. `limits` returns that count against how many browsers your resource pool fits, and how many more a create would start now.
 
 ```ts
 const limits = await client.browsers.limits();
@@ -378,8 +378,8 @@ curl "$PT_API_URL/v1/browsers/limits" -H "Authorization: Bearer $PT_TOKEN"
 | Field | Meaning |
 |---|---|
 | `running` | Browsers running now. |
-| `max_running` | Browsers your pool fits with nothing else running. |
-| `available` | Browsers that fit now, beside your other sandboxes. |
+| `max_running` | Browsers your pool fits with nothing else running. This is your limit, not a promise that the region has room for them. |
+| `available` | Browsers a create would start now: what your pool has room for beside your other sandboxes, and no more than the region's machines can take. Each browser needs one machine with room for all of it, so this is 0 while no machine has room for one, however much free room there is in total. |
 | `pool` | `used` and `cap` of vCPU, memory and disk. |
 | `default_idle_timeout_minutes` | What a create without `idle_timeout_minutes` gets. |
 | `prices` | Dollars per GiB, as billed now: `residential_gib_usd` through the managed proxy (both directions), on top of `egress_gib_usd` for bytes sent. |

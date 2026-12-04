@@ -1465,12 +1465,14 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   BrowserLimits: {
     type: 'object',
-    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, in this region. A browser is a sandbox '
-      + 'of browser_size, so its limit is the pool every sandbox create is checked against.',
+    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, and how many more a create '
+      + 'would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.',
     properties: {
       running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
-      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running.' },
-      available: { type: 'integer', description: 'Browsers that fit now, beside everything the organization runs (its sandboxes included).' },
+      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running: the organization\'s ceiling, not a promise that the region has room for them.' },
+      available: { type: 'integer', description: 'Browsers a create would place now: what the pool has room for beside everything the organization runs '
+        + '(its sandboxes included), and no more than the region\'s machines can take, each browser whole on one machine. 0 while no machine has room '
+        + 'for one browser, however much room the pool or the region has in total.' },
       browser_size: ref('BrowserSize'),
       pool: ref('BrowserPoolUse'),
       default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },

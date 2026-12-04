@@ -10,9 +10,11 @@
 // - the org's default idle timeout (config.ts browserIdleTimeoutDefault): what a create that
 //   names no idle_timeout_minutes gets. 0 (never) unless config says otherwise.
 // - GET /v1/browsers/limits and the X-Total-Running header on the list: the org's running
-//   browsers, and how many its pool fits (orgPool.ts, the cap every sandbox create checks).
-//   The limits also carry the per-GiB prices a browser's bytes bill at now (browserPrices), so a
-//   client shows the real price of a residential exit instead of a copy that drifts.
+//   browsers, how many its pool fits (orgPool.ts, the cap every sandbox create checks), and how
+//   many more a create would place now: the pool's room, and no more than the region's hosts
+//   take one by one (capacity.ts). The limits also carry the per-GiB prices a browser's bytes
+//   bill at now (browserPrices), so a client shows the real price of a residential exit instead
+//   of a copy that drifts.
 //
 // The policy rides on the browser's sandbox, as metadata.browser_lifetime, written by the
 // browser's own create and reserved to it (browsers/lifetimeKey.ts). A table column would need a
@@ -38,6 +40,7 @@ import { BROWSER_SANDBOX } from './image';
 import { K, browserIdleTimeoutDefault } from '../config';
 import { meterPrice } from '../meterCharge';
 import { effectiveOrgPool, orgPoolUsage, regionSupply } from '../orgPool';
+import { regionBrowserRoom } from './capacity';
 import type { AuthCtx } from '../auth';
 import { LIFETIME_KEY, MAX_DURATION_MAX, MAX_DURATION_MIN } from './lifetimeKey';
 
@@ -169,21 +172,27 @@ const fit = (room: { cpu: number; ramMb: number; diskGb: number }) => Math.max(0
   Math.floor(room.diskGb / BROWSER_SANDBOX.disk_gb),
 ));
 
+/** `available`: what the org's pool has room for, and no more than the region's hosts take now. */
+export const availableBrowsers = (poolRoom: number, regionRoom: number): number => Math.max(0, Math.min(poolRoom, regionRoom));
+
 /**
  * GET /v1/browsers/limits. A browser is a sandbox, so its limit is the org pool every sandbox
  * create is checked against (orgPool.ts effectiveOrgPool, from the tiers in config.ts):
- * `max_running` is how many browsers that pool fits, `available` how many more fit beside
- * everything the org holds now (its other sandboxes included). Both are this region's, as the
- * pool is.
+ * `max_running` is how many browsers that pool fits, a ceiling and no promise of room.
+ * `available` is how many more a create would place now: the browsers that fit in the pool
+ * beside everything the org holds (its other sandboxes included), and no more than the region's
+ * hosts take, each on its own (capacity.ts). Both are this region's, as the pool is.
  */
 export async function browserLimits(auth: AuthCtx) {
-  const [running, used, supply] = await Promise.all([runningBrowsers(auth.orgId), orgPoolUsage(db, auth.orgId), regionSupply()]);
+  const [running, used, supply, regionRoom] = await Promise.all([
+    runningBrowsers(auth.orgId), orgPoolUsage(db, auth.orgId), regionSupply(), regionBrowserRoom(),
+  ]);
   const pool = effectiveOrgPool(auth.orgId, supply);
   const cap = { cpu: pool.maxTotalCpu, ramMb: pool.maxTotalRamMb, diskGb: pool.maxTotalDiskGb };
   return {
     running,
     max_running: fit(cap),
-    available: fit({ cpu: cap.cpu - used.cpu, ramMb: cap.ramMb - used.ramMb, diskGb: cap.diskGb - used.diskGb }),
+    available: availableBrowsers(fit({ cpu: cap.cpu - used.cpu, ramMb: cap.ramMb - used.ramMb, diskGb: cap.diskGb - used.diskGb }), regionRoom),
     browser_size: { cpu: BROWSER_SANDBOX.cpu, ram_mb: BROWSER_SANDBOX.ram_mb, disk_gb: BROWSER_SANDBOX.disk_gb },
     pool: {
       cpu: { used: used.cpu, cap: cap.cpu },
