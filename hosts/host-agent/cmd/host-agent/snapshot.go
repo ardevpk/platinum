@@ -712,6 +712,9 @@ type snapshotMeta struct {
 	RamMb    int    `json:"ramMb"`
 	Cpu      int    `json:"cpu"`
 	BuiltAt  string `json:"builtAt"`
+	// FsFrozen: the guest's root filesystem was frozen across the capture, so
+	// every clone restores frozen and restoreCloneFrom thaws it (thawFS).
+	FsFrozen bool `json:"fsFrozen,omitempty"`
 }
 
 // snapshotTemplate pauses a running pool VM, takes a CH snapshot under
@@ -780,6 +783,20 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	// KSM-merge to a single shared page across all clones. Best-effort.
 	prepGuestForSnapshot(sandboxID)
 
+	// Quiesce block I/O across pause+snapshot, as a stop does (stop_quiesce.go).
+	// CH v52 saves the virtio-blk queue as the guest sees it and drops a request
+	// the backend accepted but had not completed. A capture taken with one in
+	// flight restores EVERY clone with a dead disk: Dev h3 2026-12-04, a node:22
+	// capture taken right after boot, whose clones' first disk request carried an
+	// invalid guest address (CH: GetHostAddress(InvalidGuestAddress)) and every
+	// file read after it was EIO, while the sandboxes read running and node -v
+	// still answered from the captured page cache. The other host's capture of
+	// the same template, the same minute, restored fine.
+	quiesce, qerr := freezeGuestForStopSnapshot(sandboxID)
+	if quiesce == stopQuiesceRefused {
+		return nil, fmt.Errorf("capture: the guest's filesystem would not freeze (%v); a memory image with block I/O in flight restores clones with a dead disk", qerr)
+	}
+
 	start := time.Now()
 	if out, perr := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); perr != nil {
 		return nil, fmt.Errorf("pause: %w: %s", perr, out)
@@ -806,7 +823,8 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	meta := snapshotMeta{
 		Name: templateName, GuestIP: v.ip, GuestMac: v.mac,
 		RamMb: 0, Cpu: 0, // filled if caller passes them via cmd payload
-		BuiltAt: time.Now().UTC().Format(time.RFC3339),
+		BuiltAt:  time.Now().UTC().Format(time.RFC3339),
+		FsFrozen: quiesce == stopQuiesceFrozen,
 	}
 	mb, _ := json.Marshal(meta)
 	_ = os.WriteFile(filepath.Join(snapDir, "meta.json"), mb, 0644)
@@ -1005,6 +1023,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	return restoreCloneFrom(sandboxID, cloneImage{
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true,
+		thawFS: meta.FsFrozen,
 	}, cpu, ramMb, envVars, egress)
 }
 
