@@ -11,18 +11,24 @@ export type CompatErrorOpts = {
   param?: string;
   /** Sent as Retry-After, and in envelopes that carry it. */
   retryAfterS?: number;
+  /** A 5xx the SDK must not retry: the request already took effect (a release that deleted the
+   *  browser and then failed its save). A retry would find the work done and report a success,
+   *  hiding the failure. Sent as x-should-retry: false, which Stainless SDKs obey. */
+  final?: boolean;
 };
 
 export class BrowserCompatError extends Error {
   readonly code: string;
   readonly param?: string;
   readonly retryAfterS?: number;
+  readonly final: boolean;
   constructor(readonly status: number, message: string, opts: CompatErrorOpts = {}) {
     super(message);
     this.name = 'BrowserCompatError';
     this.code = opts.code ?? codeForStatus(status);
     this.param = opts.param;
     this.retryAfterS = opts.retryAfterS;
+    this.final = opts.final ?? false;
   }
 }
 

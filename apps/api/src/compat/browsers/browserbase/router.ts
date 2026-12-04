@@ -6,9 +6,9 @@
 
 import { ulid } from 'ulid';
 import { BrowserCompatError, badRequest, unsupported } from '../core/errors';
-import { BOOK, bodyObject, linkTtlSeconds, onlyKnown, stringField } from '../core/mapping';
+import { BOOK, bodyObject, linkTtlSeconds, onlyKnown, profileId, sessionId, stringField } from '../core/mapping';
 import { connectUrlFor, createSession, releaseSession, walkList } from '../core/session';
-import { held, jsonBody, mintCharge, overBudget, vendorApp, type VendorApp, type VendorDeps } from '../core/vendorApp';
+import { canWrite, held, jsonBody, overBudget, pageCharge, readCharge, vendorApp, writeScopeNeeded, type VendorApp, type VendorDeps } from '../core/vendorApp';
 import {
   FIELD_NAMES, LABEL, VENDOR, contextCreatedOf, contextName, contextOf, createBody, createdOf, envelope,
   nativeStatusesFor, parseQuery, sessionOf, statusOf,
@@ -33,6 +33,10 @@ export function browserbaseRoutes(deps: VendorDeps): VendorApp {
     const backend = c.get('backend');
     const input = bodyObject(await jsonBody(c));
     const { body, timeoutS } = createBody(input);
+    if (body.region && deps.regionForward) {
+      const there = await deps.regionForward(c.req.raw, body.region, c.get('rawBody') ?? '');
+      if (there) return there;
+    }
     const idempotencyKey = c.req.header('idempotency-key')?.trim() || undefined;
     const b = await held(c, deps, () => createSession(backend, body, {
       idempotencyKey, fieldNames: FIELD_NAMES, regionAsked: typeof input.region === 'string' ? input.region : undefined,
@@ -61,18 +65,19 @@ export function browserbaseRoutes(deps: VendorDeps): VendorApp {
     }
     const q = c.req.query('q');
     const metadata = q ? parseQuery(q) : undefined;
-    const { rows } = await walkList(backend, { metadata, keep, want: LIST_MAX });
+    const { rows } = await walkList(backend, { metadata, keep, want: LIST_MAX, scanMax: LIST_MAX, chargePage: pageCharge(c, deps) });
     return c.json(rows.map((b) => sessionOf(b, backend.orgId)));
   });
 
   app.get('/v1/sessions/:id', async (c) => {
     const backend = c.get('backend');
-    const id = c.req.param('id');
+    const id = sessionId(c.req.param('id'));
     const b = await backend.get(id);
     const out: Record<string, unknown> = sessionOf(b, backend.orgId);
-    // How a keepAlive session is reconnected to: a fresh CDP URL, while it runs (and the org's
-    // write budget allows the mint; connectUrl is optional in Browserbase's Session).
-    if (b.status === 'running' && mintCharge(c, deps) === null) {
+    // How a keepAlive session is reconnected to: a fresh CDP URL, while it runs, for a key that may
+    // mint one (browsers:write) and while the org's write budget allows it (connectUrl is optional
+    // in Browserbase's Session).
+    if (b.status === 'running' && canWrite(c.get('auth')) && readCharge(c, deps) === null) {
       try { out.connectUrl = (await backend.cdpUrl(id, linkTtlSeconds(b))).cdp_url; }
       catch (e) { if (!(e instanceof BrowserCompatError)) throw e; /* stopped between the two reads: no URL */ }
     }
@@ -87,7 +92,8 @@ export function browserbaseRoutes(deps: VendorDeps): VendorApp {
     const body = bodyObject(await jsonBody(c));
     onlyKnown(body, ['status', 'projectId'], '', LABEL);
     if (body.status !== 'REQUEST_RELEASE') throw badRequest('status must be REQUEST_RELEASE', 'status');
-    const b = await held(c, deps, () => releaseSession(backend, c.req.param('id')));
+    const id = sessionId(c.req.param('id'));
+    const b = await held(c, deps, () => releaseSession(backend, id));
     return c.json(sessionOf(b, backend.orgId));
   });
 
@@ -96,13 +102,15 @@ export function browserbaseRoutes(deps: VendorDeps): VendorApp {
   // that same link. wsUrl is a CDP URL for the whole browser.
   app.get('/v1/sessions/:id/debug', async (c) => {
     const backend = c.get('backend');
-    const id = c.req.param('id');
+    const id = sessionId(c.req.param('id'));
     const asked = expiresIn(c.req.query('expiresIn'));
+    // Minting live links is a browsers:write action: refused before the org's write budget is charged.
+    if (!canWrite(c.get('auth'))) throw writeScopeNeeded();
     const b = await backend.get(id);
     if (b.status !== 'running') {
       throw new BrowserCompatError(409, `the session is ${statusOf(b)} (${b.status}); live view URLs exist while it runs`, { code: 'browser_not_running' });
     }
-    const wait = mintCharge(c, deps);
+    const wait = readCharge(c, deps);
     if (wait !== null) throw overBudget(wait);
     const ttl = linkTtlSeconds(b, asked);
     const [live, cdp] = await Promise.all([backend.liveUrl(id, 'control', ttl), backend.cdpUrl(id, ttl)]);
@@ -131,17 +139,17 @@ export function browserbaseRoutes(deps: VendorDeps): VendorApp {
 
   app.get('/v1/contexts/:id', async (c) => {
     const backend = c.get('backend');
-    return c.json(contextOf(await backend.getProfile(c.req.param('id')), backend.orgId));
+    return c.json(contextOf(await backend.getProfile(profileId(c.req.param('id'))), backend.orgId));
   });
 
   // Deprecated in Browserbase, where it only hands out new upload keys: the same keys here.
   app.put('/v1/contexts/:id', async (c) => {
     const backend = c.get('backend');
-    return c.json(contextCreatedOf(await backend.getProfile(c.req.param('id'))));
+    return c.json(contextCreatedOf(await backend.getProfile(profileId(c.req.param('id')))));
   });
 
   app.delete('/v1/contexts/:id', async (c) => {
-    await c.get('backend').deleteProfile(c.req.param('id'));
+    await c.get('backend').deleteProfile(profileId(c.req.param('id')));
     return c.body(null, 204);
   });
 

@@ -108,7 +108,8 @@ export type NativeLiveUrl = { id: string; mode: LiveMode; url: string; cdp_url: 
 export type CdpPage = { id: string; url: string; title: string };
 
 export type ListQuery = { limit: number; offset: number; metadata?: Record<string, string> };
-export type ListPage<T> = { rows: T[]; total: number; has_more: boolean };
+/** `fanout`: the native list merged other regions' pages (an organization in several regions). */
+export type ListPage<T> = { rows: T[]; total: number; has_more: boolean; fanout?: boolean };
 
 /**
  * Everything a vendor router may do to Platinum, for ONE authenticated caller. The production
@@ -130,10 +131,11 @@ export interface BrowserBackend {
   pages(id: string): Promise<CdpPage[]>;
   saveProfile(browserId: string, profileId: string): Promise<void>;
   createProfile(input: { name: string; metadata?: Record<string, string> }): Promise<NativeProfile>;
+  /** Profiles whose metadata has every pair, newest first; `offset` skips that many (a page
+   *  shorter than `limit` is the last). */
+  listProfiles(q: { limit: number; offset?: number; metadata?: Record<string, string> }): Promise<NativeProfile[]>;
   getProfile(id: string): Promise<NativeProfile>;
   deleteProfile(id: string): Promise<void>;
-  /** The org's profiles, newest first; `metadata` matches exactly, as the browser list's does. */
-  listProfiles(q: ListQuery): Promise<ListPage<NativeProfile>>;
   /** Replaces a profile's metadata (a vendor's rename or label, kept under `pt.compat.`). */
   updateProfile(id: string, patch: { metadata: Record<string, string> }): Promise<NativeProfile>;
 }

@@ -6,7 +6,7 @@ description: Run the Browserbase or Steel SDK against Platinum browsers by chang
 
 The Browserbase and Steel compatibility layers let each vendor's official SDK create, read, list and release Platinum [browsers](../browsers.md). Change the SDK's base URL and API key. The rest of your code, Playwright included, stays the same.
 
-A session is a Platinum browser with the same id (`brw_…`). A Browserbase context or a Steel profile is a Platinum browser profile (`bpf_…`). Both layers use an ordinary Platinum [API key](../api-keys.md), and every call is checked as the native `/v1/browsers` call it becomes: key scopes, spend limits, quotas and the audit log apply.
+A session is a Platinum browser with the same id (`brw_…`). A Browserbase context or a Steel profile is a Platinum browser profile (`bpf_…`). Both layers take an organization's own Platinum [API key](../api-keys.md); an operator credential is refused with `403`. Every call is checked as the native `/v1/browsers` call it becomes: key scopes, spend limits, quotas and the audit log apply. A key without `browsers:write` reads sessions without their connect and live view URLs, since minting one is a write.
 
 If every call returns `404 not_found`, the layer is not enabled on this deployment. Ask your operator to turn on `flags.compat_browserbase_enabled` or `flags.compat_steel_enabled`. Browsers must also be enabled for your organization.
 
@@ -111,7 +111,7 @@ Where the deployment saves a profile at every stop, the profile is saved when th
 |---|---|
 | `POST /v1/sessions` | `POST /v1/browsers` |
 | `GET /v1/sessions/{id}` | `GET /v1/browsers/{id}`, with a fresh `connectUrl` while it runs |
-| `GET /v1/sessions` (`status`, `q`) | `GET /v1/browsers`, newest 1,000. `q` takes `user_metadata['a']['b']:'value'` |
+| `GET /v1/sessions` (`status`, `q`) | `GET /v1/browsers`, newest 1,000 (400 for an organization in several regions). `q` takes `user_metadata['a']['b']:'value'` |
 | `POST /v1/sessions/{id}` `REQUEST_RELEASE` | `DELETE /v1/browsers/{id}`, after the context save |
 | `GET /v1/sessions/{id}/debug` | Live links: `debuggerFullscreenUrl` and `debuggerUrl` take input. `wsUrl` is a CDP URL. `pages` lists the open tabs |
 | `POST /v1/contexts`, `GET`, `PUT`, `DELETE /v1/contexts/{id}` | Browser profiles |
@@ -133,9 +133,9 @@ Where the deployment saves a profile at every stop, the profile is saved when th
 |---|---|
 | `POST /v1/sessions` | `POST /v1/browsers` |
 | `GET /v1/sessions/{id}` | `GET /v1/browsers/{id}`, with fresh URLs while it runs |
-| `GET /v1/sessions` (`limit`, `cursorId`, `status`, `metadata[k]`) | `GET /v1/browsers`. List rows carry no URLs |
+| `GET /v1/sessions` (`limit`, `cursorId`, `status`, `metadata[k]`) | `GET /v1/browsers`, paged through the newest 2,000 (400 for an organization in several regions). List rows carry no URLs |
 | `POST /v1/sessions/{id}/release` | `DELETE /v1/browsers/{id}`, after the profile save |
-| `POST /v1/sessions/release` | Releases every session made through Steel. Other browsers are left alone |
+| `POST /v1/sessions/release` | Releases every session made through Steel, each one a write against your rate limit. Other browsers are left alone |
 | `websocketUrl` | The browser's CDP URL |
 | `debugUrl`, `sessionViewerUrl` | Live links: `debugUrl` takes input unless `debugConfig.interactive` is `false`. `sessionViewerUrl` is view-only |
 | `timeout` (and the older `sessionTimeout`) | `max_duration_minutes`, rounded up |
@@ -157,5 +157,7 @@ A field Platinum cannot serve answers `400` with code `unsupported_parameter`. T
 | Steel | `blockAds: true`, `caCertificates`, `concurrency` above 1, `credentials`, `deviceConfig.device: mobile`, `experimentalFeatures`, `extensionIds`, `fullscreen`, `inactivityTimeout`, `isSelenium`, `optimizeBandwidth`, `sessionContext`, `sessionId`, `userAgent`, fixed-IP proxies, proxy `city` and `state`, `humanizeInteractions`, regions in Asia and South America |
 
 Listing ended sessions (`status=COMPLETED`, `TIMED_OUT`, `released`) answers `400`. Any other endpoint of either API answers `501 not_implemented`, with `x-should-retry: false`, so the SDK raises it at once.
+
+A list call that reads more than one native page, and a read that mints a connect or live view URL, each count against your organization's write rate limit. A release whose profile save failed answers its error with `x-should-retry: false`, so the SDK reports it instead of retrying a release that already happened.
 
 Errors keep each vendor's shape. Browserbase errors carry `statusCode`, `error`, `message` and `code`. Steel errors carry `message`, `code`, `param` and `retryable`.

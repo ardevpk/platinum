@@ -8,6 +8,7 @@
 
 import { Hono } from 'hono';
 import { JsonBodyTooLargeError, readTextCapped } from '../../../jsonBodyCap';
+import { scopeAllows } from '../../../scopes';
 import { BrowserCompatError, NativeFieldUnsupported, reasonPhrase } from './errors';
 import type { AuthCtx, BrowserBackend } from './types';
 
@@ -38,9 +39,13 @@ export type VendorDeps = {
   chargeWrite?: (auth: AuthCtx, method: string) => number | null;
   /** Keeps the vendor connection open through a long call (create, release): returns the restore. */
   hold?: (c: any) => (failed: boolean) => void;
+  /** A create naming a Platinum region another control plane serves goes there whole, as the
+   *  vendor request it is (core/regionForward.ts): its bookkeeping metadata may only be set by the
+   *  compat layer in-process, so the owning region's layer must make it. Null: made here. */
+  regionForward?: (req: Request, region: string, body: string) => Promise<Response | null>;
 };
 
-export type VendorVars = { auth: AuthCtx; backend: BrowserBackend; token: string };
+export type VendorVars = { auth: AuthCtx; backend: BrowserBackend; token: string; rawBody?: string };
 export type VendorApp = Hono<{ Variables: VendorVars }>;
 
 export function vendorToken(req: Request, headers: string[]): string | undefined {
@@ -55,8 +60,9 @@ export function vendorToken(req: Request, headers: string[]): string | undefined
 export function respondError(c: any, spec: VendorSpec, e: BrowserCompatError): Response {
   const headers: Record<string, string> = {};
   if (e.retryAfterS) headers['retry-after'] = String(Math.ceil(e.retryAfterS));
-  // A 501 is final: a Stainless SDK retries every 5xx unless told not to.
-  if (e.status === 501) headers['x-should-retry'] = 'false';
+  // A 501, or an error after the work was done, is final: a Stainless SDK retries every 5xx
+  // unless told not to, and a retried release would find the browser gone and report a success.
+  if (e.status === 501 || e.final) headers['x-should-retry'] = 'false';
   return c.json(spec.envelope(e), (spec.status?.(e) ?? e.status) as any, headers);
 }
 
@@ -87,6 +93,12 @@ export function vendorApp(spec: VendorSpec, deps: VendorDeps): { app: VendorApp;
       return respondError(c, spec, new BrowserCompatError(503, 'the API key could not be checked right now; retry shortly', { code: 'auth_unavailable', retryAfterS: 2 }));
     }
     if (!auth) return respondError(c, spec, new BrowserCompatError(401, 'invalid API key: use a Platinum API key (pt_live_…)', { code: 'unauthorized' }));
+    // An organization's own credential only. The operator token reads every organization's
+    // browsers (orgScope is true for it) and is exempt from the write budget: through a vendor
+    // surface, Steel's release-all would end every organization's sessions.
+    if (auth.role !== 'org') {
+      return respondError(c, spec, new BrowserCompatError(403, 'this surface takes an organization API key (pt_live_…), not an operator credential', { code: 'operator_credential_refused' }));
+    }
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && deps.chargeWrite) {
       const wait = deps.chargeWrite(auth, c.req.method);
       if (wait !== null) return respondError(c, spec, overBudget(wait));
@@ -118,20 +130,41 @@ export async function jsonBody(c: any): Promise<unknown> {
     if (e instanceof JsonBodyTooLargeError) throw new BrowserCompatError(413, `the request body is over ${BODY_MAX_BYTES} bytes`, { code: 'payload_too_large' });
     throw e;
   }
+  c.set('rawBody', text);
   if (!text.trim()) return undefined;
   try { return JSON.parse(text); }
   catch { throw new BrowserCompatError(400, 'the request body is not valid JSON', { code: 'bad_request' }); }
 }
 
+/** Whether the caller may mint a CDP URL or live link (a browsers:write action natively). */
+export function canWrite(auth: AuthCtx): boolean {
+  return !Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'browsers', 'write');
+}
+
+export const writeScopeNeeded = () =>
+  new BrowserCompatError(403, 'this API key is not authorized for browsers:write, which minting a live view URL needs', { code: 'insufficient_scope' });
+
 /**
- * A read that mints a credential (a CDP URL or a live link: each one an audited native write) is
- * charged as one write. Returns the seconds to wait when the org is over its write budget, else
- * null. A read that only would have minted skips the URL instead of failing.
+ * A read that costs more than a native read is charged as one write: a mint (a CDP URL or a live
+ * link, each an audited native write), or each native page past the first of a list walk.
+ * Returns the seconds to wait when the org is over its write budget, else null. A read that only
+ * would have minted skips the URL instead of failing.
  */
-export function mintCharge(c: any, deps: VendorDeps): number | null {
+export function readCharge(c: any, deps: VendorDeps): number | null {
   if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return null;   // charged by the middleware
   return deps.chargeWrite ? deps.chargeWrite(c.get('auth'), 'POST') : null;
 }
+
+/** One more write charged within a mutating call (each session past the first of a release-all). */
+export function extraCharge(c: any, deps: VendorDeps): number | null {
+  return deps.chargeWrite ? deps.chargeWrite(c.get('auth'), 'POST') : null;
+}
+
+/** A list walk's chargePage: each native page past the first, or 429 once over budget. */
+export const pageCharge = (c: any, deps: VendorDeps) => () => {
+  const wait = readCharge(c, deps);
+  if (wait !== null) throw overBudget(wait);
+};
 
 export const overBudget = (wait: number) =>
   new BrowserCompatError(429, 'too many write requests for this organization; retry shortly', { code: 'rate_limited', retryAfterS: wait });
@@ -143,3 +176,15 @@ export async function held<T>(c: any, deps: VendorDeps, fn: () => Promise<T>): P
 }
 
 export { reasonPhrase };
+
+/**
+ * A page-numbered vendor list that read its scan cap (session.ts SCAN_MAX): the page is answered
+ * while it lies within the rows read, with X-Pt-List-Capped naming the cap; a page past them is
+ * refused, never answered empty as if the list ended there.
+ */
+export function capNote(c: any, kept: number, page: number, size: number, what: string, cap: number, param = 'page'): void {
+  if (page > 1 && (page - 1) * size >= kept) {
+    throw new BrowserCompatError(400, `${param} is past the newest ${cap} ${what} this list reads; narrow it with filters`, { code: 'bad_request', param });
+  }
+  c.header('X-Pt-List-Capped', String(cap));
+}

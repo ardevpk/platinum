@@ -216,7 +216,7 @@ describe('Browser Use SDK (browser-use-sdk 3.12.1: v4 and v3)', () => {
       const s = await c.browsers.create({ proxyCountryCode: 'de', browserScreenWidth: 1280, browserScreenHeight: 800 });
       expect(fake.creates.at(-1)).toMatchObject({ proxy: { type: 'managed', country: 'DE' }, solve_captchas: true, viewport: { width: 1280, height: 800 } });
       await c.browsers.stop(s.id);
-      const off = await c.browsers.create({ solveCaptchas: false, customProxy: { host: 'proxy.example', port: 8080, username: 'u', password: 'p' } });
+      const off = await c.browsers.create({ solveCaptchas: false, customProxy: { host: 'proxy.example', port: 8080, username: 'u', password: 'p', ignoreCertErrors: false } });
       expect(fake.creates.at(-1)!.solve_captchas).toBeUndefined();
       expect(fake.creates.at(-1)!.proxy).toEqual({ type: 'custom', server: 'http://proxy.example:8080', username: 'u', password: 'p' });
       await c.browsers.stop(off.id);

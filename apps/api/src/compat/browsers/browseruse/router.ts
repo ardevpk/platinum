@@ -6,12 +6,11 @@
 // Mapping and refusals: map.ts. Anything else Browser Use serves (agent runs, tasks, files, …)
 // answers 501.
 
-import { ulid } from 'ulid';
 import { BrowserCompatError, badRequest, unsupported } from '../core/errors';
-import { LINKABLE, METADATA_FILTER_MAX, PROFILE_BOOK, bodyObject, checkCallerKey, intParam, linkTtlSeconds, onlyKnown } from '../core/mapping';
-import { allSessions, connectUrlFor, createSession, pageOf, releaseSession, walkProfiles } from '../core/session';
+import { LINKABLE, METADATA_FILTER_MAX, PROFILE_BOOK, bodyObject, checkCallerKey, intParam, linkTtlSeconds, onlyKnown, profileId, sessionId } from '../core/mapping';
+import { SCAN_MAX, allSessions, connectUrlFor, createSession, idempotentProfile, pageOf, releaseSession, walkProfiles } from '../core/session';
 import type { BrowserBackend, NativeBrowser } from '../core/types';
-import { held, jsonBody, mintCharge, vendorApp, type VendorApp, type VendorDeps } from '../core/vendorApp';
+import { canWrite, capNote, held, jsonBody, pageCharge, readCharge, vendorApp, type VendorApp, type VendorDeps } from '../core/vendorApp';
 import {
   DEFAULT_PROXY_COUNTRY, FIELD_NAMES, LABEL, NO_URLS, VENDOR, VERSIONS, createBody, envelope, metadataTerms, profileFields,
   profileOf, sessionOf, status, withProfileFields,
@@ -62,20 +61,24 @@ export function browserUseRoutes(deps: VendorDeps): VendorApp {
       const { exact, present } = metadataTerms(c.req.queries('metadata') ?? []);
       for (const key of [...Object.keys(exact), ...present]) checkCallerKey(key, 'metadata');
       const nativeFilter = Object.keys(exact).length <= METADATA_FILTER_MAX ? exact : undefined;
-      const rows = await allSessions(backend, {
+      const { rows, capped } = await allSessions(backend, {
         metadata: nativeFilter && Object.keys(nativeFilter).length ? nativeFilter : undefined,
         keep: (b) => b.status !== 'failed'
           && Object.entries(exact).every(([k, val]) => b.metadata?.[k] === val)
           && present.every((k) => b.metadata?.[k] !== undefined),
+        chargePage: pageCharge(c, deps),
       });
+      if (capped) capNote(c, rows.length, pageNumber, pageSize, 'sessions', SCAN_MAX, 'pageNumber');
       // List rows carry no URLs: GET /browsers/{id} mints them.
       return c.json({ items: pageOf(rows, pageNumber, pageSize).map((b) => sessionOf(b, NO_URLS, 'item')), totalItems: rows.length, pageNumber, pageSize });
     });
 
     app.get(at('/browsers/:id'), async (c) => {
       const backend = c.get('backend');
-      const b = await backend.get(c.req.param('id')!);
-      if (!LINKABLE.has(b.status) || mintCharge(c, deps) !== null) return c.json(sessionOf(b, NO_URLS));
+      const b = await backend.get(sessionId(c.req.param('id')!));
+      // URLs are minted while it runs, for a key that may mint them (browsers:write), and while
+      // the org's write budget allows it.
+      if (!LINKABLE.has(b.status) || !canWrite(c.get('auth')) || readCharge(c, deps) !== null) return c.json(sessionOf(b, NO_URLS));
       try {
         const [cdp, live] = await Promise.all([backend.cdpUrl(b.id, linkTtlSeconds(b)), liveLink(backend, b)]);
         return c.json(sessionOf(b, { cdpUrl: cdp.cdp_url, liveUrl: live.url }));
@@ -90,7 +93,8 @@ export function browserUseRoutes(deps: VendorDeps): VendorApp {
       const body = bodyObject(await jsonBody(c));
       onlyKnown(body, ['action'], '', LABEL);
       if (body.action !== 'stop') throw badRequest('action must be stop', 'action');
-      const b = await held(c, deps, () => releaseSession(c.get('backend'), c.req.param('id')!));
+      const id = sessionId(c.req.param('id')!);
+      const b = await held(c, deps, () => releaseSession(c.get('backend'), id));
       return c.json(sessionOf(b, NO_URLS));
     });
 
@@ -99,8 +103,9 @@ export function browserUseRoutes(deps: VendorDeps): VendorApp {
     app.post(at('/profiles'), async (c) => {
       const backend = c.get('backend');
       const f = profileFields(bodyObject(await jsonBody(c)));
-      const p = await backend.createProfile({ name: `browser-use-profile-${ulid().toLowerCase()}`, metadata: withProfileFields({}, f) });
-      return c.json(profileOf(p), 201);
+      const { profile } = await idempotentProfile(backend, c.get('auth'), c.req.header('idempotency-key')?.trim() || undefined,
+        { prefix: 'browser-use-profile', metadata: withProfileFields({}, f) });
+      return c.json(profileOf(profile), 201);
     });
 
     app.get(at('/profiles'), async (c) => {
@@ -108,25 +113,27 @@ export function browserUseRoutes(deps: VendorDeps): VendorApp {
       const pageSize = intParam(c.req.query('pageSize'), 'pageSize', 1, PAGE_MAX, PAGE_DEFAULT);
       const pageNumber = intParam(c.req.query('pageNumber'), 'pageNumber', 1, 10_000, 1);
       const query = c.req.query('query')?.toLowerCase();
-      const { rows } = await walkProfiles(backend, {
+      const { rows, more, capped } = await walkProfiles(backend, {
         keep: (p) => !query || [p.metadata?.[PROFILE_BOOK.name] ?? p.name, p.metadata?.[PROFILE_BOOK.userId] ?? '']
           .some((x) => x.toLowerCase().includes(query)),
-        want: 10_000,
+        want: SCAN_MAX,
+        chargePage: pageCharge(c, deps),
       });
+      if (capped || more) capNote(c, rows.length, pageNumber, pageSize, 'profiles', SCAN_MAX, 'pageNumber');
       return c.json({ items: pageOf(rows, pageNumber, pageSize).map(profileOf), totalItems: rows.length, pageNumber, pageSize });
     });
 
-    app.get(at('/profiles/:id'), async (c) => c.json(profileOf(await c.get('backend').getProfile(c.req.param('id')!))));
+    app.get(at('/profiles/:id'), async (c) => c.json(profileOf(await c.get('backend').getProfile(profileId(c.req.param('id')!)))));
 
     app.patch(at('/profiles/:id'), async (c) => {
       const backend = c.get('backend');
       const f = profileFields(bodyObject(await jsonBody(c)));
-      const p = await backend.getProfile(c.req.param('id')!);
+      const p = await backend.getProfile(profileId(c.req.param('id')!));
       return c.json(profileOf(await backend.updateProfile(p.id, { metadata: withProfileFields(p.metadata ?? {}, f) })));
     });
 
     app.delete(at('/profiles/:id'), async (c) => {
-      await c.get('backend').deleteProfile(c.req.param('id')!);
+      await c.get('backend').deleteProfile(profileId(c.req.param('id')!));
       return c.body(null, 204);
     });
   }
