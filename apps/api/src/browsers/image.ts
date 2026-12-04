@@ -194,8 +194,9 @@ export const HEADFUL_FINGERPRINT_FLAGS = FINGERPRINT_IDENTITY_FLAGS.join(' ');
 const guestFile = (name: string) => readFileSync(join(import.meta.dir, 'guest', name), 'utf8');
 const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
 const STEALTH_JS = guestFile('stealth.cjs');
-/** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). The
- *  template's entrypoint is capped at 16384 characters and holds about 15200 already. */
+/** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). A
+ *  global template's entrypoint is capped at 65536 characters (templateSpecSteps.ts
+ *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL); with this file in it (61344 as base64) it would be over. */
 export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
 
 /** How the watch asks: Browser.getVersion over a fresh WebSocket through BROWSER_PORT, what a
@@ -339,9 +340,11 @@ done) &
 done) &
 `;
 
-/** The guest files go into the template's entrypoint, which templates.ts caps at 16384
- *  characters: as JavaScript without comments or whitespace (the same code), all in one JSON
- *  object, brotli-compressed and base64, which the image's node unpacks into the run directory. */
+/** The guest files go into the template's entrypoint, which the templates routes cap at 65536
+ *  characters for a global template, with a spec build's Dockerfile line of at most 65535 bytes
+ *  (templateSpecSteps.ts TEMPLATE_ENTRYPOINT_MAX_GLOBAL, SPEC_LINE_MAX_BYTES): as
+ *  JavaScript without comments or whitespace (the same code), all in one JSON object,
+ *  brotli-compressed and base64, which the image's node unpacks into the run directory. */
 // `minify` is a Transpiler option bun-types does not list yet.
 type TranspilerOpts = ConstructorParameters<typeof Bun.Transpiler>[0];
 const minifier = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: false } } as TranspilerOpts);
@@ -449,9 +452,10 @@ fi
 }
 /** A supervisor's display (headful) and capture hold, as files of the guest bundle (brotli, then
  *  base64) that it sources from the run directory, which is root's and made afresh at every start:
- *  inline, they put the headful entrypoint over TEMPLATE_CMD_MAX (16384 characters) once the
- *  restricted-CDP policy joined it, and the headless one too once its template became a spec build
- *  (which writes the entrypoint as one Containerfile line, held to the same cap). Sourced, the
+ *  inline, they put the headful entrypoint over the cap it had then (TEMPLATE_CMD_MAX, 16384
+ *  characters) once the restricted-CDP policy joined it, and the headless one too once its template
+ *  became a spec build (which writes the entrypoint as one Containerfile line). A global template's
+ *  cap is TEMPLATE_ENTRYPOINT_MAX_GLOBAL now, its spec line SPEC_LINE_MAX_BYTES. Sourced, the
  *  hold's exports reach the supervisor as inline. */
 const guestScripts = (display: boolean, capture: boolean): Record<string, string> => ({
   ...(display ? { 'display.sh': HEADFUL_DISPLAY } : {}), ...(capture ? { 'hold.sh': captureHold(display) } : {}),

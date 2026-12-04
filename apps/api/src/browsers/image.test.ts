@@ -15,7 +15,7 @@ import {
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
-import { TEMPLATE_CMD_MAX, specSteps } from '../api/templateSpecSteps';
+import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
 
 // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
 // HEADFUL_FILES); this is the script it runs, those files put back where they are sourced.
@@ -402,12 +402,16 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(BROWSER_EXPANDED).not.toContain('kill -0 $c');
   // The headless supervisor has no display.
   expect(BROWSER_EXPANDED).not.toContain('Xvfb');
-  // Both still fit the template entrypoint cap.
-  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
+  // Both still fit a global template's entrypoint cap (both templates are global), as a
+  // from-image build takes it and as a from-spec build's Dockerfile line.
+  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) {
+    expect(b.global).toBe(true);
+    expect(Buffer.byteLength(b.entrypoint, 'utf8')).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+    expect(specCmdLineBytes(b.entrypoint)).toBeLessThanOrEqual(SPEC_LINE_MAX_BYTES);
+  }
   // The headless template is a spec build, which writes its entrypoint as one Containerfile line
-  // (hosts specToDockerfile): from-spec holds that to 16384 characters, whatever the other routes allow.
+  // (hosts specToDockerfile): the SPEC_LINE_MAX_BYTES bound above is the one it must keep.
   expect(BROWSER_KINDS.headless.route).toBe('/from-spec');
-  expect(BROWSER_TEMPLATE_BUILD.entrypoint.length).toBeLessThanOrEqual(16_384);
   // Each supervisor holds before Chromium from the guest bundle's hold.sh, not inline.
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) expect(sup).not.toContain('if [ -n "$PT_BROWSER_CAPTURE" ]');
 });
