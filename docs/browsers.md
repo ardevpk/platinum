@@ -98,6 +98,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `cdp_access` | `restricted` lets CDP clients drive pages but not read cookies. See [Restricted CDP](#restricted-cdp). Default `full`. CLI: `--cdp-access`. |
 | `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
+| `extensions` | Up to 5 [Chrome extensions](#extensions) from your organization's store, loaded when Chromium starts. |
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
 | `web_bot_auth: { key_id }` | Signs under one of your organization's own keys instead. See [Web Bot Auth](#web-bot-auth). |
 | `web_bot_auth` | `true` signs every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the platform's key. Keys are published at `/.well-known/http-message-signatures-directory`. `400 web_bot_auth_unavailable` when the installation has no key. |
@@ -944,6 +945,64 @@ With the managed proxy, browsers started from one [saved profile](#saved-profile
 - A browser without a profile gets its own exit IP.
 - Your own proxy chooses its exit IP itself; this changes nothing for it.
 
+## Extensions
+
+Upload a Chrome extension once to your organization's store, then load it into any browser at create. Password managers, wallets, ad blockers and your own content scripts all work this way.
+
+```ts
+import { readFile } from 'node:fs/promises';
+const ext = await client.browsers.extensions.upload(await readFile('my-extension.zip'));
+const browser = await client.browsers.create({ extensions: [ext.id] });
+console.log(browser.extensions); // [{ id: 'bex_…', name: 'My extension', version: '1.2.0', chrome_id: '…' }]
+```
+```python
+ext = client.browsers.extensions.upload(open("my-extension.crx", "rb").read(), name="wallet")
+browser = client.browsers.create(extensions=[ext["id"]])
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/extensions?name=wallet" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/zip" --data-binary @my-extension.zip
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"extensions": ["bex_01..."]}'
+```
+
+The upload is a CRX or a zip of the extension's folder, at most 10 MiB (40 MiB and 3000 files unpacked). Send it as the raw body, or as `multipart/form-data` with a `file` part. A zip that holds the folder itself, rather than its contents, works too.
+
+- **Manifest V3 only.** Chrome no longer runs Manifest V2 extensions. The upload is refused with `extension_invalid` when the manifest is missing or invalid, when it is not `manifest_version: 3`, or when a background or content script file it names is not in the archive.
+- **Dangerous permissions** are refused with `extension_permission_refused` unless you allow each by name in `allow_permissions` (`?allow_permissions=debugger,proxy`):
+  - `debugger` drives any tab over DevTools, cookies included.
+  - `nativeMessaging` talks to programs outside the browser.
+  - `proxy` sends traffic around the browser's proxy.
+  - `privacy` can turn WebRTC's address handling back on, which shows the real address around a proxy.
+- **The extension ID.** A CRX's public key goes into the manifest, so an extension from the Chrome Web Store keeps its store ID. Without a key, the ID is fixed per stored extension, the same in every browser. `chrome_id` says which, for `chrome-extension://<chrome_id>/` pages.
+- **The store.** `GET /v1/browsers/extensions` lists your organization's extensions, newest first; `GET` and `DELETE /v1/browsers/extensions/{id}` read or remove one. At most 50 per organization. A browser created with an extension keeps its copy after you delete it.
+
+The extensions go into the browser before `create` returns: their files, then one Chromium restart (about a second) to load them. A browser without extensions does none of this. If they cannot be put in, the create fails with `browser_extension_load_failed` and leaves nothing behind.
+
+In a browser with extensions, installing any other one stays shut: Chrome Web Store installs are blocked, no site may serve an extension file, and only extensions (no apps or themes) load. This holds in headful browsers too, where a person in the live view could otherwise install one.
+
+### Extensions with restricted CDP and sealed profiles
+
+A browser with [restricted CDP](#restricted-cdp), or one started from a [sealed profile](#sealed-profiles), promises that its cookies cannot be exported. An extension can break that promise. A CDP client can open the extension's own pages and call any API the extension holds. So such a browser refuses an extension that could read cookies or the browser's disk, with `extension_not_allowed` before anything is made:
+
+| The extension asks for | Why it is refused |
+|---|---|
+| `cookies` | Reads every cookie, httpOnly ones included. |
+| `debugger` | Drives any tab over DevTools, cookies included. |
+| `webRequest`, `webRequestBlocking`, `webRequestAuthProvider` | Reads `Cookie` and `Set-Cookie` headers. |
+| `downloads` | Can fetch `file://` URLs, the browser's profile on disk included. |
+| `<all_urls>` or a `file://` pattern, in host permissions or content script matches | Reaches `file://` URLs. Use `*://*/*` for every web site. |
+
+Optional permissions count too. Each extension's `restricted_blockers` lists its reasons; an empty list means every browser takes it.
+
+### What sites can see
+
+With no extension attached, a browser is unchanged. An attached extension shows only what the extension itself does:
+
+- A content script runs in its own world. A page does not see its variables, and `window.chrome.runtime` stays absent unless the extension declares `externally_connectable` for that site.
+- What a content script changes in the page (an attribute, an injected element, a modified style) is visible to the page.
+- Files listed in `web_accessible_resources` can be fetched by a page that knows the extension's ID. That is how sites detect extensions. Give the extension its store key (upload the CRX), so it shows as the common store extension rather than an ID only Platinum browsers have.
+
 ## Security
 
 A CDP URL gives full control of the browser, including its cookies and signed-in sessions. Treat it like a password and keep it out of logs and source control. To hand one to an AI agent, create the browser with [restricted CDP](#restricted-cdp).
@@ -1134,6 +1193,12 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
+| `extension_invalid` | 400 | The extension upload is not a valid CRX or zip, is not `manifest_version: 3`, or names a file it does not hold. The message says what is wrong. |
+| `extension_permission_refused` | 400 | The extension asks for a dangerous permission that `allow_permissions` does not name. |
+| `extension_not_allowed` | 400 | A browser with restricted CDP or a sealed profile refuses an extension that could export cookies. |
+| `extension_not_found` | 404 | No such extension in your organization. |
+| `extension_limit` | 409 | Your organization holds 50 extensions. Delete one first. |
+| `browser_extension_load_failed` | 502 | The extensions could not be put into the browser. Nothing is left behind. |
 | `unsupported_key_type` | 400 | An uploaded signing key is not Ed25519. |
 | `web_bot_auth_unavailable` | 400 | `web_bot_auth: true` on an installation with no platform key. |
 | `signing_key_not_found` | 404 | No such signing key in your organization. |

@@ -180,6 +180,30 @@ class Status(Enum):
     deleted = 'deleted'
 
 
+class BrowserAttachedExtension(BaseModel):
+    id: str = Field(..., description='bex_… in your extension store.')
+    name: str
+    version: str
+    chrome_id: str = Field(..., description='The ID Chromium gives it: chrome-extension://<chrome_id>/.')
+
+
+class BrowserExtension(BaseModel):
+    id: str = Field(..., description='bex_<ulid>.')
+    name: str = Field(..., description="The upload's `name`, else the manifest's (localized from its default locale).")
+    version: str
+    description: str | None
+    chrome_id: str = Field(..., description="The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser.")
+    permissions: list[str] = Field(..., description='API permissions it asks for, optional ones included.')
+    host_permissions: list[str] = Field(..., description='Host patterns it asks for, optional ones and content script matches included.')
+    allowed_permissions: list[str] = Field(..., description='The dangerous permissions the upload allowed by name (allow_permissions).')
+    restricted_blockers: list[str] = Field(..., description='Why a browser with cdp_access "restricted" or started from a sealed profile refuses it (it could export cookies); empty: any browser takes it.')
+    size_bytes: int = Field(..., description="The upload's size.")
+    unpacked_bytes: int
+    files: int
+    sha256: str = Field(..., description='SHA-256 of the upload, hex.')
+    created_at: str
+
+
 class Type(Enum):
     custom = 'custom'
     managed = 'managed'
@@ -1627,6 +1651,7 @@ class Browser(BaseModel):
     updated_at: str
     started_in_ms: conint(ge=0) | None = Field(..., description='How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
+    extensions: list[BrowserAttachedExtension] | None = Field(None, description='The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none.')
 
 
 class BrowserWithCdpUrl(Browser):

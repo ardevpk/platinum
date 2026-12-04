@@ -6,6 +6,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
+import { browserExtensionsRoute } from './browserExtensions';
+import { EXTENSIONS_PER_BROWSER, extensionsForCreate } from '../browsers/extensions';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
@@ -53,6 +55,8 @@ const CreateFields = z.object({
   web_bot_auth: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // Chrome extensions from the org's store (browsers/extensions.ts), loaded at Chromium's start.
+  extensions: z.array(z.string().min(1).max(64)).max(EXTENSIONS_PER_BROWSER).optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
@@ -103,6 +107,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
   .route('/signing-keys', browserSigningKeysRoute)
+  .route('/extensions', browserExtensionsRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');
@@ -123,13 +128,18 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, extensions: extensionIds, ...input } = parsed.data;
       // An org key is checked before anything is made: another org's or a retired one is refused here.
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
+      // Extensions are the org's own, and none that could export cookies goes into a browser with
+      // restricted CDP or a sealed profile: refused here, before anything is made.
+      const extensions = extensionIds?.length
+        ? await extensionsForCreate(auth, extensionIds, { restricted: input.cdp_access === 'restricted', profileId: profile_id })
+        : undefined;
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare, extensions }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

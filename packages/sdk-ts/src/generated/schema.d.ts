@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/browsers/extensions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersExtensionsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersExtensionsId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles/{id}": {
         parameters: {
             query?: never;
@@ -366,6 +382,22 @@ export interface paths {
         get: operations["getV1Browsers"];
         put?: never;
         post: operations["postV1Browsers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/extensions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersExtensions"];
+        put?: never;
+        post: operations["postV1BrowsersExtensions"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1885,6 +1917,41 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none. */
+            extensions?: components["schemas"]["BrowserAttachedExtension"][];
+        };
+        BrowserAttachedExtension: {
+            /** @description bex_… in your extension store. */
+            id: string;
+            name: string;
+            version: string;
+            /** @description The ID Chromium gives it: chrome-extension://<chrome_id>/. */
+            chrome_id: string;
+        };
+        BrowserExtension: {
+            /** @description bex_<ulid>. */
+            id: string;
+            /** @description The upload's `name`, else the manifest's (localized from its default locale). */
+            name: string;
+            version: string;
+            description: string | null;
+            /** @description The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser. */
+            chrome_id: string;
+            /** @description API permissions it asks for, optional ones included. */
+            permissions: string[];
+            /** @description Host patterns it asks for, optional ones and content script matches included. */
+            host_permissions: string[];
+            /** @description The dangerous permissions the upload allowed by name (allow_permissions). */
+            allowed_permissions: string[];
+            /** @description Why a browser with cdp_access "restricted" or started from a sealed profile refuses it (it could export cookies); empty: any browser takes it. */
+            restricted_blockers: string[];
+            /** @description The upload's size. */
+            size_bytes: number;
+            unpacked_bytes: number;
+            files: number;
+            /** @description SHA-256 of the upload, hex. */
+            sha256: string;
+            created_at: string;
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -3281,6 +3348,68 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1BrowsersExtensionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserExtension"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersExtensionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersProfilesId: {
         parameters: {
             query?: never;
@@ -4961,6 +5090,8 @@ export interface operations {
                     on_expire?: "pause" | "delete";
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /** @description Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile refuses one that could export cookies (its restricted_blockers): 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser. */
+                    extensions?: string[];
                     /**
                      * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
                      * @default full
@@ -5019,6 +5150,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersExtensions: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserExtension"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersExtensions: {
+        parameters: {
+            query?: {
+                name?: string;
+                allow_permissions?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserExtension"];
                 };
             };
             /** @description Unauthorized */

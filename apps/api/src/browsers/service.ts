@@ -35,6 +35,8 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { attachedView, type AttachedExtension } from './extensions';
+import { installExtensions } from './extensionsGuest';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -96,6 +98,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
     metadata: metadataView(b.metadata),
+    // The extensions it was created with (extensions.ts); left out when none.
+    ...(b.extensions?.length ? { extensions: b.extensions } : {}),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
     // How long its create took: from the request (the row is made first) to taking CDP connections.
     started_in_ms: b.readyAt ? Math.max(0, b.readyAt.getTime() - b.createdAt.getTime()) : null,
@@ -464,6 +468,9 @@ type CreateInput = {
   web_bot_auth?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
+  /** Chrome extensions from the org's store (extensions.ts extensionsForCreate, checked by the
+   *  route): loaded at Chromium's start, before the browser is handed out (extensionsGuest.ts). */
+  extensions?: AttachedExtension[];
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -491,8 +498,8 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  // A proxy, request signing and restricted CDP all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
+  // A proxy, request signing, restricted CDP and extensions all need the current recipe's guest.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.extensions?.length);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
@@ -501,6 +508,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     metadata: input.metadata ?? null,
+    ...(input.extensions?.length ? { extensions: input.extensions.map(attachedView) } : {}),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -529,6 +537,18 @@ async function setUpProxy(
   try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
+}
+
+// The extensions go in once the sandbox runs and before Chromium is handed out: their files, the
+// policy that allows them and the switch that loads them, then one Chromium restart. A failure
+// fails the create with browser_extension_load_failed; the browser is cleaned up either way.
+async function setUpExtensions(auth: AuthCtx, id: string, sandboxId: string, exts: AttachedExtension[], baseFlags: string[]): Promise<void> {
+  try { await installExtensions(sandboxId, exts, baseFlags); }
+  catch (e) {
+    const why = `the extensions could not be put into the browser: ${String((e as Error).message).slice(0, 300)}`;
+    await failAndClean(auth, id, why);
+    throw new BrowserError(502, 'browser_extension_load_failed', why);
+  }
 }
 
 async function initialize(
@@ -620,8 +640,9 @@ async function initialize(
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
+    // Extensions restart Chromium on them (extensionsGuest.ts), so such a create waits for it too.
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && !input.prepare && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
+      && !input.prepare && (!proxy || quickProxy) && !restricted && !input.extensions?.length && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
@@ -634,6 +655,9 @@ async function initialize(
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
         if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        // After the proxy's step, which may have written the launch flags: the extensions' switch
+        // joins them. Without a flags file, Chromium's are the env's (a quick proxy's switches).
+        if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed') : []);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

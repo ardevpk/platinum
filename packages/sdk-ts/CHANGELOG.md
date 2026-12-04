@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- `browsers.extensions.upload|list|get|delete` manage your organization's Chrome extensions (a CRX or a zip, manifest_version 3,
+  at most 10 MiB), and `browsers.create({ extensions: [id] })` loads up to 5 into a browser. A browser carries `extensions`.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
   starts, or when it never became ready).
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or

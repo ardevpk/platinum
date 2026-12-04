@@ -1026,6 +1026,8 @@ export interface Browser {
   started_in_ms?: number | null;
   /** The tags the create gave (`{}` for none). List one end user's browsers with `list({ metadata })`. */
   metadata: Record<string, string>;
+  /** The Chrome extensions it was created with; absent when none. */
+  extensions?: Array<{ id: string; name: string; version: string; chrome_id: string }>;
 }
 
 /** An estimate of a browser's usage and cost since it was created (`browsers.get`). Running time
@@ -1191,6 +1193,10 @@ export interface BrowserCreateOptions {
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
+  /** Chrome extensions from your store (`browsers.extensions.upload`), at most 5, loaded when
+   *  Chromium starts. A restricted or sealed-profile browser refuses one that could export
+   *  cookies (400 `extension_not_allowed`). */
+  extensions?: string[];
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1266,6 +1272,40 @@ export interface BrowserCdpUrlOptions {
 }
 
 /** An organization's own Web Bot Auth signing key. Reads show the public key only. */
+/** A Chrome extension in your organization's store. */
+export interface BrowserExtension {
+  /** `bex_…`: what `browsers.create({ extensions })` takes. */
+  id: string;
+  name: string;
+  version: string;
+  description: string | null;
+  /** The ID Chromium gives it (`chrome-extension://<chrome_id>/`): its manifest key's (a CRX's key
+   *  is kept, so a Web Store extension keeps its store ID), else one fixed per stored extension. */
+  chrome_id: string;
+  /** API permissions, optional ones included. */
+  permissions: string[];
+  /** Host patterns, optional ones and content script matches included. */
+  host_permissions: string[];
+  /** The dangerous permissions you allowed it at upload. */
+  allowed_permissions: string[];
+  /** Why a restricted or sealed-profile browser refuses it; empty: every browser takes it. */
+  restricted_blockers: string[];
+  size_bytes: number;
+  unpacked_bytes: number;
+  files: number;
+  sha256: string;
+  created_at: string;
+}
+
+export interface BrowserExtensionUploadOptions {
+  /** A name of your own; default: the manifest's. */
+  name?: string;
+  /** Dangerous permissions you allow it: `debugger`, `nativeMessaging`, `proxy`, `privacy`.
+   *  Asked for and not allowed, the upload is refused (400 `extension_permission_refused`). */
+  allow_permissions?: string[];
+  signal?: AbortSignal;
+}
+
 export interface BrowserSigningKey {
   /** The key's JWK thumbprint: the `keyid` sites see, and the `key_id` for `browsers.create`. */
   id: string;
@@ -1748,6 +1788,7 @@ export class Platinum {
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+      if (opts?.extensions !== undefined) body.extensions = opts.extensions;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
@@ -1846,6 +1887,26 @@ export class Platinum {
        *  A sealed profile refuses it (403 `profile_sealed`). */
       download: async (id: string): Promise<BrowserStorageState> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`),
+    },
+    /** Your organization's Chrome extensions. Load them into a browser: `create({ extensions: [id] })`. */
+    extensions: {
+      /** POST /v1/browsers/extensions — a CRX or a zip of an unpacked extension (manifest_version 3),
+       *  at most 10 MiB. */
+      upload: async (data: Uint8Array | ArrayBuffer | Blob, opts?: BrowserExtensionUploadOptions): Promise<BrowserExtension> =>
+        this.request('POST', '/v1/browsers/extensions', undefined, {
+          rawBody: data,
+          headers: { 'content-type': 'application/octet-stream' },
+          query: { name: opts?.name, allow_permissions: opts?.allow_permissions?.length ? opts.allow_permissions.join(',') : undefined },
+          signal: opts?.signal,
+        }),
+      /** GET /v1/browsers/extensions — one page, newest first. */
+      list: async (opts?: { limit?: number; offset?: number }): Promise<{ rows: BrowserExtension[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/extensions', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      get: async (id: string): Promise<BrowserExtension> =>
+        this.request('GET', `/v1/browsers/extensions/${resourceIdSegment(id, 'extension id')}`),
+      /** DELETE /v1/browsers/extensions/:id — browsers created with it keep their copy. */
+      delete: async (id: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/extensions/${resourceIdSegment(id, 'extension id')}`),
     },
     /** Your organization's own Web Bot Auth keys. Sign with one: `create({ web_bot_auth: { key_id } })`. */
     signingKeys: {

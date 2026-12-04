@@ -1,0 +1,91 @@
+// /v1/browsers/extensions: an organization's Chrome extensions (browsers/extensions.ts).
+// Mounted inside browsersRoute ahead of its /:id routes, so it sits behind the same
+// flags.browsers_enabled gate and `extensions` is never read as a browser id.
+//
+// POST takes the extension as the body: a CRX or a zip, raw (application/zip,
+// application/x-chrome-extension or application/octet-stream, with ?name= and
+// ?allow_permissions=a,b) or as multipart/form-data (a `file` part, and `name` and
+// `allow_permissions` fields). At most EXTENSION_MAX_BYTES, refused 413 past it before it is
+// buffered. Scopes come from the /v1 gate: reads need browsers:read, upload and delete
+// browsers:write. Every upload and delete is audited.
+
+import { Hono } from 'hono';
+import { audit } from '../audit';
+import type { AuthCtx } from '../auth';
+import { BrowserError } from '../browsers/service';
+import { EXTENSION_MAX_BYTES, createExtension, deleteExtension, getExtension, listExtensions } from '../browsers/extensions';
+import { readBytesCapped, JsonBodyTooLargeError } from '../jsonBodyCap';
+
+async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
+  try { return c.json(await fn(), okStatus); }
+  catch (e) {
+    if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
+    throw e;
+  }
+}
+
+const on = (id: string | null, ok: boolean, metadata?: Record<string, unknown>) =>
+  ({ resourceType: 'browser_extension', resourceId: id, status: ok ? 'ok' as const : 'error' as const, ...(metadata ? { metadata } : {}) });
+
+const list = (v: unknown) => (typeof v === 'string' ? v.split(',').map((s) => s.trim()).filter(Boolean) : []);
+
+/** The upload and its options, from a raw body or a multipart form. Multipart's own overhead is
+ *  allowed for (64 KiB); the file part is held to EXTENSION_MAX_BYTES by parseExtension. */
+async function readUpload(c: any): Promise<{ bytes: Buffer; name?: string; allow: string[] }> {
+  const type = (c.req.header('content-type') ?? '').toLowerCase();
+  if (type.startsWith('multipart/form-data')) {
+    const raw = await readBytesCapped(c.req.raw, EXTENSION_MAX_BYTES + 64 * 1024);
+    const form = await new Request('http://x/', { method: 'POST', headers: { 'content-type': c.req.header('content-type') }, body: raw }).formData()
+      .catch(() => { throw new BrowserError(400, 'bad_request', 'the multipart body could not be read'); });
+    const file = form.get('file');
+    if (!file || typeof file === 'string') throw new BrowserError(400, 'bad_request', 'multipart: a `file` part with the CRX or zip is required');
+    const name = form.get('name');
+    return { bytes: Buffer.from(await file.arrayBuffer()), name: typeof name === 'string' ? name : undefined, allow: list(form.get('allow_permissions')) };
+  }
+  const bytes = Buffer.from(await readBytesCapped(c.req.raw, EXTENSION_MAX_BYTES));
+  return { bytes, name: c.req.query('name'), allow: list(c.req.query('allow_permissions')) };
+}
+
+export const browserExtensionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .post('/', async (c) => {
+    let upload: Awaited<ReturnType<typeof readUpload>>;
+    try { upload = await readUpload(c); }
+    catch (e) {
+      await audit(c, 'browser.extension_create', on(null, false));
+      if (e instanceof JsonBodyTooLargeError) {
+        return c.json({ error: `extension: over ${EXTENSION_MAX_BYTES / 1024 / 1024} MiB`, code: 'payload_too_large', max_bytes: EXTENSION_MAX_BYTES }, 413);
+      }
+      if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
+      throw e;
+    }
+    if (upload.name !== undefined && (upload.name.length < 1 || upload.name.length > 64)) {
+      await audit(c, 'browser.extension_create', on(null, false));
+      return c.json({ error: 'name: 1 to 64 characters', code: 'bad_request' }, 400);
+    }
+    if (!upload.bytes.length) {
+      await audit(c, 'browser.extension_create', on(null, false));
+      return c.json({ error: 'the body is empty: send the CRX or zip', code: 'bad_request' }, 400);
+    }
+    const res = await answer(c, () => createExtension(c.get('auth'), upload.bytes, { name: upload.name, allowPermissions: upload.allow }), 201);
+    const body = res.status < 400 ? await res.clone().json() : null;
+    await audit(c, 'browser.extension_create', on(body?.id ?? null, res.status < 400, body ? {
+      chrome_id: body.chrome_id, version: body.version, sha256: body.sha256,
+      ...(body.allowed_permissions?.length ? { allowed_permissions: body.allowed_permissions } : {}),
+    } : undefined));
+    return res;
+  })
+
+  .get('/', async (c) => {
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
+    return c.json(await listExtensions(c.get('auth'), limit, offset));
+  })
+
+  .get('/:id', (c) => answer(c, () => getExtension(c.get('auth'), c.req.param('id'))))
+
+  .delete('/:id', async (c) => {
+    const id = c.req.param('id');
+    const res = await answer(c, () => deleteExtension(c.get('auth'), id));
+    await audit(c, 'browser.extension_delete', on(id, res.status < 400));
+    return res;
+  });

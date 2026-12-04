@@ -49,6 +49,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // served in its public key directory from any region. Through dbGlobal
   // (browsers/signingKeys.ts).
   'browser_signing_keys',
+  // an org's Chrome extensions: attached to its browsers in any region. Through dbGlobal
+  // (browsers/extensions.ts).
+  'browser_extensions',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',

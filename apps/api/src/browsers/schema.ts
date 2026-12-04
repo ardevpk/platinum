@@ -7,11 +7,13 @@
 //
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
-import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, index, customType } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { primaryKey } from 'drizzle-orm/pg-core';
 import { bauthOrganization } from '../auth/schema';
 import type { ProxyView } from './proxy';
+
+const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({ dataType: () => 'bytea' });
 
 export const browsers = pgTable('browsers', {
   id: text('id').primaryKey(),                                   // brw_<ulid>
@@ -51,6 +53,8 @@ export const browsers = pgTable('browsers', {
   proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // The extensions it was created with (browsers/extensions.ts attachedView), null when none.
+  extensions: jsonb('extensions').$type<Array<{ id: string; name: string; version: string; chrome_id: string }>>(),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -124,4 +128,33 @@ export const browserSigningKeys = pgTable('browser_signing_keys', {
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.kid] }),
   directory: index('browser_signing_keys_directory_idx').on(t.directoryId),
+}));
+
+// An organization's Chrome extension (browsers/extensions.ts): uploaded once, attached to browsers
+// at create. Org-owned and used by browsers in any region, so a global table, read and written
+// through dbGlobal like browser_profiles. `bundle` is the extension's files, normalized and
+// gzipped (extensions.ts packFiles), at most 40 MiB unpacked; the rest is what reads show.
+export const browserExtensions = pgTable('browser_extensions', {
+  id: text('id').primaryKey(),                                   // bex_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  name: text('name').notNull(),
+  version: text('version').notNull(),
+  description: text('description'),
+  // The ID Chromium gives it: its manifest key's, else its folder's in the guest.
+  chromeId: text('chrome_id').notNull(),
+  permissions: jsonb('permissions').$type<string[]>().notNull(),
+  hostPermissions: jsonb('host_permissions').$type<string[]>().notNull(),
+  // The dangerous permissions the upload allowed by name (extensions.ts DANGEROUS_PERMISSIONS).
+  allowedPermissions: jsonb('allowed_permissions').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  // Why a browser with restricted CDP or a sealed profile refuses it; [] = none does.
+  restrictedBlockers: jsonb('restricted_blockers').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  bundle: bytea('bundle').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  unpackedBytes: integer('unpacked_bytes').notNull(),
+  files: integer('files').notNull(),
+  sha256: text('sha256').notNull(),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgCreated: index('browser_extensions_org_created_idx').on(t.orgId, t.createdAt),
 }));
