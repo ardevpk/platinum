@@ -97,6 +97,8 @@ In the dashboard, pick **Residential** under **Network**, and set an **Exit coun
 
 The managed proxy is billed per GiB, like [the residential proxy for sandboxes](billing.md). It needs an organization that has bought credits. It carries ports 80 and 443. Hosts on its default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
 
+> **Tip:** Name the [region](regions.md) nearest your proxy's exit country with `region`, if your organization has one. Every page request travels from the browser to the exit and back, so a browser far from its exit pays the distance on each round trip. Measured on Dev: from eu-west, the first navigation took 1.9 s through a US exit and 0.55 s through a French one.
+
 ## Sign requests with Web Bot Auth
 
 Sign every http(s) request a browser sends by passing `web_bot_auth` at create. The signatures follow [Web Bot Auth](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/), an [HTTP Message Signature](https://www.rfc-editor.org/rfc/rfc9421) profile. Sites whose bot manager verifies signed agents, such as Cloudflare, then recognise the browser.
