@@ -240,8 +240,10 @@ export const COMPONENTS: Record<string, JSON> = {
       asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number asked for.' },
       network: { type: 'string', enum: ['residential', 'mobile'], description: 'Managed proxy with targeting only: the exit pool.' },
       exit_city: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say.' },
+      strict_target: { type: 'boolean', enum: [true], description: 'Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.' },
       exit_region: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the region (state) the lookup placed the exit in.' },
-      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state and city asked for, false when it did not, null when it did not say. Best effort: the provider places its exits with its own geo database, and a mismatch does not fail the create.' },
+      exit_asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number of the exit\'s network, as the lookup named it; null when it did not say.' },
+      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target).' },
     },
     required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
   },
@@ -267,6 +269,7 @@ export const COMPONENTS: Record<string, JSON> = {
           city: { type: 'string', maxLength: 200, description: 'City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.' },
           asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".' },
           network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool: residential (the default) or mobile (exits on mobile carriers).' },
+          strict_target: { type: 'boolean', description: 'true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.' },
         },
         required: ['type'],
       },
@@ -277,8 +280,9 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
       + 'a failed lookup alone only leaves exit_ip null. '
-      + 'A managed proxy\'s state, city, asn and network are targeting, off until the deployment sets residential.targeting_enabled: a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, '
-      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. City and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target).',
+      + 'A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, '
+      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn fails the create with 502 proxy_exit_asn_mismatch; '
+      + 'city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and fail it only with strict_target (502 proxy_exit_outside_target).',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -1556,7 +1560,8 @@ const NetworkSpec: JSON = {
       },
     },
     residential_proxy: {
-      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported.',
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. '
+        + 'A targeted exit is looked up through the sandbox\'s own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.',
       oneOf: [
         { type: 'boolean' },
         {
@@ -1567,6 +1572,7 @@ const NetworkSpec: JSON = {
             city: { type: 'string', maxLength: 200, description: 'City name; needs a country or a state.' },
             asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number, e.g. 7922 or "AS7922".' },
             network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool; residential is the default.' },
+            strict_target: { type: 'boolean', description: 'true: refuse an exit the lookup places outside the state or city. Needs a state or a city.' },
             bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } },
           },
         },

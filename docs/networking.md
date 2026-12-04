@@ -473,10 +473,19 @@ curl -X POST "$PT_API_URL/v1/sandboxes" \
 | `city` | Exit city as commonly spelled in English, for example `New York`. Needs `country` or `state`. |
 | `asn` | Autonomous system number of the exit's network, for example `7922` or `"AS7922"`. |
 | `network` | `residential` (the default) or `mobile`: exits on mobile carriers. |
+| `strict_target` | `true` refuses an exit the lookup below places outside the `state` or `city`. Needs a `state` or a `city`. |
 | `bypass` | Hosts that connect directly, exact or `*.wildcard`. Common package registries, GitHub and `*.platinum.dev` always connect directly. |
 | `false` | Off. |
 
-Targeting needs `residential.targeting_enabled` on the deployment; while it is off, a request with a `state`, `city`, `asn` or `network` gets `400 residential_targeting_unsupported`. Which `state`, `city`, `asn` and `network` combinations work depends on the residential providers of the deployment. A combination none of them serves gets `400` with code `residential_targeting_unsupported`, and the message says what each provider lacks. A sandbox is never sent to a provider that would drop a filter it asked for. Each combination is its own residential session, so its own exit IP. The provider places exits by its own geo database, so a site may place a city-targeted exit elsewhere; [browsers](browsers.md#target-the-exit) report where a lookup placed theirs.
+Targeting needs `residential.targeting_enabled` on the deployment, or the deployment turning it on for your organization; while it is off, a request with a `state`, `city`, `asn` or `network: "mobile"` gets `400 residential_targeting_unsupported`. `network: "residential"` is the default and always works. Which `state`, `city`, `asn` and `network` combinations work depends on the residential providers of the deployment. A combination none of them serves gets `400` with code `residential_targeting_unsupported`, and the message says what each provider lacks. A sandbox is never sent to a provider that would drop a filter it asked for. Each combination is its own residential session, so its own exit IP. The provider places exits by its own geo database, so a site may place a city-targeted exit elsewhere.
+
+A targeted exit is looked up before the create or `POST /network` applies it: Platinum asks the provider for the sandbox's own session and looks its exit up through it (ipinfo.io), which adds a few seconds to a targeted create. An exit in another network than the `asn` gets `502 proxy_exit_asn_mismatch`, and with `strict_target` one outside the `state` or `city` gets `502 proxy_exit_outside_target`; nothing is created or changed. Otherwise the answer carries what the lookup saw, as [browsers](browsers.md#target-the-exit) report theirs:
+
+```json
+"residential_exit": { "ip": "73.12.1.9", "country": "US", "city": "Austin", "region": "Texas", "asn": 7922, "in_target": true }
+```
+
+`in_target` is `false` when the lookup placed the exit outside the state, city or ASN asked for, and `null` when it did not say. A city or state outside is reported, not refused, unless `strict_target` is set.
 
 While it is on, the sandbox's UDP traffic is dropped, except DNS. Browsers fall back from HTTP/3 to TCP, and WebRTC cannot reveal the datacenter address. Traffic on other TCP ports leaves from the datacenter address.
 

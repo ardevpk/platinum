@@ -14,6 +14,8 @@
 //            collapsed; letters, marks, digits, space, ' - . only.
 //   asn      An autonomous system number, 1..4294967295 ("AS7018" or 7018).
 //   network  "residential" (the default) or "mobile": exits on mobile carriers.
+//   strict_target  true: an exit a lookup places outside the state or city is
+//            refused rather than reported (needs a state or a city).
 // A request is stored with only the fields it set, so a policy without
 // targeting reads, keys and serializes exactly as before.
 //
@@ -50,11 +52,18 @@
 //
 // ── Checking the exit ───────────────────────────────────────────────────────
 // The country is what the browser's exit check verifies (browsers/proxy.ts).
+// An ASN is enforced like it: the lookup names the exit's AS number (ipinfo.io
+// `org`, "AS7922 Comcast ..."), which comes from routing, not a geo database,
+// so an exit in another AS is not served (502 proxy_exit_asn_mismatch).
 // City and state are best effort: the provider places its exits with its own
 // geo database, the lookup through the exit (ipinfo.io) with another, and the
 // two disagree more often at city level than at country level. So a managed
 // browser reports what the lookup saw (exit_city, exit_region) and whether it
-// matched (exit_in_target), and is not refused over a city or a state.
+// matched (exit_in_target), and is not refused over a city or a state unless
+// it asked to be (strict_target: 502 proxy_exit_outside_target). The mobile pool
+// is not checked: a lookup names no carrier type. A sandbox's targeted
+// network.residential_proxy gets the same check from the control plane
+// (residentialExit.ts).
 //
 // Pure on purpose, like residentialProxy.ts: no config, no db (api/network.ts
 // imports it, and network.ts is imported under db mocks).
@@ -75,6 +84,9 @@ export interface ResidentialTarget {
   asn?: number;
   /** Only 'mobile' is stored; residential is the default and is left out. */
   network?: 'mobile';
+  /** Refuse an exit a lookup places outside the state or city asked for, rather than report it
+   *  (an ASN is always enforced). Only `true` is stored. Not part of the session key. */
+  strict_target?: true;
 }
 
 /** What a caller sends (either surface), before normalization. */
@@ -84,6 +96,7 @@ export interface ResidentialTargetInput {
   city?: string | null;
   asn?: number | string | null;
   network?: ResidentialNetwork | null;
+  strict_target?: boolean | null;
 }
 
 /** A targeting field that is malformed: answered 400 with the message. */
@@ -140,7 +153,8 @@ export function subdivisionOf(state: string): { name: string; zone: string } | n
 
 const STATE_RE = /^([A-Za-z]{2})-([A-Za-z0-9]{1,3})$/;
 const SUB_RE = /^[A-Za-z0-9]{1,3}$/;
-const CITY_RE = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} '.-]*$/u;
+// It starts with a letter or digit: a name of combining marks alone names nothing.
+const CITY_RE = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} '.-]*$/u;
 export const CITY_MAX = 64;
 const ASN_MAX = 4_294_967_295;
 
@@ -239,6 +253,11 @@ export function normalizeTarget(input: ResidentialTargetInput): ResidentialTarge
     }
     if (input.network === 'mobile') out.network = 'mobile';
   }
+  if (input.strict_target != null && typeof input.strict_target !== 'boolean') throw new ResidentialTargetInvalid('strict_target must be true or false');
+  if (input.strict_target) {
+    if (!out.state && !out.city) throw new ResidentialTargetInvalid('strict_target needs a state or a city to hold the exit to');
+    out.strict_target = true;
+  }
   return out;
 }
 
@@ -249,23 +268,25 @@ export function hasTargeting(t: ResidentialTarget | null | undefined): boolean {
 
 /** A stored residential policy's target. Reads only well-formed fields, so a row
  *  written before targeting (country only) is that country, nothing else. */
-export function targetOf(r: { country?: unknown; state?: unknown; city?: unknown; asn?: unknown; network?: unknown } | null | undefined): ResidentialTarget {
+export function targetOf(r: { country?: unknown; state?: unknown; city?: unknown; asn?: unknown; network?: unknown; strict_target?: unknown } | null | undefined): ResidentialTarget {
   const country = typeof r?.country === 'string' && /^[a-z]{2}$/.test(r.country) ? r.country : null;
   const t: ResidentialTarget = { country };
   if (typeof r?.state === 'string' && STATE_RE.test(r.state)) t.state = r.state;
   if (typeof r?.city === 'string' && r.city && r.city.length <= CITY_MAX) t.city = r.city;
   if (typeof r?.asn === 'number' && Number.isSafeInteger(r.asn) && r.asn > 0 && r.asn <= ASN_MAX) t.asn = r.asn;
   if (r?.network === 'mobile') t.network = 'mobile';
+  if (r?.strict_target === true) t.strict_target = true;
   return t;
 }
 
 /** The set fields only, for a stored policy or a view: `{}` when there is no targeting. */
-export function targetFields(t: ResidentialTarget): { state?: string; city?: string; asn?: number; network?: 'mobile' } {
+export function targetFields(t: ResidentialTarget): { state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true } {
   return {
     ...(t.state ? { state: t.state } : {}),
     ...(t.city ? { city: t.city } : {}),
     ...(t.asn != null ? { asn: t.asn } : {}),
     ...(t.network === 'mobile' ? { network: 'mobile' as const } : {}),
+    ...(t.strict_target ? { strict_target: true as const } : {}),
   };
 }
 
@@ -334,6 +355,8 @@ const PARTICLES = new Set([
  * "Coeur D'alene": write such a name as it is spelled).
  */
 export function massiveCityName(city: string): string {
+  // All capitals ("NEW YORK") is not a spelling either: it is capitalized like all lowercase.
+  if (city === city.toUpperCase() && city !== city.toLowerCase()) city = city.toLowerCase();
   if (city !== city.toLowerCase()) return city;
   const word = (w: string, first: boolean) => {
     if (!first && PARTICLES.has(w)) return w;
@@ -442,8 +465,24 @@ export function targetZone(t: { state?: string | null } | null | undefined): str
   return t?.state ? subdivisionOf(t.state)?.zone ?? null : null;
 }
 
-/** What a lookup through the exit placed it in. */
-export interface ExitPlace { city: string | null; region: string | null }
+/** What a lookup through the exit placed it in. `asn`: the exit network's AS number, from the
+ *  lookup's `org` ("AS7922 Comcast Cable Communications, LLC"); null when it named none. */
+export interface ExitPlace { city: string | null; region: string | null; asn?: number | null }
+
+/** The AS number an exit-IP lookup's `org` (ipinfo.io) or `asn` field names, or null. */
+export function asnOfLookup(org: unknown, asn?: unknown): number | null {
+  if (typeof asn === 'number' && Number.isSafeInteger(asn) && asn > 0 && asn <= ASN_MAX) return asn;
+  const m = /^AS(\d{1,10})\b/i.exec(typeof asn === 'string' ? asn : typeof org === 'string' ? org : '');
+  const n = m ? Number(m[1]) : NaN;
+  return Number.isSafeInteger(n) && n > 0 && n <= ASN_MAX ? n : null;
+}
+
+/**
+ * Whether the exit is outside an ASN the target asked for: true only when the lookup named the
+ * exit's AS number and it is another. Enforced like the country: the exit is not served.
+ */
+export const exitAsnMismatch = (t: ResidentialTarget, place: ExitPlace | null | undefined): boolean =>
+  t.asn != null && place?.asn != null && place.asn !== t.asn;
 
 /** A place name compared whole: its ASCII slug, without a trailing " City" ("New York City" is
  *  New York, as ipinfo.io names it). Null when it has no ASCII form. */
@@ -453,13 +492,26 @@ const placeKey = (s: string): string | null => {
 };
 
 /**
- * Whether the exit a lookup placed is in the target's state and city: true when
- * every asked field matched, false when one did not, null when nothing beyond the
- * country was asked, the lookup did not say, the wanted name has no ASCII form to
- * compare (the lookups name places in English), or a state's name is not in the
- * tables. Names are compared whole (placeKey). Best effort, never a refusal (see the top).
+ * Whether the exit a lookup placed is in the target's state, city and ASN: true when
+ * every asked field matched, false when one did not, null when nothing it can check
+ * was asked (the mobile pool alone: a lookup names no carrier type), the lookup did
+ * not say, the wanted name has no ASCII form to compare (the lookups name places in
+ * English), or a state's name is not in the tables. Names are compared whole
+ * (placeKey). A state or city outside is reported, and refused only with strict_target;
+ * an ASN outside is refused (exitAsnMismatch).
  */
 export function exitInTarget(t: ResidentialTarget, place: ExitPlace | null | undefined): boolean | null {
+  const checks: Array<boolean | null> = [];
+  if (t.asn != null) checks.push(place?.asn != null ? place.asn === t.asn : null);
+  const where = placeInTarget(t, place);
+  if (where !== undefined) checks.push(where);
+  if (checks.includes(false)) return false;
+  if (!checks.length || checks.includes(null)) return null;
+  return true;
+}
+
+/** The state and city part of exitInTarget; undefined when neither was asked. */
+function placeInTarget(t: ResidentialTarget, place: ExitPlace | null | undefined): boolean | null | undefined {
   const checks: Array<boolean | null> = [];
   if (t.city) {
     const want = placeKey(t.city), got = place?.city ? placeKey(place.city) : null;
@@ -470,7 +522,20 @@ export function exitInTarget(t: ResidentialTarget, place: ExitPlace | null | und
     const got = place?.region ? placeKey(place.region) : null;
     checks.push(got && name ? got === placeKey(name) || got === sub(t.state).toLowerCase() : null);
   }
+  if (!checks.length) return undefined;
   if (checks.includes(false)) return false;
-  if (!checks.length || checks.includes(null)) return null;
-  return true;
+  return checks.includes(null) ? null : true;
+}
+
+/** Why an exit a lookup placed is not served: its AS number is not the one asked for, or
+ *  (strict_target) the lookup placed it outside the state or city. Null when it is served. */
+export function exitTargetRefusal(t: ResidentialTarget, place: ExitPlace | null | undefined): { code: 'proxy_exit_asn_mismatch' | 'proxy_exit_outside_target'; message: string } | null {
+  if (exitAsnMismatch(t, place)) {
+    return { code: 'proxy_exit_asn_mismatch', message: `the residential exit is in AS${place!.asn}, not AS${t.asn} as asked: the provider gave an exit outside the network. Create it again for another exit` };
+  }
+  if (t.strict_target && placeInTarget(t, place) === false) {
+    const got = [place?.city, place?.region].filter(Boolean).join(', ') || 'elsewhere';
+    return { code: 'proxy_exit_outside_target', message: `the residential exit was placed in ${got}, outside ${describeTarget(t)} (strict_target): create it again for another exit, or leave strict_target off to take the provider's placement` };
+  }
+  return null;
 }

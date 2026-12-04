@@ -9,7 +9,7 @@
 // Run: cd apps/api && bun test src/residentialTargeting.test.ts
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
-  citySlug, describeTarget, exitInTarget, hasTargeting, massiveCity, massiveCityName, normalizeTarget, providerTargetingProblem,
+  asnOfLookup, citySlug, describeTarget, exitInTarget, exitTargetRefusal, hasTargeting, massiveCity, massiveCityName, normalizeTarget, providerTargetingProblem,
   ResidentialTargetInvalid, subdivisionOf, targetFields, targetingRefusal, targetOf, targetZone, targetedSessionKey, type ResidentialTarget,
 } from './residentialTargeting';
 import { createHash } from 'node:crypto';
@@ -18,7 +18,7 @@ import {
   ResidentialProxyUnavailable, ResidentialTargetingUnsupported, residentialProviderUrl, residentialSessionKey,
 } from './residentialProxy';
 import { PROVIDER_TARGETING } from './residentialTargeting';
-import { grantSessionKey, profileSessionKeyFor, residentialGrantFor, residentialTargetingOff } from './residentialGrants';
+import { grantSessionKey, profileSessionKeyFor, residentialGrantFor, residentialTargetingEnabled, residentialTargetingOff } from './residentialGrants';
 import { normalizeNetwork, toPublicView } from './api/network';
 import { checkProxy, geoLookupFor, ProxyInput, proxyView, resolveProxy, sandboxNetwork } from './browsers/proxy';
 import { BrowserError } from './browsers/service';
@@ -47,6 +47,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
   __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, undefined);
+  __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
 });
 
 /** The credential half a provider reads its options from: IPRoyal's password, the others' username. */
@@ -302,7 +303,7 @@ describe('a managed browser proxy', () => {
     const geo = launchGeo('US', { country: 'US', timezone: 'America/Los_Angeles' });
     expect(proxyView(t, { exitIp: '198.51.100.9', geo, place: { city: 'Los Angeles', region: 'California' } })).toEqual({
       type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.9', country: 'US', timezone: 'America/Los_Angeles', locale: 'en-US',
-      state: 'US-CA', city: 'Los Angeles', asn: null, network: 'residential', exit_city: 'Los Angeles', exit_region: 'California', exit_in_target: true,
+      state: 'US-CA', city: 'Los Angeles', asn: null, network: 'residential', exit_city: 'Los Angeles', exit_region: 'California', exit_asn: null, exit_in_target: true,
     });
     expect(proxyView(t, { exitIp: '198.51.100.9', geo, place: { city: 'Fresno', region: 'California' } }).exit_in_target).toBe(false);
     expect(proxyView(t, { exitIp: null, geo, place: null }).exit_in_target).toBeNull();
@@ -400,15 +401,18 @@ describe('review fixes', () => {
 
   test('L5: targeting is refused while residential.targeting_enabled is off; a country alone is not', () => {
     __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, undefined);
-    const off = residentialTargetingOff({ country: 'us', city: 'Austin', bypass: [] });
+    const off = residentialTargetingOff({ country: 'us', city: 'Austin', bypass: [] }, null);
     expect([off?.code, off?.message]).toEqual(['residential_targeting_unsupported', expect.stringContaining('residential.targeting_enabled')]);
-    expect(residentialTargetingOff({ country: 'us', bypass: [] })).toBeNull();
-    expect(residentialTargetingOff(undefined)).toBeNull();
+    expect(residentialTargetingOff({ country: 'us', bypass: [] }, null)).toBeNull();
+    expect(residentialTargetingOff(undefined, null)).toBeNull();
+    // network "residential" is the default, not targeting: only "mobile" is refused.
+    expect(residentialTargetingOff({ country: 'us', network: 'residential', bypass: [] }, null)).toBeNull();
+    expect(residentialTargetingOff({ country: 'us', network: 'mobile', bypass: [] }, null)?.code).toBe('residential_targeting_unsupported');
     const code = (() => { try { checkProxy(ProxyInput.parse({ type: 'managed', country: 'US', city: 'Austin' })); } catch (e) { return (e as BrowserError).code; } return null; })();
     expect(code).toBe('residential_targeting_unsupported');
     expect(() => checkProxy(ProxyInput.parse({ type: 'managed', country: 'US' }))).not.toThrow();
     __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, true);
-    expect(residentialTargetingOff({ country: 'us', city: 'Austin', bypass: [] })).toBeNull();
+    expect(residentialTargetingOff({ country: 'us', city: 'Austin', bypass: [] }, null)).toBeNull();
   });
 
   test('L7: Massive gets GeoNames capitalization for a lowercase name, and a 400 where no name can match', () => {
@@ -446,5 +450,77 @@ describe('review fixes', () => {
     const r = { id: 'sbx_any', orgId: 'org_m3', metadata: { browser_id: 'brw_m3', browser_profile_id: 'bpf_m3' } };
     expect(grantSessionKey(r, { country: 'us', city: 'Austin' })).toBe(austin);
     expect(grantSessionKey(r, { country: 'us' })).toBe(plain);
+  });
+});
+
+describe('re-review fixes', () => {
+  test('6: Massive capitalizes an all-capitals name like a lowercase one; the session key stays case folded', () => {
+    expect(['NEW YORK', 'FRANKFURT AM MAIN', "O'FALLON", 'RIO DE JANEIRO'].map(massiveCityName))
+      .toEqual(['New York', 'Frankfurt am Main', "O'Fallon", 'Rio de Janeiro']);
+    // A name with any lowercase letter is still the caller's spelling.
+    expect(massiveCityName('McAllen')).toBe('McAllen');
+    expect(opts(url('massive', normalizeTarget({ country: 'us', city: 'NEW YORK' })))).toMatch(/-city-New%20York-/);
+    const k = (city: string) => targetedSessionKey('k', normalizeTarget({ country: 'us', city }), (x) => createHash('sha256').update(x).digest('hex'));
+    expect(new Set([k('NEW YORK'), k('new york'), k('New York')]).size).toBe(1);
+  });
+
+  test('8: a city of combining marks alone is refused; a name that starts with a letter keeps its marks', () => {
+    expect(invalid({ country: 'fr', city: '\u0301\u0301' })).toContain('letters, digits, spaces');
+    expect(invalid({ country: 'fr', city: '\u0301Paris' })).toContain('letters, digits, spaces');
+    expect(normalizeTarget({ country: 'fr', city: 'Pe\u0301rigueux' }).city).toBe('Périgueux');
+  });
+
+  test('2: the exit\'s AS number is read from the lookup and an ASN target is checked against it', () => {
+    expect(parseLookup({ ip: '73.1.2.3', country: 'US', org: 'AS7922 Comcast Cable Communications, LLC' }).asn).toBe(7922);
+    expect(parseLookup({ ip: '73.1.2.3', country: 'US', asn: 'AS701' }).asn).toBe(701);
+    expect(parseLookup({ ip: '73.1.2.3', country: 'US', org: 'Comcast' }).asn).toBeUndefined();
+    expect([asnOfLookup('AS0 x'), asnOfLookup('AS99999999999 x'), asnOfLookup(null, 64512)]).toEqual([null, null, 64512]);
+    // ASN-only and mobile-only targets were null before; an ASN is now answered.
+    expect(exitInTarget({ country: 'us', asn: 7922 }, { city: null, region: null, asn: 7922 })).toBe(true);
+    expect(exitInTarget({ country: 'us', asn: 7922 }, { city: null, region: null, asn: 701 })).toBe(false);
+    expect(exitInTarget({ country: 'us', asn: 7922 }, { city: null, region: null })).toBeNull();
+    expect(exitInTarget({ country: 'us', network: 'mobile' }, { city: 'Austin', region: 'Texas', asn: 7922 })).toBeNull();
+    // A mismatch is refused, by name; a lookup that names no AS is not.
+    expect(exitTargetRefusal({ country: 'us', asn: 7922 }, { city: null, region: null, asn: 701 })?.code).toBe('proxy_exit_asn_mismatch');
+    expect(exitTargetRefusal({ country: 'us', asn: 7922 }, { city: null, region: null, asn: 7922 })).toBeNull();
+    expect(exitTargetRefusal({ country: 'us', asn: 7922 }, null)).toBeNull();
+  });
+
+  test('2: strict_target refuses an exit placed outside the state or city; off, it is reported only', () => {
+    const strict = normalizeTarget({ country: 'us', state: 'US-TX', city: 'Austin', strict_target: true });
+    expect(strict.strict_target).toBe(true);
+    expect(invalid({ country: 'us', strict_target: true })).toContain('strict_target needs a state or a city');
+    expect(invalid({ country: 'us', city: 'Austin', strict_target: 'yes' as any })).toContain('strict_target must be true or false');
+    expect(exitTargetRefusal(strict, { city: 'Dallas', region: 'Texas' })?.code).toBe('proxy_exit_outside_target');
+    expect(exitTargetRefusal(strict, { city: 'Austin', region: 'Texas' })).toBeNull();
+    expect(exitTargetRefusal(strict, { city: null, region: null })).toBeNull();
+    const loose = normalizeTarget({ country: 'us', state: 'US-TX', city: 'Austin' });
+    expect(exitTargetRefusal(loose, { city: 'Dallas', region: 'Texas' })).toBeNull();
+    // Not part of the session: strict or not, one exit.
+    const r = { id: 'sbx_strict', orgId: 'org_strict', metadata: null };
+    expect(grantSessionKey(r, strict)).toBe(grantSessionKey(r, loose));
+    // Both surfaces take it, store it and read it back.
+    const p = resolveProxy(ProxyInput.parse({ type: 'managed', country: 'US', city: 'Austin', strict_target: true }));
+    expect(sandboxNetwork(p)).toEqual({ network: { residential_proxy: { country: 'us', city: 'Austin', strict_target: true } } });
+    expect(proxyView(p).strict_target).toBe(true);
+    const net = normalizeNetwork({ network: { residential_proxy: { country: 'us', city: 'Austin', strict_target: true } } } as any)!;
+    expect(net.residential).toMatchObject({ country: 'us', city: 'Austin', strict_target: true });
+    expect(toPublicView(net).residential_proxy).toMatchObject({ city: 'Austin', strict_target: true });
+  });
+
+  test('5: one org\'s residentialTargeting override decides for it alone, either way', () => {
+    __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, false);
+    // Only a boolean: the config's validator refuses anything else for the field.
+    expect(() => __setConfigValueForTest(K.ORG_OVERRIDES, { org_bad: { residentialTargeting: 1 } })).toThrow('must be a boolean');
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_on: { residentialTargeting: true } });
+    expect([residentialTargetingEnabled('org_on'), residentialTargetingEnabled('org_other'), residentialTargetingEnabled()])
+      .toEqual([true, false, false]);
+    expect(residentialTargetingOff({ country: 'us', city: 'Austin', bypass: [] }, 'org_on')).toBeNull();
+    expect(residentialTargetingOff({ country: 'us', city: 'Austin', bypass: [] }, 'org_other')?.code).toBe('residential_targeting_unsupported');
+    expect(() => checkProxy(ProxyInput.parse({ type: 'managed', country: 'US', city: 'Austin' }), 'org_on')).not.toThrow();
+    expect(() => checkProxy(ProxyInput.parse({ type: 'managed', country: 'US', city: 'Austin' }), 'org_other')).toThrow();
+    __setConfigValueForTest(K.RESIDENTIAL_TARGETING_ENABLED, true);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_off: { residentialTargeting: false } });
+    expect([residentialTargetingEnabled('org_off'), residentialTargetingEnabled('org_other')]).toEqual([false, true]);
   });
 });

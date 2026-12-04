@@ -9,8 +9,9 @@
   carries `console_events`.
 - `browsers.create({ proxy: { type: 'managed', state, city, asn, network } })` targets the residential exit by ISO 3166-2
   state, city, autonomous system number, or the mobile pool, where the deployment's providers serve it (400
-  `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`, `exit_region` and
-  `exit_in_target` (best effort).
+  `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`, `exit_region`,
+  `exit_asn` and `exit_in_target`. An exit in another network than `asn` fails the create (502
+  `proxy_exit_asn_mismatch`); `strict_target: true` fails one outside the state or city (502 `proxy_exit_outside_target`).
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
   starts, or when it never became ready).
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or

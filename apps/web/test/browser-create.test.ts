@@ -11,13 +11,14 @@ import {
 } from '../app/dashboard/browser-create';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
-const body = (form: Partial<CreateForm>) => {
-  const out = buildCreateBody(form);
+// The org may target (me.features.residentialTargetingEnabled) unless a test says otherwise.
+const body = (form: Partial<CreateForm>, targeting = true) => {
+  const out = buildCreateBody(form, { targeting });
   assert.equal(out.error, undefined, `unexpected refusal: ${out.error}`);
   return out.body!;
 };
 const refused = (form: Partial<CreateForm>, field: keyof CreateForm, says: RegExp) => {
-  const out = buildCreateBody(form);
+  const out = buildCreateBody(form, { targeting: true });
   assert.equal(out.body, undefined, `expected a refusal for ${JSON.stringify(form)}`);
   assert.equal(out.field, field);
   assert.match(out.error!, says);
@@ -211,7 +212,7 @@ test('the panel follows the API contract on main', () => {
   };
   assert.deepEqual(Object.keys(body(FULL).proxy as object).sort(), keysOf('Custom'));
   // Every key of a managed proxy, targeting included, is settable from the panel.
-  const managedFull = { network: 'managed', managedCountry: 'US', managedState: 'US-CA', managedCity: 'Los Angeles', managedAsn: 'AS7922', managedNetwork: 'mobile' } as const;
+  const managedFull = { network: 'managed', managedCountry: 'US', managedState: 'US-CA', managedCity: 'Los Angeles', managedAsn: 'AS7922', managedNetwork: 'mobile', managedStrict: true } as const;
   assert.deepEqual(Object.keys(body(managedFull).proxy as object).sort(), keysOf('Managed'));
   // The states the panel offers are the API's full tables (residentialTargeting.ts US, CA, AU), in its order.
   const targeting = read('../../api/src/residentialTargeting.ts');
@@ -260,7 +261,7 @@ test('BrowsersTab opens the New browser panel, not the old name-only modal', () 
   assert.ok(start > 0, 'NewBrowserPanel exists');
   const panel = src.slice(start, src.indexOf('\n}\n', start));
   assert.match(panel, /return h\(Drawer, \{/);
-  assert.match(panel, /const out = buildCreateBody\(form\);/);
+  assert.match(panel, /const out = buildCreateBody\(form, \{ targeting \}\);/);
   assert.match(panel, /api\.post\('\/v1\/browsers', out\.body, /);
   // The button counts the start up live; it never promises a worst case ("up to 90 s").
   assert.match(panel, /working: `Starting… \$\{startSeconds\(elapsed\)\}`/);
@@ -320,4 +321,43 @@ test('a start reads in tenths of a second', () => {
   assert.equal(startSeconds(0), '0.0 s');
   assert.equal(startSeconds(1260), '1.3 s');
   assert.equal(startSeconds(-5), '0.0 s');
+});
+
+test('re-review 3: targeting controls only for an org that may target, by the API\'s own /me rule', () => {
+  // The API's /me says so with the same predicate create enforces (residentialGrants.ts).
+  const auth = read('../../api/src/api/auth.ts');
+  assert.match(auth, /residentialTargetingEnabled: residentialProxyConfigured\(\) && cfgBool\(K\.RESIDENTIAL_PROXY\) && residentialTargetingEnabled\(auth\.orgId\),/);
+  const grants = read('../../api/src/residentialGrants.ts');
+  assert.match(grants, /export function residentialTargetingOff\(res: unknown, orgId: string \| null\)[^\n]*\n[^\n]*residentialTargetingEnabled\(orgId\)/);
+  // The tab hands the feature to the panel, and every targeting control is behind it.
+  const src = read('../app/dashboard/BrowsersTab.tsx');
+  assert.match(src, /h\(NewBrowserPanel, \{ api, ui, targeting: !!me\?\.features\?\.residentialTargetingEnabled,/);
+  const panel = src.slice(src.indexOf('function NewBrowserPanel('), src.indexOf('export function BrowsersTab('));
+  // The managed section's children: a line at its children's indent starts one, deeper lines continue it.
+  const managed = panel.slice(panel.indexOf("form.network === 'managed' && h('div'"), panel.indexOf("form.network === 'custom' && h('div'"));
+  const children: string[] = [];
+  for (const line of managed.split('\n').slice(1)) {
+    if (/^ {10}\S/.test(line)) children.push(line.trim());
+    else if (children.length) children[children.length - 1] += '\n' + line;
+  }
+  assert.ok(children.length >= 5, 'the managed section was read');
+  for (const key of ['managedState', 'managedCity', 'managedAsn', 'managedNetwork', 'managedStrict']) {
+    const holding = children.filter((c) => new RegExp(`(select|text|seg)\\('${key}'|form\\.${key}\\b`).test(c));
+    assert.ok(holding.length >= 1, `the panel has a control for ${key}`);
+    for (const c of holding) assert.ok(c.startsWith('targeting && '), `${key} renders only with targeting: ${c.slice(0, 60)}`);
+  }
+  // The country and the price note show either way.
+  assert.ok(children.some((c) => c.startsWith("field('Exit country'")));
+  assert.equal((panel.match(/buildCreateBody\(form, \{ targeting \}\)/g) ?? []).length, 2, 'create and Copy as cURL build with the same rule');
+  // Off, nothing beyond the country is sent, whatever the form holds.
+  const typed = { network: 'managed', managedCountry: 'US', managedState: 'US-CA', managedCity: 'Austin', managedAsn: '7922', managedNetwork: 'mobile', managedStrict: true } as const;
+  assert.deepEqual(body(typed, false), { proxy: { type: 'managed', country: 'US' } });
+  assert.deepEqual(buildCreateBody(typed).body, { proxy: { type: 'managed', country: 'US' } }, 'off unless the caller says the org may target');
+});
+
+test('re-review 2/8: strict_target is sent with a state or city only; a city of combining marks alone is refused', () => {
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'US', managedCity: 'Austin', managedStrict: true }),
+    { proxy: { type: 'managed', country: 'US', city: 'Austin', strict_target: true } });
+  refused({ network: 'managed', managedCountry: 'US', managedStrict: true }, 'managedStrict', /needs a state or a city/);
+  refused({ network: 'managed', managedCountry: 'FR', managedCity: '\u0301\u0301' }, 'managedCity', /letters, spaces/);
 });

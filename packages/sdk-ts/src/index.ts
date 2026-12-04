@@ -1088,8 +1088,12 @@ export interface BrowserManagedProxy {
   asn?: number | string;
   /** `residential` (the default) or `mobile`: exits on mobile carriers. */
   network?: 'residential' | 'mobile';
+  /** `true`: fail the create (502 `proxy_exit_outside_target`) when the exit lookup places the
+   *  exit outside the `state` or `city`, instead of reporting it. Needs a state or a city. */
+  strict_target?: boolean;
   // A combination no residential provider of the deployment serves is refused with
-  // 400 residential_targeting_unsupported, naming each provider's limit.
+  // 400 residential_targeting_unsupported, naming each provider's limit. An exit in another
+  // network than `asn` fails the create with 502 proxy_exit_asn_mismatch.
 }
 export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy;
 
@@ -1112,11 +1116,16 @@ export interface BrowserProxyView {
   city?: string | null;
   asn?: number | null;
   network?: 'residential' | 'mobile';
+  /** Present (true) only when the create asked for it. */
+  strict_target?: true;
   /** A managed proxy with targeting only: where an exit-IP lookup placed the exit. */
   exit_city?: string | null;
   exit_region?: string | null;
-  /** True when the lookup placed the exit in the state and city asked for, false when not, null
-   *  when it did not say. Best effort: a mismatch does not fail the create. */
+  /** The autonomous system number of the exit's network, as the lookup named it. */
+  exit_asn?: number | null;
+  /** True when the lookup placed the exit in the state, city and ASN asked for, false when not,
+   *  null when it did not say. An ASN outside fails the create; a state or city outside only
+   *  with `strict_target`. */
   exit_in_target?: boolean | null;
 }
 

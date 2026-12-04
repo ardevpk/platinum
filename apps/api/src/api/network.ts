@@ -213,6 +213,8 @@ const ResidentialZ = z.union([
     city: z.string().max(200).optional(),
     asn: z.union([z.number(), z.string().max(16)]).optional(),
     network: z.enum(['residential', 'mobile']).optional(),
+    // Refuse an exit the control plane's lookup places outside the state or city (residentialExit.ts).
+    strict_target: z.boolean().optional(),
     bypass: z.array(z.string().max(300)).max(32).optional(),
   }).strict(),
 ]);
@@ -263,7 +265,7 @@ export interface NetworkPolicy {
   /** Residential proxy (residentialProxy.ts). Absent = off. `bypass` is the
    *  complete list of hosts dialed directly: defaults plus the caller's. Holds
    *  no credential: the host fetches the proxy URL separately. */
-  residential?: { country: string | null; bypass: string[]; state?: string; city?: string; asn?: number; network?: 'mobile' };
+  residential?: { country: string | null; bypass: string[]; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true };
 }
 
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
@@ -437,7 +439,7 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
   // A state, city, ASN or the mobile pool: normalized, then refused unless a configured
   // provider serves the combination (a state may also give the country).
   let target;
-  try { target = normalizeTarget({ country, state: opts.state, city: opts.city, asn: opts.asn, network: opts.network }); }
+  try { target = normalizeTarget({ country, state: opts.state, city: opts.city, asn: opts.asn, network: opts.network, strict_target: opts.strict_target }); }
   catch (e) { if (e instanceof ResidentialTargetInvalid) throw new Error(`residential_proxy.${e.message}`); throw e; }
   const refused = targetingRefusal(configuredResidentialProviders(), target);
   if (refused) throw new ResidentialTargetingUnsupported(`residential_proxy: ${refused}`);
@@ -563,7 +565,7 @@ function ownedView(t: NetworkPolicy) {
 
 /** The tenant's own bypass entries (defaults are re-added on every write, so
  *  echoing them would round-trip them into the caller's list). */
-function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[]; state?: string; city?: string; asn?: number; network?: 'mobile' } } {
+function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[]; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true } } {
   if (!p.residential) return {};
   const defaults = new Set(RESIDENTIAL_DEFAULT_BYPASS);
   return { residential_proxy: { country: p.residential.country, ...targetFields(targetOf(p.residential)), bypass: p.residential.bypass.filter((d) => !defaults.has(d)) } };

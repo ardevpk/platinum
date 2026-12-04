@@ -135,7 +135,7 @@ dbTest('a targeted state and city: the sandbox carries the targeting, the finger
   expect(guest.find((g) => g.op === 'write' && g.path?.endsWith('/env'))?.body).toContain('TZ=America/Los_Angeles');
   expect(r.body.proxy).toEqual({
     type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.30', country: 'US', timezone: 'America/Los_Angeles', locale: 'en-US',
-    state: 'US-CA', city: 'Los Angeles', asn: null, network: 'mobile', exit_city: 'Los Angeles', exit_region: 'California', exit_in_target: true,
+    state: 'US-CA', city: 'Los Angeles', asn: null, network: 'mobile', exit_city: 'Los Angeles', exit_region: 'California', exit_asn: null, exit_in_target: true,
   });
   const read = await call('GET', `/v1/browsers/${r.body.id}`);
   expect(read.body.proxy).toEqual(r.body.proxy);
@@ -231,3 +231,69 @@ dbTest('a malformed field, or a combination no configured provider serves, is a 
   expect(calls.some((c) => c.method === 'POST' && c.path === '/')).toBe(false);
   expect(Number((await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${org} AND deleted_at IS NULL`)[0]!.n)).toBe(0);
 });
+
+// A refused create keeps its browser row as failed (failed_at, last_error), as for a dead exit.
+const liveBrowsers = async () => Number((await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${org} AND deleted_at IS NULL AND failed_at IS NULL`)[0]!.n);
+const liveSandboxes = async () => Number((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${org} AND deleted_at IS NULL`)[0]!.n);
+
+dbTest('re-review 2: an exit in another AS is not handed out (502 proxy_exit_asn_mismatch, cleaned up); one in the AS reads exit_in_target true', async () => {
+  process.env.RESIDENTIAL_PROXY_PROVIDERS = 'massive';
+  try {
+    calls.length = 0; guest.length = 0;
+    const [b0, s0] = [await liveBrowsers(), await liveSandboxes()];
+    lookup = { ip: '198.51.100.40', country: 'US', timezone: 'America/New_York', org: 'AS701 Verizon Business' };
+    const bad = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', asn: 7922 } });
+    expect([bad.status, bad.body.code]).toEqual([502, 'proxy_exit_asn_mismatch']);
+    expect(bad.body.error).toContain('AS701, not AS7922');
+    // The browser failed and its sandbox is gone, as for a dead exit.
+    expect([await liveBrowsers(), await liveSandboxes()]).toEqual([b0, s0]);
+
+    lookup = { ip: '198.51.100.41', country: 'US', timezone: 'America/New_York', org: 'AS7922 Comcast Cable Communications, LLC' };
+    const ok = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', asn: 7922 } });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+    expect([ok.body.proxy.asn, ok.body.proxy.exit_asn, ok.body.proxy.exit_in_target]).toEqual([7922, 7922, true]);
+    await call('DELETE', `/v1/browsers/${ok.body.id}`);
+  } finally {
+    process.env.RESIDENTIAL_PROXY_PROVIDERS = 'iproyal,massive';
+  }
+}, 60_000);
+
+dbTest('re-review 2: strict_target refuses an exit the lookup places outside the city (502 proxy_exit_outside_target); without it, reported', async () => {
+  calls.length = 0; guest.length = 0;
+  const [b0, s0] = [await liveBrowsers(), await liveSandboxes()];
+  lookup = { ip: '198.51.100.42', country: 'US', timezone: 'America/Chicago', city: 'Dallas', region: 'Texas' };
+  const strict = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', city: 'Austin', strict_target: true } });
+  expect([strict.status, strict.body.code]).toEqual([502, 'proxy_exit_outside_target']);
+  expect(strict.body.error).toContain('Dallas, Texas');
+  expect(sandboxCreate()!.body.network).toEqual({ residential_proxy: { country: 'us', city: 'Austin', strict_target: true } });
+  expect([await liveBrowsers(), await liveSandboxes()]).toEqual([b0, s0]);
+  const loose = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', city: 'Austin' } });
+  expect(loose.status).toBe(201);
+  expect([loose.body.proxy.exit_city, loose.body.proxy.exit_in_target, loose.body.proxy.strict_target]).toEqual(['Dallas', false, undefined]);
+  await call('DELETE', `/v1/browsers/${loose.body.id}`);
+  lookup = { ip: '198.51.100.43', country: 'US', timezone: 'America/Chicago', city: 'Austin', region: 'Texas' };
+  const inside = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', city: 'Austin', strict_target: true } });
+  expect(inside.status, JSON.stringify(inside.body)).toBe(201);
+  expect([inside.body.proxy.strict_target, inside.body.proxy.exit_in_target]).toEqual([true, true]);
+  await call('DELETE', `/v1/browsers/${inside.body.id}`);
+}, 60_000);
+
+dbTest('re-review 5: the org\'s residentialTargeting override turns targeting on for it alone while the flag is off', async () => {
+  const [prev] = await pg`SELECT value FROM app_config WHERE key = ${K.ORG_OVERRIDES}`;
+  await setConfig(K.RESIDENTIAL_TARGETING_ENABLED, false, 'browsers.targeting.int.test');
+  await setConfig(K.ORG_OVERRIDES, { ...((prev?.value as object) ?? {}), [org]: { residentialTargeting: true } }, 'browsers.targeting.int.test');
+  await loadConfig();
+  try {
+    // Another org is still refused.
+    expect((await import('../residentialGrants')).residentialTargetingEnabled('org_someone_else')).toBe(false);
+    lookup = { ip: '198.51.100.44', country: 'US', timezone: 'America/Chicago', city: 'Austin', region: 'Texas' };
+    const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', city: 'Austin' } });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    await call('DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    if (prev) await setConfig(K.ORG_OVERRIDES, prev.value, 'browsers.targeting.int.test');
+    else await pg`DELETE FROM app_config WHERE key = ${K.ORG_OVERRIDES}`;
+    await setConfig(K.RESIDENTIAL_TARGETING_ENABLED, true, 'browsers.targeting.int.test');
+    await loadConfig();
+  }
+}, 30_000);

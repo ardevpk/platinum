@@ -1914,12 +1914,19 @@ export interface components {
             network?: "residential" | "mobile";
             /** @description Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say. */
             exit_city?: string | null;
+            /**
+             * @description Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.
+             * @enum {boolean}
+             */
+            strict_target?: true;
             /** @description Managed proxy with targeting only: the region (state) the lookup placed the exit in. */
             exit_region?: string | null;
-            /** @description Managed proxy with targeting only: true when the lookup placed the exit in the state and city asked for, false when it did not, null when it did not say. Best effort: the provider places its exits with its own geo database, and a mismatch does not fail the create. */
+            /** @description Managed proxy with targeting only: the autonomous system number of the exit's network, as the lookup named it; null when it did not say. */
+            exit_asn?: number | null;
+            /** @description Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target). */
             exit_in_target?: boolean | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. A managed proxy's state, city, asn and network are targeting, off until the deployment sets residential.targeting_enabled: a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. City and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target). */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn fails the create with 502 proxy_exit_asn_mismatch; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and fail it only with strict_target (502 proxy_exit_outside_target). */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -1949,6 +1956,8 @@ export interface components {
              * @enum {string}
              */
             network?: "residential" | "mobile";
+            /** @description true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city. */
+            strict_target?: boolean;
         };
         BrowserCdpUrl: {
             /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
@@ -5481,7 +5490,7 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}. */
                         residential_proxy?: boolean | {
                             country?: string;
                             /** @description ISO 3166-2, e.g. US-CA. */
@@ -5495,6 +5504,8 @@ export interface operations {
                              * @enum {string}
                              */
                             network?: "residential" | "mobile";
+                            /** @description true: refuse an exit the lookup places outside the state or city. Needs a state or a city. */
+                            strict_target?: boolean;
                             bypass?: string[];
                         };
                     };
@@ -7937,7 +7948,7 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}. */
                     residential_proxy?: boolean | {
                         country?: string;
                         /** @description ISO 3166-2, e.g. US-CA. */
@@ -7951,6 +7962,8 @@ export interface operations {
                          * @enum {string}
                          */
                         network?: "residential" | "mobile";
+                        /** @description true: refuse an exit the lookup places outside the state or city. Needs a state or a city. */
+                        strict_target?: boolean;
                         bypass?: string[];
                     };
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */

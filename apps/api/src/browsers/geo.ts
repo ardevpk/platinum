@@ -10,6 +10,7 @@
 // (UTC, en-US).
 
 import { countryPlace, SUPPORTED_COUNTRIES } from './fingerprint';
+import { asnOfLookup } from '../residentialTargeting';
 
 export type Geo = {
   /** ISO 3166-1 alpha-2, upper case. */
@@ -88,12 +89,15 @@ export function launchGeo(country?: string | null, lookup?: { country?: string |
 const placeName = (s: string | null): string | null => (s && s.length <= 100 && !/[\u0000-\u001f\u007f]/.test(s) ? s : null);
 
 /** What an exit-IP lookup answered, in the fields the common JSON lookups use. */
-export function parseLookup(body: unknown): { ip: string | null; country: string | null; timezone: string | null; city?: string; region?: string } {
+export function parseLookup(body: unknown): { ip: string | null; country: string | null; timezone: string | null; city?: string; region?: string; asn?: number } {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const str = (...ks: string[]) => { for (const k of ks) if (typeof b[k] === 'string' && b[k]) return b[k] as string; return null; };
   const country = str('country', 'country_code', 'countryCode');
   const ip = str('ip', 'query');
   const city = placeName(str('city')), region = placeName(str('region', 'region_name', 'regionName'));
+  // The exit's AS number: ipinfo.io's `org` ("AS7922 Comcast Cable Communications, LLC"), or an
+  // `asn` field (get.geojs.io, ip-api's "as"). Enforced for a target with an ASN.
+  const asn = asnOfLookup(b.org ?? b.as, b.asn);
   return {
     ip: ip && /^[0-9a-fA-F:.]{2,45}$/.test(ip) ? ip : null,
     country: country && /^[A-Za-z]{2}$/.test(country) ? country.toUpperCase() : null,
@@ -103,5 +107,6 @@ export function parseLookup(body: unknown): { ip: string | null; country: string
     // (residentialTargeting.ts exitInTarget).
     ...(city ? { city } : {}),
     ...(region ? { region } : {}),
+    ...(asn != null ? { asn } : {}),
   };
 }

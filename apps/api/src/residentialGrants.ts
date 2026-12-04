@@ -51,16 +51,25 @@ export function grantSessionKey(r: { id: string; orgId: string; metadata: unknow
 
 /** residential.targeting_enabled: a NEW request may ask for a state, city, ASN or the mobile pool.
  *  Off by default, and until every control-plane node runs a release that builds grants with the
- *  targeting (config.ts says why). A lookup error reads as off. */
-export function residentialTargetingEnabled(): boolean {
+ *  targeting (config.ts says why). One org's limits.org_overrides[orgId].residentialTargeting,
+ *  when it is a boolean, decides for that org alone: an operator tries it on a test org (the giga
+ *  check does) without turning it on for every org. A lookup error reads as off. */
+export function residentialTargetingEnabled(orgId?: string | null): boolean {
+  if (orgId) {
+    try {
+      const v = (cfgJson<Record<string, { residentialTargeting?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.residentialTargeting;
+      if (typeof v === 'boolean') return v;
+    } catch { /* the deployment's flag decides */ }
+  }
   try { return cfgBool(K.RESIDENTIAL_TARGETING_ENABLED); } catch { return false; }
 }
 
 /** The refusal (400 residential_targeting_unsupported) for a policy whose residential proxy asks
- *  for targeting while residential.targeting_enabled is off; null otherwise. */
-export function residentialTargetingOff(res: unknown): ResidentialTargetingUnsupported | null {
-  if (!res || typeof res !== 'object' || !hasTargeting(targetOf(res as Record<string, unknown>)) || residentialTargetingEnabled()) return null;
-  return new ResidentialTargetingUnsupported('residential_proxy: targeting beyond the country (state, city, asn, network) is switched off on this deployment (residential.targeting_enabled)');
+ *  for targeting (a state, city, ASN or network "mobile") while targeting is off for the org;
+ *  null otherwise. */
+export function residentialTargetingOff(res: unknown, orgId: string | null): ResidentialTargetingUnsupported | null {
+  if (!res || typeof res !== 'object' || !hasTargeting(targetOf(res as Record<string, unknown>)) || residentialTargetingEnabled(orgId)) return null;
+  return new ResidentialTargetingUnsupported('residential_proxy: targeting beyond the country (state, city, asn, network "mobile") is switched off on this deployment (residential.targeting_enabled)');
 }
 
 /** A credential is configured AND flags.residential_proxy_enabled is on. */

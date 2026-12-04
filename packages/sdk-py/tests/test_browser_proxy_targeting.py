@@ -41,3 +41,10 @@ def test_async_browser_create_sends_proxy_targeting():
     b = asyncio.run(go())
     assert seen == [{"proxy": TARGETED}]
     assert b["proxy"]["network"] == "mobile"
+
+
+def test_browser_create_sends_strict_target():
+    seen = []
+    dn = Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_handler(seen)))
+    dn.browsers.create(proxy={"type": "managed", "country": "US", "city": "Austin", "strict_target": True})
+    assert seen == [{"proxy": {"type": "managed", "country": "US", "city": "Austin", "strict_target": True}}]

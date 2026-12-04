@@ -29,7 +29,13 @@ describe('browser_create with proxy targeting', () => {
     expect(r.text).not.toContain('outside');
     answer = view({ exit_city: 'Fresno', exit_in_target: false });
     const off = await callTool(c.client, 'browser_create', { proxy }) as any;
-    expect(off.text).toContain('(exit 198.51.100.30, Fresno, US) [the exit lookup places it outside the state or city asked for]');
+    expect(off.text).toContain('(exit 198.51.100.30, Fresno, US) [the exit lookup places it outside the state, city or ASN asked for]');
+    // strict_target goes through as given, and the exit's ASN reads back.
+    answer = view({ strict_target: true, exit_asn: 7922 });
+    const strict = await callTool(c.client, 'browser_create', { proxy: { ...proxy, strict_target: true } }) as any;
+    expect(strict.isError).toBeFalsy();
+    expect(m.calls.at(-1).body.proxy).toEqual({ ...proxy, strict_target: true });
+    expect([strict.structuredContent.proxy.strict_target, strict.structuredContent.proxy.exit_asn]).toEqual([true, 7922]);
     const bad = await callTool(c.client, 'browser_create', { proxy: { type: 'managed', network: 'satellite' } }) as any;
     expect(bad.isError).toBe(true);
     await c.close();

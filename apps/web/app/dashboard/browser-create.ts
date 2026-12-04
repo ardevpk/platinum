@@ -103,6 +103,8 @@ export type CreateForm = {
   /** The exit network's autonomous system number, 7922 or AS7922; '' for any. */
   managedAsn: string;
   managedNetwork: ExitPool;
+  /** Refuse an exit a lookup places outside the state or city (strict_target). */
+  managedStrict: boolean;
   /** Your own proxy: scheme://host:port. */
   proxyServer: string;
   proxyUsername: string;
@@ -133,6 +135,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   managedCity: '',
   managedAsn: '',
   managedNetwork: 'residential',
+  managedStrict: false,
   proxyServer: '',
   proxyUsername: '',
   proxyPassword: '',
@@ -150,7 +153,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
 
 export type FingerprintBody = false | { country?: string; timezone?: string; locale?: string; platform?: Platform };
 export type ProxyBody =
-  | { type: 'managed'; country?: string; state?: string; city?: string; asn?: number; network?: 'mobile' }
+  | { type: 'managed'; country?: string; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true }
   | { type: 'custom'; server: string; username?: string; password?: string; country?: string };
 
 /** The POST /v1/browsers body (apps/api/src/api/browsers.ts CreateBody). */
@@ -173,7 +176,7 @@ export type BuildResult =
 // proxy.ts Country: any ISO 3166-1 alpha-2 code.
 const COUNTRY = /^[A-Za-z]{2}$/;
 // residentialTargeting.ts normalizeCity's charset (one script is the API's to check), and its ASN range.
-const CITY = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} '.-]*$/u;
+const CITY = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} '.-]*$/u;
 const ASN_MAX = 4_294_967_295;
 // The panel asks for scheme://host:port only: credentials go in their own fields, so they never sit
 // in a plain text box. The API also takes socks5h://, socks://, a bare host and a default port.
@@ -194,9 +197,14 @@ function zoneOk(z: string): boolean {
 
 const fail = (field: keyof CreateForm, error: string): BuildResult => ({ error, field });
 
-/** The form as a POST /v1/browsers body, or the first thing the API would refuse. */
-export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
+/**
+ * The form as a POST /v1/browsers body, or the first thing the API would refuse. opts.targeting:
+ * the org may target a managed exit beyond its country (me.features.residentialTargetingEnabled);
+ * without it the state, city, ASN, pool and strict fields are not sent, as the panel does not show them.
+ */
+export function buildCreateBody(form: Partial<CreateForm>, opts: { targeting?: boolean } = {}): BuildResult {
   const f: CreateForm = { ...DEFAULT_FORM, ...form };
+  if (!opts.targeting) Object.assign(f, { managedState: '', managedCity: '', managedAsn: '', managedNetwork: 'residential', managedStrict: false });
   const body: CreateBody = {};
 
   const name = f.name.trim();
@@ -229,10 +237,12 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
     const asn = Number(asnRaw);
     if (asnRaw && (!/^\d{1,10}$/.test(asnRaw) || asn < 1 || asn > ASN_MAX)) return fail('managedAsn', 'ASN: an autonomous system number, such as 7922 or AS7922.');
     if (f.managedNetwork !== 'residential' && f.managedNetwork !== 'mobile') return fail('managedNetwork', 'Exit pool: residential or mobile.');
+    if (f.managedStrict && !state && !city) return fail('managedStrict', 'Strict: needs a state or a city to hold the exit to.');
     body.proxy = {
       type: 'managed', ...(country ? { country: cc } : {}),
       ...(state ? { state } : {}), ...(city ? { city } : {}), ...(asnRaw ? { asn } : {}),
       ...(f.managedNetwork === 'mobile' ? { network: 'mobile' as const } : {}),
+      ...(f.managedStrict ? { strict_target: true as const } : {}),
     };
   } else if (f.network === 'custom') {
     const server = f.proxyServer.trim();

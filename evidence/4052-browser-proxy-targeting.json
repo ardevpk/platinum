@@ -3,17 +3,17 @@
   "feature": "browser-proxy-targeting",
   "pr": 4052,
   "commit": "69669a63fbb3fcf35b36fc34141ddcf112ef73f9",
-  "claim": "A managed proxy takes state, city, asn and network mobile beyond country; 4 of 4 combinations no provider serves get 400 residential_targeting_unsupported.",
-  "rollback": "Revert this PR on main. Stored policies keep their extra residential fields, which the reverted code ignores (targetOf reads only well-formed fields; the host never read them), so targeted sandboxes fall back to their country.",
+  "claim": "A managed proxy takes state, city, asn, network mobile and strict_target beyond country; an exit outside the asked ASN (or, strict, the state or city) is refused on browsers and sandboxes.",
+  "rollback": "Turn residential.targeting_enabled off and unset every org's residentialTargeting override, run the OPS.md rollback statement (auto_resume off for every targeted sandbox, stopped ones included), then revert this PR on main. Stored policies keep their extra fields, which the reverted code ignores.",
   "metrics": [
     {
       "name": "targeting fields a managed proxy accepts beyond country",
       "unit": "count",
       "before": 0,
-      "after": 4,
+      "after": 5,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy mise exec bun@1.4.2 -- bun test src/api/browsers.targeting.int.test.ts: state, city, asn, network accepted at this commit; with the 6 changed sources from gh/main 674ef5d81 the create answers 400 'proxy: Unrecognized keys: \"state\", \"city\", \"network\"'"
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy mise exec bun@1.4.2 -- bun test src/api/browsers.targeting.int.test.ts: state, city, asn, network and strict_target accepted at this commit; with the 6 changed sources from gh/main 674ef5d81 the create answers 400 'proxy: Unrecognized keys: \"state\", \"city\", \"network\"'"
     },
     {
       "name": "unsupported targeting combinations refused with 400 residential_targeting_unsupported before anything is made",
@@ -30,32 +30,41 @@
       "n": 1,
       "where": "dev",
       "source": "GIGA_TARGETS=a targets file with the dev entry of targets.example.json python3 verify/giga/giga.py run --target dev --check browsers.proxy_targeting against Dev at git:674ef5d81dc9 (gh/main): FAIL 'malformed targeting {type: managed, country: US, state: US-ZZ} -> 400 bad_request: proxy: Unrecognized key', run 20261204T180942-41cc08"
+    },
+    {
+      "name": "targeted-exit refusals (proxy_exit_asn_mismatch, proxy_exit_outside_target) on browsers and sandboxes",
+      "unit": "count",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "src/api/browsers.targeting.int.test.ts (browser ASN and strict) and src/residentialTargeting.int.test.ts (sandbox create ASN, POST /network strict): 502 with nothing made or changed"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/residentialTargeting.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialTargeting.test.ts (33 pass, 0 fail)",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialTargeting.test.ts (38 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With network.ts, geo.ts, proxy.ts, service.ts, residentialGrants.ts and residentialProxy.ts from gh/main 674ef5d81: the file does not load (Export named 'ResidentialTargetingUnsupported' not found in residentialProxy.ts): 0 pass, 1 fail. Review fixes (3d715e956): with the 5 behavioural sources from e9dccb2ca and name shims, 25 pass, 8 fail: the M2, L4, L5, L7, L8 and L9 tests."
+      "without_change": "Re-review (3e46d87e4 sources): the file does not load (asnOfLookup, exitTargetRefusal, residentialTargetingEnabled(orgId) missing). Items 6 and 8 alone against 3e46d87e4: 32 pass, 3 fail (uppercase Massive name, combining-marks city, exit_asn in the view)."
     },
     {
       "id": "apps/api/src/residentialTargeting.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy mise exec bun@1.4.2 -- bun test src/residentialTargeting.int.test.ts (5 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy5 mise exec bun@1.4.2 -- bun test src/residentialTargeting.int.test.ts (7 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Same 6 sources from gh/main: 0 pass, 4 fail; the sandbox create answers 400 network_policy_invalid 'Unrecognized keys: state, city, network'. Review fixes: with e9dccb2ca's sources, the L5 flag test fails (4 pass, 1 fail)."
+      "without_change": "Re-review: against 3e46d87e4 the file does not load (no residentialExit.ts); with only the OPS.md rollback test kept, 5 pass, 1 fail: the old OPS.md has no statement that reaches a stopped targeted sandbox."
     },
     {
       "id": "apps/api/src/api/browsers.targeting.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy mise exec bun@1.4.2 -- bun test src/api/browsers.targeting.int.test.ts (8 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy5 mise exec bun@1.4.2 -- bun test src/api/browsers.targeting.int.test.ts (11 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Same 6 sources from gh/main: 1 pass, 4 fail; POST /v1/browsers answers 400 bad_request 'proxy: Unrecognized keys: \"state\", \"city\", \"network\"'. Review fixes: with e9dccb2ca's sources, 4 pass, 4 fail (L6 follow-the-exit, L5 flag, M2/L4 refusals, the city-follows read)."
+      "without_change": "Re-review against 3e46d87e4: 6 pass, 5 fail: an AS701 exit for asn 7922 is served (201), strict_target is an unknown key, the org override is ignored, exit_asn is absent from the read."
     },
     {
       "id": "verify/giga/checks_browser_proxy_targeting.py::browsers.proxy_targeting",
@@ -63,15 +72,31 @@
       "command": "python3 verify/giga/giga.py run --target dev (and the PR head on the bench lane) --check browsers.proxy_targeting",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Against Dev at gh/main 674ef5d81 (run 20261204T180942-41cc08): FAIL at the first malformed state, 400 bad_request 'proxy: Unrecognized key'. The offline oracle verify/giga/test_browser_proxy_targeting.py (6 passed) also fails a target without targeting."
+      "without_change": "Against Dev at gh/main 674ef5d81 (run 20261204T180942-41cc08): FAIL at the first malformed state. Re-review: the oracle (13 passed) against the 3e46d87e4 check: 8 failed, 8 passed (no per-provider exit_in_target assertion, the deployment flag written instead of the org override, no sandbox exit check)."
     },
     {
       "id": "apps/web/test/browser-create.test.ts",
       "kind": "unit",
-      "command": "cd apps/web && mise exec bun@1.4.2 -- bun test test (631 pass, 0 fail; browser-create.test.ts 17 pass)",
+      "command": "cd apps/web && mise exec bun@1.4.2 -- bun test test (633 pass, 0 fail; browser-create.test.ts 19 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "At e9dccb2ca (before the panel fields) 'the panel follows the API contract on main' failed: the panel could not send state, city, asn or network (14 pass, 1 fail)."
+      "without_change": "Re-review against 3e46d87e4: 16 pass, 3 fail: the panel shows State, City, ASN and Mobile with targeting off, /me has no residentialTargetingEnabled, no strict_target."
+    },
+    {
+      "id": "apps/api/src/residentialExit.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialExit.test.ts (6 pass, 0 fail): CONNECT proxy and TLS lookup server on 127.0.0.1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against 3e46d87e4 there is no control-plane exit check for a sandbox: the file does not load (Cannot find module ./residentialExit), 0 pass, 1 fail."
+    },
+    {
+      "id": "apps/api/src/residentialExitRecord.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialExitRecord.guard.test.ts (2 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With #4034's browsers/exitSession.ts (32da7c00a) added to the tree: 1 pass, 1 fail, naming its five country-keyed record functions. It stays red until the merge rule is applied."
     }
   ],
   "eval": [
@@ -85,8 +110,8 @@
   ],
   "not_measured": [
     {
-      "what": "provider-side honouring of city and state (exit_in_target rate) and the targeted create's wall time",
-      "why": "No provider credential on this box and this branch is not deployed; the lane and Dev runs of browsers.proxy_targeting record exit_city, exit_region, exit_in_target and managed_proxy_state_create / managed_proxy_city_create."
+      "what": "provider-side honouring of city, state and ASN (exit_in_target per provider) and the targeted create's wall time",
+      "why": "No provider credential on this box and this branch is not deployed. browsers.proxy_targeting asserts exit_in_target per provider (city Chicago, state US-CA, AS7922) on the lane and Dev; residential.targeting_enabled stays off until it passes there (OPS.md)."
     },
     {
       "what": "pre-prod gate on this head",

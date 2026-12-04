@@ -508,7 +508,7 @@ function useGibPrices(api) {
 // ui.Field's label is not tied to its control, so each control carries its own name.
 const NB_LABEL = {
   name: 'Name', profileId: 'Saved profile', managedCountry: 'Exit country', managedState: 'Exit state', managedCity: 'Exit city',
-  managedAsn: 'Exit ASN', proxyServer: 'Proxy server',
+  managedAsn: 'Exit ASN', managedStrict: 'Strict exit', proxyServer: 'Proxy server',
   proxyUsername: 'Proxy username', proxyPassword: 'Proxy password', proxyCountry: 'Proxy country',
   fpCountry: 'Identity country', fpTimezone: 'Timezone', fpLocale: 'Locale', fpPlatform: 'Platform',
   region: 'Region', idle: 'Idle timeout', idleCustom: 'Idle timeout in minutes',
@@ -523,7 +523,9 @@ function PanelSection({ title, first, children }) {
 
 const Note = ({ children }) => h('p', { className: 'text-[12px] text-zinc-500 mt-2' }, children);
 
-function NewBrowserPanel({ api, ui, onClose, onCreated }) {
+// targeting: me.features.residentialTargetingEnabled. The state, city, ASN, pool and strict
+// controls show only then, so the panel never offers what create refuses.
+function NewBrowserPanel({ api, ui, targeting, onClose, onCreated }) {
   const { Drawer, Field, toast } = ui;
   const profiles = useProfiles(api);
   const regions = useRegions(api);
@@ -557,7 +559,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
 
   const create = async () => {
     if (busy) return;
-    const out = buildCreateBody(form);
+    const out = buildCreateBody(form, { targeting });
     if (out.error) return refuse(out);
     const t0 = Date.now();
     setStartedAt(t0); setElapsed(0);
@@ -574,7 +576,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
 
   // The same create as a curl command; the proxy password stays in $PROXY_PASSWORD.
   const copyCode = async () => {
-    const out = buildCreateBody(form);
+    const out = buildCreateBody(form, { targeting });
     if (out.error) return refuse(out);
     try {
       await navigator.clipboard.writeText(curlFor(out.body));
@@ -634,15 +636,18 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         form.network === 'direct' && h(Note, null, 'No proxy. The browser reaches sites directly from its sandbox.'),
         form.network === 'managed' && h('div', { className: 'mt-4' },
           field('Exit country', select('managedCountry', [['', 'Any country'], ...countriesByName(PROXY_COUNTRIES).map((c) => [c, countryLabel(c)])])),
-          PROXY_STATES[form.managedCountry] && field('State (optional)',
+          targeting && PROXY_STATES[form.managedCountry] && field('State (optional)',
             select('managedState', [['', 'Any state'], ...PROXY_STATES[form.managedCountry].map(([code, name]) => [code, `${name} (${code})`])]),
             'With a city too, the timezone follows the exit; with a state alone, it is the state’s.'),
-          h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
+          targeting && h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
             field('City (optional)', text('managedCity', { maxLength: 64, placeholder: form.managedCountry ? 'New York' : 'Pick a country first', disabled: busy || !form.managedCountry })),
             field('ASN (optional)', text('managedAsn', { maxLength: 12, placeholder: 'AS7922' }))),
-          seg('managedNetwork', 'Exit pool', [['residential', 'Residential'], ['mobile', 'Mobile']]),
-          h(Note, null, 'A state, city, ASN or the mobile pool narrows the exit. A combination the deployment’s providers do not serve is refused when you create. '
-            + 'The country is checked at start; a city or state is reported, best effort.'),
+          targeting && seg('managedNetwork', 'Exit pool', [['residential', 'Residential'], ['mobile', 'Mobile']]),
+          targeting && (form.managedState || form.managedCity) && h(Checkbox, { label: 'Refuse an exit outside the state or city', checked: form.managedStrict, disabled: busy,
+            onChange: (e) => set({ managedStrict: !!e.target.checked }),
+            help: 'The exit is looked up at start. Off, a city or state it misses is reported; on, the create fails instead.' }),
+          targeting && h(Note, null, 'A state, city, ASN or the mobile pool narrows the exit. A combination the deployment’s providers do not serve is refused when you create. '
+            + 'The country and the ASN are checked at start; a city or state is reported, best effort.'),
           h(Note, null, residentialNote(prices))),
         form.network === 'custom' && h('div', { className: 'mt-4' },
           field('Server', text('proxyServer', { placeholder: 'socks5://proxy.example.com:1080' }), 'scheme://host:port, with http, https or socks5.'),
@@ -788,7 +793,7 @@ export function BrowsersTab({ api, me, ui }) {
       h(Button, { variant: 'ghost', size: 'sm', onClick: () => setWant((w) => w + nextStep(rows.length, total)) },
         `Show ${nextStep(rows.length, total)} more`)),
 
-    showNew && h(NewBrowserPanel, { api, ui, onClose: () => setShowNew(false),
+    showNew && h(NewBrowserPanel, { api, ui, targeting: !!me?.features?.residentialTargetingEnabled, onClose: () => setShowNew(false),
       // A panel still open closes on the new browser's own panel; one closed while it started stays closed.
       onCreated: (b, open) => { if (open) { setShowNew(false); if (b?.id) setOpenId(b.id); } reload(); } }),
     openId && h(BrowserDrawer, { api, ui, id: openId, act, pending,

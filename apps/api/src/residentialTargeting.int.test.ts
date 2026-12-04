@@ -22,6 +22,14 @@ import { residentialSessionKey } from './residentialProxy';
 import { sandboxesRoute } from './api/sandboxes';
 import { internalRequest } from './compat/core/dispatch';
 import { K, loadConfig, setConfig } from './config';
+import { readFileSync } from 'node:fs';
+import { __setExitLookupForTest } from './residentialExit';
+
+// The control plane's exit lookup through a targeted sandbox's provider URL (residentialExit.ts):
+// answered here, never sent. `exitAnswer` is the lookup's body; `exitAsked` the URLs it was asked through.
+let exitAnswer: unknown = null;
+const exitAsked: string[] = [];
+__setExitLookupForTest(async (u) => { exitAsked.push(u); return exitAnswer; });
 
 const ENV = [
   'RESIDENTIAL_PROXY_PROVIDERS', 'RESIDENTIAL_PROXY_PROVIDER', 'IPROYAL_PROXY_USERNAME', 'IPROYAL_PROXY_PASSWORD',
@@ -42,7 +50,12 @@ const post = async (path: string, body: unknown) => {
   return { status: res.status, body: await res.json() as any };
 };
 const createWith = async (residential_proxy: unknown) => {
-  const r = await post('/v1/sandboxes', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, network: { residential_proxy } });
+  let r = await post('/v1/sandboxes', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, network: { residential_proxy } });
+  // This file makes more sandboxes than the spawn limiter's burst: wait out its 429 as a client would.
+  for (let i = 0; i < 5 && r.status === 429 && r.body?.code === 'rate_limited'; i++) {
+    await Bun.sleep(1000 * (r.body.retry_after_seconds ?? 1) + 100);
+    r = await post('/v1/sandboxes', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, network: { residential_proxy } });
+  }
   if (r.status === 201) await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${r.body.id}`;
   return r;
 };
@@ -219,3 +232,76 @@ dbTest('L5: with residential.targeting_enabled off, a targeted create and POST /
     await loadConfig();
   }
 });
+
+dbTest('re-review 2: a targeted sandbox\'s exit is looked up through its own session before anything is made; an ASN or strict miss refuses', async () => {
+  process.env.RESIDENTIAL_PROXY_PROVIDERS = ALL;
+  const before = await sandboxCount();
+  // Another AS: 502, nothing made, and what the lookup saw is in the answer.
+  exitAsked.length = 0;
+  exitAnswer = { ip: '73.1.2.3', country: 'US', city: 'Austin', region: 'Texas', org: 'AS701 Verizon Business' };
+  const bad = await createWith({ country: 'us', asn: 7922 });
+  expect([bad.status, bad.body.code]).toEqual([502, 'proxy_exit_asn_mismatch']);
+  expect(bad.body.residential_exit).toEqual({ ip: '73.1.2.3', country: 'US', city: 'Austin', region: 'Texas', asn: 701, in_target: false });
+  expect(exitAsked).toHaveLength(1);
+  expect(await sandboxCount()).toBe(before);
+
+  // The AS asked for: made, reported, and the lookup went through the very URL the host's grant gets.
+  exitAsked.length = 0;
+  exitAnswer = { ip: '73.1.2.4', country: 'US', city: 'Austin', region: 'Texas', org: 'AS7922 Comcast Cable Communications, LLC' };
+  const ok = await createWith({ country: 'us', asn: 7922 });
+  expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+  expect(ok.body.residential_exit).toEqual({ ip: '73.1.2.4', country: 'US', city: 'Austin', region: 'Texas', asn: 7922, in_target: true });
+  expect(exitAsked).toEqual([(await grantOf(ok.body.id))!]);
+
+  // strict_target: a city the lookup places elsewhere refuses POST /network, and the policy stays.
+  exitAsked.length = 0;
+  const strict = await post(`/v1/sandboxes/${ok.body.id}/network`, { residential_proxy: { country: 'us', city: 'Dallas', strict_target: true } });
+  expect([strict.status, strict.body.code]).toEqual([502, 'proxy_exit_outside_target']);
+  const [kept] = await pg!`SELECT metadata->'network'->'residential' AS r FROM sandboxes WHERE id = ${ok.body.id}`;
+  expect([kept!.r.asn, kept!.r.city]).toEqual([7922, undefined]);
+  // Without strict_target the same exit is applied and reported (stored for the next boot: no
+  // host answers here).
+  await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${ok.body.id}`;
+  const loose = await post(`/v1/sandboxes/${ok.body.id}/network`, { residential_proxy: { country: 'us', city: 'Dallas' } });
+  expect(loose.status, JSON.stringify(loose.body)).toBe(200);
+  expect(loose.body.residential_exit).toMatchObject({ city: 'Austin', in_target: false });
+  expect(exitAsked).toHaveLength(2);
+
+  // Untargeted and browser sandboxes are not looked up by the control plane.
+  exitAsked.length = 0;
+  const plain = await createWith({ country: 'us' });
+  expect(plain.status).toBe(201);
+  expect(plain.body.residential_exit).toBeUndefined();
+  await browserCreate(9, 'bpf_01KZ0000000000000000000TG9', { country: 'us', asn: 7922 });
+  expect(exitAsked).toEqual([]);
+  exitAnswer = null;
+}, 30_000);
+
+dbTest('re-review 1: the OPS.md rollback statement takes auto_resume from every targeted sandbox, stopped ones included', async () => {
+  process.env.RESIDENTIAL_PROXY_PROVIDERS = ALL;
+  const ops = readFileSync(new URL('../../../OPS.md', import.meta.url), 'utf8');
+  const stmt = /^    UPDATE sandboxes SET auto_resume = false\n(?:^     .*\n)+^    RETURNING id, org_id, state;$/m.exec(ops)?.[0];
+  expect(stmt, 'the rollback statement is in OPS.md').toBeTruthy();
+  // The statement as written, scoped to this test's org so it touches no other row in the database.
+  const scoped = stmt!.replace('WHERE deleted_at IS NULL', 'WHERE org_id = $1 AND deleted_at IS NULL');
+  expect(scoped).not.toBe(stmt);
+  const made = async (res: unknown) => {
+    const r = await createWith(res);
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    return r.body.id as string;
+  };
+  const running = await made({ country: 'us', city: 'Austin' });
+  const stopped = await made({ country: 'us', network: 'mobile' });
+  const plain = await made({ country: 'us' });
+  const gone = await made({ country: 'us', asn: 7922 });
+  await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id IN (${stopped}, ${plain})`;
+  await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${gone}`;
+  const rows = await pg!.unsafe(scoped, [ORG]) as unknown as Array<{ id: string; state: string }>;
+  const listed = new Map(rows.map((r) => [r.id, r.state]));
+  expect(listed.get(running)).toBe('running');
+  expect(listed.get(stopped)).toBe('stopped');
+  expect(listed.has(plain)).toBe(false);
+  expect(listed.has(gone)).toBe(false);
+  const ar = await pg!`SELECT id, auto_resume FROM sandboxes WHERE id IN (${running}, ${stopped}, ${plain})`;
+  expect(Object.fromEntries(ar.map((r: any) => [r.id, r.auto_resume]))).toEqual({ [running]: false, [stopped]: false, [plain]: true });
+}, 30_000);

@@ -1008,8 +1008,9 @@ browser = client.browsers.create(proxy={"type": "managed", "country": "US", "asn
 | `city` | The city as it is commonly spelled in English, such as `New York`. Needs a `country` or a `state`. Letters, digits, spaces, `'`, `-` and `.` only, at most 64 characters, in one script (a name mixing Latin and Cyrillic letters is refused). Providers take a city's English name: one written in another script, such as Moscow in Cyrillic, is refused with the reason; write `Moscow`. |
 | `asn` | The autonomous system number of the exit's network, such as `7922` or `"AS7922"`. |
 | `network` | `residential` (the default) or `mobile`: exits on mobile carriers. |
+| `strict_target` | `true` fails the create when the exit lookup places the exit outside the `state` or `city` you asked for, instead of reporting it. Needs a `state` or a `city`. |
 
-Targeting is off until the deployment turns on `residential.targeting_enabled`; until then a request with a `state`, `city`, `asn` or `network` gets `residential_targeting_unsupported`, and a `country` alone works as always.
+Targeting is off until the deployment turns it on (`residential.targeting_enabled`, or for your organization alone); until then a request with a `state`, `city`, `asn` or `network: "mobile"` gets `residential_targeting_unsupported`. `network: "residential"` is the default, so it is not targeting and always works, as does a `country` alone.
 
 Which combinations work depends on the residential providers of the deployment. A combination none of them serves fails the create with `residential_targeting_unsupported` before anything is made, and the message says what each provider lacks. Platinum never sends a provider a request without a filter you asked for, and never moves a browser to a provider that cannot serve it.
 
@@ -1019,13 +1020,14 @@ The timezone follows the target:
 - With a `city`, the [fingerprint](#fingerprint) always follows the exit: the browser restarts once, before `create` returns, in the timezone the exit-IP lookup reports. A state's zone is only the fallback, since some cities differ from most of their state (El Paso, Texas, is on Mountain time).
 - Without the fingerprint, the timezone is the lookup's, else the state's, else the country's.
 
-The country is checked: an exit in another country is never handed out. A `state` and a `city` are checked best effort only. The provider places its exits with its own geo database, and the lookup through the exit (ipinfo.io) uses another; at city level they often disagree. So the browser is not refused over a city or a state. Its `proxy` reports what the lookup saw instead:
+The country is checked: an exit in another country is never handed out. So is an `asn`: the lookup names the exit's network, and an exit in another one fails the create with `proxy_exit_asn_mismatch`. A `state` and a `city` are checked best effort only. The provider places its exits with its own geo database, and the lookup through the exit (ipinfo.io) uses another; at city level they often disagree. So the browser is not refused over a city or a state unless you pass `strict_target: true`, which fails the create with `proxy_exit_outside_target` instead. The mobile pool is not checked: a lookup does not say whether an address is a mobile carrier's. The `proxy` reports what the lookup saw:
 
 | Field | Meaning |
 |---|---|
-| `state`, `city`, `asn`, `network` | What you asked for. |
+| `state`, `city`, `asn`, `network`, `strict_target` | What you asked for. `strict_target` appears only when you set it. |
 | `exit_city`, `exit_region` | The city and region the lookup placed the exit in. `null` when it did not say. |
-| `exit_in_target` | `true` when the lookup placed the exit in the state and city you asked for, `false` when it did not, `null` when it did not say. Names are compared whole (`New York City` counts as `New York`); a city written in another script than Latin is never compared (`null`). |
+| `exit_asn` | The autonomous system number of the exit's network, as the lookup named it. `null` when it did not say. |
+| `exit_in_target` | `true` when the lookup placed the exit in the state, city and ASN you asked for, `false` when it did not, `null` when it did not say or nothing it can check was asked (the mobile pool alone). Names are compared whole (`New York City` counts as `New York`); a city written in another script than Latin is never compared (`null`). |
 
 These fields appear only on a managed proxy with a `state`, `city`, `asn` or `network`. Each combination is its own residential session: one profile used with two cities has two exits.
 
@@ -1242,6 +1244,8 @@ Errors use the standard `{ error, code }` shape.
 | `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
+| `proxy_exit_asn_mismatch` | 502 | The managed proxy's exit is in another network than the `asn` you asked for. The create leaves nothing behind. Create the browser again to get a new exit. |
+| `proxy_exit_outside_target` | 502 | With `strict_target`, the exit lookup placed the exit outside the `state` or `city` you asked for. The create leaves nothing behind. Create the browser again, or leave `strict_target` off. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |

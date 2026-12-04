@@ -500,7 +500,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   // A proxy, request signing and restricted CDP all need the current recipe's guest.
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
   const id = `brw_${ulid()}`;
-  const proxy = input.proxy ? resolveProxy(input.proxy) : null;
+  const proxy = input.proxy ? resolveProxy(input.proxy, auth.orgId) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
   const inserted = await db.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
