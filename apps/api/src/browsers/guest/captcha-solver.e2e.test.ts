@@ -61,10 +61,11 @@ const site = Bun.serve({
     if (u.pathname === '/overlay-late') return html(`<body style="margin:40px">${widget}${overlay(false)}<script>addEventListener('mousemove', () => { document.getElementById('v').style.display = 'block'; }, { once: true });</script></body>`);
     // The widget made click-through (pointer-events: none) over another site's frame: a real click lands on the frame under it.
     if (u.pathname === '/click-through') return html(`<body style="margin:40px"><div style="position:relative"><div style="position:relative;z-index:2;pointer-events:none">${widget}</div><iframe src="http://localhost:${u.port}/victim" style="position:absolute;left:0;top:0;width:420px;height:120px;border:0;z-index:1"></iframe></div></body>`);
-    // Another site's frame over the checkbox in stripes: [x+0.25, x+1) is the frame, [x, x+0.25) the widget, for every
-    // whole x across the checkbox. A hit test of a rounded point finds the widget, while a press at the unrounded point
-    // lands on the frame three times in four.
-    if (u.pathname === '/stripes') return html(`<body style="margin:40px">${widget}${Array.from({ length: 70 }, (_, i) => `<iframe src="http://localhost:${u.port}/victim" style="position:absolute;left:${40 + i + 0.25}px;top:0;width:0.75px;height:200px;border:0;z-index:9"></iframe>`).join('')}</body>`);
+    // Another site's frame in sub-pixel stripes over the whole widget: [x+0.25, x+1) is the frame for every whole x across it.
+    // Chromium's hit test at a whole pixel can find a stripe (the solver then presses nothing) or the widget (the press goes
+    // to the widget's own frame): the stripes get nothing either way. Turnstile's checkbox input spans its label (about
+    // 160 px), so a stripe set over only the box let the press point fall either side of it at random.
+    if (u.pathname === '/stripes') return html(`<body style="margin:40px">${widget}${Array.from({ length: 300 }, (_, i) => `<iframe src="http://localhost:${u.port}/victim-press" style="position:absolute;left:${40 + i + 0.25}px;top:0;width:0.75px;height:200px;border:0;z-index:9"></iframe>`).join('')}</body>`);
     // Scrolled 20 px on load, with another site's frame over the widget's lower part (document 55 px down): the checkbox
     // under it. Read as document coordinates, the press point's viewport numbers fall on the widget's uncovered top.
     if (u.pathname === '/scrolled') return html(`<body style="margin:40px;height:3000px">${widget}<iframe src="http://localhost:${u.port}/victim" style="position:absolute;left:0;top:55px;width:460px;height:80px;border:0;z-index:9"></iframe><script>addEventListener('load', () => scrollTo(0, 20));</script></body>`);
@@ -215,18 +216,29 @@ test.skipIf(!run)('with nobody typing, the focus stays in the widget after its c
 
 test.skipIf(!run)('a client typing into a field in a same-site frame keeps every key: the click waits until it stops', async () => {
   const typed = 'pack my box with five dozen liquor jugs 0123456789';
-  let value = '';
+  let value = '', tokenWhileTyping = -1;
   const tok = await tokenAfter(true, 45_000, '/typing-frame', async (send, s) => {
+    // The widget's frame calls focus() as it comes up, which takes the focus out of a same-site frame's field focused
+    // before it, solver or not (captcha-solver-input.e2e.test.ts): the client starts once the frame is there.
+    for (let i = 0; i < 100; i++) {
+      const { targetInfos } = await send('Target.getTargets');
+      if ((targetInfos ?? []).some((t: { type: string; url: string }) => t.type === 'iframe' && /^https:\/\/challenges\.cloudflare\.com\/cdn-cgi\/challenge-platform\//.test(t.url))) break;
+      await Bun.sleep(100);
+    }
+    await Bun.sleep(500);
     for (let i = 0; i < 50; i++) {
       const ok = (await send('Runtime.evaluate', { expression: `(() => { const d = document.getElementById('f') && document.getElementById('f').contentDocument; const t = d && d.getElementById('t'); if (!t) return false; t.focus(); return d.activeElement === t; })()`, returnByValue: true }, s))?.result?.value;
       if (ok) break;
       await Bun.sleep(100);
     }
     for (const ch of typed) { await send('Input.insertText', { text: ch }, s); await Bun.sleep(120); }
+    // No click yet: the solver's tries during the typing were called off.
+    tokenWhileTyping = (await send('Runtime.evaluate', { expression: `(document.querySelector('input[name="cf-turnstile-response"]') || {}).value?.length ?? 0`, returnByValue: true }, s))?.result?.value ?? -1;
     await Bun.sleep(12_000);
     value = (await send('Runtime.evaluate', { expression: 'document.getElementById("f").contentDocument.getElementById("t").value', returnByValue: true }, s))?.result?.value ?? '';
   });
   expect(value).toBe(typed);
+  expect(tokenWhileTyping).toBe(0);
   expect(tok).toBeGreaterThan(0);
 }, 90_000);
 
@@ -250,11 +262,11 @@ test.skipIf(!run)('a widget made click-through over another site\'s frame gets n
   expect(victimClicks).toBe(0);
 }, 60_000);
 
-test.skipIf(!run)('another site\'s frame in sub-pixel stripes over the checkbox: the press goes to the very pixel tested, the widget, never a stripe', async () => {
-  victimClicks = 0;
-  expect(await tokenAfter(true, 45_000, '/stripes')).toBeGreaterThan(0);
-  expect(victimClicks).toBe(0);
-}, 80_000);
+test.skipIf(!run)('another site\'s frame in sub-pixel stripes over the widget gets no press and no click: nothing is pressed, or the press goes to the widget\'s own frame', async () => {
+  victimClicks = 0; victimPresses = 0;
+  await tokenAfter(true, 30_000, '/stripes');
+  expect([victimPresses, victimClicks]).toEqual([0, 0]);
+}, 70_000);
 
 test.skipIf(!run)('on a scrolled page, another site\'s frame under the press point gets no click (the hit test is in document coordinates)', async () => {
   victimClicks = 0;

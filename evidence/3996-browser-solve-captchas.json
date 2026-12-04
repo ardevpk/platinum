@@ -123,7 +123,7 @@
    "without_change": "main: no token. 11fbedfe4: overlay victim 6 clicks, 42 of 65 keys. 9260d1d1e: click-through 3. 5aa43add3: scrolled 1; no token below the fold, with made-up keys, second tab, looping page. f6be25dac: frame-time overlays took the press, token during the hold, 132 sub-pixel moves, focus pulled back. 5ab44a6d0: frame sent elsewhere at the first move, that site 2 presses, 2 clicks."
   },
   {
-   "id": "apps/api/src/browsers/guest/captcha-solver-input.e2e.test.ts (3 tests, real Chromium, no Cloudflare: a press on the frame's own session gives the frame the fields of one routed from the page; an X11 click (Xvfb, xdotool) presses with pressure 0.5, as the solver's press; the watch in real frames)",
+   "id": "apps/api/src/browsers/guest/captcha-solver-input.e2e.test.ts (4 tests, real Chromium, no Cloudflare: frame-session press fields; X11 pressure 0.5; the watch in real frames; a cross-site frame calling focus() takes the focus from a same-site frame being typed into, no solver)",
    "kind": "e2e",
    "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/captcha-solver-input.e2e.test.ts",
    "result": "pass",

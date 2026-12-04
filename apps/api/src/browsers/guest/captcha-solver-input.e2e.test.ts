@@ -43,6 +43,12 @@ const site = Bun.serve({
     if (u.pathname === '/inner') return html(`<body style="margin:0"><button style="width:300px;height:60px">x</button><script>${RECORD}</script></body>`);
     if (u.pathname === '/fields') return html(`<body style="margin:40px"><iframe src="http://localhost:${u.port}/inner" style="width:320px;height:80px;border:0;margin-left:13px;margin-top:7px"></iframe></body>`);
     if (u.pathname === '/same') return html('<body><input id="c"></body>');
+    // A cross-site frame that calls focus() as it loads (as Turnstile's widget frame does), or does not, added 250 ms after
+    // the page loads, beside a same-site frame with a field.
+    if (u.pathname === '/x-focus') return html('<body><input id="x"><script>setTimeout(() => document.getElementById("x").focus(), 0)</script></body>');
+    if (u.pathname === '/x-plain') return html('<body><input id="x"></body>');
+    if (u.pathname === '/xfocus-host' || u.pathname === '/xplain-host') return html(`<body style="margin:20px"><iframe id="same" src="/same" style="width:300px;height:60px;border:0"></iframe><div id="w"></div>
+      <script>setTimeout(() => { const x = document.createElement('iframe'); x.src = 'http://localhost:${u.port}/${u.pathname === '/xfocus-host' ? 'x-focus' : 'x-plain'}'; document.getElementById('w').append(x); }, 250);</script></body>`);
     if (u.pathname === '/other') return html('<body><input id="x" style="width:200px;height:30px"></body>');
     if (u.pathname === '/watch') return html(`<body style="margin:20px"><input id="m" style="width:200px;height:30px"><br>
       <iframe id="same" src="/same" style="width:300px;height:60px;border:0"></iframe><br>
@@ -132,6 +138,36 @@ test.skipIf(!chrome)('a press sent on the frame\'s own session gives the frame t
     expect(seen.frame.find((e) => e.t === 'pointerup')).toMatchObject({ isTrusted: true, pressure: 0, buttons: 0 });
   } finally { c.close(); stop(); }
 }, 60_000);
+
+test.skipIf(!chrome)('a cross-site frame calling focus() as it loads takes the focus out of a same-site frame\'s field a client is typing into (no solver, no proxy): the keys after it are lost', async () => {
+  // Why a client typing into a same-site frame lost its keys while Turnstile's widget came up: the widget's frame calls
+  // focus() as it loads, and Chromium moves the focus out of the same-site frame, whatever the solver does. A cross-site
+  // frame that calls no focus() takes nothing.
+  const TYPED = 'the quick brown fox jumps over a lazy do';
+  const typeWhileFrameLoads = async (path: string) => {
+    const { c, stop } = await headless();
+    try {
+      const { targetId } = await c.send('Target.createTarget', { url: 'about:blank' });
+      const { sessionId: s } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+      await c.send('Page.navigate', { url: `http://127.0.0.1:${site.port}${path}` }, s);
+      const main = async (expression: string) => (await c.send('Runtime.evaluate', { expression, returnByValue: true }, s))?.result?.value;
+      // The field is focused as soon as it exists, and typed into while the other frame comes up.
+      for (let i = 0; i < 100; i++) {
+        if (await main(`(() => { const d = document.getElementById('same') && document.getElementById('same').contentDocument; const t = d && d.getElementById('c'); if (!t) return false; t.focus(); return d.activeElement === t; })()`)) break;
+        await Bun.sleep(20);
+      }
+      // About 2.4 s of keys: the other frame comes up while they go.
+      for (const ch of TYPED) { await c.send('Input.insertText', { text: ch }, s); await Bun.sleep(60); }
+      await Bun.sleep(200);
+      return await main(`document.getElementById('same').contentDocument.getElementById('c').value`);
+    } finally { c.close(); stop(); }
+  };
+  // Racy in Chromium itself (most runs lose keys, about one in six keeps them all): a loss within six fresh browsers.
+  let lost = 0;
+  for (let i = 0; i < 6 && !lost; i++) if ((await typeWhileFrameLoads('/xfocus-host')) !== TYPED) lost++;
+  expect(lost).toBe(1);
+  for (let i = 0; i < 3; i++) expect(await typeWhileFrameLoads('/xplain-host')).toBe(TYPED);
+}, 150_000);
 
 test.skipIf(!x11)('an X11 mouse button presses with pressure 0.5, as the solver\'s press does', async () => {
   const disp = `:${90 + Math.floor(Math.random() * 9)}`;
