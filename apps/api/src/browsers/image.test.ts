@@ -14,6 +14,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
   cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
+  UNBLOCK_PERMISSIONS,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
 
@@ -148,11 +149,12 @@ test('root never writes through a path the browser user could have redirected', 
 });
 
 test('the image\'s policy stops blocking notifications and geolocation, and stays valid JSON', () => {
-  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('policies/managed/policy.json'))!;
+  const line = guestFiles(BROWSER_SUPERVISOR)['policy.sh'];
+  expect(BROWSER_SUPERVISOR).toContain('sh $R/policy.sh');
   const f = join(dir, 'policy.json');
   writeFileSync(f, '{\n  "PasswordManagerEnabled": false,\n  "DefaultNotificationsSetting": 2,\n  "DefaultGeolocationSetting": 2,\n  "TranslateEnabled": false\n}\n');
   expect(Bun.spawnSync(['sh', '-c', line.replaceAll('/etc/chromium/policies/managed/policy.json', f)]).exitCode).toBe(0);
-  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ PasswordManagerEnabled: false, TranslateEnabled: false });
+  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ AllowFileSelectionDialogs: false, SpellcheckEnabled: false, PasswordManagerEnabled: false, TranslateEnabled: false });
 });
 
 test('the image\'s proxy CA leaves the system bundle and nothing else is dropped', () => {
@@ -488,3 +490,39 @@ test.skipIf(bashMajor < 4)('a held guest waits through the builder env and start
   const none = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'absent'));
   expect(Bun.spawnSync(['sh', '-c', `${none}; true`]).exitCode).toBe(0);
 }, 30_000);
+
+// The image's own policy (Dev guest, 2026-12-03) with the two permission lines the image ships.
+const IMAGE_POLICY = `{
+  "PasswordManagerEnabled": false,
+  "DefaultNotificationsSetting": 2,
+  "DefaultGeolocationSetting": 2,
+  "DefaultSearchProviderEnabled": true,
+  "NewTabPageLocation": "https://start.duckduckgo.com/",
+  "ExtensionSettings": {
+    "*": {
+      "allowed_types": ["extension"],
+      "install_sources": ["*"]
+    }
+  }
+}
+`;
+
+test('the boot policy edit: permissions at their defaults, new tabs blank, no file dialog, valid JSON, idempotent', () => {
+  const d = mkdtempSync(join(tmpdir(), 'browser-policy-'));
+  const f = join(d, 'policy.json');
+  writeFileSync(f, IMAGE_POLICY);
+  const cmd = guestFiles(BROWSER_SUPERVISOR)['policy.sh'].replaceAll('/etc/chromium/policies/managed/policy.json', f);
+  expect(cmd).toContain(f);
+  expect(UNBLOCK_PERMISSIONS).toContain('NewTabPageLocation');
+  for (let run = 0; run < 2; run++) {           // a cold boot runs it again on the same file
+    expect(Bun.spawnSync(['sh', '-c', cmd]).exitCode).toBe(0);
+    const p = JSON.parse(readFileSync(f, 'utf8'));
+    expect(p.NewTabPageLocation).toBe('about:blank');
+    expect(p.AllowFileSelectionDialogs).toBe(false);
+    expect(p.SpellcheckEnabled).toBe(false);
+    expect(p.DefaultNotificationsSetting).toBeUndefined();
+    expect(p.DefaultGeolocationSetting).toBeUndefined();
+    expect(p.PasswordManagerEnabled).toBe(false);
+    expect(readFileSync(f, 'utf8').match(/AllowFileSelectionDialogs/g)).toHaveLength(1);
+  }
+});
