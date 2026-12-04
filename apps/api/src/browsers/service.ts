@@ -101,6 +101,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     profile_id: b.profileId ?? null, persist: b.persist,
     last_persist_at: b.lastPersistAt?.toISOString() ?? null, last_persist_error: b.lastPersistError ?? null,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
+    // How long its create took: from the request (the row is made first) to taking CDP connections.
+    started_in_ms: b.readyAt ? Math.max(0, b.readyAt.getTime() - b.createdAt.getTime()) : null,
   };
 }
 type BrowserView = ReturnType<typeof view>;
