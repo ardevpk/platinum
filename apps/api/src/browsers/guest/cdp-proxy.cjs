@@ -161,6 +161,7 @@ function startInjector() {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
       if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params, msg.sessionId);
+      else if (solver && solver.event) solver.event(msg);
     };
     ws.onopen = async () => {
       injector.ws = ws;
@@ -204,7 +205,8 @@ function startInjector() {
 }
 
 // solve_captchas (guest/captcha-solver.cjs): the create writes the solver beside the launch
-// settings, and every out-of-process frame is offered to it. Without the file, nothing. It is
+// settings, and every out-of-process frame is offered to it, and every event of the injector's
+// session passed on (it counts the navigations of the frame it works on). Without the file, nothing. It is
 // looked for each second through the proxy's first 15 minutes too, so it loads within a second of
 // the create writing it, and the create proves it from the log line (image.ts
 // captchaSolverInstallCmd); one that does not load says so there, and the create fails.

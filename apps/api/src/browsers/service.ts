@@ -692,7 +692,9 @@ async function initialize(
 }
 
 /**
- * How many solve_captchas browsers an org may create in any hour (config browsers.solve_captchas_per_hour).
+ * How many solve_captchas browsers an org may create in any hour in this region (config
+ * browsers.solve_captchas_per_hour). Browsers rows are regional (db/ownership.ts), so each region
+ * counts its own: an org that creates in several regions gets the cap in each.
  * A browser's solver clicks at most 10 times an hour (guest/captcha-solver.cjs), so the cap bounds an
  * org's clicks too, however many browsers it makes and deletes: the count takes in deleted browsers.
  * Run in the create's insert transaction, under a lock per org, so concurrent creates cannot all

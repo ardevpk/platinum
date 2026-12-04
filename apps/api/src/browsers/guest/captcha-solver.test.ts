@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_LOADED, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, captchaSolverInstallCmd, guestFiles } from '../image';
 
-const { watch, path, readWidget, browserState, FOCUS_ELSEWHERE, WATCH_KEYS, KEYED, PRESS_FORCE } = require('./captcha-solver.cjs');
+const { watch, event, path, readWidget, browserState, FOCUS_ELSEWHERE, WATCH_KEYS, KEYED, PRESS_FORCE } = require('./captcha-solver.cjs');
 
 const CHALLENGE = 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/light/fbE/new/normal/auto/';
 const FRAME_BOX = { x: 40, y: 250, w: 300, h: 65 };
@@ -40,21 +40,28 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
   hidden?: boolean; top?: string;
   /** The focus is in another site's frame (FOCUS_ELSEWHERE). */ focusElsewhere?: (t: number) => boolean;
   /** A handoff's hold file (captcha-solver.cjs HOLD_FILE). */ holdFile?: string;
-  /** The command and try deadlines (real ms). */ cmdMs?: number; tryMs?: number }) {
+  /** The command and try deadlines (real ms). */ cmdMs?: number; tryMs?: number;
+  /** The page sends the widget's frame to `to` once the solver sends its first `on` input: the proxy passes the navigation on
+   *  (`event`) and/or it commits (Target.getTargetInfo reads `to`). */ nav?: { on: 'mouseMoved' | 'mousePressed'; to: string; event?: boolean; commit?: boolean } }) {
   const clock = o.clock ?? { t: 0 };
   let clicks = 0;
   const n = ++pages;
-  const page = o.page ?? `PS${n}`, frame = `FS${n}`;
+  const page = o.page ?? `PS${n}`, frame = `FS${n}`, targetId = `F${n}`;
+  let navigatedTo: string | null = null;
   const sent: Sent[] = [];
   let reads = 0;
   const send = async (method: string, params: any = {}, session?: string): Promise<any> => {
     const t = clock.t;
     sent.push({ method, params, session, t });
     o.log?.push({ method, params, session, t });
+    if (o.nav && navigatedTo === null && method === 'Input.dispatchMouseEvent' && params.type === o.nav.on) {
+      navigatedTo = o.nav.to;
+      if (o.nav.event !== false) for (const m of ['Page.frameRequestedNavigation', 'Page.frameStartedNavigating']) event({ method: m, params: { frameId: targetId, url: o.nav.to } });
+    }
     if (o.hang?.(method, params, sent)) return new Promise(() => {});
     switch (method) {
       case 'Page.getFrameTree': return { frameTree: { frame: { id: 'P', url: o.top ?? 'https://shop.example.com/checkout', ...(o.pageIsFrame ? { parentId: 'X' } : {}) } } };
-      case 'Target.getTargetInfo': return { targetInfo: { targetId: 'F', type: 'iframe', url: (o.url ?? (() => CHALLENGE))(t) } };
+      case 'Target.getTargetInfo': return { targetInfo: { targetId, type: 'iframe', url: navigatedTo !== null && o.nav?.commit ? navigatedTo : (o.url ?? (() => CHALLENGE))(t) } };
       case 'DOM.getDocument': return { root: widgetDoc(o.state(clicks, t)) };
       case 'DOM.getFrameOwner': return { backendNodeId: 5 };
       case 'DOM.getBoxModel': return { model: params.backendNodeId === 5 ? model(FRAME_BOX, 2) : model(CHECKBOX) };
@@ -71,7 +78,7 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
       default: return {};
     }
   };
-  const run = () => watch({ send, page, frame, target: { targetId: 'F', type: 'iframe', url: '', parentFrameId: 'P' },
+  const run = () => watch({ send, page, frame, target: { targetId, type: 'iframe', url: '', parentFrameId: 'P' },
     sleep: async (ms: number) => { clock.t += ms; }, now: () => clock.t, browser: o.browser ?? browserState(), cmdMs: o.cmdMs ?? 20, tryMs: o.tryMs ?? 150,
     holdFile: o.holdFile ?? join(tmpdir(), 'pt-no-such-hold-file') });
   return { run, sent, page, frame, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent'), presses: () => sent.filter((s) => s.params?.type === 'mousePressed') };
@@ -366,6 +373,48 @@ test('path: whole pixels, every step a move, and x and y tremor drawn apart', ()
       if (i) expect(q[i].x !== q[i - 1].x || q[i].y !== q[i - 1].y).toBe(true);
     }
   }
+});
+
+test('the page sends the widget\'s frame to another site during the approach: no press, no more tries, and the site\'s hour is used up', async () => {
+  const VICTIM = 'http://localhost:9/victim';
+  // The navigation is passed on as it starts (not committed yet), or only committed (no event seen), or both.
+  for (const nav of [{ event: true, commit: false }, { event: false, commit: true }, { event: true, commit: true }]) {
+    const browser = browserState();
+    const f = fake({ state: () => 'checkbox', browser, nav: { on: 'mouseMoved', to: VICTIM, ...nav } });
+    expect([nav, await f.run()]).toEqual([nav, { clicks: 0, why: 'navigated' }]);
+    expect(f.input().filter((e) => e.params.type !== 'mouseMoved')).toEqual([]);
+    // The site has nothing left this hour; the browser's other sites still have theirs.
+    expect(browser.presses.filter((p: any) => p.site === 'shop.example.com' || p.site === 'example.com').length).toBe(5);
+    const again = fake({ state: () => 'checkbox', browser });
+    expect(await again.run()).toEqual({ clicks: 0, why: 'timed out' });
+    expect(again.input()).toEqual([]);
+    const other = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), browser, top: 'https://other.test/' });
+    expect(await other.run()).toEqual({ clicks: 1, why: 'passed' });
+  }
+});
+
+test('the frame sent elsewhere between the press and the release gets no release', async () => {
+  const f = fake({ state: () => 'checkbox', nav: { on: 'mousePressed', to: 'http://localhost:9/victim', event: true, commit: true } });
+  expect(await f.run()).toEqual({ clicks: 0, why: 'navigated' });
+  expect(f.input().filter((e) => e.params.type !== 'mouseMoved').map((e) => e.params.type)).toEqual(['mousePressed']);
+});
+
+test('the widget\'s own navigation within Cloudflare\'s challenge platform during a try calls that press off but costs no budget', async () => {
+  const browser = browserState();
+  const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), browser, nav: { on: 'mouseMoved', to: CHALLENGE + '?next', event: true, commit: false } });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+  // The first try stopped before its press; the next one clicked. One slot taken, none burned.
+  expect(f.presses()).toHaveLength(1);
+  expect(browser.presses.filter((p: any) => p.burn)).toEqual([]);
+  expect(browser.presses).toHaveLength(1);
+});
+
+test('the frame is read again just before the press and the release: Target.getTargetInfo right before each', async () => {
+  const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox') });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+  const i = f.sent.findIndex((s) => s.params?.type === 'mousePressed'), j = f.sent.findIndex((s) => s.params?.type === 'mouseReleased');
+  const before = (k: number) => f.sent.slice(0, k).filter((s) => s.method !== 'DOM.getNodeForLocation' && s.method !== 'Page.getLayoutMetrics').at(-1)!.method;
+  expect([before(i), before(j)]).toEqual(['Target.getTargetInfo', 'Target.getTargetInfo']);
 });
 
 test('the key watch counts only trusted keys: keys the page makes up do not call a try off', () => {

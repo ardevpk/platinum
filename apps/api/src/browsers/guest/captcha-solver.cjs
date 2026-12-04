@@ -23,6 +23,13 @@
 //     another site's frame over the checkbox only while frames are drawn (on in
 //     requestAnimationFrame, off in a task right after) gets nothing, though a hit test between
 //     frames never sees it and Chromium routes a press sent to the page to what it drew last.
+//   - The frame must still be the widget's when the press goes, and when the release goes: its
+//     frame's session follows it if the page navigates it, so a page that took the widget's iframe
+//     and sent it to another site during the approach would get the press. The proxy passes on
+//     every navigation it sees (event below); one of that frame since the checkbox was read, or a
+//     frame URL that is no longer Cloudflare's challenge platform (read just before each), calls the
+//     press, or the release, off. A navigation off Cloudflare uses up the site's hourly budget, so
+//     the race is not tried again for free.
 //   - The click point is a whole pixel, the same one for the hit test, the press and the release.
 //     What is under it must be the widget's own frame, as a real click finds it (an element with
 //     pointer-events: none is passed through, so a widget made click-through over another site's
@@ -40,8 +47,9 @@
 //     a page that loops), and then that widget is left alone. A tab that is not visible is not tried.
 // And it keeps out of the way of whoever else uses the browser:
 //   - While a person has it (a handoff, browsers/live.ts), the control plane writes HOLD_FILE (root's,
-//     in the launch directory) with the handoff's end, and removes it when the person gives the
-//     browser back; past that end it holds nothing, so a handoff that times out lets go by itself.
+//     in the launch directory) with the handoff's end and id, and removes it when the person gives
+//     the browser back, if it still names that handoff; past that end it holds nothing, so a
+//     handoff that times out lets go by itself.
 //     No try starts while it holds, and a try under way stops where it is, before the press.
 //   - Around each try only, listeners in an isolated world of the page's main frame and of every
 //     same-site frame under it (which the page's scripts never see) watch for a trusted key or
@@ -111,10 +119,12 @@ const BROWSER = browserState(STATE_FILE);
  *  registrable domain for a multi-part suffix (co.uk), which only makes the budget stricter. */
 const siteOf = (url) => { try { const h = new URL(url).hostname; return /^[\d.]+$|:/.test(h) ? h : h.split('.').slice(-2).join('.'); } catch { return ''; } };
 
-/** Takes a click's slot now, if the browser has one left this minute and this hour and the site this hour; the slot, or null. */
+/** Takes a click's slot now, if the browser has one left this minute and this hour and the site this hour; the slot, or null.
+ *  A burned entry (burnSite) counts for its site only. */
 function reserve(b, t, site) {
   b.presses = b.presses.filter((p) => t - p.t < 3600000);
-  if (b.presses.length >= CAP_HOUR || b.presses.filter((p) => t - p.t < 60000).length >= CAP_MINUTE
+  const clicks = b.presses.filter((p) => !p.burn);
+  if (clicks.length >= CAP_HOUR || clicks.filter((p) => t - p.t < 60000).length >= CAP_MINUTE
     || b.presses.filter((p) => p.site === site).length >= SITE_HOUR) return null;
   const slot = { t, site };
   b.presses.push(slot);
@@ -122,13 +132,37 @@ function reserve(b, t, site) {
   return slot;
 }
 const release = (b, slot) => { const i = b.presses.indexOf(slot); if (i >= 0) { b.presses.splice(i, 1); save(b); } };
+/** The rest of the site's hour, used up: its page sent the widget's frame elsewhere during a try. */
+function burnSite(b, t, site) {
+  let left = SITE_HOUR - b.presses.filter((p) => t - p.t < 3600000 && p.site === site).length;
+  while (left-- > 0) b.presses.push({ t, site, burn: true });
+  save(b);
+}
 
-/** Whether a handoff holds the solver at time t: HOLD_FILE says until when (epoch ms). A file that
- *  says no time holds it (only the control plane writes there); no file, or a time past, does not. */
+/** Navigations of the frames being watched, by target id (a frame's target id is its frame id): how
+ *  many the proxy has passed on, and the count at the last one that went anywhere but Cloudflare's
+ *  challenge platform. */
+const navs = new Map();
+/** Every CDP event of the proxy's own session (cdp-proxy.cjs): a navigation of a watched frame,
+ *  asked for (by its parent), started or committed, is counted. */
+function event(msg) {
+  const p = msg && msg.params;
+  if (!p) return;
+  const committed = msg.method === 'Page.frameNavigated';
+  if (!committed && msg.method !== 'Page.frameRequestedNavigation' && msg.method !== 'Page.frameStartedNavigating') return;
+  const n = navs.get(committed ? p.frame && p.frame.id : p.frameId);
+  if (!n) return;
+  n.count++;
+  if (!FRAME.test((committed ? p.frame.url : p.url) || '')) n.foreign = n.count;
+}
+
+/** Whether a handoff holds the solver at time t: HOLD_FILE says until when (epoch ms), then the
+ *  handoff's id. A file that says no time holds it (only the control plane writes there); no file,
+ *  or a time past, does not. */
 function held(t, file = HOLD_FILE) {
   let v;
   try { v = fs.readFileSync(file, 'utf8'); } catch { return false; }
-  const until = Number(v.trim());
+  const until = Number(v.trim().split(/\s+/)[0]);
   return !Number.isFinite(until) || t < until;
 }
 
@@ -206,7 +240,8 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
   const sendTimed = (method, params, session) => Promise.race([raw(method, params, session), timer(cmdMs).then(() => null)]);
   const send = sendTimed;
   // How each challenge frame ended goes to the guest log (no other frame does).
-  return run().then((r) => { if (seen) log(`a Turnstile frame ${r.why} after ${r.clicks} click(s)`); return r; });
+  return run().then((r) => { navs.delete(targetId); if (seen) log(`a Turnstile frame ${r.why} after ${r.clicks} click(s)`); return r; },
+    (e) => { navs.delete(targetId); throw e; });
   async function run() {
     // The session it came through is a page's when its frame tree's root has no parent.
     const tree = await send('Page.getFrameTree', {}, page);
@@ -221,11 +256,14 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
       if (!url || url === 'about:blank') { if (now() - t0 > URL_WAIT_MS) return { clicks, why: 'not a challenge frame' }; continue; }
       if (!FRAME.test(url)) return { clicks, why: seen ? 'gone' : 'not a challenge frame' };
       if (!seen) {
+        navs.set(targetId, { count: 0, foreign: 0 });
         t0 = now();
         world = ((await send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'pt-captcha' }, page)) || {}).executionContextId || 0;
       }
       seen = true;
       if (now() - t0 < AUTO_MS || now() - last < MS_BETWEEN) continue;
+      // Navigations of the frame from here on call the try off (attempt).
+      const nav0 = (navs.get(targetId) || { count: 0 }).count;
       const doc = await send('DOM.getDocument', { depth: -1, pierce: true }, frame);
       if (!doc) return { clicks, why: 'gone' };
       const w = readWidget(doc.root);
@@ -238,13 +276,15 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
       if (world && (!vis || vis.value !== 'visible')) { await send('DOM.disable', {}, frame); continue; }
       // A person has the browser (a handoff): no try while that lasts.
       if (held(now(), holdFile)) { await send('DOM.disable', {}, frame); continue; }
-      const ctl = { dead: false, pressed: false, released: false, at: null, slot: null };
+      const ctl = { dead: false, pressed: false, released: false, at: null, slot: null, nav0, burn: false };
       const r = await exclusive(browser, () => Promise.race([attempt(w.checkbox.backendNodeId, ctl), timer(tryMs).then(() => {
         ctl.dead = true;
         // Its slot goes back at once when it never pressed.
         if (!ctl.pressed && ctl.slot) { release(browser, ctl.slot); ctl.slot = null; }
-        // Pressed and not released: the release goes to the widget's frame, unawaited, so it is not left with the button down.
-        if (ctl.pressed && !ctl.released && ctl.at) raw('Input.dispatchMouseEvent', { type: 'mouseReleased', x: ctl.at.x, y: ctl.at.y, button: 'left', buttons: 0, clickCount: 1 }, frame);
+        // Pressed and not released: the release goes to the widget's frame, unawaited, so it is not left with the button down,
+        // unless the frame has navigated since the checkbox was read.
+        const n = navs.get(targetId);
+        if (ctl.pressed && !ctl.released && ctl.at && !(n && n.count !== ctl.nav0)) raw('Input.dispatchMouseEvent', { type: 'mouseReleased', x: ctl.at.x, y: ctl.at.y, button: 'left', buttons: 0, clickCount: 1 }, frame);
         if (world) raw('Runtime.evaluate', { expression: UNWATCH_KEYS, contextId: world }, page);
         return 'stuck';
       })]));
@@ -252,6 +292,8 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
       await send('DOM.disable', {}, page);
       if (r === 'stuck') { log('a try on the challenge checkbox got no answer in time: the widget is left alone'); return { clicks, why: 'stuck' }; }
       if (r === 'typing') typedAt = now();
+      // Sent off Cloudflare: no more tries (the site's hour is used up). Its own navigation within the platform: that try only.
+      if (r === 'navigated' && ctl.burn) { log('the challenge frame was sent elsewhere during a try: no press or release there, and no more tries'); return { clicks, why: 'navigated' }; }
       if (r === 'clicked' || r === 'covered during the press') { clicks++; last = now(); log(`clicked the challenge checkbox (${clicks})`); }
       if (r === 'covered' || r === 'covered during the press') { log(`the challenge checkbox is ${r}: no more tries`); return { clicks, why: 'covered' }; }
     }
@@ -267,6 +309,17 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
     if (slot === null) return 'capped';
     let pressed = false;
     const send = (method, params, session) => (ctl.dead ? Promise.resolve(null) : sendTimed(method, params, session));
+    // Whether the frame is still the widget's: no navigation of it since the checkbox was read, and its URL, read now,
+    // still Cloudflare's challenge platform. One that went elsewhere marks the site's budget to be used up (ctl.burn).
+    const navigated = async () => {
+      const n = navs.get(targetId);
+      if (n && n.count !== ctl.nav0) { if (n.foreign > ctl.nav0) ctl.burn = true; return true; }
+      const info = await send('Target.getTargetInfo', { targetId });
+      const url = info && info.targetInfo ? info.targetInfo.url : null;
+      if (url && FRAME.test(url)) return false;
+      if (url) ctl.burn = true;
+      return true;
+    };
     const ev = async (expression, byValue = true) => world ? ((await send('Runtime.evaluate', { expression, contextId: world, returnByValue: byValue }, page)) || {}).result : undefined;
     try {
       const owner = await send('DOM.getFrameOwner', { frameId: targetId }, page);
@@ -313,6 +366,7 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
       if (!second.ok || second.at !== first.at) return 'covered';
       if (ctl.dead) return 'stuck';
       if (held(now(), holdFile)) return 'held';
+      if (await navigated()) return 'navigated';
       // On the widget's own frame, at the point in the frame: no frame the page draws over it, even
       // only while frames are drawn, can take the press, as one routed from the page could.
       const local = { x: to.x - fb.x, y: to.y - fb.y };
@@ -320,10 +374,14 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
       ctl.at = local;
       await press('mousePressed', { button: 'left', buttons: 1, clickCount: 1, force: PRESS_FORCE });
       pressed = ctl.pressed = true;
+      // The slot counts from the press, not the reservation before the approach: the caps hold for presses.
+      slot.t = now(); save(browser);
       await sleep(60 + rnd() * 70);
       // Covered after the press: the release still goes (the pressed frame holds the mouse, so
       // nothing else gets it), and that is the last try on this widget.
       const still = (await hitTest()).ok;
+      // The release only to the widget: a frame sent elsewhere since gets nothing more.
+      if (await navigated()) return 'navigated';
       await press('mouseReleased', { button: 'left', buttons: 0, clickCount: 1 });
       ctl.released = true;
       if (focused && focused.objectId) {
@@ -334,9 +392,11 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
       return still ? 'clicked' : 'covered during the press';
     } finally {
       if (!ctl.dead) await ev(UNWATCH_KEYS);
-      if (!pressed && ctl.slot) { release(browser, slot); ctl.slot = null; }
+      // A frame sent elsewhere keeps the slot and uses up the site's hour; otherwise an unpressed slot goes back.
+      if (ctl.burn) burnSite(browser, now(), site);
+      else if (!pressed && ctl.slot) { release(browser, slot); ctl.slot = null; }
     }
   }
 }
 
-module.exports = { watch, path, readWidget, browserState, held, FRAME, WATCH_KEYS, KEYED, UNWATCH_KEYS, FOCUS_ELSEWHERE, PRESS_FORCE };
+module.exports = { watch, event, path, readWidget, browserState, held, FRAME, WATCH_KEYS, KEYED, UNWATCH_KEYS, FOCUS_ELSEWHERE, PRESS_FORCE };

@@ -88,12 +88,13 @@ test('detection sends no input, scrolls nothing, runs no script, and only method
   expect(sent.filter((m) => !(CDP_METHODS as readonly string[]).includes(m))).toEqual([]);
 });
 
-test('the CDP mouse presses with an X11 button\'s pressure (0.5) and releases with none', async () => {
+test('the CDP mouse presses with an X11 button\'s pressure (0.5), drags with it, and releases with none', async () => {
   const sent: { method: string; params: Record<string, unknown>; session?: string }[] = [];
   const tab = { sessionId: 'S1', targetId: 'T1', send: async (method: string, params: Record<string, unknown> = {}, session?: string) => { sent.push({ method, params, session }); return {}; } } as unknown as CdpTab;
   const m = cdpMouse(tab);
-  await m.move(10, 20); await m.down(); await m.up();
+  await m.move(10, 20); await m.down(); await m.move(30, 20); await m.up(); await m.move(40, 20);
   expect(PRESS_FORCE).toBe(0.5);
-  expect(sent.map((s) => [s.params.type, s.params.force])).toEqual([['mouseMoved', undefined], ['mousePressed', 0.5], ['mouseReleased', undefined]]);
+  expect(sent.map((s) => [s.params.type, s.params.buttons, s.params.force])).toEqual([
+    ['mouseMoved', 0, undefined], ['mousePressed', 1, 0.5], ['mouseMoved', 1, 0.5], ['mouseReleased', 0, undefined], ['mouseMoved', 0, undefined]]);
   expect(sent.every((s) => s.method === 'Input.dispatchMouseEvent' && s.session === 'S1')).toBe(true);
 });

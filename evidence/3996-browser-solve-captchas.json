@@ -107,20 +107,20 @@
  ],
  "tests": [
   {
-   "id": "apps/api/src/browsers/guest/captcha-solver.test.ts (32 tests: frames, hit test, overlays, scroll, stuck and hidden tabs, caps, kept state, typing, the proxy's load, the proof; press on the widget's frame, handoff hold, press and frame watch, focus kept, whole-pixel moves)",
+   "id": "apps/api/src/browsers/guest/captcha-solver.test.ts (36 tests: frames, hit test, overlays, scroll, stuck and hidden tabs, caps, kept state, typing, the proxy's load, the proof; press on the widget's frame, handoff hold, press and frame watch, focus kept, whole-pixel moves, frame navigations)",
    "kind": "unit",
    "command": "cd apps/api && bun test src/browsers/guest/captcha-solver.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With the solver at 11fbedfe4: 9 pass, 4 fail (overlay, covered-during-press, cap, typing). With the solver at 5aa43add3: 16 pass, 8 fail (scroll, stuck and hidden tabs, site budget, kept state, trusted keys). With the solver at f6be25dac (before the review fixes): 22 pass, 10 fail."
+   "without_change": "With the solver at 11fbedfe4: 9 pass, 4 fail (overlay, covered-during-press, cap, typing). With the solver at 5aa43add3: 16 pass, 8 fail (scroll, stuck and hidden tabs, site budget, kept state, trusted keys). f6be25dac: 22 pass, 10 fail. 5ab44a6d0 (before round 2): 32 pass, 4 fail (frame navigations)."
   },
   {
-   "id": "apps/api/src/browsers/guest/captcha-solver.e2e.test.ts (16 tests, real Chromium, the guest proxy, Cloudflare's interactive sitekey; review fixes: frame-time overlays, handoff hold, whole-pixel moves, focus kept, typing in a same-site frame)",
+   "id": "apps/api/src/browsers/guest/captcha-solver.e2e.test.ts (17 tests, real Chromium, the guest proxy, Cloudflare's interactive sitekey; review fixes: frame-time overlays, handoff hold, whole-pixel moves, focus kept, typing in a same-site frame, the frame sent elsewhere)",
    "kind": "e2e",
    "command": "cd apps/api && PT_CAPTCHA_E2E=1 PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/captcha-solver.e2e.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "Proxy from main: no token. 11fbedfe4: overlay victim 6 clicks, 42 of 65 keys. 9260d1d1e: click-through victim 3 clicks. 5aa43add3: scrolled victim 1 click; no token below the fold, with made-up keys, in a second tab or beside a looping page. f6be25dac: frame-time overlays took the press, a token during the hold, 132 sub-pixel moves, focus pulled back."
+   "without_change": "main: no token. 11fbedfe4: overlay victim 6 clicks, 42 of 65 keys. 9260d1d1e: click-through 3. 5aa43add3: scrolled 1; no token below the fold, with made-up keys, second tab, looping page. f6be25dac: frame-time overlays took the press, token during the hold, 132 sub-pixel moves, focus pulled back. 5ab44a6d0: frame sent elsewhere at the first move, that site 2 presses, 2 clicks."
   },
   {
    "id": "apps/api/src/browsers/guest/captcha-solver-input.e2e.test.ts (3 tests, real Chromium, no Cloudflare: a press on the frame's own session gives the frame the fields of one routed from the page; an X11 click (Xvfb, xdotool) presses with pressure 0.5, as the solver's press; the watch in real frames)",
@@ -139,12 +139,12 @@
    "without_change": "With apps/api/src/api/browsers.ts from main: the create with solve_captchas answered 400 (Expected: 201, Received: 400)."
   },
   {
-   "id": "browsers.int.test.ts solve_captchas stored and capped (reads and list show it; per-org hourly cap, deleted counted, 429 + Retry-After, concurrent creates held, 0 = none; audited) and browserLive.int.test.ts handoff hold (written before the link, cleared at complete and timeout)",
+   "id": "browsers.int.test.ts solve_captchas stored and capped (reads and list; per-org hourly cap per region, deleted counted, 429 + Retry-After, one of three concurrent at cap-1; audited) and browserLive.int.test.ts handoff hold (id-tagged, paused resumed, unholdable start fails)",
    "kind": "integration",
    "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/<private db, drizzle and hand lanes applied> bun 1.4.2 test src/api/browsers.int.test.ts; same for src/api/browserLive.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With the cap check and the hold calls taken out: browsers.int 31 pass 1 fail (the cap), browserLive.int 6 pass 2 fail (the hold, and the next test it left a handoff for)."
+   "without_change": "Cap check and hold calls out: browsers.int 31/1, browserLive.int 6/2. Round 2, each out alone: no per-org lock, three concurrent creates all made; no resume, a paused browser not resumed; no fail-closed start, 200 not 503."
   },
   {
    "id": "packages/captcha-turnstile/test/core.test.ts (4 tests: interstitial loading after the solve starts, a challenge verifying past 10 s, a read racing a reload, three clicks then a timeout)",
@@ -155,12 +155,12 @@
    "without_change": "With src/core.ts from main: 1 pass, 3 fail (two toMatchObject failures after 10 s; DOM.querySelectorAll: Could not find node with given id thrown out of the solve)."
   },
   {
-   "id": "packages/captcha-turnstile/test/cdp.test.ts: the CDP mouse presses with pressure 0.5 (browser_captcha_solve)",
+   "id": "packages/captcha-turnstile/test/cdp.test.ts: the CDP mouse presses and drags with pressure 0.5 (browser_captcha_solve)",
    "kind": "unit",
    "command": "cd packages/captcha-turnstile && bun test test/cdp.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "Without force on mousePressed: 5 pass, 1 fail (force undefined)."
+   "without_change": "Without force on mousePressed: 5 pass, 1 fail. At 5ab44a6d0 (no force on a drag move): 5 pass, 1 fail."
   },
   {
    "id": "solve_captchas in the clients: sdk-ts browser-solve-captchas.test.ts, sdk-py test_browser_solve_captchas.py (sync and async), cli browser-cdp-access.test.ts, mcp browsers.test.ts (solve group only), web browser-create.test.ts",

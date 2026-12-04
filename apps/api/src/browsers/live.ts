@@ -34,9 +34,9 @@ import { previewTokenSecret } from '../hmac';
 import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
-import { BrowserError, cdpUrl } from './service';
+import { BrowserError, cdpUrl, resumeBrowser } from './service';
 import { execInvm } from '../invmAgent';
-import { CAPTCHA_HOLD_CLEAR_CMD, captchaHoldCmd } from './image';
+import { captchaHoldClearCmd, captchaHoldCmd } from './image';
 import type { HandoffBlock, LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
@@ -174,19 +174,21 @@ export function onHandoffChange(h: { started: typeof onStarted; ended: typeof on
 
 /**
  * A solve_captchas browser's solver makes no try while a person has the browser: its guest gets the
- * handoff's end in image.ts CAPTCHA_HOLD_FILE at the start, and loses the file at the end
- * (`untilMs` null). Best effort, and never fails the handoff: a guest that cannot be reached (a
- * paused browser) misses it, and the solver also calls a try off on any press it did not send. The
- * file names the handoff's end, past which it holds nothing, so a timeout needs no write.
+ * handoff's end and id in image.ts CAPTCHA_HOLD_FILE at the start (`untilMs`), and loses the file at
+ * the end (`untilMs` null) if it still names that handoff, so a late clear of an earlier one leaves
+ * a newer hold. Whether the guest did it: a start that cannot hold the solver fails (startHandoff).
+ * Past the handoff's end the file holds nothing, so a timeout needs no write.
  */
-async function captchaHold(sandboxId: string, untilMs: number | null): Promise<void> {
+async function captchaHold(sandboxId: string, handoffId: string, untilMs: number | null): Promise<boolean> {
   const what = untilMs === null ? 'cleared' : 'written';
   try {
-    const r = await execInvm(sandboxId, untilMs === null ? CAPTCHA_HOLD_CLEAR_CMD : captchaHoldCmd(untilMs), 10_000);
-    if ((r?.exit_code ?? 1) !== 0) console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what} (exit ${r?.exit_code ?? 'none'})`);
+    const r = await execInvm(sandboxId, untilMs === null ? captchaHoldClearCmd(handoffId) : captchaHoldCmd(untilMs, handoffId), 10_000);
+    if ((r?.exit_code ?? 1) === 0) return true;
+    console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what} (exit ${r?.exit_code ?? 'none'})`);
   } catch (e) {
     console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what}: ${(e as Error).message}`);
   }
+  return false;
 }
 
 const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
@@ -210,7 +212,7 @@ export async function expireHandoff(sandboxId: string): Promise<HandoffRecord | 
       actorType: 'system', status: 'ok', metadata: { handoff_id: ended.id, status: 'timeout' },
     });
     onEnded?.(ended);
-    if (ended.captcha_hold) void captchaHold(ended.sandbox_id, null);
+    if (ended.captcha_hold) void captchaHold(ended.sandbox_id, ended.id, null);
   }
   return ended;
 }
@@ -237,6 +239,11 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   const row = await getBrowserRow(auth, id);
   const sid = row.sandboxId!;
   await expireHandoff(sid);
+  // A paused browser's guest cannot take the solver's hold, and the person's connection would wake it
+  // with none: it is resumed first (waits until Chromium answers). Any other state is left as it is.
+  if (row.solveCaptchas) {
+    try { await resumeBrowser(auth, id); } catch (e) { if (!(e instanceof BrowserError && e.code === 'browser_not_paused')) throw e; }
+  }
   const hid = `hnd_${ulid()}`;
   const started = new Date();
   const expiresAt = Math.floor(started.getTime() / 1000) + input.timeout_seconds;
@@ -258,8 +265,13 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     const cur = await readHandoff(sid, row.id);
     throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
   }
-  // Before the person gets the link: the solver holds off from here.
-  if (rec.captcha_hold) await captchaHold(sid, expiresAt * 1000);
+  // Before the person gets the link: the solver holds off from here. A guest that cannot take the hold
+  // fails the start (the handoff ends as failed, so its link opens nothing) rather than give the
+  // person a browser whose solver may click under their hands.
+  if (rec.captcha_hold && !(await captchaHold(sid, hid, expiresAt * 1000))) {
+    await endHandoff(sid, hid, 'failed', 'the browser\'s CAPTCHA solver could not be held for the handoff', { auth, via: 'api' });
+    throw new BrowserError(503, 'browser_not_ready', 'the browser could not hold its CAPTCHA solver for the handoff; retry shortly', 5);
+  }
   onStarted?.(rec);
   return { handoff: handoffView(rec), ...link };
 }
@@ -289,7 +301,7 @@ export async function endHandoff(
     metadata: { handoff_id: ended.id, status: result, via: actor.via },
   });
   onEnded?.(ended);
-  if (ended.captcha_hold) void captchaHold(ended.sandbox_id, null);
+  if (ended.captcha_hold) void captchaHold(ended.sandbox_id, ended.id, null);
   return ended;
 }
 

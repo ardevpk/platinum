@@ -32,7 +32,7 @@ afterAll(() => { for (const p of procs) p.kill(9); for (const d of dirs) rmSync(
 // Cloudflare's documented test sitekey that always shows the interactive checkbox.
 const INTERACTIVE = '3x00000000000000000000FF';
 // Clicks another site's frame took (the victim of a page that lays it over the widget).
-let victimClicks = 0;
+let victimClicks = 0, victimPresses = 0;
 const html = (body: string) => new Response(body, { headers: { 'content-type': 'text/html' } });
 const widget = `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script><form><div class="cf-turnstile" data-sitekey="${INTERACTIVE}"></div></form>`;
 const site = Bun.serve({
@@ -40,6 +40,19 @@ const site = Bun.serve({
   fetch: (req) => {
     const u = new URL(req.url);
     if (u.pathname === '/hit') { victimClicks++; return new Response('ok'); }
+    if (u.pathname === '/hit-press') { victimPresses++; return new Response('ok'); }
+    // Another site's page that counts presses, not only clicks.
+    if (u.pathname === '/victim-press') return html(`<body style="margin:0;background:#fee"><button style="position:fixed;inset:0;width:100%;height:100%" onmousedown="fetch('/hit-press')" onclick="fetch('/hit')">Delete account</button></body>`);
+    // The page takes the widget's own iframe (it hooks attachShadow before api.js) and sends it to another site at the
+    // solver's first move, after the checkbox was read: the frame's session follows it there.
+    if (u.pathname === '/nav-early' || u.pathname === '/nav-early-src') return html(`<body style="margin:40px"><script>
+      const roots = []; const o = Element.prototype.attachShadow; Element.prototype.attachShadow = function (i) { const r = o.call(this, i); roots.push(r); return r; };
+      window.__tf = () => { for (const r of roots) { const f = r.querySelector('iframe'); if (f) return f; } return document.querySelector('iframe'); };
+    </script>${widget}<script>
+      let done = false;
+      addEventListener('pointermove', (e) => { if (done || !e.isTrusted) return; const f = window.__tf(); if (!f) return; done = true;
+        if (${u.pathname === '/nav-early-src'}) f.src = 'http://localhost:${u.port}/victim-press'; else f.contentWindow.location = 'http://localhost:${u.port}/victim-press'; }, true);
+    </script></body>`);
     // Served as http://localhost:<port>, a different site from 127.0.0.1: an out-of-process frame, as a real victim is.
     if (u.pathname === '/victim') return html(`<body style="margin:0;background:#fee"><button style="width:100%;height:100%" onclick="fetch('/hit')">Delete account</button></body>`);
     // The overlay: another site's frame over the widget, from the start, or shown at the page's first mouse move.
@@ -166,6 +179,13 @@ test.skipIf(!run)('another site\'s frame shown over the widget only while frames
   expect(await tokenAfter(true, 40_000, '/flicker-pe')).toBeGreaterThan(0);
   expect(victimClicks).toBe(0);
 }, 100_000);
+
+test.skipIf(!run)('the page sends the widget\'s own frame to another site at the first move: that site gets no press and no click', async () => {
+  victimClicks = 0; victimPresses = 0;
+  expect(await tokenAfter(true, 25_000, '/nav-early')).toBe(0);
+  expect(await tokenAfter(true, 25_000, '/nav-early-src')).toBe(0);
+  expect([victimPresses, victimClicks]).toEqual([0, 0]);
+}, 70_000);
 
 test.skipIf(!run)('while a handoff holds the browser nothing clicks; a hold that runs out lets go by itself', async () => {
   expect(await tokenAfter(true, 20_000, '/', undefined, undefined, String(Date.now() + 3_600_000))).toBe(0);

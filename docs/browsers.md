@@ -526,6 +526,8 @@ In both modes the agent's `Network`, `Fetch`, `Audits` and `DOMStorage` events l
 
 Each refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
 
+A browser created with `solve_captchas` clicks no CAPTCHA during a handoff. Starting a handoff on such a browser resumes it first if it is paused, and answers `503 browser_not_ready` if the browser cannot stop its solver; retry after `Retry-After` seconds.
+
 Live links are not held. The handoff's own link acts during the handoff, and so does every other `control` link, including the dashboard's viewer. A `view` link never acts. An agent that drives through a `control` link of its own is not held either, so give an agent the CDP URL, never a control link.
 
 The lock holds connections that reach the browser through the control plane. A host's edge serves its port 80 to anyone unless its peer gate is enforced, and a CDP URL's token sent straight to the host's address would skip the lock. On a self-hosted installation, [gate each host's edge proxy](self-hosting/hardening.md#gate-each-hosts-edge-proxy) (`EDGE_PEER_GATE=enforce`).
@@ -906,15 +908,16 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 - It never reads the token, and the page's own scripts see no code of it. The page gets ordinary mouse events, as from a person's mouse: the mouse moves in whole pixels, and the press has a mouse button's pressure.
 - It presses only when the widget itself is under the pointer, as a real click finds it, at the very pixel it presses: twice just before the press and again before the release. A page that lays another site's button over the checkbox, or makes the widget click-through over one, gets no click.
 - The press goes to the widget's own frame, so a page cannot steer it to another frame, even one it shows over the widget only while it draws.
+- If the page sends the widget's frame to another site while the mouse moves, nothing is pressed or released there, and that site gets no more clicks for the hour.
 - The browser gets at most three clicks a minute and ten an hour, across all its tabs and popups, and at most five an hour for one site. One widget at a time moves the mouse, and a tab that does not answer within a few seconds is left alone, so it cannot hold up the others. A tab in the background is not clicked.
 - While your client types into the page or into a field in one of the page's own frames, or presses the mouse, it waits. It does not click while the focus is in another site's frame, whose keys it cannot see.
 - After its click, the focus stays in the widget, as a person's click leaves it. If your client was typing just before, the focus goes back to its field.
-- During a [handoff](#hand-off-to-a-person), it clicks nothing, and a click it has started stops before the press.
+- During a [handoff](#hand-off-to-a-person), it clicks nothing, and a click it has started stops before the press. A paused browser is resumed when the handoff starts, so its solver is stopped too.
 - It does not solve reCAPTCHA, hCaptcha or GeeTest. It does not solve a widget inside another site's frame, or one on a `cloudflare.com` page (the widget is then part of the page, not a frame of its own).
 - In the dashboard, select **Browsers**, then **New browser**, then **Solve CAPTCHAs automatically**.
 - The create's answer, `GET /v1/browsers/{id}` and the list say `"solve_captchas": true`. The setting is fixed at create.
 - `400` with `web_bot_auth: true`, or with `fingerprint: false`. `500 browser_init_failed` when the solver cannot be set up in the browser; the create never answers `"solve_captchas": true` for a browser that does not run it.
-- An organization creates at most 20 browsers with `solve_captchas` in any hour, deleted ones included. Past that, the create answers `429 solve_captchas_rate_limited` with `Retry-After`. The installation sets the number with `browsers.solve_captchas_per_hour`.
+- An organization creates at most 20 browsers with `solve_captchas` in any hour in each region, deleted ones included. Past that, the create answers `429 solve_captchas_rate_limited` with `Retry-After`. The installation sets the number with `browsers.solve_captchas_per_hour`.
 - On Dev, with a Playwright client that never clicks, headless browsers passed the managed Turnstile widget 30 of 30 and the challenge page 38 of 40, with and without the managed proxy. In both challenge misses the checkbox was ticked and Cloudflare had not answered after 40 seconds. Headful browsers with the managed proxy passed the widget 24 of 27 and the challenge page 22 of 30. They missed while the 2 GB browser was short of memory and Chromium was stopped to free it.
 
 ### Web Bot Auth browsers never solve
