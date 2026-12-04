@@ -6,6 +6,10 @@
 - A saved profile carries `fingerprint` (`{ platform }`, or null until a browser saves into it): the machine it is pinned to,
   which every browser started from it presents unless `create({ fingerprint: { platform } })` names another.
   `browsers.limits()` carries `default_platform`, what a create presents when neither it nor its profile names a platform.
+- Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
+  uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
+  `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
+  carries `console_events`.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
   starts, or when it never became ready).
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
