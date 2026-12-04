@@ -79,7 +79,7 @@
       "kind": "ci",
       "commit": "477541ac7b19",
       "result": "pass",
-      "detail": "Local at this commit (with #4053's ca30710b6 merged: writes need browsers:write before any charge; page walks charged in mutating calls): apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 34 src/compat unit files ok one process per file under bun 1.4.2 (534 pass, 0 fail); idleEnd.int.test.ts 2 pass on its own migrated Postgres 18 database; destructivePaths.guard and billingWriteMode tests 17 pass; apps/web unit tests 629 pass, 0 fail at d38533807; giga discovery ran 1103 tests OK at daed4928181e.",
+      "detail": "Local, with #4053's ca30710b6 merged: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 34 src/compat unit files ok one process per file under bun 1.4.2 (534 pass, 0 fail); idleEnd.int.test.ts 2 pass on its own migrated Postgres 18 database; destructivePaths.guard and billingWriteMode tests 17 pass; apps/web unit tests 629 pass at d38533807; giga discovery 1103 tests OK at daed4928181e.",
       "source": "bunx tsc --noEmit -p apps/api; scripts/test-files.sh over src/compat; DATABASE_URL=(own database) bun test src/compat/browsers/idleEnd.int.test.ts; bun test src/destructivePaths.guard.test.ts src/billingWriteMode.test.ts; cd apps/web && bun test test; cd verify/giga && python3 -m unittest discover -p 'test_*.py'"
     }
   ],
