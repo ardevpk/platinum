@@ -52,7 +52,7 @@ const fs = require('fs'), path = require('path'), http = require('http'), { spaw
 const CFG_FILE = process.argv[2] || '/var/lib/pt-browser-launch/rec.json';
 const DEFAULTS = {
   dir: '/var/lib/pt-recorder', chromiumPort: 9222, ffmpeg: 'ffmpeg',
-  maxFps: 5, pollFps: 1, saturatedMs: 2000, maxWidth: 1280, maxHeight: 800, jpegQuality: 70, crf: 30, preset: 'veryfast',
+  maxFps: 5, pollFps: 1, saturatedMs: 1000, busyPressure: 0.25, calmPressure: 0.1, maxWidth: 1280, maxHeight: 800, jpegQuality: 70, crf: 30, preset: 'veryfast',
   chunkMs: 30000, chunkBytes: 2 * 1024 * 1024, keepaliveMs: 5000, fsyncMs: 1000,
   maxSegmentMs: 4 * 3600 * 1000, maxSegmentBytes: 1024 * 1024 * 1024, maxBacklogBytes: 512 * 1024 * 1024,
 };
@@ -356,7 +356,18 @@ function backlogBytes() {
 // ── Chromium ────────────────────────────────────────────────────────────────
 
 let current = new Recording();
-let hold = null, heldNonce = null, full = false;
+let hold = null, heldNonce = null, full = false, busy = false;
+
+/** CPU pressure: the share of the last second in which some task waited for a CPU. */
+let psi = null;
+function cpuPressure() {
+  try {
+    const total = Number(/^some .*total=(\d+)/m.exec(fs.readFileSync('/proc/pressure/cpu', 'utf8'))[1]);
+    const t = now(), was = psi;
+    psi = { total, t };
+    return was ? (total - was.total) / 1000 / Math.max(1, t - was.t) : 0;
+  } catch { return 0; }
+}
 
 async function end(reason) {
   const r = current;
@@ -387,6 +398,9 @@ const blank = (u) => !u || u === 'about:blank';
  *   - poll: the screencast off, one Page.captureScreenshot every 1000/POLL_FPS ms. Taken when the
  *     cast has run at its cap for SATURATED_MS: what a frame costs is then bounded by POLL_FPS,
  *     not by the page. Two polled frames in a row the same, and the cast is back.
+ * And while the guest's CPU is contended (tasks waited for a CPU BUSY_PRESSURE of the last
+ * second, /proc/pressure/cpu), it polls whatever the tab does, until that falls under
+ * CALM_PRESSURE: a recording takes only CPU the browser leaves.
  */
 function session(url) {
   return new Promise((resolve) => {
@@ -396,6 +410,7 @@ function session(url) {
     const tabs = new Map();
     let watched = null, sid = null, switching = Promise.resolve();
     let mode = 'cast', lastAck = 0, atCapSince = 0, pollTimer = null, same = 0, lastPolled = null, view = null;
+    const toPoll = (s) => { mode = 'poll'; atCapSince = 0; same = 0; lastPolled = null; stopPoll(); send('Page.stopScreencast', {}, s); pollTimer = setTimeout(() => poll(s), 1000 / CFG.maxFps); };
     const send = (method, params, sessionId) => new Promise((res) => {
       if (ws.readyState !== 1) return res(null);
       const i = ++id;
@@ -418,7 +433,7 @@ function session(url) {
           if (r.data === lastPolled) same++;
           else { same = 0; lastPolled = r.data; try { current.frame(Buffer.from(r.data, 'base64'), t0); } catch (e) { log('frame:', e.message); } }
         }
-        if (same >= 2) { lastPolled = null; same = 0; startCast(s); return; }
+        if (same >= 2 && !busy) { lastPolled = null; same = 0; startCast(s); return; }
         pollTimer = setTimeout(() => poll(s), Math.max(0, 1000 / CFG.pollFps - (now() - t0)));
       });
     };
@@ -434,12 +449,13 @@ function session(url) {
         const r = await send('Target.attachToTarget', { targetId: watched, flatten: true });
         if (!r?.sessionId) { watched = null; return; }
         sid = r.sessionId;
-        if (recording()) await startCast(sid);
+        if (recording()) { if (busy) toPoll(sid); else await startCast(sid); }
       }).catch((e) => log('follow:', e.message));
     };
     // After a hold or a full disk: the cast starts again and sends the tab as it is now.
     session.restart = () => { stopPoll(); if (sid) { const s = sid; send('Page.stopScreencast', {}, s).then(() => { if (s === sid && recording()) startCast(s); }); } };
     session.pause = () => { stopPoll(); if (sid) send('Page.stopScreencast', {}, sid); };
+    session.contended = () => { if (sid && mode === 'cast' && recording()) toPoll(sid); };
 
     ws.onopen = async () => {
       await send('Target.setDiscoverTargets', { discover: true });
@@ -490,22 +506,17 @@ function session(url) {
           atCapSince = atCap ? (atCapSince || at) : 0;
           const wait = Math.max(0, lastAck + gap - at);
           lastAck = at + wait;
-          if (atCapSince && at - atCapSince >= CFG.saturatedMs) {
-            mode = 'poll'; atCapSince = 0; same = 0; lastPolled = null;
-            send('Page.stopScreencast', {}, s).then(ack);
-            pollTimer = setTimeout(() => poll(s), gap);
-            break;
-          }
+          if (atCapSince && at - atCapSince >= CFG.saturatedMs) { ack(); toPoll(s); break; }
           if (wait) setTimeout(ack, wait); else ack();
           break;
         }
       }
     };
     ws.onerror = () => {};
-    ws.onclose = () => { stopPoll(); for (const r of pending.values()) r(null); pending.clear(); session.restart = session.pause = () => {}; resolve(); };
+    ws.onclose = () => { stopPoll(); for (const r of pending.values()) r(null); pending.clear(); session.restart = session.pause = session.contended = () => {}; resolve(); };
   });
 }
-session.restart = session.pause = () => {};
+session.restart = session.pause = session.contended = () => {};
 
 // ── the loop ────────────────────────────────────────────────────────────────
 
@@ -521,6 +532,11 @@ async function tick() {
   if (!hold) {
     if (current.started && now() - current.started >= CFG.maxSegmentMs) await end('limit');
     current.keepalive();
+  }
+  if (now() - (psi?.t ?? 0) >= 1000) {
+    const p = cpuPressure();
+    if (!busy && p >= CFG.busyPressure) { busy = true; session.contended(); }
+    else if (busy && p < CFG.calmPressure) busy = false;
   }
 }
 

@@ -1188,9 +1188,39 @@ export interface BrowserCreateOptions {
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
+  /** Record every running period as an H.264 MP4: the pixels of the tab the agent is on, taken
+   *  outside every page, so no page can detect it (`browsers.recordings`). Default false. */
+  record?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
+}
+
+/** One running period of a browser created with `record: true`, as an MP4. */
+export interface BrowserRecording {
+  id: string;
+  browser_id: string;
+  /** `recording` while its browser runs (the MP4 holds what is stored so far); `ready` once it ended. */
+  status: 'recording' | 'ready';
+  started_at: string;
+  ended_at: string | null;
+  /** Why it ended: a pause, the browser's delete, a handoff with block "all", its maximum length
+   *  or size (the next one starts at once), or a recorder failure. null while recording. */
+  end_reason: 'paused' | 'deleted' | 'handoff' | 'limit' | 'error' | null;
+  duration_ms: number;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  content_type: 'video/mp4';
+  /** When it is erased (its retention after it ended); null while recording. */
+  expires_at: string | null;
+}
+
+export interface BrowserRecordingWithUrl extends BrowserRecording {
+  /** The MP4, playable without a credential until `url_expires_at` (a `<video>` src, a download);
+   *  byte ranges are served. null until anything of it is stored. */
+  url: string | null;
+  url_expires_at: string | null;
 }
 
 export interface BrowserListOptions {
@@ -1745,6 +1775,7 @@ export class Platinum {
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+      if (opts?.record !== undefined) body.record = opts.record;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
@@ -1810,6 +1841,18 @@ export class Platinum {
       if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
       if (opts?.rotate !== undefined) body.rotate = opts.rotate;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
+    },
+    /** Session recordings of a browser created with `record: true`. */
+    recordings: {
+      /** GET /v1/browsers/:id/recordings — newest first; `before` (a `started_at`) pages back. */
+      list: async (id: string, opts?: { limit?: number; before?: string }): Promise<{ rows: BrowserRecording[]; has_more: boolean }> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings`, undefined, { query: { limit: opts?.limit, before: opts?.before } }),
+      /** GET /v1/browsers/:id/recordings/:rid — with a `url` to the MP4 that plays without a credential until `url_expires_at`. */
+      get: async (id: string, recordingId: string): Promise<BrowserRecordingWithUrl> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings/${resourceIdSegment(recordingId, 'recording id')}`),
+      /** DELETE /v1/browsers/:id/recordings/:rid — erases it now: its key, then its stored chunks. */
+      delete: async (id: string, recordingId: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/recordings/${resourceIdSegment(recordingId, 'recording id')}`),
     },
     /** POST /v1/browsers/:id/save-profile — overwrite the profile with this
      *  running browser's cookies and localStorage. Answers with counts, not values. */

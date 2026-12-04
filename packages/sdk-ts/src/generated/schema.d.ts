@@ -68,6 +68,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/recordings/{rid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdRecordingsRid"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdRecordingsRid"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}": {
         parameters: {
             query?: never;
@@ -414,6 +430,22 @@ export interface paths {
         get: operations["getV1BrowsersSigningkeys"];
         put?: never;
         post: operations["postV1BrowsersSigningkeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/recordings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdRecordings"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1867,6 +1899,39 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings. */
+            record: boolean;
+        };
+        /** @description One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete. */
+        BrowserRecording: {
+            /** @description brec_<ulid> */
+            id: string;
+            browser_id: string;
+            /**
+             * @description recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
+             * @enum {string}
+             */
+            status: "recording" | "ready";
+            /** @description When its first frame was taken. */
+            started_at: string;
+            /** @description When its last frame was taken; null while recording. */
+            ended_at: string | null;
+            /**
+             * @description Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.
+             * @enum {string|null}
+             */
+            end_reason: "paused" | "deleted" | "handoff" | "limit" | "error" | null;
+            /** @description From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still. */
+            duration_ms: number;
+            /** @description The MP4's size. */
+            size_bytes: number;
+            /** @description The video's width in pixels: the tab's, scaled down to fit 1280x800. */
+            width: number | null;
+            height: number | null;
+            /** @enum {string} */
+            content_type: "video/mp4";
+            /** @description When it is erased (its retention after it ended). null while recording. */
+            expires_at: string | null;
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -3513,6 +3578,74 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersIdRecordingsRid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserRecording"] & {
+                        /** @description The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored. */
+                        url: string | null;
+                        url_expires_at: string | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdRecordingsRid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesId: {
         parameters: {
             query?: never;
@@ -4964,6 +5097,11 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /**
+                     * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A still tab costs nothing; a changing one is taken at up to 5 frames a second. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
+                     * @default false
+                     */
+                    record?: boolean;
                 };
             };
         };
@@ -5200,6 +5338,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdRecordings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50). */
+                        rows: components["schemas"]["BrowserRecording"][];
+                        has_more: boolean;
+                    };
                 };
             };
             /** @description Unauthorized */

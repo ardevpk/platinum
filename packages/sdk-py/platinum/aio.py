@@ -560,6 +560,29 @@ class _AsyncSecrets:
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
+class _AsyncBrowserRecordings:
+    """Session recordings of a browser created with ``record=True``: each running period as an
+    H.264 MP4 of the tab the agent was on."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def list(self, browser_id: str, limit: Optional[int] = None, before: Optional[str] = None) -> dict[str, Any]:
+        """``{rows, has_more}``, newest first. ``before`` (a ``started_at``) pages back."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings", query={"limit": limit, "before": before}))
+
+    async def get(self, browser_id: str, recording_id: str) -> dict[str, Any]:
+        """One recording, with ``url``: the MP4, playable without a credential until
+        ``url_expires_at`` (byte ranges are served). ``None`` until anything of it is stored."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings/{_resource_id_segment(recording_id, 'recording id')}"))
+
+    async def delete(self, browser_id: str, recording_id: str) -> dict[str, Any]:
+        """Erases it now: its key, then its stored chunks."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings/{_resource_id_segment(recording_id, 'recording id')}"))
+
+
 class _AsyncBrowserHandoff:
     """A person takes the browser for a while (2FA, a CAPTCHA), then hands it back.
     While a handoff is active, connections made with the browser's CDP URL (the agent's) lose
@@ -600,6 +623,7 @@ class _AsyncBrowsers:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
         self.profiles = _AsyncBrowserProfiles(client)
+        self.recordings = _AsyncBrowserRecordings(client)
         self.signing_keys = _AsyncBrowserSigningKeys(client)
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
@@ -610,7 +634,8 @@ class _AsyncBrowsers:
                cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
                web_bot_auth: Union[bool, dict[str, str], None] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+               metadata: Optional[Dict[str, str]] = None,
+               record: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -632,12 +657,14 @@ class _AsyncBrowsers:
         platform's key; ``web_bot_auth={"key_id": ...}`` under one of your organization's own keys
         (``browsers.signing_keys``).
         ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
-        ``list(metadata=...)`` finds the browsers that carry it."""
+        ``list(metadata=...)`` finds the browsers that carry it.
+        ``record=True`` records every running period as an H.264 MP4 of the tab the agent is on,
+        taken outside every page so no page can detect it (``browsers.recordings``)."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata, "record": record}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

@@ -1266,6 +1266,24 @@ test('browsers namespace sends method, path, body and the idempotency header', a
   await expect(dn.browsers.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 
+test('browser recordings: record on create only when given; list, get and delete on their paths', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'brw_1', rows: [], has_more: false }));
+  await dn.browsers.create({ record: true });
+  await dn.browsers.create();
+  await dn.browsers.recordings.list('brw_1', { limit: 5, before: '2026-12-04T00:00:00Z' });
+  await dn.browsers.recordings.get('brw_1', 'brec_1');
+  await dn.browsers.recordings.delete('brw_1', 'brec_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'POST /v1/browsers', 'GET /v1/browsers/brw_1/recordings',
+    'GET /v1/browsers/brw_1/recordings/brec_1', 'DELETE /v1/browsers/brw_1/recordings/brec_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ record: true });
+  expect(JSON.parse(calls[1].body as string)).toEqual({});
+  expect(calls[2].url.searchParams.get('limit')).toBe('5');
+  expect(calls[2].url.searchParams.get('before')).toBe('2026-12-04T00:00:00Z');
+  await expect(dn.browsers.recordings.get('brw_1', '../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
 test('browser profiles: create, list, get, upload, download, delete, save and create from one', async () => {
   const { dn, calls } = client(() => json(200, { id: 'bpf_1' }));
   const state = { cookies: [{ name: 'a', value: 'b', domain: 'x.test' }], origins: [] };
