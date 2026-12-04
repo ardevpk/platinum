@@ -3341,6 +3341,7 @@ export interface components {
             };
             scopes: string[];
             ttl_seconds: number;
+            /** @description What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin. */
             created_by?: string | null;
             /** Format: date-time */
             created_at: string;
@@ -3404,6 +3405,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         ok: boolean;
+                        /** @description Live keys revoked: those the trust minted that had not expired, and the keys minted from them. */
                         keys_revoked: number;
                     };
                 };
