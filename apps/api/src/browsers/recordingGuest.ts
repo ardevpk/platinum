@@ -5,26 +5,34 @@
 // The recorder (guest/recorder.cjs) is not in the template: a template's entrypoint is capped at
 // 16384 characters and holds about 15200. The create writes it into the launch directory
 // (image.ts LAUNCH_DIR, root's, on the root disk so a pause keeps it) beside its settings, and the
-// supervisor runs it as `nobody` while it is there, at every start of the guest. It writes its
-// recordings into REC_DIR, which is `nobody`'s and 0700: Chromium's user cannot touch them (a
-// download cannot land there), and nothing in the recorder holds a credential.
+// supervisor runs it as REC_UID, a user no other process in the guest runs as, while it is there,
+// at every start of the guest. It writes its recordings into REC_DIR, which is REC_UID's and 0700:
+// neither Chromium's user nor the proxy forwarder's (`nobody`, which holds the upstream proxy's
+// credentials) can touch them, and nothing in the recorder holds a credential.
 //
-// The control plane talks to it through files in REC_DIR (guest/recorder.cjs says what each means):
-//   hold    root writes { until, reason, nonce, boot }: the current recording ends and nothing is
-//           recorded until it is removed or runs out. A pause about to stop the guest, and a
-//           handoff with block "all", put one in place.
-//   held    the recorder writes { nonce } once the recording the hold ended is all in chunks.
-//   .ready  the recorder writes it once it holds its session on Chromium.
+// The control plane talks to it through files (guest/recorder.cjs says what each means):
+//   CTL_DIR/holds/<nonce>.json  root writes { until, reason, nonce, boot? }, one file per hold, in a
+//           directory only root writes: nothing is recorded while any is in force. A pause or a
+//           delete about to stop the guest puts one in place (naming this boot), and so does a
+//           handoff with block "all" (naming none: it holds across pauses until the handoff ends).
+//   REC_DIR/held/<nonce>  the recorder writes it once the recording that hold ended is all in chunks.
+//   REC_DIR/.ready        the recorder writes it once it holds its session on Chromium.
+// Root never writes into REC_DIR and never reads from it as root: chunks and meta.json are read as
+// REC_UID, without following a link (dd iflag=nofollow), into CTL_DIR/stage, which only root writes.
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { LAUNCH_DIR } from './image';
+import { CDP_FILTER_FILE, LAUNCH_DIR } from './image';
 
 export const REC_DIR = '/var/lib/pt-recorder';
+export const CTL_DIR = '/var/lib/pt-recorder-ctl';
+export const HOLDS_DIR = `${CTL_DIR}/holds`;
+export const STAGE_DIR = `${CTL_DIR}/stage`;
+/** The recorder's user and group: a number no account in the image has (image.ts RECORDER_LOOP). */
+export const REC_UID = 64999;
 export const REC_JS_FILE = `${LAUNCH_DIR}/rec.js`;
 export const REC_CONFIG_FILE = `${LAUNCH_DIR}/rec.json`;
-const HOLD = `${REC_DIR}/hold`;
-const HELD = `${REC_DIR}/held`;
+const HELD_DIR = `${REC_DIR}/held`;
 const READY = `${REC_DIR}/.ready`;
 
 /** The recorder as the create writes it (guest/recorder.cjs, unchanged). */
@@ -45,12 +53,20 @@ export type RecorderSettings = {
 export const RECORDER_DEFAULTS: RecorderSettings = {
   maxFps: 5, maxWidth: 1280, maxHeight: 800, maxSegmentMs: 240 * 60_000, maxSegmentBytes: 1024 * 1024 * 1024,
 };
-export const recorderConfig = (s: RecorderSettings) => JSON.stringify({ dir: REC_DIR, ...s });
+/** `restricted`: a browser with cdp_access "restricted" records only what its clients may see. */
+export const recorderConfig = (s: RecorderSettings, restricted = false) =>
+  JSON.stringify({ dir: REC_DIR, holdsDir: HOLDS_DIR, ...s, ...(restricted ? { restricted: true, filterFile: CDP_FILTER_FILE } : {}) });
 
-/** Root, once per create, before the recorder is written: REC_DIR as the recorder's own. A path
- *  a guest user put there first (a link, a file) is removed, not followed. */
+/** The recorder cuts a chunk at 2 MiB (guest/recorder.cjs CHUNK_BYTES) after a whole fragment; one
+ *  read out larger than twice that is not its, and is refused. */
+export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+
+/** Root, once per create, before the recorder is written: REC_DIR as the recorder's own, CTL_DIR
+ *  and its two directories as root's. A path already there that is a link is removed, not followed. */
 export const PREPARE_DIR_CMD: string[] = ['sh', '-c',
-  `[ -L ${REC_DIR} ] && rm -f ${REC_DIR}; mkdir -p ${REC_DIR} && chown -h nobody:nogroup ${REC_DIR} && chmod 700 ${REC_DIR}`];
+  `for d in ${REC_DIR} ${CTL_DIR}; do [ -L $d ] && rm -f $d; done;`
+  + ` mkdir -p ${REC_DIR} ${HOLDS_DIR} ${STAGE_DIR} && chown -h ${REC_UID}:${REC_UID} ${REC_DIR} && chmod 700 ${REC_DIR}`
+  + ` && chown -h root:root ${CTL_DIR} ${HOLDS_DIR} ${STAGE_DIR} && chmod 755 ${CTL_DIR} ${HOLDS_DIR} && chmod 700 ${STAGE_DIR}`];
 
 /** Root: the recorder's two files moved into place from the temporary names the create wrote
  *  (`<file>.new`), the settings first, so the supervisor never starts a recorder without them. */
@@ -67,35 +83,53 @@ export function readyCmd(waitS: number): string[] {
 export type HoldReason = 'paused' | 'deleted' | 'handoff';
 const NONCE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
+/** How long a handoff's hold outlives the handoff, so a clock a little behind never lifts it early. */
+export const HANDOFF_HOLD_MARGIN_MS = 30_000;
+
 /**
- * Root: the hold in place (written whole, then renamed), naming this boot so a pause's hold left on
- * the disk does not hold the next run; then waits (up to `waitS`) for the recorder to acknowledge
- * it, which it does once the recording the hold ended is all in chunks. Exits 0 when acknowledged,
- * 2 when the recorder is not running (no recorder file, so nothing records), 1 on a timeout.
- * Every value is passed as an argument, never parsed by the shell.
+ * Root: the hold in place as HOLDS_DIR/<nonce>.json (written whole, then renamed, in a directory
+ * only root writes), then a wait (up to `waitS`) for the recorder to acknowledge it, which it does
+ * once the recording the hold ended is all in chunks. A pause's or a delete's names this boot, so
+ * one left on the disk does not hold the next one; a handoff's names none. Rewriting a nonce's hold
+ * replaces only that one. Exits 0 when acknowledged, 2 when the recorder is not installed (nothing
+ * records), 1 on a timeout. Every value is passed as an argument, never parsed by the shell.
  */
 export function holdCmd(h: { until: number; reason: HoldReason; nonce: string }, waitS: number): string[] {
   if (!NONCE_RE.test(h.nonce)) throw new Error('bad hold nonce');
   const n = Math.max(1, Math.ceil(waitS * 10));
+  const boot = h.reason === 'handoff' ? '' : '$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)';
   return ['sh', '-c',
-    '[ -f "$1" ] || exit 2; b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)'
-    + ` && printf '{"until":%s,"reason":"%s","nonce":"%s","boot":"%s"}' "$2" "$3" "$4" "$b" >"$5.new" && mv -f "$5.new" "$5" || exit 1;`
-    + ` i=0; while [ $i -lt ${n} ]; do grep -q "\\"nonce\\":\\"$4\\"" "$6" 2>/dev/null && exit 0; i=$((i + 1)); sleep 0.1; done; exit 1`,
-    'recording-hold', REC_JS_FILE, String(Math.floor(h.until)), h.reason, h.nonce, HOLD, HELD];
+    `[ -f "$1" ] || exit 2; b=${boot}; f="$5/$4.json"; t="$5/.$4.tmp"`
+    + ` && printf '{"until":%s,"reason":"%s","nonce":"%s","boot":"%s"}' "$2" "$3" "$4" "$b" >"$t" && mv -f "$t" "$f" || exit 1;`
+    + ` i=0; while [ $i -lt ${n} ]; do [ -f "$6/$4" ] && exit 0; i=$((i + 1)); sleep 0.1; done; exit 1`,
+    'recording-hold', REC_JS_FILE, String(Math.floor(h.until)), h.reason, h.nonce, HOLDS_DIR, HELD_DIR];
 }
 
-/** Root: the hold removed if it is still the one named (a later hold stays). */
+/** Root: that one hold removed; every other stays. */
 export function releaseCmd(nonce: string): string[] {
   if (!NONCE_RE.test(nonce)) throw new Error('bad hold nonce');
-  return ['sh', '-c', 'grep -q "\\"nonce\\":\\"$1\\"" "$2" 2>/dev/null && rm -f "$2"; exit 0', 'recording-release', nonce, HOLD];
+  return ['sh', '-c', 'rm -f "$2/$1.json"; exit 0', 'recording-release', nonce, HOLDS_DIR];
 }
 
-/** Root, after a resume: a pause's hold removed (a handoff's stays). A pause that kept the guest's
- *  memory resumes the recorder with that hold still on the disk under the same boot, and it would
- *  record nothing until the hold ran out (the recorder drops it itself when it sees the clock
- *  stepped; a pause too short to see is this one's). */
+/** Root, after a resume: the pauses' and deletes' holds removed; a handoff's stays. A pause that kept
+ *  the guest's memory resumes the recorder with its hold still on the disk under the same boot, and
+ *  it would record nothing until the hold ran out (the recorder stops honouring it itself when it
+ *  sees the clock stepped; a pause too short to see is this one's). */
 export const RELEASE_PAUSE_HOLD_CMD: string[] = ['sh', '-c',
-  'grep -q -E "\\"reason\\":\\"(paused|deleted)\\"" "$1" 2>/dev/null && rm -f "$1"; exit 0', 'recording-resume', HOLD];
+  'for f in "$1"/*.json; do [ -f "$f" ] && grep -q -E \'"reason":"(paused|deleted)"\' "$f" && rm -f "$f"; done; exit 0', 'recording-resume', HOLDS_DIR];
+
+/**
+ * Root: a file of the recorder's read as REC_UID, without following a link and at most `maxBytes`
+ * (and one block more, so too large is seen), into `stage` in STAGE_DIR (root's). `stage` is then
+ * read and removed by the caller. Exits non-zero when it cannot be read.
+ */
+export function stageReadCmd(file: string, stage: string, maxBytes: number): string[] {
+  if (!file.startsWith(`${REC_DIR}/`) || file.includes('/../') || !stage.startsWith(`${STAGE_DIR}/`) || stage.includes('/../')) throw new Error('bad path');
+  const blocks = Math.ceil(maxBytes / 65536) + 1;
+  return ['sh', '-c',
+    `umask 077; setpriv --reuid=${REC_UID} --regid=${REC_UID} --clear-groups -- dd if="$1" iflag=nofollow bs=65536 count=${blocks} status=none >"$2"`,
+    'recording-read', file, stage];
+}
 
 /** The meta.json the recorder keeps per recording, as far as the control plane reads it. Every
  *  value is the guest's, so each is checked and bounded before it is used. */

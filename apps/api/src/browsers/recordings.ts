@@ -10,10 +10,16 @@
 // or size (the next starts at once), and the browser's delete. Kept browsers.recording_retention_days
 // after it ends, then erased; DELETE erases it sooner.
 //
-// Restricted CDP and sealed profiles record too. A recording shows what a screencast shows, which a
-// restricted client may take (guest/cdp-filter.cjs keeps Page.startScreencast), and what the live
-// view shows anyone with a live link; it holds no cookie, storage or request body. Who may read a
-// browser may read its recordings (browsers:read); deleting one takes browsers:write.
+// Restricted CDP and sealed profiles record too. A restricted browser records only the tabs its CDP
+// clients may see (guest/cdp-filter.cjs webTarget: public http(s), about:blank, data:), never one on
+// a private address or one of Chromium's own pages, which its filter refuses them; what it records
+// is pixels a restricted client may take itself (the filter keeps Page.captureScreenshot), and no
+// cookie, storage or request body. A handoff with block "input" is recorded (the agent sees that
+// screen too); one with block "all" is not. Who may read a browser may read its recordings
+// (browsers:read); deleting one takes browsers:write.
+//
+// A recording's URL is revoked only by deleting the recording: until url_expires_at, anyone who
+// holds it can play the MP4.
 //
 // A recording is read through the API, never the bucket: `url` is this API's own address for the
 // MP4 with a token that expires (RECORDING_URL_TTL_S), so a <video> element, a download link or

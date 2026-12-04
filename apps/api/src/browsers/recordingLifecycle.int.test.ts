@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { BROWSER_TEMPLATE } from './image';
-import { REC_CONFIG_FILE, REC_JS, REC_JS_FILE } from './recordingGuest';
+import { HOLDS_DIR, REC_CONFIG_FILE, REC_JS, REC_JS_FILE } from './recordingGuest';
 import { HEADLESS_FRAME_HEIGHT } from './fingerprint';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -67,7 +67,13 @@ mock.module('../invmAgent', () => ({
     if (cmd[3] === 'recording-hold') { steps.push({ op: 'hold', args: cmd.slice(5, 8) }); return { ok: true, exit_code: holdExit, stdout: '' }; }
     if (cmd[3] === 'recording-release') { steps.push({ op: 'release', args: cmd.slice(4) }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[3] === 'recording-resume') { steps.push({ op: 'release-pause', args: cmd.slice(4) }); return { ok: true, exit_code: 0, stdout: '' }; }
-    if (script.includes('/var/lib/pt-recorder') && script.includes('chown -h nobody')) { steps.push({ op: 'prepare-dir' }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[3] === 'recording-read') {
+      const b = guest.get(cmd[4]!);
+      if (!b) return { ok: true, exit_code: 1, stdout: '' };
+      guest.set(cmd[5]!, b);
+      return { ok: true, exit_code: 0, stdout: '' };
+    }
+    if (script.includes('/var/lib/pt-recorder') && script.includes('chown -h 64999:64999')) { steps.push({ op: 'prepare-dir' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (script.includes(`mv -f ${REC_JS_FILE}.new ${REC_JS_FILE}`)) { steps.push({ op: 'place', body: script }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (script.includes('/var/lib/pt-recorder/.ready')) { steps.push({ op: 'ready' }); return { ok: true, exit_code: readyExit, stdout: '' }; }
     return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/155"}\n' };
@@ -150,7 +156,10 @@ dbTest('record: true puts the recorder in before the browser is handed out; with
   expect(ops()).toEqual(['prepare-dir', 'write', 'write', 'place', 'ready']);
   const [cfg, js] = steps.filter((s) => s.op === 'write');
   expect(cfg!.path).toBe(`${REC_CONFIG_FILE}.new`);
-  expect(JSON.parse(cfg!.body!)).toMatchObject({ dir: '/var/lib/pt-recorder', maxFps: 5, maxWidth: 1280, maxHeight: 800, maxSegmentMs: 240 * 60_000 });
+  expect(JSON.parse(cfg!.body!)).toMatchObject({ dir: '/var/lib/pt-recorder', holdsDir: HOLDS_DIR, maxFps: 5, maxWidth: 1280, maxHeight: 800, maxSegmentMs: 240 * 60_000 });
+  expect(JSON.parse(cfg!.body!).restricted).toBeUndefined();
+  const [lim] = await pg`SELECT recording_limits FROM browsers WHERE id = ${r.body.id}`;
+  expect(lim.recording_limits).toEqual({ maxSegmentMs: 240 * 60_000, maxSegmentBytes: 1024 * 1024 * 1024 });
   expect(js!.path).toBe(`${REC_JS_FILE}.new`);
   expect(js!.body).toBe(REC_JS);
   expect(steps.find((s) => s.op === 'place')!.body).toContain('chown root:root');
@@ -233,7 +242,8 @@ dbTest('a handoff with block "all" holds the recorder before the person gets the
   const h = await startHandoff(auth(), b.id, { timeout_seconds: 300, block: 'all' });
   const hold = steps.find((s) => s.op === 'hold')!;
   expect(hold.args!.slice(1, 3)).toEqual(['handoff', h.handoff.id]);
-  expect(Number(hold.args![0])).toBe(new Date(h.handoff.expires_at).getTime());
+  // Held 30 s past the handoff's end, so a guest clock a little behind never lifts it early.
+  expect(Number(hold.args![0])).toBe(new Date(h.handoff.expires_at).getTime() + 30_000);
   await completeHandoff(auth(), b.id, 'done');
   await Bun.sleep(50);
   expect(steps.find((s) => s.op === 'release')!.args![0]).toBe(h.handoff.id);
@@ -262,7 +272,7 @@ dbTest('a resume of a recorded browser removes the pause\'s hold, so it records 
   const r = await call('POST', `/v1/browsers/${b.id}/resume`);
   expect(r.status).toBe(200);
   expect(ops()).toEqual(['resume', 'release-pause']);
-  expect(steps[1]!.args).toEqual(['/var/lib/pt-recorder/hold']);
+  expect(steps[1]!.args).toEqual([HOLDS_DIR]);
 
   reset();
   const plain = (await call('POST', '/v1/browsers', {})).body;
@@ -307,4 +317,36 @@ dbTest('a viewport is kept, returned, and sizes the window Chromium starts with;
     expect(bad.body.error).toContain(says);
   }
   expect((await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${org}`)[0].n).toBe(before);
+});
+
+dbTest('a pause and a resume during a block "all" handoff never lift its hold: the resume holds it again before it lifts the pause\'s', async () => {
+  reset();
+  const b = (await call('POST', '/v1/browsers', { record: true })).body;
+  steps.length = 0;
+  const h = await startHandoff(auth(), b.id, { timeout_seconds: 300, block: 'all' });
+  finished('handoff');
+  // The pause's hold is a file of its own: the handoff's stays, and a failed pause releases only the pause's.
+  pauseStatus = 500;
+  expect((await call('POST', `/v1/browsers/${b.id}/pause`)).status).toBe(500);
+  await Bun.sleep(50);
+  const pauseHold = steps.filter((s) => s.op === 'hold').at(-1)!;
+  expect(pauseHold.args![1]).toBe('paused');
+  expect(steps.filter((s) => s.op === 'release').map((s) => s.args![0])).toEqual([pauseHold.args![2]]);
+  pauseStatus = 200;
+  expect((await call('POST', `/v1/browsers/${b.id}/pause`)).status).toBe(200);
+  steps.length = 0;
+  expect((await call('POST', `/v1/browsers/${b.id}/resume`)).status).toBe(200);
+  // Resumed: the handoff's hold written again first, then the pauses' lifted; the handoff's never released.
+  expect(ops()).toEqual(['resume', 'hold', 'release-pause']);
+  expect(steps[1]!.args!.slice(1, 3)).toEqual(['handoff', h.handoff.id]);
+  expect(Number(steps[1]!.args![0])).toBe(new Date(h.handoff.expires_at).getTime() + 30_000);
+  expect(steps.some((s) => s.op === 'release' && s.args![0] === h.handoff.id)).toBe(false);
+  // A hold the guest does not acknowledge leaves the pause's in place (it runs out by itself).
+  await call('POST', `/v1/browsers/${b.id}/pause`);
+  steps.length = 0;
+  holdExit = 1;
+  expect((await call('POST', `/v1/browsers/${b.id}/resume`)).status).toBe(200);
+  expect(ops()).toEqual(['resume', 'hold']);
+  holdExit = 0;
+  await completeHandoff(auth(), b.id, 'done');
 });

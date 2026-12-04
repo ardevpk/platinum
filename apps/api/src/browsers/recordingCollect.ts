@@ -9,13 +9,18 @@
 // stores it, records it (the row's chunk count moves only from the number it was read at, so two
 // collectors never store one chunk twice into the recording), and deletes it from the guest. Once
 // the guest says the recording ended and every chunk is out, the directory goes too. Nothing in
-// the guest is trusted: meta.json is parsed and bounded, a chunk is at most MAX_CHUNK_BYTES, a
-// recording at most its configured size (and a little), and sizes billed are what was stored.
+// the guest is trusted: files are read as the recorder's user without following a link
+// (recordingGuest.ts stageReadCmd); meta.json is parsed and bounded; a chunk is at most
+// MAX_CHUNK_BYTES; a recording at most the size and length its browser was created with (and a
+// little), ended here when it runs past them; one collect reads at most PASS_MAX_BYTES; an org
+// stores at most browsers.recording_max_org_gb; and sizes billed are what was stored, copied to
+// the meter's column every BILL_EVERY_MS and when the recording ends.
 //
 // Who collects: the region leader every COLLECT_MS for each running recorded browser; a pause and
 // a delete for their own browser, right before they act, after a hold has made the recorder end
 // its recording (finishRecording). One collector per browser at a time: a lease on the browser row.
 
+import { randomBytes } from 'node:crypto';
 import { ulid } from 'ulid';
 import { and, eq, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -24,20 +29,28 @@ import { browsers, browserRecordings, browserRecordingChunks } from './schema';
 import { deletePath, execInvm, listDir, readFileStream, writeFile } from '../invmAgent';
 import { cfgNumber, K } from '../config';
 import { recordingStore, type RecordingStore } from './recordingStore';
-import { newDataKey, openDataKey, recordingAad, sealChunk, sealDataKey } from './recordingSeal';
+import { newDataKey, openDataKey, recordingAad, sealChunk, sealDataKey, sealedSize } from './recordingSeal';
 import {
-  CHUNK_RE, GUEST_ID_RE, PLACE_FILES_CMD, PREPARE_DIR_CMD, REC_CONFIG_FILE, REC_DIR, REC_JS, REC_JS_FILE, RELEASE_PAUSE_HOLD_CMD,
-  RECORDER_DEFAULTS, chunkFile, guestDir, holdCmd, metaFile, parseMeta, readyCmd, recorderConfig, releaseCmd,
+  CHUNK_RE, GUEST_ID_RE, HANDOFF_HOLD_MARGIN_MS, MAX_CHUNK_BYTES, PLACE_FILES_CMD, PREPARE_DIR_CMD, REC_CONFIG_FILE, REC_DIR, REC_JS,
+  REC_JS_FILE, RELEASE_PAUSE_HOLD_CMD, RECORDER_DEFAULTS, STAGE_DIR, chunkFile, guestDir, holdCmd, metaFile, parseMeta, readyCmd,
+  recorderConfig, releaseCmd, stageReadCmd,
   type GuestMeta, type HoldReason, type RecorderSettings,
 } from './recordingGuest';
 
 type Rec = typeof browserRecordings.$inferSelect;
 type BrowserRef = { id: string; orgId: string; sandboxId: string | null };
+type Limits = { maxSegmentMs: number; maxSegmentBytes: number };
 
+export { MAX_CHUNK_BYTES };
 /** How often the leader reads every running recorded browser's chunks out. */
 export const COLLECT_MS = 30_000;
-/** One chunk read from a guest: the recorder cuts them at 2 MiB, so anything near this is not its. */
-export const MAX_CHUNK_BYTES = 64 * 1024 * 1024;
+/** What one collect of one browser reads out at most; the rest waits for the next pass. */
+export const PASS_MAX_BYTES = 64 * 1024 * 1024;
+/** How long past its maximum length a recording still open is let run before it is ended here. */
+export const LIMIT_SLACK_MS = 10 * 60_000;
+/** stored_bytes is copied to billed_bytes (what the meter's trigger reads) at most this often while
+ *  a recording grows, and when it ends: an interval every few minutes, not one per chunk. */
+export const BILL_EVERY_MS = 10 * 60_000;
 const META_MAX_BYTES = 8192;
 /** How long a collect may hold a browser before another may take it (renewed per chunk). */
 const LEASE_S = 90;
@@ -69,6 +82,14 @@ export function recorderSettings(): RecorderSettings {
   };
 }
 
+/** What the control plane holds a browser's recordings to: the limits it was created with (its
+ *  recorder has them), else today's. Lowering the config never cuts short a recording already running. */
+export const limitsOf = (stored: Limits | null | undefined): Limits => {
+  const now = recorderSettings();
+  return stored && stored.maxSegmentMs > 0 && stored.maxSegmentBytes > 0 ? stored : { maxSegmentMs: now.maxSegmentMs, maxSegmentBytes: now.maxSegmentBytes };
+};
+const orgMaxBytes = () => cfgNumber(K.BROWSERS_RECORDING_MAX_ORG_GB) * 1024 ** 3;
+
 const exitOf = (r: { exit_code?: number } | null | undefined) => r?.exit_code ?? 1;
 
 // ── the recorder in the guest ───────────────────────────────────────────────
@@ -81,10 +102,10 @@ const READY_WAIT_S = 20;
  * go in, and the create waits until it records (its session on Chromium is attached). Throws when
  * any step fails: the create fails rather than hand out a browser that does not record.
  */
-export async function startRecorder(sandboxId: string, settings: RecorderSettings = recorderSettings()): Promise<void> {
+export async function startRecorder(sandboxId: string, settings: RecorderSettings = recorderSettings(), restricted = false): Promise<void> {
   const prep = await execInvm(sandboxId, PREPARE_DIR_CMD, 20_000);
   if (exitOf(prep) !== 0) throw new Error('the recorder\'s directory could not be made');
-  await writeFile(sandboxId, `${REC_CONFIG_FILE}.new`, Buffer.from(recorderConfig(settings)), 0o644, 15_000);
+  await writeFile(sandboxId, `${REC_CONFIG_FILE}.new`, Buffer.from(recorderConfig(settings, restricted)), 0o644, 15_000);
   await writeFile(sandboxId, `${REC_JS_FILE}.new`, Buffer.from(REC_JS), 0o644, 15_000);
   const placed = await execInvm(sandboxId, PLACE_FILES_CMD, 15_000);
   if (exitOf(placed) !== 0) throw new Error('the recorder could not be put in place');
@@ -117,6 +138,24 @@ export async function releasePauseHold(sandboxId: string): Promise<void> {
   catch (e) { console.warn(`[browsers] recording on ${sandboxId}: the pause's hold was not released (${(e as Error).message}); it runs out by itself`); }
 }
 
+const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
+
+/**
+ * After a resume: the hold of an active handoff with block "all" written again (live.ts keeps the
+ * handoff in region_state, `browser.handoff.<sandbox>`; read here so this module needs neither
+ * live.ts nor service.ts), before any pause's hold is lifted. Its file outlives a pause on the
+ * disk anyway; this is for a guest that lost it. Throws when it is not acknowledged: the caller then
+ * leaves the pause's hold, which runs out by itself.
+ */
+export async function reassertHandoffHold(sandboxId: string): Promise<boolean> {
+  const v = rowsOf(await db.execute(sql`SELECT value FROM region_state WHERE key = ${`browser.handoff.${sandboxId}`}`))[0]?.value;
+  if (!v || v.status !== 'active' || v.block !== 'all' || typeof v.id !== 'string') return false;
+  const until = Date.parse(v.expires_at) + HANDOFF_HOLD_MARGIN_MS;
+  if (!(until > Date.now())) return false;
+  if (!await holdRecorder(sandboxId, { until, reason: 'handoff', nonce: v.id })) return false;
+  return true;
+}
+
 /** A pause's hold lasts this long, so a pause that fails does not stop the recording for good. */
 const PAUSE_HOLD_MS = 120_000;
 
@@ -141,12 +180,22 @@ export async function finishRecording(b: BrowserRef, reason: 'paused' | 'deleted
 
 // ── reading out ─────────────────────────────────────────────────────────────
 
+/** A file of the recorder's, read as its user without following a link (stageReadCmd) into a
+ *  staging file of root's, which is read and removed. Over `max` bytes is refused. */
+export class OversizedError extends Error {}
 async function readGuestFile(sandboxId: string, path: string, max: number): Promise<Uint8Array> {
-  const r = await readFileStream(sandboxId, path, 60_000);
-  if (r.size > max) { await r.body.cancel().catch(() => {}); throw new Error(`${path} is ${r.size} bytes, over ${max}`); }
-  const bytes = new Uint8Array(await new Response(r.body).arrayBuffer());
-  if (bytes.length !== r.size) throw new Error(`${path}: read ${bytes.length} of ${r.size} bytes`);
-  return bytes;
+  const stage = `${STAGE_DIR}/${randomBytes(8).toString('hex')}`;
+  try {
+    const staged = await execInvm(sandboxId, stageReadCmd(path, stage, max), 60_000);
+    if (exitOf(staged) !== 0) throw new Error(`${path} could not be read`);
+    const r = await readFileStream(sandboxId, stage, 60_000);
+    if (r.size > max) { await r.body.cancel().catch(() => {}); throw new OversizedError(`${path} is over ${max} bytes`); }
+    const bytes = new Uint8Array(await new Response(r.body).arrayBuffer());
+    if (bytes.length !== r.size) throw new Error(`${path}: read ${bytes.length} of ${r.size} bytes`);
+    return bytes;
+  } finally {
+    await deletePath(sandboxId, stage).catch(() => {});
+  }
 }
 
 async function lease(browserId: string, wait: boolean, deadline: number): Promise<boolean> {
@@ -167,7 +216,7 @@ const unlease = (browserId: string) => db.update(browsers).set({ recordingLeaseU
 const clampTime = (t: number, notBefore: number) => Math.min(Math.max(t, notBefore), Date.now());
 
 /** The row for a recording the guest names, made the first time it is seen. */
-async function rowFor(b: BrowserRef, meta: GuestMeta, store: RecordingStore, browserCreated: number): Promise<Rec> {
+async function rowFor(b: BrowserRef, meta: GuestMeta, store: RecordingStore, browserCreated: number, limits: Limits): Promise<Rec> {
   const [have] = await db.select().from(browserRecordings)
     .where(and(eq(browserRecordings.browserId, b.id), eq(browserRecordings.guestId, meta.id))).limit(1);
   if (have) return have;
@@ -179,7 +228,7 @@ async function rowFor(b: BrowserRef, meta: GuestMeta, store: RecordingStore, bro
     width: meta.width, height: meta.height, bucket: store.bucket,
     keyEnc: sealDataKey(key, recordingAad(b.orgId, b.id, id)),
     // Until it ends: as long as it may run, and the retention after that.
-    expiresAt: new Date(started.getTime() + recorderSettings().maxSegmentMs + retentionMs()),
+    expiresAt: new Date(started.getTime() + limits.maxSegmentMs + retentionMs()),
   }).onConflictDoNothing().returning();
   if (made) return made;
   const [won] = await db.select().from(browserRecordings)
@@ -195,7 +244,7 @@ export type CollectResult = { recordings: number; chunks: number; bytes: number;
  * starting new chunks after it. `waitForLease`: waits for another collector to finish, up to the
  * deadline, instead of skipping.
  */
-export async function collect(b: BrowserRef, opts: { deadline?: number; waitForLease?: boolean } = {}): Promise<CollectResult> {
+export async function collect(b: BrowserRef, opts: { deadline?: number; waitForLease?: boolean; maxBytes?: number } = {}): Promise<CollectResult> {
   const out: CollectResult = { recordings: 0, chunks: 0, bytes: 0, ended: 0 };
   const sid = b.sandboxId;
   if (!sid) return { ...out, skipped: 'no sandbox' };
@@ -206,34 +255,57 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
   try {
     const ls = await listDir(sid, REC_DIR);
     if (!ls?.ok) return { ...out, skipped: 'no recordings in the guest' };
-    const [brow] = await db.select({ createdAt: browsers.createdAt }).from(browsers).where(eq(browsers.id, b.id)).limit(1);
+    const [brow] = await db.select({ createdAt: browsers.createdAt, limits: browsers.recordingLimits }).from(browsers).where(eq(browsers.id, b.id)).limit(1);
     const browserCreated = brow?.createdAt.getTime() ?? 0;
+    const limits = limitsOf(brow?.limits);
+    const cap = limits.maxSegmentBytes * 1.1;
+    const [org] = await db.select({ stored: sql<string>`coalesce(sum(${browserRecordings.storedBytes}), 0)` }).from(browserRecordings)
+      .where(and(eq(browserRecordings.orgId, b.orgId), isNull(browserRecordings.deletedAt)));
+    const orgCap = orgMaxBytes();
+    let orgStored = Number(org?.stored ?? 0), passBytes = 0;
     const ids = (ls.entries ?? []).filter((e) => e.is_dir && GUEST_ID_RE.test(e.name)).map((e) => e.name).sort();
-    for (const gid of ids) {
+    pass: for (const gid of ids) {
       if (Date.now() > deadline) break;
       const meta = parseMeta(Buffer.from(await readGuestFile(sid, metaFile(gid), META_MAX_BYTES)).toString('utf8'), gid);
       if (!meta) { console.warn(`[browsers] recording ${gid} of ${b.id}: its meta.json does not read; left in the guest`); continue; }
-      let rec = await rowFor(b, meta, store, browserCreated);
+      let rec = await rowFor(b, meta, store, browserCreated, limits);
       out.recordings++;
       // Deleted (DELETE, or its retention) while part of it was still in the guest: the rest goes too.
       if (rec.deletedAt || !rec.keyEnc) { await deletePath(sid, guestDir(gid), true); continue; }
+      // Ended here (past its size or length) while the guest still writes it: the rest is not taken.
+      if (rec.endedAt && meta.ended_at === null && (rec.endReason === 'error' || rec.endReason === 'limit')) { await deletePath(sid, guestDir(gid), true); continue; }
+      let cut = false;
+      const endHere = async (why: string, reason: 'limit' | 'error') => {
+        console.warn(`[browsers] recording ${rec.id} of ${b.id}: ${why}; the recording ends here`);
+        await db.update(browserRecordings).set({ endedAt: rec.lastAt, endReason: reason, expiresAt: new Date(rec.lastAt.getTime() + retentionMs()), updatedAt: new Date() })
+          .where(and(eq(browserRecordings.id, rec.id), isNull(browserRecordings.endedAt)));
+        await deletePath(sid, guestDir(gid), true);
+        cut = true;
+      };
       const aad = recordingAad(rec.orgId, rec.browserId, rec.id);
       const key = openDataKey(rec.keyEnc, aad);
       const files = await listDir(sid, guestDir(gid));
       const sizes = new Map<number, number>();
       for (const e of files?.entries ?? []) if (!e.is_dir && CHUNK_RE.test(e.name)) sizes.set(Number(e.name.slice(0, 6)), e.size);
-      const cap = recorderSettings().maxSegmentBytes * 1.1;
       while (sizes.has(rec.chunks) && Date.now() <= deadline) {
         const seq = rec.chunks;
         const size = sizes.get(seq)!;
-        if (size <= 0 || size > MAX_CHUNK_BYTES || rec.bytes + size > cap) {
-          console.warn(`[browsers] recording ${rec.id} of ${b.id}: chunk ${seq} is ${size} bytes (recording at ${rec.bytes}); the recording ends here`);
-          await db.update(browserRecordings).set({ endedAt: rec.lastAt, endReason: 'error', expiresAt: new Date(rec.lastAt.getTime() + retentionMs()), updatedAt: new Date() })
-            .where(and(eq(browserRecordings.id, rec.id), isNull(browserRecordings.endedAt)));
-          await deletePath(sid, guestDir(gid), true);
+        // Still open well past the length it was created with: a recorder that does not end it.
+        if (meta.ended_at === null && rec.startedAt.getTime() + limits.maxSegmentMs + LIMIT_SLACK_MS < Date.now()) {
+          await endHere(`still open ${Math.round((Date.now() - rec.startedAt.getTime()) / 60_000)} min after it started, past its ${Math.round(limits.maxSegmentMs / 60_000)} min`, 'limit');
           break;
         }
-        const plain = await readGuestFile(sid, chunkFile(gid, seq), MAX_CHUNK_BYTES);
+        if (size <= 0 || size > MAX_CHUNK_BYTES || rec.bytes + size > cap) { await endHere(`chunk ${seq} is ${size} bytes (recording at ${rec.bytes})`, 'error'); break; }
+        if (passBytes >= (opts.maxBytes ?? PASS_MAX_BYTES)) break pass;
+        if (orgStored + sealedSize(size) > orgCap) {
+          console.warn(`[browsers] recording read-out of ${b.id}: org ${b.orgId} stores ${orgStored} bytes of recordings, at its cap; left in the guest`);
+          out.skipped = 'org storage cap';
+          break pass;
+        }
+        let plain: Uint8Array;
+        try { plain = await readGuestFile(sid, chunkFile(gid, seq), MAX_CHUNK_BYTES); }
+        catch (e) { if (e instanceof OversizedError) { await endHere(`chunk ${seq} reads over ${MAX_CHUNK_BYTES} bytes`, 'error'); break; } throw e; }
+        if (!plain.length || rec.bytes + plain.length > cap) { await endHere(`chunk ${seq} reads ${plain.length} bytes (recording at ${rec.bytes})`, 'error'); break; }
         const { sealed, nonce } = sealChunk(key, aad, seq, plain);
         const objectKey = store.keyFor(rec.orgId, rec.browserId, rec.id, seq);
         await store.put(objectKey, sealed);
@@ -258,11 +330,12 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
         }
         rec = moved;
         out.chunks++; out.bytes += plain.length;
+        passBytes += plain.length; orgStored += sealed.length;
         await deletePath(sid, chunkFile(gid, seq));
         await renew(b.id);
       }
       // What the guest last wrote is what a reader can play up to, once its chunks are all out.
-      if (rec.chunks >= meta.chunks) {
+      if (!cut && rec.chunks >= meta.chunks) {
         const notBefore = rec.startedAt.getTime();
         const lastAt = new Date(clampTime(meta.ended_at ?? meta.at, notBefore));
         const ended = meta.ended_at !== null;
@@ -270,13 +343,29 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
           lastAt, width: meta.width ?? rec.width, height: meta.height ?? rec.height, updatedAt: new Date(),
           ...(ended ? { endedAt: lastAt, endReason: endReasonOf(meta.end_reason), expiresAt: new Date(lastAt.getTime() + retentionMs()) } : {}),
         }).where(eq(browserRecordings.id, rec.id));
-        if (ended) { out.ended++; await deletePath(sid, guestDir(gid), true); }
+        if (ended) { out.ended++; await billStored(rec.id); await deletePath(sid, guestDir(gid), true); }
       }
+      if (cut) await billStored(rec.id);
     }
     return out;
   } finally {
     await unlease(b.id).catch(() => {});
   }
+}
+
+/**
+ * stored_bytes copied to billed_bytes, which the meter's trigger reads (migration 0230): for one
+ * recording whenever they differ (`id`, at its end), else for every recording that differs and
+ * ended, never billed, or last billed BILL_EVERY_MS ago. A growing recording opens a billing
+ * interval every few minutes, not one per chunk.
+ */
+export async function billStored(id?: string): Promise<number> {
+  const r = await db.update(browserRecordings).set({ billedBytes: sql`${browserRecordings.storedBytes}`, billedAt: new Date() })
+    .where(and(isNull(browserRecordings.deletedAt), sql`${browserRecordings.billedBytes} <> ${browserRecordings.storedBytes}`,
+      id ? eq(browserRecordings.id, id)
+        : or(isNotNull(browserRecordings.endedAt), isNull(browserRecordings.billedAt), lt(browserRecordings.billedAt, sql`now() - make_interval(secs => ${BILL_EVERY_MS / 1000})`))))
+    .returning({ id: browserRecordings.id });
+  return r.length;
 }
 
 // ── recordings whose browser stopped under them ─────────────────────────────
@@ -316,21 +405,41 @@ export async function settleOpen(browserId?: string): Promise<number> {
 // ── deletion ────────────────────────────────────────────────────────────────
 
 /** Erases a recording: its key first (the video is unreadable from then on, wherever a copy is),
- *  then its chunks' objects and rows. The row stays, deleted, with nothing to open. */
+ *  then its chunks' objects, each chunk's row going only once its object has. The row stays,
+ *  deleted, with nothing to open; what could not be deleted is retried by the sweep. */
 export async function eraseRecording(id: string): Promise<boolean> {
   const now = new Date();
   const [r] = await db.update(browserRecordings).set({ deletedAt: now, keyEnc: null, updatedAt: now, endedAt: sql`coalesce(${browserRecordings.endedAt}, ${browserRecordings.lastAt})` })
     .where(and(eq(browserRecordings.id, id), isNull(browserRecordings.deletedAt))).returning({ id: browserRecordings.id, bucket: browserRecordings.bucket });
   if (!r) return false;
-  const chunks = await db.select({ key: browserRecordingChunks.key }).from(browserRecordingChunks).where(eq(browserRecordingChunks.recordingId, id));
-  const store = recordingStore(r.bucket);
-  if (!store) console.warn(`[browsers] recording ${id}: no credentials for bucket ${r.bucket} here; its key is erased, its ${chunks.length} objects stay`);
-  else for (const c of chunks) await store.delete(c.key).catch((e) => console.warn(`[browsers] recording ${id}: delete of ${c.key} failed (${(e as Error).message}); its key is erased`));
-  await db.delete(browserRecordingChunks).where(eq(browserRecordingChunks.recordingId, id));
+  await purgeChunks(id, r.bucket);
   return true;
 }
 
-/** Recordings ended longer ago than their retention, erased; at most `limit` per pass. */
+/** A deleted recording's objects deleted, and the row of each that went. Returns how many are left. */
+export async function purgeChunks(id: string, bucket: string): Promise<number> {
+  const chunks = await db.select({ seq: browserRecordingChunks.seq, key: browserRecordingChunks.key }).from(browserRecordingChunks)
+    .where(eq(browserRecordingChunks.recordingId, id));
+  const store = recordingStore(bucket);
+  if (!store) {
+    if (chunks.length) console.warn(`[browsers] recording ${id}: no credentials for bucket ${bucket} here; its key is erased, its ${chunks.length} objects wait`);
+    return chunks.length;
+  }
+  let left = 0;
+  for (const c of chunks) {
+    try {
+      await store.delete(c.key);
+      await db.delete(browserRecordingChunks).where(and(eq(browserRecordingChunks.recordingId, id), eq(browserRecordingChunks.seq, c.seq)));
+    } catch (e) {
+      left++;
+      console.warn(`[browsers] recording ${id}: delete of ${c.key} failed (${(e as Error).message}); its key is erased, the sweep tries again`);
+    }
+  }
+  return left;
+}
+
+/** Recordings ended longer ago than their retention, erased; deleted ones whose objects are not all
+ *  gone, tried again. At most `limit` of each per pass. */
 export async function sweepExpired(now = new Date(), limit = 200): Promise<number> {
   const due = await db.select({ id: browserRecordings.id }).from(browserRecordings)
     .where(and(isNull(browserRecordings.deletedAt), isNotNull(browserRecordings.endedAt), lt(browserRecordings.expiresAt, now)))
@@ -338,6 +447,11 @@ export async function sweepExpired(now = new Date(), limit = 200): Promise<numbe
   let n = 0;
   for (const { id } of due) if (await eraseRecording(id).catch((e) => { console.warn(`[browsers] recording ${id}: retention erase failed: ${(e as Error).message}`); return false; })) n++;
   if (n) console.log(`[browsers] erased ${n} recording(s) past their retention`);
+  const leftover = await db.select({ id: browserRecordings.id, bucket: browserRecordings.bucket }).from(browserRecordings)
+    .where(and(isNotNull(browserRecordings.deletedAt),
+      sql`exists (select 1 from ${browserRecordingChunks} c where c.recording_id = ${browserRecordings.id})`))
+    .limit(limit);
+  for (const r of leftover) await purgeChunks(r.id, r.bucket).catch((e) => console.warn(`[browsers] recording ${r.id}: purge failed: ${(e as Error).message}`));
   return n;
 }
 
@@ -360,6 +474,7 @@ export async function collectPass(): Promise<{ browsers: number; chunks: number;
     for (const r of batch) chunks += r?.chunks ?? 0;
   }
   const settled = await settleOpen();
+  await billStored();
   return { browsers: rows.length, chunks, settled };
 }
 

@@ -1,6 +1,7 @@
 // The session recorder of a browser created with record: true (browsers/recordings.ts). The create
 // writes this file and its settings into the guest (recordingGuest.ts REC_JS, REC_CONFIG), and the
-// supervisor runs it as `nobody` while it is there, restarting it when it exits (image.ts).
+// supervisor runs it as a user of its own (REC_UID, no other process runs as it) while it is there,
+// restarting it when it exits (image.ts).
 //
 // What it records is what the dashboard's live view shows: the pixels of the tab the agent is on,
 // as Chromium composites them. It never runs anything in a page. It holds its own CDP session on
@@ -13,9 +14,15 @@
 // 0.9 of a core more; screenshots at 5 a second left it at 60 (guest/recorder.e2e.test.ts holds a
 // page's view of itself, its events and its frame timing the same with and without the recorder).
 //
-// Which tab: CDP has no "brought to front" event, so the agent's tab is inferred as the dashboard
-// infers it (apps/web browser-tabs.ts agentOf): the page with the newest open, URL change or title
-// change. The recording follows it from one tab to the next.
+// Which tab: the one the agent last opened, navigated or retitled, among the tabs that are VISIBLE.
+// A background tab is never taken: a screenshot of a hidden tab makes Chromium draw it, so its
+// animation frames would run while it reads itself as hidden (Chromium 131 and 159 answer such a
+// capture), and the video would show a tab nobody sees. Visibility is read in each tab in an
+// isolated world of the recorder's own (Page.createIsolatedWorld, then Runtime.evaluate of
+// document.visibilityState there, with no domain enabled): the page's world never sees that world,
+// and nothing the page does to its own document changes what it reads. The tab is read again right
+// before every screenshot; when no tab is visible, or none answers, nothing is recorded. A
+// restricted browser records only the tabs its CDP clients may see (guest/cdp-filter.cjs webTarget).
 //
 // The pixels: a screenshot right after the tab changed is followed by the next 1000/MAX_FPS ms
 // later; a tab that has changed in every screenshot for SUSTAINED_MS (a video, a carousel) is taken
@@ -34,7 +41,7 @@
 // written once it catches up. A still screen is written again every KEEPALIVE_MS, so what was
 // shown last is on disk within seconds.
 //
-// On disk (DIR, `nobody`'s, 0700, on the root disk so a pause keeps it): one directory per
+// On disk (DIR, REC_UID's, 0700, on the root disk so a pause keeps it): one directory per
 // recording, named <start ms>-<4 chars>, made at its first frame. Its MP4 bytes are cut at fragment
 // boundaries into numbered chunks (000000.m4s holds the init segment first), each written as
 // open.part, fsynced and renamed when it is CHUNK_MS old or CHUNK_BYTES big, so every .m4s is
@@ -43,10 +50,13 @@
 // once the recording has ended and every chunk is out. The chunks concatenated are one MP4.
 //
 // A recording ends when:
-//   - the control plane puts a hold in place (HOLD: a handoff with block "all", where a person
-//     types what the agent must not see, or a pause about to stop the guest). The current recording
-//     is ended and the hold acknowledged (HELD) once every byte of it is in its chunks; nothing is
-//     recorded until the hold is removed or runs out, and then a new recording starts;
+//   - the control plane puts a hold in place: a file of its own in HOLDS, a directory only root
+//     writes (a handoff with block "all", where a person types what the agent must not see, or a
+//     pause or a delete about to stop the guest). The current recording is ended and each hold
+//     acknowledged (HELD_DIR/<nonce>) once every byte of it is in its chunks; nothing is recorded
+//     while ANY hold is in force, read from the disk before every frame (from the first instant
+//     this process runs), and then a new recording starts. A handoff's hold names no boot: it holds
+//     across a pause and a restart until it runs out, the handoff's end and a margin;
 //   - it reaches MAX_SEGMENT_MS or MAX_SEGMENT_BYTES: a new one starts at once;
 //   - this process is told to stop (SIGTERM, SIGINT);
 //   - the guest stops without telling it (the idle timeout and the maximum run time stop it
@@ -56,7 +66,8 @@
 //     wall clock to the real time (host-agent guestSyncClock): a wall clock that moves away from
 //     the monotonic one by more than CLOCK_STEP_MS is that step, and the recording ends at the time
 //     it had reached before it (its last frame shown up to then), so no recording spans a pause.
-//     A pause's hold left on the disk is dropped then too: the guest is running again.
+//     A pause's hold still on the disk no longer holds then: the guest is running again. A
+//     handoff's still does.
 //
 // Node from the image (22), its standard library only; no dependency.
 
@@ -66,7 +77,8 @@ const fs = require('fs'), path = require('path'), http = require('http'), { spaw
 const CFG_FILE = process.argv[2] || '/var/lib/pt-browser-launch/rec.json';
 const DEFAULTS = {
   dir: '/var/lib/pt-recorder', chromiumPort: 9222, ffmpeg: 'ffmpeg',
-  maxFps: 5, sustainedFps: 2, sustainedMs: 3000, pollFps: 1, stillMs: 2000, captureTimeoutMs: 2000, busyPressure: 0.25, calmPressure: 0.1, maxWidth: 1280, maxHeight: 800, jpegQuality: 70, crf: 30, preset: 'veryfast',
+  holdsDir: '/var/lib/pt-recorder-ctl/holds', restricted: false, filterFile: '/var/lib/pt-browser-launch/cdp-filter.cjs',
+  maxFps: 5, sustainedFps: 2, sustainedMs: 3000, pollFps: 1, stillMs: 2000, captureTimeoutMs: 2000, visibilityTimeoutMs: 2000, noTabMs: 1000, jitter: 0.2, busyPressure: 0.25, calmPressure: 0.1, maxWidth: 1280, maxHeight: 800, jpegQuality: 70, crf: 30, preset: 'veryfast',
   chunkMs: 30000, chunkBytes: 2 * 1024 * 1024, keepaliveMs: 5000, fsyncMs: 1000, clockStepMs: 5000,
   maxSegmentMs: 4 * 3600 * 1000, maxSegmentBytes: 1024 * 1024 * 1024, maxBacklogBytes: 512 * 1024 * 1024,
 };
@@ -74,8 +86,8 @@ let fileCfg = {};
 try { fileCfg = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); } catch (e) { /* defaults */ }
 const CFG = Object.assign({}, DEFAULTS, fileCfg);
 const DIR = CFG.dir;
-const HOLD = path.join(DIR, 'hold');
-const HELD = path.join(DIR, 'held');
+const HOLDS = CFG.holdsDir;
+const HELD_DIR = path.join(DIR, 'held');
 const READY = path.join(DIR, '.ready');
 const SEG_RE = /^\d{13}-[0-9a-z]{4}$/;
 const CHUNK_RE = /^\d{6}\.m4s$/;
@@ -175,7 +187,17 @@ class Recording {
     this.started = 0; this.t0 = 0; this.frames = 0; this.dropped = 0;
     this.chunks = 0; this.bytes = 0; this.fd = null; this.partBytes = 0; this.partAt = 0; this.syncedAt = 0;
     this.ff = null; this.out = Buffer.alloc(0); this.cluster = -1; this.lastTs = -1;
-    this.last = null; this.pending = null; this.writtenAt = 0; this.ending = null; this.size = null;
+    this.last = null; this.pending = null; this.writtenAt = 0; this.ending = null; this.size = null; this.dead = false;
+  }
+  /** Its directory went away under it (DELETE of the recording, which the control plane carries
+   *  out in the guest too) or cannot be written: it ends here, and the next frame starts a new one. */
+  gone(e) {
+    if (this.dead) return;
+    this.dead = true;
+    log(`recording ${this.id}: ${e && e.code === 'ENOENT' ? 'its directory was deleted' : (e && e.message) || 'gone'}; it ends here`);
+    if (this.fd !== null) { try { fs.closeSync(this.fd); } catch { /* gone */ } this.fd = null; }
+    try { if (this.ff) this.ff.kill('SIGKILL'); } catch { /* gone */ }
+    if (current === this) current = new Recording();
   }
   get part() { return path.join(this.dir, 'open.part'); }
   meta(extra = {}) {
@@ -213,7 +235,7 @@ class Recording {
     ff.stdin.on('drain', () => { if (this.pending && !this.ending) { const p = this.pending; this.pending = null; this.write(p.jpeg, p.at); } });
     this.exited = new Promise((resolve) => ff.on('close', (code) => {
       if (code === 0) encoderFailures = 0;
-      if (code !== 0 && !this.ending) { encoderFailures++; log(`ffmpeg exited (${code}) in ${this.id}: ${err.trim().split('\n').pop() || 'no message'}`); if (current === this) end('encoder_failed'); }
+      if (code !== 0 && !this.ending && !this.dead) { encoderFailures++; log(`ffmpeg exited (${code}) in ${this.id}: ${err.trim().split('\n').pop() || 'no message'}`); if (current === this) end('encoder_failed'); }
       resolve(code);
     }));
     ff.on('error', (e) => log('ffmpeg could not start:', e.message));
@@ -223,7 +245,8 @@ class Recording {
 
   /** One frame at wall time `at`, unless the encoder is behind: then it waits as the newest. */
   frame(jpeg, at) {
-    if (!this.ff && !this.start(jpeg)) return;
+    if (this.dead) return;
+    try { if (!this.ff && !this.start(jpeg)) return; } catch (e) { this.gone(e); return; }
     this.last = jpeg;
     if (this.ff.stdin.writableLength > 4 * 1024 * 1024) { if (this.pending) this.dropped++; this.pending = { jpeg, at }; return; }
     this.write(jpeg, at);
@@ -237,10 +260,14 @@ class Recording {
   }
   /** A still screen: the last frame again, so the fragment before it reaches the disk. */
   keepalive() {
-    if (this.ff && this.last && !this.ending && now() - this.writtenAt >= CFG.keepaliveMs && this.ff.stdin.writableLength === 0) this.write(this.last, now());
+    if (!this.dead && this.ff && this.last && !this.ending && now() - this.writtenAt >= CFG.keepaliveMs && this.ff.stdin.writableLength === 0) this.write(this.last, now());
   }
 
   onOutput(d) {
+    if (this.dead) return;
+    try { this.boxes(d); } catch (e) { this.gone(e); }
+  }
+  boxes(d) {
     this.out = this.out.length ? Buffer.concat([this.out, d]) : d;
     const n = wholeBoxes(this.out, false);
     if (!n) return;
@@ -284,21 +311,25 @@ class Recording {
   async finish(reason, at = now()) {
     if (this.ending) return this.ending;
     this.ending = (async () => {
-      if (this.ff) {
-        if (this.last) { this.pending = null; try { this.write(this.last, at); } catch { /* closed */ } }
-        this.ff.stdin.end();
-        const killer = setTimeout(() => { try { this.ff.kill('SIGKILL'); } catch { /* gone */ } }, 10_000);
-        await this.exited;
-        clearTimeout(killer);
-        const rest = wholeBoxes(this.out, false);
-        if (rest) { this.append(this.out.subarray(0, rest)); }
-        this.closeChunk();
-      }
-      if (this.started) {
-        writeAtomic(path.join(this.dir, 'meta.json'), this.meta({ ended_at: Math.max(at, this.started), end_reason: reason }));
-        fsyncDir(this.dir);
-        log(`recording ${this.id} ended (${reason}): ${this.frames} frames, ${this.chunks} chunks, ${this.bytes} bytes${this.dropped ? `, ${this.dropped} frames dropped` : ''}`);
-      }
+      if (this.dead) return;
+      try {
+        if (this.ff) {
+          // The last frame again at the end, so it shows until then (not when it was just written).
+          if (this.last && at - this.t0 > this.lastTs + 40) { this.pending = null; try { this.write(this.last, at); } catch { /* closed */ } }
+          this.ff.stdin.end();
+          const killer = setTimeout(() => { try { this.ff.kill('SIGKILL'); } catch { /* gone */ } }, 10_000);
+          await this.exited;
+          clearTimeout(killer);
+          const rest = wholeBoxes(this.out, false);
+          if (rest) { this.append(this.out.subarray(0, rest)); }
+          this.closeChunk();
+        }
+        if (this.started) {
+          writeAtomic(path.join(this.dir, 'meta.json'), this.meta({ ended_at: Math.max(at, this.started), end_reason: reason }));
+          fsyncDir(this.dir);
+          log(`recording ${this.id} ended (${reason}): ${this.frames} frames, ${this.chunks} chunks, ${this.bytes} bytes${this.dropped ? `, ${this.dropped} frames dropped` : ''}`);
+        }
+      } catch (e) { this.gone(e); }
     })();
     return this.ending;
   }
@@ -342,21 +373,40 @@ function recover() {
   }
 }
 
-// ── the hold ────────────────────────────────────────────────────────────────
+// ── holds ───────────────────────────────────────────────────────────────────
 
-/** The control plane's hold: { until (ms), reason, nonce, boot }, or null when none is in force.
- *  A hold names the boot it was put in place on: a pause's hold is still on the disk when the
- *  guest starts again, and must not keep the next run from recording. */
+/**
+ * The control plane's holds: one file per hold in HOLDS (root's directory; this process only reads
+ * it), <nonce>.json holding { until (ms), reason, nonce, boot? }. Nothing is recorded while ANY is
+ * in force. A pause's or a delete's hold names the boot it was put in place on, so one left on the
+ * disk by a pause does not hold the next boot; a handoff's names none, and holds across pauses and
+ * restarts until it runs out. Each hold in force is acknowledged (HELD_DIR/<nonce>) once no
+ * recording is open: the one it ended is all in chunks.
+ */
 let bootId = '';
 try { bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { /* not Linux */ }
-function readHold() {
-  try {
-    const h = JSON.parse(fs.readFileSync(HOLD, 'utf8'));
-    if (h.boot && bootId && h.boot !== bootId) return null;
-    if (typeof h.until === 'number' && h.until > now() && h.until < now() + 48 * 3600_000) return h;
-  } catch { /* none */ }
-  return null;
+const NONCE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+/** Pause and delete holds that were in force when the guest's clock was stepped: that stop is over. */
+const spent = new Set();
+function readHolds() {
+  let names = [];
+  try { names = fs.readdirSync(HOLDS); } catch { return []; }
+  const out = [], t = now();
+  for (const n of names) {
+    const nonce = n.endsWith('.json') ? n.slice(0, -5) : '';
+    if (!NONCE_RE.test(nonce) || spent.has(nonce)) continue;
+    try {
+      const h = JSON.parse(fs.readFileSync(path.join(HOLDS, n), 'utf8'));
+      if (!h || h.nonce !== nonce) continue;
+      if (h.boot && bootId && h.boot !== bootId) continue;
+      if (typeof h.until === 'number' && h.until > t && h.until < t + 48 * 3600_000) out.push(h);
+    } catch { /* being written, or gone */ }
+  }
+  return out;
 }
+const reasonOf = (hs) => (hs.some((h) => h.reason === 'deleted') ? 'deleted' : hs.some((h) => h.reason === 'paused') ? 'paused' : 'handoff');
+function ack(nonce) { try { writeAtomic(path.join(HELD_DIR, nonce), String(now())); } catch (e) { log('held:', e.message); } }
+function clearAcks() { try { for (const n of fs.readdirSync(HELD_DIR)) fs.rmSync(path.join(HELD_DIR, n), { force: true }); } catch { /* none */ } }
 
 /** Bytes waiting in DIR for the control plane: past MAX_BACKLOG_BYTES the recorder stops taking frames. */
 function backlogBytes() {
@@ -372,7 +422,10 @@ function backlogBytes() {
 // ── Chromium ────────────────────────────────────────────────────────────────
 
 let current = new Recording();
-let hold = null, heldNonce = null, full = false, busy = false;
+let held = false, full = false, busy = false;
+const acked = new Set();
+/** Frames may be taken now: no hold in force, read from the disk each time, and room on it. */
+const recording = () => !full && readHolds().length === 0;
 
 /** CPU pressure: the share of the last second in which some task waited for a CPU. */
 let psi = null;
@@ -409,9 +462,9 @@ function checkClock() {
   if (!before) return;
   log(`the guest's clock was stepped by ${Math.round((wall - before) / 1000)} s (the guest was paused with its memory kept)`);
   if (current.started) end('interrupted', before);
-  // A pause's hold is for the stop it came before; the guest runs again (a handoff's stays).
-  const h = readHold();
-  if (h && (h.reason === 'paused' || h.reason === 'deleted')) { try { fs.rmSync(HOLD, { force: true }); } catch (e) { log('hold:', e.message); } }
+  // A pause's or a delete's hold was for the stop that came before the step: the guest runs again.
+  // A handoff's stays in force.
+  for (const h of readHolds()) if (h.reason === 'paused' || h.reason === 'deleted') spent.add(h.nonce);
 }
 
 const browserUrl = () => new Promise((resolve) => {
@@ -424,25 +477,45 @@ const browserUrl = () => new Promise((resolve) => {
 
 const isPage = (t) => !!t && t.type === 'page' && !/^(chrome|chrome-extension|devtools|chrome-untrusted):/.test(t.url || '');
 const blank = (u) => !u || u === 'about:blank';
+/** A restricted browser records only what its CDP clients may see; a filter that does not load
+ *  records nothing. */
+let webTarget = null;
+if (CFG.restricted) {
+  try { webTarget = require(CFG.filterFile).webTarget; } catch (e) { log(`restricted CDP and its filter does not load (${e.message}): nothing is recorded`); }
+  if (typeof webTarget !== 'function') webTarget = () => false;
+}
+const eligible = (t) => isPage(t) && (!webTarget || webTarget(t));
+/** `ms` with up to JITTER of it added or taken at random, so screenshots keep no fixed beat. Pure. */
+function jittered(ms, r = Math.random(), jitter = CFG.jitter) { return Math.max(0, Math.round(ms * (1 - jitter + 2 * jitter * r))); }
+const KICK = Symbol('kick');
 
 /**
- * One connection to Chromium: discovery, the followed tab's frames. Resolves when the connection
- * closes (Chromium restarted or exited).
+ * One connection to Chromium: which tab to record (the header above), and its frames. Resolves when
+ * the connection closes (Chromium restarted or exited).
  *
- * Frames are screenshots of the followed tab's viewport, taken one at a time (the header above
- * says how often). Chromium never answers a capture that a navigation interrupted, nor one of a tab
- * that draws nothing (one in the background): a capture is let go after CAPTURE_TIMEOUT_MS, and at
- * once when the followed tab navigates, and the next is taken from the new page. Without a clip a
- * capture changes nothing in the page, so letting one go, or detaching while one is out, is safe.
+ * The recorder keeps a session on every tab (attached, nothing enabled). Each round it chooses the
+ * tab, reads that it is visible, and takes one screenshot of it: of the viewport as drawn, no clip.
+ * A capture is let go of after CAPTURE_TIMEOUT_MS (Chromium never answers one a navigation
+ * interrupted), and at once when the recorded tab navigates or retitles, a tab opens, or the
+ * recorded tab closes: then the choice is made again. A background tab that navigates or retitles
+ * lets nothing go, so no page can keep the recorder from taking the visible one.
  */
 function session(url) {
   return new Promise((resolve) => {
     const ws = new WebSocket(url);
-    let id = 0;
+    let id = 0, open = true;
     const pending = new Map();
     const tabs = new Map();
-    let watched = null, sid = null, switching = Promise.resolve();
-    let pollTimer = null, gen = 0, inflight = null, shot = 0, lastShot = null, still = 0, lost = 0, changingSince = 0;
+    let watched = null, lastShot = null, still = 0, lost = 0, changingSince = 0;
+    const wakers = new Set();
+    const kick = () => { for (const f of [...wakers]) f(); };
+    /** KICK when kicked, null after `ms`. */
+    const kicked = (ms) => new Promise((res) => {
+      const f = () => { clearTimeout(t); wakers.delete(f); res(KICK); };
+      const t = setTimeout(() => { wakers.delete(f); res(null); }, ms);
+      wakers.add(f);
+    });
+    /** The answer's result, { error } for an error answer, null when none came in `timeoutMs`. */
     const send = (method, params, sessionId, timeoutMs) => new Promise((res) => {
       if (ws.readyState !== 1) return res(null);
       const i = ++id;
@@ -450,103 +523,117 @@ function session(url) {
       ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
       if (timeoutMs) setTimeout(() => { if (pending.delete(i)) res(null); }, timeoutMs);
     });
-    const recording = () => !hold && !full;
-    const stopPoll = () => { gen++; if (pollTimer) clearTimeout(pollTimer); pollTimer = null; };
-    const schedule = (s, ms) => {
-      if (pollTimer) clearTimeout(pollTimer);
-      const g = gen;
-      pollTimer = setTimeout(() => { pollTimer = null; if (g === gen) poll(s, g); }, ms);
+    const tabOf = (t, at) => ({ id: t.targetId, type: t.type, url: t.url || '', title: t.title || '', t: at, sid: null, ctx: null });
+    const sessionOf = async (tab) => {
+      if (tab.sid) return tab.sid;
+      const r = await send('Target.attachToTarget', { targetId: tab.id, flatten: true }, undefined, 5000);
+      if (!r?.sessionId) return null;
+      if (tabs.get(tab.id) !== tab) { send('Target.detachFromTarget', { sessionId: r.sessionId }); return null; }
+      tab.sid = r.sessionId;
+      return tab.sid;
+    };
+    /** 'visible', 'hidden', or null when it cannot be read (no answer in time, the tab gone). */
+    const visibility = async (tab) => {
+      const s = await sessionOf(tab);
+      if (!s) return null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!tab.ctx) {
+          const w = await send('Page.createIsolatedWorld', { frameId: tab.id, worldName: '' }, s, CFG.visibilityTimeoutMs);
+          if (!w?.executionContextId) return null;
+          tab.ctx = w.executionContextId;
+        }
+        const r = await send('Runtime.evaluate', { expression: 'document.visibilityState', contextId: tab.ctx, returnByValue: true, silent: true }, s, CFG.visibilityTimeoutMs);
+        const v = r?.result?.value;
+        if (v === 'visible' || v === 'hidden') return v;
+        if (!r || !r.error) return null;
+        tab.ctx = null; // its world went with a navigation: one more for the new document
+      }
+      return null;
+    };
+    // The newest activity among the visible tabs the browser may record; null when none is.
+    const choose = async () => {
+      const order = [...tabs.values()].filter(eligible).sort((a, b) => b.t - a.t).slice(0, 32);
+      for (const tab of order) if (open && tabs.get(tab.id) === tab && await visibility(tab) === 'visible') return tab;
+      return null;
     };
     // The next screenshot: soon after a change, later and later while the tab stays the same. Captures
-    // that went unanswered (a tab that draws nothing) back off to one every 30 s, so few pile up in
-    // Chromium waiting for a frame.
+    // that went unanswered back off to one every 30 s.
     const nextWait = () => {
       if (lost) return Math.min(30_000, CFG.captureTimeoutMs * 2 ** (lost - 1));
       const fast = 1000 / (changingSince && now() - changingSince >= CFG.sustainedMs ? CFG.sustainedFps : CFG.maxFps);
       const wait = still === 0 ? fast : Math.min(CFG.stillMs, fast * 2 ** still);
       return busy ? Math.max(wait, 1000 / CFG.pollFps) : wait;
     };
-    const poll = (s, g) => {
-      if (s !== sid || !recording() || inflight) return;
-      const t0 = now(), mine = ++shot;
-      inflight = send('Page.captureScreenshot', { format: 'jpeg', quality: CFG.jpegQuality, optimizeForSpeed: true }, s, CFG.captureTimeoutMs).then((r) => {
-        // Let go of (the tab navigated, or the session moved on): its answer no longer counts.
-        if (mine !== shot) return;
-        inflight = null;
+    const loop = async () => {
+      while (open) {
+        if (!recording()) { await kicked(250); continue; }
+        const tab = await choose();
+        if (!open) break;
+        if (!tab) { watched = null; await kicked(CFG.noTabMs); continue; }
+        if (tab.id !== watched) { watched = tab.id; lastShot = null; still = 0; lost = 0; changingSince = 0; }
+        if (!recording()) continue;
+        const t0 = now();
+        const r = await Promise.race([
+          send('Page.captureScreenshot', { format: 'jpeg', quality: CFG.jpegQuality, optimizeForSpeed: true }, tab.sid, CFG.captureTimeoutMs),
+          kicked(CFG.captureTimeoutMs + 100),
+        ]);
         checkClock();
-        lost = r ? 0 : lost + 1;
-        if (g !== gen || s !== sid || !recording()) return;
+        if (r === KICK) { still = 0; lost = 0; changingSince = 0; continue; }
+        // A hold that came in meanwhile, or a tab that went away: this frame is not recorded.
+        if (!recording() || tab.id !== watched || tabs.get(tab.id) !== tab) continue;
+        lost = r?.data ? 0 : lost + 1;
         // A new recording starts at its first frame, even when the tab has not changed since the last one.
         if (r?.data && (r.data !== lastShot || !current.started)) {
           lastShot = r.data; still = 0; changingSince = changingSince || t0;
           try { current.frame(Buffer.from(r.data, 'base64'), t0); } catch (e) { log('frame:', e.message); }
-        } else { still++; changingSince = 0; }
-        schedule(s, Math.max(0, nextWait() - (now() - t0)));
-      });
-    };
-    // A capture out is let go of; its answer, if it ever comes, is ignored.
-    const letGo = () => { shot++; inflight = null; };
-    // The followed tab navigated or retitled: look at the new page at once, at the fast rate.
-    const kick = () => { still = 0; lost = 0; changingSince = 0; if (!sid || !recording()) return; letGo(); schedule(sid, 0); };
-    const agent = () => { let best = null; for (const t of tabs.values()) if (!best || t.t >= best.t) best = t; return best; };
-    const follow = () => {
-      switching = switching.then(async () => {
-        const a = agent();
-        if ((a?.id ?? null) === watched) return;
-        stopPoll();
-        letGo();
-        if (sid) { const old = sid; sid = null; await send('Target.detachFromTarget', { sessionId: old }); }
-        watched = a?.id ?? null; lastShot = null; still = 0; lost = 0; changingSince = 0;
-        if (!watched) return;
-        const r = await send('Target.attachToTarget', { targetId: watched, flatten: true });
-        if (!r?.sessionId) { watched = null; return; }
-        sid = r.sessionId;
-        if (recording()) schedule(sid, 0);
-      }).catch((e) => log('follow:', e.message));
+        } else if (r?.data) { still++; changingSince = 0; }
+        const wait = jittered(nextWait()) - (now() - t0);
+        if (wait > 0) await kicked(wait);
+      }
     };
     // After a hold or a full disk: the tab as it is now starts the next recording.
-    session.restart = () => { stopPoll(); letGo(); lastShot = null; still = 0; changingSince = 0; if (sid && recording()) schedule(sid, 0); };
-    session.pause = () => { stopPoll(); letGo(); };
+    session.restart = () => { lastShot = null; still = 0; changingSince = 0; kick(); };
+    session.pause = () => { kick(); };
 
     ws.onopen = async () => {
       await send('Target.setDiscoverTargets', { discover: true });
       const r = await send('Target.getTargets');
       let order = 0;
-      for (const t of r?.targetInfos || []) if (isPage(t) && !tabs.has(t.targetId)) tabs.set(t.targetId, { id: t.targetId, url: t.url || '', title: t.title || '', t: order++ });
-      follow();
+      for (const t of r?.targetInfos || []) if (isPage(t) && !tabs.has(t.targetId)) tabs.set(t.targetId, tabOf(t, order++));
       try { writeAtomic(READY, JSON.stringify({ pid: process.pid, at: now() })); } catch (e) { log('ready marker:', e.message); }
+      loop().catch((e) => log('loop:', e.message));
     };
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
-      if (msg.id) { const res = pending.get(msg.id); if (res) { pending.delete(msg.id); res(msg.error ? null : msg.result); } return; }
+      if (msg.id) { const res = pending.get(msg.id); if (res) { pending.delete(msg.id); res(msg.error ? { error: msg.error } : msg.result); } return; }
       const p = msg.params || {};
       switch (msg.method) {
         case 'Target.targetCreated': {
           const t = p.targetInfo;
-          if (isPage(t) && !tabs.has(t.targetId)) { tabs.set(t.targetId, { id: t.targetId, url: t.url || '', title: t.title || '', t: now() }); follow(); }
+          if (isPage(t) && !tabs.has(t.targetId)) { tabs.set(t.targetId, tabOf(t, now())); kick(); }
           break;
         }
         case 'Target.targetInfoChanged': {
           const t = p.targetInfo, cur = t && tabs.get(t.targetId);
-          if (!cur) { if (isPage(t)) { tabs.set(t.targetId, { id: t.targetId, url: t.url || '', title: t.title || '', t: now() }); follow(); } break; }
-          if (!isPage(t)) break;
+          if (!cur) { if (isPage(t)) { tabs.set(t.targetId, tabOf(t, now())); kick(); } break; }
           const url = t.url || '', title = t.title || '';
           const moved = url !== cur.url && !blank(url);
           const titled = !moved && title !== cur.title && !!title && title !== url && title !== 'about:blank';
-          tabs.set(t.targetId, { ...cur, url, title, t: moved || titled ? now() : cur.t });
-          if (moved || titled) { if (t.targetId === watched) kick(); follow(); }
+          Object.assign(cur, { type: t.type, url, title, t: moved || titled ? now() : cur.t });
+          // Only the recorded tab lets its capture go: a background page cannot keep the recorder busy.
+          if ((moved || titled) && t.targetId === watched) kick();
           break;
         }
         case 'Target.targetDestroyed':
-          if (tabs.delete(p.targetId)) { if (p.targetId === watched) { stopPoll(); watched = null; sid = null; } follow(); }
+          if (tabs.delete(p.targetId) && p.targetId === watched) { watched = null; kick(); }
           break;
         case 'Target.detachedFromTarget':
-          if (p.sessionId === sid) { stopPoll(); sid = null; watched = null; follow(); }
+          for (const tab of tabs.values()) if (tab.sid === p.sessionId) { tab.sid = null; tab.ctx = null; }
           break;
       }
     };
     ws.onerror = () => {};
-    ws.onclose = () => { stopPoll(); for (const r of pending.values()) r(null); pending.clear(); session.restart = session.pause = () => {}; resolve(); };
+    ws.onclose = () => { open = false; kick(); for (const r of pending.values()) r(null); pending.clear(); session.restart = session.pause = () => {}; resolve(); };
   });
 }
 session.restart = session.pause = () => {};
@@ -555,15 +642,12 @@ session.restart = session.pause = () => {};
 
 async function tick() {
   checkClock();
-  // The hold: in force, the current recording ends and the hold is acknowledged once it has.
-  const h = readHold();
-  if (h && !hold) { hold = h; session.pause(); await end(['paused', 'deleted', 'handoff'].includes(h.reason) ? h.reason : 'handoff'); }
-  if (h) hold = h;
-  if (h && h.nonce && h.nonce !== heldNonce) {
-    try { writeAtomic(HELD, JSON.stringify({ nonce: h.nonce, at: now() })); heldNonce = h.nonce; } catch (e) { log('held:', e.message); }
-  }
-  if (!h && hold) { hold = null; heldNonce = null; session.restart(); }
-  if (!hold) {
+  // Holds: the first in force ends the current recording; each is acknowledged once it has.
+  const hs = readHolds();
+  if (hs.length && !held) { held = true; session.pause(); await end(reasonOf(hs)); }
+  if (hs.length) { for (const h of hs) if (!acked.has(h.nonce)) { ack(h.nonce); acked.add(h.nonce); } }
+  else if (held) { held = false; acked.clear(); clearAcks(); session.restart(); }
+  if (!held) {
     if (current.started && now() - current.started >= CFG.maxSegmentMs) await end('limit');
     current.keepalive();
   }
@@ -576,6 +660,9 @@ async function tick() {
 
 async function main() {
   fs.rmSync(READY, { force: true });
+  try { fs.mkdirSync(HELD_DIR, { recursive: true, mode: 0o700 }); } catch (e) { log('held:', e.message); }
+  // Holds are read before anything else, and before every frame: none is missed while this starts.
+  held = readHolds().length > 0;
   recover();
   let ticking = false;
   setInterval(() => {
@@ -601,4 +688,4 @@ async function main() {
 }
 
 if (require.main === module) main();
-module.exports = { wholeBoxes, jpegSize, mkvHeader, mkvCluster, mkvBlock, vint, recover, stepOf };
+module.exports = { wholeBoxes, jpegSize, mkvHeader, mkvCluster, mkvBlock, vint, recover, stepOf, jittered, readHolds, reasonOf };

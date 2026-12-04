@@ -58,6 +58,9 @@ export const browsers = pgTable('browsers', {
   // Who reads the guest's recordings out right now (recordings.ts collect): one control-plane
   // process at a time per browser, until this passes.
   recordingLeaseUntil: timestamp('recording_lease_until', { withTimezone: true }),
+  // The recorder's limits as the create gave them (recordingCollect.ts recorderSettings): what the
+  // control plane holds this browser's recordings to, whatever the config says later.
+  recordingLimits: jsonb('recording_limits').$type<{ maxSegmentMs: number; maxSegmentBytes: number }>(),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -155,9 +158,14 @@ export const browserRecordings = pgTable('browser_recordings', {
   lastAt: timestamp('last_at', { withTimezone: true }).notNull(),
   width: integer('width'),
   height: integer('height'),
-  // The MP4's bytes, and the sealed bytes the bucket holds (what storage is billed on).
+  // The MP4's bytes, and the sealed bytes the bucket holds.
   bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
   storedBytes: bigint('stored_bytes', { mode: 'number' }).notNull().default(0),
+  // What storage is billed on (the meter's trigger reads it): stored_bytes, copied every
+  // BILL_EVERY_MS and when the recording ends, so a recording opens a billing interval every few
+  // minutes rather than one per chunk (recordingCollect.ts).
+  billedBytes: bigint('billed_bytes', { mode: 'number' }).notNull().default(0),
+  billedAt: timestamp('billed_at', { withTimezone: true }),
   chunks: integer('chunks').notNull().default(0),
   // The bucket the chunks are in (this region's when it was recorded) and the sealed data key.
   bucket: text('bucket').notNull(),
@@ -172,6 +180,8 @@ export const browserRecordings = pgTable('browser_recordings', {
   browserStarted: index('browser_recordings_browser_started_idx').on(t.browserId, t.startedAt),
   expiry: index('browser_recordings_expiry_idx').on(t.expiresAt).where(sql`${t.deletedAt} is null`),
   open: index('browser_recordings_open_idx').on(t.browserId).where(sql`${t.endedAt} is null and ${t.deletedAt} is null`),
+  // The per-org cap on what is stored (recordingCollect.ts ORG_MAX_BYTES), and the erase retries.
+  orgLive: index('browser_recordings_org_live_idx').on(t.orgId).where(sql`${t.deletedAt} is null`),
 }));
 
 // One stored chunk of a recording: bytes [offset, offset + bytes) of its MP4, in one object,

@@ -39,7 +39,8 @@ import {
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
-import { finishRecording, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
+import { finishRecording, reassertHandoffHold, recorderSettings, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
+import type { RecorderSettings } from './recordingGuest';
 import { recordingStore } from './recordingStore';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -477,6 +478,8 @@ type CreateInput = {
   record?: boolean;
   /** The page's viewport, headless only (fingerprint.ts withViewport). */
   viewport?: Viewport;
+  /** Set by the create for a recorded browser: the recorder's settings, taken once (recordings.ts). */
+  recorder?: RecorderSettings;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -513,6 +516,9 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     throw new BrowserError(503, 'browser_recording_unavailable', 'session recording needs object storage, which this region cannot reach right now');
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
+  // The recorder's settings, taken once: the guest gets them and the browser's row keeps the limits
+  // the control plane holds its recordings to, whatever the config says later.
+  if (input.record) input = { ...input, recorder: recorderSettings() };
   // A proxy, request signing, restricted CDP, recording and a viewport all need the current recipe's guest.
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.record || !!input.viewport);
   const id = `brw_${ulid()}`;
@@ -523,6 +529,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     metadata: input.metadata ?? null, record: !!input.record, viewport: input.viewport ?? null,
+    ...(input.recorder ? { recordingLimits: { maxSegmentMs: input.recorder.maxSegmentMs, maxSegmentBytes: input.recorder.maxSegmentBytes } } : {}),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -664,7 +671,7 @@ async function initialize(
     // Recording from before anything is loaded: a create that asked for it fails rather than hand
     // out a browser that does not record.
     if (input.record) {
-      try { await startRecorder(sid); }
+      try { await startRecorder(sid, input.recorder, restricted); }
       catch (e) {
         await failAndClean(auth, id, `session recording could not start: ${(e as Error).message}`);
         throw new BrowserError(502, 'browser_recording_failed', `session recording could not start in the browser: ${(e as Error).message}`);
@@ -847,7 +854,12 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
     throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
   }
   // A pause that kept memory resumes the recorder under the pause's hold: it records again at once.
-  if (row.record) await releasePauseHold(sid);
+  // An active handoff with block "all" is held first, so nothing it covers is recorded in between;
+  // if that hold is not acknowledged, the pause's stays and runs out by itself.
+  if (row.record) {
+    try { await reassertHandoffHold(sid); await releasePauseHold(sid); }
+    catch (e) { console.warn(`[browsers] recording of ${id} after a resume: ${(e as Error).message}; the pause's hold runs out by itself`); }
+  }
   return withCdp(await loadView(auth, id), await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
 

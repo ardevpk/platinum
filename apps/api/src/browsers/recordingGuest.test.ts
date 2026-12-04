@@ -4,10 +4,15 @@
 
 import { expect, test } from 'bun:test';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseMeta, holdCmd, releaseCmd, GUEST_ID_RE, REC_JS, recorderConfig, RECORDER_DEFAULTS, RELEASE_PAUSE_HOLD_CMD } from './recordingGuest';
+import {
+  parseMeta, holdCmd, releaseCmd, stageReadCmd, GUEST_ID_RE, REC_JS, REC_DIR, REC_UID, CTL_DIR, HOLDS_DIR, STAGE_DIR, MAX_CHUNK_BYTES,
+  PREPARE_DIR_CMD, recorderConfig, RECORDER_DEFAULTS, RELEASE_PAUSE_HOLD_CMD,
+} from './recordingGuest';
+import { BROWSER_TEMPLATE_BUILD } from './image';
+import { randomBytes } from 'node:crypto';
 
 const rec = createRequire(import.meta.url)('./guest/recorder.cjs');
 const now = Date.now();
@@ -32,21 +37,101 @@ test('a hold names its nonce and reason as arguments, never in the script; a bad
   const cmd = holdCmd({ until: now + 1000, reason: 'handoff', nonce: 'hnd_01ABC' }, 5);
   expect(cmd.slice(0, 2)).toEqual(['sh', '-c']);
   expect(cmd[2]).not.toContain('hnd_01ABC');
-  expect(cmd.slice(3)).toEqual(['recording-hold', '/var/lib/pt-browser-launch/rec.js', String(now + 1000), 'handoff', 'hnd_01ABC', '/var/lib/pt-recorder/hold', '/var/lib/pt-recorder/held']);
+  expect(cmd.slice(3)).toEqual(['recording-hold', '/var/lib/pt-browser-launch/rec.js', String(now + 1000), 'handoff', 'hnd_01ABC', HOLDS_DIR, '/var/lib/pt-recorder/held']);
   expect(() => holdCmd({ until: now, reason: 'handoff', nonce: 'a"; rm -rf /' }, 5)).toThrow();
   expect(() => releaseCmd('$(id)')).toThrow();
-  expect(releaseCmd('p01X').slice(3)).toEqual(['recording-release', 'p01X', '/var/lib/pt-recorder/hold']);
+  expect(releaseCmd('p01X').slice(3)).toEqual(['recording-release', 'p01X', HOLDS_DIR]);
+  // Holds live in root's directory, never in the recorder's.
+  expect(HOLDS_DIR.startsWith(`${CTL_DIR}/`)).toBe(true);
+  expect(HOLDS_DIR.startsWith('/var/lib/pt-recorder/')).toBe(false);
+});
+
+/** A guest command run here, its guest paths moved under `root` (the recorder file "installed"). */
+function runHere(cmd: string[], root: string) {
+  const map: Record<string, string> = { '/var/lib/pt-browser-launch/rec.js': join(root, 'rec.js'), [HOLDS_DIR]: join(root, 'holds'), '/var/lib/pt-recorder/held': join(root, 'held') };
+  return Bun.spawnSync(cmd.map((a) => map[a] ?? a)).exitCode;
+}
+function guestTree() {
+  const root = mkdtempSync(join(tmpdir(), 'rec-holds-'));
+  for (const d of ['holds', 'held']) mkdirSync(join(root, d));
+  writeFileSync(join(root, 'rec.js'), '// installed');
+  return root;
+}
+
+test('every hold is a file of its own: a pause\'s beside a handoff\'s, released one by one; only a pause\'s names the boot', () => {
+  const root = guestTree();
+  // Acknowledged at once (the recorder's part, played here), so each command returns 0.
+  writeFileSync(join(root, 'held', 'hnd_1'), '1'); writeFileSync(join(root, 'held', 'p01pause'), '1');
+  expect(runHere(holdCmd({ until: now + 600_000, reason: 'handoff', nonce: 'hnd_1' }, 1), root)).toBe(0);
+  expect(runHere(holdCmd({ until: now + 120_000, reason: 'paused', nonce: 'p01pause' }, 1), root)).toBe(0);
+  expect(readdirSync(join(root, 'holds')).sort()).toEqual(['hnd_1.json', 'p01pause.json']);
+  const handoff = JSON.parse(readFileSync(join(root, 'holds', 'hnd_1.json'), 'utf8'));
+  const pause = JSON.parse(readFileSync(join(root, 'holds', 'p01pause.json'), 'utf8'));
+  expect(handoff).toEqual({ until: now + 600_000, reason: 'handoff', nonce: 'hnd_1', boot: '' });
+  expect(pause.boot).toBe(readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim());
+  // A failed pause releases its own hold only; a resume releases pauses' and deletes' only.
+  expect(runHere(releaseCmd('p01pause'), root)).toBe(0);
+  expect(readdirSync(join(root, 'holds'))).toEqual(['hnd_1.json']);
+  expect(runHere(holdCmd({ until: now + 120_000, reason: 'paused', nonce: 'p01pause' }, 1), root)).toBe(0);
+  expect(runHere(holdCmd({ until: now + 120_000, reason: 'deleted', nonce: 'p01del' }, 0.2), root)).toBe(1);
+  expect(runHere(RELEASE_PAUSE_HOLD_CMD, root)).toBe(0);
+  expect(readdirSync(join(root, 'holds'))).toEqual(['hnd_1.json']);
+  // Not installed: nothing is written, and the caller is told (2).
+  rmSync(join(root, 'rec.js'));
+  expect(runHere(holdCmd({ until: now + 120_000, reason: 'paused', nonce: 'p02' }, 0.2), root)).toBe(2);
+  expect(readdirSync(join(root, 'holds'))).toEqual(['hnd_1.json']);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('a file of the recorder\'s is read without following a link, at most its cap and one block, into root\'s stage', () => {
+  expect(() => stageReadCmd('/etc/shadow', `${STAGE_DIR}/x`, 10)).toThrow();
+  expect(() => stageReadCmd(`${REC_DIR}/../etc/shadow`, `${STAGE_DIR}/x`, 10)).toThrow();
+  expect(() => stageReadCmd(`${REC_DIR}/a/000000.m4s`, '/tmp/x', 10)).toThrow();
+  const cmd = stageReadCmd(`${REC_DIR}/a/000000.m4s`, `${STAGE_DIR}/x`, MAX_CHUNK_BYTES);
+  expect(cmd[2]).toContain(`setpriv --reuid=${REC_UID} --regid=${REC_UID} --clear-groups -- dd if="$1" iflag=nofollow`);
+  // Here as this user (setpriv needs root): the same dd.
+  const root = mkdtempSync(join(tmpdir(), 'rec-stage-'));
+  const local = (file: string, stage: string, max: number) => Bun.spawnSync(['sh', '-c', stageReadCmd(`${REC_DIR}/x`, `${STAGE_DIR}/y`, max)[2]!.replace(/setpriv [^-]*-- (--clear-groups -- )?/, '').replace(/setpriv .*? -- dd/, 'dd'), 'recording-read', file, stage]).exitCode;
+  writeFileSync(join(root, 'chunk'), randomBytes(200_000));
+  symlinkSync(join(root, 'chunk'), join(root, 'link'));
+  expect(local(join(root, 'chunk'), join(root, 'out1'), MAX_CHUNK_BYTES)).toBe(0);
+  expect(readFileSync(join(root, 'out1')).equals(readFileSync(join(root, 'chunk')))).toBe(true);
+  expect(local(join(root, 'link'), join(root, 'out2'), MAX_CHUNK_BYTES)).not.toBe(0);
+  expect(statSync(join(root, 'out2')).size).toBe(0);
+  // At most the cap and one 64 KiB block: an endless file stops there, and is seen to be too large.
+  expect(local('/dev/zero', join(root, 'out3'), 100_000)).toBe(0);
+  expect(statSync(join(root, 'out3')).size).toBe((Math.ceil(100_000 / 65536) + 1) * 65536);
+  rmSync(root, { recursive: true, force: true });
 });
 
 test('the recorder ships as written and takes its settings from one JSON file', () => {
   // Frames are screenshots of the viewport as drawn. Never a screencast (it copies every frame a page
   // draws: an animating page lost a third of its frame rate on the guest), never a clip or any
-  // emulation (a page can see those change), never anything that reaches a page's script context.
+  // emulation (a page can see those change), never anything that reaches the page's own world:
+  // the one script it evaluates (document.visibilityState) runs in an isolated world of its own.
   const sent = [...REC_JS.matchAll(/send\('([A-Za-z]+\.[A-Za-z]+)'/g)].map((m) => m[1]).sort();
-  expect([...new Set(sent)]).toEqual(['Page.captureScreenshot', 'Target.attachToTarget', 'Target.detachFromTarget', 'Target.getTargets', 'Target.setDiscoverTargets']);
+  expect([...new Set(sent)]).toEqual(['Page.captureScreenshot', 'Page.createIsolatedWorld', 'Runtime.evaluate', 'Target.attachToTarget', 'Target.detachFromTarget', 'Target.getTargets', 'Target.setDiscoverTargets']);
   const code = REC_JS.split('\n').filter((l) => !l.trimStart().startsWith('//') && !l.trimStart().startsWith('*')).join('\n');
-  for (const never of ['startScreencast', 'Emulation.', 'clip:', 'Runtime.', 'Debugger.', 'DOM.', 'Page.enable', 'addScriptToEvaluate']) expect(code).not.toContain(never);
-  expect(JSON.parse(recorderConfig(RECORDER_DEFAULTS))).toEqual({ dir: '/var/lib/pt-recorder', ...RECORDER_DEFAULTS });
+  for (const never of ['startScreencast', 'Emulation.', 'clip:', 'Runtime.enable', 'Runtime.callFunctionOn', 'Debugger.', 'DOM.', 'Page.enable', 'addScriptToEvaluate', 'bringToFront', 'activateTarget']) expect(code).not.toContain(never);
+  const evaluates = [...code.matchAll(/send\('Runtime\.evaluate', \{([^}]*)\}/g)].map((m) => m[1]!);
+  expect(evaluates).toEqual([" expression: 'document.visibilityState', contextId: tab.ctx, returnByValue: true, silent: true "]);
+  expect(JSON.parse(recorderConfig(RECORDER_DEFAULTS))).toEqual({ dir: '/var/lib/pt-recorder', holdsDir: HOLDS_DIR, ...RECORDER_DEFAULTS });
+  expect(JSON.parse(recorderConfig(RECORDER_DEFAULTS, true))).toMatchObject({ restricted: true, filterFile: '/var/lib/pt-browser-launch/cdp-filter.cjs' });
+  // The recorder's own user, not `nobody` (the proxy forwarder's), in the template that runs it.
+  expect(BROWSER_TEMPLATE_BUILD.entrypoint.includes(`setpriv --reuid=${REC_UID} --regid=${REC_UID} --clear-groups -- nice -n 10 node `)).toBe(true);
+  expect(BROWSER_TEMPLATE_BUILD.entrypoint.includes('--reuid=nobody --regid=nogroup --clear-groups -- nice')).toBe(false);
+  expect(PREPARE_DIR_CMD[2]).toContain(`chown -h ${REC_UID}:${REC_UID} /var/lib/pt-recorder`);
+  expect(PREPARE_DIR_CMD[2]).toContain(`chown -h root:root ${CTL_DIR} ${HOLDS_DIR} ${STAGE_DIR}`);
+});
+
+test('the capture interval carries up to a fifth of it at random either way', () => {
+  expect(rec.jittered(1000, 0)).toBe(800);
+  expect(rec.jittered(1000, 1)).toBe(1200);
+  expect(rec.jittered(1000, 0.5)).toBe(1000);
+  const seen = new Set(Array.from({ length: 200 }, () => rec.jittered(200)));
+  expect(Math.min(...seen)).toBeGreaterThanOrEqual(160);
+  expect(Math.max(...seen)).toBeLessThanOrEqual(240);
+  expect(seen.size).toBeGreaterThan(20);
 });
 
 test('Matroska: sizes as EBML varints, and one block per frame with its time and the keyframe flag', () => {
@@ -82,18 +167,18 @@ test('whole MP4 boxes: a chunk is cut only after a whole fragment, and a torn bo
   expect(rec.wholeBoxes(bad, true)).toBe(0);
 });
 
-test('a resume removes a pause\'s hold, never a handoff\'s; the file is an argument', () => {
-  expect(RELEASE_PAUSE_HOLD_CMD.slice(3)).toEqual(['recording-resume', '/var/lib/pt-recorder/hold']);
-  const dir = mkdtempSync(join(tmpdir(), 'rec-hold-')), hold = join(dir, 'hold');
+test('a resume removes a pause\'s hold, never a handoff\'s; the directory is an argument', () => {
+  expect(RELEASE_PAUSE_HOLD_CMD.slice(3)).toEqual(['recording-resume', HOLDS_DIR]);
+  const root = guestTree();
   const left = (reason: string) => {
-    writeFileSync(hold, JSON.stringify({ until: now + 60_000, reason, nonce: 'n1', boot: 'b' }));
-    expect(Bun.spawnSync([...RELEASE_PAUSE_HOLD_CMD.slice(0, 4), hold]).exitCode).toBe(0);
-    return existsSync(hold);
+    writeFileSync(join(root, 'holds', 'n1.json'), JSON.stringify({ until: now + 60_000, reason, nonce: 'n1', boot: 'b' }));
+    expect(runHere(RELEASE_PAUSE_HOLD_CMD, root)).toBe(0);
+    return existsSync(join(root, 'holds', 'n1.json'));
   };
   expect({ paused: left('paused'), deleted: left('deleted'), handoff: left('handoff') }).toEqual({ paused: false, deleted: false, handoff: true });
-  rmSync(hold, { force: true });
-  expect(Bun.spawnSync([...RELEASE_PAUSE_HOLD_CMD.slice(0, 4), hold]).exitCode).toBe(0);
-  rmSync(dir, { recursive: true, force: true });
+  rmSync(join(root, 'holds', 'n1.json'), { force: true });
+  expect(runHere(RELEASE_PAUSE_HOLD_CMD, root)).toBe(0);
+  rmSync(root, { recursive: true, force: true });
 });
 
 test('a pause that kept memory: a wall clock stepped away from the monotonic one ends the recording where the guest stopped', () => {

@@ -36,6 +36,7 @@ import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
 import { BrowserError, cdpUrl } from './service';
 import { holdRecorder, releaseRecorder } from './recordingCollect';
+import { HANDOFF_HOLD_MARGIN_MS } from './recordingGuest';
 import type { HandoffBlock, LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
@@ -250,7 +251,9 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   // link is answered only once it has acknowledged, so nothing the person does is recorded. A
   // recorder that does not acknowledge fails the handoff rather than record it.
   if (input.block === 'all' && row.record) {
-    try { await holdRecorder(sid, { until: expiresAt * 1000, reason: 'handoff', nonce: hid }); }
+    // Its own file, naming no boot: it holds across a pause or a restart of the recorder, until the
+    // handoff's end and a margin (recordingGuest.ts HANDOFF_HOLD_MARGIN_MS).
+    try { await holdRecorder(sid, { until: expiresAt * 1000 + HANDOFF_HOLD_MARGIN_MS, reason: 'handoff', nonce: hid }); }
     catch (e) {
       await endHandoff(sid, hid, 'failed', 'the session recording could not be paused', { orgId: row.orgId, via: 'api' }).catch(() => null);
       throw new BrowserError(502, 'browser_recording_hold_failed', `the handoff was not started: the browser's session recording could not be paused (${(e as Error).message})`);

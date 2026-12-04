@@ -16,7 +16,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../image';
 import { fingerprintEnv, fingerprintFor } from '../fingerprint';
-import { holdCmd, releaseCmd } from '../recordingGuest';
+import { holdCmd, releaseCmd, HOLDS_DIR, RELEASE_PAUSE_HOLD_CMD } from '../recordingGuest';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -51,6 +51,12 @@ const PAGES: Record<string, string> = {
   '/anim': '<title>anim</title><body style="margin:0;background:#fff"><div id=b style="width:300px;height:300px;background:#ff0000;position:absolute"></div>'
     + '<script>let x=0;setInterval(()=>{x=(x+9)%900;b.style.left=x+"px"},50)</script></body>',
   '/probe': '<title>probe</title><body><p>probe</p></body>',
+  '/blue': '<title>blue</title><body style="margin:0;background:#0000ff"><h1 style="color:#fff">blue</h1></body>',
+  // A tab that moves itself without pause (it changes its URL every 300 ms, as a background page
+  // may), red, and counts the animation frames it is given while it reads itself as hidden.
+  '/red': '<title>red</title><body style="margin:0;background:#ff0000"><h1>red</h1><script>'
+    + 'window.__hiddenRaf=0;let n=0;(function f(){if(document.hidden)__hiddenRaf++;requestAnimationFrame(f)})();'
+    + 'setInterval(()=>history.replaceState(null,"","/red?n="+(++n)),300);</script></body>',
   // Logs every event a page gets when it is shown, hidden, focused or resized, and the time of
   // every animation frame it draws (it redraws on each, so the recorder casts, then polls it).
   '/observer': '<title>observer</title><body style="margin:0;background:#fff"><div id=b style="width:200px;height:200px;background:#0a0;position:absolute"></div><script>'
@@ -86,7 +92,10 @@ type Recorder = { dir: string; proc: ReturnType<typeof Bun.spawn>; stop: (sig?: 
 async function startRecorder(name: string, extra: object = {}, dir = join(root, name), nodeArgs: string[] = []): Promise<Recorder> {
   mkdirSync(dir, { recursive: true });
   const cfg = join(root, `${name}.json`);
-  writeFileSync(cfg, JSON.stringify({ dir, chromiumPort: CHROMIUM_PORT, chunkMs: 1500, ffmpeg, ...extra }));
+  // Its holds directory and the "installed" marker the control plane's hold command looks for (guestCmd).
+  mkdirSync(`${dir}-holds`, { recursive: true });
+  writeFileSync(`${dir}-rec.js`, '// the recorder is installed');
+  writeFileSync(cfg, JSON.stringify({ dir, holdsDir: `${dir}-holds`, chromiumPort: CHROMIUM_PORT, chunkMs: 1500, ffmpeg, ...extra }));
   rmSync(join(dir, '.ready'), { force: true });
   // Its own process group, so a kill takes its ffmpeg too.
   // Its log beside its directory, for a failure to show.
@@ -105,6 +114,9 @@ function frameTimes(file: string): number[] {
   const r = Bun.spawnSync([ffprobe!, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', file]);
   return r.stdout.toString().trim().split('\n').filter(Boolean).map(Number).sort((a, b) => a - b);
 }
+/** A control-plane command (recordingGuest.ts) run here against recorder `dir`'s files. */
+const guestCmd = (cmd: string[], dir: string) => cmd.map((a) => a === '/var/lib/pt-browser-launch/rec.js' ? `${dir}-rec.js`
+  : a === HOLDS_DIR ? `${dir}-holds` : a === '/var/lib/pt-recorder/held' ? join(dir, 'held') : a);
 const recordings = (dir: string) => readdirSync(dir).filter((n) => /^\d{13}-[0-9a-z]{4}$/.test(n)).sort();
 const meta = (dir: string, id: string) => JSON.parse(readFileSync(join(dir, id, 'meta.json'), 'utf8'));
 /** The recording's chunks joined: the MP4 the control plane serves. */
@@ -176,10 +188,14 @@ async function look() {
   const before = agent.events.length;
   await agent.send('Page.reload', {}, session);
   await Bun.sleep(600);
-  const contexts = agent.events.slice(before).filter((e) => e.method === 'Runtime.executionContextCreated' && e.sessionId === session).length;
+  const created = agent.events.slice(before).filter((e) => e.method === 'Runtime.executionContextCreated' && e.sessionId === session);
+  // The page's own world, and any other: the recorder reads visibility in an isolated world of its
+  // own, which a client with Runtime enabled is told of (type "isolated"), and a page never sees.
+  const contexts = created.filter((e) => e.params.context.auxData?.isDefault).length;
+  const others = created.filter((e) => !e.params.context.auxData?.isDefault).map((e) => e.params.context.auxData?.type);
   const self = (await agent.send('Runtime.evaluate', { expression: SELF, awaitPromise: true, returnByValue: true }, session)).result.value;
   const targets = (await agent.send('Target.getTargets')).targetInfos.map((t: any) => `${t.type}:${t.url}`).sort();
-  return { self, contexts, targets };
+  return { self, contexts, others, targets };
 }
 
 test.skipIf(skip)('a page sees nothing of the recorder: its view of itself, the client\'s view of the browser and its screencast are the same', async () => {
@@ -201,7 +217,7 @@ test.skipIf(skip)('a page sees nothing of the recorder: its view of itself, the 
   const recs = recordings(r.dir);
   if (!recs.length) console.log(`[recorder e2e] no recording; the recorder said: ${recorderLog(r.dir)}`);
   expect(recs.length).toBeGreaterThanOrEqual(1);
-  console.log(`[recorder e2e] page view without/with recorder: raf ${without.self.raf}/${withIt.self.raf}, contexts ${without.contexts}/${withIt.contexts}, `
+  console.log(`[recorder e2e] page view without/with recorder: raf ${without.self.raf}/${withIt.self.raf}, page contexts ${without.contexts}/${withIt.contexts} (isolated beside them ${without.others.length}/${withIt.others.length}), `
     + `targets ${without.targets.length}/${withIt.targets.length}; client screencast frames beside it: ${frames}; recordings: ${recs.length}`);
 
   const { raf: rafWithout, ...selfWithout } = without.self;
@@ -211,6 +227,7 @@ test.skipIf(skip)('a page sees nothing of the recorder: its view of itself, the 
   // The page keeps drawing at its own rate (60 Hz, give or take a frame or two of timer jitter).
   expect(Math.abs(rafWith - rafWithout)).toBeLessThanOrEqual(6);
   expect(withIt.contexts).toBe(without.contexts);
+  expect(withIt.others.every((t: string) => t === 'isolated')).toBe(true);
   expect(withIt.targets).toEqual(without.targets);
   expect(frames).toBeGreaterThanOrEqual(3);
 }, 60_000);
@@ -251,10 +268,7 @@ test.skipIf(skip)('a hold ends the recording and nothing is recorded until it is
   await go('/anim');
   const r = await startRecorder('hold');
   await Bun.sleep(1500);
-  const recJs = join(root, 'rec.js');
-  writeFileSync(recJs, '// the recorder is installed');
-  const asHere = (cmd: string[]) => cmd.map((a) => a === '/var/lib/pt-browser-launch/rec.js' ? recJs
-    : a === '/var/lib/pt-recorder/hold' ? join(r.dir, 'hold') : a === '/var/lib/pt-recorder/held' ? join(r.dir, 'held') : a);
+  const asHere = (cmd: string[]) => guestCmd(cmd, r.dir);
   const held = run(asHere(holdCmd({ until: Date.now() + 60_000, reason: 'handoff', nonce: 'hnd_e2e' }, 10)));
   expect(held).toBe(0);
   const [first] = recordings(r.dir);
@@ -264,11 +278,11 @@ test.skipIf(skip)('a hold ends the recording and nothing is recorded until it is
   await Bun.sleep(2000);
   expect(recordings(r.dir)).toEqual([first!]);
   expect(run(asHere(releaseCmd('hnd_e2e')))).toBe(0);
-  expect(existsSync(join(r.dir, 'hold'))).toBe(false);
+  expect(existsSync(join(`${r.dir}-holds`, 'hnd_e2e.json'))).toBe(false);
   for (let i = 0; i < 30 && recordings(r.dir).length < 2; i++) await Bun.sleep(100);
   expect(recordings(r.dir).length).toBe(2);
   // A recorder that is not installed acknowledges nothing and holds nothing: exit 2.
-  rmSync(recJs);
+  rmSync(`${r.dir}-rec.js`);
   expect(run(asHere(holdCmd({ until: Date.now() + 60_000, reason: 'paused', nonce: 'p2' }, 1)))).toBe(2);
   await r.stop();
   expect(probe(mp4Of(r.dir, first!)).codec).toBe('h264');
@@ -347,10 +361,7 @@ async function observe(withRecorder: boolean) {
   phases.attach = [attachAt, await t()];
   await phase('first second', 1000);
   await phase('recording', 2000);
-  const hold = join(root, `${name}-rec.js`);
-  writeFileSync(hold, '// the recorder is installed');
-  const asHere = (cmd: string[]) => cmd.map((a) => a === '/var/lib/pt-browser-launch/rec.js' ? hold
-    : a === '/var/lib/pt-recorder/hold' ? join(r?.dir ?? root, 'hold') : a === '/var/lib/pt-recorder/held' ? join(r?.dir ?? root, 'held') : a);
+  const asHere = (cmd: string[]) => guestCmd(cmd, r!.dir);
   const holdAt = await t();
   if (r) expect(run(asHere(holdCmd({ until: Date.now() + 60_000, reason: 'handoff', nonce: 'obs' }, 10)))).toBe(0);
   await phase('held', 1500);
@@ -433,10 +444,7 @@ Date.now = () => { const t = real(); if (t - at > 50) { at = t; try { off = Numb
   const r = await startRecorder('step', { chunkMs: 1000 }, dir, ['--require', shim]);
   await Bun.sleep(2500);
   // A pause hold as pauseBrowser leaves it (the recorder acknowledges it), then the "resume".
-  const recJs = join(root, 'step-rec.js');
-  writeFileSync(recJs, '// the recorder is installed');
-  const asHere = (cmd: string[]) => cmd.map((a) => a === '/var/lib/pt-browser-launch/rec.js' ? recJs
-    : a === '/var/lib/pt-recorder/hold' ? join(dir, 'hold') : a === '/var/lib/pt-recorder/held' ? join(dir, 'held') : a);
+  const asHere = (cmd: string[]) => guestCmd(cmd, dir);
   // First a step with no hold (the idle timeout and the maximum run time stop a guest without one).
   const before = Date.now();
   writeFileSync(shift, String(3_600_000));
@@ -450,12 +458,19 @@ Date.now = () => { const t = real(); if (t - at > 50) { at = t; try { off = Numb
   expect(second).toBeDefined();
   expect(meta(dir, second!).started_at).toBeGreaterThanOrEqual(before + 3_600_000);
   // Then a pause's hold, acknowledged, and a second step within its life (in the recorder's clock,
-  // now an hour ahead): the hold is gone and it records again at once.
+  // now an hour ahead): that stop is over, so the hold no longer holds and it records again at once.
+  // The file stays (root's directory); the resume's RELEASE_PAUSE_HOLD_CMD removes it.
   expect(run(asHere(holdCmd({ until: Date.now() + 3 * 3_600_000, reason: 'paused', nonce: 'p01step' }, 10)))).toBe(0);
-  expect(existsSync(join(dir, 'hold'))).toBe(true);
   writeFileSync(shift, String(7_200_000));
-  for (let i = 0; i < 40 && (existsSync(join(dir, 'hold')) || recordings(dir).length < 3); i++) await Bun.sleep(100);
-  expect(existsSync(join(dir, 'hold'))).toBe(false);
+  for (let i = 0; i < 40 && recordings(dir).length < 3; i++) await Bun.sleep(100);
+  expect(recordings(dir).length).toBe(3);
+  expect(existsSync(join(`${dir}-holds`, 'p01step.json'))).toBe(true);
+  expect(run(asHere(RELEASE_PAUSE_HOLD_CMD))).toBe(0);
+  expect(existsSync(join(`${dir}-holds`, 'p01step.json'))).toBe(false);
+  // A handoff's hold is not lifted by a step: a person may still be typing.
+  expect(run(asHere(holdCmd({ until: Date.now() + 5 * 3_600_000, reason: 'handoff', nonce: 'hnd_step' }, 10)))).toBe(0);
+  writeFileSync(shift, String(10_800_000));
+  await Bun.sleep(2000);
   expect(recordings(dir).length).toBe(3);
   await r.stop();
   const p = probe(mp4Of(dir, first!));
@@ -463,3 +478,113 @@ Date.now = () => { const t = real(); if (t - at > 50) { at = t; try { off = Numb
   expect(p.codec).toBe('h264');
   expect(p.duration).toBeLessThan(10);
 }, 60_000);
+
+// ── review fixes: never a background tab, holds from the first instant, a deleted directory ──────
+
+/** Each frame of an MP4: its time (s) and its average colour. */
+function framesOf(file: string): { t: number; rgb: [number, number, number] }[] {
+  const times = frameTimes(file);
+  const r = Bun.spawnSync([ffmpeg!, '-v', 'error', '-i', file, '-vf', 'scale=1:1', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+  const b = r.stdout;
+  return times.map((t, i) => ({ t, rgb: [b[i * 3]!, b[i * 3 + 1]!, b[i * 3 + 2]!] as [number, number, number] }));
+}
+
+/** The agent opens a red tab that keeps moving itself, then a blue one in front of it: what the red
+ *  one counted of animation frames while hidden, and (with the recorder) every frame recorded after
+ *  the blue one opened. */
+async function backgroundTab(withRecorder: boolean) {
+  await go('/blue');
+  const r = withRecorder ? await startRecorder(`bgtab-${Date.now()}`) : null;
+  await Bun.sleep(800);
+  const { targetId: red } = await agent.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/red` });
+  await Bun.sleep(1200);
+  const blueAt = Date.now();
+  const { targetId: blue } = await agent.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}/blue` });
+  await Bun.sleep(6000);
+  if (r) await r.stop();
+  const { sessionId: rs } = await agent.send('Target.attachToTarget', { targetId: red, flatten: true });
+  const hiddenRaf = (await agent.send('Runtime.evaluate', { expression: 'window.__hiddenRaf', returnByValue: true }, rs)).result.value as number;
+  await agent.send('Target.closeTarget', { targetId: blue });
+  await agent.send('Target.closeTarget', { targetId: red });
+  await agent.send('Target.activateTarget', { targetId: tab });
+  if (!r) return { hiddenRaf, after: [] as { t: number; rgb: [number, number, number] }[], log: '' };
+  const after: { t: number; rgb: [number, number, number] }[] = [];
+  for (const id of recordings(r.dir)) {
+    const m = meta(r.dir, id);
+    for (const f of framesOf(mp4Of(r.dir, id))) if (m.started_at + f.t * 1000 > blueAt + 700) after.push(f);
+  }
+  return { hiddenRaf, after, log: recorderLog(r.dir) };
+}
+
+test.skipIf(skip)('a background tab that keeps moving itself is never recorded, and never drawn while it is hidden', async () => {
+  const without = await backgroundTab(false);
+  const withIt = await backgroundTab(true);
+  const red = withIt.after.filter((f) => f.rgb[0] > 150 && f.rgb[2] < 100).length;
+  const blue = withIt.after.filter((f) => f.rgb[2] > 150 && f.rgb[0] < 100).length;
+  console.log(`[recorder e2e] background tab: animation frames it ran while hidden without/with the recorder ${without.hiddenRaf}/${withIt.hiddenRaf}; frames after the front tab opened: ${blue} blue (front), ${red} red (background)`);
+  expect(withIt.hiddenRaf).toBe(without.hiddenRaf);
+  expect(red).toBe(0);
+  expect(blue).toBeGreaterThanOrEqual(1);
+}, 60_000);
+
+test.skipIf(skip)('holds are in force from the first instant: a handoff\'s outlives a pause\'s release and a restart; a pause\'s from another boot holds nothing', async () => {
+  await go('/anim');
+  const dir = join(root, 'holds-e2e');
+  mkdirSync(`${dir}-holds`, { recursive: true });
+  // Before the recorder runs: an active handoff's hold (no boot) and a pause's from a boot before this one.
+  writeFileSync(join(`${dir}-holds`, 'hnd_live.json'), JSON.stringify({ until: Date.now() + 600_000, reason: 'handoff', nonce: 'hnd_live', boot: '' }));
+  writeFileSync(join(`${dir}-holds`, 'p01old.json'), JSON.stringify({ until: Date.now() + 600_000, reason: 'paused', nonce: 'p01old', boot: 'a-boot-before-this-one' }));
+  const r = await startRecorder('holds-e2e', {}, dir);
+  await Bun.sleep(2000);
+  expect(recordings(dir)).toEqual([]);
+  // A pause during the handoff, its hold lifted by the resume: the handoff's still holds.
+  expect(run(guestCmd(holdCmd({ until: Date.now() + 120_000, reason: 'paused', nonce: 'p01now' }, 5), dir))).toBe(0);
+  expect(run(guestCmd(RELEASE_PAUSE_HOLD_CMD, dir))).toBe(0);
+  expect(readdirSync(`${dir}-holds`).sort()).toEqual(['hnd_live.json']);
+  await Bun.sleep(1500);
+  expect(recordings(dir)).toEqual([]);
+  // The guest stops under it and starts again (a pause that did not keep memory): still nothing.
+  await r.stop(9);
+  const r2 = await startRecorder('holds-e2e', {}, dir);
+  await Bun.sleep(2000);
+  expect(recordings(dir)).toEqual([]);
+  // The handoff ends: recording starts.
+  expect(run(guestCmd(releaseCmd('hnd_live'), dir))).toBe(0);
+  for (let i = 0; i < 40 && recordings(dir).length < 1; i++) await Bun.sleep(100);
+  console.log(`[recorder e2e] holds: nothing recorded for 5.5 s under a handoff's hold across a pause's release and a restart; recordings after it ended: ${recordings(dir).length}`);
+  expect(recordings(dir).length).toBe(1);
+  await r2.stop();
+}, 60_000);
+
+test.skipIf(skip)('a recording deleted under the recorder ends there, and the next one starts; the recorder keeps running', async () => {
+  await go('/anim');
+  const r = await startRecorder('deleted', { chunkMs: 500 });
+  await Bun.sleep(2000);
+  const [first] = recordings(r.dir);
+  expect(first).toBeDefined();
+  rmSync(join(r.dir, first!), { recursive: true, force: true });
+  for (let i = 0; i < 50 && recordings(r.dir).length < 1; i++) await Bun.sleep(100);
+  await Bun.sleep(1500);
+  const alive = r.proc.exitCode === null;
+  const after = recordings(r.dir);
+  console.log(`[recorder e2e] deleted under it: alive ${alive}, recordings after ${JSON.stringify(after)}; it said: ${recorderLog(r.dir).split(' | ').filter((l) => /deleted|exited|Error/.test(l)).join(' | ')}`);
+  expect(alive).toBe(true);
+  expect(after.length).toBe(1);
+  expect(after[0]).not.toBe(first);
+  expect(recorderLog(r.dir)).toContain('its directory was deleted');
+  await r.stop();
+  expect(probe(mp4Of(r.dir, after[0]!)).codec).toBe('h264');
+}, 30_000);
+
+test.skipIf(skip)('a restricted browser records only the tabs its CDP clients may use: not one on a private address', async () => {
+  await go('/anim');
+  const r = await startRecorder('restricted', { restricted: true, filterFile: join(import.meta.dir, 'cdp-filter.cjs') });
+  await Bun.sleep(2500);
+  const onPrivate = recordings(r.dir).length;
+  await agent.send('Page.navigate', { url: 'data:text/html,<body style="margin:0;background:%230000ff"><h1>public</h1></body>' }, session);
+  for (let i = 0; i < 40 && recordings(r.dir).length < 1; i++) await Bun.sleep(100);
+  console.log(`[recorder e2e] restricted: recordings while the tab was on 127.0.0.1 ${onPrivate}, after it moved to a data: page ${recordings(r.dir).length}`);
+  expect(onPrivate).toBe(0);
+  expect(recordings(r.dir).length).toBe(1);
+  await r.stop();
+}, 30_000);

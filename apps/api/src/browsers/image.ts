@@ -416,11 +416,12 @@ const HEADFUL_CAPTURE_HOLD = captureHold(true);
 const HEADFUL_FILES: Record<string, string> = { 'display.sh': HEADFUL_DISPLAY, 'hold.sh': HEADFUL_CAPTURE_HOLD };
 
 /** Session recording (recordings.ts): while the create's recorder file is in the launch directory
- *  (recordingGuest.ts REC_JS_FILE, root's), it runs as `nobody` at the lowest CPU priority node
- *  can be given here, restarted on its own; a guest without the file starts nothing. After the
- *  capture hold, so a template's builder never has one. */
+ *  (recordingGuest.ts REC_JS_FILE, root's), it runs as uid and gid 64999 (recordingGuest.ts REC_UID,
+ *  no account and no other process: not `nobody`, which the proxy forwarder runs as) at nice 10,
+ *  restarted on its own; a guest without the file starts nothing. After the capture hold, so a
+ *  template's builder never has one. */
 const RECORDER_LOOP = `(while :; do
-  [ -f $L/rec.js ] && { setpriv --reuid=nobody --regid=nogroup --clear-groups -- nice -n 10 node $L/rec.js $L/rec.json; echo "[pt-browser] the recorder exited ($?)"; }
+  [ -f $L/rec.js ] && { setpriv --reuid=64999 --regid=64999 --clear-groups -- nice -n 10 node $L/rec.js $L/rec.json; echo "[pt-browser] the recorder exited ($?)"; }
   sleep 1
 done) &
 `;

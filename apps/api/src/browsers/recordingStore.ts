@@ -42,11 +42,11 @@ export function recordingStore(bucket?: string): RecordingStore | null {
 }
 
 /** A store in memory, for tests. */
-export function memoryRecordingStore(bucket = 'mem-bucket'): RecordingStore & { objects: Map<string, Uint8Array>; deleted: string[]; failPuts: number } {
+export function memoryRecordingStore(bucket = 'mem-bucket'): RecordingStore & { objects: Map<string, Uint8Array>; deleted: string[]; failPuts: number; failDeletes: number } {
   const objects = new Map<string, Uint8Array>();
   const deleted: string[] = [];
   const store = {
-    bucket, objects, deleted, failPuts: 0,
+    bucket, objects, deleted, failPuts: 0, failDeletes: 0,
     keyFor: (o: string, b: string, r: string, seq: number) => `test/browser-recordings/${o}/${b}/${r}/${seq}-${randomBytes(4).toString('hex')}.ptrc`,
     async put(key: string, body: Uint8Array) {
       if (store.failPuts > 0) { store.failPuts--; throw new Error('put refused (test)'); }
@@ -57,7 +57,10 @@ export function memoryRecordingStore(bucket = 'mem-bucket'): RecordingStore & { 
       if (!b) throw new Error(`no such object: ${key}`);
       return b.subarray(start, Math.min(end, b.length));
     },
-    async delete(key: string) { deleted.push(key); objects.delete(key); },
+    async delete(key: string) {
+      if (store.failDeletes > 0) { store.failDeletes--; throw new Error('delete refused (test)'); }
+      deleted.push(key); objects.delete(key);
+    },
   };
   return store;
 }

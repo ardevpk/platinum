@@ -3,17 +3,20 @@
 --
 -- browser_recordings and browser_recording_chunks are REGIONAL (db/ownership.ts), with the
 -- browsers they record; the video is in the region's bucket, sealed per recording. browsers gains
--- three columns: `record` (false for every existing browser, a catalog-only ADD COLUMN with a
--- constant default), the collector's lease and the create's `viewport` (both nullable, no default).
+-- four columns: `record` (false for every existing browser, a catalog-only ADD COLUMN with a
+-- constant default), the collector's lease, the create's `viewport` and the recorder limits it was
+-- created with (all nullable, no default).
 --
 -- Storage billing: a recording's sealed bytes bill as stored GiB-hours through the volume meter,
+-- read from billed_bytes, which the collector copies from stored_bytes every 10 minutes and when the
+-- recording ends (one interval every few minutes, not one per 2 MiB chunk),
 -- like a Worker folder: resource_kind 'browser_recording', source 'browser_recordings', at
 -- billing.volume_gib_hour_micros, charged only once billing.browser_recording_charge_enabled is
 -- on (a new charge, shipped off: recorded in receipts and GET /v1/billing/events at $0 until then).
 -- The hand-written part below follows 0165: the interval CHECKs gain the new kind and source
 -- (NOT VALID, each a superset of the one it replaces), volume_billing_record() is 0165's with one
 -- more source, volume_billing_capture_config() records the new key in every epoch, and a trigger
--- on browser_recordings feeds the meter on the columns billing reads.
+-- on browser_recordings feeds the meter on the columns billing reads (billed_bytes, deleted_at).
 --
 -- Numbered 0230, clear of the open PRs that claim 0221-0229.
 CREATE TABLE IF NOT EXISTS "browser_recording_chunks" (
@@ -41,6 +44,8 @@ CREATE TABLE IF NOT EXISTS "browser_recordings" (
 	"height" integer,
 	"bytes" bigint DEFAULT 0 NOT NULL,
 	"stored_bytes" bigint DEFAULT 0 NOT NULL,
+	"billed_bytes" bigint DEFAULT 0 NOT NULL,
+	"billed_at" timestamp with time zone,
 	"chunks" integer DEFAULT 0 NOT NULL,
 	"bucket" text NOT NULL,
 	"key_enc" jsonb,
@@ -53,6 +58,7 @@ CREATE TABLE IF NOT EXISTS "browser_recordings" (
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "record" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "recording_lease_until" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "viewport" jsonb;--> statement-breakpoint
+ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "recording_limits" jsonb;--> statement-breakpoint
 DO $$ BEGIN
  ALTER TABLE "browser_recording_chunks" ADD CONSTRAINT "browser_recording_chunks_recording_id_browser_recordings_id_fk" FOREIGN KEY ("recording_id") REFERENCES "public"."browser_recordings"("id") ON DELETE no action ON UPDATE no action;
 EXCEPTION
@@ -74,7 +80,8 @@ END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS "browser_recordings_browser_guest_uniq" ON "browser_recordings" USING btree ("browser_id","guest_id");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "browser_recordings_browser_started_idx" ON "browser_recordings" USING btree ("browser_id","started_at");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "browser_recordings_expiry_idx" ON "browser_recordings" USING btree ("expires_at") WHERE "browser_recordings"."deleted_at" is null;--> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "browser_recordings_open_idx" ON "browser_recordings" USING btree ("browser_id") WHERE "browser_recordings"."ended_at" is null and "browser_recordings"."deleted_at" is null;
+CREATE INDEX IF NOT EXISTS "browser_recordings_open_idx" ON "browser_recordings" USING btree ("browser_id") WHERE "browser_recordings"."ended_at" is null and "browser_recordings"."deleted_at" is null;--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "browser_recordings_org_live_idx" ON "browser_recordings" USING btree ("org_id") WHERE "browser_recordings"."deleted_at" is null;
 --> statement-breakpoint
 ALTER TABLE volume_billing_intervals DROP CONSTRAINT IF EXISTS volume_billing_intervals_kind_ck;--> statement-breakpoint
 ALTER TABLE volume_billing_intervals ADD CONSTRAINT volume_billing_intervals_kind_ck
@@ -83,7 +90,8 @@ ALTER TABLE volume_billing_intervals DROP CONSTRAINT IF EXISTS volume_billing_in
 ALTER TABLE volume_billing_intervals ADD CONSTRAINT volume_billing_intervals_source_ck
  CHECK (source_kind IN ('volumes','volume_snapshots','sandbox_scratch_disks','worker_storage_usage','browser_recordings')) NOT VALID;--> statement-breakpoint
 -- volume_billing_record() from 0165 with ONE change: the browser_recordings source. A recording
--- bills its sealed bytes while it is not deleted. Everything else is verbatim.
+-- bills its sealed bytes (as last copied to billed_bytes) while it is not deleted. Everything else
+-- is verbatim.
 CREATE OR REPLACE FUNCTION volume_billing_record(source text, row_data jsonb, removed boolean DEFAULT false)
  RETURNS void LANGUAGE plpgsql AS $$
 DECLARE rid text; org text; kind text; billable bigint; active boolean := false; at_time timestamptz;
@@ -118,7 +126,7 @@ BEGIN
  ELSIF source = 'browser_recordings' THEN
   org := row_data->>'org_id';
   kind := 'browser_recording';
-  billable := greatest(0,coalesce((row_data->>'stored_bytes')::bigint,0));
+  billable := greatest(0,coalesce((row_data->>'billed_bytes')::bigint,0));
   active := row_data->>'deleted_at' IS NULL;
  ELSE RAISE EXCEPTION 'unsupported volume billing source %',source; END IF;
 
@@ -193,5 +201,5 @@ END $$;
 --> statement-breakpoint
 DROP TRIGGER IF EXISTS volume_billing_browser_recording_transition ON browser_recordings;--> statement-breakpoint
 CREATE TRIGGER volume_billing_browser_recording_transition
- AFTER INSERT OR DELETE OR UPDATE OF stored_bytes, deleted_at, org_id ON browser_recordings
+ AFTER INSERT OR DELETE OR UPDATE OF billed_bytes, deleted_at, org_id ON browser_recordings
  FOR EACH ROW EXECUTE FUNCTION volume_billing_capture_resource();

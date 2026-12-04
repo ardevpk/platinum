@@ -640,16 +640,16 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID/recordings/$RECORDING_ID" -H "Authoriz
 
 ### What is recorded
 
-The recording shows the tab the agent last opened, navigated or retitled, and follows it to a new tab. It is the picture the [live view](#live-view) shows, scaled to fit 1280x800. While the tab changes, the recorder takes up to 5 frames a second, and 2 a second once the tab has changed without pause for 3 seconds, such as a video. While the tab stays the same, the recorder looks every 2 seconds and stores nothing new. Recording costs CPU: on a browser's 2 vCPUs, a page that animates without pause used about 0.2 of a core more, and a still page full of text about 0.13. The video encoder runs at the lowest priority and yields to Chromium. While the browser's CPU is busy, the recorder takes one frame a second.
+The recording shows the visible tab the agent last opened, navigated or retitled, and follows it to a new tab. A tab in the background is never recorded, and while no tab is visible nothing is. It is the picture the [live view](#live-view) shows, scaled to fit 1280x800. While the tab changes, the recorder takes up to 5 frames a second, and 2 a second once the tab has changed without pause for 3 seconds, such as a video. While the tab stays the same, the recorder looks every 2 seconds and stores nothing new. Recording costs CPU: on a browser's 2 vCPUs, a page that animates without pause used about 0.2 of a core more, and a still page full of text about 0.13. The video encoder runs at the lowest priority and yields to Chromium. While the browser's CPU is busy, the recorder takes one frame a second.
 
-Pages cannot detect the recording. The recorder runs in the browser beside Chromium, outside every page. It takes screenshots of the tab as Chromium drew it. It runs no script in any page, enables no CDP domain, never starts a screencast (which slows a page that animates) and never emulates a size (which a page can see). With and without the recorder, a page sees the same events (visibility, focus, resize, its visual viewport), the same `visibilityState`, `hasFocus()`, size and globals, and it draws its animation frames at the same rate.
+Pages cannot detect the recording. The recorder runs in the browser beside Chromium, outside every page. It takes screenshots of the visible tab as Chromium drew it, and reads whether a tab is visible in a separate script world of its own that the page cannot see. It runs no script in the page's own world, never starts a screencast (which slows a page that animates), never emulates a size (which a page can see) and never takes a background tab (Chromium would draw it while it is hidden). Your CDP client may see that separate world as an extra execution context if it enables `Runtime`. With and without the recorder, a page sees the same events (visibility, focus, resize, its visual viewport), the same `visibilityState`, `hasFocus()`, size and globals, and it draws its animation frames at the same rate.
 
 ### When a recording starts and ends
 
 A recording starts when the browser starts running, and ends when:
 
 - the browser is paused, by you, its idle timeout or its maximum run time. Resuming starts a new recording.
-- a [handoff](#hand-off-to-a-person) with `block: "all"` starts. Nothing is recorded while the person types, and a new recording starts when the handoff ends. If the recording cannot be paused, the handoff is refused with `502 browser_recording_hold_failed`, so nothing the person types is recorded.
+- a [handoff](#hand-off-to-a-person) with `block: "all"` starts. Nothing is recorded while the person types, even if the browser is paused and resumed during the handoff, and a new recording starts when the handoff ends. If the recording cannot be paused, the handoff is refused with `502 browser_recording_hold_failed`, so nothing the person types is recorded. A handoff with `block: "input"` is recorded, like the screen the agent still sees.
 - it reaches 240 minutes or 1 GiB. The next one starts at once.
 - the browser is deleted. Its recordings are kept until they expire.
 
@@ -677,7 +677,7 @@ client.browsers.recordings.delete(browser["id"], rec["id"])
 pt browser recording rm brw_01... brec_01...
 ```
 
-Anyone who can read a browser (`browsers:read`) can list and watch its recordings. Deleting one needs `browsers:write`. A recording URL is a credential for its 6 hours: share it only with people who may watch the session. Recordings work with [restricted CDP](#restricted-cdp), proxies and saved profiles. They hold the screen only, never cookies, storage or request bodies. Storage of recordings is metered and appears in your billing events, currently at $0.
+Anyone who can read a browser (`browsers:read`) can list and watch its recordings. Deleting one needs `browsers:write`. A recording URL is a credential for its 6 hours, and only deleting the recording revokes it: share it only with people who may watch the session. Recordings work with [restricted CDP](#restricted-cdp), proxies and saved profiles. A restricted browser records only the tabs its CDP clients may use: public `http(s)` pages, `about:blank` and `data:` URLs. Recordings hold the screen only, never cookies, storage or request bodies. An organization keeps at most 100 GiB of recordings; past that, new video waits in the browser until older recordings are deleted or expire. Storage of recordings is metered and appears in your billing events, currently at $0.
 
 ## Delete a browser
 
@@ -1264,7 +1264,7 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Metadata filter keys per `list` | 5 |
 | Viewport | 500 to 1920 wide, 300 to 1080 high, headless only |
-| Recording | Up to 5 frames a second, scaled to fit 1280x800; 240 minutes or 1 GiB each; kept 7 days after it ends |
+| Recording | Up to 5 frames a second, scaled to fit 1280x800; 240 minutes or 1 GiB each; kept 7 days after it ends; 100 GiB stored per organization |
 | Recording URL lifetime | 6 hours |
 
 A browser is billed as a sandbox of its size. See [billing](billing.md).

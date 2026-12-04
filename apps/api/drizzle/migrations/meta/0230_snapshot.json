@@ -1,5 +1,5 @@
 {
-  "id": "44e33c54-0e3f-45a0-bfc3-2444b83c591d",
+  "id": "2fe70a4e-7b72-4da5-8e0f-3d4ba81f3af0",
   "prevId": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "version": "7",
   "dialect": "postgresql",
@@ -4484,6 +4484,19 @@
           "notNull": true,
           "default": 0
         },
+        "billed_bytes": {
+          "name": "billed_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "billed_at": {
+          "name": "billed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "chunks": {
           "name": "chunks",
           "type": "integer",
@@ -4601,6 +4614,22 @@
           ],
           "isUnique": false,
           "where": "\"browser_recordings\".\"ended_at\" is null and \"browser_recordings\".\"deleted_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "browser_recordings_org_live_idx": {
+          "name": "browser_recordings_org_live_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"browser_recordings\".\"deleted_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -4931,6 +4960,12 @@
         "recording_lease_until": {
           "name": "recording_lease_until",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recording_limits": {
+          "name": "recording_limits",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         }

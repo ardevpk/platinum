@@ -40,8 +40,16 @@ mock.module('../invmAgent', () => ({
   readFileStream: async (sid: string, path: string) => {
     const b = fs(sid).get(path);
     if (!b) throw new Error(`no such file: ${path}`);
-    reads.push(path);
     return { size: b.length, mode: 0o600, body: new Response(b).body!, stream: null, returned: b.length, eof: true };
+  },
+  // The staged read (recordingGuest.ts stageReadCmd): the recorder's file copied to root's stage.
+  execInvm: async (sid: string, cmd: string[]) => {
+    if (cmd[3] !== 'recording-read') return { ok: true, exit_code: 0, stdout: '' };
+    const b = fs(sid).get(cmd[4]!);
+    if (!b) return { ok: true, exit_code: 1, stdout: '' };
+    reads.push(cmd[4]!);
+    fs(sid).set(cmd[5]!, b.subarray(0, (Math.ceil(Number(/count=(\d+)/.exec(cmd[2]!)![1]) * 65536))));
+    return { ok: true, exit_code: 0, stdout: '' };
   },
   deletePath: async (sid: string, path: string, recurse = false) => {
     for (const p of [...fs(sid).keys()]) if (p === path || (recurse && p.startsWith(path + '/'))) fs(sid).delete(p);
@@ -52,7 +60,7 @@ mock.module('../invmAgent', () => ({
 const { memoryRecordingStore, setRecordingStoreForTests } = await import('./recordingStore');
 const store = memoryRecordingStore('rec-int-bucket');
 setRecordingStoreForTests(store);
-const { collect, settleOpen, sweepExpired, eraseRecording } = await import('./recordingCollect');
+const { collect, settleOpen, sweepExpired, eraseRecording, billStored } = await import('./recordingCollect');
 const { listRecordings, getRecording, deleteRecording, recordingResponse, mintRecordingToken, recordingUrl } = await import('./recordings');
 const { BrowserError } = await import('./service');
 const { K, loadConfig, setConfig, __resetPolicyForTest } = await import('../config');
@@ -178,7 +186,8 @@ dbTest('two collectors at once store each chunk once; a lying guest is bounded',
   put(b.sandboxId, chunkPath(bad, 0), randomBytes(10));
   const huge = gid();
   guestMeta(b.sandboxId, huge, { chunks: 1, bytes: 10 });
-  put(b.sandboxId, chunkPath(huge, 0), new Uint8Array(65 * 1024 * 1024));
+  // Over twice the recorder's 2 MiB chunk: not one of its chunks.
+  put(b.sandboxId, chunkPath(huge, 0), new Uint8Array(5 * 1024 * 1024));
   await collect(b);
   expect(fs(b.sandboxId).has(chunkPath(bad, 0))).toBe(true);
   const [h] = await pg`SELECT * FROM browser_recordings WHERE browser_id = ${b.id} AND guest_id = ${huge}`;
@@ -291,18 +300,116 @@ async function storageInterval() {
   guestMeta(b.sandboxId, id, { chunks: 1, bytes: 40_000 });
   put(b.sandboxId, chunkPath(id, 0), randomBytes(40_000));
   await collect(b);
+  await billStored();
   const [row] = await pg`SELECT * FROM browser_recordings WHERE browser_id = ${b.id}`;
-  const open = async () => pg`SELECT resource_kind, billable_bytes::bigint AS bytes, ended_at FROM volume_billing_intervals
-                               WHERE source_kind = 'browser_recordings' AND resource_id = ${row.id} ORDER BY id`;
-  // The row was inserted with nothing stored yet: that interval closed when the first chunk landed.
-  const live = async () => (await open()).filter((i: any) => i.ended_at === null).map((i: any) => [i.resource_kind, Number(i.bytes)]);
+  const all = async () => pg`SELECT resource_kind, billable_bytes::bigint AS bytes, ended_at FROM volume_billing_intervals
+                              WHERE source_kind = 'browser_recordings' AND resource_id = ${row.id} ORDER BY id`;
+  const live = async () => (await all()).filter((i: any) => i.ended_at === null).map((i: any) => [i.resource_kind, Number(i.bytes)]);
+  // The first chunk is billed at once (nothing was billed before).
   expect(await live()).toEqual([['browser_recording', Number(row.stored_bytes)]]);
-  put(b.sandboxId, chunkPath(id, 1), randomBytes(20_000));
-  guestMeta(b.sandboxId, id, { chunks: 2, bytes: 60_000, ended: Date.now(), reason: 'paused' });
-  await collect(b);
-  const [grown] = await pg`SELECT stored_bytes FROM browser_recordings WHERE id = ${row.id}`;
+  const first = (await all()).length;
+  // It grows, chunk by chunk, within BILL_EVERY_MS: the meter is not touched; no interval per chunk.
+  for (let seq = 1; seq <= 3; seq++) {
+    put(b.sandboxId, chunkPath(id, seq), randomBytes(20_000));
+    guestMeta(b.sandboxId, id, { chunks: seq + 1, bytes: 40_000 + seq * 20_000 });
+    await collect(b);
+    await billStored();
+  }
+  const [grown] = await pg`SELECT stored_bytes, billed_bytes FROM browser_recordings WHERE id = ${row.id}`;
+  expect(Number(grown.stored_bytes)).toBeGreaterThan(Number(row.stored_bytes));
+  expect(await live()).toEqual([['browser_recording', Number(row.stored_bytes)]]);
+  expect((await all()).length).toBe(first);
+  // BILL_EVERY_MS later, or at its end, what is stored is billed.
+  await pg`UPDATE browser_recordings SET billed_at = now() - interval '11 minutes' WHERE id = ${row.id}`;
+  await billStored();
   expect(await live()).toEqual([['browser_recording', Number(grown.stored_bytes)]]);
+  put(b.sandboxId, chunkPath(id, 4), randomBytes(20_000));
+  guestMeta(b.sandboxId, id, { chunks: 5, bytes: 140_000, ended: Date.now(), reason: 'paused' });
+  await collect(b);
+  const [done] = await pg`SELECT stored_bytes, billed_bytes FROM browser_recordings WHERE id = ${row.id}`;
+  expect(Number(done.billed_bytes)).toBe(Number(done.stored_bytes));
+  expect(await live()).toEqual([['browser_recording', Number(done.stored_bytes)]]);
+  console.log(`[recordings int] billing: ${(await all()).length} intervals for 5 chunks over 4 reads and an end`);
   await eraseRecording(row.id);
   expect(await live()).toEqual([]);
-  expect((await open()).length).toBeGreaterThan(0);
 }
+
+dbTest('the control plane holds a recording to what its browser was created with: a chunk over 4 MiB, one still open past its length; lowering the config later cuts nothing', async () => {
+  const o = await org();
+  const b = await browser(o);
+  // Created an hour ago (a recording cannot be older than its browser), with 5 min recordings.
+  await pg`UPDATE browsers SET created_at = now() - interval '1 hour', recording_limits = ${pg.json({ maxSegmentMs: 5 * 60_000, maxSegmentBytes: 1024 * 1024 * 1024 })} WHERE id = ${b.id}`;
+  // Open 30 min after it started, past its 5: ended here, its last chunk not taken.
+  const late = gid();
+  guestMeta(b.sandboxId, late, { chunks: 1, bytes: 1000, started: Date.now() - 30 * 60_000 });
+  put(b.sandboxId, chunkPath(late, 0), randomBytes(1000));
+  await collect(b);
+  const [l] = await pg`SELECT * FROM browser_recordings WHERE guest_id = ${late}`;
+  expect([l.end_reason, l.chunks]).toEqual(['limit', 0]);
+  expect([...fs(b.sandboxId).keys()].some((p) => p.includes(late))).toBe(false);
+  // A 1 GiB recording on a browser created so, after the config went down to 16 MiB: still taken.
+  const ACTOR = 'recordings.int.test';
+  const was = (await pg`SELECT value FROM app_config WHERE key = ${K.BROWSERS_RECORDING_MAX_MB}`)[0]?.value;
+  await setConfig(K.BROWSERS_RECORDING_MAX_MB, 16, ACTOR);
+  await loadConfig();
+  try {
+    const big = gid();
+    guestMeta(b.sandboxId, big, { chunks: 1, bytes: 1000 });
+    put(b.sandboxId, chunkPath(big, 0), randomBytes(1000));
+    await collect(b);
+    await pg`UPDATE browser_recordings SET bytes = ${20 * 1024 * 1024} WHERE guest_id = ${big}`;
+    guestMeta(b.sandboxId, big, { chunks: 2, bytes: 2000 });
+    put(b.sandboxId, chunkPath(big, 1), randomBytes(1000));
+    await collect(b);
+    const [g] = await pg`SELECT * FROM browser_recordings WHERE guest_id = ${big}`;
+    expect([g.end_reason, g.chunks]).toEqual([null, 2]);
+  } finally {
+    if (was !== undefined) await setConfig(K.BROWSERS_RECORDING_MAX_MB, was, ACTOR); else await pg`DELETE FROM app_config WHERE key = ${K.BROWSERS_RECORDING_MAX_MB}`;
+    await loadConfig();
+  }
+}, 30_000);
+
+dbTest('one read-out takes at most its byte budget, and an org at its storage cap is not read out at all', async () => {
+  const o = await org();
+  const b = await browser(o);
+  const id = gid();
+  guestMeta(b.sandboxId, id, { chunks: 3, bytes: 3000 });
+  for (let i = 0; i < 3; i++) put(b.sandboxId, chunkPath(id, i), randomBytes(1000));
+  expect((await collect(b, { maxBytes: 1500 })).chunks).toBe(2);
+  expect((await collect(b, { maxBytes: 1500 })).chunks).toBe(1);
+  // The org already stores 1 GiB of recordings, its cap: the next chunk waits in the guest.
+  const ACTOR = 'recordings.int.test';
+  const was = (await pg`SELECT value FROM app_config WHERE key = ${K.BROWSERS_RECORDING_MAX_ORG_GB}`)[0]?.value;
+  await setConfig(K.BROWSERS_RECORDING_MAX_ORG_GB, 1, ACTOR);
+  await loadConfig();
+  try {
+    await pg`UPDATE browser_recordings SET stored_bytes = ${1024 ** 3} WHERE guest_id = ${id}`;
+    guestMeta(b.sandboxId, id, { chunks: 4, bytes: 4000 });
+    put(b.sandboxId, chunkPath(id, 3), randomBytes(1000));
+    const r = await collect(b);
+    expect([r.chunks, r.skipped]).toEqual([0, 'org storage cap']);
+    expect(fs(b.sandboxId).has(chunkPath(id, 3))).toBe(true);
+  } finally {
+    if (was !== undefined) await setConfig(K.BROWSERS_RECORDING_MAX_ORG_GB, was, ACTOR); else await pg`DELETE FROM app_config WHERE key = ${K.BROWSERS_RECORDING_MAX_ORG_GB}`;
+    await loadConfig();
+  }
+}, 30_000);
+
+dbTest('a delete whose object deletes fail keeps those chunks\' rows, and the sweep finishes it', async () => {
+  const b = await browser(await org());
+  const id = gid();
+  guestMeta(b.sandboxId, id, { chunks: 2, bytes: 2000, ended: Date.now(), reason: 'paused' });
+  for (let i = 0; i < 2; i++) put(b.sandboxId, chunkPath(id, i), randomBytes(1000));
+  await collect(b);
+  const [row] = await pg`SELECT id FROM browser_recordings WHERE guest_id = ${id}`;
+  const keys = (await pg`SELECT key FROM browser_recording_chunks WHERE recording_id = ${row.id} ORDER BY seq`).map((r: any) => r.key);
+  store.failDeletes = 1;
+  expect(await eraseRecording(row.id)).toBe(true);
+  const left = await pg`SELECT key FROM browser_recording_chunks WHERE recording_id = ${row.id}`;
+  expect(left.map((r: any) => r.key)).toEqual([keys[0]]);
+  expect(store.objects.has(keys[0])).toBe(true);
+  await sweepExpired();
+  expect((await pg`SELECT count(*)::int AS n FROM browser_recording_chunks WHERE recording_id = ${row.id}`)[0].n).toBe(0);
+  expect(store.objects.has(keys[0])).toBe(false);
+  expect(store.objects.has(keys[1])).toBe(false);
+}, 30_000);
