@@ -90,7 +90,9 @@ const handoffActive = sql`EXISTS (SELECT 1 FROM region_state r
 
 // The held-socket registry (heldActivity.ts): one beat row per API process. A beat younger than
 // HELD_EXPIRE_MS is a live process; one younger than that but older than HELD_STALE_MS is a live
-// process that stopped beating (its writes fail, its pool is saturated, its loop is stuck).
+// process that stopped beating (its writes fail, its pool is saturated, its loop is stuck). One
+// older than HELD_EXPIRE_MS holds nothing: a live process whose beat has not landed for
+// HELD_FENCE_MS closed what it held (heldActivity.ts fence).
 const beatAt = sql`(CASE WHEN (h.value ->> 'at') ~ '^[0-9]{1,15}$' THEN (h.value ->> 'at')::bigint ELSE 0 END)`;
 const liveBeat = sql`h.key LIKE ${`${HELD_KEY_PREFIX}%`} AND ${beatAt} >= ${nowMs} - ${HELD_EXPIRE_MS}`;
 /** A live process holds an open socket to the browser. */

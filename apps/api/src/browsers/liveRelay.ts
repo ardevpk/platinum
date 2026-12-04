@@ -46,6 +46,7 @@ import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
 import { dropHeldBeat, heldActivity, sandboxEndsOnIdle, touchHeld, writeHeldBeat } from '../compat/browsers/heldActivity';
+import { captureMessage } from '../observability';
 import { BROWSER_PORT } from './image';
 import { browsers } from './schema';
 import {
@@ -171,7 +172,13 @@ function pollOnce(): Promise<void> {
  *  session) in use, as those vendors count an open connection: this process's beat lists it, and the
  *  idle sweep never ends a session a live process holds (compat/browsers/heldActivity.ts). server.ts
  *  starts the beat at boot. */
-export const idleEndHold = heldActivity({ endsOnIdle: sandboxEndsOnIdle, touch: touchHeld, heartbeat: writeHeldBeat, dropBeat: dropHeldBeat });
+export const idleEndHold = heldActivity({
+  endsOnIdle: sandboxEndsOnIdle, touch: touchHeld, heartbeat: writeHeldBeat, dropBeat: dropHeldBeat,
+  onFence: (closed, sinceMs) => {
+    console.warn(`[browsers] held-socket beat has not landed for ${Math.round(sinceMs / 1000)} s: closed ${closed} compat CDP/live socket(s) so their clients reconnect to a control plane that can register them`);
+    captureMessage('compat held-socket beat not landing: sockets fenced', 'warning', { alertKey: 'compat_held_fence', closed, since_s: Math.round(sinceMs / 1000) });
+  },
+});
 
 function track(ws: Ws) {
   void idleEndHold.hold(ws).catch(() => {});
