@@ -93,6 +93,11 @@ describe('runners.finish / delete / caches', () => {
     await expect(pt.runners.caches.delete('a/b')).rejects.toThrow(/slash/);
     await expect(pt.runners.caches.delete('..')).rejects.toThrow();
   });
+
+  test('caches.list maps the API\'s used_bytes and last_used_at to size and last_used', async () => {
+    const api = { tag: 'npm', volume_id: 'vol_1', size_gb: 100, used_bytes: 2048, versions: 1, open_copies: 0, last_used_at: '2026-12-04T03:20:32.481Z', committed_at: null };
+    expect(await client(() => [api]).pt.runners.caches.list()).toEqual([{ ...api, size: 2048, last_used: '2026-12-04T03:20:32.481Z' }]);
+  });
 });
 
 describe('auth.oidcExchange', () => {

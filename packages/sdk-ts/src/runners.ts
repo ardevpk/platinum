@@ -80,7 +80,7 @@ export interface RunnerFinishResult {
 /** One entry of `runners.caches.list()`. */
 export interface RunnerCache {
   tag: string;
-  /** Bytes (or the API's size field as sent). */
+  /** Bytes the cache holds (the API's used_bytes). */
   size: number | null;
   last_used: string | null;
   versions: number | null;
@@ -147,13 +147,16 @@ export function runnerCreateBody(opts: RunnerCreateOptions): Record<string, unkn
 }
 
 /** The cache list from GET /v1/runners/caches, whether it arrives bare or as `{ caches }`. */
+const firstNumber = (...vs: unknown[]): number | null => (vs.find((v) => typeof v === 'number') as number | undefined) ?? null;
+
 export function toRunnerCaches(raw: unknown): RunnerCache[] {
   const rows = Array.isArray(raw) ? raw : isPlainObject(raw) && Array.isArray(raw.caches) ? raw.caches : [];
   return rows.filter(isPlainObject).map((r) => ({
     ...r,
     tag: String(r.tag ?? ''),
-    size: typeof r.size === 'number' ? r.size : typeof r.size_bytes === 'number' ? r.size_bytes : null,
-    last_used: typeof r.last_used === 'string' ? r.last_used : null,
+    // The API sends used_bytes and last_used_at (api/runnerCaches.ts); size / last_used are the SDK's names.
+    size: firstNumber(r.size, r.used_bytes, r.size_bytes),
+    last_used: typeof r.last_used === 'string' ? r.last_used : typeof r.last_used_at === 'string' ? r.last_used_at : null,
     versions: typeof r.versions === 'number' ? r.versions : null,
   }));
 }

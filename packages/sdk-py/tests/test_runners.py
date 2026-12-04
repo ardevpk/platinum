@@ -191,3 +191,10 @@ def test_async_client_mirrors_runners_and_oidc():
         await fresh.aclose()
 
     asyncio.run(go())
+
+
+def test_caches_list_maps_the_api_fields():
+    api = {"tag": "npm", "volume_id": "vol_1", "size_gb": 100, "used_bytes": 2048, "versions": 1,
+           "open_copies": 0, "last_used_at": "2026-12-04T03:20:32.481Z", "committed_at": None}
+    pt, _ = client(lambda r: [api])
+    assert pt.runners.caches.list() == [{**api, "size": 2048, "last_used": "2026-12-04T03:20:32.481Z"}]

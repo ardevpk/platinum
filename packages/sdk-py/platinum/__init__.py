@@ -985,10 +985,12 @@ def _to_runner_caches(raw: Any) -> List[Dict[str, Any]]:
     for r in rows:
         if not isinstance(r, dict):
             continue
-        size = r.get("size") if isinstance(r.get("size"), int) else (
-            r.get("size_bytes") if isinstance(r.get("size_bytes"), int) else None)
+        # The API sends used_bytes and last_used_at (api/runnerCaches.ts); size / last_used are the SDK's names.
+        size = next((r.get(k) for k in ("size", "used_bytes", "size_bytes")
+                     if isinstance(r.get(k), int) and not isinstance(r.get(k), bool)), None)
+        last_used = next((r.get(k) for k in ("last_used", "last_used_at") if isinstance(r.get(k), str)), None)
         out.append({**r, "tag": str(r.get("tag") or ""), "size": size,
-                    "last_used": r.get("last_used") if isinstance(r.get("last_used"), str) else None,
+                    "last_used": last_used,
                     "versions": r.get("versions") if isinstance(r.get("versions"), int) else None})
     return out
 
