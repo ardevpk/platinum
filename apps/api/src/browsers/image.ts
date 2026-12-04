@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
-import { FONT_SETS, FONTS_ENV, windowsFontConfig } from './fontPersona';
+import { FONT_SETS, FONTS_ENV, SYSTEM_FONT, windowsFontConfig } from './fontPersona';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
 import { WBA_SIGNER_SCRIPT } from './webBotAuthGuest';
 
@@ -537,10 +537,13 @@ fi
  * maximized Windows window sat at screenY 32 with screen.availTop 32, which no Windows desktop
  * shows. openbox reloads its config (--reconfigure), and the wait (at most 2 s) lets _NET_WORKAREA,
  * which Chromium reads for screen.avail*, change before Chromium starts. A display not up yet (a
- * cold boot) reads the file when it starts. Only digits (at most 4 each) are used, else nothing changes.
+ * cold boot) reads the file when it starts. Only digits are used, at most 4 each and without a
+ * leading zero, else nothing changes: dash reads 08 in $(( )) as a bad octal number and exits the
+ * shell, and this script is sourced by the supervisor, so that would stop every Chromium.
  */
 const HEADFUL_WORK_AREA_FROM_ENV = `t=\${PT_BROWSER_SCREEN#*workAreaTop=} b=\${PT_BROWSER_SCREEN#*workAreaBottom=}
 t=\${t%%[!0-9]*} b=\${b%%[!0-9]*}
+case "$t" in 0?*) t=;; esac; case "$b" in 0?*) b=;; esac
 if [ -n "$t" ] && [ -n "$b" ] && [ \${#t} -le 4 ] && [ \${#b} -le 4 ] && [ "$t/$b" != "${HEADFUL_WORK_AREA.top}/${HEADFUL_WORK_AREA.bottom}" ]; then
   m="<margins><top>$t</top><bottom>$b</bottom></margins>"
   sed "s#</openbox_config>#$m&#" ${OPENBOX_RC} >$o.new; grep -q margins $o.new || echo "<openbox_config>$m</openbox_config>" >$o.new
@@ -609,8 +612,8 @@ const guestScripts = (display: boolean, capture: boolean): Record<string, string
  * languages or timezone (service.ts setUpProxy), only the proxy's own.
  *
  * A Windows fingerprint's create env names its font set (fontPersona.ts FONTS_ENV): Chromium starts
- * with that set's fontconfig file from the guest bundle (FONTCONFIG_FILE), and only a value of
- * FONT_SETS names a file. The headful display takes the fingerprint's work area once the env is
+ * with that set's fontconfig file from the guest bundle (FONTCONFIG_FILE) and Segoe UI as its UI
+ * font (--system-font-family, one argument), and only a value of FONT_SETS does that. The headful display takes the fingerprint's work area once the env is
  * known (HEADFUL_WORK_AREA_FROM_ENV).
  */
 function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
@@ -651,8 +654,8 @@ while :; do
   fi
   x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-  case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e";; esac
-${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL} ${fingerprintFlags} $x &
+  u=; case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e" u="--system-font-family=${SYSTEM_FONT}";; esac
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!

@@ -13,7 +13,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS } from '../image';
-import { HIDDEN, WINDOWS_11_FONTS, WINDOWS_FONTS, windowsFontConfig } from '../fontPersona';
+import { HIDDEN, SYSTEM_FONT, WINDOWS_11_FONTS, WINDOWS_FONTS, windowsFontConfig } from '../fontPersona';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -46,9 +46,18 @@ const MEASURE = (names: string[]) => `(() => {
 })()`;
 
 /** One Chromium with the guest's switches and this env; the names it measures as installed. */
-async function installed(port: number, env: Record<string, string>, names: string[]): Promise<string[]> {
+const installed = (port: number, env: Record<string, string>, names: string[]): Promise<string[]> => evaluate(port, env, MEASURE(names));
+/** The width of a line in each of these CSS font-family values. */
+const WIDTHS = (families: string[]) => `(() => {
+  const s = document.createElement('span'); s.style.fontSize = '72px'; s.textContent = 'mmMwWLliI0fiflO&1'; document.body.appendChild(s);
+  const out = ${JSON.stringify(families)}.map((f) => { s.style.fontFamily = f; return s.getBoundingClientRect().width; });
+  s.remove(); return out;
+})()`;
+
+/** One Chromium with the guest's switches and this env; what the expression gives in its page. */
+async function evaluate(port: number, env: Record<string, string>, expression: string, extra: string[] = []): Promise<any> {
   const profile = mkdtempSync(join(dir, 'profile-'));
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
+  const flags = [...CHROMIUM_FLAGS, ...extra].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f);
   const c = Bun.spawn([chrome!, ...flags, 'about:blank'], { env: { ...process.env, ...env }, stdout: 'ignore', stderr: 'ignore' });
   stop.push(() => c.kill(9));
@@ -64,7 +73,7 @@ async function installed(port: number, env: Record<string, string>, names: strin
     await new Promise((r, j) => { w.onopen = r; w.onerror = j; });
     const got = await new Promise<any>((r) => {
       w.onmessage = (m) => { const x = JSON.parse(String(m.data)); if (x.id === 1) r(x.result?.result?.value); };
-      w.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: MEASURE(names), returnByValue: true } }));
+      w.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }));
     });
     w.close();
     return got;
@@ -96,4 +105,21 @@ test.skipIf(!chrome || !families.length)('a Windows font set: Windows families r
   const win = await installed(PORT + 1, { FONTCONFIG_FILE: file }, [...hidden, ...windows.keys()]);
   expect(win.filter((f) => hidden.includes(f))).toEqual([]);
   for (const w of expectWindows) expect(win).toContain(w);
+}, 60_000);
+
+test.skipIf(!chrome || !families.length)('a Windows font set: system-ui is Segoe UI\'s face, as on Windows (--system-font-family, as the supervisor passes it)', async () => {
+  // Segoe UI's stand-in, or (on a machine without it) a face this machine has in its place.
+  const segoe = WINDOWS_FONTS.find(([w]) => w === 'Segoe UI')![1]!;
+  const here = [segoe, 'FreeSans', 'DejaVu Sans', 'Liberation Sans'].find((f) => families.some((x) => x.toLowerCase() === f.toLowerCase()));
+  if (!here) return;
+  const file = join(dir, 'fonts-system-ui.conf');
+  writeFileSync(file, windowsFontConfig(true).replaceAll(`<string>${segoe}</string>`, `<string>${here}</string>`));
+  const families3 = WIDTHS(['system-ui', "'Segoe UI'", 'sans-serif']);
+  const [ui, segoeUi, sans] = await evaluate(PORT + 2, { FONTCONFIG_FILE: file }, families3, [`--system-font-family=${SYSTEM_FONT}`]);
+  expect(ui).toBe(segoeUi);
+  // sans-serif stays Arial's face (Chromium's setting), as on Windows: a different width here.
+  expect(sans).not.toBe(segoeUi);
+  // Without the switch system-ui is this machine's default face, not Segoe UI's.
+  const [bareUi, bareSegoe] = await evaluate(PORT + 3, { FONTCONFIG_FILE: file }, families3);
+  expect(bareUi).not.toBe(bareSegoe);
 }, 60_000);

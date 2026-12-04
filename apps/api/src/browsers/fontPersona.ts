@@ -17,13 +17,21 @@
 //      that stands in for it (Segoe UI as Noto Sans, ...). Chromium takes the face when the family
 //      after the rules is the family matched (Skia's SkFontConfigInterfaceDirect), as it does for
 //      a user's own alias.
+// Chromium's UI font, what CSS system-ui renders with, is named by a switch (SYSTEM_FONT, image.ts
+// supervisor): Segoe UI, as on Windows, so it is found by name like any other family, through the
+// rules above. Without it, system-ui measured as DejaVu Sans (761 px where 'Segoe UI' measured 729;
+// guest, 2026-12-04), a difference FingerprintJS's fontPreferences reads.
 // The rules run before the system's, in that order, and test the first family only (the name the
 // page asked for). Generic families (sans-serif, monospace, ...) are kept: Chromium resolves them
 // through its settings to Arial, Times New Roman, Monospace, Comic Sans MS and Impact.
 // Faces Chromium picks for a character it has no glyph for are found by coverage, not by name, so
-// every script still renders. Not covered: a page that loads a face with CSS local() (Chromium's
-// unique-name lookup reads the files' own names), and the glyphs themselves (a stand-in is not the
-// Windows face, so text measures differently).
+// every script still renders. Not covered:
+//   - CSS local(): Chromium's unique-name lookup reads the files' own full and PostScript names, not
+//     fontconfig's rules, so local("Ubuntu") or local("DejaVu Sans") still loads and no Windows name
+//     does (guest, 2026-12-04). Chromium 155 has no switch for it: the Blink feature that once
+//     chose that lookup (FontSrcLocalMatching) is not in its binary.
+//   - HIDDEN's own face: asked for by its own name it is found (D050000L, a URW dingbats face).
+//   - The glyphs themselves: a stand-in is not the Windows face, so text measures differently.
 
 /** [the Windows family, the face here that stands in for it]; null: Chromium already matches it
  *  (metric-compatible: Liberation Sans/Serif/Mono, Carlito, Caladea). The 55 of pixelscan's
@@ -68,6 +76,12 @@ const GENERIC = ['sans-serif', 'serif', 'monospace', 'sans', 'mono', 'cursive', 
  *  it. With the symbol face alone the face matched is the family after the rules, which Chromium
  *  takes (measured: Ubuntu, DejaVu Sans and Lato all read as installed). */
 export const HIDDEN = ['pt-no-such-font', 'D050000L'] as const;
+
+/** Chromium's UI font for a Windows font set (--system-font-family, image.ts supervisor): what CSS
+ *  system-ui renders with. Measured in the guest's Chromium 155 and in 159: with the switch,
+ *  system-ui is the face 'Segoe UI' finds; a fontconfig rule on "sans" (Chromium's default) moved it
+ *  in 155 only. */
+export const SYSTEM_FONT = 'Segoe UI';
 
 /** The fontconfig file for a Windows fingerprint. */
 export function windowsFontConfig(win11: boolean): string {

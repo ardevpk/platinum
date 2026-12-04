@@ -383,7 +383,7 @@ test('headful openbox keeps a top bar out of the maximized window: the image con
   expect(run('<openbox_config/>').xml).toBe(minimal);
 });
 
-test('a Windows fingerprint\'s Chromium starts with its font set, any other value with the guest\'s own fonts', () => {
+test('a Windows fingerprint\'s Chromium starts with its font set and Segoe UI as its UI font, any other value with neither', () => {
   // Both supervisors carry both files (fontPersona.ts) and choose by the create env, at each start.
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
     const files = guestFiles(sup);
@@ -394,13 +394,17 @@ test('a Windows fingerprint\'s Chromium starts with its font set, any other valu
     // Chosen after the launch env is read, on the line Chromium starts from.
     const lines = sup.split('\n');
     expect(lines.indexOf(pick)).toBe(lines.findIndex((l) => l.includes('e=; [ -f $L/env ] && e=$(cat $L/env)')) + 1);
-    const env = (fonts: string | null) => Bun.spawnSync(['sh', '-c', `R=/run/pt-browser; e='TZ=Europe/Paris'\n${pick}\nprintf %s "$e"`], {
+    // The UI font goes on Chromium's command line as one argument, before the fingerprint's
+    // switches and the launch flags (which come last, so they win).
+    expect(sup).toContain(' $(cat $R/chromium.flags) about:blank ${u:+"$u"} ');
+    expect(sup).toMatch(/ \$\{u:\+"\$u"\} .* \$x &\n/);
+    const env = (fonts: string | null) => Bun.spawnSync(['sh', '-c', `R=/run/pt-browser; e='TZ=Europe/Paris'\n${pick}\nset -- \${u:+"$u"}; printf '%s|%s' "$e" "$#"; for a do printf '[%s]' "$a"; done`], {
       env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...(fonts === null ? {} : { PT_BROWSER_FONTS: fonts }) },
     }).stdout.toString();
-    expect(env('windows')).toBe('FONTCONFIG_FILE=/run/pt-browser/fontconfig-windows.conf TZ=Europe/Paris');
-    expect(env('windows-11')).toBe('FONTCONFIG_FILE=/run/pt-browser/fontconfig-windows-11.conf TZ=Europe/Paris');
-    // Nothing else names a file: no set, an unknown one, or a path.
-    for (const other of [null, '', 'linux', 'mac', '../../etc/x', 'windows-11 X=1', 'windows*']) expect(env(other)).toBe('TZ=Europe/Paris');
+    expect(env('windows')).toBe('FONTCONFIG_FILE=/run/pt-browser/fontconfig-windows.conf TZ=Europe/Paris|1[--system-font-family=Segoe UI]');
+    expect(env('windows-11')).toBe('FONTCONFIG_FILE=/run/pt-browser/fontconfig-windows-11.conf TZ=Europe/Paris|1[--system-font-family=Segoe UI]');
+    // Nothing else names a file or a UI font: no set, an unknown one, or a path.
+    for (const other of [null, '', 'linux', 'mac', '../../etc/x', 'windows-11 X=1', 'windows*']) expect(env(other)).toBe('TZ=Europe/Paris|0');
   }
 });
 
@@ -424,10 +428,13 @@ test('the headful display takes the fingerprint\'s work area once the env is kno
     writeFileSync(join(bin, 'openbox'), `#!/bin/sh\necho "openbox $*" >>${d}/calls\n`);
     writeFileSync(join(bin, 'xprop'), `#!/bin/sh\necho "xprop $*" >>${d}/calls; echo '_NET_WORKAREA(CARDINAL) = ${workArea}'\n`);
     for (const f of ['setpriv', 'openbox', 'xprop']) Bun.spawnSync(['chmod', '+x', join(bin, f)]);
-    const r = Bun.spawnSync(['sh', '-c', `R=${d}; o=$R/openbox.xml\n${area.replaceAll('/etc/xdg/openbox/rc.xml', join(d, 'rc.xml'))}`], {
+    // Sourced by the supervisor: the line after it must still run (a fatal expansion would end the
+    // supervisor, and with it every Chromium start).
+    const r = Bun.spawnSync(['sh', '-c', `R=${d}; o=$R/openbox.xml\n${area.replaceAll('/etc/xdg/openbox/rc.xml', join(d, 'rc.xml'))}\necho pt-after`], {
       env: { PATH: `${bin}:${process.env.PATH}`, ...(screen === null ? {} : { PT_BROWSER_SCREEN: screen }) },
     });
     const read = (f: string) => { try { return readFileSync(join(d, f), 'utf8'); } catch { return ''; } };
+    expect(r.stdout.toString()).toBe('pt-after\n');
     return { exit: r.exitCode, xml: read('openbox.xml'), calls: read('calls').trim().split('\n').filter(Boolean) };
   };
   // A Windows fingerprint (fingerprint.ts WORK_AREA.windows): the taskbar's 48 px at the bottom.
@@ -436,7 +443,9 @@ test('the headful display takes the fingerprint\'s work area once the env is kno
   expect(win.xml).toBe('<openbox_config><theme/><margins><top>0</top><bottom>48</bottom></margins></openbox_config>\n');
   expect(win.calls).toEqual(['openbox --reconfigure', 'xprop -root _NET_WORKAREA']);
   // The display's own (a Linux fingerprint's GNOME top bar), none, or garbage: nothing changes.
-  for (const same of ['{0,0 1920x1080 workAreaTop=32 workAreaBottom=0}', null, '', '{0,0 1920x1080}', '{workAreaTop=x0 workAreaBottom=48}', '{workAreaTop=99999 workAreaBottom=0}']) {
+  // A leading zero too: dash reads 08 in $(( )) as a bad octal number ("Illegal number") and exits.
+  for (const same of ['{0,0 1920x1080 workAreaTop=32 workAreaBottom=0}', null, '', '{0,0 1920x1080}', '{workAreaTop=x0 workAreaBottom=48}', '{workAreaTop=99999 workAreaBottom=0}',
+    '{0,0 1920x1080 workAreaTop=08 workAreaBottom=0}', '{0,0 1920x1080 workAreaTop=0 workAreaBottom=0048}']) {
     expect(run(same)).toEqual({ exit: 0, xml: 'started\n', calls: [] });
   }
   // macOS's menu bar; and the wait for _NET_WORKAREA is bounded (2 s) when it never shows the area.

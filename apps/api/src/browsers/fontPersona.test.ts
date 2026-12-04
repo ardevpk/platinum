@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FONT_SETS, FONTS_ENV, HIDDEN, WINDOWS_11_FONTS, WINDOWS_FONTS, fontSetFor, windowsFontConfig } from './fontPersona';
+import { FONT_SETS, FONTS_ENV, HIDDEN, SYSTEM_FONT, WINDOWS_11_FONTS, WINDOWS_FONTS, fontSetFor, windowsFontConfig } from './fontPersona';
 import { fingerprintEnv, fingerprintFor } from './fingerprint';
 
 const matches = (xml: string) => [...xml.matchAll(/<match target="pattern">(.*?)<\/match>/g)].map((m) => m[1]);
@@ -25,6 +25,9 @@ test('every Windows family keeps its name; every other name is hidden first, the
     // The system's rules come after ours: they see the family our rules left.
     expect(xml.indexOf('<include ignore_missing="no">/etc/fonts/fonts.conf</include>')).toBeGreaterThan(xml.lastIndexOf('</match>'));
   }
+  // Chromium's UI font (CSS system-ui) is a Windows family the file stands in for: found by name.
+  expect(SYSTEM_FONT).toBe('Segoe UI');
+  expect(WINDOWS_FONTS.find(([w]) => w === SYSTEM_FONT)?.[1]).toBeTruthy();
   // Windows 11's own families only in its set: creepjs reads Segoe Fluent Icons as Windows 11.
   expect(windowsFontConfig(false)).not.toContain('Segoe Fluent Icons');
   expect(windowsFontConfig(true)).toContain('Segoe Fluent Icons');
