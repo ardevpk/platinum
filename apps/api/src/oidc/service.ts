@@ -9,10 +9,11 @@
 // deleted, and stops them from managing trusts or minting further API keys: a
 // five-minute CI token must not turn into a credential that outlives it.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
+import { bauthMember, bauthUser } from '../auth/schema';
 import { oidcTrusts } from './schema';
 import { sha256Hex, b32 } from '../crypto';
 import { normalizeScopes } from '../scopes';
@@ -23,7 +24,7 @@ import { revokeKeyChain } from '../sandboxKeys';
 import { isOrgTombstoned } from '../orgTombstone';
 import type { AuthCtx } from '../auth';
 import { normalizeIssuer, trustProblem, pickTrust, audienceMatches, claimText, type TrustRow } from './match';
-import { verifyOidcToken, OidcError, type JwtClaims } from './jwt';
+import { verifyOidcToken, decodeUnverified, OidcError, type JwtClaims } from './jwt';
 
 export { OidcError } from './jwt';
 
@@ -196,11 +197,64 @@ export type ExchangeResult = {
   api_key: string; key_id: string; expires_at: string; org_id: string; scopes: string[]; trust_id: string;
 };
 
-/** Trusts an exchange looks at: live ones of this issuer. From the global DB, never a lagging replica. */
-async function trustsForIssuer(issuer: string): Promise<Trust[]> {
+/**
+ * Trusts an exchange looks at: live ones of this issuer naming one of the
+ * token's audiences (and of `orgId` when the caller named one). From the
+ * global DB, never a lagging replica. No row limit: a shared issuer (GitHub)
+ * holds trusts of every customer, and a cap would turn away whichever trusts
+ * fell past it. The audiences come from the UNVERIFIED token and only narrow
+ * the lookup: pickTrust checks the verified `aud` again.
+ */
+async function trustsForIssuer(issuer: string, audiences: string[], orgId?: string): Promise<Trust[]> {
+  if (!audiences.length) return [];
   return dbGlobal.select().from(oidcTrusts)
-    .where(and(eq(oidcTrusts.issuer, issuer), isNull(oidcTrusts.deletedAt)))
-    .limit(1000);
+    .where(and(
+      eq(oidcTrusts.issuer, issuer), isNull(oidcTrusts.deletedAt), inArray(oidcTrusts.audience, audiences),
+      orgId ? eq(oidcTrusts.orgId, orgId) : undefined,
+    ));
+}
+
+/** Whether any organization trusts `issuer` at all: the gate before anything of it is fetched. */
+async function issuerHasTrust(issuer: string): Promise<boolean> {
+  const [r] = await dbGlobal.select({ id: oidcTrusts.id }).from(oidcTrusts)
+    .where(and(eq(oidcTrusts.issuer, issuer), isNull(oidcTrusts.deletedAt))).limit(1);
+  return !!r;
+}
+
+/** The token's audiences as strings, at most 16 (unverified; a lookup filter only). */
+function tokenAudiences(aud: unknown): string[] {
+  const list = typeof aud === 'string' ? [aud] : Array.isArray(aud) ? aud : [];
+  return [...new Set(list.filter((a): a is string => typeof a === 'string' && a.length > 0 && a.length <= 512))].slice(0, 16);
+}
+
+/**
+ * Why a trust may no longer mint keys, or null. A trust is the standing word of
+ * the owner or admin who made it: once that person has left the organization,
+ * lost the owner/admin role, or (for a trust made with an API key) that key was
+ * revoked, it mints nothing more, the same rule that makes a removed member's
+ * API keys authenticate as nobody (auth.ts). A platform admin's trust stands
+ * while they are a platform admin. A trust with no recorded creator stands.
+ */
+export async function trustCreatorRefusal(t: Pick<Trust, 'orgId' | 'createdBy'>): Promise<string | null> {
+  let userId = t.createdBy;
+  if (!userId) return null;
+  if (userId.startsWith('key_')) {
+    const [k] = await dbGlobal.select({ userId: apiKeys.userId, revokedAt: apiKeys.revokedAt, expiresAt: apiKeys.expiresAt })
+      .from(apiKeys).where(and(eq(apiKeys.id, userId), eq(apiKeys.orgId, t.orgId))).limit(1);
+    if (!k || k.revokedAt || (k.expiresAt && k.expiresAt.getTime() <= Date.now())) return 'the API key that made this trust is revoked or expired';
+    if (!k.userId) return null;
+    userId = k.userId;
+  }
+  const [m] = await dbGlobal.select({ role: bauthMember.role }).from(bauthMember)
+    .where(and(eq(bauthMember.organizationId, t.orgId), eq(bauthMember.userId, userId))).limit(1);
+  if (m && (m.role === 'owner' || m.role === 'admin')) {
+    const [u] = await dbGlobal.select({ banned: bauthUser.banned, banExpires: bauthUser.banExpires }).from(bauthUser).where(eq(bauthUser.id, userId)).limit(1);
+    if (u?.banned && (!u.banExpires || u.banExpires.getTime() > Date.now())) return 'the person who made this trust is banned';
+    return null;
+  }
+  const [u] = await dbGlobal.select({ role: bauthUser.role }).from(bauthUser).where(eq(bauthUser.id, userId)).limit(1);
+  if (u?.role === 'admin') return null;
+  return 'the person who made this trust is no longer an owner or admin of the organization';
 }
 
 /**
@@ -210,9 +264,10 @@ async function trustsForIssuer(issuer: string): Promise<Trust[]> {
  */
 export async function exchange(token: string, opts: { orgId?: string; ip?: string | null } = {}): Promise<ExchangeResult> {
   let trusts: Trust[] = [];
+  const audiences = tokenAudiences(decodeUnverified(token).claims.aud);
   const { issuer, claims } = await verifyOidcToken(token, async (iss) => {
-    trusts = await trustsForIssuer(iss);
-    return trusts.length > 0;
+    trusts = await trustsForIssuer(iss, audiences, opts.orgId);
+    return trusts.length > 0 || await issuerHasTrust(iss);
   });
   const sub = claims.sub as string;
   const picked = pickTrust(trusts as (Trust & TrustRow)[], claims, opts.orgId);
@@ -237,6 +292,15 @@ export async function exchange(token: string, opts: { orgId?: string; ip?: strin
   const trust = picked.trust;
   // A deleted organization's keys authenticate as nobody; minting one would only look like success.
   if (await isOrgTombstoned(trust.orgId)) throw new OidcError(403, 'organization_deleted', 'this organization has been deleted');
+  const gone = await trustCreatorRefusal(trust);
+  if (gone) {
+    await auditRaw({
+      orgId: trust.orgId, action: 'oidc.exchange', resourceType: 'oidc_trust', resourceId: trust.id, status: 'denied',
+      actorType: 'system', ip: opts.ip ?? null,
+      metadata: { reason: 'trust_creator_gone', detail: gone, issuer, sub: sub.slice(0, 300), claims: auditClaims(claims) },
+    });
+    throw new OidcError(403, 'trust_creator_gone', `${gone}; an owner or admin must make the trust again`);
+  }
 
   const id = `key_${ulid()}`;
   const pub = b32(8).toLowerCase();

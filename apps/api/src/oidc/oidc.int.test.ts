@@ -19,6 +19,8 @@ import { FakeIssuers, makeKey, sign, githubClaims, gitlabClaims, buildkiteClaims
 
 const pg = intPg();
 let orgA = '', orgB = '';
+// The owner/admin who makes the trusts: a trust mints keys only while its maker is one (trustCreatorRefusal).
+const MAKER = `usr_oidc_${process.pid}_${Date.now().toString(36)}`;
 const fake = new FakeIssuers();
 const gh = await makeKey('gh-1', 'RS256');
 const gl = await makeKey('gl-1', 'RS256');
@@ -31,7 +33,7 @@ type Who = { orgId: string; orgRole?: 'owner' | 'admin' | 'member'; apiKeyId?: s
 function app(who: Who | null) {
   const a = new Hono<any>();
   a.use('*', async (c, next) => {
-    if (who) c.set('auth', { role: 'org', apiKeyId: null, sessionId: who.apiKeyId ? undefined : 'sess_test', userId: 'user_test', ...who });
+    if (who) c.set('auth', { role: 'org', apiKeyId: null, sessionId: who.apiKeyId ? undefined : 'sess_test', userId: MAKER, ...who });
     await next();
   });
   a.route('/v1/auth/oidc', oidcRoute);
@@ -53,6 +55,12 @@ beforeAll(async () => {
   __setOidcFetchForTests(fake.fetch);
   orgA = await makeOrg(pg);
   orgB = await makeOrg(pg);
+  await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at)
+           VALUES (${MAKER}, 'maker', ${`${MAKER}@oidc.test`}, true, now(), now())`;
+  for (const o of [orgA, orgB]) {
+    await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+             VALUES (${`mem_${o}`}, ${o}, ${MAKER}, 'admin', now())`;
+  }
 });
 
 afterAll(async () => {
@@ -65,6 +73,7 @@ afterAll(async () => {
     await pg`DELETE FROM oidc_trusts WHERE org_id = ${o}`;
     await cleanupOrg(pg, o);
   }
+  await pg`DELETE FROM bauth_user WHERE id = ${MAKER}`;
   await pg.end();
 });
 
@@ -218,6 +227,25 @@ dbTest('the per-org cap on live OIDC keys', async () => {
   // OIDC keys do not count against the ordinary key cap.
   const [ordinary] = await pg`SELECT count(*)::int AS n FROM api_keys WHERE org_id = ${orgB} AND oidc_trust_id IS NULL`;
   expect(ordinary.n).toBe(0);
+});
+
+dbTest('a trust whose maker is no longer an owner or admin mints nothing', async () => {
+  await pg`UPDATE bauth_member SET role = 'member' WHERE organization_id = ${orgB} AND user_id = ${MAKER}`;
+  try {
+    const r = await exchange(await sign(bk, buildkiteClaims()));
+    expect(r.status).toBe(403);
+    expect(r.body.code).toBe('trust_creator_gone');
+    await pg`DELETE FROM bauth_member WHERE organization_id = ${orgB} AND user_id = ${MAKER}`;
+    expect((await exchange(await sign(bk, buildkiteClaims()))).body.code).toBe('trust_creator_gone');
+  } finally {
+    await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+             VALUES (${`mem_${orgB}`}, ${orgB}, ${MAKER}, 'admin', now()) ON CONFLICT (id) DO UPDATE SET role = 'admin'`;
+  }
+  await flushAudit();
+  const [ev] = await pg`SELECT metadata FROM audit_events WHERE org_id = ${orgB} AND action = 'oidc.exchange'
+                          AND status = 'denied' AND metadata->>'reason' = 'trust_creator_gone' LIMIT 1`;
+  expect(ev).toBeDefined();
+  expect((await exchange(await sign(bk, buildkiteClaims()))).status).not.toBe(403);
 });
 
 dbTest('deleting a trust revokes the keys it minted; the next exchange is refused', async () => {
