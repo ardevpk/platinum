@@ -170,20 +170,21 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   const { readFileSync } = require('node:fs') as typeof import('node:fs');
   const { join } = require('node:path') as typeof import('node:path');
   const web = join(import.meta.dir, '../../../web/app');
-  const src = ['dashboard/live-session.ts', 'dashboard/BrowsersTab.tsx', 'live/live-page.tsx'].map((f) => readFileSync(join(web, f), 'utf8')).join('\n');
+  const src = ['dashboard/live-session.ts', 'dashboard/BrowsersTab.tsx', 'dashboard/BrowserView.tsx', 'dashboard/browser-parts.tsx', 'live/live-page.tsx']
+    .map((f) => readFileSync(join(web, f), 'utf8')).join('\n');
   // Commands only: what goes through send(), cmd() or call(), not the events the viewer reads.
   const sent = new Set([...src.matchAll(/\b(?:send|cmd)\(\s*'([A-Z][A-Za-z]+\.[A-Za-z]+)'/g)].map((m) => m[1]!));
   expect(sent.size).toBeGreaterThan(10);
   const acts = (m: string) => m.startsWith('Input.') || m === 'Page.bringToFront';
   expect(sent.has('Target.setDiscoverTargets')).toBe(true);
-  // The dashboard's address bar (live-session.ts OWNER_METHODS) runs on the owner's own CDP URL, never
-  // on a live link: the live page calls none of its actions, and a link's scope refuses opening or
-  // moving a page, so a link holder cannot navigate.
+  // The dashboard's tab strip and address bar (live-session.ts OWNER_METHODS): a link's scope refuses
+  // opening, closing or moving a page, so a link holder cannot navigate; the dashboard then sends them
+  // over the owner's own CDP URL. The live page calls none of its actions.
   const owner = [...(src.match(/export const OWNER_METHODS = \[([^\]]+)\]/)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1]!);
-  expect(owner).toEqual(['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload']);
+  expect(owner).toEqual(['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload', 'Target.closeTarget', 'Page.stopLoading']);
   const livePage = readFileSync(join(web, 'live/live-page.tsx'), 'utf8');
-  for (const call of ['.openTab(', '.navigate(', '.history(', '.reload(']) expect(livePage).not.toContain(call);
-  for (const m of ['Target.createTarget', 'Page.navigate', 'Page.navigateToHistoryEntry']) {
+  for (const call of ['.openTab(', '.navigate(', '.history(', '.reload(', '.closeTab(', '.stop(']) expect(livePage).not.toContain(call);
+  for (const m of ['Target.createTarget', 'Page.navigate', 'Page.navigateToHistoryEntry', 'Target.closeTarget', 'Page.stopLoading']) {
     expect(CONTROL_METHODS).not.toContain(m);
     expect(VIEW_METHODS).not.toContain(m);
   }
