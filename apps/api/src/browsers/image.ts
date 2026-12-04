@@ -770,6 +770,9 @@ export const EXIT_HOLD_FILE = `${LAUNCH_DIR}/exit-hold`;
 /** Written instead when the check failed: the error code, which every held and later upgrade is
  *  refused with (guest/cdp-proxy.cjs EXIT_REFUSED_FILE). The browser's sandbox is deleted next. */
 export const EXIT_REFUSED_FILE = `${LAUNCH_DIR}/exit-refused`;
+/** The hold renamed once the check passed: the guest's own record that clients were let through,
+ *  which the stranded-start reaper reads (service.ts reapStrandedStarts). */
+export const EXIT_RELEASED_FILE = `${LAUNCH_DIR}/exit-released`;
 
 /** A browser restored from the template's image: releases the hold, then waits until the CDP
  *  proxy listens on BROWSER_PORT (its LISTEN row in /proc/net/tcp), up to `waitS`; exits 1 if it
@@ -781,14 +784,21 @@ export function proxyListeningCmd(waitS: number, exitHold = false): string[] {
   const port = BROWSER_PORT.toString(16).toUpperCase().padStart(4, '0');
   const hold = exitHold
     ? `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i + 1)); [ $i -gt 100 ] && exit 4; sleep 0.02; done; `
-      + `rm -f ${EXIT_REFUSED_FILE}; : >${EXIT_HOLD_FILE}.new && chmod 644 ${EXIT_HOLD_FILE}.new && mv -f ${EXIT_HOLD_FILE}.new ${EXIT_HOLD_FILE} || exit 4; `
+      + `rm -f ${EXIT_REFUSED_FILE} ${EXIT_RELEASED_FILE}; : >${EXIT_HOLD_FILE}.new && chmod 644 ${EXIT_HOLD_FILE}.new && mv -f ${EXIT_HOLD_FILE}.new ${EXIT_HOLD_FILE} || exit 4; `
     : '';
   return ['sh', '-c', hold + RELEASE_HOLD
     + `i=0; while [ $i -lt ${n} ]; do grep -q ':${port} 00000000:0000 0A ' /proc/net/tcp && exit 0; i=$((i + 1)); sleep 0.02; done; exit 1`];
 }
 
-/** The exit check passed: the CDP proxy lets clients through (to its own waits for Chromium). */
-export const exitReleaseCmd = (): string[] => ['sh', '-c', `rm -f ${EXIT_HOLD_FILE}`];
+/** The exit check passed: the CDP proxy lets clients through (to its own waits for Chromium). The
+ *  hold is renamed, not removed, so the guest records that it was released. Idempotent (exit 0
+ *  once no hold remains): a retry after a timed-out exec that did run, or a hold never written. */
+export const exitReleaseCmd = (): string[] => ['sh', '-c',
+  `[ ! -e ${EXIT_HOLD_FILE} ] || mv -f ${EXIT_HOLD_FILE} ${EXIT_RELEASED_FILE}`];
+
+/** Prints the exit hold's state in the guest: refused, held, released, or none (never held). */
+export const exitStateCmd = (): string[] => ['sh', '-c',
+  `if [ -e ${EXIT_REFUSED_FILE} ]; then echo refused; elif [ -e ${EXIT_HOLD_FILE} ]; then echo held; elif [ -e ${EXIT_RELEASED_FILE} ]; then echo released; else echo none; fi`];
 
 /** The exit check failed: every held and later client is refused with `code`. */
 export const exitRefuseCmd = (code: string): string[] => ['sh', '-c',
