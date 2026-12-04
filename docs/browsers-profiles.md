@@ -1,0 +1,257 @@
+---
+icon: Database
+title: Saved profiles
+description: Save a browser's login state under a name and start later browsers already signed in.
+---
+
+A saved profile stores a browser's cookies and `localStorage` under a name. Sign in once, save the profile, and start later browsers already signed in.
+
+A profile uses Playwright's [`storageState`](https://playwright.dev/docs/auth) format. A file Playwright wrote uploads as is. A downloaded state works with `browser.newContext({ storageState })`.
+
+| A profile holds | A profile does not hold |
+| --- | --- |
+| Cookies, including `httpOnly` and session cookies | `sessionStorage`, IndexedDB, service workers, cache, history |
+| `localStorage` for each site that has any | |
+
+## Save a login to a profile
+
+Save a login by creating an empty profile, signing in through a running browser, and saving the browser into the profile.
+
+1. In **Browsers**, click the running browser's row.
+2. Sign in through your code, or with **Take control** in the live view.
+3. Click the save icon (**Save to profile**).
+4. Pick a profile, or **New profile** with a name, then click **Save**.
+
+```ts
+// POST /v1/browsers/profiles, then POST /v1/browsers/{id}/save-profile (see the curl tab).
+```
+```python
+profile = client.browsers.profiles.create("work")
+# ... sign in through the browser's CDP URL ...
+saved = client.browsers.save_profile(browser["id"], profile["id"])
+print(saved["cookie_count"], saved["origins"])  # 1 ['https://example.com']
+```
+```bash
+pt api POST /v1/browsers/profiles -d '{"name": "work"}'
+pt api POST /v1/browsers/brw_01.../save-profile -d '{"profile_id": "bpf_01..."}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "work"}'
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
+```
+
+Saving needs a `running` browser. It replaces what the profile held. The answer shows the cookie count and the origins, never the values.
+
+## Start a browser from a profile
+
+Start a signed-in browser by passing `profile_id` to `create`. The state is loaded before `create` returns, so the first page you open is signed in.
+
+1. In **Browsers**, click **New browser**.
+2. Under **Profile**, pick the profile.
+3. Click **Create**.
+
+```ts
+// POST /v1/browsers with "profile_id" in the body (see the curl tab).
+```
+```python
+signed_in = client.browsers.create(profile_id=profile["id"])
+```
+```bash
+pt api POST /v1/browsers -d '{"profile_id": "bpf_01..."}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
+```
+
+The state is loaded once, at start. Later changes that sites make stay in that browser only. Save the profile again to keep them.
+
+Every browser started from one profile presents the same [fingerprint](browsers-identity.md), so sites see the same machine each time.
+
+## Upload or download a profile
+
+Upload a `storageState` file into a profile, or download a profile's state.
+
+```ts
+// PUT and GET /v1/browsers/profiles/{id}/state (see the curl tab).
+```
+```python
+import json
+
+with open("state.json") as f:
+    client.browsers.profiles.upload(profile["id"], json.load(f))
+state = client.browsers.profiles.download(profile["id"])
+```
+```bash
+pt api PUT /v1/browsers/profiles/bpf_01.../state -d @state.json
+pt api /v1/browsers/profiles/bpf_01.../state > state.json
+```
+```curl
+curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" --data-binary @state.json
+curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
+```
+
+An upload replaces what the profile held.
+
+## List and delete profiles
+
+List your profiles, or delete one.
+
+```ts
+// GET /v1/browsers/profiles and DELETE /v1/browsers/profiles/{id} (see the curl tab).
+```
+```python
+rows = client.browsers.profiles.list()["rows"]
+client.browsers.profiles.delete(profile["id"])  # {'id': 'bpf_01…', 'deleted': True}
+```
+```bash
+pt api /v1/browsers/profiles
+pt api DELETE /v1/browsers/profiles/bpf_01...
+```
+```curl
+curl "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN"
+curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+Deleting a profile does not change browsers already started from it.
+
+## Seal a profile
+
+A sealed profile keeps its state inside Platinum. Browsers still start from it, and saves and uploads still replace it. No API key can download its state, an admin key included.
+
+Seal a profile when you create it, or seal it later. Sealing is permanent.
+
+```ts
+const sealed = await client.browsers.profiles.create("user-123", { exportable: false });
+await client.browsers.profiles.update(profile.id, { exportable: false });
+```
+```python
+sealed = client.browsers.profiles.create("user-123", exportable=False)
+client.browsers.profiles.update(profile["id"], exportable=False)
+```
+```bash
+pt browser profile create user-123 --sealed
+pt browser profile seal bpf_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "user-123", "exportable": false}'
+curl -X PATCH "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"exportable": false}'
+```
+
+Reads show a sealed profile with `exportable: false`. A download fails, and the audit log records each refusal.
+
+Sealing stops downloads through the API only. Code that drives a browser started from the profile can still read its cookies over CDP, unless the browser uses [restricted CDP](browsers.md#restricted-cdp).
+
+## Sign in with a saved login
+
+A saved login lets a browser sign in to a site by itself. You store a username, a password and, optionally, a TOTP secret once. Your agent asks the browser to sign in and never sees any of them.
+
+A login names the exact https origins it may be typed on. `https://example.com` does not cover `https://www.example.com`, `http://example.com` or `https://example.com:8443`. The username, the password and the TOTP secret are write-only. No read returns them, and they are stored encrypted.
+
+```ts
+await client.browsers.credentials.create({
+  name: "shop",
+  origins: ["https://shop.example.com"],
+  login_url: "https://shop.example.com/signin",
+  username: process.env.SHOP_USER!,
+  password: process.env.SHOP_PASSWORD!,
+  totp_secret: process.env.SHOP_TOTP, // optional: base32, or an otpauth:// URI
+});
+const browser = await client.browsers.create({ credentials: ["shop"] });
+const r = await client.browsers.login(browser.id, { credential: "shop" });
+console.log(r.status); // "logged_in": every tab is signed in. Give browser.cdp_url to the agent.
+```
+```python
+client.browsers.credentials.create(
+    "shop", ["https://shop.example.com"], os.environ["SHOP_USER"], os.environ["SHOP_PASSWORD"],
+    totp_secret=os.environ.get("SHOP_TOTP"), login_url="https://shop.example.com/signin",
+)
+browser = client.browsers.create(credentials=["shop"])
+r = client.browsers.login(browser["id"], "shop")
+print(r["status"])  # logged_in
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/credentials" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "shop", "origins": ["https://shop.example.com"], "login_url": "https://shop.example.com/signin",
+       "username": "'"$SHOP_USER"'", "password": "'"$SHOP_PASSWORD"'", "totp_secret": "'"$SHOP_TOTP"'"}'
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"credentials": ["shop"]}'
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/login" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"credential": "shop"}'
+```
+
+The browser opens the login page in a tab of its own, types the username and the password, and submits. It answers a TOTP step with the current code, and handles a username page followed by a password page. Then it copies the session's cookies into the browser.
+
+- `url` starts the login elsewhere on its origins. Without it, the login starts at `login_url`, else at the first origin.
+- `POST /v1/browsers/{id}/credentials` attaches logins to a running browser. `DELETE /v1/browsers/{id}/credentials/{name}` detaches one.
+- `PATCH /v1/browsers/credentials/{name}` changes any field. `DELETE` removes the login.
+- An agent on the [MCP server](agents.md) calls `browser_login`. `browser_credential_list` shows it the names.
+
+| `status` | Meaning |
+| --- | --- |
+| `logged_in` | Typed, and no login form is left. The browser carries the session. |
+| `no_login_form` | Nothing to type. The browser is already signed in, or the page needs a click to show its form. |
+| `login_failed` | The site showed the same form after a submit, such as for a wrong password. It is never retried. |
+| `needs_code` | The site asks for a code the login cannot answer. [Hand off](browsers-manage.md#hand-off-to-a-person) to a person. |
+| `other_origin` | The page went to an origin the login does not name. Nothing was typed there. |
+| `insecure` | The page is not a secure https page. Nothing was typed. |
+
+The answer also says what was typed (`typed.username`, `typed.password`, `typed.totp`), never the values.
+
+### Keep logins safe
+
+- **No CDP client sees the login.** The browser signs in inside a browser context of its own, with its own cookie jar and storage. The [restricted CDP](browsers.md#restricted-cdp) filter hides that context. No client hears of its tab, attaches to it or intercepts its requests, Playwright and the live view included.
+- **Proven before it types.** The browser first connects to its own CDP endpoint as an agent does. If that connection can list or attach to the login's tab, nothing is typed (502 `login_not_hidden`).
+- **Restricted CDP only.** A browser with logins is created with `cdp_access: "restricted"`. With `cdp_access: "full"`, a client can attach to any tab, read a filled field or the request that sends it, and read the cookie jar.
+- **Exact origins.** The browser types only on a secure https page on one of the login's origins. It types only in the top frame, or in a frame of that same origin. A lookalike host, a subdomain, an `http://` page, a redirect to another site and a cross-origin iframe get nothing.
+- **The TOTP secret never enters the browser.** Platinum computes the codes for the minutes around the login and sends only those.
+- **A login cannot be moved.** Its encryption covers its origins. A database write that adds an origin leaves the login unreadable.
+- **Every login is recorded** in the [audit log](audit.md) as `browser.login`, with the login, the browser and the outcome. Writes, attaches and deletes are recorded too, never with a value.
+- **Paced.** A login runs at most 10 times in 10 minutes. After 3 refusals in a row it stops until you update it, so an agent that retries cannot lock the account.
+
+What a login cannot do:
+
+- A page's own script still reads what the page can, and the agent acts as the signed-in user while it drives the browser.
+- Cookies are copied, `localStorage` and `sessionStorage` are not. A site that keeps its session there is signed in only in the login's own tab, which closes. Sign in through the agent's tab and [save a profile](#save-a-login-to-a-profile) instead.
+- Passkeys, SMS and email codes are not typed. Hand those steps to a person.
+
+## Keep profiles safe
+
+A saved profile is a credential. Its session cookies can sign in without a password or a second factor.
+
+- Profiles are stored encrypted.
+- Every save, upload, and download is recorded in the [audit log](audit.md).
+- A `browsers:read` key sees profile metadata only. Reading the state needs `browsers:write`.
+- No key can download a [sealed profile](#seal-a-profile).
+- Keep downloaded state files out of source control.
+
+## Errors
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `bad_request` | 400 | The uploaded state is not a valid `storageState`. |
+| `forbidden` | 403 | Downloading the state needs `browsers:write`. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
+| `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
+| `browser_not_running` | 409 | `save-profile` needs a `running` browser. |
+| `name_taken` | 409 | A profile with that name already exists in your organization. |
+| `profile_sealed` | 409 | A sealed profile cannot be made exportable again. |
+| `payload_too_large` | 413 | The state is over 4 MiB. |
+| `browser_profile_load_failed` | 502 | The state could not be loaded into the new browser. No browser is left behind. |
+| `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
+| `credentials_need_restricted_cdp` | 400 | A browser with logins needs `cdp_access: "restricted"`. |
+| `origin_not_allowed` | 400 | The login `url` is not https on one of the login's origins. |
+| `credential_not_found` | 404 | No such saved login in your organization. |
+| `credential_exists` | 409 | A saved login with that name already exists. |
+| `credential_not_attached` | 409 | Attach the login to the browser first. |
+| `credential_refused` | 409 | The site refused the last 3 logins. Update the login to try again. |
+| `rate_limited` | 429 | Over 10 logins in 10 minutes with one login. Wait `Retry-After` seconds. |
+| `credential_unreadable` | 500 | The stored login does not match its origins. Set its password again. |
+| `login_not_hidden` | 502 | The browser could not prove the login hidden from CDP clients. Nothing was typed. |
+| `browser_login_failed` | 502 | The login step failed in the browser. |
