@@ -132,7 +132,7 @@ export async function recordProfileExitUnverified(orgId: string, profileId: stri
       ON CONFLICT (key) DO UPDATE SET value = CASE
           WHEN ${STORED_N} < ${n}::numeric THEN EXCLUDED.value
           WHEN ${STORED_U} + 1 >= ${EXIT_UNVERIFIED_MOVE_AFTER}::numeric THEN ${next}::jsonb
-          ELSE region_state.value || jsonb_build_object('u', ${STORED_U} + 1)
+          ELSE region_state.value || jsonb_build_object('u', ${STORED_U}::numeric + 1)
         END, updated_by = EXCLUDED.updated_by, updated_at = now()
        WHERE ${STORED_N} <= ${n}::numeric`);
   } catch (e) {
