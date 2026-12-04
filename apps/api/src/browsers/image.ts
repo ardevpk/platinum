@@ -481,6 +481,17 @@ const CAPTURE_GO = `${RUN_DIR}/go`;
 const RELEASE_HOLD = `[ -p ${CAPTURE_GO} ] && timeout 1 sh -c 'echo >${CAPTURE_GO}'; `;
 /** A throwaway Chromium's profile in the builder, never the customer's (the later switch wins). */
 const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
+/** After the warm-up, the builder reads the rest of Chromium's install, so a restored browser's
+ *  first start and first page load read none of it from its own disk: the host keeps a browser
+ *  template's page cache in its image (seedBaker.ts keepsPageCache, host-agent
+ *  prepTemplateGuest). Both pinned images unpack Chrome for Testing into /opt/chrome-for-testing
+ *  and link /usr/bin/chromium to its binary (their build history). The top-level files only: the
+ *  binary (299 MB), its paks, ICU data and GPU libraries, 346 MB in all for 155.0.8059.84; not
+ *  locales/ (50 MB, one pak per language) or WidevineCdm/. It runs once the warm-up's Chromium
+ *  is dead and its memory is free again. */
+// node too (118 MB): the guest's CDP proxy is node, and a create waits for it to listen; cold, that
+// took 718 ms p50 of a 1.2 s create (Dev 2026-12-03, waterfall in #3965).
+const READ_CHROMIUM = 'cat /opt/chrome-for-testing/* /usr/local/bin/node >/dev/null 2>&1';
 
 /**
  * The capture builder never hands out its Chromium. A memory image is restored into every
@@ -547,6 +558,7 @@ ${display ? WARM_ANSWERED : ''}  kill -9 $c
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
   rm -rf ${WARM_PROFILE}
+  ${READ_CHROMIUM}
   mkfifo ${CAPTURE_GO}
 ${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
   rm -f ${CAPTURE_GO}
