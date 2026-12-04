@@ -253,6 +253,11 @@ export const DESTROY_SITES = {
        + 'the single-database path, the other the global-database half that follows the '
        + 'regional revoke.',
   },
+  'oidc-trust-delete': {
+    file: 'oidc/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/auth/oidc/trusts/:id soft-deletes an oidc_trusts row the org owner/admin named and '
+       + 'revokes the short-lived API keys it minted. No sandbox, volume or backup is touched.',
+  },
 
   // ── UNSAFE TODAY — being fixed on sibling branches ────────────────────────
   // These are the paths the 08-12 loss came out of. They are listed, not

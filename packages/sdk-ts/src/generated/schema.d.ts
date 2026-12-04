@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/auth/oidc/trusts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AuthOidcTrustsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1AuthOidcTrustsId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles/{id}": {
         parameters: {
             query?: never;
@@ -318,6 +334,22 @@ export interface paths {
         get: operations["getHealth"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/trusts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AuthOidcTrusts"];
+        put?: never;
+        post: operations["postV1AuthOidcTrusts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1042,6 +1074,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patchV1SandboxesIdEnv"];
+        trace?: never;
+    };
+    "/v1/auth/oidc/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AuthOidcExchange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/browsers/signing-keys/{id}/rotate": {
@@ -3282,6 +3330,23 @@ export interface components {
             used: number;
             cap: number;
         };
+        OidcTrust: {
+            id: string;
+            name?: string | null;
+            issuer: string;
+            audience: string;
+            subject_pattern: string;
+            claims: {
+                [key: string]: string;
+            };
+            scopes: string[];
+            ttl_seconds: number;
+            created_by?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            last_used_at?: string | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -3291,6 +3356,67 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1AuthOidcTrustsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcTrust"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1AuthOidcTrustsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        keys_revoked: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersProfilesId: {
         parameters: {
             query?: never;
@@ -4829,6 +4955,85 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Health"];
                 };
+            };
+        };
+    };
+    getV1AuthOidcTrusts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        trusts: components["schemas"]["OidcTrust"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AuthOidcTrusts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /** @description https issuer URL: https://token.actions.githubusercontent.com, https://gitlab.com (or a self-managed GitLab), https://agent.buildkite.com, or any OIDC issuer with a discovery document. */
+                    issuer: string;
+                    /** @description The aud the CI job requests its token for; must match exactly. */
+                    audience: string;
+                    /** @description Glob on the token's sub (* any run of characters, ? one). On GitHub Actions, gitlab.com and Buildkite it must pin your tenant: repo:<owner>/..., project_path:<group>/..., organization:<slug>:..., or an exact-value tenant claim. */
+                    subject_pattern: string;
+                    /** @description More claims that must match: claim name to glob. */
+                    claims?: {
+                        [key: string]: string;
+                    };
+                    /** @description Scopes of each minted key, as for API keys. */
+                    scopes: string[];
+                    /**
+                     * @description Lifetime of each minted key.
+                     * @default 3600
+                     */
+                    ttl_seconds?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcTrust"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -7292,6 +7497,51 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AuthOidcExchange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The CI job's OIDC identity token (a JWT). */
+                    token: string;
+                    /** @description Which organization, when the token matches trusts of more than one. */
+                    org_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description A pt_live_ key, shown once. */
+                        api_key: string;
+                        key_id: string;
+                        /** Format: date-time */
+                        expires_at: string;
+                        org_id: string;
+                        scopes: string[];
+                        trust_id: string;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {

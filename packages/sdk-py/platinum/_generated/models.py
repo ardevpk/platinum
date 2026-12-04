@@ -1607,6 +1607,20 @@ class BrowserPoolResource(BaseModel):
     cap: int
 
 
+class OidcTrust(BaseModel):
+    id: str
+    name: str | None = None
+    issuer: str
+    audience: str
+    subject_pattern: str
+    claims: dict[str, str]
+    scopes: list[str]
+    ttl_seconds: int
+    created_by: str | None = None
+    created_at: AwareDatetime
+    last_used_at: AwareDatetime | None = None
+
+
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
