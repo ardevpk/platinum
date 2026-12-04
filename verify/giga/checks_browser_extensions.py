@@ -6,8 +6,9 @@ browsers.extensions walks what a caller does (apps/api/src/browsers/extensions.t
   its chrome.runtime.id, and reads it back from the store.
 - The upload's refusals: manifest_version 2 (extension_invalid), a dangerous permission not allowed by
   name (extension_permission_refused), and an archive over 10 MiB (413 payload_too_large).
-- A restricted browser refuses an extension with the cookies permission (extension_not_allowed) before
-  anything is made.
+- A restricted browser refuses an extension with the cookies or declarativeNetRequest permission, or a
+  content script in an isolated world (the probe's), with extension_not_allowed before anything is made;
+  a content script in the page's own world (world MAIN) is no blocker.
 - A browser created with the probe extension reads it back, and in its guest Chromium runs the content
   script on a public page under the chrome_id the store reported.
 - A browser created without extensions has none of it: no extension folder, no extension policy, no
@@ -80,7 +81,9 @@ def _extensions(ctx):
         if code != 201 or not isinstance(ext, dict) or not str(ext.get("id", "")).startswith("bex_"):
             raise Fail(f"upload of a manifest_version 3 zip -> {code}: {str(ext)[:200]}")
         made.append(ext["id"])
-        if (ext.get("name"), ext.get("version"), ext.get("restricted_blockers")) != ("giga-probe", "1.0.0", []):
+        blockers = ext.get("restricted_blockers") or []
+        if (ext.get("name"), ext.get("version")) != ("giga-probe", "1.0.0") or len(blockers) != 1 \
+                or not str(blockers[0]).startswith("content_scripts[0] runs in an isolated world"):
             raise Fail(f"the stored extension reads {ext}")
         code, one, _ = ctx.req("GET", f"/v1/browsers/extensions/{ext['id']}")
         if code != 200 or one.get("chrome_id") != ext.get("chrome_id"):
@@ -97,16 +100,28 @@ def _extensions(ctx):
         # A restricted browser takes only extensions whose permissions are on its allowlist: cookies
         # and declarativeNetRequest (whose rules can match Set-Cookie values) are refused before
         # anything is made.
-        for perms in (["cookies"], ["declarativeNetRequest"]):
-            code, risky, _ = _upload(ctx, _probe(permissions=perms))
-            if code != 201:
-                raise Fail(f"upload of a {perms[0]} extension -> {code}: {str(risky)[:200]}")
-            made.append(risky["id"])
+        main_world = {"content_scripts": [{"matches": ["https://*/*"], "js": ["cs.js"], "world": "MAIN"}]}
+        for what, over in (("cookies", {"permissions": ["cookies"], **main_world}),
+                           ("declarativeNetRequest", {"permissions": ["declarativeNetRequest"], **main_world}),
+                           ("isolated content script", None)):
+            if over is None:
+                risky = ext
+            else:
+                code, risky, _ = _upload(ctx, _probe(**over))
+                if code != 201:
+                    raise Fail(f"upload of a {what} extension -> {code}: {str(risky)[:200]}")
+                made.append(risky["id"])
             if not risky.get("restricted_blockers"):
-                raise Fail(f"a {perms[0]} extension lists no restricted_blockers")
+                raise Fail(f"a {what} extension lists no restricted_blockers")
             code, b, _ = ctx.req("POST", "/v1/browsers", {"extensions": [risky["id"]], "cdp_access": "restricted"}, timeout=120, retry_503=False)
             if (code, b.get("code")) != (400, "extension_not_allowed"):
-                raise Fail(f"a restricted browser with a {perms[0]} extension -> {code}: {str(b)[:200]}")
+                raise Fail(f"a restricted browser with a {what} extension -> {code}: {str(b)[:200]}")
+        code, main, _ = _upload(ctx, _probe(**main_world))
+        if code != 201:
+            raise Fail(f"upload of a MAIN-world extension -> {code}: {str(main)[:200]}")
+        made.append(main["id"])
+        if main.get("restricted_blockers") != []:
+            raise Fail(f"a MAIN-world extension lists restricted_blockers {main.get('restricted_blockers')}")
 
         # A browser with the probe: read back, and the content script runs on a page under chrome_id.
         ctx.reserve()

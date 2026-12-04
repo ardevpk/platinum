@@ -1201,7 +1201,8 @@ export interface BrowserCreateOptions {
   console_events?: boolean;
   /** Chrome extensions from your store (`browsers.extensions.upload`), at most 5, loaded when
    *  Chromium starts. A restricted or sealed-profile browser takes only extensions whose
-   *  permissions are all on its allowlist (400 `extension_not_allowed`; `restricted_blockers` says why). */
+   *  permissions are all on its allowlist and whose content scripts all run in the page's own world
+   *  (`"world": "MAIN"`): 400 `extension_not_allowed`; `restricted_blockers` says why. */
   extensions?: string[];
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;

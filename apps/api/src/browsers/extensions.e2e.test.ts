@@ -30,7 +30,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS } from './image';
-import { chromeIdForPath, packFiles, parseExtension } from './extensions';
+import { chromeIdForPath, packFiles, parseExtension, restrictedBlockers } from './extensions';
 import { EXTENSION_POLICY_FILE, INSTALL_JS, VERIFY_JS, extensionPolicy } from './extensionsGuest';
 import { makeZip, probeExtension } from './extensions.fixture';
 
@@ -445,6 +445,100 @@ test.skipIf(!chrome)('M2: every object id and context id an allowed method takes
   expect(carrying.filter((e: string) => !handled.has(e))).toEqual([]);
   expect(carrying.length).toBeGreaterThan(3);
 }, 60_000);
+
+// ── the third review: no isolated world on a restricted browser ─────────────
+
+/** The third review's race.ts extension, its content script in `world` (undefined: the default, isolated). */
+const raceExtension = (world?: string) => parseExtension(makeZip([
+  { name: 'manifest.json', data: JSON.stringify({
+    manifest_version: 3, name: 'probe-ext', version: '1', permissions: ['storage'], host_permissions: ['*://*/*'], background: { service_worker: 'sw.js' },
+    content_scripts: [{ matches: ['http://*/*'], js: ['cs.js'], run_at: 'document_start', ...(world ? { world } : {}) }],
+  }) },
+  { name: 'sw.js', data: "chrome.storage.local.set({ secret: 'ext-secret-42' });" },
+  // Marks the page, and says whether it saw any extension API where it runs.
+  { name: 'cs.js', data: "document.documentElement.setAttribute('data-pt-main', typeof chrome === 'object' && chrome && chrome.storage ? 'ext-api' : 'page-only');" },
+]));
+const RACE_PROBE = "typeof chrome !== 'undefined' && chrome && chrome.storage ? 'EXT:' + chrome.runtime.id : 'page:' + location.hostname";
+
+/** The review's race on one tab: context ids known on site A named while a cross-site navigation to
+ *  B commits, by a burst (every id, every millisecond, for 1.5 s) or by evaluations that keep the
+ *  old renderer busy. What each answer landed in, and what B's page says of the content script. */
+async function race(wsUrl: string, strat: 'burst' | 'pending', n: number) {
+  const c = await cdp(wsUrl);
+  try {
+    const t = await c.call('Target.createTarget', { url: 'about:blank' });
+    const s = (await c.call('Target.attachToTarget', { targetId: t.result.targetId, flatten: true })).result.sessionId as string;
+    await c.call('Page.enable', {}, s); await c.call('Runtime.enable', {}, s);
+    await c.call('Page.navigate', { url: `http://${SITE_HOST}:${site.port}/?n=${n}` }, s);
+    await Bun.sleep(700);
+    const frameId = (await c.call('Page.getFrameTree', {}, s)).result.frameTree.frame.id;
+    for (let i = 0; i < 10; i++) await c.call('Page.createIsolatedWorld', { frameId, worldName: `w${i}` }, s);
+    const ids = Array.from({ length: 16 }, (_, i) => i + 1);
+    const pending: Promise<Msg>[] = [];
+    void c.call('Page.navigate', { url: `http://${OTHER_HOST}:${site.port}/?n=${n}` }, s);
+    if (strat === 'pending') {
+      for (const id of ids) pending.push(c.call('Runtime.evaluate', { contextId: id, returnByValue: true, expression: `(() => { const e = Date.now() + 150; while (Date.now() < e) {} return ${RACE_PROBE}; })()` }, s));
+    } else {
+      for (const end = performance.now() + 1500; performance.now() < end; await Bun.sleep(1)) {
+        for (const id of ids) pending.push(c.call('Runtime.evaluate', { contextId: id, returnByValue: true, expression: RACE_PROBE }, s));
+      }
+    }
+    const answers = await Promise.all(pending);
+    await Bun.sleep(500);
+    const landed = answers.map(valueOf).filter((v): v is string => typeof v === 'string');
+    const mark = valueOf(await c.call('Runtime.evaluate', { expression: "document.documentElement.getAttribute('data-pt-main')", returnByValue: true }, s));
+    return { sent: answers.length, ext: landed.filter((v) => v.startsWith('EXT:')).length, inB: landed.filter((v) => v === `page:${OTHER_HOST}`).length, mark };
+  } finally { c.close(); }
+}
+
+test.skipIf(!chrome)('R3: the review\'s race extension is refused for a restricted browser; a MAIN-world one loads behind the filter and the race reaches nothing beyond the page', async () => {
+  // The race.ts extension as uploaded: its content script runs in an isolated world, a blocker, so
+  // a restricted or sealed create refuses it (browserExtensions.int.test.ts R3 drives the route).
+  const isolated = await raceExtension();
+  expect(isolated.contentScriptWorlds).toEqual(['ISOLATED']);
+  expect(restrictedBlockers(isolated)).toHaveLength(1);
+  expect(restrictedBlockers(isolated)[0]).toStartWith('content_scripts[0] runs in an isolated world');
+  // The same extension with its content script in the page's own world: no blocker.
+  const main = await raceExtension('MAIN');
+  expect(restrictedBlockers(main)).toEqual([]);
+  for (const consoleEvents of [true, false]) {
+    const root = tmp('pt-ext-root-');
+    const chromeId = chromeIdForPath(`${root}/${ID}`);
+    const b = await start(install(root, join(tmp('pt-ext-pol-'), 'pt-x-extensions.json'), ID, await packFiles(main.files), chromeId));
+    try {
+      // Loaded: its service worker runs (Chromium lists it).
+      expect(verify(b.port, [chromeId])).toMatchObject({ ok: true });
+      const ws = await proxy(b, filterOnly(FILTER), consoleEvents);
+      let inB = 0;
+      for (const [n, strat] of [[1, 'burst'], [2, 'pending'], [3, 'burst'], [4, 'pending']] as const) {
+        const r = await race(ws, strat, n);
+        // The content script ran in B's page world and saw no extension API; nothing landed in an extension's world.
+        expect({ strat, consoleEvents, ext: r.ext, mark: r.mark }).toEqual({ strat, consoleEvents, ext: 0, mark: 'page-only' });
+        inB += r.inB;
+      }
+      // The race is real here (old ids did land in B's renderer), and all it found there was the page.
+      expect(inB).toBeGreaterThan(0);
+      // A full client finds no extension world in a page at all; the only extension code is its
+      // worker, which a restricted client may attach to but not command.
+      const full = await cdp(await browserWs(b.port));
+      const restricted = await cdp(ws);
+      try {
+        const t = await full.call('Target.createTarget', { url: SITE });
+        const fs = (await full.call('Target.attachToTarget', { targetId: t.result.targetId, flatten: true })).result.sessionId as string;
+        await full.call('Runtime.enable', {}, fs);
+        await Bun.sleep(800);
+        const origins = full.events.filter((e) => e.method === 'Runtime.executionContextCreated' && e.sessionId === fs).map((e) => String(e.params.context.origin));
+        expect(origins.length).toBeGreaterThan(0);
+        expect(origins.filter((o) => o.startsWith('chrome-extension://'))).toEqual([]);
+        const sw = (await restricted.call('Target.getTargets')).result.targetInfos.find((x: any) => x.type === 'service_worker' && String(x.url).startsWith(`chrome-extension://${chromeId}/`));
+        expect(sw).toBeDefined();
+        const ss = (await restricted.call('Target.attachToTarget', { targetId: sw.targetId, flatten: true })).result?.sessionId as string;
+        const r = await restricted.call('Runtime.evaluate', { expression: 'chrome.storage.local.get(null).then(JSON.stringify)', awaitPromise: true, returnByValue: true }, ss);
+        expect(r.error?.message).toContain('which is not a web page');
+      } finally { full.close(); restricted.close(); }
+    } finally { await b.stop(); }
+  }
+}, 180_000);
 
 // ── the policy, in a private mount namespace ────────────────────────────────
 

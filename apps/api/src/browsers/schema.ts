@@ -146,6 +146,8 @@ export const browserExtensions = pgTable('browser_extensions', {
   hostPermissions: jsonb('host_permissions').$type<string[]>().notNull(),
   // The dangerous permissions the upload allowed by name (extensions.ts DANGEROUS_PERMISSIONS).
   allowedPermissions: jsonb('allowed_permissions').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  // Each content script's world, "MAIN" or "ISOLATED" (extensions.ts restrictedBlockers).
+  contentScriptWorlds: jsonb('content_script_worlds').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
   bundle: bytea('bundle').notNull(),
   sizeBytes: integer('size_bytes').notNull(),
   unpackedBytes: integer('unpacked_bytes').notNull(),

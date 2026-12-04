@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS "browser_extensions" (
 	"permissions" jsonb NOT NULL,
 	"host_permissions" jsonb NOT NULL,
 	"allowed_permissions" jsonb DEFAULT '[]'::jsonb NOT NULL,
+	"content_script_worlds" jsonb DEFAULT '[]'::jsonb NOT NULL,
 	"bundle" bytea NOT NULL,
 	"size_bytes" integer NOT NULL,
 	"unpacked_bytes" integer NOT NULL,

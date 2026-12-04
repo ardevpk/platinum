@@ -37,8 +37,16 @@
 // stored site data or file and change no network route (a blocklist missed
 // declarativeNetRequest, whose rules match Set-Cookie values and leak them a character at a
 // time). A host pattern that reaches file:// (<all_urls>, file:///...) is refused too: an
-// unpacked extension is allowed file access by default. Checked at every create from the
-// stored permissions, so the reasons follow this list, not the one at upload.
+// unpacked extension is allowed file access by default. And it runs no code of its own in a
+// page's isolated world: a content script without `world: "MAIN"`, or the scripting,
+// userScripts or declarativeContent permission (each injects into pages), is refused. Such a
+// world holds the extension's powers inside the page, where a restricted client acts: the CDP
+// filter hides it, but the third review of #4055 reached it anyway, with context ids named while
+// a cross-site navigation committed (a new renderer numbers its contexts from 1 again). So the
+// guarantee is this refusal; the filter is defence in depth. A MAIN-world content script runs in
+// the page's own world, which the client drives already, with no extension API. Checked at
+// every create from the stored permissions and content-script worlds, so the reasons follow
+// these rules, not the ones at upload.
 //
 // The archive is stored as a gzip of the normalized files (PTX1 below), in
 // browser_extensions (a global table, like browser_profiles: an org's store is
@@ -271,8 +279,8 @@ export const DANGEROUS_PERMISSIONS: Readonly<Record<string, string>> = {
  * is refused until it is listed here.
  */
 export const RESTRICTED_PERMISSIONS: ReadonlySet<string> = new Set([
-  'activeTab', 'alarms', 'contextMenus', 'declarativeContent', 'fontSettings', 'i18n', 'idle', 'notifications', 'offscreen',
-  'power', 'scripting', 'search', 'sidePanel', 'storage', 'system.cpu', 'system.display', 'system.memory', 'tabGroups', 'tabs',
+  'activeTab', 'alarms', 'contextMenus', 'fontSettings', 'i18n', 'idle', 'notifications', 'offscreen',
+  'power', 'search', 'sidePanel', 'storage', 'system.cpu', 'system.display', 'system.memory', 'tabGroups', 'tabs',
   'tts', 'unlimitedStorage', 'webNavigation',
 ]);
 /** Why some refused permissions are refused, for the 400. */
@@ -292,7 +300,10 @@ const REFUSED_BECAUSE: Readonly<Record<string, string>> = {
   history: 'reads the browsing history', management: 'controls the other extensions', browsingData: 'clears site data',
   contentSettings: 'changes site permissions', pageCapture: 'saves whole pages', tabCapture: 'captures the screen',
   desktopCapture: 'captures the screen', identity: 'gets OAuth tokens', clipboardRead: 'reads the clipboard',
-  userScripts: 'runs code it fetches into pages', topSites: 'reads the most visited sites', bookmarks: 'reads bookmarks',
+  userScripts: 'runs code it fetches into pages, in a world of its own a restricted client could reach',
+  scripting: 'injects its code into pages in an isolated world, with its powers, where a restricted client could reach it',
+  declarativeContent: 'its RequestContentScript action injects content scripts into pages',
+  topSites: 'reads the most visited sites', bookmarks: 'reads bookmarks',
   readingList: 'reads the reading list', sessions: 'reads recently closed tabs and other devices',
 };
 
@@ -304,6 +315,8 @@ export interface ManifestSummary {
   permissions: string[];
   /** Host patterns: host_permissions, optional ones, content script matches. */
   hostPermissions: string[];
+  /** Each content_scripts entry's world, in order: "MAIN" (the page's own) or "ISOLATED" (the default). */
+  contentScriptWorlds: string[];
 }
 
 const strings = (v: unknown, where: string): string[] => {
@@ -356,7 +369,7 @@ export function checkManifest(manifest: unknown, files: Map<string, Buffer>): Ma
     if (bg.scripts !== undefined || bg.page !== undefined) throw invalid('background.scripts and background.page are manifest_version 2; use background.service_worker');
     if (bg.service_worker !== undefined) need(bg.service_worker, 'background.service_worker');
   }
-  const matches: string[] = [];
+  const matches: string[] = [], worlds: string[] = [];
   if (m.content_scripts !== undefined) {
     if (!Array.isArray(m.content_scripts) || m.content_scripts.length > 100) throw invalid('content_scripts must be a list');
     for (const [i, cs] of (m.content_scripts as unknown[]).entries()) {
@@ -365,6 +378,8 @@ export function checkManifest(manifest: unknown, files: Map<string, Buffer>): Ma
       matches.push(...strings(c.matches, `content_scripts[${i}].matches`));
       for (const f of strings(c.js, `content_scripts[${i}].js`)) need(f, `content_scripts[${i}].js`);
       for (const f of strings(c.css, `content_scripts[${i}].css`)) need(f, `content_scripts[${i}].css`);
+      if (c.world !== undefined && c.world !== 'ISOLATED' && c.world !== 'MAIN') throw invalid(`content_scripts[${i}].world must be "ISOLATED" or "MAIN"`);
+      worlds.push(c.world === 'MAIN' ? 'MAIN' : 'ISOLATED');
     }
   }
   const perms = [...strings(m.permissions, 'permissions'), ...strings(m.optional_permissions, 'optional_permissions')];
@@ -381,6 +396,7 @@ export function checkManifest(manifest: unknown, files: Map<string, Buffer>): Ma
     name: localized(m.name, messages).slice(0, NAME_MAX), version: m.version, description,
     permissions: [...new Set(perms.filter((p) => !isHost(p)))].sort(),
     hostPermissions: [...new Set(hosts)].sort(),
+    contentScriptWorlds: worlds,
   };
 }
 
@@ -393,13 +409,18 @@ export function dangerousRefused(perms: readonly string[], allowed: readonly str
 const reachesFile = (pattern: string) => pattern === '<all_urls>' || pattern.startsWith('file:');
 
 /** Why the extension cannot run in a browser with restricted CDP or a sealed profile ([] = it can):
- *  every permission not on RESTRICTED_PERMISSIONS, and file-reaching host patterns. */
-export function restrictedBlockers(s: Pick<ManifestSummary, 'permissions' | 'hostPermissions'>): string[] {
+ *  every permission not on RESTRICTED_PERMISSIONS, file-reaching host patterns, and content
+ *  scripts in an isolated world (see the top). */
+export function restrictedBlockers(s: Pick<ManifestSummary, 'permissions' | 'hostPermissions' | 'contentScriptWorlds'>): string[] {
   const out = s.permissions.filter((p) => !RESTRICTED_PERMISSIONS.has(p))
     .map((p) => `the ${p} permission ${REFUSED_BECAUSE[p] ?? 'is not one a restricted or sealed browser allows'}`);
   const fileHosts = s.hostPermissions.filter(reachesFile);
   if (fileHosts.length) {
     out.push(`the host pattern ${fileHosts.map((h) => JSON.stringify(h)).join(', ')} reaches file:// URLs, the browser profile on disk included (use "*://*/*" for every web site)`);
+  }
+  const isolated = s.contentScriptWorlds.flatMap((w, i) => (w === 'MAIN' ? [] : [`content_scripts[${i}]`]));
+  if (isolated.length) {
+    out.push(`${isolated.join(', ')} ${isolated.length > 1 ? 'run' : 'runs'} in an isolated world with the extension's powers, which a restricted client could reach through CDP (with "world": "MAIN" a content script runs in the page's own world, without extension APIs)`);
   }
   return out;
 }
@@ -470,7 +491,7 @@ export function extensionView(r: Omit<Row, 'bundle'>) {
     allowed_permissions: r.allowedPermissions,
     // Empty: it may be attached to any browser. Otherwise why a browser with restricted CDP or a
     // sealed profile refuses it, from today's list (never stored).
-    restricted_blockers: restrictedBlockers({ permissions: r.permissions, hostPermissions: r.hostPermissions }),
+    restricted_blockers: restrictedBlockers(r),
     size_bytes: r.sizeBytes, unpacked_bytes: r.unpackedBytes, files: r.files, sha256: r.sha256,
     created_at: r.createdAt.toISOString(),
   };
@@ -481,6 +502,7 @@ const COLS = {
   id: browserExtensions.id, orgId: browserExtensions.orgId, name: browserExtensions.name, version: browserExtensions.version,
   description: browserExtensions.description, chromeId: browserExtensions.chromeId, permissions: browserExtensions.permissions,
   hostPermissions: browserExtensions.hostPermissions, allowedPermissions: browserExtensions.allowedPermissions,
+  contentScriptWorlds: browserExtensions.contentScriptWorlds,
   sizeBytes: browserExtensions.sizeBytes,
   unpackedBytes: browserExtensions.unpackedBytes, files: browserExtensions.files, sha256: browserExtensions.sha256,
   createdBy: browserExtensions.createdBy, createdAt: browserExtensions.createdAt,
@@ -504,6 +526,7 @@ export async function createExtension(auth: AuthCtx, upload: Buffer, opts: { nam
   const [row] = await dbGlobal.insert(browserExtensions).values({
     id, orgId: auth.orgId, name: (opts.name?.trim() || ext.name).slice(0, NAME_MAX), version: ext.version, description: ext.description,
     chromeId: chromeIdOf(id, ext.key), permissions: ext.permissions, hostPermissions: ext.hostPermissions,
+    contentScriptWorlds: ext.contentScriptWorlds,
     allowedPermissions: allow.filter((p) => ext.permissions.includes(p)),
     bundle: await packFiles(ext.files), sizeBytes: upload.length, unpackedBytes: ext.unpackedBytes, files: ext.files.size,
     sha256: createHash('sha256').update(upload).digest('hex'), createdBy: auth.userId ?? null,
@@ -559,14 +582,14 @@ export async function extensionsForCreate(
     : false;
   if (browser.restricted || sealed) {
     // From the stored permissions and today's list, not a verdict kept from the upload.
-    const why = rows.map((r) => [r, restrictedBlockers({ permissions: r.permissions, hostPermissions: r.hostPermissions })] as const)
+    const why = rows.map((r) => [r, restrictedBlockers(r)] as const)
       .filter(([, b]) => b.length).map(([r, b]) => `${r.id} (${r.name}): ${b.join('; ')}`);
     if (why.length) {
       const what = browser.restricted
         ? 'a browser with restricted CDP promises that its cookies cannot be exported through CDP'
         : 'a browser started from a sealed profile keeps the profile\'s state inside Platinum';
       throw refuse(400, 'extension_not_allowed',
-        `extensions: ${what}, and these extensions ask for more than it allows (${[...RESTRICTED_PERMISSIONS].join(', ')}): ${why.join(' | ')}`);
+        `extensions: ${what}, and these extensions ask for more than it allows (the permissions ${[...RESTRICTED_PERMISSIONS].join(', ')}; content scripts in the page's own world only): ${why.join(' | ')}`);
     }
   }
   return ids.map((id) => {

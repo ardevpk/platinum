@@ -254,7 +254,9 @@ const newState = (sessions = new Map()) => ({
   domains: new Set(),
 });
 const LIMIT = 16384;
-const remember = (map, key, value) => { if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
+/** Sets `key` as the newest entry of `map` (a key set again moves to the end), dropping the oldest
+ *  past LIMIT: the least recently used goes first. */
+const remember = (map, key, value) => { map.delete(key); if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
 const key = (sessionId, id) => `${typeof sessionId === 'string' ? sessionId : ''} ${id}`;
 
 /** The Fetch commands that let a paused request go, after which its URL is forgotten. */
@@ -343,8 +345,13 @@ function objectIdsOf(p) {
   return out;
 }
 /** Every remote object a command names is of an isolate and context this connection was handed
- *  an object of, on its session (see the top). */
-const objectsOk = (p, m, st) => objectIdsOf(p).every((id) => { const w = objectWorld(id); return !!w && st.objects.has(objectKey(m.sessionId, w)); });
+ *  an object of, on its session (see the top). Each one named is used: it becomes the newest. */
+function objectsOk(p, m, st) {
+  const keys = objectIdsOf(p).map((id) => { const w = objectWorld(id); return w ? objectKey(m.sessionId, w) : null; });
+  if (!keys.every((k) => k !== null && st.objects.has(k))) return false;
+  for (const k of keys) remember(st.objects, k, true);
+  return true;
+}
 /** The commands whose answer may hand the client remote objects: each one ran in a context the
  *  checks above let it name, or the page's own main world. */
 const OBJECT_ANSWERS = new Set(['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.awaitPromise', 'Runtime.getProperties',
@@ -363,6 +370,12 @@ function eachObjectId(v, f, depth = 0) {
 function forgetContexts(st, sessionId) {
   const prefix = key(sessionId, '');
   for (const k of [...st.contexts.keys()]) if (k.startsWith(prefix)) st.contexts.delete(k);
+}
+/** The objects a session was handed in a context that ended (`context`), or in all of them
+ *  (executionContextsCleared, a detach): their ids name nothing any more. */
+function forgetObjects(st, sessionId, context) {
+  const prefix = key(sessionId, ''), suffix = context === undefined ? '' : `.${context}`;
+  for (const k of [...st.objects.keys()]) if (k.startsWith(prefix) && k.endsWith(suffix)) st.objects.delete(k);
 }
 const knownContext = (st, sessionId, id) => id !== undefined && st.contexts.has(key(sessionId, id));
 /** Whether every document change of this session reaches the filter as executionContextsCleared:
@@ -551,9 +564,10 @@ function event(text, sessions, st = newState(sessions)) {
   if (m.method === 'Runtime.executionContextDestroyed') {
     if (!knownContext(st, m.sessionId, p.executionContextId)) return null;
     st.contexts.delete(key(m.sessionId, p.executionContextId));
+    forgetObjects(st, m.sessionId, p.executionContextId);
     return text;
   }
-  if (m.method === 'Runtime.executionContextsCleared') { forgetContexts(st, m.sessionId); return text; }
+  if (m.method === 'Runtime.executionContextsCleared') { forgetContexts(st, m.sessionId); forgetObjects(st, m.sessionId); return text; }
   if (CONTEXT_EVENTS.has(m.method)) {
     if (!knownContext(st, m.sessionId, CONTEXT_EVENTS.get(m.method)(p))) return null;
     const ids = [];
@@ -579,7 +593,7 @@ function event(text, sessions, st = newState(sessions)) {
     return text;
   }
   if (m.method === 'Target.detachedFromTarget' && typeof p.sessionId === 'string') {
-    sessions.delete(p.sessionId); st.history.delete(p.sessionId); forgetContexts(st, p.sessionId);
+    sessions.delete(p.sessionId); st.history.delete(p.sessionId); forgetContexts(st, p.sessionId); forgetObjects(st, p.sessionId);
     st.domains.delete(key(p.sessionId, 'Runtime')); st.domains.delete(key(p.sessionId, 'Page'));
     return text;
   }

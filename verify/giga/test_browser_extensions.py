@@ -51,7 +51,8 @@ class Target:
             if "debugger" in m.get("permissions", []):
                 return 400, {"code": "extension_permission_refused"}, 1
             self.n += 1
-            blockers = [f"the {x} permission ..." for x in m.get("permissions", []) if x in ("cookies", "declarativeNetRequest")]
+            blockers = [f"the {x} permission ..." for x in m.get("permissions", []) if x in ("cookies", "declarativeNetRequest", "scripting")]
+            blockers += [f"content_scripts[{i}] runs in an isolated world ..." for i, cs in enumerate(m.get("content_scripts", [])) if cs.get("world") != "MAIN"]
             return 201, {"id": f"bex_{self.n}", "name": "giga-probe", "version": "1.0.0", "chrome_id": CHROME_ID, "restricted_blockers": blockers}, 1
         if method == "DELETE":
             return 200, {}, 1
@@ -96,6 +97,19 @@ class Extensions(unittest.TestCase):
     def test_fails_when_the_content_script_does_not_run(self):
         with self.assertRaisesRegex(Fail, "did not mark"):
             c.browsers_extensions(Target(mark=False))
+
+    def test_fails_when_an_isolated_content_script_is_no_blocker(self):
+        t = Target()
+        real = t.req
+
+        def lax(method, path, body=None, data=None, headers=None, **kw):
+            code, b, ms = real(method, path, body=body, data=data, headers=headers, **kw)
+            if isinstance(b, dict) and "restricted_blockers" in b:
+                b["restricted_blockers"] = [x for x in b["restricted_blockers"] if not x.startswith("content_scripts")]
+            return code, b, ms
+        t.req = lax
+        with self.assertRaisesRegex(Fail, "the stored extension reads"):
+            c.browsers_extensions(t)
 
     def test_fails_when_a_plain_browser_has_extension_files(self):
         with self.assertRaisesRegex(Fail, "without extensions has"):

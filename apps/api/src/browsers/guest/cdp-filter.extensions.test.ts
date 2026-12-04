@@ -191,3 +191,66 @@ test('M2: a context id is taken only while the session\'s document changes reach
   filter.event(created(2, 'https://a.example', 'u-page'), sessions, u);
   expect(filter.command(JSON.stringify({ id: 1, sessionId: 'S', method: 'Runtime.evaluate', params: { expression: '1', uniqueContextId: 'u-page' } }), sessions, u).forward).toBeDefined();
 });
+
+// ── the third review of #4055: the handed-object set over a long connection ─────────────────────
+
+test('R3: handed objects of an ended context are forgotten; 20,000 objects across contexts never push out a live handle', () => {
+  const two: Sessions = new Map([['S1', { targetId: 'T1', type: 'page', url: 'https://a.example/' }], ['S2', { targetId: 'T2', type: 'page', url: 'https://a.example/' }]]);
+  const st = filter.newState(two);
+  let id = 0;
+  const on = (sid: string, m: object) => filter.event(JSON.stringify({ sessionId: sid, ...m }), two, st);
+  /** The answer to the client's own evaluate hands it `objectId`. */
+  const hand = (sid: string, objectId: string) => {
+    const i = ++id;
+    filter.command(JSON.stringify({ id: i, sessionId: sid, method: 'Runtime.evaluate', params: { expression: 'x' } }), two, st);
+    on(sid, { id: i, result: { result: { type: 'object', objectId } } });
+  };
+  const use = (sid: string, objectId: string) => !filter.command(JSON.stringify({ id: ++id, sessionId: sid, method: 'Runtime.callFunctionOn', params: { objectId, functionDeclaration: 'function () {}' } }), two, st).reply;
+  const created = (sid: string, ctx: number) => on(sid, { method: 'Runtime.executionContextCreated', params: { context: { id: ctx, origin: 'https://a.example', name: '' } } });
+
+  hand('S1', '-111.1.1');
+  expect(use('S1', '-111.1.1')).toBe(true);
+  // Tab 2: 20,000 objects, in 2,000 contexts of 200 renderers, each context destroyed and each
+  // renderer cleared as Chromium reports them. Tab 1's handle is never used meanwhile.
+  for (let r = 0; r < 200; r++) {
+    for (let c = 1; c <= 10; c++) {
+      created('S2', c);
+      for (let n = 1; n <= 10; n++) hand('S2', `${5000 + r}.${c}.${n}`);
+      if (c % 2) on('S2', { method: 'Runtime.executionContextDestroyed', params: { executionContextId: c } });
+    }
+    on('S2', { method: 'Runtime.executionContextsCleared', params: {} });
+  }
+  expect(st.objects.size).toBe(1);
+  expect(use('S1', '-111.1.1')).toBe(true);
+  // A destroyed context's objects go, its sibling's stay; a cleared session's all go.
+  created('S2', 1); created('S2', 2);
+  hand('S2', '9.1.1'); hand('S2', '9.2.1');
+  on('S2', { method: 'Runtime.executionContextDestroyed', params: { executionContextId: 1 } });
+  expect([use('S2', '9.1.1'), use('S2', '9.2.1')]).toEqual([false, true]);
+  on('S2', { method: 'Runtime.executionContextsCleared', params: {} });
+  expect(use('S2', '9.2.1')).toBe(false);
+  // A session's end forgets its objects.
+  filter.event(JSON.stringify({ method: 'Target.detachedFromTarget', params: { sessionId: 'S1' } }), new Map(two), st);
+  expect(use('S1', '-111.1.1')).toBe(false);
+});
+
+test('R3: with no clears at all (Runtime off), a handle in use stays while 20,000 others come and go; the set stays bounded', () => {
+  const two: Sessions = new Map([['S1', { targetId: 'T1', type: 'page', url: 'https://a.example/' }], ['S2', { targetId: 'T2', type: 'page', url: 'https://a.example/' }]]);
+  const st = filter.newState(two);
+  let id = 0;
+  const hand = (sid: string, objectId: string) => {
+    const i = ++id;
+    filter.command(JSON.stringify({ id: i, sessionId: sid, method: 'Runtime.evaluate', params: { expression: 'x' } }), two, st);
+    filter.event(JSON.stringify({ id: i, sessionId: sid, result: { result: { type: 'object', objectId } } }), two, st);
+  };
+  const use = (sid: string, objectId: string) => !filter.command(JSON.stringify({ id: ++id, sessionId: sid, method: 'Runtime.callFunctionOn', params: { objectId, functionDeclaration: 'function () {}' } }), two, st).reply;
+  hand('S1', '-111.1.1');
+  hand('S1', '-222.1.1');
+  for (let n = 0; n < 20_000; n++) {
+    hand('S2', `${2000 + n}.1.1`);
+    if (n % 4000 === 0) expect(use('S1', '-111.1.1')).toBe(true);
+  }
+  expect(st.objects.size).toBeLessThanOrEqual(16384);
+  // Used every 4,000 objects: kept. Never used: the oldest, pushed out.
+  expect([use('S1', '-111.1.1'), use('S1', '-222.1.1')]).toEqual([true, false]);
+});

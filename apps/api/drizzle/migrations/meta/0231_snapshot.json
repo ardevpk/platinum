@@ -4248,6 +4248,13 @@
           "notNull": true,
           "default": "'[]'::jsonb"
         },
+        "content_script_worlds": {
+          "name": "content_script_worlds",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
         "bundle": {
           "name": "bundle",
           "type": "bytea",

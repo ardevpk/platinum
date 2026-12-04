@@ -196,7 +196,7 @@ class BrowserExtension(BaseModel):
     permissions: list[str] = Field(..., description='API permissions it asks for, optional ones included.')
     host_permissions: list[str] = Field(..., description='Host patterns it asks for, optional ones and content script matches included.')
     allowed_permissions: list[str] = Field(..., description='The dangerous permissions the upload allowed by name (allow_permissions).')
-    restricted_blockers: list[str] = Field(..., description='Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, and file-reaching host patterns. Computed from today\'s list on every read and create. Empty: any browser takes it.')
+    restricted_blockers: list[str] = Field(..., description='Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today\'s rules on every read and create. Empty: any browser takes it.')
     size_bytes: int = Field(..., description="The upload's size.")
     unpacked_bytes: int
     files: int

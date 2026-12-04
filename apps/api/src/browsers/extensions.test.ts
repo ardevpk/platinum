@@ -135,8 +135,8 @@ describe('permissions', () => {
   });
 
   test('what a restricted or sealed browser refuses: every permission off its allowlist, and file:// reach', async () => {
-    const blockers = (permissions: string[], hostPermissions: string[] = []) => restrictedBlockers({ permissions, hostPermissions });
-    expect(blockers(['storage', 'scripting', 'tabs', 'alarms', 'webNavigation'], ['*://*/*', 'https://example.com/*'])).toEqual([]);
+    const blockers = (permissions: string[], hostPermissions: string[] = []) => restrictedBlockers({ permissions, hostPermissions, contentScriptWorlds: [] });
+    expect(blockers(['storage', 'tabs', 'alarms', 'webNavigation'], ['*://*/*', 'https://example.com/*'])).toEqual([]);
     // H1: declarativeNetRequest's rules match Set-Cookie values; the added headers leak them.
     for (const p of ['declarativeNetRequest', 'declarativeNetRequestWithHostAccess', 'declarativeNetRequestFeedback']) {
       expect(blockers([p])).toHaveLength(1);
@@ -151,9 +151,10 @@ describe('permissions', () => {
     expect(blockers(['downloads'])[0]).toContain('file:// URLs');
     expect(blockers([], ['<all_urls>'])[0]).toContain('"<all_urls>" reaches file:// URLs');
     expect(blockers([], ['file:///*'])[0]).toContain('"file:///*" reaches file:// URLs');
-    // Optional permissions and content script matches count: the extension can hold them.
+    // Optional permissions and content script matches count: the extension can hold them (and its
+    // content script runs in an isolated world: the third reason).
     const e = await parseExtension(zipOf({ optional_permissions: ['cookies'] }, ['<all_urls>']));
-    expect(restrictedBlockers(e)).toHaveLength(2);
+    expect(restrictedBlockers(e)).toHaveLength(3);
   });
 });
 
@@ -364,5 +365,42 @@ describe('second review: the headful policy\'s copy', () => {
     expect([...pol.URLBlocklist].sort()).toEqual([...screen.URLBlocklist, 'chrome-extension://*'].sort());
     expect(pol.URLAllowlist).toEqual(screen.URLAllowlist);
     expect(HEADFUL_URL_BLOCKS).toEqual(screen.URLBlocklist.filter((u) => !r(GUEST_DEVTOOLS_PORT).URLBlocklist.includes(u)));
+  });
+});
+
+describe('third review: no code of the extension\'s own in a page on a restricted or sealed browser', () => {
+  /** The reviewer's race.ts extension: storage, a service worker, a content script in the default (isolated) world. */
+  const raceExt = (cs: Record<string, unknown> = {}) => makeZip([
+    { name: 'manifest.json', data: JSON.stringify({ manifest_version: 3, name: 'probe-ext', version: '1', permissions: ['storage'], host_permissions: ['*://*/*'],
+      background: { service_worker: 'sw.js' }, content_scripts: [{ matches: ['http://*/*'], js: ['cs.js'], run_at: 'document_start', ...cs }] }) },
+    { name: 'sw.js', data: "chrome.storage.local.set({ secret: 'ext-secret-42' });" },
+    { name: 'cs.js', data: 'self.__cs = 1;' },
+  ]);
+
+  test('R3: a content script in an isolated world (no world, or "ISOLATED") is a blocker; "MAIN" is not', async () => {
+    for (const cs of [{}, { world: 'ISOLATED' }]) {
+      const e = await parseExtension(raceExt(cs));
+      expect(e.contentScriptWorlds).toEqual(['ISOLATED']);
+      expect(restrictedBlockers(e)).toEqual([`content_scripts[0] runs in an isolated world with the extension's powers, which a restricted client could reach through CDP (with "world": "MAIN" a content script runs in the page's own world, without extension APIs)`]);
+    }
+    const main = await parseExtension(raceExt({ world: 'MAIN' }));
+    expect(main.contentScriptWorlds).toEqual(['MAIN']);
+    expect(restrictedBlockers(main)).toEqual([]);
+    // Each isolated one is named; a MAIN one beside them is not.
+    const mixed = await parseExtension(makeZip([...probeExtension({ content_scripts: [
+      { matches: ['http://*/*'], js: ['cs.js'] }, { matches: ['http://*/*'], js: ['cs.js'], world: 'MAIN' }, { matches: ['https://*/*'], js: ['cs.js'] },
+    ] })]));
+    expect(mixed.contentScriptWorlds).toEqual(['ISOLATED', 'MAIN', 'ISOLATED']);
+    expect(restrictedBlockers(mixed)[0]).toStartWith('content_scripts[0], content_scripts[2] run in an isolated world');
+    // A world Chrome does not take is refused at upload.
+    expect((await refusal(() => parseExtension(raceExt({ world: 'main' }))))?.[2]).toContain('content_scripts[0].world must be "ISOLATED" or "MAIN"');
+  });
+
+  test('R3: scripting, userScripts and declarativeContent (each injects into pages) are blockers', () => {
+    for (const p of ['scripting', 'userScripts', 'declarativeContent']) {
+      const b = restrictedBlockers({ permissions: [p], hostPermissions: [], contentScriptWorlds: [] });
+      expect(b).toHaveLength(1);
+      expect(b[0]).toMatch(/inject|runs code it fetches into pages/);
+    }
   });
 });

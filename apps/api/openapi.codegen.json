@@ -648,7 +648,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Why a browser with cdp_access \"restricted\" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, and file-reaching host patterns. Computed from today's list on every read and create. Empty: any browser takes it."
+            "description": "Why a browser with cdp_access \"restricted\" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without \"world\": \"MAIN\"). Computed from today's rules on every read and create. Empty: any browser takes it."
           },
           "size_bytes": {
             "type": "integer",
@@ -8050,7 +8050,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access \"restricted\" or a sealed profile takes only extensions whose permissions are all on its allowlist (an extension's restricted_blockers say why not): 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one."
+                    "description": "Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access \"restricted\" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world (\"world\": \"MAIN\"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one."
                   },
                   "cdp_access": {
                     "type": "string",

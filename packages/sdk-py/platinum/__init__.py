@@ -1387,8 +1387,9 @@ class _Browsers:
         is ready and again at each resume. Omitted: no limit.
         ``extensions`` (at most 5 ``bex_…`` ids from ``browsers.extensions.upload``) are loaded
         when Chromium starts. A browser with ``cdp_access="restricted"`` or a sealed profile refuses
-        one whose permissions are not all on its allowlist (400 ``extension_not_allowed``;
-        an extension's ``restricted_blockers`` say why)."""
+        one whose permissions are not all on its allowlist, or whose content scripts do not all run
+        in the page's own world (``"world": "MAIN"``): 400 ``extension_not_allowed``; an
+        extension's ``restricted_blockers`` say why."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,

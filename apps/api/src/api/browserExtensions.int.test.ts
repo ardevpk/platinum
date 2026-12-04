@@ -93,6 +93,10 @@ const call = async (orgId: string, method: string, path: string, body?: unknown,
 const upload = (orgId: string, zip: Uint8Array, query = '') =>
   call(orgId, 'POST', `/v1/browsers/extensions${query}`, zip, { 'content-type': 'application/zip' });
 const sandboxCreates = () => calls.filter((c) => c.method === 'POST' && c.path === '/');
+/** The blocker of the fixture's content script, which runs in an isolated world (extensions.ts). */
+const ISOLATED_CS = `content_scripts[0] runs in an isolated world with the extension's powers, which a restricted client could reach through CDP (with "world": "MAIN" a content script runs in the page's own world, without extension APIs)`;
+/** The fixture with its content script in the page's own world. */
+const mainWorld = (over: Record<string, unknown> = {}) => probeExtension({ content_scripts: [{ matches: ['http://*/*'], js: ['cs.js'], world: 'MAIN' }], ...over });
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -124,7 +128,7 @@ dbTest('the store: a zip, a multipart form or a CRX goes in; list, get and delet
   expect(a.status, JSON.stringify(a.body)).toBe(201);
   expect(a.body).toMatchObject({
     name: 'Probe', version: '1.0.0', description: 'marks the page', permissions: ['storage'], host_permissions: ['http://*/*'],
-    allowed_permissions: [], restricted_blockers: [], size_bytes: zip.length, files: 2,
+    allowed_permissions: [], restricted_blockers: [ISOLATED_CS], size_bytes: zip.length, files: 2,
   });
   expect(a.body.id).toMatch(/^bex_[0-9A-Z]{26}$/);
   expect(a.body.chrome_id).toMatch(/^[a-p]{32}$/);
@@ -169,7 +173,7 @@ dbTest('the upload\'s refusals: too big, manifest_version 2, a dangerous permiss
   const allowed = await upload(orgA, makeZip(probeExtension({ permissions: ['debugger'] })), '?allow_permissions=debugger');
   expect(allowed.status).toBe(201);
   expect(allowed.body.allowed_permissions).toEqual(['debugger']);
-  expect(allowed.body.restricted_blockers).toEqual(['the debugger permission drives any tab over DevTools, cookies included']);
+  expect(allowed.body.restricted_blockers).toEqual(['the debugger permission drives any tab over DevTools, cookies included', ISOLATED_CS]);
   expect((await call(orgA, 'POST', '/v1/browsers/extensions', new Uint8Array(0), { 'content-type': 'application/zip' })).body.code).toBe('bad_request');
 });
 
@@ -223,9 +227,10 @@ dbTest('no extensions: no bundle, no install step, no restart, and no extensions
 dbTest('refused before anything is made: unknown, another org\'s, twice, or a cookie reader on a restricted or sealed browser', async () => {
   calls.length = 0;
   const cookies = (await upload(orgA, makeZip(probeExtension({ permissions: ['cookies'] })))).body;
-  const benign = (await upload(orgA, makeZip(probeExtension()))).body;
+  const benign = (await upload(orgA, makeZip(mainWorld()))).body;
   const theirs = (await upload(orgB, makeZip(probeExtension()))).body;
-  expect(cookies.restricted_blockers).toEqual(['the cookies permission reads every cookie, httpOnly ones included']);
+  expect(cookies.restricted_blockers).toEqual(['the cookies permission reads every cookie, httpOnly ones included', ISOLATED_CS]);
+  expect(benign.restricted_blockers).toEqual([]);
   const cases: Array<[unknown, number, string, string]> = [
     [{ extensions: ['bex_01KZ0000000000000000000000'] }, 404, 'extension_not_found', 'bex_01KZ0000000000000000000000'],
     [{ extensions: [theirs.id] }, 404, 'extension_not_found', theirs.id],
@@ -280,7 +285,7 @@ dbTest('H1/M3: a restricted browser refuses declarativeNetRequest and a dangerou
 
 dbTest('M4: the refusal is decided at create from the stored permissions, not a verdict kept from the upload', async () => {
   calls.length = 0;
-  const e = (await upload(orgA, makeZip(probeExtension({ permissions: ['storage'] })))).body;
+  const e = (await upload(orgA, makeZip(mainWorld({ permissions: ['storage'] })))).body;
   expect(e.restricted_blockers).toEqual([]);
   // The stored permissions change (a list that grew, a row from an older release): the next create reads them.
   await pg`UPDATE browser_extensions SET permissions = ${pg.json(['storage', 'cookies'])} WHERE id = ${e.id}`;
@@ -346,4 +351,41 @@ dbTest('L4: a body still arriving holds its own organization\'s slot, never the 
     expect(performance.now() - t0).toBeLessThan(6000);
     expect((await upload(orgs[0]!, zip)).status).toBe(201);
   } finally { delete process.env.PT_EXTENSION_UPLOAD_BODY_MS; }
+}, 30_000);
+
+dbTest('R3: a restricted or sealed browser refuses an extension that runs its own code in a page\'s isolated world; a MAIN-world one is attached', async () => {
+  calls.length = 0; guest.length = 0;
+  // The third review's race.ts extension: storage, a worker, a content script in the default world.
+  const race = (await upload(orgA, makeZip([
+    { name: 'manifest.json', data: JSON.stringify({ manifest_version: 3, name: 'probe-ext', version: '1', permissions: ['storage'], host_permissions: ['*://*/*'],
+      background: { service_worker: 'sw.js' }, content_scripts: [{ matches: ['http://*/*'], js: ['cs.js'], run_at: 'document_start' }] }) },
+    { name: 'sw.js', data: "chrome.storage.local.set({ secret: 'ext-secret-42' });" },
+    { name: 'cs.js', data: 'self.__cs = 1;' },
+  ]))).body;
+  const scripting = (await upload(orgA, makeZip(mainWorld({ permissions: ['scripting'] })))).body;
+  const main = (await upload(orgA, makeZip(mainWorld({ permissions: ['storage'] })))).body;
+  expect(race.restricted_blockers).toEqual([ISOLATED_CS]);
+  expect(scripting.restricted_blockers[0]).toContain('the scripting permission injects its code into pages');
+  for (const e of [race, scripting]) {
+    const r = await call(orgA, 'POST', '/v1/browsers', { extensions: [e.id], cdp_access: 'restricted' });
+    expect([r.status, r.body.code]).toEqual([400, 'extension_not_allowed']);
+    expect(r.body.error).toContain(e.id);
+    expect(r.body.error).toContain(e.restricted_blockers[0]);
+  }
+  const sealed = `bpf_01KZR3X${String(Date.now()).slice(-6)}0000000000CC`.slice(0, 30);
+  await pg`INSERT INTO browser_profiles (id, org_id, name, exportable) VALUES (${sealed}, ${orgA}, ${'sealed-' + sealed}, false)`;
+  const viaSealed = await call(orgA, 'POST', '/v1/browsers', { extensions: [race.id], profile_id: sealed });
+  expect([viaSealed.status, viaSealed.body.code]).toEqual([400, 'extension_not_allowed']);
+  expect(sandboxCreates()).toEqual([]);
+  // Without restricted CDP or a sealed profile it is attached as before.
+  const plain = await call(orgA, 'POST', '/v1/browsers', { extensions: [race.id] });
+  expect(plain.status, JSON.stringify(plain.body)).toBe(201);
+  await call(orgA, 'DELETE', `/v1/browsers/${plain.body.id}`);
+  // A MAIN-world one is attached to a restricted browser: installed, restarted, checked.
+  guest.length = 0;
+  const r = await call(orgA, 'POST', '/v1/browsers', { extensions: [main.id], cdp_access: 'restricted' });
+  expect(r.status, JSON.stringify(r.body)).toBe(201);
+  expect(guest.filter((g) => ['install', 'restart', 'verify'].includes(g.op)).map((g) => g.op)).toEqual(['install', 'restart', 'verify']);
+  expect(guest.some((g) => g.op === 'write' && g.path?.startsWith(`/tmp/pt-ext-${main.id}-`))).toBe(true);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 30_000);

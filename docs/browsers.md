@@ -1044,11 +1044,11 @@ An extension's code runs on its own, with the powers its permissions give it, an
 - A browser with [restricted CDP](#restricted-cdp) promises that its cookies cannot be exported through CDP.
 - A [sealed profile](#sealed-profiles) promises that its state never leaves Platinum through an API key. A full-CDP browser started from it can still read its cookies over CDP: that is the client you chose. An extension is not that client, so a sealed profile holds it to the same rule as a restricted browser, whatever the browser's CDP access.
 
-So such a browser takes an extension only if every permission it asks for, optional ones included, is on this list. Anything else is refused with `extension_not_allowed` before anything is made, naming each reason:
+So such a browser takes an extension only if every permission it asks for, optional ones included, is on this list, and every content script it declares runs in the page's own world (`"world": "MAIN"`). Anything else is refused with `extension_not_allowed` before anything is made, naming the extension and each reason:
 
-`activeTab`, `alarms`, `contextMenus`, `declarativeContent`, `fontSettings`, `i18n`, `idle`, `notifications`, `offscreen`, `power`, `scripting`, `search`, `sidePanel`, `storage`, `system.cpu`, `system.display`, `system.memory`, `tabGroups`, `tabs`, `tts`, `unlimitedStorage`, `webNavigation`.
+`activeTab`, `alarms`, `contextMenus`, `fontSettings`, `i18n`, `idle`, `notifications`, `offscreen`, `power`, `search`, `sidePanel`, `storage`, `system.cpu`, `system.display`, `system.memory`, `tabGroups`, `tabs`, `tts`, `unlimitedStorage`, `webNavigation`.
 
-None of these reads a cookie, a header, a request, stored site data, history or a file, or changes where traffic goes. A few of the refused ones, and why:
+None of these reads a cookie, a header, a request, stored site data, history or a file, changes where traffic goes, or puts the extension's code into a page. A few of the refused ones, and why:
 
 | The extension asks for | Why it is refused |
 |---|---|
@@ -1058,10 +1058,14 @@ None of these reads a cookie, a header, a request, stored site data, history or 
 | `debugger`, `proxy`, `privacy`, `nativeMessaging` | Drive tabs over DevTools, send traffic around the browser's proxy, or leave the browser. Allowing them at upload does not change this. |
 | `downloads` | Can fetch `file://` URLs, the browser's profile on disk included. |
 | `<all_urls>` or a `file://` pattern, in host permissions or content script matches | Reaches `file://` URLs. Use `*://*/*` for every web site. |
+| A content script without `"world": "MAIN"` | Runs in an isolated world of the page that holds the extension's powers (its storage, its APIs), inside the page a restricted client drives. |
+| `scripting`, `userScripts`, `declarativeContent` | Inject the extension's code into pages, in an isolated world of its own. |
 
 A permission Chrome adds later is refused until Platinum lists it. Each extension's `restricted_blockers` lists its reasons from today's list; an empty list means every browser takes it.
 
-A restricted browser also keeps its CDP clients away from what an extension holds. No tab or frame may open an extension's own pages, so a client's script cannot run there. A client is never told of an extension's content-script world, and cannot evaluate in it or call a function on one of its objects. With `console_events`, a content script's console calls and uncaught errors are not sent to the client either: `page.on("console")` and `page.on("pageerror")` hear the page's own. The extension's service worker and content scripts still run.
+A restricted browser keeps its CDP clients away from what an extension holds because the extension has nothing of its own inside a page. Its content scripts run in the page's own world, which the client drives anyway, and there they get no extension API. That refusal is the guarantee. A client could otherwise reach an isolated world through CDP: Chromium numbers a new renderer's contexts from 1 again, so a context id named while a cross-site navigation commits can land in the next site's extension world, whatever a filter in front of Chromium decides before the commit. No tab or frame may open an extension's own pages, so a client's script cannot run there, and a client cannot command the extension's service worker. The extension's service worker and its MAIN-world content scripts still run.
+
+The CDP filter also keeps extension worlds out of a client's reach, as defence in depth: a client is never told of one, cannot name a context it was not told of on its session or one that has ended, cannot call a function on an object of a context it was not handed one of, and, with `console_events`, never gets their console calls or uncaught errors.
 
 What a restricted browser does not close:
 
@@ -1073,6 +1077,7 @@ What a restricted browser does not close:
 With no extension attached, a browser is unchanged. An attached extension shows only what the extension itself does:
 
 - A content script runs in its own world. A page does not see its variables, and `window.chrome.runtime` stays absent unless the extension declares `externally_connectable` for that site. With it, the site can tell an extension is there.
+- A content script with `"world": "MAIN"` (the only kind a restricted or sealed browser takes) runs in the page's own world: the page sees what it defines and can change what it uses.
 - What a content script changes in the page (an attribute, an injected element, a modified style) is visible to the page.
 - Files listed in `web_accessible_resources` can be fetched by a page that knows the extension's ID. That is how sites detect extensions. Give the extension its store key (upload the CRX), so it shows as the common store extension rather than an ID only Platinum browsers have.
 
