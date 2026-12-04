@@ -1273,6 +1273,11 @@ func volBeatFields(body map[string]any) {
 	// drops templatePageCacheV from a beat that carries volV without it
 	// (api/hosts.ts), so every beat that sends volV must send it too.
 	body["templatePageCacheV"] = templatePageCacheV
+	// sandbox.stop keepForkMemory is honoured (stop_discard_memory.go). Here, not in the main loop
+	// only: every beat that carries volV must carry it, or the control plane reads a short beat
+	// (the orphan sweep's, the secrets beat at start) as an agent that predates it and drops it.
+	// The giga check reads it to tell an old host from a fork stop that degraded.
+	body["forkKeepMemoryV"] = forkKeepMemoryWireVersion
 	if volCapable.Load() {
 		body["volPrewarmV"] = volPrewarmV
 		body["volChunkV"] = vold.VolChunkV
