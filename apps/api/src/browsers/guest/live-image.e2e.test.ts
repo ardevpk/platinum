@@ -111,7 +111,9 @@ sleep 600`;
     return p;
   };
   proxy = startProxy();
-  expect(await until(() => existsSync(join(T, 'built')), 40_000)).toBe(true);
+  // The settle, a cookie store's write (31 s, when the builder's startup requests set a cookie) and
+  // the profile's first write: up to a minute and a half on a loaded box.
+  expect(await until(() => existsSync(join(T, 'built')), 90_000)).toBe(true);
   return {
     T, log: () => log,
     audit: () => ({ exit: readFileSync(join(T, 'built'), 'utf8').trim(), out: readFileSync(join(T, 'audit'), 'utf8').trim() }),
@@ -207,7 +209,7 @@ test.skipIf(!ok)('a live restore: renderers and the network service start again,
   expect(browser(after)).toEqual(browser(before));
   expect(g.chromeExited()).toBe(false);
   console.log(`live restore: client through ${through} ms after the release`);
-}, 90_000);
+}, 180_000);
 
 test.skipIf(!ok)('a first tab that reads another zone closes Chromium, for a start with TZ, and no client gets the image\'s', async () => {
   const g = await builder(PORT + 2);
@@ -217,7 +219,7 @@ test.skipIf(!ok)('a first tab that reads another zone closes Chromium, for a sta
   expect(await until(() => g.chromeExited(), 15_000)).toBe(true);
   expect(g.log()).toContain('the first tab reads the zone "Asia/Tokyo", not "Europe/Paris"; restarting Chromium');
   expect(g.log()).not.toContain('identity applied');
-}, 90_000);
+}, 180_000);
 
 test.skipIf(!ok)('released for a restart, the image\'s Chromium takes no client and gets no identity', async () => {
   const g = await builder(PORT + 4);
@@ -233,7 +235,7 @@ test.skipIf(!ok)('released for a restart, the image\'s Chromium takes no client 
   // The image's Chromium never got a tab from the proxy.
   const list = await fetch(`http://127.0.0.1:${PORT + 5}/json/list`).then((r) => r.json()) as { type: string }[];
   expect(list.filter((t) => t.type === 'page').length).toBe(0);
-}, 90_000);
+}, 180_000);
 
 test.skipIf(!ok)('every new window of the live Chromium gets the fingerprint\'s size before its page runs: a new window, a new context, a popup, the page reopened after the last closed', async () => {
   const g = await builder(PORT + 6);
@@ -246,10 +248,11 @@ test.skipIf(!ok)('every new window of the live Chromium gets the fingerprint\'s 
   procs.push({ kill: () => site.stop(true) });
   const url = `http://127.0.0.1:${site.port}/`;
   const c = await cdp(`ws://127.0.0.1:${PORT + 6}/`);
-  const onSite = async (targetId: string) => {
-    const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+  const onSite = async (targetId: string, attached?: string) => {
+    const sessionId = attached ?? (await c.send('Target.attachToTarget', { targetId, flatten: true })).sessionId;
     let r: any = null;
-    for (let i = 0; i < 100; i++) {
+    // Up to 15 s: a loaded CI box (load 50 on 16 cores) took over 5 s for the reopened page's site.
+    for (let i = 0; i < 300; i++) {
       r = (await c.send('Runtime.evaluate', { expression: `document.title === 'site' && [outerWidth, outerHeight]`, returnByValue: true }, sessionId)).result?.value;
       if (r) return r;
       await Bun.sleep(50);
@@ -281,15 +284,23 @@ test.skipIf(!ok)('every new window of the live Chromium gets the fingerprint\'s 
   expect(await opened('popup')).toEqual(want);
   expect(await opened('popup,width=500,height=400')).toEqual(want);
   // Every page closed: the proxy reopens one (part 5), in a window of the fingerprint's size too.
-  for (const t of (await c.send('Target.getTargets')).targetInfos.filter((t: any) => t.type === 'page')) await c.send('Target.closeTarget', { targetId: t.targetId });
+  const closed = new Set<string>();
+  for (const t of (await c.send('Target.getTargets')).targetInfos.filter((t: any) => t.type === 'page')) {
+    closed.add(t.targetId);
+    await c.send('Target.closeTarget', { targetId: t.targetId });
+  }
   let reopened: any = null;
-  expect(await until(async () => { reopened = (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.type === 'page'); return !!reopened; }, 5000)).toBe(true);
+  // A page that is not one being closed (getTargets lists a closing page for a moment).
+  expect(await until(async () => {
+    reopened = (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.type === 'page' && !closed.has(t.targetId));
+    return !!reopened;
+  }, 10_000)).toBe(true);
   await Bun.sleep(300);
   const { sessionId: rs } = await c.send('Target.attachToTarget', { targetId: reopened.targetId, flatten: true });
   await c.send('Page.navigate', { url }, rs);
-  expect(await onSite(reopened.targetId)).toEqual(want);
+  expect(await onSite(reopened.targetId, rs)).toEqual(want);
   c.close();
-}, 90_000);
+}, 180_000);
 
 test.skipIf(!ok)('a live proxy started again after the identity went on keeps every tab and applies nothing twice', async () => {
   const g = await builder(PORT + 8);
@@ -312,7 +323,7 @@ test.skipIf(!ok)('a live proxy started again after the identity went on keeps ev
   expect(after).toEqual(before);
   expect(g.log()).toContain('injector attached');
   expect(g.log()).not.toContain('identity applied');
-}, 90_000);
+}, 180_000);
 
 test.skipIf(!ok)('a live restore whose create asked for restricted CDP: no client gets through without the filter (the live proxy\'s env is the builder\'s)', async () => {
   const g = await builder(PORT + 12);
@@ -320,7 +331,7 @@ test.skipIf(!ok)('a live restore whose create asked for restricted CDP: no clien
   await g.restore(fp.timezone, fp, 'live', 'PT_BROWSER_CDP_ACCESS=restricted\n');
   expect(await until(() => g.log().includes('identity applied'), 15_000)).toBe(true);
   expect(await upgradeStatus(PORT + 12, 20_000)).toBe('HTTP/1.1 503 Service Unavailable');
-}, 90_000);
+}, 180_000);
 
 test.skipIf(!ok)('the first tab is made only once Chromium no longer lists the processes killed at the restore', async () => {
   const g = await builder(PORT + 14);
@@ -335,7 +346,7 @@ test.skipIf(!ok)('the first tab is made only once Chromium no longer lists the p
   expect(Number(/identity applied in (\d+) ms/.exec(g.log())![1])).toBeGreaterThanOrEqual(3000);
   // The ones the restore killed were all gone from Chromium's list by then.
   expect(readFileSync(join(g.T, 'run', 'live-killed'), 'utf8').trim().split('\n').length).toBeGreaterThan(1);
-}, 90_000);
+}, 180_000);
 
 /** Chromium on `dir` for a few seconds (in the namespace with the live policy when `policy`), then stopped. */
 function runOnce(dir: string, port: number, flags: string[], policy: boolean) {
@@ -397,4 +408,4 @@ test.skipIf(!ok)('the image\'s profile: no UMA client id, sign-in off, its audit
   expect(r.exitCode).toBe(1);
   expect(r.stdout.toString()).toContain('a UMA client id (client_id2)');
   expect(r.stdout.toString()).toContain('browser sign-in on (signin.allowed)');
-}, 90_000);
+}, 180_000);
