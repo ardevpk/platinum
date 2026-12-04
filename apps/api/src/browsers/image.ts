@@ -534,8 +534,8 @@ fi
  * (LIVE_CLASS_ENV) and the class's launch identity (the PT_BROWSER_ lines Chromium's switches read).
  * Its builder does not hold before Chromium: it starts the CDP proxy and Chromium on that identity,
  * lets Chromium's first-run work settle, closes every tab, audits the profile, and is captured with
- * both running. A create restores them instead of starting them (Dev 2026-12-04, managed US
- * headless, n = 20: first CDP 2.99 s to 1.39 s).
+ * both running. A create restores them instead of starting them (Dev prototype 2026-12-04, managed
+ * US headless, with the kills below: first CDP 2.99 s to 1.51 s, n = 20 and 8).
  *
  * At the restore it waits for the create's whole env (ENV_COMPLETE_WAIT, START=2 and SUM: a torn
  * env would leave the live Chromium with no fingerprint), points /etc/localtime at the browser's

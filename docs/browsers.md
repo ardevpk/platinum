@@ -129,7 +129,7 @@ On a self-hosted deployment, an operator can start a build at once with `POST /v
 
 ### Live images
 
-Live images are off by default. An operator turns them on with the config key `browsers.live_image`, or for one organization with `limits.org_overrides[org].browserLiveImage`. A live image holds a Chromium that is already running, so a create resumes it instead of starting one: on Dev, first CDP 2.99 s → 1.39 s and DOMContentLoaded 4.82 s → 2.65 s (managed US proxy, headless, n = 20, 2026-12-04).
+Live images are off by default. An operator turns them on with the config key `browsers.live_image`, or for one organization with `limits.org_overrides[org].browserLiveImage`. A live image holds a Chromium that is already running, so a create resumes it instead of starting one. In a prototype on Dev (managed US proxy, headless, 2026-12-04), first CDP went from 2.99 s to 1.51 s and DOMContentLoaded from 4.82 s to 3.03 s.
 
 - **Which creates use one:** a headless create with the default fingerprint's user agent and languages (Linux, US English), with the managed proxy or no proxy. It has no saved profile, restricted CDP, Web Bot Auth or console events. Every other create starts from the regular image, as before.
 - **The identity:** its timezone, screen and window are set, and its first tab is made, before your client connects. The timezone is checked in that tab; if it is wrong, Chromium restarts with the right one.
