@@ -379,7 +379,7 @@
       "why": "Not run: it needs a deploy landing mid-create on a lane. The int tests drive the rows a stopped create leaves, and the deadline with a 500 ms test setting."
     }
   ],
-  "rollback": "Revert the merge. The browser.* names leave WEBHOOK_EVENTS; migration 0221 only adds browser_events, which nothing else reads, so it can stay or be dropped by hand.",
+  "rollback": "Revert the merge. The browser.* names leave WEBHOOK_EVENTS; migration 0222 only adds browser_events, which nothing else reads, so it can stay or be dropped by hand.",
   "links": [
     "apps/api/src/browsers/events.ts",
     "apps/api/src/api/browsers.events.int.test.ts",
@@ -387,6 +387,6 @@
     "docs/browsers.md",
     "docs/webhooks.md",
     "apps/api/src/browsers/service.ts",
-    "apps/api/drizzle/migrations/0221_browser_events.sql"
+    "apps/api/drizzle/migrations/0222_browser_events.sql"
   ]
 }
