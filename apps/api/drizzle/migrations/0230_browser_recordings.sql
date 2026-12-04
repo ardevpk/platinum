@@ -14,7 +14,7 @@
 -- more source, volume_billing_capture_config() records the new key in every epoch, and a trigger
 -- on browser_recordings feeds the meter on the columns billing reads.
 --
--- Numbered 0226 behind the open browser PRs that claim 0220-0225: renumber at merge if needed.
+-- Numbered 0230, clear of the open PRs that claim 0221-0229.
 CREATE TABLE IF NOT EXISTS "browser_recording_chunks" (
 	"recording_id" text NOT NULL,
 	"seq" integer NOT NULL,

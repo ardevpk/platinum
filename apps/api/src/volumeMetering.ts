@@ -88,7 +88,7 @@ const RATE_KEY: Record<VolumeBillingKind, string> = {
   // volume rate.
   worker_storage: 'billing.volume_gib_hour_micros',
   // A browser recording's sealed bytes in the region's bucket (browser_recordings, migration
-  // 0226): object storage, billed like a Worker folder.
+  // 0230): object storage, billed like a Worker folder.
   browser_recording: 'billing.volume_gib_hour_micros',
 };
 
@@ -161,7 +161,7 @@ async function enrollExisting(limit: number): Promise<void> {
       ['sandbox_scratch_disks', "r.state = 'present'"],
       // A Worker folder bills while it holds anything (migration 0165).
       ['worker_storage_usage', 'r.gone_at IS NULL'],
-      // A browser recording bills while it is not deleted (migration 0226).
+      // A browser recording bills while it is not deleted (migration 0230).
       ['browser_recordings', 'r.deleted_at IS NULL'],
     ];
     for (const [source, filter] of sources) {

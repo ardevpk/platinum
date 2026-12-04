@@ -1,6 +1,6 @@
 {
-  "id": "56e7dc51-ec4e-471d-8824-b616a0bca4b2",
-  "prevId": "1f579515-d487-4135-98d3-eb1625f893a7",
+  "id": "54ea1672-318d-4213-bd12-f8e2e02a58a3",
+  "prevId": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -24439,6 +24439,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -24845,6 +24857,18 @@
         },
         "author_id": {
           "name": "author_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "on_behalf_of": {
+          "name": "on_behalf_of",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "message": {
+          "name": "message",
           "type": "text",
           "primaryKey": false,
           "notNull": false
