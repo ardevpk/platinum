@@ -788,3 +788,49 @@ test.skipIf(!chrome)('a control link\'s keys edit the page and never reach Chrom
   expect([refusedKeys.length, after, alive, dpr, value]).toEqual([4, base, true, 1, 'hellohello']);
   full.close(); ctl.close(); agent.close();
 }, 20_000);
+
+test.skipIf(!chrome)('a control link\'s keys without Ctrl: New (235), Close (236) and Shift+Escape are refused; typing and editing go on', async () => {
+  const agent = await cdp('agent');
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: 'data:text/html,<title>plain</title><input id=i>' });
+  const a = await attach(agent, targetId);
+  await Bun.sleep(300);
+  const pages = async () => (await agent.call('Target.getTargets', {})).result.targetInfos.filter((t: any) => t.type === 'page').length;
+  const before = await pages();
+  const ctl = await cdp('control');
+  const s = await attach(ctl, targetId);
+  await ctl.call('Page.bringToFront', {}, s);
+  const press = async (p: object, text?: string) => {
+    const down = await ctl.call('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...p, ...(text ? { text } : {}) }, s);
+    const up = await ctl.call('Input.dispatchKeyEvent', { type: 'keyUp', ...p }, s);
+    await Bun.sleep(100);
+    return [down, up] as const;
+  };
+  const refusedKeys: string[] = [];
+  for (const [name, p] of [
+    ['New (235)', { windowsVirtualKeyCode: 235, nativeVirtualKeyCode: 235 }],
+    ['Close (236)', { windowsVirtualKeyCode: 236, nativeVirtualKeyCode: 236 }],
+    ['Shift+Escape', { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27, modifiers: 8 }],
+  ] as const) {
+    const [down] = await press(p);
+    if (down.error?.message?.includes('a control live link sends input and watches')) refusedKeys.push(name);
+  }
+  await Bun.sleep(600);
+  const after = await pages();
+  const alive = !!(await agent.call('Browser.getVersion', {})).result?.product;
+  // Typing and editing: a b @ space c, Backspace, two lefts, Delete.
+  await agent.call('Runtime.evaluate', { expression: 'i.focus()' }, a);
+  const k = (key: string, code: string, vk: number, modifiers = 0) => ({ key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+  const typed = [
+    await press(k('a', 'KeyA', 65), 'a'), await press(k('b', 'KeyB', 66), 'b'), await press(k('@', 'Digit2', 50, 8), '@'),
+    await press(k(' ', 'Space', 32), ' '), await press(k('c', 'KeyC', 67), 'c'), await press(k('Backspace', 'Backspace', 8)),
+    await press(k('ArrowLeft', 'ArrowLeft', 37)), await press(k('ArrowLeft', 'ArrowLeft', 37)), await press(k('Delete', 'Delete', 46)),
+    await press(k('Escape', 'Escape', 27)),
+  ];
+  const value = (await agent.call('Runtime.evaluate', { expression: 'i.value', returnByValue: true }, a)).result.result.value;
+  console.log(`[live e2e] keys without Ctrl through a control link: refused ${refusedKeys.join(', ')}; pages ${before} -> ${after}, `
+    + `browser alive ${alive}; typing and editing gave ${JSON.stringify(value)}`);
+  expect(refusedKeys).toEqual(['New (235)', 'Close (236)', 'Shift+Escape']);
+  expect(typed.flat().filter((r) => r.error)).toEqual([]);
+  expect([after, alive, value]).toEqual([before, true, 'ab ']);
+  ctl.close(); agent.close();
+}, 20_000);

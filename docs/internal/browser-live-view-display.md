@@ -389,3 +389,16 @@ cannot do. The PR changed as follows.
   keys. The app menu's Zoom buttons, its Exit, and the last window's close button can still be
   clicked. A zoom does not outlive its Chromium: before each start of a headful Chromium, the
   supervisor clears the profile's zoom levels (`guest/unzoom.cjs`, run as the browser user).
+
+## After the final review (2026-12-04)
+
+- **A control link's keys are an allowlist in every case, not only with Ctrl.** A 4x255 scan on
+  Chromium 131 found that keys with no modifier reach shortcuts too: virtual key 235 ("New")
+  opened a tab, 236 ("Close") closed one and, on the last tab, quit Chromium, and Shift+Escape
+  opened the Task Manager. Without Ctrl, only the keys a person types with go on: letters,
+  digits, punctuation, Space, Enter, Tab, Escape without Shift, the editing and navigation keys,
+  the numpad, Shift, Ctrl, CapsLock and NumLock, and accent and IME keys. The list does not
+  depend on which keys a Chromium version maps to shortcuts. The e2e checks 235, 236 and
+  Shift+Escape on Chrome for Testing 159.
+- `unzoom.cjs` writes the profile's new Preferences beside it and renames it over it, keeping
+  its mode.

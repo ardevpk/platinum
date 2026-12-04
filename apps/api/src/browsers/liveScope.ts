@@ -103,41 +103,52 @@ export function liveTarget(t: Target | undefined): boolean {
 // ── a control link's keys ───────────────────────────────────────────────────
 // Input.dispatchKeyEvent reaches Chromium's own shortcuts, not only the page: a key the page does
 // not take goes on to the browser's accelerators, in a headless Chromium too (Chrome for Testing
-// 159: Ctrl+T over CDP opened a tab; the review of #4018 saw Ctrl+= zoom a headful one). CDP
-// carries the modifiers on every event, so each event is judged by itself: no Alt or Meta, no
-// function, browser, media, OS or menu key, and with Ctrl held only select all, copy, paste, cut,
-// undo, redo, find and the editing keys (with Ctrl and Shift: redo, paste as text and editing,
-// never Delete, which opens "Clear browsing data"). PageUp and PageDown with Ctrl switch tabs:
-// refused. A key is judged by every name it carries (windowsVirtualKeyCode, nativeVirtualKeyCode,
-// code, key), and refused when any of them is.
+// 159: Ctrl+T over CDP opened a tab; the review of #4018 saw Ctrl+= zoom a headful one, and on
+// Chromium 131 the virtual keys 235 "New" and 236 "Close" open and close tabs, closing the last
+// one quits, and Shift+Escape opens the Task Manager). CDP carries the modifiers on every event,
+// so each event is judged by itself, against lists of keys a person types and edits a page with,
+// whatever Chromium version maps the rest:
+//   no modifier, or Shift   letters, digits, punctuation, Space, Enter, Tab, Escape (not with
+//                           Shift), the editing and navigation keys, the numpad, Shift, Ctrl,
+//                           CapsLock, NumLock, and the IME's and dead keys;
+//   Ctrl                    A C V X Y Z F (select all, copy, paste, cut, redo, undo, find) and
+//                           Backspace, Delete, Home, End and the arrows;
+//   Ctrl and Shift          Z and V, and those editing keys but Delete ("Clear browsing data");
+//   Alt or Meta             nothing.
+// PageUp and PageDown with Ctrl switch tabs: refused. A key is judged by every name it carries
+// (windowsVirtualKeyCode, nativeVirtualKeyCode, code, key) and refused when any of them is not
+// on the list, or is not known.
 
 const MOD = { alt: 1, ctrl: 2, meta: 4, shift: 8 } as const;
-/** Windows virtual key codes (ui/events/keycodes) by the names `code` and `key` use. */
-const VK_LETTER = (c: string) => c.toUpperCase().charCodeAt(0);
-/** Refused with or without modifiers: Alt (18), Pause (19), the OS keys and the menu key (91-93),
- *  F1-F24 (112-135), the browser, volume, media and launch keys (166-183). */
-const vkNever = (vk: number) => vk === 18 || vk === 19 || (vk >= 91 && vk <= 93) || (vk >= 112 && vk <= 135) || (vk >= 166 && vk <= 183);
+/** A printable character named by `key` (a symbol, an accent, an IME's composition): typed text. */
+const CHAR = -2;
+const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+/** Windows virtual key codes (ui/events/keycodes) a person types with: Backspace, Tab, Clear,
+ *  Enter, Shift, Ctrl, CapsLock, Escape, Space, PageUp to Down, Insert, Delete, 0-9, A-Z, the
+ *  numpad (96-111), NumLock, the punctuation keys (186-192, 219-223, 226) and the IME's (229). */
+const PLAIN_VK = new Set([8, 9, 12, 13, 16, 17, 20, 27, 32, ...range(33, 40), 45, 46, ...range(48, 57), ...range(65, 90),
+  ...range(96, 111), 144, ...range(186, 192), ...range(219, 223), 226, 229]);
 /** With Ctrl held: A C V X Y Z F, Shift and Ctrl themselves, Backspace (8), End and Home (35, 36),
  *  the arrows (37-40) and Delete (46). */
 const CTRL_VK = new Set([65, 67, 86, 88, 89, 90, 70, 16, 17, 8, 35, 36, 37, 38, 39, 40, 46]);
 /** With Ctrl and Shift held: Z and V, Shift and Ctrl, and the editing keys but Delete. */
 const CTRL_SHIFT_VK = new Set([90, 86, 16, 17, 8, 35, 36, 37, 38, 39, 40]);
+const ESCAPE = 27;
 const CODE_VK: Record<string, number> = {
-  Backspace: 8, Tab: 9, Enter: 13, ShiftLeft: 16, ShiftRight: 16, ControlLeft: 17, ControlRight: 17, AltLeft: 18, AltRight: 18,
-  Pause: 19, Escape: 27, Space: 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39,
-  ArrowDown: 40, Delete: 46, MetaLeft: 91, MetaRight: 92, OSLeft: 91, OSRight: 92, ContextMenu: 93, Equal: 187, Minus: 189,
-  NumpadAdd: 107, NumpadSubtract: 109, BrowserBack: 166, BrowserForward: 167, BrowserRefresh: 168, BrowserStop: 169,
-  BrowserSearch: 170, BrowserFavorites: 171, BrowserHome: 172, AudioVolumeMute: 173, AudioVolumeDown: 174, AudioVolumeUp: 175,
-  MediaTrackNext: 176, MediaTrackPrevious: 177, MediaStop: 178, MediaPlayPause: 179, LaunchMail: 180, MediaSelect: 181,
-  LaunchApp1: 182, LaunchApp2: 183,
+  Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, ShiftLeft: 16, ShiftRight: 16, ControlLeft: 17, ControlRight: 17,
+  CapsLock: 20, Escape: 27, Space: 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38,
+  ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46, NumpadMultiply: 106, NumpadAdd: 107, NumpadComma: 108,
+  NumpadSubtract: 109, NumpadDecimal: 110, NumpadDivide: 111, NumLock: 144, Semicolon: 186, Equal: 187, Comma: 188,
+  Minus: 189, Period: 190, Slash: 191, Backquote: 192, BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222,
+  IntlBackslash: 226, IntlYen: 220, IntlRo: 226,
 };
 const KEY_VK: Record<string, number> = {
-  Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18, AltGraph: 18, Pause: 19, Escape: 27, ' ': 32, PageUp: 33,
-  PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46, Meta: 91, OS: 91,
-  ContextMenu: 93, '=': 187, '+': 187, '-': 189, '_': 189, BrowserBack: 166, BrowserForward: 167, BrowserRefresh: 168,
-  BrowserStop: 169, BrowserSearch: 170, BrowserFavorites: 171, BrowserHome: 172,
+  Backspace: 8, Tab: 9, Clear: 12, Enter: 13, Shift: 16, Control: 17, CapsLock: 20, Escape: 27, ' ': 32, PageUp: 33,
+  PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46,
+  NumLock: 144, Process: 229, '=': 187, '+': 187, '-': 189, '_': 189,
 };
-/** Every key a dispatchKeyEvent names, as a virtual key code; -1 for a name this does not know. */
+/** Every key a dispatchKeyEvent names: a virtual key code, CHAR for typed text, -1 for a name this
+ *  does not know. */
 function namedKeys(p: any): number[] {
   const out: number[] = [];
   for (const v of [p.windowsVirtualKeyCode, p.nativeVirtualKeyCode]) {
@@ -147,16 +158,22 @@ function namedKeys(p: any): number[] {
   const fromName = (n: unknown, table: Record<string, number>, kind: 'code' | 'key') => {
     if (n === undefined || n === '') return;
     if (typeof n !== 'string') { out.push(-1); return; }
-    const f = /^F(\d{1,2})$/.exec(n);
-    if (f) { out.push(111 + Number(f[1])); return; }
     if (kind === 'code') {
       const m = /^Key([A-Z])$/.exec(n) ?? /^Digit([0-9])$/.exec(n) ?? /^Numpad([0-9])$/.exec(n);
       if (m) { out.push(m[1]!.charCodeAt(0) + (n.startsWith('Numpad') ? 48 : 0)); return; }
-    } else if (n.length === 1) {
-      if (/[a-z]/i.test(n)) { out.push(VK_LETTER(n)); return; }
-      if (/[0-9]/.test(n)) { out.push(n.charCodeAt(0)); return; }
+      out.push(table[n] ?? -1);
+      return;
     }
-    out.push(table[n] ?? -1);
+    if (table[n] !== undefined) { out.push(table[n]!); return; }
+    // One character: a letter or digit names its key; any other printable one is typed text.
+    if ([...n].length === 1) {
+      if (/^[a-z]$/i.test(n)) out.push(n.toUpperCase().charCodeAt(0));
+      else if (/^[0-9]$/.test(n)) out.push(n.charCodeAt(0));
+      else out.push(/^[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}]$/u.test(n) ? CHAR : -1);
+      return;
+    }
+    // An accent waiting for its letter.
+    out.push(n === 'Dead' ? CHAR : -1);
   };
   fromName(p.code, CODE_VK, 'code');
   fromName(p.key, KEY_VK, 'key');
@@ -167,14 +184,16 @@ export function controlKeyAllowed(p: any): boolean {
   const mods = p.modifiers ?? 0;
   if (!Number.isSafeInteger(mods) || mods < 0) return false;
   if (mods & (MOD.alt | MOD.meta)) return false;
-  // Editing commands (selectAll, copy) run in the page's editor only; any other key is judged below.
+  // Editing commands (selectAll, copy) run in the page's editor only; the key is judged below.
   if (p.commands !== undefined && !(Array.isArray(p.commands) && p.commands.every((c: unknown) => typeof c === 'string'))) return false;
   const keys = namedKeys(p);
-  if (keys.some(vkNever)) return false;
-  if (!(mods & MOD.ctrl)) return true;
-  // A key with Ctrl held must name itself, and every name must be allowed: a printable text
-  // without a key name is typed by insertText instead.
-  if (!keys.length || keys.includes(-1)) return false;
+  if (keys.includes(-1)) return false;
+  if (!(mods & MOD.ctrl)) {
+    if (mods & MOD.shift && keys.includes(ESCAPE)) return false;
+    return keys.every((k) => k === CHAR || PLAIN_VK.has(k));
+  }
+  // With Ctrl held a key must name itself, by its key and not as typed text.
+  if (!keys.length || keys.includes(CHAR)) return false;
   const allowed = mods & MOD.shift ? CTRL_SHIFT_VK : CTRL_VK;
   return keys.every((k) => allowed.has(k));
 }

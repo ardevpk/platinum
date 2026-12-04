@@ -475,3 +475,23 @@ test('control keys: typing, Enter, Tab, Escape, the arrows, and Ctrl with A C V 
   ];
   for (const m of editing) expect([m.params, send('control', { id: 1, ...m }).forward !== undefined]).toEqual([m.params, true]);
 });
+
+test('control keys without Ctrl: only keys a person types with; New (235), Close (236), Shift+Escape and the rest are refused', () => {
+  const raw = (vk: number, modifiers = 0) => ({ method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', windowsVirtualKeyCode: vk, modifiers }, sessionId: 'S' });
+  // The review's scan on Chromium 131: 235 opened a tab, 236 closed one (the last: Chromium quit),
+  // Shift+Escape opened the Task Manager. Any key off the list is refused, so the next one too.
+  const refusedKeys = [raw(235), raw(236), raw(235, SHIFT), raw(236, SHIFT), keyEv('Escape', 'Escape', 27, SHIFT), raw(27, SHIFT),
+    raw(1), raw(3), raw(19), raw(41), raw(42), raw(43), raw(44), raw(47), raw(91), raw(93), raw(95), raw(116), raw(145), raw(166),
+    raw(173), raw(179), raw(183), raw(224), raw(225), raw(227), raw(230), raw(246), raw(250), raw(254), raw(255),
+    keyEv('New', 'Unidentified', 235), keyEv('Unidentified', '', 0), keyEv('F5', 'F5', 0), keyEv('x', 'Lang1', 0)];
+  for (const m of refusedKeys) expect([m.params, refused(send('control', { id: 1, ...m }))]).toEqual([m.params, true]);
+  // What a person types: letters, digits, punctuation, Space, Enter, Tab, Escape, editing, the numpad, locks, an accent, an IME.
+  const typing = [keyEv('a', 'KeyA', 65), keyEv('Z', 'KeyZ', 90, SHIFT), keyEv('7', 'Digit7', 55), keyEv('@', 'Digit2', 50, SHIFT),
+    keyEv(';', 'Semicolon', 186), keyEv('/', 'Slash', 191), keyEv('[', 'BracketLeft', 219), keyEv('\'', 'Quote', 222),
+    keyEv('<', 'IntlBackslash', 226, SHIFT), keyEv(' ', 'Space', 32), keyEv('Enter', 'NumpadEnter', 13), keyEv('Escape', 'Escape', 27),
+    keyEv('Insert', 'Insert', 45, SHIFT), keyEv('Delete', 'Delete', 46, SHIFT), keyEv('PageUp', 'PageUp', 33), keyEv('5', 'Numpad5', 101),
+    keyEv('+', 'NumpadAdd', 107), keyEv('Clear', 'Numpad5', 12), keyEv('CapsLock', 'CapsLock', 20), keyEv('NumLock', 'NumLock', 144),
+    keyEv('Dead', 'Quote', 222), keyEv('Process', 'KeyA', 229), keyEv('é', 'KeyE', 69), keyEv('ü', 'BracketLeft', 186),
+    { method: 'Input.dispatchKeyEvent', params: { type: 'char', text: 'ß' }, sessionId: 'S' }];
+  for (const m of typing) expect([m.params, send('control', { id: 2, ...m }).forward !== undefined]).toEqual([m.params, true]);
+});

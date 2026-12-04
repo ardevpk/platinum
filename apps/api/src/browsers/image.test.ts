@@ -6,7 +6,7 @@
 // proxy it writes against a stand-in for Chromium's DevTools endpoint.
 
 import { afterAll, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -555,10 +555,15 @@ test('a zoom never outlives its Chromium: before each headful start the profile 
   const d = mkdtempSync(join(tmpdir(), 'pt-zoom-'));
   const f = join(d, 'Preferences');
   const prefs = { partition: { per_host_zoom_levels: { x: { 'example.com': { zoom_level: 0.5 } } }, default_zoom_level: { x: 1.2 }, other: 1 }, profile: { name: 'p' } };
-  writeFileSync(f, JSON.stringify(prefs));
+  writeFileSync(f, JSON.stringify(prefs), { mode: 0o600 });
+  const inode = statSync(f).ino;
   const run = (file: string) => Bun.spawnSync(['node', join(import.meta.dir, 'guest', 'unzoom.cjs'), file]).exitCode;
   expect(run(f)).toBe(0);
   expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ partition: { other: 1 }, profile: { name: 'p' } });
+  // Written beside it and renamed over it (a new file), with the old one's mode, and nothing left behind.
+  expect(statSync(f).ino).not.toBe(inode);
+  expect(statSync(f).mode & 0o777).toBe(0o600);
+  expect(readdirSync(d)).toEqual(['Preferences']);
   // No profile yet, or one Chromium left half-written: nothing to do, and no failure.
   expect(run(join(d, 'missing'))).toBe(0);
   writeFileSync(f, '{"partition":');

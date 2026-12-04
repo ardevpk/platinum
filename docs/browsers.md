@@ -642,7 +642,8 @@ A `control` link also accepts `Input.dispatchMouseEvent`, `dispatchKeyEvent`, `i
 
 A key that the page does not handle reaches Chromium's own shortcuts, so a `control` link's keys are checked one event at a time:
 
-- Alt and Meta are refused, and so are the function keys and the browser, media, OS and menu keys.
+- Without Ctrl, only the keys a person types with go on: letters, digits, punctuation, Space, Enter, Tab, Escape, the editing and navigation keys, the numpad, Shift, CapsLock and NumLock, and accent and IME keys. Shift+Escape is refused.
+- Alt and Meta are refused. So is any other key, such as a function key or a browser, media, OS or menu key.
 - With Ctrl held, only A, C, V, X, Y, Z, F and the editing keys go on. The editing keys are Backspace, Delete, Home, End and the arrows.
 - With Ctrl and Shift held, only Z, V and the editing keys but Delete go on.
 - The wheel with Ctrl held is refused, because it zooms the page.
