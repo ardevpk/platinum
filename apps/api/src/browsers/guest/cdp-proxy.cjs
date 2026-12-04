@@ -22,8 +22,18 @@
 //    first script (waitForDebuggerOnStart). Each page, frame and worker gets the fingerprint's
 //    overrides and the init script (stealth.cjs) from that session before it runs, then is let go.
 //    A target waits for every session that asked to hold it, the client's too, so the order is
-//    always ours first, the page's script after, whatever the client is and whenever it attached.
+//    ours first, the page's script after, whatever the client is and whenever it attached.
 //    The session never enables the Runtime domain, so it adds nothing a page can see.
+//
+//    That hold is the target's first document only. A navigation the client starts goes ahead,
+//    and on a busy browser Chromium committed it before our commands reached the page: a Windows
+//    fingerprint's page had no navigator.share (CI 2026-12-04; 1 run in 60 here, four at a time on
+//    four loaded cores). So a client hears of a new page (Target.attachedToTarget, which Chromium
+//    sends before its attachToTarget and createTarget answers) once this session has prepared it,
+//    or after PREPARE_WAIT_MS, and all Chromium sends that client meanwhile waits behind it, in
+//    order. Not covered: a page created with a URL (Target.createTarget's url) navigates as it is
+//    made, so on a loaded browser its first document can still start before the script; and a
+//    browser with console_events, relayed byte for byte (part 4), holds no client.
 //
 //    A client upgrade waits (up to INJECTOR_WAIT_MS) for the session to be attached, so no target a
 //    client opens can start before it. Should the session be down, clients still get through
@@ -99,6 +109,8 @@ const http = require('http'), net = require('net'), path = require('path');
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
 const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 const INJECTOR_WAIT_MS = 5000;
+/** The longest a client waits to hear of a new page until the injector session has prepared it (part 2). */
+const PREPARE_WAIT_MS = 2000;
 /** The create's console_events (browsers/service.ts): part 4 is off. The create puts it in the env
  *  (image.ts CONSOLE_EVENTS_ENV) and writes it as a file beside the launch settings
  *  (CONSOLE_EVENTS_FILE), read at each client and each target: a guest restored from the template's
@@ -187,11 +199,27 @@ function matchVersion(f, product) {
 // ── the injector session ────────────────────────────────────────────────────
 
 // `ok` says whether the session is attached now; an upgrade polls it, so a session opened again
-// (a new `ready`) while the upgrade waits still lets it through.
-const injector = { ws: null, ready: null, ok: false };
+// (a new `ready`) while the upgrade waits still lets it through. `targets`: by target id, whether
+// the session has attached it (`seen`) and prepared it (`done`), and a promise that settles then.
+const injector = { ws: null, ready: null, ok: false, targets: new Map() };
 let markReady = () => {};
 const resetReady = () => { injector.ok = false; injector.ready = new Promise((r) => { markReady = () => { injector.ok = true; r(); }; }); };
 resetReady();
+const preparation = (id) => {
+  let t = injector.targets.get(id);
+  if (!t) { t = { seen: false, done: false }; t.p = new Promise((r) => { t.end = () => { t.done = true; r(); }; }); injector.targets.set(id, t); }
+  return t;
+};
+/** Settles once the session has prepared the target, or after PREPARE_WAIT_MS; null when there
+ *  is nothing to wait for (no session, or the target is prepared). */
+function prepared(id) {
+  if (!injector.ok || !injector.ws) return null;
+  const t = preparation(id);
+  if (t.done) return null;
+  return Promise.race([t.p, new Promise((r) => setTimeout(r, PREPARE_WAIT_MS))])
+    // One the session never saw (it was down, or the target is gone) is not kept.
+    .then(() => { if (!t.seen && injector.targets.get(id) === t) injector.targets.delete(id); });
+}
 
 function startInjector() {
   fp = loadFp();
@@ -204,7 +232,7 @@ function startInjector() {
     pending.set(i, resolve);
     ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
   });
-  const retry = (ms = 1000) => { injector.ws = null; resetReady(); setTimeout(startInjector, ms); };
+  const retry = (ms = 1000) => { injector.ws = null; injector.targets.clear(); resetReady(); setTimeout(startInjector, ms); };
 
   (async () => {
     const v = await browserVersion();
@@ -216,7 +244,11 @@ function startInjector() {
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
-      if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params);
+      if (msg.method === 'Target.attachedToTarget') {
+        const t = preparation(msg.params.targetInfo.targetId);
+        t.seen = true;
+        prepare(ws, f, msg.params).then(t.end);
+      } else if (msg.method === 'Target.detachedFromTarget' && msg.params.targetId) injector.targets.delete(msg.params.targetId);
     };
     ws.onopen = async () => {
       injector.ws = ws;
@@ -259,7 +291,7 @@ function startInjector() {
       );
     }
     if (waitingForDebugger) all.push(q('Runtime.runIfWaitingForDebugger'));
-    Promise.all(all).catch(() => {});
+    return Promise.all(all).catch(() => {});
   }
 }
 
@@ -427,7 +459,15 @@ function hide(c, u, first) {
     for (const b of bufs) ok = to.write(b) && ok;
     if (!ok && !from.isPaused()) { from.pause(); to.once('drain', () => from.resume()); }
   };
-  const toClient = (o) => { const b = Buffer.from(JSON.stringify(o)); write(c, u, frameHead(1, b.length), b); };
+  // A new page's session reaches the client once the injector has prepared the page (part 2):
+  // until then, all that is on its way to the client waits, in order.
+  let holds = 0, held = [];
+  const down = (...bufs) => (holds ? void held.push(bufs) : write(c, u, ...bufs));
+  const hold = (p) => {
+    holds++;
+    p.then(() => { if (--holds) return; const q = held; held = []; for (const b of q) write(c, u, ...b); });
+  };
+  const toClient = (o) => { const b = Buffer.from(JSON.stringify(o)); down(frameHead(1, b.length), b); };
   const emit = (sessionId, method, params) => toClient({ method, params, sessionId });
   /** One command of the proxy's own in a client's session: its result, or null. */
   const call = (sessionId, method, params) => new Promise((resolve) => {
@@ -546,8 +586,8 @@ function hide(c, u, first) {
   }, MAX_MESSAGE);
 
   const fromChromium = frames(false, (p, raw, op) => {
-    const pass = () => (raw ? write(c, u, raw) : write(c, u, frameHead(op, p.length), p));
-    if (!p) return write(c, u, raw);
+    const pass = () => (raw ? down(raw) : down(frameHead(op, p.length), p));
+    if (!p) return down(raw);
     const h = /^\{"(?:id":(\d+)|method":"(Target\.attachedToTarget|Target\.detachedFromTarget|Page\.frameNavigated|Page\.frameDetached)")/.exec(p.toString('latin1', 0, 64));
     const id = h && Number(h[1]);
     if (!h || (h[1] && id < FIRST_ID && !worlds.has(id))) return pass();
@@ -566,6 +606,8 @@ function hide(c, u, first) {
         sessions.set(q.sessionId, { type: t.type, target: t.targetId, url: t.url, on: false, contexts: new Map(), frames: new Map(),
           worlds: new Set(), bindings: new Map(), stubs: new Map() });
       }
+      const ready = t.type === 'page' && prepared(t.targetId);
+      if (ready) hold(ready);
     } else if (h[2] === 'Target.detachedFromTarget') sessions.delete(q.sessionId);
     else if (s && s.on && h[2] === 'Page.frameDetached') gone(m.sessionId, s, q.frameId);
     else if (s && s.on && q.frame) {
