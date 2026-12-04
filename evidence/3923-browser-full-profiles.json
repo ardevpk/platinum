@@ -181,14 +181,14 @@
       "why": "Measured on profiles of 0.26-0.29 MB only. A 100 MB archive and a cross-region read of the home bucket were not timed."
     }
   ],
-  "rollback": "Revert this PR on main and promote the revert. Migration 0221 is expand-only and stays: an older build never reads the new columns. Full-profile objects stay in the home bucket under browser-profiles/, sealed, keys in their rows; delete those profiles first if the objects should go.",
+  "rollback": "Revert this PR on main and promote the revert. Migration 0225 is expand-only and stays: an older build never reads the new columns. Full-profile objects stay in the home bucket under browser-profiles/, sealed, keys in their rows; delete those profiles first if the objects should go.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/3923",
     "apps/api/src/browsers/profileArchive.ts",
     "apps/api/src/browsers/profileArchiveGuest.ts",
     "apps/api/src/browsers/profileArchiveStore.ts",
     "apps/api/src/browsers/profiles.ts",
-    "apps/api/drizzle/migrations/0220_browser_full_profiles.sql",
+    "apps/api/drizzle/migrations/0225_browser_full_profiles.sql",
     "apps/api/src/api/browsers.fullprofiles.int.test.ts",
     "apps/api/src/browsers/guest/fullProfile.e2e.test.ts",
     "verify/giga/checks_browsers_full_profile.py",
