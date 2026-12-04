@@ -52,6 +52,15 @@ const site = Bun.serve({
     // whole x across the checkbox. A hit test of a rounded point finds the widget, while a press at the unrounded point
     // lands on the frame three times in four.
     if (u.pathname === '/stripes') return html(`<body style="margin:40px">${widget}${Array.from({ length: 70 }, (_, i) => `<iframe src="http://localhost:${u.port}/victim" style="position:absolute;left:${40 + i + 0.25}px;top:0;width:0.75px;height:200px;border:0;z-index:9"></iframe>`).join('')}</body>`);
+    // Scrolled 20 px on load, with another site's frame over the widget's lower part (document 55 px down): the checkbox
+    // under it. Read as document coordinates, the press point's viewport numbers fall on the widget's uncovered top.
+    if (u.pathname === '/scrolled') return html(`<body style="margin:40px;height:3000px">${widget}<iframe src="http://localhost:${u.port}/victim" style="position:absolute;left:0;top:55px;width:460px;height:80px;border:0;z-index:9"></iframe><script>addEventListener('load', () => scrollTo(0, 20));</script></body>`);
+    // The widget below the fold: the solver scrolls it into view and must still find it under the pointer.
+    if (u.pathname === '/below') return html(`<body style="margin:40px"><div style="height:1600px"></div>${widget}<div style="height:600px"></div></body>`);
+    // A page that makes up key presses all the time: they are not a person typing, and do not hold the click off.
+    if (u.pathname === '/synthetic-keys') return html(`<body style="margin:40px">${widget}<input id="t"><script>setInterval(() => { const t = document.getElementById('t'); t.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true })); t.dispatchEvent(new InputEvent('input', { data: 'a', bubbles: true })); }, 50);</script></body>`);
+    // Loops forever from its first mouse move: a try there never gets an answer.
+    if (u.pathname === '/busy') return html(`<body style="margin:40px">${widget}<script>addEventListener('mousemove', () => { for (;;) {} }, { once: true });</script></body>`);
     if (u.pathname === '/typing') return html(`<body style="margin:40px">${widget}<input id="t" style="margin-top:20px;width:400px"></body>`);
     return html(`<body style="margin:40px">${widget}</body>`);
   },
@@ -71,7 +80,8 @@ async function cdp(url: string) {
 
 /** Starts Chromium and the proxy (with the solver file or without), opens the page, and waits up to `ms` for a token.
  *  `during(send, sessionId)` runs alongside, as a client typing into the page would. */
-async function tokenAfter(withSolver: boolean, ms: number, path = '/', during?: (send: (m: string, p?: object, s?: string) => Promise<any>, s: string) => Promise<void>): Promise<number> {
+async function tokenAfter(withSolver: boolean, ms: number, path = '/', during?: (send: (m: string, p?: object, s?: string) => Promise<any>, s: string) => Promise<void>,
+  /** A page opened first in a tab of its own (`newWindow`: in a window of its own, so it stays visible). */ first?: { path: string; newWindow?: boolean }): Promise<number> {
   const port = 43000 + Math.floor(Math.random() * 2000);
   const profile = mkdtempSync(join(tmpdir(), 'pt-solver-test-')); dirs.push(profile);
   const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
@@ -81,14 +91,21 @@ async function tokenAfter(withSolver: boolean, ms: number, path = '/', during?: 
   const c1 = Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env, stdout: 'ignore', stderr: 'ignore' });
   const c2 = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
     env: { ...env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1',
-      PT_CAPTCHA_SOLVER_FILE: withSolver ? join(import.meta.dir, 'captcha-solver.cjs') : join(profile, 'none.cjs') },
+      PT_CAPTCHA_SOLVER_FILE: withSolver ? join(import.meta.dir, 'captcha-solver.cjs') : join(profile, 'none.cjs'),
+      // Each browser its own click history (the cap is per browser; every test page is the same site).
+      PT_CAPTCHA_STATE: join(profile, 'captcha-clicks.json') },
     stdout: 'ignore', stderr: 'inherit',
   });
   procs.push(c1, c2);
   try {
     let c: Awaited<ReturnType<typeof cdp>> | null = null;
     for (let i = 0; i < 100 && !c; i++) { try { c = await cdp(`ws://127.0.0.1:${port}/`); } catch { await Bun.sleep(100); } }
-    const { targetId } = await c!.send('Target.createTarget', { url: 'about:blank' });
+    if (first) {
+      await c!.send('Target.createTarget', { url: `http://127.0.0.1:${site.port}${first.path}`, newWindow: !!first.newWindow });
+      // Long enough for its widget to render and the solver to start on it.
+      await Bun.sleep(first.newWindow ? 6000 : 1500);
+    }
+    const { targetId } = await c!.send('Target.createTarget', { url: 'about:blank', newWindow: !!first?.newWindow });
     const { sessionId } = await c!.send('Target.attachToTarget', { targetId, flatten: true });
     await c!.send('Page.navigate', { url: `http://127.0.0.1:${site.port}${path}` }, sessionId);
     const side = during ? during(c!.send, sessionId) : Promise.resolve();
@@ -147,3 +164,25 @@ test.skipIf(!run)('another site\'s frame in sub-pixel stripes over the checkbox:
   expect(await tokenAfter(true, 45_000, '/stripes')).toBeGreaterThan(0);
   expect(victimClicks).toBe(0);
 }, 80_000);
+
+test.skipIf(!run)('on a scrolled page, another site\'s frame under the press point gets no click (the hit test is in document coordinates)', async () => {
+  victimClicks = 0;
+  expect(await tokenAfter(true, 25_000, '/scrolled')).toBe(0);
+  expect(victimClicks).toBe(0);
+}, 60_000);
+
+test.skipIf(!run)('a widget below the fold is scrolled into view and solved', async () => {
+  expect(await tokenAfter(true, 40_000, '/below')).toBeGreaterThan(0);
+}, 70_000);
+
+test.skipIf(!run)('keys the page makes up itself do not hold the click off', async () => {
+  expect(await tokenAfter(true, 40_000, '/synthetic-keys')).toBeGreaterThan(0);
+}, 70_000);
+
+test.skipIf(!run)('a client opening a second tab: the widget there is solved (the first tab, now in the background, holds nothing)', async () => {
+  expect(await tokenAfter(true, 40_000, '/', undefined, { path: '/' })).toBeGreaterThan(0);
+}, 80_000);
+
+test.skipIf(!run)('a page that loops from the first mouse move cannot hold the mouse: the widget in another window is solved', async () => {
+  expect(await tokenAfter(true, 60_000, '/', undefined, { path: '/busy', newWindow: true })).toBeGreaterThan(0);
+}, 100_000);

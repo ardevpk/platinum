@@ -901,7 +901,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 - For each widget, it waits 3 seconds for a pass without a click. Then it moves the mouse to the checkbox the way a hand does and clicks. It tries up to three times, 8 seconds apart.
 - It never reads the token, and the page's own scripts see no code of it. The page gets ordinary mouse events, as from a person's mouse.
 - It presses only when the widget itself is under the pointer, as a real click finds it, at the very pixel it presses: twice just before the press and again before the release. A page that lays another site's button over the checkbox, or makes the widget click-through over one, gets no click.
-- The browser gets at most three clicks a minute and ten an hour, across all its tabs and popups, and one widget at a time moves the mouse.
+- The browser gets at most three clicks a minute and ten an hour, across all its tabs and popups, and at most five an hour for one site. One widget at a time moves the mouse, and a tab that does not answer within a few seconds is left alone, so it cannot hold up the others. A tab in the background is not clicked.
 - While your client types into the page, it waits. After its click, the focus goes back to where it was.
 - It does not solve reCAPTCHA, hCaptcha or GeeTest. It does not solve a widget inside another site's frame, or one on a `cloudflare.com` page (the widget is then part of the page, not a frame of its own).
 - In the dashboard, select **Browsers**, then **New browser**, then **Solve CAPTCHAs automatically**.

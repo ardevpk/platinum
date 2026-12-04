@@ -34,34 +34,40 @@ type Sent = { method: string; params: any; session?: string; t: number };
  *  `browser` and `clock` are shared by several fakes to stand for several widgets, tabs or popups of one browser; `log`
  *  collects every fake's CDP calls in order. */
 function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying' | 'success'; url?: (t: number) => string; pageIsFrame?: boolean;
-  hit?: (sent: Sent[]) => number; typing?: (t: number) => boolean; page?: string; browser?: any; clock?: { t: number }; log?: Sent[] }) {
+  hit?: (sent: Sent[], at: { x: number; y: number }) => number; typing?: (t: number) => boolean; page?: string; browser?: any; clock?: { t: number }; log?: Sent[];
+  /** The page's scroll offset at each read (n counts the reads). */ scrollY?: (n: number) => number;
+  /** A command the tab never answers (a background tab's input, a page that loops). */ hang?: (method: string, params: any, sent: Sent[]) => boolean;
+  hidden?: boolean; top?: string }) {
   const clock = o.clock ?? { t: 0 };
   let clicks = 0;
   const page = o.page ?? `PS${++pages}`;
   const sent: Sent[] = [];
+  let reads = 0;
   const send = async (method: string, params: any = {}, session?: string): Promise<any> => {
     const t = clock.t;
     sent.push({ method, params, session, t });
     o.log?.push({ method, params, session, t });
+    if (o.hang?.(method, params, sent)) return new Promise(() => {});
     switch (method) {
-      case 'Page.getFrameTree': return { frameTree: { frame: { id: 'P', ...(o.pageIsFrame ? { parentId: 'X' } : {}) } } };
+      case 'Page.getFrameTree': return { frameTree: { frame: { id: 'P', url: o.top ?? 'https://shop.example.com/checkout', ...(o.pageIsFrame ? { parentId: 'X' } : {}) } } };
       case 'Target.getTargetInfo': return { targetInfo: { targetId: 'F', type: 'iframe', url: (o.url ?? (() => CHALLENGE))(t) } };
       case 'DOM.getDocument': return { root: widgetDoc(o.state(clicks, t)) };
       case 'DOM.getFrameOwner': return { backendNodeId: 5 };
       case 'DOM.getBoxModel': return { model: params.backendNodeId === 5 ? model(FRAME_BOX, 2) : model(CHECKBOX) };
-      case 'DOM.getNodeForLocation': return { backendNodeId: (o.hit ?? (() => 5))(sent) };
-      case 'Page.getLayoutMetrics': return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 } };
+      case 'DOM.getNodeForLocation': return { backendNodeId: (o.hit ?? (() => 5))(sent, params) };
+      case 'Page.getLayoutMetrics': return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 }, cssLayoutViewport: { pageX: 0, pageY: (o.scrollY ?? (() => 0))(reads++), clientWidth: 1280, clientHeight: 720 } };
       case 'Page.createIsolatedWorld': return { executionContextId: 9 };
       case 'Runtime.evaluate':
         if (params.expression === 'document.activeElement') return { result: { type: 'object', subtype: 'node', objectId: 'focused-input' } };
         if (params.expression === 'window.__ptKey === true') return { result: { type: 'boolean', value: (o.typing ?? (() => false))(t) } };
+        if (params.expression === 'document.visibilityState') return { result: { type: 'string', value: o.hidden ? 'hidden' : 'visible' } };
         return { result: { type: 'undefined' } };
       case 'Input.dispatchMouseEvent': if (params.type === 'mouseReleased') clicks++; return {};
       default: return {};
     }
   };
   const run = () => watch({ send, page, frame: 'FS', target: { targetId: 'F', type: 'iframe', url: '', parentFrameId: 'P' },
-    sleep: async (ms: number) => { clock.t += ms; }, now: () => clock.t, browser: o.browser ?? browserState() });
+    sleep: async (ms: number) => { clock.t += ms; }, now: () => clock.t, browser: o.browser ?? browserState(), cmdMs: 20, tryMs: 150 });
   return { run, sent, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent'), presses: () => sent.filter((s) => s.params?.type === 'mousePressed') };
 }
 
@@ -167,6 +173,84 @@ test('a key reaching the page during a try calls it off before the press; listen
   expect(kinds.join(' ')).toMatch(/^(on off ?)+$/);
 });
 
+test('on a scrolled page the hit test is in document coordinates: a victim under the press point, not under the viewport point, stops it', async () => {
+  // Scrolled 20 px. The victim covers the document point the press lands on; the same numbers read as document coordinates are the widget.
+  const victimUnderPress = fake({ state: () => 'checkbox', scrollY: () => 20, hit: (sent, at) => (sent.some((s) => s.method === 'DOM.getNodeForLocation' && s.params === at) && at.y >= 250 + 20 + 20 ? 99 : 5) });
+  expect(await victimUnderPress.run()).toEqual({ clicks: 0, why: 'covered' });
+  expect(victimUnderPress.presses()).toEqual([]);
+  // And when the widget is there, the press goes, the test having asked for the point plus the scroll.
+  const ok = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), scrollY: () => 20 });
+  expect(await ok.run()).toEqual({ clicks: 1, why: 'passed' });
+  const press = ok.presses()[0].params, hit = ok.sent.find((s) => s.method === 'DOM.getNodeForLocation')!.params;
+  expect(hit).toMatchObject({ x: press.x, y: press.y + 20 });
+});
+
+test('a scroll between the two hit tests calls the press off', async () => {
+  const f = fake({ state: () => 'checkbox', scrollY: (n) => (n > 1 ? 30 : 0) });
+  expect(await f.run()).toEqual({ clicks: 0, why: 'covered' });
+  expect(f.presses()).toEqual([]);
+});
+
+test('a tab that never answers input (in the background) cannot hold the mouse: its try ends and the other tab is solved', async () => {
+  const browser = browserState(), clock = { t: 0 };
+  const stuck = fake({ state: () => 'checkbox', browser, clock, hang: (m) => m === 'Input.dispatchMouseEvent' });
+  const other = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), browser, clock });
+  const [a, b] = await Promise.all([stuck.run(), other.run()]);
+  expect(a.why).toBe('stuck');
+  expect(b).toEqual({ clicks: 1, why: 'passed' });
+  expect(other.presses()).toHaveLength(1);
+  // The stuck try's slot went back: it never pressed.
+  expect(browser.presses).toHaveLength(1);
+});
+
+test('a page that loops from the first mouse move cannot hold the mouse either', async () => {
+  const browser = browserState(), clock = { t: 0 };
+  let moved = false;
+  const busy = fake({ state: () => 'checkbox', browser, clock, hang: (m, p) => { if (m === 'Input.dispatchMouseEvent') moved = true; return moved; } });
+  const other = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), browser, clock });
+  const [a, b] = await Promise.all([busy.run(), other.run()]);
+  expect(a.why).toBe('stuck');
+  expect(b).toEqual({ clicks: 1, why: 'passed' });
+});
+
+test('a tab that is not visible is not tried at all', async () => {
+  const f = fake({ state: () => 'checkbox', hidden: true });
+  expect(await f.run()).toEqual({ clicks: 0, why: 'timed out' });
+  expect(f.input()).toEqual([]);
+  expect(f.sent.some((s) => s.method === 'DOM.getNodeForLocation')).toBe(false);
+});
+
+test('one site gets at most five of the browser\'s ten clicks an hour', async () => {
+  const browser = browserState(), clock = { t: 0 }, log: Sent[] = [];
+  for (let i = 0; i < 30; i++) await fake({ state: () => 'checkbox', browser, clock, log, top: i % 3 ? 'https://a.shop.example/' : 'https://www.other.test/x' }).run();
+  const hour = browser.presses.filter((p: any) => p.t < 3_600_000);
+  const bySite = (site: string) => hour.filter((p: any) => p.site === site).length;
+  expect(bySite('shop.example')).toBe(5);
+  expect(bySite('other.test')).toBeLessThanOrEqual(5);
+  expect(hour.length).toBeLessThanOrEqual(10);
+});
+
+test('the click times survive a proxy restart: a browser state read back from its file keeps the cap', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-solver-state-'));
+  try {
+    const file = join(dir, 'state', 'clicks.json');
+    const before = browserState(file);
+    await fake({ state: () => 'checkbox', browser: before }).run();
+    expect(before.presses).toHaveLength(3);
+    // A new proxy (a new copy of the module) reads the same file: its next widget finds the minute's three spent.
+    const after = browserState(file);
+    expect(after.presses).toEqual(before.presses);
+    const next = fake({ state: () => 'checkbox', browser: after });
+    await next.run();
+    expect(next.presses().filter((p) => p.t < 60_000)).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the key watch counts only trusted keys: keys the page makes up do not call a try off', () => {
+  const src = readFileSync(join(import.meta.dir, 'captcha-solver.cjs'), 'utf8');
+  expect(src).toMatch(/__ptOn = \(e\) => \{ if \(e\.isTrusted\) window\.__ptKey = true; \}/);
+});
+
 test('a frame attached before its first navigation (no URL yet) is followed until it is the challenge', async () => {
   const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), url: (t) => (t < 2500 ? '' : CHALLENGE) });
   expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
@@ -228,7 +312,7 @@ test('the CDP proxy loads the solver once the create writes it, and logs the lin
       const file = join(dir, `solver-${never.length}.cjs`);
       const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
         env: { ...process.env, PT_PROXY_PORT: String(45000 + Math.floor(Math.random() * 2000)), PT_CHROMIUM_PORT: '1', PT_PROXY_HOST: '127.0.0.1',
-          PT_CAPTCHA_SOLVER_FILE: file, PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: join(dir, 'no-fp') },
+          PT_CAPTCHA_SOLVER_FILE: file, PT_CAPTCHA_STATE: join(dir, 'clicks.json'), PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: join(dir, 'no-fp') },
         stdout: 'pipe', stderr: 'ignore',
       });
       let out = '';
