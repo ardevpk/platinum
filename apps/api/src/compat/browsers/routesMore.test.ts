@@ -17,7 +17,7 @@ import { kernelRoutes } from './kernel/router';
 import { browserUseRoutes } from './browseruse/router';
 import { hyperbrowserRoutes } from './hyperbrowser/router';
 import { SAVE_FROM_MAX, anchorRoutes } from './anchor/router';
-import { idFrom } from './browseruse/map';
+import { idFrom, uuidOf as idUuid } from './browseruse/map';
 
 const HEADERS = {
   authorization: 'Bearer pt_live_x', 'x-browser-use-api-key': 'pt_live_x', 'x-api-key': 'pt_live_x', 'anchor-api-key': 'pt_live_x',
@@ -87,8 +87,8 @@ describe('a key that may not mint (browsers:read) reads without URLs and spends 
     const live = await ro.call('POST', `/compat/kernel/browsers/${ids.kernel}/live_view`, { scope: 'read' });
     expect([live.status, live.body.code]).toEqual([403, 'insufficient_scope']);
     expect(owner.fake.ops().filter((o) => o === 'cdpUrl' || o === 'liveUrl').length).toBe(before);
-    // Only the POST was charged (by the middleware, as every mutating call is); no read was.
-    expect(ro.charged).toEqual(['POST']);
+    // Nothing was charged: no read minted, and the POST was refused before its charge.
+    expect(ro.charged).toEqual([]);
   });
 
   test('an owner key\'s retrieve mints and is charged once; over budget it answers without URLs', async () => {
@@ -99,6 +99,46 @@ describe('a key that may not mint (browsers:read) reads without URLs and spends 
     owner.setBudget(0);
     const over = await owner.call('GET', `/compat/browser-use/api/v4/browsers/${ids.bu}`);
     expect([over.status, over.body.cdpUrl]).toEqual([200, null]);
+  });
+});
+
+describe('a key without browsers:write cannot run a mutating call on any new vendor', () => {
+  test('403 in each vendor\'s shape before any charge, list or native call', async () => {
+    const { fake, call, charged } = setup({ scopes: ['browsers:read'] });
+    for (let i = 0; i < 3; i++) await fake.create({ metadata: { [BOOK.vendor]: 'anchor' } });
+    fake.calls.length = 0;
+    const id = [...fake.browsers.keys()][0];
+    for (const [m, p] of [
+      ['POST', '/compat/kernel/browsers'], ['DELETE', `/compat/kernel/browsers/${id}`], ['POST', '/compat/kernel/profiles'],
+      ['POST', '/compat/browser-use/api/v4/browsers'], ['PATCH', `/compat/browser-use/api/v4/browsers/${idUuid(id)}`],
+      ['POST', '/compat/hyperbrowser/api/session'], ['PUT', `/compat/hyperbrowser/api/session/${id}/stop`],
+      ['POST', '/compat/anchor/v1/sessions'], ['DELETE', '/compat/anchor/v1/sessions/all'], ['POST', '/compat/anchor/v1/profiles'],
+    ] as const) {
+      const r = await call(m, p, m === 'POST' || m === 'PATCH' ? {} : undefined);
+      expect({ p, status: r.status, scope: JSON.stringify(r.body).toLowerCase().includes('insufficient_scope') }).toEqual({ p, status: 403, scope: true });
+    }
+    expect(charged).toEqual([]);
+    expect(fake.calls).toEqual([]);
+    expect((await call('GET', '/compat/anchor/v1/sessions')).status).toBe(200);
+  });
+});
+
+describe('Anchor ending every session is charged per native page and per session', () => {
+  test('over 250 Anchor sessions: the call, its second native page, and every session past the first', async () => {
+    const { fake, call, charged } = setup();
+    for (let i = 0; i < 250; i++) await fake.create({ metadata: { [BOOK.vendor]: 'anchor' } });
+    const r = await call('DELETE', '/compat/anchor/v1/sessions/all');
+    expect([r.status, r.body.data.status]).toEqual([200, 'success']);
+    expect(charged.length).toBe(1 + 1 + 249);
+  });
+
+  test('the budget running out stops it with a 429 naming how many ended', async () => {
+    const { fake, call, setBudget } = setup();
+    for (let i = 0; i < 4; i++) await fake.create({ metadata: { [BOOK.vendor]: 'anchor' } });
+    setBudget(3);   // the call itself, then two more sessions
+    const r = await call('DELETE', '/compat/anchor/v1/sessions/all');
+    expect([r.status, r.headers.get('retry-after'), r.body.error.message]).toEqual([429, '3',
+      '3 of 4 sessions ended before the organization\'s write budget ran out; call it again to end the rest']);
   });
 });
 

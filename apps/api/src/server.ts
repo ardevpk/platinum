@@ -2333,7 +2333,7 @@ app.route('/sandbox', daytonaCompatRoute);
 app.route('/toolbox', daytonaToolboxRoute);
 
 // Cloud-browser SDK compatibility (compat/browsers): the Browserbase and Steel APIs at
-// /compat/<vendor>/v1/*, each behind flags.compat_<vendor>_enabled. Every vendor call becomes
+// /compat/<vendor>/v1/ paths, each behind flags.compat_<vendor>_enabled. Every vendor call becomes
 // /v1/browsers requests sent through this app in-process (internalRequest.ts), so the /v1
 // middleware (scopes, suspension, soft-delete, spend gates, regions, audit) applies unchanged.
 mountBrowserCompat(app, (req) => app.fetch(req));

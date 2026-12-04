@@ -99,8 +99,12 @@ export function vendorApp(spec: VendorSpec, deps: VendorDeps): { app: VendorApp;
     if (auth.role !== 'org') {
       return respondError(c, spec, new BrowserCompatError(403, 'this surface takes an organization API key (pt_live_…), not an operator credential', { code: 'operator_credential_refused' }));
     }
-    if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && deps.chargeWrite) {
-      const wait = deps.chargeWrite(auth, c.req.method);
+    if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
+      // Every mutating vendor call is a browsers:write action. Refused here, before any charge or
+      // native call: a read-only key must not walk the org's sessions (a bulk release) or spend
+      // its shared write budget on calls the native API would refuse one by one.
+      if (!canWrite(auth)) return respondError(c, spec, writeScopeNeeded(`${c.req.method} on the ${spec.label} API`));
+      const wait = deps.chargeWrite ? deps.chargeWrite(auth, c.req.method) : null;
       if (wait !== null) return respondError(c, spec, overBudget(wait));
     }
     c.set('auth', auth);
@@ -141,8 +145,8 @@ export function canWrite(auth: AuthCtx): boolean {
   return !Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'browsers', 'write');
 }
 
-export const writeScopeNeeded = () =>
-  new BrowserCompatError(403, 'this API key is not authorized for browsers:write, which minting a live view URL needs', { code: 'insufficient_scope' });
+export const writeScopeNeeded = (what = 'minting a live view URL') =>
+  new BrowserCompatError(403, `this API key is not authorized for browsers:write, which ${what} needs`, { code: 'insufficient_scope' });
 
 /**
  * A read that costs more than a native read is charged as one write: a mint (a CDP URL or a live
@@ -160,9 +164,11 @@ export function extraCharge(c: any, deps: VendorDeps): number | null {
   return deps.chargeWrite ? deps.chargeWrite(c.get('auth'), 'POST') : null;
 }
 
-/** A list walk's chargePage: each native page past the first, or 429 once over budget. */
+/** A list walk's chargePage: each native page past the first, whatever the vendor call's method
+ *  (a walk inside a mutating call, such as a bulk release, is not covered by its one charge),
+ *  or 429 once over budget. */
 export const pageCharge = (c: any, deps: VendorDeps) => () => {
-  const wait = readCharge(c, deps);
+  const wait = extraCharge(c, deps);
   if (wait !== null) throw overBudget(wait);
 };
 

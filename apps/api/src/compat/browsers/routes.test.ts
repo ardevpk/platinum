@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { FakeBackend } from './fakeBackend.fixture';
+import { BOOK } from './core/mapping';
 import type { VendorDeps } from './core/vendorApp';
 import { browserbaseRoutes } from './browserbase/router';
 import { steelRoutes } from './steel/router';
@@ -157,5 +158,32 @@ describe('an id that is not Platinum\'s is a 404 that reaches no backend', () =>
       expect({ p, status: r.status }).toEqual({ p, status: 404 });
     }
     expect(fake.calls).toEqual([]);
+  });
+});
+
+describe('a key without browsers:write cannot run a mutating vendor call', () => {
+  test('403 in the vendor\'s shape before any charge, list or native call', async () => {
+    const { fake, call, charged } = setup({ scopes: ['browsers:read'] });
+    for (let i = 0; i < 3; i++) await fake.create({ metadata: { [BOOK.vendor]: 'steel' } });
+    fake.calls.length = 0;
+    for (const [m, p] of [['POST', '/compat/steel/v1/sessions/release'], ['POST', '/compat/steel/v1/sessions'],
+      ['POST', '/compat/browserbase/v1/sessions'], ['POST', '/compat/browserbase/v1/contexts'],
+      ['DELETE', '/compat/browserbase/v1/contexts/bpf_01M914X4YQM3N2FZHBWRXN9PC8']] as const) {
+      const r = await call(m, p, m === 'POST' ? {} : undefined);
+      expect({ p, status: r.status, code: r.body.code }).toEqual({ p, status: 403, code: 'insufficient_scope' });
+    }
+    expect(charged).toEqual([]);
+    expect(fake.calls).toEqual([]);
+    expect((await call('GET', '/compat/steel/v1/sessions')).status).toBe(200);
+  });
+});
+
+describe('a list walk inside a mutating call is charged per page too', () => {
+  test('Steel release-all over 250 sessions: the call, its second native page, and every session past the first', async () => {
+    const { fake, call, charged } = setup();
+    for (let i = 0; i < 250; i++) await fake.create({ metadata: { [BOOK.vendor]: 'steel' } });
+    const r = await call('POST', '/compat/steel/v1/sessions/release');
+    expect([r.status, r.body.message]).toEqual([200, '250 sessions released']);
+    expect(charged.length).toBe(1 + 1 + 249);
   });
 });
