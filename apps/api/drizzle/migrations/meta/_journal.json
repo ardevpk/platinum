@@ -1480,10 +1480,10 @@
       "breakpoints": true
     },
     {
-      "idx": 221,
+      "idx": 231,
       "version": "7",
-      "when": 1796408828377,
-      "tag": "0221_browser_extensions",
+      "when": 1796411862505,
+      "tag": "0231_browser_extensions",
       "breakpoints": true
     }
   ]
