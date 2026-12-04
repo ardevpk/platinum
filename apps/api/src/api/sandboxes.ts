@@ -25,7 +25,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { MAX_RESIDENTIAL_SESSION, residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
@@ -748,8 +748,11 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // another profile's exit IP. residentialProvider (and residentialProviderMovedAt)
 // is the residential provider a sandbox's grants come from, which keeps it
 // there: a caller's would pick the provider the operator chooses.
+// residentialSession is which exit of its residential session a sandbox has
+// (residentialGrants.ts residentialSessionOf), moved on by a managed browser
+// whose exit was outside its country: a caller's would pick the exit.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, ...rest } = m;
   return rest;
 }
 
@@ -759,15 +762,20 @@ const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
  * The reserved metadata an in-process service asked a create to carry
  * (compat/core/dispatch.ts internalRequest's `service`), or null. Read from the
  * request's env, which only that dispatcher fills: an HTTP request's env is the
- * Bun server. Only browser_id, and with it the browser's browser_profile_id,
+ * Bun server. Only browser_id, and with it the browser's browser_profile_id and
+ * residentialSession (the exit its profile last kept, browsers/exitSession.ts),
  * each in the shape the browsers service mints.
  */
-export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string } | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown } } | undefined)?.__serviceMetadata;
+export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string; residentialSession?: number } | null {
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile } = s;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
-  return typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_id: id, browser_profile_id: profile } : { browser_id: id };
+  return {
+    browser_id: id,
+    ...(typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_profile_id: profile } : {}),
+    ...(typeof session === 'number' && Number.isSafeInteger(session) && session > 0 && session <= MAX_RESIDENTIAL_SESSION ? { residentialSession: session } : {}),
+  };
 }
 
 /** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
@@ -2221,6 +2229,8 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * evaluates and removes. `residentialProvider` (and `residentialProviderMovedAt`)
  * is the provider the source's residential grants come from (residentialGrants.ts);
  * a copy has its own session and gets its provider on its own first grant.
+ * `residentialSession` is which exit of the source's session it had; a copy's
+ * session starts at its own first exit.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2241,7 +2251,7 @@ const UNCARRIED_METADATA = new Set([
   LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
-  'residentialProvider', 'residentialProviderMovedAt',
+  'residentialProvider', 'residentialProviderMovedAt', 'residentialSession',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {

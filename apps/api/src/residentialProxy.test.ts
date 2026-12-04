@@ -85,6 +85,24 @@ describe('session id', () => {
     expect(residentialSessionId('sbx_b', { country: 'us' })).toBe(before('sbx_b'));
   });
 
+  // A managed browser whose exit was outside its country moves to the session's next exit
+  // (browsers/exitSession.ts): a new key, so the provider hands out a new exit.
+  test('each session number is another session; 0 or none is the session every sandbox had', () => {
+    const before = (seed: string) => createHash('sha256').update(seed).digest('hex').slice(0, 8);
+    for (const session of [undefined, 0, -1, 1.5, Number.NaN]) {
+      expect(residentialSessionId('sbx_a', { country: 'us', session })).toBe(before('pt-resi:sbx_a'));
+    }
+    expect(residentialSessionId('sbx_a', { country: 'us', session: 1 })).toBe(before('pt-resi:sbx_a#1'));
+    const seen = new Set([0, 1, 2, 3].map((n) => residentialSessionId('sbx_a', { country: 'us', session: n })));
+    expect(seen.size).toBe(4);
+    // A profile's: still one per (org, profile, country) whatever the sandbox, and moved on by the number.
+    const p = (sandboxId: string, session?: number) => residentialSessionId(sandboxId, { country: 'us', profile: { orgId: ORG, profileId: PROFILE }, session });
+    expect(p('sbx_a', 0)).toBe(profiled('sbx_a', 'us'));
+    expect(p('sbx_a', 1)).toBe(p('sbx_b', 1));
+    expect(p('sbx_a', 1)).toBe(before(`pt-resi-profile:${JSON.stringify([ORG, PROFILE, 'us', 1])}`));
+    expect(new Set([p('sbx_a'), p('sbx_a', 1), p('sbx_a', 2)]).size).toBe(3);
+  });
+
   test('the URL carries the profile\'s session, with the same lifetime', () => {
     const profile = { orgId: ORG, profileId: PROFILE };
     const pw = (sandboxId: string) => decodeURIComponent(new URL(residentialProxyUrl(sandboxId, { country: 'us', profile })).password);

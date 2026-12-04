@@ -35,6 +35,7 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -558,12 +559,14 @@ export async function createBrowser(
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
 // that named no place, on a proxy whose country was not known before the check, is drawn again
 // for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
+// A managed proxy with a country is set up only on an exit in that country: `rotate` moves the
+// sandbox to another exit when the check finds it elsewhere (proxy.ts managedExit, exitSession.ts).
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null, launch = true,
+  follow?: (geo: Geo) => Fingerprint | null, launch = true, rotate?: () => Promise<void>, sticky = false,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch, rotate, sticky }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
@@ -629,6 +632,30 @@ async function initializeSteps(
     // Chromium start), and the browser takes the restored path. The exit is still checked before
     // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
+    // A managed exit outside the country asked for is moved on from (exitSession.ts). A browser from
+    // a profile starts on the exit its profile last kept in this country, and the exit it ends on
+    // is the profile's from then on. One that found no exit in the country leaves the profile past
+    // every exit it tried: the provider keeps each for days, so starting again on them would only
+    // find them elsewhere again. An exit no lookup could place (proxy_exit_unverified) is counted
+    // against, and given up only when that happens again in a row (exitSession.ts).
+    const exitCountry = proxy?.type === 'managed' ? proxy.country : null;
+    const sticky = !!(exitCountry && input.profileId);
+    const start = sticky ? await profileExitState(auth.orgId, input.profileId!, exitCountry!) : { n: 0, unverified: 0 };
+    const startSession = start.n;
+    let session = startSession;
+    const proxyStep = async (sid: string, launch: boolean) => {
+      try {
+        await setUpProxy(auth, id, sid, proxy!, fp !== null, follow, launch, async () => { session = await rotateResidentialSession(sid); }, sticky);
+      } catch (e) {
+        if (sticky && e instanceof BrowserError && e.code === 'proxy_exit_country_mismatch') {
+          await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session + 1);
+        } else if (sticky && e instanceof BrowserError && e.code === 'proxy_exit_unverified') {
+          await recordProfileExitUnverified(auth.orgId, input.profileId!, exitCountry!, session);
+        }
+        throw e;
+      }
+      if (sticky && (session !== startSession || start.unverified > 0)) await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session);
+    };
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     const envVars = {
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
@@ -651,7 +678,7 @@ async function initializeSteps(
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
+    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}), ...(startSession ? { residentialSession: startSession } : {}) });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
@@ -682,7 +709,7 @@ async function initializeSteps(
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      if (proxy) await proxyStep(sid, false);
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
@@ -690,7 +717,7 @@ async function initializeSteps(
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        if (proxy) await proxyStep(sid, !quickProxy);
       }, gone);
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
