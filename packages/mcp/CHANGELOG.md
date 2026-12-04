@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A browser a create returned before its Chromium answered reads `starting` from the API, not `unresponsive`. A page
+  tool on it connects and says it was still starting, not that its browser server restarted and its tabs are gone.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
   hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
 - `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with
