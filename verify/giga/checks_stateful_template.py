@@ -150,6 +150,20 @@ def stateful_burst_restore(ctx):
         ctx.metric("burst_cold_create_max_ms", round(cold[-1]) if cold else None)
         if not restores:
             raise Fail(f"none of {BURST} creates at once restored from the capture (all cold-boot)")
+        # A restore can report running with a dead disk: Dev 2026-12-04, restored guests whose first virtio-blk
+        # request carried a garbage guest address answered every file read with EIO while the sandbox read
+        # "running". The capture drops the guest's page cache, so these reads go to the disk.
+        dead = []
+        for _, _, body in results:
+            if body.get("via") != "restore":
+                continue
+            out, rc, _ = ctx.exec(body["id"], "dirname /a/b && cat /bin/ls >/dev/null && echo DISK_OK",
+                                  timeout_ms=15000, check_rc=False)
+            if "DISK_OK" not in out:
+                dead.append((body["id"], rc, out[:120]))
+        ctx.metric("burst_restores_disk_dead", len(dead))
+        if dead:
+            raise Fail(f"{len(dead)} of {len(restores)} restored sandboxes cannot read their disk: {dead[:2]}")
         if restores[-1] > RESTORE_CEILING_MS:
             raise Fail(f"a restore in a burst of {BURST} took {restores[-1]:.0f} ms (ceiling {RESTORE_CEILING_MS}): "
                        f"restores {[round(x) for x in restores]}")
