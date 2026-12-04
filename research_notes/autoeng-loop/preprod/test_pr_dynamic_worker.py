@@ -270,6 +270,80 @@ class Baseline(unittest.TestCase):
 
 
 
+
+# #4048 as GitHub merged it: three CHANGELOGs, two package.json and a pyproject version, the sdk-py lock's own entry.
+SDK_RELEASE_FILES = ["packages/cli/CHANGELOG.md", "packages/cli/package.json", "packages/sdk-py/CHANGELOG.md",
+                     "packages/sdk-py/pyproject.toml", "packages/sdk-py/uv.lock", "packages/sdk-ts/CHANGELOG.md",
+                     "packages/sdk-ts/package.json"]
+SDK_RELEASE_DIFF = """diff --git a/packages/cli/package.json b/packages/cli/package.json
+index 1..2 100644
+--- a/packages/cli/package.json
++++ b/packages/cli/package.json
+@@ -3 +3 @@
+-  "version": "0.8.2",
++  "version": "0.9.0",
+diff --git a/packages/sdk-py/pyproject.toml b/packages/sdk-py/pyproject.toml
+--- a/packages/sdk-py/pyproject.toml
++++ b/packages/sdk-py/pyproject.toml
+@@ -3 +3 @@
+-version = "0.8.0"
++version = "0.9.0"
+diff --git a/packages/sdk-py/uv.lock b/packages/sdk-py/uv.lock
+--- a/packages/sdk-py/uv.lock
++++ b/packages/sdk-py/uv.lock
+@@ -900 +900 @@
+-version = "0.8.0"
++version = "0.9.0"
+diff --git a/packages/sdk-ts/package.json b/packages/sdk-ts/package.json
+--- a/packages/sdk-ts/package.json
++++ b/packages/sdk-ts/package.json
+@@ -3 +3 @@
+-  "version": "0.10.1",
++  "version": "0.11.0",
+"""
+
+
+class NoLane(unittest.TestCase):
+    """Which non-feature PRs need no lane run: only Markdown off the website, and version strings."""
+
+    def test_an_agent_skill_file_alone_needs_no_lane(self):          # #4058
+        self.assertEqual(w.no_lane_reason([".opencode/skills/platinum-flow-testing/SKILL.md"]), "1 Markdown file(s)")
+
+    def test_an_sdk_release_needs_no_lane(self):                       # #4048
+        self.assertEqual(w.no_lane_reason(SDK_RELEASE_FILES, SDK_RELEASE_DIFF),
+                         "3 Markdown file(s) and version strings in 4 file(s)")
+
+    def test_the_websites_markdown_still_runs_the_light_suite(self):
+        for f in ("docs/codex.md", "apps/web/blog/claude-code-remote.md", "apps/web/content/x.mdx"):
+            self.assertIsNone(w.no_lane_reason([f]), f)
+
+    def test_any_other_file_runs_the_lane(self):
+        for files in (["README.md", "apps/api/src/x.ts"], ["evidence/4048-x.json"], ["packages/sdk-py/uv.lock.md", "x.py"],
+                      ["research_notes/autoeng-loop/lane-roll.sh"], []):
+            self.assertIsNone(w.no_lane_reason(files, ""), files)
+
+    def test_a_version_file_with_any_other_line_changed_runs_the_lane(self):
+        dep = SDK_RELEASE_DIFF.replace('+  "version": "0.11.0",', '+  "version": "0.11.0",\n+    "zod": "^4.0.0",')
+        self.assertIsNone(w.no_lane_reason(SDK_RELEASE_FILES, dep))
+        # a dependency bump in a uv.lock changes its URL and hash lines too
+        lock = """diff --git a/packages/sdk-py/uv.lock b/packages/sdk-py/uv.lock
+--- a/packages/sdk-py/uv.lock
++++ b/packages/sdk-py/uv.lock
+@@ -10,2 +10,2 @@
+-version = "12.3.0"
++version = "13.0.0"
+-sdist = { url = "https://files.pythonhosted.org/pillow-12.3.0.tar.gz", hash = "sha256:aa" }
++sdist = { url = "https://files.pythonhosted.org/pillow-13.0.0.tar.gz", hash = "sha256:bb" }
+"""
+        self.assertIsNone(w.no_lane_reason(["packages/sdk-py/uv.lock"], lock))
+
+    def test_a_version_file_the_diff_does_not_show_runs_the_lane(self):
+        # a mode change or a missing diff: nothing proves the file changed only its version
+        self.assertIsNone(w.no_lane_reason(["packages/cli/package.json"], ""))
+        self.assertIsNone(w.no_lane_reason(["packages/cli/package.json", "packages/sdk-ts/package.json"],
+                                           SDK_RELEASE_DIFF.split("diff --git a/packages/sdk-py")[0]))
+
+
 class QueueOrder(unittest.TestCase):
     """One lane, two queues: first come, first served, and a head that will never run leaves at once."""
 
@@ -278,8 +352,10 @@ class QueueOrder(unittest.TestCase):
         self.q, self.gq, self.res, self.gres, self.first = (t.name for t in self.t)
         self.ran = []
         self.saved = {k: getattr(w, k) for k in ("Q", "GQ", "RES", "GRES", "FIRST", "POLL", "run_one", "run_gate", "log",
-                                                 "sh", "prune_files", "prune_old", "LAST_KIND")}
+                                                 "sh", "prune_files", "prune_old", "LAST_KIND", "no_lane_of")}
         w.Q, w.GQ, w.RES, w.GRES, w.FIRST = self.q, self.gq, self.res, self.gres, self.first
+        w.no_lane_of = lambda pr, sha: None    # every head needs the lane unless a test says otherwise
+        w._triage.clear()
         self.tpoll = tempfile.TemporaryDirectory(); self.poll = w.POLL = self.tpoll.name
         w.LAST_KIND = os.path.join(self.gres, "last_kind")
         w.run_one = lambda pr, sha, mode="": self.ran.append(("pr", pr, sha))
@@ -351,6 +427,51 @@ class QueueOrder(unittest.TestCase):
         with open(p, "w") as fh:
             fh.write(words)
         os.utime(p, (self.now - age, self.now - age))
+
+    def test_a_regress_head_that_needs_no_lane_is_settled_at_once_ahead_of_older_heads(self):
+        old, doc = "1" * 40, "2" * 40
+        self.queued_as(f"3161-{old}", 9 * 3600, "regress")
+        self.queued_as(f"4048-{doc}", 60, "regress")
+        w.no_lane_of = lambda pr, sha: "3 Markdown file(s)" if pr == 4048 else None
+        self.assertEqual(self.drain(), [("pr", 3161, old)])          # 4048 never took the lane
+        r = json.load(open(os.path.join(self.res, f"{doc}.json")))
+        self.assertEqual(r["state"], "success")
+        self.assertIn("no lane run: only 3 Markdown file(s)", r["description"])
+        self.assertLessEqual(len(r["description"]), 139)
+        self.assertFalse(os.path.exists(os.path.join(self.q, f"4048-{doc}")))
+
+    def test_a_feature_with_only_markdown_still_runs_its_named_tests(self):
+        f = "f" * 40
+        self.queued_as(f"4100-{f}", 60, "")
+        asked = []
+        w.no_lane_of = lambda pr, sha: asked.append(pr) or "1 Markdown file(s)"
+        self.assertEqual(self.drain(), [("pr", 4100, f)])
+        self.assertEqual(asked, [])
+
+    def test_a_head_the_look_ahead_cannot_read_waits_its_turn_and_is_asked_again_later(self):
+        r = "1" * 40
+        self.queued_as(f"4200-{r}", 60, "regress")
+        calls = []
+
+        def boom(pr, sha):
+            calls.append(pr)
+            raise w.Infra("GitHub's merge of this head is not current")
+        w.no_lane_of = boom
+        self.assertFalse(w.settled_without_lane(4200, r, os.path.join(self.q, f"4200-{r}"), now=1000))
+        self.assertFalse(w.settled_without_lane(4200, r, os.path.join(self.q, f"4200-{r}"), now=1000 + 60))
+        self.assertEqual(calls, [4200])                                # not again within the retry window
+        w.no_lane_of = lambda pr, sha: "1 Markdown file(s)"
+        self.assertTrue(w.settled_without_lane(4200, r, os.path.join(self.q, f"4200-{r}"),
+                                               now=1000 + w.TRIAGE_RETRY_S))
+
+    def test_a_head_that_needs_the_lane_is_looked_at_once(self):
+        r = "1" * 40
+        self.queued_as(f"4300-{r}", 60, "regress")
+        calls = []
+        w.no_lane_of = lambda pr, sha: calls.append(pr)
+        for t in (0, 10_000, 100_000):
+            self.assertFalse(w.settled_without_lane(4300, r, os.path.join(self.q, f"4300-{r}"), now=t))
+        self.assertEqual(calls, [4300])
 
     def test_a_bench_priority_head_runs_before_older_features_and_regress_heads(self):
         f, r, p = "f" * 40, "1" * 40, "2" * 40

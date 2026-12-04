@@ -416,6 +416,102 @@ def needs_full(files):
     return not files or any(not (LIGHT_ONLY.match(f) or f.startswith(WEB_ONLY)) for f in files)
 
 
+# A non-feature PR whose diff is only Markdown and package version strings needs no lane run at all, and does not
+# wait for one: it is settled when the worker first sees it queued, ahead of the line (one_pass). Nothing the lane
+# rolls or runs reads these files: no API, host or giga code opens a .md (comments cite them), and a version line
+# is a string the lane never checks. The light suite would only re-test main. Markdown under apps/web/ and docs/
+# still runs it, because the light suite builds the website from them (scripts/sync-docs.mjs). The release gate
+# still runs the whole suite on every staging commit. Owner, 2026-12-04: a colleague waited all day for
+# #4048 (three CHANGELOGs and four version bumps, the SDK release) and #4058 (one .opencode SKILL.md): both sat
+# ~50th of ~70 heads behind the whole suite, which their paths fell into.
+NO_LANE_DOC = re.compile(r"^(?!apps/web/|docs/)(?:[^/]+/)*[^/]+\.mdx?$")
+VERSION_FILE = re.compile(r"^packages/[^/]+/(?:package\.json|pyproject\.toml|uv\.lock)$")
+# The only line a version bump changes. A uv.lock dependency bump also changes its sdist/wheel URL and hash lines,
+# so it never passes; the package's own (editable) entry has only this line.
+VERSION_LINE = re.compile(r'^[+-][ \t]*(?:"version"[ \t]*:[ \t]*"[^"\n]*",?|version[ \t]*=[ \t]*"[^"\n]*")[ \t]*$')
+
+
+def version_only(diff, files):
+    """True when `diff` (git diff over exactly `files`) changes only version lines, and changes each file."""
+    seen, cur = set(), None
+    for line in (diff or "").splitlines():
+        m = re.match(r"^diff --git a/(\S+) b/(\S+)$", line)
+        if m:
+            cur = m.group(2)
+            continue
+        if line.startswith(("+++", "---")) or not line.startswith(("+", "-")):
+            continue
+        if cur not in files or not VERSION_LINE.match(line):
+            return False
+        seen.add(cur)
+    return seen == set(files)
+
+
+def no_lane_reason(files, diff=""):
+    """Why the PR needs no lane run (a short phrase), or None when the lane must run it. `diff` is the PR's diff
+    of its VERSION_FILE paths."""
+    if not files:
+        return None
+    docs = [f for f in files if NO_LANE_DOC.match(f)]
+    versions = [f for f in files if VERSION_FILE.match(f)]
+    if len(docs) + len(versions) != len(files) or (versions and not version_only(diff, versions)):
+        return None
+    parts = [f"{len(docs)} Markdown file(s)"] if docs else []
+    parts += [f"version strings in {len(versions)} file(s)"] if versions else []
+    return " and ".join(parts)
+
+
+TRIAGE_RETRY_S = 600
+_triage = {}                # sha -> when no_lane_of could not tell (GitHub's merge not current yet): retried later
+
+
+def no_lane_of(pr, sha):
+    """no_lane_reason for a queued head, from GitHub's merge into main (the PR's own changes). None when the lane
+    must run it or this cannot tell (a moved head, no current merge, a conflict): the lane decides, as before."""
+    if fetch(pr, sha) != sha:
+        return None
+    tested = merge_of(pr, sha)
+    if not tested:
+        raise Infra("GitHub's merge of this head is not current")
+    files = changed_files(tested, sha)
+    if files is None:
+        raise Infra("could not list the merge's files")
+    versions = [f for f in files if VERSION_FILE.match(f)]
+    diff = ""
+    if versions:
+        r = git("diff", "-U0", merge_main_parent(tested), tested, "--", *versions, timeout=120)
+        if r.returncode != 0:
+            raise Infra("could not diff the version files")
+        diff = r.stdout
+    return no_lane_reason(files, diff)
+
+
+def settled_without_lane(pr, sha, path, now=None):
+    """Settle a queued non-feature head that needs no lane run (no_lane_reason) as a success now, without rolling.
+    True when it did. Each head is looked at once; one that could not be told is looked at again after
+    TRIAGE_RETRY_S. A feature always runs: it must run the dynamic tests its evidence names."""
+    now = time.time() if now is None else now
+    if mode_of(path) != "regress" or result_state(sha) is not None:
+        return False
+    at = _triage.get(sha)
+    if at is not None and (at == 0 or now - at < TRIAGE_RETRY_S):
+        return False
+    try:
+        reason = no_lane_of(pr, sha)
+    except Exception as e:      # never block the queue on a look-ahead: the lane decides
+        _triage[sha] = now
+        log(f"#{pr} {sha[:9]}: could not tell whether it needs the lane ({e}); it waits its turn")
+        return False
+    if not reason:
+        _triage[sha] = 0        # needs the lane: final for this head
+        return False
+    write_result(pr, sha, "success", f"✅ no lane run: only {reason}, nothing the lane reads"
+                                     f" (the release gate runs the whole suite)", no_lane=reason)
+    log(f"#{pr} {sha[:9]}: settled without a lane run: only {reason}")
+    _unlink(path)
+    return True
+
+
 def midrun_superseded(text):
     """The newer head a run's steps stopped for (SUPERSEDED-MIDRUN by <sha>), else None."""
     m = re.search(r"SUPERSEDED-MIDRUN by ([0-9a-f]{40})", text or "")
@@ -1328,6 +1424,7 @@ def one_pass():
     now = time.time()
     heads = sorted(pr_heads(), key=lambda h: (not prio_of(h[3]),
                                               mode_of(h[3]) == "regress" and now - h[0] < REGRESS_MAX_WAIT_S, h[0]))
+    heads = [h for h in heads if not settled_without_lane(h[1], h[2], h[3], now=now)]
     gates = gate_queued()
     if heads and gates:
         last = last_kind()
