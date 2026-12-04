@@ -146,7 +146,7 @@ export const CHROMIUM_FLAGS = [
   '--disable-prompt-on-repost', '--disable-renderer-backgrounding', '--disable-search-engine-choice-screen',
   '--enable-features=WebMCPTesting,DevToolsWebMCPSupport',
   '--enable-use-zoom-for-dsf=false', '--export-tagged-pdf', '--force-color-profile=srgb',
-  '--hide-crash-restore-bubble', '--hide-scrollbars', '--metrics-recording-only', '--no-default-browser-check',
+  '--hide-crash-restore-bubble', '--hide-scrollbars', '--disable-gpu-process-crash-limit', '--disable-infobars', '--metrics-recording-only', '--no-default-browser-check',
   '--no-first-run', '--no-sandbox', '--no-service-autorun', '--ozone-platform=headless', '--password-store=basic',
   '--silent-debugger-extension-api', '--unsafely-disable-devtools-self-xss-warnings', '--use-angle=swiftshader',
   '--use-gl=angle', '--use-mock-keychain',
@@ -181,7 +181,7 @@ const FINGERPRINT_IDENTITY_FLAGS = [
   '${PT_BROWSER_LANG:+"--lang=$PT_BROWSER_LANG"}', '${PT_BROWSER_UA:+"--user-agent=$PT_BROWSER_UA"}',
 ];
 export const FINGERPRINT_FLAGS = [
-  '"--window-size=${PT_BROWSER_WINDOW:-1920,1080}"', ...FINGERPRINT_IDENTITY_FLAGS,
+  '"--window-size=${PT_BROWSER_WINDOW:-1920,1080}"', '"--window-position=${PT_BROWSER_WINDOW_POS:-0,0}"', ...FINGERPRINT_IDENTITY_FLAGS,
   '${PT_BROWSER_SCREEN:+"--screen-info=$PT_BROWSER_SCREEN"}',
 ].join(' ');
 /** Headful: the screen is the display's (HEADFUL_SCREEN) and the window manager maximizes the
@@ -359,6 +359,7 @@ const guestBundle = (flags: readonly string[], extra: Record<string, string> = {
   'stealth.cjs': minifier.transformSync(STEALTH_JS),
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
   'watch.sh': WATCH_SH,
+  'env-wait.sh': ENV_COMPLETE_WAIT,
   'wba-signer.js': shrinker.transformSync(WBA_SIGNER_SCRIPT),
   ...extra,
 }), { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }).toString('base64');
@@ -383,6 +384,8 @@ const CAPTURE_READY = `${RUN_DIR}/warm`;
  *  PT_ENV_FILE after it has reseeded the guest's kernel random pool, so seeing it there is the
  *  captured guest's signal that it is a browser of its own now. The builder never has it. */
 const START_ENV = 'PT_BROWSER_START';
+/** The sha256 a create sends of its other PT_BROWSER_ lines (ENV_COMPLETE_WAIT). */
+export const SUM_ENV = 'PT_BROWSER_SUM';
 /** Chromium switches a create knows before the browser starts (service.ts: a managed proxy's), read
  *  at every Chromium start. A launch file written later ($L/flags, proxy.ts applyLaunch) replaces
  *  them: it carries them too. Set only by the browser service, from constants. */
@@ -415,6 +418,25 @@ const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
  * on a cold boot. A cold boot (no image on the host, or a failed restore) has no CAPTURE_ENV and
  * starts both at once.
  */
+/**
+ * The create's env is read only once it is whole. The host writes PT_ENV_FILE at the restore and
+ * the control plane writes it again just after, neither atomically, while this hold reads it: the
+ * first START line was enough, and about 1 restored browser in 8 exported a torn file and ran its
+ * whole session with no fingerprint (HeadlessChrome in the UA, UTC, SwiftShader; e2e 2026-12-03,
+ * three testers, 4/34, 3/28, 6/35). A create of this API sends START=2 and SUM, the sha256 of its
+ * PT_BROWSER_ lines but SUM, sorted bytewise (service.ts withEnvSum): the hold reads the file into
+ * one snapshot until that snapshot's sum matches, for at most about 3 s by the clock, and exports from it. START=1
+ * (an older API) is taken as before.
+ */
+export const ENV_COMPLETE_WAIT = `pt_env_ok() {
+    case "$(printf '%s\\n' "$1" | sed -n 's/^${START_ENV}=//p' | tail -1)" in 1) return 0;; 2) ;; *) return 1;; esac
+    w=$(printf '%s\\n' "$1" | sed -n 's/^${SUM_ENV}=//p' | tail -1)
+    [ -n "$w" ] && [ "$(printf '%s\\n' "$1" | grep '^PT_BROWSER_' | grep -v '^${SUM_ENV}=' | LC_ALL=C sort | sha256sum | cut -c1-64)" = "$w" ]
+  }
+  pt_env=$(cat ${PT_ENV_FILE} 2>/dev/null); pt_end=$(($(date +%s) + 3))
+  until pt_env_ok "$pt_env" || [ "$(date +%s)" -ge "$pt_end" ]; do sleep 0.02; pt_env=$(cat ${PT_ENV_FILE} 2>/dev/null); done
+  pt_env_ok "$pt_env" || echo "[pt-browser] WARNING: the create's env never read whole; starting with what it has"`;
+
 /** The capture hold (the comment above): the headless template's, and the headful one's, whose
  *  warm-up Chromium draws on the display, which starts before the hold (supervisor). The display
  *  server and window manager hold nothing of a browser's own (no auth, no profile, no random state
@@ -445,7 +467,10 @@ ${display ? WARM_ANSWERED : ''}  kill -9 $c
   mkfifo ${CAPTURE_GO}
 ${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
   rm -f ${CAPTURE_GO}
-  while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <${PT_ENV_FILE}
+  . $R/env-wait.sh
+  while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <<PTENV
+$pt_env
+PTENV
   echo "[pt-browser] restored from the template image; starting a fresh Chromium"
 fi
 `;

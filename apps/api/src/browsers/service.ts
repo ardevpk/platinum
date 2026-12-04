@@ -7,6 +7,7 @@
 // top: the template pin, waiting until Chromium's CDP endpoint answers, the
 // CDP URL, and a status read off the sandbox's state.
 
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
@@ -31,6 +32,7 @@ import {
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  SUM_ENV,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -529,6 +531,23 @@ async function setUpProxy(
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
+/**
+ * START=2 and SUM for an env that releases a restored guest (it carries PT_BROWSER_START): the
+ * guest exports it only once the file it reads holds exactly these lines (image.ts
+ * ENV_COMPLETE_WAIT). SUM is the sha256 of the PT_BROWSER_ lines but SUM, as KEY=VALUE, sorted
+ * bytewise, each ending in a newline: what `grep | LC_ALL=C sort | sha256sum` computes there.
+ */
+export function withEnvSum(env: Record<string, string>): Record<string, string> {
+  if (!(START_ENV_KEY in env)) return env;
+  const out: Record<string, string> = { ...env, [START_ENV_KEY]: '2' };
+  delete out[SUM_ENV];
+  const lines = Object.entries(out).filter(([k]) => k.startsWith('PT_BROWSER_')).map(([k, v]) => `${k}=${v}`)
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  out[SUM_ENV] = createHash('sha256').update(lines.map((l) => l + '\n').join('')).digest('hex');
+  return out;
+}
+const START_ENV_KEY = 'PT_BROWSER_START';
+
 async function initialize(
   auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
@@ -571,10 +590,10 @@ async function initialize(
     // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
-    const envVars = {
+    const envVars = withEnvSum({
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
-    };
+    });
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,

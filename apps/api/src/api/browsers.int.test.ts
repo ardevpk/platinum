@@ -8,6 +8,7 @@
 //
 // Installs module mocks: run in its own process (scripts/test-isolated.sh does).
 
+import { withEnvSum } from '../browsers/service';
 import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -203,7 +204,9 @@ dbTest('a fingerprint follows the caller\'s country, false sends none of it, and
   const none = await call(orgA, 'POST', '/v1/browsers', { name: 'fp-none', fingerprint: false });
   expect(none.status).toBe(201);
   // Only the env that releases a browser restored from the template's image.
-  expect(calls[0].body.envVars).toEqual({ PT_BROWSER_START: '1' });
+  // No fingerprint: only the release line, with the sum of the lines it sends (image.ts ENV_COMPLETE_WAIT).
+  expect(calls[0].body.envVars).toEqual(withEnvSum({ PT_BROWSER_START: '1' }));
+  expect(calls[0].body.envVars.PT_BROWSER_START).toBe('2');
   calls.length = 0;
   for (const fingerprint of [{ country: 'XX' }, { timezone: 'Mars/Base' }, { platform: 'beos' }, { extra: 1 }, true]) {
     const bad = await call(orgA, 'POST', '/v1/browsers', { fingerprint });
@@ -226,8 +229,11 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   // The current image takes the fingerprint, drawn from the browser (no profile), and the env
   // that releases a browser restored from its image.
   const env = calls[0].body.envVars;
-  expect(Object.keys(env).sort()).toEqual(['PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_FP', 'PT_BROWSER_LANG', 'PT_BROWSER_SCREEN', 'PT_BROWSER_START', 'PT_BROWSER_TZ', 'PT_BROWSER_UA', 'PT_BROWSER_WINDOW']);
-  expect(env.PT_BROWSER_START).toBe('1');
+  expect(Object.keys(env).sort()).toEqual(['PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_FP', 'PT_BROWSER_LANG', 'PT_BROWSER_SCREEN', 'PT_BROWSER_START', 'PT_BROWSER_SUM', 'PT_BROWSER_TZ', 'PT_BROWSER_UA', 'PT_BROWSER_WINDOW', 'PT_BROWSER_WINDOW_POS']);
+  // The sum is of exactly these lines: the guest exports them only once the file it reads matches.
+  const { PT_BROWSER_SUM: _sum, ...rest } = env;
+  expect(withEnvSum(rest).PT_BROWSER_SUM).toBe(env.PT_BROWSER_SUM);
+  expect(env.PT_BROWSER_START).toBe('2');
   expect(env.PT_BROWSER_UA).not.toContain('Headless');
   expect(JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString())).toEqual(fingerprintFor(created.body.id));
   const id = created.body.id;
