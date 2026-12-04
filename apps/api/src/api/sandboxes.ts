@@ -100,7 +100,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -3595,14 +3595,20 @@ function sseUnderHold(release: () => void, body: (stream: SSEStreamingApi) => Pr
 async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   if (auth.role !== 'org') return null;
   const { spawnAdmit, shouldAuditThrottle, clientIp, rateIpKey } = await import('../rateLimit');
-  const ip = rateIpKey(clientIp(c.req.raw.headers));
-  const r = spawnAdmit(
-    auth.orgId, ip,
+  // The org's own limits (limits.org_overrides, then its tier) over the platform
+  // defaults. An org with its own per-IP limits gets its own IP bucket.
+  const lim = orgSpawnLimits(
+    auth.orgId,
     cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),
     spawnRatePerS(), spawnBurst(),
   );
+  const ip = rateIpKey(clientIp(c.req.raw.headers));
+  const r = spawnAdmit(
+    auth.orgId, lim.ipOwnBucket ? `${ip}@${auth.orgId}` : ip,
+    lim.orgRatePerS, lim.orgBurst, lim.ipRatePerS, lim.ipBurst,
+  );
   if (r.ok) return null;
-  const auditKey = r.bucket === 'org' ? `spawn-org:${auth.orgId}` : `spawn:${ip}`;
+  const auditKey = r.key;
   if (shouldAuditThrottle(auditKey)) {
     // Audit-logged so the admin UI can build a leaderboard. Sampled to one row
     // per bucket key per 10s, so treat it as an occurrence signal, not a count.

@@ -197,6 +197,9 @@ const TIER_NUMERIC_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: the idle timeout a create gets when it names none (browserIdleTimeoutDefault).
   'browserIdleTimeoutMinutes',
+  // Spawn request rate for one org or tier (orgSpawnLimits): the org bucket, and
+  // the per-source-IP bucket.
+  'spawnRatePerS', 'spawnBurst', 'spawnIpRatePerS', 'spawnIpBurst',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -262,6 +265,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Spawn request rate for one org: orgSpawnLimits().
+  'spawnRatePerS', 'spawnBurst', 'spawnIpRatePerS', 'spawnIpBurst',
 ]);
 
 /**
@@ -2973,6 +2978,64 @@ export function orgMaxRunners(orgId: string, def: number): number {
     if (ok(o?.maxRunners)) return o.maxRunners;
     const fromTier = tierBundle(o?.tier).maxRunners;
     return ok(fromTier) ? fromTier : def;
+  } catch { return def; }
+}
+
+/** One org's spawn request limits, as spawnThrottled hands them to spawnAdmit. */
+export type OrgSpawnLimits = {
+  orgRatePerS: number; orgBurst: number;
+  ipRatePerS: number; ipBurst: number;
+  /**
+   * True when the org's per-IP limits are its own (an override or its tier set
+   * one). Its IP bucket is then keyed by org as well. The plain per-IP bucket is
+   * shared by every org behind that address, and rateCheck rewrites a bucket's
+   * rate and burst on every call, so one org's raised limit on that shared key
+   * would raise or lower it for its neighbours too.
+   */
+  ipOwnBucket: boolean;
+};
+
+/**
+ * The spawn rate limits for one org: limits.org_overrides, then its tier, then
+ * the platform defaults passed in (limits.spawn_org_* and PT_SPAWN_*).
+ *
+ * The platform defaults are tuned against abuse: an IP that creates many orgs,
+ * or one org that floods creates. A known customer that creates 100 sandboxes
+ * at once from one CI runner trips the per-IP burst of 20 and waits ~16 s in
+ * 429 retries. Giving that org its own numbers fixes it without loosening
+ * anyone else.
+ *
+ * A field counts only when it is a POSITIVE finite number. A stored 0 or a
+ * garbage value inherits the next level, as orgPoolLimits does: a per-org 0
+ * must not switch a limiter off. Values are clamped to the maximum of the
+ * matching platform key, so a typo cannot make an org unlimited. Never throws.
+ */
+export function orgSpawnLimits(
+  orgId: string,
+  orgRatePerS: number, orgBurst: number, ipRatePerS: number, ipBurst: number,
+): OrgSpawnLimits {
+  const def: OrgSpawnLimits = { orgRatePerS, orgBurst, ipRatePerS, ipBurst, ipOwnBucket: false };
+  try {
+    const o = resolveOrgEntry(orgId) as Record<string, unknown> | undefined;
+    if (!o || typeof o !== 'object') return def;
+    const base = tierBundle(o.tier);
+    const rateMax = REGISTRY[K.SPAWN_ORG_RATE_PER_S].max!;
+    const burstMax = REGISTRY[K.SPAWN_ORG_BURST].max!;
+    const own = (k: string, max: number): number | undefined => {
+      for (const v of [o[k], base[k]]) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.min(v, max);
+      }
+      return undefined;
+    };
+    const ipRate = own('spawnIpRatePerS', rateMax);
+    const ipBurstOwn = own('spawnIpBurst', burstMax);
+    return {
+      orgRatePerS: own('spawnRatePerS', rateMax) ?? orgRatePerS,
+      orgBurst: own('spawnBurst', burstMax) ?? orgBurst,
+      ipRatePerS: ipRate ?? ipRatePerS,
+      ipBurst: ipBurstOwn ?? ipBurst,
+      ipOwnBucket: ipRate !== undefined || ipBurstOwn !== undefined,
+    };
   } catch { return def; }
 }
 
