@@ -130,8 +130,10 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   expect(r.cyclic).toBe('TypeError');
   expect(r.frame).toEqual(['function get deviceMemory() { [native code] }', 'function toString() { [native code] }']);
   expect(r.symbols).toBe(0);
-  // console.table goes out as a log: a table of a large object costs no more than its log.
-  expect(r.tableMs).toBeLessThan(10 * Math.max(r.logMs, 1));
+  // A table of a large object costs what it costs with no client: the client's Runtime.enable
+  // never reaches Chromium (cdp-proxy.cjs part 4). With it on, Chromium previews every row of it
+  // for the client: 52-56 ms here, against 0-0.2 ms.
+  expect(r.tableMs).toBeLessThan(10);
 }, 30_000);
 
 // What a global reports: navigator.platform and its getter's source text (a worker's own

@@ -6,6 +6,9 @@
 // here is something a careful page can find; one Chromium itself reports is not.
 //
 // One function, sent as its source: `(${ptStealth})(fp, inWorker)`. It leaves no global behind.
+// The console is left native: no client's Runtime domain reaches Chromium (cdp-proxy.cjs part 4),
+// so nothing serializes a console call's arguments, and a page sees the same with a client as
+// without one. A browser created with console_events is the exception (the guard at the end).
 // Each replaced function is registered so Function.prototype.toString answers for it as for the
 // native one it replaced.
 
@@ -127,63 +130,68 @@ function ptStealth(fp, inWorker) {
       return real.length ? real : apply(slice, list, []);
     });
   }
-  // The console guard. A CDP client with the Runtime domain on (every Playwright and Puppeteer
-  // page and worker) makes the inspector serialize each console argument, and serializing an
-  // Error formats its stack, which calls the page's own Error.prepareStackTrace: a page sets one,
-  // logs an Error and sees it run (the CDP check in the main world and in a Worker). Without a
-  // client no stack is formatted. (What Chromium does with no client at all, such as calling an
-  // Error's name and message getters or a function's own toString, it does for any desktop user
-  // too, and is left alone.) So while the page has a prepareStackTrace of its own:
-  //   - a top-level Error argument goes to the console as its "Name: message" text, read from
-  //     own data properties only, and its stack stays unformatted, as with no client;
-  //   - for any other object argument (which may hold an Error, or be one made by
-  //     Error.captureStackTrace) the page's formatter is set aside for the call and put back
-  //     after, so it does not run. Such an error's stack is then formatted the default way.
-  // With no prepareStackTrace set, the default formatter runs no page code: arguments pass as is.
-  // The realm's own Error: V8 reads prepareStackTrace off it, not off whatever window.Error is now.
-  // Its descriptor is read, never the property, so a getter the page put there does not run.
-  const E = g.Error;
-  const customFormatter = () => { const d = gopd(E, 'prepareStackTrace'); return !!d && (hasOwn(d, 'get') ? !!d.get : typeof d.value === 'function'); };
-  const isError = typeof E.isError === 'function' ? E.isError : (x) => x instanceof E;
-  const own = (o, k) => { const d = gopd(o, k); return d && hasOwn(d, 'value') ? str(d.value) : ''; };
-  const asText = (e) => {
-    let name = 'Error';
-    for (let p = e; p; p = getPrototypeOf(p)) { const d = gopd(p, 'name'); if (d) { if (hasOwn(d, 'value')) name = str(d.value); break; } }
-    const m = own(e, 'message');
-    return m ? `${name}: ${m}` : name;
-  };
-  //
-  // console.table goes out as console.log. With a client on, the inspector previews every row of
-  // a table and only the head of a logged object, so a table of a large object takes many times
-  // longer than its log, which is how a page times "devtools open" (more than 10x). With no client
-  // neither costs anything, so a page sees the same either way; a client sees a log, not a table.
-  const con = g.console;
-  if (con) {
-    const log = con.log;
-    for (const k of ['log', 'debug', 'info', 'warn', 'error', 'trace', 'dir', 'dirxml', 'table', 'group', 'groupCollapsed', 'assert', 'timeLog', 'count', 'countReset', 'timeEnd']) {
-      method(con, k, (native) => function (...a) {
-        const orig = k === 'table' ? log : native;
-        if (!customFormatter()) return apply(orig, this, a);
-        let nested = false;
-        for (let i = 0; i < a.length; i++) {
-          const x = a[i];
-          if (x === null || (typeof x !== 'object' && typeof x !== 'function')) continue;
-          if (isError(x)) a[i] = asText(x); else nested = true;
-        }
-        const d = nested && gopd(E, 'prepareStackTrace');
-        if (!d || !d.configurable) return apply(orig, this, a);
-        // Descriptors of no prototype: one inheriting Object.prototype would read a get the page put there.
-        defineProperty(E, 'prepareStackTrace', { __proto__: null, value: undefined, writable: true, configurable: true, enumerable: d.enumerable });
-        try { return apply(orig, this, a); } finally { defineProperty(E, 'prepareStackTrace', { __proto__: null, ...d }); }
-      });
+  // Only for a browser created with console_events (cdp-proxy.cjs part 4): its clients' Runtime
+  // domain reaches Chromium. Without it no console call is serialized and the console is native.
+  if (fp.consoleGuard) {
+    // The console guard. A CDP client with the Runtime domain on (every Playwright and Puppeteer
+    // page and worker) makes the inspector serialize each console argument, and serializing an
+    // Error formats its stack, which calls the page's own Error.prepareStackTrace: a page sets one,
+    // logs an Error and sees it run (the CDP check in the main world and in a Worker). Without a
+    // client no stack is formatted. (What Chromium does with no client at all, such as calling an
+    // Error's name and message getters or a function's own toString, it does for any desktop user
+    // too, and is left alone.) So while the page has a prepareStackTrace of its own:
+    //   - a top-level Error argument goes to the console as its "Name: message" text, read from
+    //     own data properties only, and its stack stays unformatted, as with no client;
+    //   - for any other object argument (which may hold an Error, or be one made by
+    //     Error.captureStackTrace) the page's formatter is set aside for the call and put back
+    //     after, so it does not run. Such an error's stack is then formatted the default way.
+    // With no prepareStackTrace set, the default formatter runs no page code: arguments pass as is.
+    // The realm's own Error: V8 reads prepareStackTrace off it, not off whatever window.Error is now.
+    // Its descriptor is read, never the property, so a getter the page put there does not run.
+    const E = g.Error;
+    const customFormatter = () => { const d = gopd(E, 'prepareStackTrace'); return !!d && (hasOwn(d, 'get') ? !!d.get : typeof d.value === 'function'); };
+    const isError = typeof E.isError === 'function' ? E.isError : (x) => x instanceof E;
+    const own = (o, k) => { const d = gopd(o, k); return d && hasOwn(d, 'value') ? str(d.value) : ''; };
+    const asText = (e) => {
+      let name = 'Error';
+      for (let p = e; p; p = getPrototypeOf(p)) { const d = gopd(p, 'name'); if (d) { if (hasOwn(d, 'value')) name = str(d.value); break; } }
+      const m = own(e, 'message');
+      return m ? `${name}: ${m}` : name;
+    };
+    //
+    // console.table goes out as console.log. With a client on, the inspector previews every row of
+    // a table and only the head of a logged object, so a table of a large object takes many times
+    // longer than its log, which is how a page times "devtools open" (more than 10x). With no client
+    // neither costs anything, so a page sees the same either way; a client sees a log, not a table.
+    const con = g.console;
+    if (con) {
+      const log = con.log;
+      for (const k of ['log', 'debug', 'info', 'warn', 'error', 'trace', 'dir', 'dirxml', 'table', 'group', 'groupCollapsed', 'assert', 'timeLog', 'count', 'countReset', 'timeEnd']) {
+        method(con, k, (native) => function (...a) {
+          const orig = k === 'table' ? log : native;
+          if (!customFormatter()) return apply(orig, this, a);
+          let nested = false;
+          for (let i = 0; i < a.length; i++) {
+            const x = a[i];
+            if (x === null || (typeof x !== 'object' && typeof x !== 'function')) continue;
+            if (isError(x)) a[i] = asText(x); else nested = true;
+          }
+          const d = nested && gopd(E, 'prepareStackTrace');
+          if (!d || !d.configurable) return apply(orig, this, a);
+          // Descriptors of no prototype: one inheriting Object.prototype would read a get the page put there.
+          defineProperty(E, 'prepareStackTrace', { __proto__: null, value: undefined, writable: true, configurable: true, enumerable: d.enumerable });
+          try { return apply(orig, this, a); } finally { defineProperty(E, 'prepareStackTrace', { __proto__: null, ...d }); }
+        });
+      }
     }
   }
 }
 
 /** The init script for one kind of global (what cdp-proxy.cjs injects): the fingerprint's
- *  values only, as JSON. The platform only when it is not the guest's own (Linux). */
-const scriptFor = (f, inWorker) => `(${ptStealth.toString()})(${JSON.stringify({
+ *  values only, as JSON. The platform only when it is not the guest's own (Linux). consoleGuard
+ *  only for a browser created with console_events (cdp-proxy.cjs part 4). */
+const scriptFor = (f, inWorker, consoleGuard) => `(${ptStealth.toString()})(${JSON.stringify({
   deviceMemory: f?.deviceMemory, webgl: f?.webgl, voices: f?.voices, network: f?.network,
-  platform: f && f.platform !== 'linux' ? f.navigatorPlatform : undefined,
+  platform: f && f.platform !== 'linux' ? f.navigatorPlatform : undefined, consoleGuard,
 })}, ${inWorker});`;
 if (typeof module !== 'undefined') module.exports = { ptStealth, scriptFor };

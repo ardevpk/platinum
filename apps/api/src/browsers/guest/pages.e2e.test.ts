@@ -1,6 +1,6 @@
 // The page a client meets, run for real: a local Chromium started as the guest's supervisor starts it
 // (image.ts CHROMIUM_FLAGS, CHROMIUM_START_URL, the fingerprint's switches) behind the guest's CDP
-// proxy (cdp-proxy.cjs, part 4). The first page is a committed about:blank (a first page left on its
+// proxy (cdp-proxy.cjs, part 5). The first page is a committed about:blank (a first page left on its
 // empty document, URL '', made Playwright's connectOverCDP wait forever); a browser whose last page
 // closed gets one back; a client that opens its own in time is not fought; and the keeper never
 // touches a page a client has: a tab still loading, a tab on its empty document, a crashed tab.

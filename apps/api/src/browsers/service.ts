@@ -31,7 +31,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   SUM_ENV,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
@@ -456,6 +456,9 @@ type CreateInput = {
   proxy?: ProxyRequest;
   /** "restricted": every CDP client goes through the guest's filter (guest/cdp-filter.cjs). */
   cdp_access?: CdpAccess;
+  /** CDP clients' Runtime domain reaches Chromium: they get the page's console calls and uncaught
+   *  errors, and pages can tell a client is attached (guest/cdp-proxy.cjs part 4). Off by default. */
+  console_events?: boolean;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
   /** With web_bot_auth: sign under this org key (signingKeys.ts keyForCreate) instead of the platform's. */
@@ -590,8 +593,10 @@ async function initialize(
     // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
+    // console_events in the env as well, so every start and resume of the box keeps it.
     const envVars = withEnvSum({
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
+      ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
     });
     const res = await sbxCall(auth, 'POST', '/', {
@@ -655,6 +660,7 @@ async function initialize(
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
+    if (input.console_events) await markConsoleEvents(auth, id, sid);
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
@@ -680,7 +686,20 @@ async function initialize(
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
+}
+
+// console_events in the guest as a file too (image.ts CONSOLE_EVENTS_FILE), written before the
+// create answers, so the CDP proxy sees it at the first client even on a guest restored from the
+// template's image that started before the host wrote the create's env (image.ts CAPTURE_HOLD). A
+// create that asked for it fails rather than hand out a browser whose clients get no console events.
+async function markConsoleEvents(auth: AuthCtx, id: string, sandboxId: string): Promise<void> {
+  let ok = false;
+  try { ok = ((await execInvm(sandboxId, consoleEventsMarkCmd(), 15_000))?.exit_code ?? 1) === 0; } catch { /* reported below */ }
+  if (ok) return;
+  const why = 'console events could not be turned on in the browser';
+  await failAndClean(auth, id, why);
+  throw new BrowserError(500, 'browser_console_events_failed', why);
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */

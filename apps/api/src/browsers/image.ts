@@ -99,6 +99,18 @@ export const LAUNCH_DIR = '/var/lib/pt-browser-launch';
  *  filter is in place. Nothing writes either after the create, so the mode never weakens. */
 export const CDP_FILTER_FILE = `${LAUNCH_DIR}/cdp-filter.cjs`;
 export const CDP_ACCESS_ENV = 'PT_BROWSER_CDP_ACCESS';
+/** In the env of a browser created with console_events (service.ts): its CDP proxy lets the
+ *  clients' Runtime domain reach Chromium, so they get the page's console calls and errors, and
+ *  pages can tell a client is attached (guest/cdp-proxy.cjs part 4). A PT_BROWSER_ name, so a
+ *  guest restored from the template's image exports it before the proxy starts (CAPTURE_HOLD). */
+export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
+/** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
+ *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
+ *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
+export const CONSOLE_EVENTS_FILE = `${LAUNCH_DIR}/console-events`;
+/** Writes CONSOLE_EVENTS_FILE, once the supervisor has made the launch directory. */
+export const consoleEventsMarkCmd = (): string[] => ['sh', '-c',
+  `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done; : >${CONSOLE_EVENTS_FILE} && chmod 644 ${CONSOLE_EVENTS_FILE}`];
 /** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
 export const PROXY_FORWARDER_PORT = 18120;
 export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;
@@ -548,7 +560,7 @@ const guestScripts = (display: boolean, capture: boolean): Record<string, string
  * Every Chromium starts on CHROMIUM_START_URL (about:blank), never its New Tab page. A restricted
  * browser's managed policy (RESTRICTED_POLICY_FILE) is written before Chromium first starts, once
  * the env is known (after the capture hold for a guest restored from the template's image). The CDP
- * proxy keeps a page open from then on (guest/cdp-proxy.cjs, part 4).
+ * proxy keeps a page open from then on (guest/cdp-proxy.cjs, part 5).
  *
  * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
  * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is

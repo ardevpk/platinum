@@ -96,6 +96,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `on_expire` | `pause` (the default) or `delete`, at `expires_at`. Needs `max_duration_minutes`. CLI: `--on-expire`. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
 | `cdp_access` | `restricted` lets CDP clients drive pages but not read cookies. See [Restricted CDP](#restricted-cdp). Default `full`. CLI: `--cdp-access`. |
+| `console_events` | `true` sends the page's console calls and uncaught errors to your CDP client, and lets pages tell a client is attached. Default `false`. See [Console events](#console-events). CLI: `--console-events`. |
 | `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
@@ -154,6 +155,46 @@ Plan for that page in your client:
 - `context.pages()` can list the blank page beside your own pages.
 - After you close the last page, `context.waitForEvent('page')` can return the blank page.
 - To work in a fresh page, call `context.newPage()` instead of closing every page first.
+
+### Console events
+
+Console events are off by default. Pages then cannot tell that a CDP client is attached. What
+differs for your client:
+
+- It does not get the page's console calls (`console.log` and the like) or its uncaught errors. In
+  Playwright and Puppeteer, `page.on("pageerror")` never fires, and `page.on("console")` hears only
+  Chrome's own log entries, such as a resource that failed to load.
+- A function you expose (`exposeFunction`, `exposeBinding`) is a JavaScript stand-in for the first
+  moments of each new document, until the browser puts the real one in its place. Calls the page
+  makes then, even from an inline script, are kept and reach your client right after, in order. A
+  page that leaves the document within those moments loses the calls it made there.
+- Execution contexts have no `uniqueId`.
+
+Navigation, clicks, typing, `evaluate`, `setContent`, frames, popups, workers and exposed
+functions work as before, with Playwright and Puppeteer.
+
+The reason is a cost a page can measure. Playwright and Puppeteer turn on Chrome's Runtime domain
+for every page, and Chrome then copies every console call's arguments for the client. A page that
+logs a large object and times it sees the difference, and detection sites report "developer tools
+open" or "CDP detected". The browser answers the Runtime domain for your client instead, so the
+copying never happens.
+
+Create the browser with `console_events: true` when you need the page's console calls or errors,
+for example to debug a page. Pages can then tell that a client is attached. The setting is fixed at
+create, kept across pause and resume, and applies to every CDP client of the browser, the
+dashboard's live view included.
+
+```ts
+const browser = await client.browsers.create({ console_events: true });
+```
+```python
+browser = client.browsers.create(console_events=True)
+```
+```bash
+pt browser create --console-events
+```
+
+The create's answer says `"console_events": true`.
 
 ## Drive a browser from an AI agent
 
@@ -851,9 +892,9 @@ Pass `"fingerprint": false` if your client applies a fingerprint of its own.
 
 With a [proxy](#use-a-proxy), the fingerprint's `country` defaults to the proxy's `country` when you give one. While the fingerprint is on, it alone sets the timezone and languages; with `"fingerprint": false` they follow the proxy's exit.
 
-While the fingerprint is on, `console.table` reaches your client as a `console.log` message. And
-while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives as its
-`Name: message` text. The page sees no difference.
+With [console events](#console-events) on and the fingerprint on, `console.table` reaches your
+client as a `console.log` message. And while a page has its own `Error.prepareStackTrace`, an
+`Error` it logs arrives as its `Name: message` text. The page sees no difference.
 
 ## CAPTCHAs
 
@@ -1159,6 +1200,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
+| `browser_console_events_failed` | 500 | Console events could not be turned on in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
 | `browser_template_unavailable` | 503 | The [browser image](#browser-images) is still being built, which takes a few minutes, or its build failed and is being retried. Retry after `Retry-After` seconds. |
