@@ -29,6 +29,13 @@
 // it tried, so the next starts on keys not tried (the provider keeps a key's exit
 // for days: IPRoyal's lifetime is 7 days). Only ever forward, so two browsers of
 // one profile that moved on at once agree.
+//
+// An exit no lookup can place (proxy.ts proxy_exit_unverified) is not given up at
+// once: a lookup outage must not move a profile's IP. But an exit no lookup will
+// ever place would refuse the profile for as long as the provider keeps it. So the
+// record counts such refusals on its number, `u`; the EXIT_UNVERIFIED_MOVE_AFTER-th
+// in a row moves it to the next number. A browser that moved before its exit went
+// unplaced records the number it reached. An accepted exit clears the count.
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -57,39 +64,79 @@ export function profileExitStateKey(orgId: string, profileId: string, country: s
 
 const sessionNumber = (v: unknown): number =>
   (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= MAX_RESIDENTIAL_SESSION ? v : 0);
+const validNumber = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_RESIDENTIAL_SESSION;
+
+/** Consecutive proxy_exit_unverified refusals on one number that move a profile past it. */
+export const EXIT_UNVERIFIED_MOVE_AFTER = 2;
+
+/** A profile's record in one country: the number its next browser starts on, and how many
+ *  refusals in a row that number's exit has had because no lookup could place it. */
+export async function profileExitState(orgId: string, profileId: string, country: string): Promise<{ n: number; unverified: number }> {
+  try {
+    const rows = await db.execute(sql`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgId, profileId, country)}`) as unknown as Array<{ value: unknown }>;
+    const v = rows[0]?.value;
+    const parsed = (typeof v === 'string' ? JSON.parse(v) : v) as { n?: unknown; u?: unknown } | null | undefined;
+    const u = parsed?.u;
+    return { n: sessionNumber(parsed?.n), unverified: typeof u === 'number' && Number.isSafeInteger(u) && u > 0 ? u : 0 };
+  } catch (e) {
+    console.warn(`[browsers] could not read a profile's exit session: ${(e as Error)?.message ?? e}`);
+    return { n: 0, unverified: 0 };
+  }
+}
 
 /** The session number a browser from this profile starts on in this country: its last accepted
  *  exit's, else 0. A failed read is 0 too: the exit is checked either way. */
 export async function profileExitSession(orgId: string, profileId: string, country: string): Promise<number> {
-  try {
-    const rows = await db.execute(sql`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgId, profileId, country)}`) as unknown as Array<{ value: unknown }>;
-    const v = rows[0]?.value;
-    const parsed = (typeof v === 'string' ? JSON.parse(v) : v) as { n?: unknown } | null | undefined;
-    return sessionNumber(parsed?.n);
-  } catch (e) {
-    console.warn(`[browsers] could not read a profile's exit session: ${(e as Error)?.message ?? e}`);
-    return 0;
-  }
+  return (await profileExitState(orgId, profileId, country)).n;
 }
 
+// The stored number and count, read as 0 when they are not numbers.
+const STORED_N = sql.raw(`(CASE WHEN jsonb_typeof(region_state.value->'n') = 'number' THEN (region_state.value->>'n')::numeric ELSE 0 END)`);
+const STORED_U = sql.raw(`(CASE WHEN jsonb_typeof(region_state.value->'u') = 'number' THEN (region_state.value->>'u')::numeric ELSE 0 END)`);
+
 /**
- * Records `n` as the profile's exit in this country, unless a higher one is recorded. Best effort:
- * a failed write leaves the profile's next browser on the older exit, which its own check moves on
- * from again if that exit is still elsewhere. Pruned with the session records after
- * residentialGrants.ts RECORD_TTL_DAYS, by when no provider keeps the exit anyway (IPRoyal's
- * sessions, the longest, last 7 days).
+ * Records `n` as the profile's exit in this country, with no unplaced refusals against it, unless
+ * a higher one is recorded. Best effort: a failed write leaves the profile's next browser on the
+ * older exit, which its own check moves on from again if that exit is still elsewhere. Pruned with
+ * the session records after residentialGrants.ts RECORD_TTL_DAYS, by when no provider keeps the
+ * exit anyway (IPRoyal's sessions, the longest, last 7 days).
  */
 export async function recordProfileExitSession(orgId: string, profileId: string, country: string, n: number): Promise<void> {
-  if (!sessionNumber(n)) return;
+  if (!validNumber(n)) return;
   const value = JSON.stringify({ n, orgId });
   try {
     await db.execute(sql`
       INSERT INTO region_state (key, value, updated_by, updated_at)
       VALUES (${profileExitStateKey(orgId, profileId, country)}, ${value}::jsonb, 'browsers-exit-session', now())
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
-       WHERE COALESCE((region_state.value->>'n')::numeric, 0) < ${n}::numeric`);
+       WHERE ${STORED_N} < ${n}::numeric OR (${STORED_N} = ${n}::numeric AND ${STORED_U} > 0)`);
   } catch (e) {
     console.warn(`[browsers] could not record a profile's exit session: ${(e as Error)?.message ?? e}`);
+  }
+}
+
+/**
+ * Records a proxy_exit_unverified refusal of the profile's exit `n`: the first on a number past
+ * the record moves the record there with a count of 1; one on the recorded number counts, and the
+ * EXIT_UNVERIFIED_MOVE_AFTER-th in a row moves the record to n + 1; one behind the record changes
+ * nothing. Best effort, like recordProfileExitSession.
+ */
+export async function recordProfileExitUnverified(orgId: string, profileId: string, country: string, n: number): Promise<void> {
+  if (!validNumber(n)) return;
+  const first = JSON.stringify({ n, u: 1, orgId });
+  const next = JSON.stringify({ n: Math.min(n + 1, MAX_RESIDENTIAL_SESSION), orgId });
+  try {
+    await db.execute(sql`
+      INSERT INTO region_state (key, value, updated_by, updated_at)
+      VALUES (${profileExitStateKey(orgId, profileId, country)}, ${first}::jsonb, 'browsers-exit-session', now())
+      ON CONFLICT (key) DO UPDATE SET value = CASE
+          WHEN ${STORED_N} < ${n}::numeric THEN EXCLUDED.value
+          WHEN ${STORED_U} + 1 >= ${EXIT_UNVERIFIED_MOVE_AFTER}::numeric THEN ${next}::jsonb
+          ELSE region_state.value || jsonb_build_object('u', ${STORED_U} + 1)
+        END, updated_by = EXCLUDED.updated_by, updated_at = now()
+       WHERE ${STORED_N} <= ${n}::numeric`);
+  } catch (e) {
+    console.warn(`[browsers] could not record a profile's unplaced exit: ${(e as Error)?.message ?? e}`);
   }
 }
 

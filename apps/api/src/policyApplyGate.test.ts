@@ -17,8 +17,9 @@
 import { describe, test, expect, beforeEach } from 'bun:test';
 import {
   withPolicyApplySlot, PolicyApplyBusyError, policyApplyCounters, __resetPolicyGateForTest,
-  withExitMoveSlot, exitMoveCounters,
+  withExitMoveSlot, exitMoveCounters, exitMoveCap,
 } from './policyApplyGate';
+import { publishRequestPoolMax, requestPoolMax } from './db/poolSize';
 
 const never = () => new Promise<void>(() => {});   // holds its slot for ever
 const ORG_A = 'org_a', ORG_B = 'org_b', ORG_C = 'org_c';
@@ -117,8 +118,25 @@ describe('exit moves have their own slots', () => {
     expect(exitMoveCounters().inFlight).toBe(0);
   });
 
-  test('both gates together stay below the request pool', () => {
-    expect(policyApplyCounters().max + exitMoveCounters().max).toBeLessThan(8);
+  test('both gates together stay below the CLAMPED request pool, whatever it is', async () => {
+    // db/client.ts can clamp the pool to as little as 2 against a small server. Moves add no slot
+    // where the policy-apply slots alone reach the pool, and stay below it everywhere they do not.
+    for (let pool = 2; pool <= 12; pool++) {
+      const policy = policyApplyCounters().max;
+      if (policy >= pool) expect(exitMoveCap(pool)).toBe(0);
+      else expect(policy + exitMoveCap(pool)).toBeLessThan(pool);
+    }
+    expect([2, 3, 4, 5, 8].map((p) => exitMoveCap(p))).toEqual([0, 0, 1, 2, 2]);
+    // Read per call from the pool db/client.ts published: on a pool of 3, every move is shed.
+    const was = requestPoolMax();
+    try {
+      publishRequestPoolMax(3);
+      expect(exitMoveCounters().max).toBe(0);
+      await expect(withExitMoveSlot(ORG_A, async () => 'move')).rejects.toBeInstanceOf(PolicyApplyBusyError);
+      publishRequestPoolMax(4);
+      void withExitMoveSlot(ORG_A, never);
+      await expect(withExitMoveSlot(ORG_B, async () => 'second move')).rejects.toBeInstanceOf(PolicyApplyBusyError);
+    } finally { publishRequestPoolMax(was); }
   });
 
   test('the move pushes on its own slots', async () => {

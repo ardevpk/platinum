@@ -952,7 +952,7 @@ With the managed proxy, browsers started from one [saved profile](#saved-profile
 - The provider can replace it, on average after days.
 - If a browser finds the profile's exit outside the `country`, it moves to a new one (see [Use a proxy](#use-a-proxy)). The profile's next browsers then start on that new exit.
 - If it finds no exit in the `country`, the profile's next browser starts on exits it did not try.
-- An exit the lookups cannot place is kept: a lookup outage never moves the profile's IP.
+- An exit the lookups cannot place is kept once, so a short lookup outage does not move the profile's IP. If it cannot be placed on the next try either, the profile's next browser moves to a new exit.
 - Two browsers from one profile running at once share the IP.
 - Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
 - A browser without a profile gets its own exit IP.
@@ -1160,7 +1160,7 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `proxy_exit_country_mismatch` | 502 | The managed proxy found no exit in the requested `country` after three exits. The create leaves nothing behind. Create the browser again, or ask for another country. |
-| `proxy_exit_unverified` | 503 | The lookups could not place the managed proxy's exit, asked twice. This is temporary. The create leaves nothing behind. Create the browser again in a moment. |
+| `proxy_exit_unverified` | 503 | The lookups could not place the managed proxy's exit, asked twice. This is temporary. The create leaves nothing behind. Retry after `Retry-After` seconds. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |

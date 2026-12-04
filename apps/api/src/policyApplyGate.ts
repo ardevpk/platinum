@@ -57,6 +57,8 @@
 // that binds or re-polices two sandboxes at once. Back to the shared cap until
 // a fair queue exists; callers still pass the org, so a per-org share is one
 // constant away.
+import { requestPoolMax } from './db/poolSize';
+
 const MAX_CONCURRENT = 2;
 const MAX_PER_ORG = MAX_CONCURRENT;
 
@@ -97,12 +99,19 @@ export async function withPolicyApplySlot<T>(orgId: string, fn: () => Promise<T>
 // (browsers/exitSession.ts), and the move is a pushEffectivePolicy: the same transaction
 // held across a host round trip. Taking the slots above for it let a profile's fan-out,
 // or one slow host, shed every other org's /network and secret pushes. So moves have
-// their own: two per process, one per org, never one of the two above. Both gates
-// together hold at most four transactions open across a host round trip, below the
-// default pool of 8 (db/client.ts PT_DB_POOL_MAX), so a second checkout still has a
-// connection to come from. A move waits at most exitSession.ts PUSH_WAIT_MS for its host.
-const MAX_EXIT_MOVES = 2;
+// their own: at most two per process, one per org, never one of the two above. Both
+// gates together must hold fewer transactions open across a host round trip than the
+// request pool has connections, so a second checkout still has one to come from. The
+// pool is the CLAMPED one (db/poolSize.ts requestPoolMax: db/client.ts can clamp it to
+// as little as 2 against a small server), read per call: the moves get what is left
+// below it after the two policy-apply slots, at most two, and none on a pool of 3 or
+// less (a move is then shed, and its create fails closed). A move waits at most
+// exitSession.ts PUSH_WAIT_MS for its host.
 const MAX_EXIT_MOVES_PER_ORG = 1;
+/** The exit-move slots this process has: two, or fewer on a small request pool. */
+export function exitMoveCap(pool = requestPoolMax()): number {
+  return Math.max(0, Math.min(2, pool - 1 - MAX_CONCURRENT));
+}
 let movesInFlight = 0;
 let movesShed = 0;
 const movesPerOrg = new Map<string, number>();
@@ -111,7 +120,7 @@ const movesPerOrg = new Map<string, number>();
  *  (pushEffectivePolicy reads that as shed). Never takes a policy-apply slot. */
 export async function withExitMoveSlot<T>(orgId: string, fn: () => Promise<T>): Promise<T> {
   const mine = movesPerOrg.get(orgId) ?? 0;
-  if (movesInFlight >= MAX_EXIT_MOVES || mine >= MAX_EXIT_MOVES_PER_ORG) {
+  if (movesInFlight >= exitMoveCap() || mine >= MAX_EXIT_MOVES_PER_ORG) {
     movesShed++;
     throw new PolicyApplyBusyError();
   }
@@ -128,7 +137,7 @@ export async function withExitMoveSlot<T>(orgId: string, fn: () => Promise<T>): 
 
 /** For tests. */
 export function exitMoveCounters(): { inFlight: number; shed: number; max: number; maxPerOrg: number } {
-  return { inFlight: movesInFlight, shed: movesShed, max: MAX_EXIT_MOVES, maxPerOrg: MAX_EXIT_MOVES_PER_ORG };
+  return { inFlight: movesInFlight, shed: movesShed, max: exitMoveCap(), maxPerOrg: MAX_EXIT_MOVES_PER_ORG };
 }
 
 /** For /metrics and tests. */

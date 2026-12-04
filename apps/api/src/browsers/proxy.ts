@@ -230,6 +230,9 @@ export const EXIT_CHECK_DEADLINE_MS = 40_000;
 export const EXIT_MOVE_MIN_LEFT_MS = 8_000;
 /** An exit no lookup placed is asked once more only with this much of the deadline left. */
 export const EXIT_REASK_MIN_LEFT_MS = 3_000;
+/** proxy_exit_unverified's Retry-After: the lookups are failing for now. Without one, an SDK that
+ *  retries a 503 (sdk-ts retry.ts) would send the whole create again within a second, three times. */
+export const EXIT_UNVERIFIED_RETRY_AFTER_S = 30;
 const STEP_TIMEOUT_MS = 45_000;
 const UPSTREAM_FILE = `${LAUNCH_DIR}/upstream.json`;
 const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
@@ -388,13 +391,14 @@ function exitCountryRefused(want: string, elsewhere: string[], sticky: boolean, 
 }
 
 /** A managed create whose exit no lookup could place, asked twice: the lookups are failing, which
- *  passes; the exit is neither served nor given up (a profile keeps it). */
+ *  passes; the exit is neither served nor given up at once (a profile keeps it until it happens
+ *  again in a row, exitSession.ts). */
 function exitUnverified(want: string, elsewhere: string[], why = ''): BrowserError {
   const before = elsewhere.length ? ` (the exits before it were in: ${elsewhere.join(', ')})` : '';
   return new BrowserError(503, 'proxy_exit_unverified',
     `proxy: the residential exit could not be confirmed to be in ${want}: neither ${new URL(GEO_LOOKUP_URL).host} `
     + `nor ${new URL(GEO_FALLBACK_URL).host} named its country${why}${before}. The lookups are failing for now, which passes; `
-    + 'nothing was left behind. Create the browser again in a moment');
+    + 'nothing was left behind. Create the browser again in a moment', EXIT_UNVERIFIED_RETRY_AFTER_S);
 }
 
 /**

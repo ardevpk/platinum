@@ -17,7 +17,10 @@ import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeCreditAccount, makeHost, makeOrg, makeTemplate } from './test/factories';
 import { applyCreditAdjustment } from './credits';
 import { pruneResidentialSessions, residentialGrants } from './residentialGrants';
-import { profileExitSession, profileExitStateKey, PUSH_SHED_TRIES, PUSH_WAIT_MS, recordProfileExitSession, rotateResidentialSession } from './browsers/exitSession';
+import {
+  EXIT_UNVERIFIED_MOVE_AFTER, profileExitSession, profileExitState, profileExitStateKey, PUSH_SHED_TRIES, PUSH_WAIT_MS,
+  recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession,
+} from './browsers/exitSession';
 import { __resetPolicyGateForTest, withPolicyApplySlot } from './policyApplyGate';
 import { residentialSessionId, residentialSessionKey } from './residentialProxy';
 import { sandboxesRoute } from './api/sandboxes';
@@ -232,4 +235,41 @@ dbTest('a profile\'s exit in a country is recorded only forward, under a key tha
   await pg!`UPDATE region_state SET updated_at = now() - interval '31 days' WHERE key = ${key}`;
   await pruneResidentialSessions();
   expect((await pg!`SELECT 1 FROM region_state WHERE key = ${key}`).length).toBe(0);
+}, 60_000);
+
+// An exit no lookup can place (proxy_exit_unverified) is not given up at once, but one no lookup
+// will ever place must not refuse the profile for as long as the provider keeps it.
+dbTest('unplaced refusals count against the profile\'s exit, and two in a row move it on; an accepted exit clears them', async () => {
+  const P = 'bpf_01KZ0000000000000000000PR3';
+  const state = () => profileExitState(ORG, P, 'US');
+  expect(EXIT_UNVERIFIED_MOVE_AFTER).toBe(2);
+  expect(await state()).toEqual({ n: 0, unverified: 0 });
+  await recordProfileExitUnverified(ORG, P, 'US', 0);
+  expect(await state()).toEqual({ n: 0, unverified: 1 });
+  await recordProfileExitUnverified(ORG, P, 'US', 0);
+  expect(await state()).toEqual({ n: 1, unverified: 0 });
+  // One behind the record changes nothing.
+  await recordProfileExitUnverified(ORG, P, 'US', 0);
+  expect(await state()).toEqual({ n: 1, unverified: 0 });
+  // One past the record (a browser that moved first) records the exit it reached, counted once.
+  await recordProfileExitUnverified(ORG, P, 'US', 3);
+  expect(await state()).toEqual({ n: 3, unverified: 1 });
+  // An accepted exit on that number clears the count; the next unplaced refusal starts again.
+  await recordProfileExitSession(ORG, P, 'US', 3);
+  expect(await state()).toEqual({ n: 3, unverified: 0 });
+  await recordProfileExitUnverified(ORG, P, 'US', 3);
+  expect(await state()).toEqual({ n: 3, unverified: 1 });
+  // A country refusal past it (n + 1) drops the count too.
+  await recordProfileExitSession(ORG, P, 'US', 4);
+  expect(await state()).toEqual({ n: 4, unverified: 0 });
+  // The first exit of a profile (0) can carry a count, and be cleared by an accepted exit on it.
+  const Q = 'bpf_01KZ0000000000000000000PR4';
+  await recordProfileExitUnverified(ORG, Q, 'US', 0);
+  await recordProfileExitSession(ORG, Q, 'US', 0);
+  expect(await profileExitState(ORG, Q, 'US')).toEqual({ n: 0, unverified: 0 });
+  // A stored value that is not a number reads as 0 and is moved past, never an error.
+  await pg!`UPDATE region_state SET value = ${pg!.json({ n: 'x', u: 'y' })} WHERE key = ${profileExitStateKey(ORG, P, 'US')}`;
+  await recordProfileExitUnverified(ORG, P, 'US', 0);
+  expect(await state()).toEqual({ n: 0, unverified: 1 });
+  await pg!`DELETE FROM region_state WHERE key IN (${profileExitStateKey(ORG, P, 'US')}, ${profileExitStateKey(ORG, Q, 'US')})`;
 }, 60_000);
