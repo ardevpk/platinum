@@ -167,10 +167,10 @@ func TestVMNetSplitTxEnforcedIsExactlyTx(t *testing.T) {
 		switch {
 		case a == 0:
 			return b
-		case b == 0:
+		case b == 0 || a < b:
 			return a
 		}
-		return min(a, b)
+		return b
 	}
 	for _, rx := range vals {
 		for _, tx := range vals {
