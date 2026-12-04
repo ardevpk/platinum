@@ -51,7 +51,7 @@ mock.module('../../invmAgent', () => {
     execInvm: async (_sid: string, argv: string[]) => {
       execs.push(argv);
       // Root and Chromium's user are both this test's user here.
-      const local = argv.map((a, i) => (i < 3 ? a : a === 'kernel' || a === 'root' ? ME : a === '9222' ? String(PORT + 1) : inGuest(a)));
+      const local = argv.map((a, i) => (i < 3 ? a : a === 'kernel' || a === 'root' ? ME : a === '9222' ? String(DEFAULT_DEVTOOLS) : inGuest(a)));
       const p = Bun.spawnSync(local, { stdout: 'pipe', stderr: 'pipe' });
       return { ok: true, exit_code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
     },
@@ -108,7 +108,10 @@ const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('h
 
 // ── the guest: Chromium and the CDP proxy ───────────────────────────────────
 
-const PORT = 23000 + Math.floor(Math.random() * 3000) * 2;
+/** A port nothing listens on now, chosen by the kernel (other test files run guests side by side). */
+const freePort = () => { const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } }); const p = l.port; l.stop(true); return p; };
+/** The default guest's Chromium DevTools port, for the guest steps' 9222. */
+let DEFAULT_DEVTOOLS = 0;
 const SITE_BYTES = new Uint8Array(Array.from({ length: 200_000 }, (_, i) => (i * 31 + 7) & 0xff));
 let bigServed = 0;
 const site = Bun.serve({
@@ -121,6 +124,13 @@ const site = Bun.serve({
     if (u.pathname === '/small') return new Response(`small ${u.search}`, { headers: { 'content-disposition': `attachment; filename="small${u.searchParams.get('n') ?? ''}.txt"` } });
     // A name of the site's choosing: any name, as Content-Disposition carries it.
     if (u.pathname === '/named') return new Response(`named ${u.search}`, { headers: { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(u.searchParams.get('as') ?? 'x')}` } });
+    if (u.pathname === '/slowbig') {
+      // 4 MiB in 64 KiB pieces 40 ms apart (about 2.6 s): progress reports cross a 1 MiB cap long before the end.
+      let left = 4 * 2 ** 20;
+      return new Response(new ReadableStream({
+        async pull(c) { if (left <= 0) return c.close(); await Bun.sleep(40); const n = Math.min(left, 64 * 1024); left -= n; c.enqueue(new Uint8Array(n).fill(5)); },
+      }), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="slowbig.bin"' } });
+    }
     if (u.pathname === '/hang') {
       // 16 bytes, then nothing more, the connection held open (a server that stalled).
       let sent = false;
@@ -143,6 +153,15 @@ const site = Bun.serve({
         pull(c) { if (left <= 0) return c.close(); const n = Math.min(left, chunk.length); left -= n; bigServed += n; c.enqueue(chunk.subarray(0, n)); },
       }), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="big.bin"', 'content-length': String(files.DOWNLOAD_FILE_MAX + 1) } });
     }
+    if (u.pathname === '/later') {
+      // A page that clicks its own download link a moment after it loads (no client message needed).
+      return new Response(`<a id="a" href="${u.searchParams.get('href')}">x</a><script>setTimeout(() => document.getElementById('a').click(), 800)</script>`,
+        { headers: { 'content-type': 'text/html' } });
+    }
+    if (u.pathname === '/fast') {
+      // 2 MiB at once.
+      return new Response(new Uint8Array(2 * 2 ** 20).fill(3), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="fast${u.searchParams.get('n') ?? ''}.bin"` } });
+    }
     if (u.pathname === '/form') {
       return new Response(`<input type="file" id="f"><script>
         window.read = () => new Promise((res) => { const f = document.getElementById('f').files[0]; if (!f) return res(null);
@@ -157,6 +176,8 @@ procs.push({ kill: () => site.stop(true) });
 const SITE = `http://127.0.0.1:${site.port}`;
 
 const guestsUp = new Map<string, Promise<string>>();
+/** The CDP proxy's process of each guest, by its URL. */
+const proxyPid = new Map<string, number>();
 /** Chromium's HOME in the default guest: its own download folder is HOME/Downloads. */
 let HOME_DIR = '';
 /** Chromium as the supervisor starts it, and the proxy in front with the guest's downloads directory.
@@ -165,23 +186,28 @@ function startGuest(caps = '', dl = DL, nodeArgs: string[] = []): Promise<string
   const key = `${caps} ${dl}`;
   let up = guestsUp.get(key);
   if (up) return up;
-  const port = PORT + 2 * guestsUp.size;
+  const port = freePort(), devtools = freePort();
+  if (!caps && dl === DL) DEFAULT_DEVTOOLS = devtools;
   up = (async () => {
     const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
     const env = { ...process.env, ...fingerprintEnv(fingerprintFor('files-e2e', { country: 'US' }, version)) } as Record<string, string>;
     const profile = tmp();
     if (!caps) HOME_DIR = profile;
-    const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
+    const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${devtools}`
       : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
     procs.push(Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env: { ...env, HOME: profile }, stdout: 'ignore', stderr: 'ignore' }));
-    procs.push(Bun.spawn(['node', ...nodeArgs, join(import.meta.dir, 'cdp-proxy.cjs')], {
-      env: { ...env, HOME: profile, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1', PT_CDP_DOWNLOAD_DIR: dl,
+    const proxy = Bun.spawn(['node', ...nodeArgs, join(import.meta.dir, 'cdp-proxy.cjs')], {
+      env: { ...env, HOME: profile, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(devtools), PT_PROXY_HOST: '127.0.0.1', PT_CDP_DOWNLOAD_DIR: dl,
         ...(caps ? { PT_CDP_DOWNLOAD_CAPS: caps } : {}) },
       stdout: 'ignore', stderr: 'inherit',
-    }));
-    for (let i = 0; i < 100; i++) {
+    });
+    procs.push(proxy);
+    proxyPid.set(`ws://127.0.0.1:${port}/`, proxy.pid);
+    // Chromium answering, and the proxy listening (it answers a plain request 404).
+    for (let i = 0; i < 200; i++) {
       await Bun.sleep(100);
-      if (await fetch(`http://127.0.0.1:${port + 1}/json/version`).then((r) => r.ok, () => false)) break;
+      if (await fetch(`http://127.0.0.1:${devtools}/json/version`).then((r) => r.ok, () => false)
+        && await fetch(`http://127.0.0.1:${port}/`).then((r) => r.status === 404, () => false)) break;
     }
     return `ws://127.0.0.1:${port}/`;
   })();
@@ -366,13 +392,20 @@ test.skipIf(!chrome)('caps: downloads running at once cannot pass the total toge
   // Cancelled while they ran (one whose last report already crossed completes, and is dropped).
   expect([0, 1, 2, 3, 4].filter((i) => ended(`slow${i}.bin`)!.params.state === 'canceled').length).toBeGreaterThanOrEqual(1);
 
-  // A context the client made, as Playwright's newContext: its download over the file cap is cancelled there.
+  // A context the client made, as Playwright's newContext: its download over the file cap is cancelled there,
+  // while it runs (a 4 MiB file sent slowly, so the reports cross the 1 MiB cap long before its end).
   const ctx = (await c.call('Target.createBrowserContext', {})).result.browserContextId as string;
   await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: join(tmp(), 'own'), eventsEnabled: true, browserContextId: ctx });
+  await clickDownload(c, '/slowbig', ctx);
+  expect(await until(() => !!ended('slowbig.bin'), 60_000)).toBe(true);
+  expect(ended('slowbig.bin')!.params.state).toBe('canceled');
+  expect(kept(dl)).not.toContain('slowbig.bin');
+  // Sent as fast as the machine goes, a download over the cap may finish before its cancel lands: then it
+  // is not kept either (the cap is on what is kept; the bytes were in the client's own folder).
   await clickDownload(c, '/big', ctx);
   expect(await until(() => !!ended('big.bin'), 60_000)).toBe(true);
-  expect(ended('big.bin')!.params.state).toBe('canceled');
-  expect(kept(dl)).not.toContain('big.bin');
+  await Bun.sleep(300);
+  expect(kept(dl).filter((f) => f.startsWith('big'))).toEqual([]);
 
   // The count: small files up to the third are kept, and the next is over.
   for (let i = 0; kept(dl).length < 3; i++) {
@@ -388,6 +421,41 @@ test.skipIf(!chrome)('caps: downloads running at once cannot pass the total toge
   expect(kept(dl).length).toBe(3);
   c.close();
 }, 120_000);
+
+test.skipIf(!chrome)('a download that finishes over the cap before its cancel lands is not kept: the cap is judged again at the end', async () => {
+  // A fast machine: Chromium has the whole file before the proxy's cancel arrives. Made certain here by freezing the
+  // proxy while Chromium downloads, so every progress report reaches it only after the download has finished.
+  const dl = tmp();
+  const url = await startGuest(`${2 ** 20},${8 * 2 ** 20},10`, dl);
+  const pid = proxyPid.get(url)!;
+  const c = await cdp(url);
+  const own = tmp();
+  const ctx = (await c.call('Target.createBrowserContext', {})).result.browserContextId as string;
+  expect((await c.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: own, eventsEnabled: true, browserContextId: ctx })).error).toBeUndefined();
+  for (const [n, context] of [['d', undefined], ['c', ctx]] as const) {
+    const before = c.events.length;
+    await c.page(`${SITE}/later?href=${encodeURIComponent(`/fast?n=${n}`)}`, context);
+    process.kill(pid, 'SIGSTOP');
+    try {
+      // Finished in Chromium: in the guest's directory (its default context) or in the client's own folder.
+      const where = n === 'd' ? dl : own;
+      expect(await until(() => readdirSync(where).some((f) => /^[0-9a-f-]{36}$/.test(f) && statSync(join(where, f)).size === 2 * 2 ** 20), 20_000)).toBe(true);
+    } finally { process.kill(pid, 'SIGCONT'); }
+    if (n === 'c') {
+      // The client hears of it only now, through the proxy: completed, never cancelled.
+      expect(await until(() => c.events.slice(before).some((e) => e.method === 'Browser.downloadProgress' && e.params.state === 'completed'))).toBe(true);
+    }
+    await Bun.sleep(500);
+    // Not kept under any name, and no GUID file left in the guest's directory.
+    expect(readdirSync(dl).filter((f) => !f.startsWith('.'))).toEqual([]);
+  }
+  // The client's own copy is the client's: where it asked.
+  expect(readdirSync(own).filter((f) => /^[0-9a-f-]{36}$/.test(f)).length).toBe(1);
+  // And a small file after them is kept: neither counted toward the caps.
+  await clickDownload(c, '/small?n=after');
+  expect(await until(() => kept(dl).includes('smallafter.txt'))).toBe(true);
+  c.close();
+}, 90_000);
 
 test.skipIf(!chrome)('a client that set a download behavior and left does not send later downloads to Chromium\'s own folder', async () => {
   const url = await startGuest();
@@ -412,6 +480,24 @@ test.skipIf(!chrome)('a client that set a download behavior and left does not se
   b.close();
   await Bun.sleep(2000);
 }, 60_000);
+
+test.skipIf(!chrome)('a client leaving never replaces the download behavior another connected client set', async () => {
+  const url = await startGuest();
+  const own = tmp();
+  // B sets its own folder for the default context (as Playwright does) just as A leaves.
+  const a = await cdp(url);
+  const b = await cdp(url);
+  expect((await b.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: own, eventsEnabled: true })).error).toBeUndefined();
+  a.close();
+  // Past both of the proxy's set-again times after a close (200 ms, 1.5 s).
+  await Bun.sleep(2000);
+  await clickDownload(b, '/small?n=b-own');
+  expect(await until(() => existsSync(join(DL, 'smallb-own.txt')))).toBe(true);
+  // Chromium wrote it where B asked; the proxy kept its own copy as well.
+  expect(readdirSync(own).filter((f) => /^[0-9a-f-]{36}$/.test(f)).length).toBe(1);
+  b.close();
+  await Bun.sleep(2000);
+}, 30_000);
 
 test.skipIf(!chrome)('a site\'s name is kept as one the API lists and deletes: never a partial\'s ending, never over 255 bytes', async () => {
   const c = await cdp(await startGuest());

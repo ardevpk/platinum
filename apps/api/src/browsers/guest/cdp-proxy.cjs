@@ -100,9 +100,10 @@
 //    pass a cap is cancelled (in whichever context) and not kept when it finishes. A name already
 //    taken gets " (1)", " (2)", ... before its extension. A download without progress for DL_STALL_MS
 //    is cancelled and counts no more. The running ones are written to DL_RUNNING for the API to list
-//    and cancel. Chromium resets the default context's
-//    behavior when a client that set one disconnects, so the session sets it again after every
-//    client's close. This runs with fingerprint: false too (the session then attaches to nothing).
+//    and cancel. Chromium resets the default context's behavior when a client that set one
+//    disconnects, so the session sets it again once the last client has closed (never while another
+//    is connected, whose own choice it would replace; meanwhile the managed policy keeps Chromium's
+//    own folder DL). This runs with fingerprint: false too (the session then attaches to nothing).
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -717,6 +718,8 @@ function cdpFilter() {
 }
 
 const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+/** Clients connected now (part 6: the downloads behavior is set again only once none is left). */
+let clients = 0;
 const srv = http.createServer((q, r) => { r.writeHead(404, { 'content-length': 0 }).end(); });
 srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
@@ -740,10 +743,12 @@ srv.on('upgrade', async (q, c, head) => {
   }
   const u = net.connect(CHROMIUM_PORT, '127.0.0.1');
   let gone = 0;
+  clients++;
   const end = () => {
     u.destroy(); c.destroy();
-    // Once Chromium has dropped the client's session (and with it any download behavior it set).
-    if (!gone++) for (const ms of [200, 1500]) setTimeout(() => injector.dl && injector.dl(), ms);
+    // Once Chromium has dropped the client's session (and with it any download behavior it set), and
+    // no client is left whose own behavior this would replace.
+    if (!gone++) { clients--; for (const ms of [200, 1500]) setTimeout(() => !clients && injector.dl && injector.dl(), ms); }
   };
   u.on('error', end); u.on('close', end); c.on('close', end);
   u.on('connect', () => {

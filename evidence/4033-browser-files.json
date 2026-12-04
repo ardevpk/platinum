@@ -144,7 +144,7 @@
   ],
   "rollback": "Revert this PR on main and promote the revert. No migration. The templates rebuild back to the previous recipe; files already in a browser stay on its disk and are deleted with it.",
   "links": [
-    "docs/browsers.md#files-downloads-and-uploads",
+    "docs/browsers-files.md",
     "apps/api/src/browsers/files.ts",
     "apps/api/src/browsers/filesGuest.ts",
     "apps/api/src/browsers/guest/cdp-proxy.cjs"
