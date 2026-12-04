@@ -36,6 +36,7 @@ const moreTemplates: string[] = [];
 let cdpUp = true;
 let probes = 0;
 let listening = true;
+let switchesSeen = true;   // whether the running Chromium carries a quick managed proxy's switches
 let listens = 0;
 // The template builds the browsers module started: each lands a `building` row
 // of its name, as the real route does.
@@ -104,6 +105,11 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
       guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
       return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
+    }
+    // A quick managed proxy's check that Chromium carries its switches (proxy.ts switchesInForceCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('*--disable-quic*')) {
+      guestCalls.push({ op: 'switch-check', sandboxId, argv: cmd });
+      return { ok: true, exit_code: switchesSeen ? 0 : 1, stdout: '' };
     }
     // A restored create's check that the CDP proxy listens (image.ts proxyListeningCmd).
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) {
@@ -271,6 +277,45 @@ dbTest('a browser restored from the template image is handed out without waiting
   } finally { via = 'cold-boot'; cdpUp = true; listening = true; }
 });
 
+dbTest('a restored browser with a managed proxy is handed out without waiting for Chromium, after its exit check, with no restart', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    via = 'restore'; cdpUp = false; probes = 0; listens = 0; listening = true; guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"DE","timezone":"Europe/Berlin"}}';
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-proxy', proxy: { type: 'managed', country: 'de' } });
+    expect(r.status).toBe(201);
+    expect(r.body.status).toBe('running');
+    expect(r.body.proxy.exit_ip).toBe('198.51.100.21');
+    expect(listens).toBe(1);
+    // The exit was checked before the create answered; Chromium was neither waited for nor restarted.
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+    expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(false);
+    expect(guestCalls.filter((g) => g.op === 'switch-check').length).toBe(1);
+    // A guest whose env never arrived (a restore's best-effort env write): Chromium runs without the
+    // switches, so they go in the old way, a launch file and a restart.
+    guestCalls.length = 0; switchesSeen = false;
+    const bare = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-bare', proxy: { type: 'managed', country: 'de' } });
+    expect(bare.status).toBe(201);
+    expect(guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))?.body).toContain('--disable-quic');
+    expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(true);
+    switchesSeen = true;
+    await call(orgA, 'DELETE', `/v1/browsers/${bare.body.id}`);
+    // A dead exit still fails the restored create, and nothing is left behind.
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-dead', proxy: { type: 'managed', country: 'de' } });
+    expect([dead.status, dead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    // Its failed row would be another file's "the failed browser": this test removes its own.
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'warm-dead'`;
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  }
+}, 20_000);
+
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);
   await pg`UPDATE templates SET state = 'building' WHERE id = ${templateId}`;
@@ -278,7 +323,7 @@ dbTest('a create while the template builds says to wait, without naming it or th
     const r = await call(orgA, 'POST', '/v1/browsers', {});
     expect(r.status).toBe(503);
     expect(r.body.code).toBe('browser_template_unavailable');
-    expect(r.body.error).toBe('Browsers are being set up. Try again in a minute.');
+    expect(r.body.error).toBe('Browsers are being set up for this release (a few minutes). Try again in a minute.');
     expect(Number(r.headers.get('retry-after'))).toBeGreaterThanOrEqual(60);
   } finally {
     await pg`UPDATE templates SET state = 'ready' WHERE id = ${templateId}`;
@@ -555,6 +600,38 @@ dbTest('a proxy with a country: the identity takes the exit\'s timezone inside t
     proxyAnswer = DE_LOOKUP;
   }
 }, 40_000);
+
+// A managed proxy's switches ride on the create's env and its browser takes the restored path with
+// no restart; that must not cost the exit's timezone. A US exit in a zone the browser was not drawn
+// in still moves the identity there before the create answers (the launch file and a restart), and
+// a profile's browser on that path remembers the zone as on the waited one.
+dbTest('a restored browser behind a managed proxy still takes its exit\'s timezone, and its profile remembers it', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  // An empty profile loads nothing, so its browser can take the restored path; it seeds the draw.
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'warm-exit-zone' });
+  const zone = ['America/Chicago', 'America/Denver', 'America/Los_Angeles'].find((z) => z !== fingerprintFor(pid, { country: 'US' }).timezone)!;
+  try {
+    via = 'restore'; cdpUp = false; probes = 0; listens = 0; listening = true; guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.22', country: 'US', timezone: zone } });
+    const r = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(r.status).toBe(201);
+    expect(r.body.status).toBe('running');
+    expect(listens).toBe(1);
+    expect(createEnv().PT_BROWSER_LAUNCH_FLAGS).toBe('--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
+    expect(fpOf(launched('/pt-browser-launch/fp')!.body!)).toEqual(fingerprintFor(pid, { country: 'US', timezone: zone }));
+    expect(launched('/env')!.body!.trim()).toBe(`TZ=${zone} LANG=en_US.UTF-8`);
+    expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(true);
+    expect(r.body.proxy).toMatchObject({ exit_ip: '198.51.100.22', country: 'US', timezone: zone });
+    const [row] = await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`;
+    expect(row.exit_zones).toEqual({ 'managed:US': { ip: '198.51.100.22', tz: zone, at: expect.any(Number) } });
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    via = 'cold-boot'; cdpUp = true; listening = true;
+    proxyAnswer = DE_LOOKUP;
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+  }
+}, 20_000);
 
 // The same exit IP and cookies with another timezone is a strong bot signal, on the login setup the
 // docs recommend (a profile and the managed proxy, whose exit is kept per profile). A lookup that
@@ -866,9 +943,15 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   expect(r.status).toBe(201);
   expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.network).toEqual({ residential_proxy: { country: 'us' } });
   expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.20', country: 'US', timezone: 'America/Chicago', locale: 'en-US' });
-  const flags = guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))!.body!;
-  expect(flags).not.toContain('--proxy-server');
-  expect(flags).toContain('--webrtc-ip-handling-policy=disable_non_proxied_udp');
+  // The fingerprint is on: the proxy's two switches ride on the create's env and Chromium starts
+  // with them. A launch file and a restart come only when the exit's zone (Chicago) moves the
+  // identity from the zone it was drawn in.
+  const env = calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars;
+  expect(env.PT_BROWSER_LAUNCH_FLAGS).toBe('--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
+  expect(env.PT_BROWSER_LAUNCH_FLAGS).not.toContain('--proxy-server');
+  const movesZone = fpOf(env.PT_BROWSER_FP).timezone !== 'America/Chicago';
+  expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(movesZone);
+  expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(movesZone);
   expect(guestCalls.some((g) => g.path?.includes('upstream.json'))).toBe(false);
   // The lookup ran straight out: the host carries it through the residential exit. It answered,
   // so it was the only request.
@@ -895,7 +978,9 @@ dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit 
     const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
     expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
     expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
-    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(true);
+    // The proxy's switches were in the create's env; nothing is written and Chromium is not restarted.
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
   }
   // ipinfo.io refuses residential addresses: its 403 crossed the exit, so nothing else is asked.
@@ -977,17 +1062,30 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
 dbTest('a headful create runs on the headful template alone and reads back headful', async () => {
   await setFlag(true);
   bootState = 'running';
-  // No headful template yet: refused, and the headless one does not stand in for it.
+  // No headful template yet: the create waits (the headless one does not stand in for it), told
+  // plainly, an admin as much as anyone, and starts the headful build itself.
   calls.length = 0;
-  const none = await call(orgA, 'POST', '/v1/browsers', { headful: true });
-  expect(none.status).toBe(503);
-  expect(none.body.code).toBe('browser_template_unavailable');
-  expect(none.body.error).toBe('Headful browsers are not available yet. Ask your administrator to finish setting them up.');
+  builds.length = 0;
+  for (const role of ['org', 'admin']) {
+    const res = await appAs(orgA, undefined, role).request('/v1/browsers', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ headful: true }),
+    });
+    const none = await res.json() as any;
+    expect(res.status).toBe(503);
+    expect(none.code).toBe('browser_template_unavailable');
+    expect(none.error).toBe('Headful browsers are being set up for this release (a few minutes). Try again in a minute.');
+    expect(Number(res.headers.get('retry-after'))).toBeGreaterThanOrEqual(60);
+    await Bun.sleep(200); // the build starts in the background
+  }
   expect(calls).toEqual([]);
+  // Once: the first create's building row stops the second from starting another.
+  expect(builds.map((b) => b.body)).toEqual([HEADFUL_TEMPLATE_BUILD]);
 
-  const headfulId = await makeTemplate(pg);
+  // The build it started finishes, and the next headful create runs on it.
+  const headfulId = builds[0].id;
   moreTemplates.push(headfulId);
-  await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE}, org_id = NULL WHERE id = ${headfulId}`;
+  builds.length = 0;
+  await pg`UPDATE templates SET state = 'ready' WHERE id = ${headfulId}`;
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'headful', headful: true });
   expect(r.status).toBe(201);
   expect(r.body.headful).toBe(true);

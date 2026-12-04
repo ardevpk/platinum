@@ -11,5 +11,5 @@
 -- stops with "missing replicated column". infra/deploy-bundle.sh migrates subscriber regions before
 -- the home node.
 --
--- Numbered 0221 behind the open 0220s (#3922, #3923, #3925, #3959): merge after them, or renumber.
+-- Numbered 0223, after main's 0220 and the open #3925 (0221) and #3959: merge after them, or renumber.
 ALTER TABLE "browser_profiles" ADD COLUMN IF NOT EXISTS "exit_zones" jsonb;
