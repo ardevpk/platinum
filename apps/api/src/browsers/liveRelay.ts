@@ -45,7 +45,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
-import { createWsBudget } from '../../../edge/src/wsBudget';
+import { createWsBudget, rateLimitedBudgetLog } from '../../../edge/src/wsBudget';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
 import { BROWSER_PORT } from './image';
@@ -93,7 +93,7 @@ type Own = { next: number; pending: Set<number>; remap: Map<number, unknown> };
  *  command id (noteInflight); and the contexts announced again after a withheld answer during
  *  the handoff `announcedIn`. */
 type AgentState = {
-  gate: GateState; sbx: string; heldBytes: number;
+  gate: GateState; sbx: string; org: string; heldBytes: number;
   contexts: Map<string, { sessionId: string; context: Context; bytes: number }>;
   inflight: Map<string, RefusedContext>;
   announced: Set<string>; announcedIn?: string;
@@ -269,7 +269,7 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims):
   }
   if (data.previewPort !== BROWSER_PORT) return;
   const own: Own = { next: -1, pending: new Set(), remap: new Map() };
-  const agent: AgentState = { gate: newGateState(), sbx: data.sbxId, heldBytes: 0, contexts: new Map(), inflight: new Map(), announced: new Set() };
+  const agent: AgentState = { gate: newGateState(), sbx: data.sbxId, org: data.orgId ?? '', heldBytes: 0, contexts: new Map(), inflight: new Map(), announced: new Set() };
   d.cdp = { agent, own };
   d.wrapClient = (ws) => { track(ws); return agentClient(ws, own, agent); };
   await ensureFresh();
@@ -328,14 +328,21 @@ const DETACHED_EVENT = '{"method":"Target.detachedFromTarget"';
  *  the worlds Playwright and Puppeteer make have names under 64 characters; an isolated world's
  *  name is the agent's to choose, up to the message cap); a connection keeps at most CONTEXTS_MAX,
  *  the oldest going first; and every kept context is charged to its sandbox and to this process
- *  (contextBudget), so neither many sessions nor many connections can grow it past
- *  CONTEXT_BYTES_PER_SANDBOX and CONTEXT_BYTES. A context the budget refuses is not kept (it is
+ *  (contextBudget) and to its org (orgContextBudget), so neither many sessions nor many
+ *  connections nor many sandboxes can grow it past CONTEXT_BYTES_PER_SANDBOX,
+ *  CONTEXT_BYTES_PER_ORG and CONTEXT_BYTES. A context the budget refuses is not kept (it is
  *  not announced again: its client may keep a refused set-up until the page navigates). */
 export const CONTEXT_EVENT_MAX = 1024;
 export const CONTEXTS_MAX = 256;
 export const CONTEXT_BYTES_PER_SANDBOX = 1024 * 1024;
+export const CONTEXT_BYTES_PER_ORG = 8 * 1024 * 1024;
 export const CONTEXT_BYTES = 64 * 1024 * 1024;
-const contextBudget = createWsBudget({ maxBytes: CONTEXT_BYTES, maxPerSandboxBytes: CONTEXT_BYTES_PER_SANDBOX });
+const contextBudget = createWsBudget({ maxBytes: CONTEXT_BYTES, maxPerSandboxBytes: CONTEXT_BYTES_PER_SANDBOX },
+  rateLimitedBudgetLog((line) => console.warn(line), 10_000, Date.now, '[browsers] live contexts, per sandbox:'));
+/** The same bytes by org: one org fills at most an eighth of the process's, so the others keep
+ *  theirs. Refusals are logged, at most one line in 10 s each. */
+const orgContextBudget = createWsBudget({ maxBytes: CONTEXT_BYTES, maxPerSandboxBytes: CONTEXT_BYTES_PER_ORG },
+  rateLimitedBudgetLog((line) => console.warn(line), 10_000, Date.now, '[browsers] live contexts, per org:'));
 /** A kept context's charge: the event's text, and the entry around it. */
 const CONTEXT_ENTRY_BYTES = 128;
 /** Evaluations naming a context kept per connection, the latest first to stay. */
@@ -358,6 +365,7 @@ function forget(agent: AgentState, k: string) {
   agent.contexts.delete(k);
   agent.heldBytes -= v.bytes;
   contextBudget.give(agent.sbx, v.bytes);
+  orgContextBudget.give(agent.org, v.bytes);
 }
 function dropSession(agent: AgentState, sessionId: string) {
   for (const [k, v] of agent.contexts) if (v.sessionId === sessionId) forget(agent, k);
@@ -386,7 +394,8 @@ function trackContexts(agent: AgentState, text: string) {
     forget(agent, k);
     if (agent.contexts.size >= CONTEXTS_MAX) forget(agent, agent.contexts.keys().next().value!);
     const bytes = text.length + CONTEXT_ENTRY_BYTES;
-    if (!contextBudget.take(agent.sbx, bytes)) return;
+    if (!orgContextBudget.take(agent.org, bytes)) return;
+    if (!contextBudget.take(agent.sbx, bytes)) { orgContextBudget.give(agent.org, bytes); return; }
     agent.contexts.set(k, { sessionId: sid, context: slim(c), bytes });
     agent.heldBytes += bytes;
   } else if (m.method === 'Runtime.executionContextDestroyed') {
@@ -398,13 +407,15 @@ function trackContexts(agent: AgentState, text: string) {
   }
 }
 
-/** One of the agent's commands, with or without a handoff: an evaluation that names an execution
- *  context (liveScope.ts namedContext: how Playwright and Puppeteer set a context up) is kept by
- *  session and command id, so that if its answer is withheld (the handoff began while it ran), the
- *  context it named, and only that one, is announced again. Parsed only when its text names both
- *  an evaluation and a context; the latest INFLIGHT_MAX are kept, and an answer withheld takes
- *  its own. A spelling the text test misses (a JSON escape) is not kept, and its context is not
- *  announced again: nothing is decided on the text but whether to parse. */
+/** One of the agent's commands on its way to Chromium under its own id: an evaluation that names
+ *  an execution context (liveScope.ts namedContext: how Playwright and Puppeteer set a context
+ *  up) is noted by session and command id, so that if its answer is withheld (a handoff began
+ *  while it ran), the context it named, and only that one, is announced again. Parsed only when
+ *  its text names both an evaluation and a context; nothing longer than Chromium's own ids is
+ *  noted (namedContext); its answer settles it (settleInflight), a withheld one takes it, and at
+ *  most INFLIGHT_MAX are kept, the latest. A spelling the text test misses (a JSON escape) is not
+ *  noted, and its context is not announced again: nothing is decided on the text but whether to
+ *  parse. */
 function noteInflight(agent: AgentState, t: string) {
   if (!(t.includes('"Runtime.evaluate"') || t.includes('"Runtime.callFunctionOn"'))) return;
   if (!(t.includes('"contextId"') || t.includes('"uniqueContextId"') || t.includes('"executionContextId"'))) return;
@@ -438,8 +449,21 @@ function announceAgain(ws: Ws, agent: AgentState, which: RefusedContext, block: 
   if (out !== null) { try { ws.send(out); } catch { /* closed */ } }
 }
 
-/** A withheld answer (parsed) to an evaluation that named a context: that context announced
- *  again, at most once per context during the handoff, however many answers to it are withheld. */
+/** A withheld answer (parsed): if it answers an evaluation that named a context (noteInflight),
+ *  that context announced again, at most once per context during the hold, however many answers
+ *  to it are withheld. */
+/** Chromium writes an answer as {"id":N,...} with ,"sessionId":"S"} last on a session's: read
+ *  from the text so a plain answer is not parsed for this. A miss leaves a note to be pushed out
+ *  by later ones. */
+const ANSWER_ID = /^\{"id":(\d{1,15}),/;
+const ANSWER_SESSION = /,"sessionId":"([^"\\]{1,64})"\}$/;
+function settleInflight(agent: AgentState, text: string) {
+  if (!agent.inflight.size) return;
+  const id = ANSWER_ID.exec(text);
+  if (!id) return;
+  agent.inflight.delete(contextKey(ANSWER_SESSION.exec(text.slice(-96))?.[1] ?? '', Number(id[1])));
+}
+
 function announceWithheld(ws: Ws, agent: AgentState, o: any, gateId: string) {
   const k = contextKey(typeof o.sessionId === 'string' ? o.sessionId : '', o.id);
   const named = Number.isSafeInteger(o.id) ? agent.inflight.get(k) : undefined;
@@ -485,6 +509,11 @@ function agentClient(ws: Ws, own: Own, agent: AgentState) {
       if (typeof m !== 'string') return ws.send(m);
       trackContexts(agent, m);
       const gate = activeGate(ws.data.sbxId);
+      // No hold: the record of contexts announced again during one is done with (a hold that
+      // comes back under the same id, as a fence's does, starts it afresh).
+      if (!gate && agent.announcedIn !== undefined) { agent.announced.clear(); agent.announcedIn = undefined; }
+      // An answer settles a noted evaluation; under block "all" it is withheld first (announceWithheld takes its note).
+      if (gate?.block !== 'all') settleInflight(agent, m);
       if (!gate && !own.pending.size && !own.remap.size) return ws.send(m);
       const o = parseMessage(m);
       if (ownAnswer(own, o) !== null) return 1;
@@ -499,7 +528,7 @@ function agentClient(ws: Ws, own: Own, agent: AgentState) {
         if (o !== undefined && o.method === undefined && o.id !== undefined) {
           const sent = ws.send(withheld(o, gate.id));
           // It may be the evaluate that set a context up (one in flight when the handoff began).
-          if (evaluationAnswer(o)) announceWithheld(ws, agent, o, gate.id);
+          announceWithheld(ws, agent, o, gate.id);
           return sent;
         }
       } else if (back) return ws.send(JSON.stringify(back));
@@ -597,15 +626,20 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
     return true;
   }
   const t = text(message);
-  if (tag.agent) noteInflight(tag.agent, t);
   const gate = activeGate(ws.data.sbxId);
-  if (!gate) return false;
+  // What goes on to Chromium under the agent's own id is noted (noteInflight): all of it with no
+  // hold (the gateway forwards it), and what block "input" lets through. Under block "all"
+  // evaluations are refused, and what goes on does under ids of the relay's.
+  if (!gate) { if (tag.agent) noteInflight(tag.agent, t); return false; }
   const v = gateCommand(t, { id: gate.id, block: gate.block }, tag.agent?.gate);
   if ('reply' in v) {
     try { ws.send(v.reply); } catch { /* closed */ }
     if (v.context && tag.agent) announceAgain(ws, tag.agent, v.context, gate.block);
+    return true;
   }
-  else forwardSandboxProxyMessage(ws, gate.block === 'all' ? remapped(tag.own, v.forward) : v.forward);
+  if (gate.block === 'all') { forwardSandboxProxyMessage(ws, remapped(tag.own, v.forward)); return true; }
+  if (tag.agent) noteInflight(tag.agent, v.forward);
+  forwardSandboxProxyMessage(ws, v.forward);
   return true;
 }
 
@@ -647,6 +681,7 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
 export const _test = {
   gates, sockets, pollOnce, started, ended, revoked, sweep,
   contextBudget: () => contextBudget.diagnostics(),
+  orgContextBudget: () => orgContextBudget.diagnostics(),
   markFresh() { lastPoll = Date.now(); },
   setDiscoveryStartMs(ms: number) { discoveryStartMs = ms; },
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */

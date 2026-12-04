@@ -2,8 +2,8 @@
 // what a view and a control link's commands become, what an agent's become while a handoff is
 // active, the page's own Platinum.* calls, and the guest's events on their way to a link.
 
-import { beforeEach, expect, setSystemTime, test } from 'bun:test';
-import { _test, cdpMessage, CONTEXT_BYTES_PER_SANDBOX, CONTEXT_EVENT_MAX, CONTEXTS_MAX, tagCdpSocket } from './liveRelay';
+import { beforeEach, expect, setSystemTime, spyOn, test } from 'bun:test';
+import { _test, cdpMessage, CONTEXT_BYTES_PER_ORG, CONTEXT_BYTES_PER_SANDBOX, CONTEXT_EVENT_MAX, CONTEXTS_MAX, tagCdpSocket } from './liveRelay';
 import type { HandoffRecord, LiveClaims } from './live';
 
 type Sent = { toGuest: string[]; toClient: string[]; closed?: [number, string] };
@@ -620,4 +620,96 @@ test('block "all": withheld answers do not amplify: many evaluations in flight n
   const m = s.toClient.length;
   client.send(msg({ id: 5000, sessionId: 'S', result: { result: { type: 'number', value: 1 } } }));
   expect(s.toClient.slice(m).map((x) => JSON.parse(x).method ?? 'answer')).toEqual(['answer', 'Runtime.executionContextCreated']);
+});
+
+test('what an agent can make one connection keep of its own strings is bounded: no long id is noted or carried, an answer settles its note, at most INFLIGHT_MAX wait', async () => {
+  const { ws } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const agent = ws.data.cdp.agent;
+  const kept = () => [...agent.inflight].reduce((n: number, [k, v]: [string, any]) => n + k.length + (v.uniqueContextId?.length ?? 0) + (v.sessionId?.length ?? 0), 0)
+    + [...agent.gate.refusedAction].reduce((n: number, [k, v]: [string, any]) => n + k.length + v.message.length, 0);
+  // The review's PoC (no handoff): 256 evaluates naming a 1 MiB unique context id, and 64 more on 1 MiB session ids.
+  const big = 'u'.repeat(1 << 20);
+  for (let i = 0; i < 256; i++) cdpMessage(ws, msg({ id: i + 1, method: 'Runtime.evaluate', params: { expression: '1', uniqueContextId: big + i } }));
+  for (let i = 0; i < 64; i++) cdpMessage(ws, msg({ id: 1000 + i, method: 'Runtime.evaluate', params: { expression: '1', contextId: 1 }, sessionId: big + i }));
+  expect(agent.inflight.size).toBe(0);
+  // The carry PoC: 64 refused `Input.<1 MiB>` (and 64 refused inputs on 1 MiB sessions) during a handoff.
+  const h = handoff({ id: 'hnd_M', block: 'input' });
+  _test.started(h);
+  for (let i = 0; i < 64; i++) cdpMessage(ws, msg({ id: 2000 + i, method: `Input.${'x'.repeat(1 << 20)}`, params: {}, sessionId: `S${i}` }));
+  for (let i = 0; i < 64; i++) cdpMessage(ws, msg({ id: 3000 + i, method: 'Input.insertText', params: { text: 'x' }, sessionId: big + i }));
+  _test.ended({ ...h, status: 'done' });
+  expect(agent.gate.refusedAction.size).toBe(0);
+  expect(kept()).toBe(0);
+  // Chromium's own shapes are noted, and settled by their answers, with or without a handoff.
+  cdpMessage(ws, msg({ id: 4000, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 3 }, sessionId: 'A'.repeat(32) }));
+  cdpMessage(ws, msg({ id: 4001, method: 'Runtime.evaluate', params: { expression: 'setUp()', uniqueContextId: '-4105553476254093939.-5466496442315839416' } }));
+  expect(agent.inflight.size).toBe(2);
+  client.send(msg({ id: 4000, result: { result: { type: 'object', objectId: 'o' } }, sessionId: 'A'.repeat(32) }));
+  client.send(msg({ id: 4001, result: { result: { type: 'object', objectId: 'p' } } }));
+  expect(agent.inflight.size).toBe(0);
+  _test.started({ ...h, id: 'hnd_N' });
+  cdpMessage(ws, msg({ id: 4002, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 4 }, sessionId: 'S' }));
+  expect(agent.inflight.size).toBe(1);
+  client.send(msg({ id: 4002, result: { result: { type: 'object', objectId: 'q' } }, sessionId: 'S' }));
+  expect(agent.inflight.size).toBe(0);
+  _test.ended({ ...h, id: 'hnd_N', status: 'done' });
+  // Never answered: at most INFLIGHT_MAX wait, the latest.
+  for (let i = 0; i < 1000; i++) cdpMessage(ws, msg({ id: 5000 + i, method: 'Runtime.evaluate', params: { expression: '1', contextId: 1 }, sessionId: 'S' }));
+  expect(agent.inflight.size).toBe(256);
+  expect([...agent.inflight.keys()].at(-1)).toBe('S\n5999');
+});
+
+test('one org cannot take the process\'s context budget: each org keeps at most CONTEXT_BYTES_PER_ORG, the others keep theirs, and refusals are logged', async () => {
+  const warn = spyOn(console, 'warn').mockImplementation(() => {});
+  const conns: any[] = [];
+  try {
+    const near = 'n'.repeat(CONTEXT_EVENT_MAX - 300);
+    const fill = async (org: string, sbx: string, n: number) => {
+      const o = socket(3000, sbx);
+      o.ws.data.orgId = org;
+      await tagCdpSocket(o.ws.data);
+      const c = o.ws.data.wrapClient(o.ws);
+      for (let i = 0; i < n; i++) c.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: i, origin: '://', name: near, uniqueId: `${sbx}.${i}`, auxData: { isDefault: false, type: 'isolated', frameId: 'F' } } }, sessionId: 'S' }));
+      conns.push(o.ws);
+      return o.ws.data.cdp.agent;
+    };
+    // The review's PoC: one org, many sandboxes, each connection at its cap.
+    for (let x = 0; x < 16; x++) for (let j = 0; j < 4; j++) await fill('org_attacker', `sbx_X${x}`, CONTEXTS_MAX);
+    expect(_test.orgContextBudget().busiestSandboxBytes).toBeLessThanOrEqual(CONTEXT_BYTES_PER_ORG);
+    expect(_test.orgContextBudget().heldBytes).toBeLessThanOrEqual(CONTEXT_BYTES_PER_ORG);
+    // Another org's agent still keeps its contexts.
+    const victim = await fill('org_victim', 'sbx_V', 10);
+    expect(victim.contexts.size).toBe(10);
+    expect(warn.mock.calls.some((c) => String(c[0]).startsWith('[browsers] live contexts, per org:'))).toBe(true);
+  } finally {
+    for (const w of conns) w.readyState = 3;
+    _test.sweep();
+    warn.mockRestore();
+  }
+  expect(_test.orgContextBudget().heldBytes).toBe(0);
+  expect(_test.contextBudget().heldBytes).toBe(0);
+});
+
+test('block "all": the once-per-hold record of contexts announced again starts afresh after a time with no hold, even under the same hold id (a fence\'s)', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  client.send(msg({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin: 'https://a.example', name: '', uniqueId: 'u1', auxData: { isDefault: true, type: 'default', frameId: 'F' } } }, sessionId: 'S' }));
+  const episode = () => {
+    cdpMessage(ws, msg({ id: 7, method: 'Runtime.evaluate', params: { expression: 'setUp()', contextId: 1 }, sessionId: 'S' }));
+    _test.gates.set('sbx_A', handoff({ id: 'unconfirmed', block: 'all' }));
+    const n = s.toClient.length;
+    client.send(msg({ id: 7, sessionId: 'S', result: { result: { type: 'object', objectId: 'o' } } }));
+    const out = s.toClient.slice(n).map((m) => JSON.parse(m).method ?? 'answer');
+    _test.gates.delete('sbx_A');
+    // The agent's client sees a message with no hold.
+    client.send(msg({ method: 'Page.frameStoppedLoading', params: { frameId: 'F' }, sessionId: 'S' }));
+    return out;
+  };
+  expect(episode()).toEqual(['answer', 'Runtime.executionContextCreated']);
+  expect(episode()).toEqual(['answer', 'Runtime.executionContextCreated']);
 });

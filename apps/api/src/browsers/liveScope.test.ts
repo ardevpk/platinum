@@ -4,7 +4,7 @@
 
 import { expect, setSystemTime, test } from 'bun:test';
 import {
-  CARRY_MS, filter, gateCommand, gateEvent, handoffRefuses, newGateState, parseMessage, screencastFrame, thrownAnswer, POLICIES, CONTROL_METHODS, RELAY_ANSWERS, VIEW_METHODS,
+  CARRY_MS, METHOD_MAX, SESSION_ID_MAX, UNIQUE_CONTEXT_ID_MAX, filter, gateCommand, gateEvent, handoffRefuses, newGateState, parseMessage, screencastFrame, thrownAnswer, POLICIES, CONTROL_METHODS, RELAY_ANSWERS, VIEW_METHODS,
 } from './liveScope';
 import { isLiveToken, mintLiveToken, readLiveToken, type LiveClaims } from './live';
 import { verifyPreviewToken } from '../../../edge/src/previewToken';
@@ -292,9 +292,13 @@ test('handoff block "input": a refused action carries to its session\'s next han
     send({ id: 13, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S' });
     expect(send(lookup(14, 'S'), { id: 'hnd_J', block: 'input' })).toBe(null);
     expect(st.refusedAction.size).toBe(0);
-    // Bounded: one entry per session, at most 64 sessions.
+    // Bounded: one entry per session, at most 64 sessions; none for a method or session id longer than Chromium's.
     for (let i = 0; i < 100; i++) send({ id: 100 + i, method: 'Input.insertText', params: { text: 'x' }, sessionId: `S${i}` });
     expect(st.refusedAction.size).toBe(64);
+    st.refusedAction.clear();
+    expect(send({ id: 200, method: `Input.${'x'.repeat(METHOD_MAX)}`, params: {}, sessionId: 'S' })).toHaveProperty('error');
+    expect(send({ id: 201, method: 'Input.insertText', params: { text: 'x' }, sessionId: 'S'.repeat(SESSION_ID_MAX + 1) })).toHaveProperty('error');
+    expect(st.refusedAction.size).toBe(0);
     // Judged alone (no connection state), a read is a read.
     gateCommand(JSON.stringify({ id: 15, method: 'Input.insertText', params: { text: 'x' } }), gate);
     expect(told(gateCommand(JSON.stringify(lookup(16)), gate))).toBe(null);
@@ -317,6 +321,10 @@ test('handoff block "all": a refused Runtime.evaluate names the execution contex
   expect(context({ id: 4, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', objectId: 'o', executionContextId: 9 }, sessionId: 'S' })).toBeUndefined();
   // A callFunctionOn with no object names its context (Puppeteer sets one up so).
   expect(context({ id: 6, method: 'Runtime.callFunctionOn', params: { functionDeclaration: '() => 1', executionContextId: 9 }, sessionId: 'S' })).toEqual({ sessionId: 'S', contextId: 9 });
+  // Nothing longer than Chromium's own ids: a session id over SESSION_ID_MAX, a unique context id over UNIQUE_CONTEXT_ID_MAX.
+  expect(context({ id: 7, method: 'Runtime.evaluate', params: { expression: '1', contextId: 5 }, sessionId: 'S'.repeat(SESSION_ID_MAX + 1) })).toBeUndefined();
+  expect(context({ id: 8, method: 'Runtime.evaluate', params: { expression: '1', uniqueContextId: 'u'.repeat(UNIQUE_CONTEXT_ID_MAX + 1) } })).toBeUndefined();
+  expect(context({ id: 9, method: 'Runtime.evaluate', params: { expression: '1', uniqueContextId: 'u'.repeat(UNIQUE_CONTEXT_ID_MAX) }, sessionId: 'S'.repeat(SESSION_ID_MAX) })).toEqual({ sessionId: 'S'.repeat(SESSION_ID_MAX), uniqueContextId: 'u'.repeat(UNIQUE_CONTEXT_ID_MAX) });
   expect(context({ id: 5, method: 'Runtime.evaluate', params: { expression: '1', contextId: '5' }, sessionId: 'S' })).toBeUndefined();
 });
 

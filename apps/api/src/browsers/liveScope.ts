@@ -219,6 +219,12 @@ const RETRY_LOOKUP = (m: any) => m.method === 'Runtime.callFunctionOn' && m.para
  *  this is not that retry, and goes on. */
 export const CARRY_MS = 1500;
 const CARRIED_MAX = 64;
+/** What the relay keeps of the agent's own strings: a session id (Chromium's are 32 characters),
+ *  a method name and a unique context id (Chromium's are under 50) no longer than these. A
+ *  message with a longer one is still judged and answered, but nothing of it is kept. */
+export const SESSION_ID_MAX = 64;
+export const METHOD_MAX = 64;
+export const UNIQUE_CONTEXT_ID_MAX = 128;
 
 /** What the gate keeps for one agent connection across its messages (liveRelay.ts holds one each). */
 export type GateState = {
@@ -236,20 +242,23 @@ export const newGateState = (): GateState => ({ refusedAction: new Map() });
 const sessionOf = (m: any) => (typeof m.sessionId === 'string' ? m.sessionId : '');
 
 /** The execution context an evaluation (parsed) names, with its session: a Runtime.evaluate's
- *  contextId or uniqueContextId, a Runtime.callFunctionOn's executionContextId. Playwright sends
- *  a Runtime.evaluate naming one to set a context up (its utility and injected scripts:
- *  ExecutionContext.utilityScript, FrameExecutionContext.injectedScript), Puppeteer a
- *  callFunctionOn (its PuppeteerUtil), and each keeps the outcome for the context's life: a
+ *  contextId or uniqueContextId, a Runtime.callFunctionOn's executionContextId (none when the
+ *  session id or unique context id is longer than Chromium's: SESSION_ID_MAX,
+ *  UNIQUE_CONTEXT_ID_MAX). Playwright sends a Runtime.evaluate naming one to set a context up
+ *  (its utility and injected scripts: ExecutionContext.utilityScript,
+ *  FrameExecutionContext.injectedScript), Puppeteer a callFunctionOn (its PuppeteerUtil), and
+ *  each keeps the outcome for the context's life: a
  *  refusal kept there would answer every later evaluate, click or fill in that context, after
  *  the handoff too, until the page navigates. The relay announces the context again right after
  *  a refusal, or a withheld answer, of one (liveRelay.ts), so the client starts it afresh. A
  *  callFunctionOn on an object names none: a client keeps no set-up on its outcome. */
 export type RefusedContext = { sessionId?: string; contextId?: number; uniqueContextId?: string };
 export function namedContext(m: any): RefusedContext | undefined {
+  if (typeof m?.sessionId === 'string' && m.sessionId.length > SESSION_ID_MAX) return undefined;
   const p = m?.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};
   const named = m?.method === 'Runtime.evaluate'
     ? (Number.isSafeInteger(p.contextId) ? { contextId: p.contextId as number }
-      : typeof p.uniqueContextId === 'string' ? { uniqueContextId: p.uniqueContextId as string } : undefined)
+      : typeof p.uniqueContextId === 'string' && p.uniqueContextId.length <= UNIQUE_CONTEXT_ID_MAX ? { uniqueContextId: p.uniqueContextId as string } : undefined)
     : m?.method === 'Runtime.callFunctionOn' && p.objectId === undefined && Number.isSafeInteger(p.executionContextId)
       ? { contextId: p.executionContextId as number } : undefined;
   return named && { ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}), ...named };
@@ -278,7 +287,7 @@ export function gateCommand(text: string, gate: Gate, st?: GateState): { forward
       const context = namedContext(m);
       return { reply: thrownAnswer(id, m.sessionId, message), ...(context ? { context } : {}) };
     }
-    if (st && gate.block === 'input' && RETRIED_ACTION(m.method)) {
+    if (st && gate.block === 'input' && RETRIED_ACTION(m.method) && m.method.length <= METHOD_MAX && sessionOf(m).length <= SESSION_ID_MAX) {
       const sid = sessionOf(m);
       st.refusedAction.delete(sid);
       if (st.refusedAction.size >= CARRIED_MAX) st.refusedAction.delete(st.refusedAction.keys().next().value!);
