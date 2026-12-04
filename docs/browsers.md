@@ -875,7 +875,7 @@ otherwise. So every browser you start from one profile is the same machine.
 | `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. Default: the proxy's `country` when you give one, else the country a lookup through the proxy finds. Either must be in this list; otherwise `US`. |
 | `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
 | `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
-| `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. With `windows` or `mac`, the fonts and text rendering are still Linux's, so fingerprint checkers that compare them with the OS flag the browser. Keep `linux` unless a site needs another OS. |
+| `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. With `windows`, a page finds the font names of a Windows 10 or 11 desktop and none of Linux's, but each one is drawn with a Linux face, and the text, emoji and WebGL rendering are still Linux's. Fingerprint checkers that compare the rendering with the OS still flag the browser: Fingerprint's demo calls it an anti-detect browser, and iphey calls it unreliable. With `mac`, the fonts are Linux's too. Keep `linux` unless a site needs another OS. |
 
 The fingerprint covers 200 countries. That is every ISO country of 100,000 people or more, and all
 of the EU and EEA. Each country leads with its main language, then English. Its timezones are
