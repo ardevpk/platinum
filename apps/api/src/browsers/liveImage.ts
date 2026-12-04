@@ -79,7 +79,7 @@ export function liveClassEnv(cls: LiveClass): Record<string, string> {
 
 /** Everything a live template is made of: the headless template it is derived from (its name
  *  carries the image pin and that recipe, guest code included) and the capture env. */
-export function liveRecipe(cls: LiveClass) {
+export function liveRecipe(cls: LiveClass): { parent: string; capture_env: Record<string, string> } {
   return { parent: BROWSER_TEMPLATE, capture_env: { PT_BROWSER_CAPTURE: '1', ...liveClassEnv(cls) } };
 }
 /** The class's recipe, by hash: a proof (browsers.live_image_rng_proof) is for one recipe. */

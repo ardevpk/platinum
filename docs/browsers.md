@@ -127,6 +127,19 @@ While an image is built for the first time, a create of that kind answers `503 b
 
 On a self-hosted deployment, an operator can start a build at once with `POST /v1/browsers/template` on the home region (admin only; send `{"headful": true}` for the headful image). This is optional.
 
+### Live images
+
+Live images are off by default. An operator turns them on with the config key `browsers.live_image`, or for one organization with `limits.org_overrides[org].browserLiveImage`. A live image holds a Chromium that is already running, so a create resumes it instead of starting one: on Dev, first CDP 2.99 s → 1.39 s and DOMContentLoaded 4.82 s → 2.65 s (managed US proxy, headless, n = 20, 2026-12-04).
+
+- **Which creates use one:** a headless create with the default fingerprint's user agent and languages (Linux, US English), with the managed proxy or no proxy. It has no saved profile, restricted CDP, Web Bot Auth or console events. Every other create starts from the regular image, as before.
+- **The identity:** its timezone, screen and window are set, and its first tab is made, before your client connects. The timezone is checked in that tab; if it is wrong, Chromium restarts with the right one.
+- **Random values:** Chromium's renderers and network service start again at every restore, so they draw their own random values.
+- **CPU vendors:** a live image is used on Intel hosts, and on any other vendor only after the giga check `browsers.live_image_randomness` has passed there for that image. The check records its result in `browsers.live_image_rng_proof`.
+- **Age:** live images are baked again before they are `browsers.live_image_max_age_hours` old (default 24) and are not used after that.
+- **Google sign-in:** live-image browsers run with browser sign-in off, so they send Google no sign-in device id.
+
+`POST /v1/browsers/template` with `{"live": "us-en-bare"}` or `{"live": "us-en-managed"}` bakes that class's live image now, whether the flag is on or off.
+
 ## Connect
 
 Pass the CDP URL to Playwright's `connectOverCDP`. No other setup is needed.

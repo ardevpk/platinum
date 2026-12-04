@@ -160,15 +160,15 @@ test.skipIf(!ok)('a live restore: renderers and the network service start again,
   expect(g.log()).toMatch(/live image: identity applied in \d+ ms \(zone Asia\/Tokyo, screen 1600x900, window 1600x868\)/);
   // Every renderer and the network service of the image were killed, and Chromium started new ones.
   const { before, after } = await g.procs();
-  const net = (l: { type: string }[]) => l.filter((p) => p.type.includes('NetworkService')).map((p) => p.pid);
-  const renderers = (l: { type: string }[]) => l.filter((p) => p.type.includes('--type=renderer')).map((p) => p.pid);
+  const net = (l: { pid: string; type: string }[]) => l.filter((p) => p.type.includes('NetworkService')).map((p) => p.pid);
+  const renderers = (l: { pid: string; type: string }[]) => l.filter((p) => p.type.includes('--type=renderer')).map((p) => p.pid);
   expect(net(before).length).toBe(1);
   expect(net(after).length).toBe(1);
   expect(net(after)[0]).not.toBe(net(before)[0]);
   expect(renderers(before).length).toBeGreaterThan(0);
   for (const pid of renderers(before)) expect(renderers(after)).not.toContain(pid);
   // The browser process itself goes on: its random state is the image's (image.ts LIVE_SH).
-  const browser = (l: { type: string }[]) => l.filter((p) => p.type === 'browser').map((p) => p.pid);
+  const browser = (l: { pid: string; type: string }[]) => l.filter((p) => p.type === 'browser').map((p) => p.pid);
   expect(browser(after)).toEqual(browser(before));
   expect(g.chromeExited()).toBe(false);
   console.log(`live restore: client through ${through} ms after the release`);
