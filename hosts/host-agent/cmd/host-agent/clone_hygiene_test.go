@@ -255,9 +255,12 @@ func TestCloneHygieneOrderingInTheRestorePaths(t *testing.T) {
 
 func TestStartCloneHygieneReseedsFirstThenIdentity(t *testing.T) {
 	calls := stubHygiene(t, okReseed(true), unexpected(t))
-	finish, err := startCloneHygiene("sbx_w", hygieneSharedImage)
+	finish, native, err := startCloneHygiene("sbx_w", hygieneSharedImage)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !native {
+		t.Fatal("an agent that answered the reseed itself is native")
 	}
 	out := finish()
 	if len(*calls) != 2 {
@@ -274,8 +277,29 @@ func TestStartCloneHygieneReseedsFirstThenIdentity(t *testing.T) {
 	}
 	// A reseed that fails is returned before any identity work starts.
 	calls = stubHygiene(t, func(reseedReq) (reseedResp, error) { return reseedResp{}, errors.New("EOF") }, unexpected(t))
-	if _, err := startCloneHygiene("sbx_w", hygieneSharedImage); err == nil || len(*calls) != 1 {
+	if _, _, err := startCloneHygiene("sbx_w", hygieneSharedImage); err == nil || len(*calls) != 1 {
 		t.Fatalf("err %v calls %d", err, len(*calls))
+	}
+}
+
+// The restore skips its shell MAC restamp only for a native agent, which sets
+// the MAC inside reconfigure_net. An agent that needed the staged exec for the
+// reseed predates that, so it must not be reported native.
+func TestStartCloneHygieneReportsANativeAgentOnlyWhenItAnswered(t *testing.T) {
+	stubHygiene(t,
+		func(reseedReq) (reseedResp, error) { return reseedResp{OK: false, Error: "unknown op: reseed"}, nil },
+		okReseed(true))
+	finish, native, err := startCloneHygiene("sbx_old", hygieneSharedImage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish()
+	if native {
+		t.Fatal("an agent that needed the staged exec was reported native: its clone would keep the baked MAC")
+	}
+	clone := funcBody(t, readSource(t, "snapshot.go"), "func restoreCloneFrom(")
+	if !strings.Contains(clone, "if !nativeAgent {\n\t\tsetGuestMAC(sandboxID, newMac)\n\t}") {
+		t.Fatal("restoreCloneFrom must restamp the MAC by shell exactly when the agent is not native")
 	}
 }
 
