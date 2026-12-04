@@ -61,10 +61,10 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "357f23a7200f",
+      "commit": "daed4928181e",
       "result": "pass",
-      "detail": "Local at this commit: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 33 src/compat unit files ok one process per file under bun 1.4.2 (521 pass, 0 fail); config, openapi and jsonBodyCap tests 96 pass; web docs, links and llms tests 14 pass.",
-      "source": "bunx tsc --noEmit -p apps/api; scripts/test-files.sh over src/compat; bun test src/config.*.test.ts src/openapi src/jsonBodyCap; bun test in apps/web/test (docs-python-calls, docs-links, app-docs-links, llms-txt, llms-corpus, docs-md-rewrites)"
+      "detail": "Local at this commit: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 33 src/compat unit files ok one process per file under bun 1.4.2 (521 pass, 0 fail); config, openapi and jsonBodyCap tests 96 pass; apps/web unit tests 629 pass, 0 fail; giga discovery ran 1103 tests OK.",
+      "source": "bunx tsc --noEmit -p apps/api; scripts/test-files.sh over src/compat; bun test src/config.*.test.ts src/openapi src/jsonBodyCap; cd apps/web && bun test test; cd verify/giga && python3 -m unittest discover -p 'test_*.py'"
     }
   ],
   "not_measured": [
