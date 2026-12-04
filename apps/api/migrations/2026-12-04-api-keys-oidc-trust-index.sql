@@ -1,6 +1,6 @@
 -- The keys an OIDC trust minted (oidc/service.ts: revoked together when the
 -- trust is deleted). Partial, so it holds only OIDC keys. drizzle
--- 0220_runners_compute added the column and records this index in its snapshot.
+-- 0221_runners_compute added the column and records this index in its snapshot.
 --
 -- api_keys exists (src/db/lint-migrations.ts): CONCURRENTLY, so this lives
 -- here, applied by psql outside any transaction after db:migrate, after

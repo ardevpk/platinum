@@ -1,6 +1,6 @@
 -- The expiry sweep's scan (src/sandboxTtl.ts reapExpiredSandboxes): live
 -- sandboxes with a hard lifetime, by when it ends. Partial, so it holds only the
--- rows that set ttl_seconds. drizzle 0220_runners_compute added the column and
+-- rows that set ttl_seconds. drizzle 0221_runners_compute added the column and
 -- records this index in its snapshot.
 --
 -- sandboxes exists (src/db/lint-migrations.ts): CONCURRENTLY, so this lives
