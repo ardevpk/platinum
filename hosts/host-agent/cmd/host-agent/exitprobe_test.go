@@ -360,7 +360,7 @@ func TestExitProbeOfAFailedRestoreIsBilledAndForgotten(t *testing.T) {
 	}
 	// The restore fails: no proxy entry ever held the sandbox.
 	p.restoreEnded(sbx, true)
-	if residentialCounterLive(sbx) {
+	if resiCounterHeld(sbx) {
 		t.Fatal("the failed restore left its lookup's counter live")
 	}
 	var final *meterRecord
@@ -521,7 +521,15 @@ func TestExitProbeBytesOfASandboxTornDownMidLookupAreInItsFinal(t *testing.T) {
 	if final == nil || !final.Final || final.ResidentialBytes < 500 {
 		t.Fatalf("spooled final = %+v, want the lookup's CONNECT and handshake bytes in it", final)
 	}
-	if residentialCounterLive(sbx) {
+	if resiCounterHeld(sbx) {
 		t.Fatal("the lookup started a new residential counter after its sandbox's final")
 	}
+}
+
+// resiCounterHeld is whether the sandbox has a live residential counter, read
+// off the counter map itself, whatever type the counter is.
+func resiCounterHeld(sandboxID string) bool {
+	resiCounters.Lock()
+	defer resiCounters.Unlock()
+	return resiCounters.m[sandboxID] != nil
 }

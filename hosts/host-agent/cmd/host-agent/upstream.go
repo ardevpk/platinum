@@ -212,14 +212,14 @@ func retryableUpstream(err error) bool {
 
 // connectVia opens a CONNECT tunnel to target through the proxy at u. The bytes
 // of the handshake count, because the provider bills them.
-func connectVia(u *url.URL, target string, n *atomic.Uint64) (net.Conn, error) {
+func connectVia(u *url.URL, target string, n byteAdder) (net.Conn, error) {
 	return connectViaCtx(context.Background(), u, target, n)
 }
 
 // connectViaCtx is connectVia ended by ctx as well: the dial, and the CONNECT
 // exchange, whose deadline is the earlier of ctx's and dialTimeout and whose
 // connection a cancel closes. With context.Background it is connectVia exactly.
-func connectViaCtx(ctx context.Context, u *url.URL, target string, n *atomic.Uint64) (net.Conn, error) {
+func connectViaCtx(ctx context.Context, u *url.URL, target string, n byteAdder) (net.Conn, error) {
 	d := &net.Dialer{Timeout: dialTimeout, Control: upstreamControl}
 	raw, err := d.DialContext(ctx, "tcp4", u.Host)
 	if err != nil {
@@ -286,10 +286,14 @@ func (b *bufferedConn) CloseWrite() error {
 	return b.Conn.Close()
 }
 
+// byteAdder is what a residential connection counts its bytes on: the
+// sandbox's counter (an *atomic.Uint64, or anything embedding one).
+type byteAdder interface{ Add(delta uint64) uint64 }
+
 // countingConn adds every byte moved in either direction to n.
 type countingConn struct {
 	net.Conn
-	n *atomic.Uint64
+	n byteAdder
 }
 
 func (c *countingConn) Read(p []byte) (int, error) {
