@@ -27,7 +27,9 @@
 // DNS-over-HTTPS resolvers are asked through the same exit (DOH_PROBE_URLS). Then
 // Chromium restarts with the proxy, a WebRTC policy that never sends UDP around it,
 // no QUIC, and a timezone and languages that match the exit (geo.ts); a managed one
-// also with its DNS-over-HTTPS policy (image.ts DOH_POLICY). A custom proxy that
+// also with its DNS-over-HTTPS policy (image.ts DOH_POLICY). A managed one whose
+// switches came with the create's env and are seen in the running Chromium is not
+// restarted (service.ts quickProxy). A custom proxy that
 // refuses the credentials fails the create with 400 proxy_auth_failed, one that
 // cannot be reached with 502 proxy_unreachable. A managed one whose lookup and
 // resolvers get no answer is asked once more through the same exit
@@ -270,6 +272,18 @@ const sh = async (sandboxId: string, script: string, timeoutMs = 15_000) => {
   return r;
 };
 
+/**
+ * Whether the browser's main Chromium runs with the managed proxy's switches from the create's env
+ * (image.ts LAUNCH_FLAGS_ENV). On a restore the host writes that env best-effort, so a guest can start
+ * Chromium without it. Waits up to `waitS` for the main process (the restored path checks while
+ * Chromium starts): exit 0 when it carries --disable-quic, 1 when it runs without it, 2 when none
+ * started in time. Processes are told apart by comm, never by matching this script's own text.
+ */
+export const switchesInForceCmd = (waitS = 5, proc = '/proc') => `i=0; while [ $i -lt ${Math.round(waitS * 10)} ]; do
+for d in ${proc}/[0-9]*; do n=; read -r n <"$d/comm" 2>/dev/null; [ "$n" = chromium ] || continue
+c=$(tr '\\0' ' ' <"$d/cmdline" 2>/dev/null); case "$c" in ''|*--[t]ype=*) continue;; esac
+case "$c" in *--disable-quic*) exit 0;; *) exit 1;; esac; done; i=$((i+1)); sleep 0.1; done; exit 2`;
+
 /** Kill Chromium; the supervisor starts it again within a second, reading the launch settings. */
 const RESTART_CHROMIUM = 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; true';
 
@@ -332,9 +346,11 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
  * opts.geo false: something else (the fingerprint) owns the timezone and languages. opts.follow:
  * a fingerprint that named no place is drawn again for the exit's geo (null when it cannot be),
  * and the browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
+ * opts.launch false (with opts.geo false and no follow that applies): the switches are already in
+ * Chromium's env, and the check alone runs.
  */
 export async function applyProxy(
-  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null } = {},
+  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -402,21 +418,36 @@ export async function applyProxy(
         `proxy: the residential exit reaches neither DNS-over-HTTPS resolver (${DOH_PROBE_URLS.map((u) => new URL(u).host).join(', ')}), and the browser resolves names only through them. Create the browser again for a new exit`);
     }
   }
-  // A managed proxy's Chromium resolves over HTTPS through the exit. The policy is in place
-  // before the restart below, which is when Chromium reads it (image.ts DOH_POLICY).
-  if (p.type === 'managed') {
+  // A managed proxy's Chromium resolves over HTTPS through the exit. Chromium reads the policy
+  // only when it starts (image.ts DOH_POLICY), so it goes in before each restart below. A Chromium
+  // seen running with the proxy's switches from the create's env started after the supervisor
+  // wrote the policy from that same env (image.ts DOH_ENV): it is not restarted, and its policy
+  // file is left as it read it.
+  const writeDoh = async () => {
+    if (p.type !== 'managed') return;
     const w = await execInvm(sandboxId, writeDohPolicyCmd(), 15_000);
     if ((w?.exit_code ?? 1) !== 0) throw new Error('the DNS-over-HTTPS policy could not be written into the browser');
-  }
+  };
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);
   const followed = opts.follow?.(geo) ?? null;
   if (followed) {
+    await writeDoh();
     const id = fingerprintLaunch(followed);
     await applyLaunch(sandboxId, { flags: [...launchFlags(null, p.type), ...id.flags], env: id.env, fp: id.fp });
     return { exitIp: lookup?.ip ?? null, geo, fingerprint: followed };
   }
   const withGeo = opts.geo !== false;
+  // opts.launch false: Chromium started with these switches (the create's env, image.ts
+  // LAUNCH_FLAGS_ENV), so nothing is written and Chromium is not restarted, once the running
+  // Chromium is seen to carry them. A guest whose env never arrived (a restore's best-effort env
+  // write) gets them the old way: the launch file and a restart.
+  if (opts.launch === false && !withGeo) {
+    const seen = await execInvm(sandboxId, ['sh', '-c', switchesInForceCmd()], 10_000).catch(() => null);
+    if ((seen?.exit_code ?? 1) === 0) return { exitIp: lookup?.ip ?? null, geo };
+    console.warn(`[browsers] ${sandboxId}: Chromium runs without the managed proxy's switches (check exit ${seen?.exit_code ?? 'failed'}); restarting it with them`);
+  }
+  await writeDoh();
   await applyLaunch(sandboxId, {
     flags: launchFlags(withGeo ? geo : null, p.type),
     env: withGeo ? launchEnv(geo) : [],

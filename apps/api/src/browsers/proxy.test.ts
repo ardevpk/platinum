@@ -11,9 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { BROWSER_SUPERVISOR, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, guestFiles, writeDohPolicyCmd, writeRestrictedPolicyCmd } from './image';
+import { BROWSER_SUPERVISOR, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, HEADFUL_SUPERVISOR, guestFiles, writeDohPolicyCmd, writeRestrictedPolicyCmd } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, DOH_PROBE_URLS, launchEnv, launchFlags, LOOKUP_TRIES_S, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, DOH_PROBE_URLS, launchEnv, launchFlags, LOOKUP_TRIES_S, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { browserResidential } from '../api/network';
 import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
@@ -30,13 +30,16 @@ let guestProbe: (url: string) => Answer = () => ({ exit_code: 0, stdout: '' });
 const probed: [string, string][] = [];
 const wroteFlags: string[] = [];
 // Every guest step in order: each probe's shell text, `doh` (the DoH policy write, image.ts
-// writeDohPolicyCmd), `flags` (the launch file), `restart` (Chromium killed for the supervisor).
+// writeDohPolicyCmd), `switch` (the switch check, proxy.ts switchesInForceCmd), `flags` (the
+// launch file), `restart` (Chromium killed for the supervisor).
 const steps: string[] = [];
 let dohExit = 0;
+let switchCheckExit = 0;   // what the guest's switch check answers (proxy.ts switchesInForceCmd)
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async (_sid: string, cmd: string[]) => {
+    if ((cmd[2] ?? '').includes('*--disable-quic*')) { steps.push('switch'); return { ok: true, exit_code: switchCheckExit, stdout: '' }; }
     if (cmd[3] === 'doh-policy') { steps.push('doh'); return { ok: true, exit_code: dohExit, stdout: '' }; }
     if ((cmd[2] ?? '').includes('chromium*')) steps.push('restart');
     const m = /fwd\.js probe (\S+) '([^']+)'$/.exec(cmd[2] ?? '');
@@ -314,6 +317,25 @@ test('the DNS-over-HTTPS policy: secure mode on two operators\' templates, root\
   expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual(DOH_POLICY);
 });
 
+test('a managed check with the switches already in Chromium writes nothing and restarts nothing', async () => {
+  answers({ lookup: () => say({ ok: true, status: 200, body: { ip: '198.51.100.30', country: 'US' } }) });
+  const r = await applyProxy('sbx_t', managed(), { geo: false, launch: false });
+  expect(r.exitIp).toBe('198.51.100.30');
+  expect(asked(GEO_LOOKUP_URL)).toBe(1);
+  expect(DOH_PROBE_URLS.map(asked)).toEqual([1, 1]);
+  expect(asked(EXIT_CHECK_URL)).toBe(0);
+  // The check sees the switches in Chromium: no launch file, no restart, and no DNS-over-HTTPS
+  // policy written under the running Chromium (the supervisor wrote it from the same env first).
+  expect(steps.filter((s) => !s.includes('fwd.js probe'))).toEqual(['switch']);
+  expect(wroteFlags).toEqual([]);
+  // With the geo to apply (no fingerprint), the launch file is still written: launch false is only
+  // for switches the env already carries. The policy goes in before that restart.
+  guest(() => say(LOOKUP));
+  await applyProxy('sbx_t', managed(), { geo: true, launch: false });
+  expect(wroteFlags.length).toBe(1);
+  expect(steps.filter((s) => !s.includes('fwd.js probe'))).toEqual(['doh', 'flags', 'restart']);
+});
+
 test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer passes, with no second request', async () => {
   guest(() => say(NO_ANSWER));
   const r = await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ server: 'http://p.example:3128' })));
@@ -322,6 +344,8 @@ test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer p
 });
 
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
+  // Switches a create already knows come from the env, and a launch file written later replaces them.
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) expect(sup).toContain('x=$PT_BROWSER_LAUNCH_FLAGS; [ -f $L/flags ] && x=$(cat $L/flags)');
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json');
   expect(BROWSER_SUPERVISOR).toContain('env $e HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
   expect(BROWSER_SUPERVISOR).toMatch(/\$\(cat \$R\/chromium\.flags\) .*\$\{PT_BROWSER_SCREEN:\+"--screen-info=\$PT_BROWSER_SCREEN"\} \$x &/);
@@ -545,3 +569,40 @@ test('the CDP proxy applies a launch fingerprint over the create one, read again
     expect(locales.at(-1)).toBe('de-DE');
   } finally { proxy.kill(); chrome.stop(true); }
 }, 20_000);
+
+test('the switch check reads the main Chromium by comm: carries them, runs without them, or none started', () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = require('node:fs');
+  const { join } = require('node:path');
+  const { tmpdir } = require('node:os');
+  const proc = mkdtempSync(join(tmpdir(), 'fakeproc-'));
+  const pid = (n: number, comm: string, argv: string[]) => {
+    mkdirSync(join(proc, String(n)));
+    writeFileSync(join(proc, String(n), 'comm'), comm + '\n');
+    writeFileSync(join(proc, String(n), 'cmdline'), argv.join('\0') + '\0');
+  };
+  const run = () => Bun.spawnSync(['sh', '-c', switchesInForceCmd(0.2, proc)]).exitCode;
+  try {
+    expect(Bun.spawnSync(['sh', '-n', '-c', switchesInForceCmd()]).exitCode).toBe(0);
+    // No Chromium yet: 2 once the wait is over. A shell whose text names the switch is not Chromium.
+    pid(10, 'sh', ['sh', '-c', 'chromium --disable-quic']);
+    expect(run()).toBe(2);
+    // A renderer (--type=) is not the main process; the main one without the switch: 1.
+    pid(20, 'chromium', ['/usr/bin/chromium', '--type=renderer', '--disable-quic']);
+    pid(21, 'chromium', ['/usr/bin/chromium', '--remote-debugging-port=9222']);
+    expect(run()).toBe(1);
+    rmSync(join(proc, '21'), { recursive: true });
+    pid(22, 'chromium', ['/usr/bin/chromium', '--remote-debugging-port=9222', '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-quic']);
+    expect(run()).toBe(0);
+  } finally { rmSync(proc, { recursive: true, force: true }); }
+});
+
+test('a quick managed check falls back to the launch file and a restart when Chromium runs without the switches', async () => {
+  guestProbe = () => ({ exit_code: 0, stdout: JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.31', country: 'US' } }) });
+  probed.length = 0; wroteFlags.length = 0; switchCheckExit = 1;
+  try {
+    await applyProxy('sbx_t', managed(), { geo: false, launch: false });
+    expect(wroteFlags).toEqual(['--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic']);
+    // The DNS-over-HTTPS policy goes in before that restart, as on every restart.
+    expect(steps.filter((s) => !s.includes('fwd.js probe')).slice(-4)).toEqual(['switch', 'doh', 'flags', 'restart']);
+  } finally { switchCheckExit = 0; }
+});

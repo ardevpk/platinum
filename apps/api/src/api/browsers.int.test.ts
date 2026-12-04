@@ -36,6 +36,7 @@ const moreTemplates: string[] = [];
 let cdpUp = true;
 let probes = 0;
 let listening = true;
+let switchesSeen = true;   // whether the running Chromium carries a quick managed proxy's switches
 let listens = 0;
 // The template builds the browsers module started: each lands a `building` row
 // of its name, as the real route does.
@@ -109,6 +110,11 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
       guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
       return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
+    }
+    // A quick managed proxy's check that Chromium carries its switches (proxy.ts switchesInForceCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('*--disable-quic*')) {
+      guestCalls.push({ op: 'switch-check', sandboxId, argv: cmd });
+      return { ok: true, exit_code: switchesSeen ? 0 : 1, stdout: '' };
     }
     // A restored create's check that the CDP proxy listens (image.ts proxyListeningCmd).
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) {
@@ -276,6 +282,57 @@ dbTest('a browser restored from the template image is handed out without waiting
     for (const b of [warm, slow, cold]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
   } finally { via = 'cold-boot'; cdpUp = true; listening = true; }
 });
+
+dbTest('a restored browser with a managed proxy is handed out without waiting for Chromium, after its exit check, with no restart', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    via = 'restore'; cdpUp = false; probes = 0; listens = 0; listening = true; guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"DE","timezone":"Europe/Berlin"}}';
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-proxy', proxy: { type: 'managed', country: 'de' } });
+    expect(r.status).toBe(201);
+    expect(r.body.status).toBe('running');
+    expect(r.body.proxy.exit_ip).toBe('198.51.100.21');
+    expect(listens).toBe(1);
+    // The exit was checked before the create answered (the lookup, and the DNS-over-HTTPS resolvers
+    // beside it); Chromium was neither waited for nor restarted, and its policy was left as the
+    // supervisor wrote it from the env.
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && isDoh(g.path)).map((g) => g.path)).toStrictEqual(DOH_PROBE_URLS);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_DOH).toBe('1');
+    expect(guestCalls.some((g) => g.op === 'doh-policy')).toBe(false);
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+    expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(false);
+    expect(guestCalls.filter((g) => g.op === 'switch-check').length).toBe(1);
+    // A guest whose env never arrived (a restore's best-effort env write): Chromium runs without the
+    // switches, so they go in the old way, a launch file and a restart, with the DNS-over-HTTPS
+    // policy written before it.
+    guestCalls.length = 0; switchesSeen = false;
+    const bare = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-bare', proxy: { type: 'managed', country: 'de' } });
+    expect(bare.status).toBe(201);
+    expect(guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))?.body).toContain('--disable-quic');
+    const doh = guestCalls.findIndex((g) => g.op === 'doh-policy');
+    const restart = guestCalls.findIndex((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''));
+    expect(doh).toBeGreaterThan(-1);
+    expect(restart).toBeGreaterThan(doh);
+    expect(guestCalls[doh].argv!.slice(3)).toEqual(writeDohPolicyCmd().slice(3));
+    switchesSeen = true;
+    await call(orgA, 'DELETE', `/v1/browsers/${bare.body.id}`);
+    // A dead exit (no lookup, no resolver, no exit check) still fails the restored create, and
+    // nothing is left behind.
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}'; dohAnswer = '{"ok":false,"error":"timeout"}';
+    const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-dead', proxy: { type: 'managed', country: 'de' } });
+    expect([dead.status, dead.body.code]).toEqual([500, 'proxy_exit_unreachable']);
+    // Its failed row would be another file's "the failed browser": this test removes its own.
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'warm-dead'`;
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    dohAnswer = '{"ok":true,"status":200,"body":null}';
+  }
+}, 20_000);
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);
@@ -555,9 +612,13 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   // sandboxes.reserved-metadata.test.ts and residentialProxy.test.ts).
   expect(created.service).toEqual({ browser_id: r.body.id });
   expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.20', country: 'US', timezone: 'America/Chicago', locale: 'en-US' });
-  const flags = guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))!.body!;
-  expect(flags).not.toContain('--proxy-server');
-  expect(flags).toContain('--webrtc-ip-handling-policy=disable_non_proxied_udp');
+  // The fingerprint is on and the place is named: the proxy's two switches ride on the create's env,
+  // Chromium starts with them, and no launch file is written nor Chromium restarted.
+  const env = calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars;
+  expect(env.PT_BROWSER_LAUNCH_FLAGS).toBe('--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
+  expect(env.PT_BROWSER_LAUNCH_FLAGS).not.toContain('--proxy-server');
+  expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+  expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(false);
   expect(guestCalls.some((g) => g.path?.includes('upstream.json'))).toBe(false);
   // The lookup ran straight out: the host carries it through the residential exit. It answered,
   // so beside the two DNS-over-HTTPS resolvers (asked with it) it was the only request.
@@ -565,14 +626,11 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   expect(probes.filter((g) => !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
   expect(probes.filter((g) => isDoh(g.path)).map((g) => g.path)).toStrictEqual(DOH_PROBE_URLS);
   expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
-  // Chromium resolves over HTTPS through the exit: the env names the policy for the supervisor,
-  // and the create writes it before the restart that puts the proxy's switches in.
+  // Chromium resolves over HTTPS through the exit: the env names the policy, so the supervisor
+  // wrote it before Chromium first started with the switches from the same env; the create does
+  // not write it under a running Chromium (the restart that does is in the restored test above).
   expect(created.body.envVars.PT_BROWSER_DOH).toBe('1');
-  const doh = guestCalls.findIndex((g) => g.op === 'doh-policy');
-  const restart = guestCalls.findIndex((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''));
-  expect(doh).toBeGreaterThan(-1);
-  expect(restart).toBeGreaterThan(doh);
-  expect(guestCalls[doh].argv!.slice(3)).toEqual(writeDohPolicyCmd().slice(3));
+  expect(guestCalls.some((g) => g.op === 'doh-policy')).toBe(false);
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
 
@@ -603,11 +661,14 @@ dbTest('a managed proxy whose lookup fails starts with no exit IP when a DNS-ove
     expect(r.status).toBe(201);
     expect(r.body.status).toBe('running');
     expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US', timezone: 'America/New_York', locale: 'en-US' });
-    // The lookup gets its 3 tries, cut off at 4, 6 and 8 s (proxy.ts LOOKUP_TRIES_S).
+    // The lookup gets its 3 tries, cut off at 4, 6 and 8 s (proxy.ts LOOKUP_TRIES_S), straight out.
     const probes = guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path));
     expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
     expect(probes.map((g) => g.argv![2].split(' ').slice(0, 5).join(' '))).toStrictEqual(['4', '6', '8'].map((s) => `exec timeout -k 1 ${s}`));
-    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(true);
+    expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
+    // The proxy's switches were in the create's env; nothing is written and Chromium is not restarted.
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
   }
   // ipinfo.io refuses residential addresses: its 403 crossed the exit, so nothing else is asked.
