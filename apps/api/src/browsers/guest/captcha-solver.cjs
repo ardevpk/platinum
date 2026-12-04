@@ -140,8 +140,9 @@ function burnSite(b, t, site) {
 }
 
 /** Navigations of the frames being watched, by target id (a frame's target id is its frame id): how
- *  many the proxy has passed on, and the count at the last one that went anywhere but Cloudflare's
- *  challenge platform. */
+ *  many the proxy has passed on, the count at the last one that went anywhere but Cloudflare's
+ *  challenge platform, and how many watchers use the entry (a frame attached again, after the
+ *  injector's session reconnects, gets a second watcher that shares it). */
 const navs = new Map();
 /** Every CDP event of the proxy's own session (cdp-proxy.cjs): a navigation of a watched frame,
  *  asked for (by its parent), started or committed, is counted. */
@@ -239,9 +240,12 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
   // Every command answers within cmdMs, or reads as no answer.
   const sendTimed = (method, params, session) => Promise.race([raw(method, params, session), timer(cmdMs).then(() => null)]);
   const send = sendTimed;
+  // This watcher's share of the frame's navigation count; the entry goes when its last watcher ends.
+  let nav = null;
+  const unshare = () => { if (nav && --nav.refs === 0 && navs.get(targetId) === nav) navs.delete(targetId); nav = null; };
   // How each challenge frame ended goes to the guest log (no other frame does).
-  return run().then((r) => { navs.delete(targetId); if (seen) log(`a Turnstile frame ${r.why} after ${r.clicks} click(s)`); return r; },
-    (e) => { navs.delete(targetId); throw e; });
+  return run().then((r) => { unshare(); if (seen) log(`a Turnstile frame ${r.why} after ${r.clicks} click(s)`); return r; },
+    (e) => { unshare(); throw e; });
   async function run() {
     // The session it came through is a page's when its frame tree's root has no parent.
     const tree = await send('Page.getFrameTree', {}, page);
@@ -256,14 +260,16 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
       if (!url || url === 'about:blank') { if (now() - t0 > URL_WAIT_MS) return { clicks, why: 'not a challenge frame' }; continue; }
       if (!FRAME.test(url)) return { clicks, why: seen ? 'gone' : 'not a challenge frame' };
       if (!seen) {
-        navs.set(targetId, { count: 0, foreign: 0 });
+        nav = navs.get(targetId) || { count: 0, foreign: 0, refs: 0 };
+        nav.refs++;
+        navs.set(targetId, nav);
         t0 = now();
         world = ((await send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'pt-captcha' }, page)) || {}).executionContextId || 0;
       }
       seen = true;
       if (now() - t0 < AUTO_MS || now() - last < MS_BETWEEN) continue;
       // Navigations of the frame from here on call the try off (attempt).
-      const nav0 = (navs.get(targetId) || { count: 0 }).count;
+      const nav0 = nav.count;
       const doc = await send('DOM.getDocument', { depth: -1, pierce: true }, frame);
       if (!doc) return { clicks, why: 'gone' };
       const w = readWidget(doc.root);
@@ -283,8 +289,7 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
         if (!ctl.pressed && ctl.slot) { release(browser, ctl.slot); ctl.slot = null; }
         // Pressed and not released: the release goes to the widget's frame, unawaited, so it is not left with the button down,
         // unless the frame has navigated since the checkbox was read.
-        const n = navs.get(targetId);
-        if (ctl.pressed && !ctl.released && ctl.at && !(n && n.count !== ctl.nav0)) raw('Input.dispatchMouseEvent', { type: 'mouseReleased', x: ctl.at.x, y: ctl.at.y, button: 'left', buttons: 0, clickCount: 1 }, frame);
+        if (ctl.pressed && !ctl.released && ctl.at && nav.count === ctl.nav0) raw('Input.dispatchMouseEvent', { type: 'mouseReleased', x: ctl.at.x, y: ctl.at.y, button: 'left', buttons: 0, clickCount: 1 }, frame);
         if (world) raw('Runtime.evaluate', { expression: UNWATCH_KEYS, contextId: world }, page);
         return 'stuck';
       })]));
@@ -311,14 +316,14 @@ function watch({ send: raw, page, frame, target, log = () => {}, sleep = (ms) =>
     const send = (method, params, session) => (ctl.dead ? Promise.resolve(null) : sendTimed(method, params, session));
     // Whether the frame is still the widget's: no navigation of it since the checkbox was read, and its URL, read now,
     // still Cloudflare's challenge platform. One that went elsewhere marks the site's budget to be used up (ctl.burn).
+    const moved = () => { if (nav.count === ctl.nav0) return false; if (nav.foreign > ctl.nav0) ctl.burn = true; return true; };
     const navigated = async () => {
-      const n = navs.get(targetId);
-      if (n && n.count !== ctl.nav0) { if (n.foreign > ctl.nav0) ctl.burn = true; return true; }
+      if (moved()) return true;
       const info = await send('Target.getTargetInfo', { targetId });
       const url = info && info.targetInfo ? info.targetInfo.url : null;
-      if (url && FRAME.test(url)) return false;
-      if (url) ctl.burn = true;
-      return true;
+      if (url && !FRAME.test(url)) { ctl.burn = true; return true; }
+      // A navigation passed on while the URL was read counts too.
+      return !url || moved();
     };
     const ev = async (expression, byValue = true) => world ? ((await send('Runtime.evaluate', { expression, contextId: world, returnByValue: byValue }, page)) || {}).result : undefined;
     try {

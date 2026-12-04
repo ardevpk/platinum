@@ -168,8 +168,12 @@ export const CAPTCHA_SOLVER_JS = guestFile('captcha-solver.cjs');
 export const CAPTCHA_HOLD_FILE = `${LAUNCH_DIR}/captcha-hold`;
 export const captchaHoldCmd = (untilMs: number, handoffId: string, file = CAPTCHA_HOLD_FILE): string[] => ['sh', '-c',
   'printf "%s %s\\n" "$1" "$2" >"$3.new" && chown root:root "$3.new" && chmod 644 "$3.new" && mv -f "$3.new" "$3"', 'captcha-hold', String(Math.floor(untilMs)), handoffId, file];
+/** The clear takes the file away by a rename (atomic: a write that lands after it is not touched),
+ *  deletes it if it names this handoff, and otherwise puts it back with a hard link, which fails if
+ *  a newer hold was written meanwhile (that one stays, and the older one goes). */
 export const captchaHoldClearCmd = (handoffId: string, file = CAPTCHA_HOLD_FILE): string[] => ['sh', '-c',
-  'read -r u h <"$2" 2>/dev/null && [ "$h" = "$1" ] && rm -f "$2"; exit 0', 'captcha-hold-clear', handoffId, file];
+  't="$2.clear.$$"; mv -f "$2" "$t" 2>/dev/null || exit 0; read -r u h <"$t"; [ "$h" = "$1" ] || ln "$t" "$2" 2>/dev/null; rm -f "$t"; exit 0',
+  'captcha-hold-clear', handoffId, file];
 /** What the CDP proxy logs once it has loaded the solver (guest/cdp-proxy.cjs captchaSolver). */
 export const CAPTCHA_SOLVER_LOADED = 'the CAPTCHA solver is loaded';
 /**

@@ -4,9 +4,9 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_LOADED, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, captchaSolverInstallCmd, guestFiles } from '../image';
+import { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_LOADED, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, captchaSolverInstallCmd, captchaHoldClearCmd, guestFiles } from '../image';
 
 const { watch, event, path, readWidget, browserState, FOCUS_ELSEWHERE, WATCH_KEYS, KEYED, PRESS_FORCE } = require('./captcha-solver.cjs');
 
@@ -42,11 +42,13 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
   /** A handoff's hold file (captcha-solver.cjs HOLD_FILE). */ holdFile?: string;
   /** The command and try deadlines (real ms). */ cmdMs?: number; tryMs?: number;
   /** The page sends the widget's frame to `to` once the solver sends its first `on` input: the proxy passes the navigation on
-   *  (`event`) and/or it commits (Target.getTargetInfo reads `to`). */ nav?: { on: 'mouseMoved' | 'mousePressed'; to: string; event?: boolean; commit?: boolean } }) {
+   *  (`event`) and/or it commits (Target.getTargetInfo reads `to`). */ nav?: { on: 'mouseMoved' | 'mousePressed'; to: string; event?: boolean; commit?: boolean };
+  /** The frame's target id (two watchers of one frame share it); by default one of its own. */ targetId?: string;
+  /** Runs as Target.getTargetInfo is answered, with what was sent so far. */ onInfo?: (sent: Sent[]) => void }) {
   const clock = o.clock ?? { t: 0 };
   let clicks = 0;
   const n = ++pages;
-  const page = o.page ?? `PS${n}`, frame = `FS${n}`, targetId = `F${n}`;
+  const page = o.page ?? `PS${n}`, frame = `FS${n}`, targetId = o.targetId ?? `F${n}`;
   let navigatedTo: string | null = null;
   const sent: Sent[] = [];
   let reads = 0;
@@ -61,7 +63,7 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
     if (o.hang?.(method, params, sent)) return new Promise(() => {});
     switch (method) {
       case 'Page.getFrameTree': return { frameTree: { frame: { id: 'P', url: o.top ?? 'https://shop.example.com/checkout', ...(o.pageIsFrame ? { parentId: 'X' } : {}) } } };
-      case 'Target.getTargetInfo': return { targetInfo: { targetId, type: 'iframe', url: navigatedTo !== null && o.nav?.commit ? navigatedTo : (o.url ?? (() => CHALLENGE))(t) } };
+      case 'Target.getTargetInfo': o.onInfo?.(sent); return { targetInfo: { targetId, type: 'iframe', url: navigatedTo !== null && o.nav?.commit ? navigatedTo : (o.url ?? (() => CHALLENGE))(t) } };
       case 'DOM.getDocument': return { root: widgetDoc(o.state(clicks, t)) };
       case 'DOM.getFrameOwner': return { backendNodeId: 5 };
       case 'DOM.getBoxModel': return { model: params.backendNodeId === 5 ? model(FRAME_BOX, 2) : model(CHECKBOX) };
@@ -81,7 +83,7 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
   const run = () => watch({ send, page, frame, target: { targetId, type: 'iframe', url: '', parentFrameId: 'P' },
     sleep: async (ms: number) => { clock.t += ms; }, now: () => clock.t, browser: o.browser ?? browserState(), cmdMs: o.cmdMs ?? 20, tryMs: o.tryMs ?? 150,
     holdFile: o.holdFile ?? join(tmpdir(), 'pt-no-such-hold-file') });
-  return { run, sent, page, frame, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent'), presses: () => sent.filter((s) => s.params?.type === 'mousePressed') };
+  return { run, sent, page, frame, targetId, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent'), presses: () => sent.filter((s) => s.params?.type === 'mousePressed') };
 }
 
 test('an interactive widget: after the wait for a pass without a click, one click on its checkbox, along a path in the page, pressed in its frame', async () => {
@@ -407,6 +409,60 @@ test('the widget\'s own navigation within Cloudflare\'s challenge platform durin
   expect(f.presses()).toHaveLength(1);
   expect(browser.presses.filter((p: any) => p.burn)).toEqual([]);
   expect(browser.presses).toHaveLength(1);
+});
+
+test('a navigation passed on while the frame\'s URL is read just before the press calls the press off', async () => {
+  // The proxy passes the navigation on while the solver awaits Target.getTargetInfo, whose answer still reads Cloudflare.
+  let fired = false;
+  const f = fake({ state: () => 'checkbox', onInfo: (sent) => {
+    if (fired || sent.at(-2)?.method !== 'DOM.getNodeForLocation') return;
+    fired = true;
+    event({ method: 'Page.frameStartedNavigating', params: { frameId: f.targetId, url: 'http://localhost:9/victim' } });
+  } });
+  expect(await f.run()).toEqual({ clicks: 0, why: 'navigated' });
+  expect(fired).toBe(true);
+  expect(f.presses()).toEqual([]);
+});
+
+test('two watchers of one frame (its session attached again) share its navigation count: the first ending does not blind the second', async () => {
+  const id = 'F-shared';
+  // Set from inside the fake's callback, so typed wide (TypeScript would narrow it to null here).
+  let firstDone = false, firstDoneAtMove = null as boolean | null;
+  // The first passes without a click and ends; the second, still watching, sees the page send the frame elsewhere.
+  const first = fake({ state: () => 'success', targetId: id });
+  const second = fake({ state: () => 'checkbox', targetId: id, nav: { on: 'mouseMoved', to: 'http://localhost:9/victim', event: true, commit: false },
+    hang: (m, p) => { if (firstDoneAtMove === null && m === 'Input.dispatchMouseEvent' && p.type === 'mouseMoved') firstDoneAtMove = firstDone; return false; } });
+  const b = second.run();
+  expect(await first.run()).toEqual({ clicks: 0, why: 'passed' });
+  firstDone = true;
+  expect(await b).toEqual({ clicks: 0, why: 'navigated' });
+  expect(firstDoneAtMove).toBe(true);
+  expect(second.presses()).toEqual([]);
+});
+
+test('the hold\'s clear is atomic: it removes its own handoff\'s hold, puts another\'s back, and leaves a newer one written meanwhile', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-hold-clear-'));
+  try {
+    const file = join(dir, 'captcha-hold');
+    const clear = (id: string, path = process.env.PATH) => Bun.spawnSync(captchaHoldClearCmd(id, file), { env: { ...process.env, PATH: path } }).exitCode;
+    writeFileSync(file, '100 hnd_A\n');
+    expect(clear('hnd_B')).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe('100 hnd_A\n');
+    expect(clear('hnd_A')).toBe(0);
+    expect(existsSync(file)).toBe(false);
+    expect(clear('hnd_A')).toBe(0);
+    // A newer handoff's hold lands mid-clear, just before the clear's next ln or rm (once): the newer one stays.
+    const shim = join(dir, 'bin');
+    mkdirSync(shim);
+    for (const tool of ['ln', 'rm']) {
+      const real = Bun.spawnSync(['sh', '-c', `command -v ${tool}`]).stdout.toString().trim();
+      writeFileSync(join(shim, tool), `#!/bin/sh\nif [ ! -e "${shim}/landed" ]; then : >"${shim}/landed"; printf '200 hnd_NEW\\n' >"${file}.new" && mv -f "${file}.new" "${file}"; fi\nexec ${real} "$@"\n`, { mode: 0o755 });
+    }
+    writeFileSync(file, '100 hnd_A\n');
+    expect(clear('hnd_B', `${shim}:${process.env.PATH}`)).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe('200 hnd_NEW\n');
+    expect(readdirSync(dir).sort()).toEqual(['bin', 'captcha-hold']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the frame is read again just before the press and the release: Target.getTargetInfo right before each', async () => {
