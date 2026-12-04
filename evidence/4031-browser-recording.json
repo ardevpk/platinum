@@ -1,0 +1,123 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-recording",
+  "pr": 4031,
+  "commit": "edc600b7373be293d661a58a3ab45bb6ce2b6997",
+  "claim": "Browsers record the agent's tab as H.264 MP4 with no screencast: a recorded animating page on the guest drew 54-60 fps, against 37-39 under the screencast recorder.",
+  "metrics": [
+    {
+      "name": "frames a second an animating page drew while recorded, worst 2-second window (Dev guest, Chromium 155.0.8059.84, 2 vCPU)",
+      "unit": "fps",
+      "before": 37,
+      "after": 54,
+      "n_before": 4,
+      "n_after": 15,
+      "where": "dev",
+      "source": "a node port of guest/recorder.e2e.test.ts observe() run as root in Dev browser guests through /v1/sandboxes/:id/exec, the agent on the guest's CDP proxy; before = this branch's WIP recorder.cjs (3c912c0ed, Page.startScreencast), its cast and released windows 37, 37, 39, 39 fps; after = edc600b73's recorder.cjs, 15 windows over 3 runs at 54-60 fps (58-60 without the recorder)"
+    },
+    {
+      "name": "extra guest CPU while frames are taken of a page that animates without pause",
+      "unit": "cores",
+      "before": 0.92,
+      "after": 0.26,
+      "n_before": 1,
+      "n_after": 2,
+      "where": "dev",
+      "source": "/proc/stat busy share x 2 CPUs inside a Dev guest (managed US proxy): before = Page.startScreencast at the recorder's ack rate alone, no encoder, 1.23 cores against 0.31 with nothing (3 s); after = edc600b73's whole recorder (captures, node, ffmpeg), 0.549 and 0.472 against 0.286 and 0.301 (12 s windows)"
+    },
+    {
+      "name": "extra guest CPU while recording a still page full of text",
+      "unit": "cores",
+      "after": 0.13,
+      "n": 2,
+      "where": "dev",
+      "source": "the same /proc/stat run as the row above, edc600b73's recorder on a 349 KB-JPEG text page: 0.178 and 0.190 cores against 0.059 and 0.055 without (12 s windows, 4 frames stored each)"
+    },
+    {
+      "name": "page events (visibility, focus, resize, visualViewport, media, lifecycle) while only the recorder acted",
+      "unit": "events",
+      "after": 0,
+      "n": 3,
+      "where": "dev",
+      "source": "the observe() runs of the first row with edc600b73's recorder: 0, 0, 0 events through attach, recording, a handoff hold, release and detach; across the agent's own tab switch visibilitychange hidden then visible in all 6 runs with and without it"
+    },
+    {
+      "name": "pages reading exactly the requested viewport in new tabs and contexts (4 viewports, 500x300 to 1920x1080)",
+      "unit": "pages",
+      "after": 8,
+      "n": 8,
+      "where": "local",
+      "source": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome (Chromium 159.0.8154.6) bun test src/browsers/guest/viewport.e2e.test.ts prints 'pages read [[1280,663],[1280,720],[1280,720]]' and the same for 1366x768, 1920x1080 and 500x300 (the first window is checked against Chromium 159's own 200 px frame)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/recordingGuest.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/recordingGuest.test.ts (8 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the WIP recorder.cjs from 3c912c0ed: 6 pass 2 fail; the recorder sends Page.startScreencast, Page.stopScreencast and Page.screencastFrameAck, and has no clock-step detection (stepOf is undefined)."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome (Chromium 159.0.8154.6) bun test src/browsers/guest/recorder.e2e.test.ts (8 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the WIP recorder.cjs from 3c912c0ed: the rate test reads 2.5 frames a second of a changing tab (it wants 3.5 to 5.5), and the clock-step test finds end_reason null: one recording spans the hour the clock stepped."
+    },
+    {
+      "id": "apps/api/src/browsers/recordingLifecycle.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/brwrec_disc_final (a fresh clone of the migrated platinum_test_brwrec) bun test src/browsers/recordingLifecycle.int.test.ts (7 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With resumeBrowser's releasePauseHold call and the route's viewport field removed: 5 pass 2 fail; a resume ran only 'resume' (no release-pause), and POST /v1/browsers with a viewport answered 400 instead of 201."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/viewport.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome (Chromium 159.0.8154.6) bun test src/browsers/guest/viewport.e2e.test.ts (1 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_recording.py::browsers.recording_viewport",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.recording_viewport on this PR head's bench lane (Benchmaxxer / dynamic); not run there yet",
+      "result": "not_run",
+      "fails_without_change": true,
+      "without_change": "On gh/main POST /v1/browsers refuses record and viewport as unknown keys (400), so the check fails at its create."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "edc600b7373be293d661a58a3ab45bb6ce2b6997",
+      "result": "pass",
+      "detail": "edc600b73's recorder.cjs installed by hand in Dev browser guests (Chromium 155.0.8059.84, 2 vCPU, managed US proxy; Dev runs main): 6 recordings over 3 runs, each an H.264 1280x602 MP4 that ffmpeg decodes with 0 errors, ended handoff and stopped; the page's own probe (CDP detection hits 0, 984 globals, sizes, visibility, focus) identical with and without it.",
+      "source": "POST /v1/browsers and /v1/sandboxes/:id/exec on https://api-dev.platinum.dev, 2026-12-04 UTC; the probes (guest-probe.cjs, guest-cpu.cjs) ran from the session scratchpad and are not committed"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the dynamic check browsers.recording_viewport and the light browsers.recording_contract on the lane",
+      "why": "They run on this head's bench lane pass (Benchmaxxer / dynamic), which has not picked it up yet; this file's giga row says not_run until it has."
+    },
+    {
+      "what": "create to collect to serve through a region's bucket on a deployed build",
+      "why": "Dev runs main; the lane's browsers.recording_viewport covers it end to end, and Dev after merge."
+    },
+    {
+      "what": "the window frame of the pinned Chromium through this branch's viewport on a real guest",
+      "why": "Measured on Dev through main's fingerprint windows (1080 to 937, 1048 to 905, 868 to 725: 143 px in the first tab, a new tab and a new context); browsers.recording_viewport asserts 1280x720 exactly on the lane."
+    }
+  ],
+  "rollback": "Erase the recordings first (DELETE each, or set browsers.recording_retention_days to 1 and let the sweep run), then revert the PR on main. Migration 0230 is expand-only (new tables, nullable or defaulted columns, NOT VALID check supersets) and stays.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4031",
+    "docs/browsers.md",
+    "apps/api/src/browsers/guest/recorder.cjs"
+  ]
+}
