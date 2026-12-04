@@ -24,7 +24,7 @@ import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, 
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { cfgBool, K } from '../config';
+import { cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -95,6 +95,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     // The org's own key it signs with; null = the platform's key (or not signing).
     web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    // Whether it clicks Cloudflare Turnstile checkboxes itself (guest/captcha-solver.cjs), as created.
+    solve_captchas: b.solveCaptchas,
     metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
     // How long its create took: from the request (the row is made first) to taking CDP connections.
@@ -506,15 +508,19 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
-  const inserted = await db.insert(browsers).values({
+  const insert = (q: Pick<typeof db, 'insert'>) => q.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    metadata: input.metadata ?? null,
+    metadata: input.metadata ?? null, solveCaptchas: !!input.solve_captchas,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
   }).onConflictDoNothing().returning({ id: browsers.id });
+  // A solve_captchas browser counts against the org's hourly cap, checked and taken in one go.
+  const inserted = input.solve_captchas
+    ? await db.transaction(async (tx) => { await solveCaptchasCap(tx, auth.orgId); return insert(tx); })
+    : await insert(db);
   if (!inserted.length) {
     // A concurrent create with the same key won the insert.
     const winner = await prior();
@@ -682,7 +688,27 @@ async function initialize(
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', solve_captchas: !!input.solve_captchas };
+  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+}
+
+/**
+ * How many solve_captchas browsers an org may create in any hour (config browsers.solve_captchas_per_hour).
+ * A browser's solver clicks at most 10 times an hour (guest/captcha-solver.cjs), so the cap bounds an
+ * org's clicks too, however many browsers it makes and deletes: the count takes in deleted browsers.
+ * Run in the create's insert transaction, under a lock per org, so concurrent creates cannot all
+ * pass one count. 429 solve_captchas_rate_limited, with the wait until the oldest of the hour leaves it.
+ */
+export const SOLVE_CAPTCHAS_PER_HOUR_DEFAULT = 20;
+async function solveCaptchasCap(tx: Pick<typeof db, 'execute' | 'select'>, orgId: string): Promise<void> {
+  const v = cfgNumber(K.BROWSERS_SOLVE_CAPTCHAS_PER_HOUR);
+  const cap = typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : SOLVE_CAPTCHAS_PER_HOUR_DEFAULT;
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`browsers.solve_captchas:${orgId}`}))`);
+  const [r] = await tx.select({ n: count(), oldestMs: sql<string | null>`(extract(epoch from min(${browsers.createdAt})) * 1000)::bigint` }).from(browsers)
+    .where(and(eq(browsers.orgId, orgId), eq(browsers.solveCaptchas, true), sql`${browsers.createdAt} > now() - interval '1 hour'`));
+  if ((r?.n ?? 0) < cap) return;
+  const waitS = r?.oldestMs ? Math.max(1, Math.ceil((Number(r.oldestMs) + 3_600_000 - Date.now()) / 1000)) : 3600;
+  throw new BrowserError(429, 'solve_captchas_rate_limited',
+    `this organization created ${r?.n ?? 0} browsers with solve_captchas in the last hour, its limit is ${cap}; create one with solve_captchas again in ${waitS} s`, waitS);
 }
 
 /** How long the create waits for the guest's CDP proxy to say it loaded the solver. */

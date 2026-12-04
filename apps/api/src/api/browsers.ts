@@ -132,10 +132,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
       const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
-      await audit(c, 'browser.create', on(out.body.id, true));
+      await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
     } catch (e) {
-      await audit(c, 'browser.create', on(null, false));
+      await audit(c, 'browser.create', { ...on(null, false), ...(parsed.data.solve_captchas ? { metadata: { solve_captchas: true, ...(e instanceof BrowserError ? { code: e.code } : {}) } } : {}) });
       if (e instanceof BrowserError) return refusal(c, e);
       throw e;
     }

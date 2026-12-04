@@ -903,14 +903,18 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 ```
 
 - For each widget, it waits 3 seconds for a pass without a click. Then it moves the mouse to the checkbox the way a hand does and clicks. It tries up to three times, 8 seconds apart.
-- It never reads the token, and the page's own scripts see no code of it. The page gets ordinary mouse events, as from a person's mouse.
+- It never reads the token, and the page's own scripts see no code of it. The page gets ordinary mouse events, as from a person's mouse: the mouse moves in whole pixels, and the press has a mouse button's pressure.
 - It presses only when the widget itself is under the pointer, as a real click finds it, at the very pixel it presses: twice just before the press and again before the release. A page that lays another site's button over the checkbox, or makes the widget click-through over one, gets no click.
+- The press goes to the widget's own frame, so a page cannot steer it to another frame, even one it shows over the widget only while it draws.
 - The browser gets at most three clicks a minute and ten an hour, across all its tabs and popups, and at most five an hour for one site. One widget at a time moves the mouse, and a tab that does not answer within a few seconds is left alone, so it cannot hold up the others. A tab in the background is not clicked.
-- While your client types into the page, it waits. After its click, the focus goes back to where it was.
+- While your client types into the page or into a field in one of the page's own frames, or presses the mouse, it waits. It does not click while the focus is in another site's frame, whose keys it cannot see.
+- After its click, the focus stays in the widget, as a person's click leaves it. If your client was typing just before, the focus goes back to its field.
+- During a [handoff](#hand-off-to-a-person), it clicks nothing, and a click it has started stops before the press.
 - It does not solve reCAPTCHA, hCaptcha or GeeTest. It does not solve a widget inside another site's frame, or one on a `cloudflare.com` page (the widget is then part of the page, not a frame of its own).
 - In the dashboard, select **Browsers**, then **New browser**, then **Solve CAPTCHAs automatically**.
-- The create's answer says `"solve_captchas": true`. The setting is fixed at create.
+- The create's answer, `GET /v1/browsers/{id}` and the list say `"solve_captchas": true`. The setting is fixed at create.
 - `400` with `web_bot_auth: true`, or with `fingerprint: false`. `500 browser_init_failed` when the solver cannot be set up in the browser; the create never answers `"solve_captchas": true` for a browser that does not run it.
+- An organization creates at most 20 browsers with `solve_captchas` in any hour, deleted ones included. Past that, the create answers `429 solve_captchas_rate_limited` with `Retry-After`. The installation sets the number with `browsers.solve_captchas_per_hour`.
 - On Dev, with a Playwright client that never clicks, headless browsers passed the managed Turnstile widget 30 of 30 and the challenge page 38 of 40, with and without the managed proxy. In both challenge misses the checkbox was ticked and Cloudflare had not answered after 40 seconds. Headful browsers with the managed proxy passed the widget 24 of 27 and the challenge page 22 of 30. They missed while the 2 GB browser was short of memory and Chromium was stopped to free it.
 
 ### Web Bot Auth browsers never solve
@@ -1178,6 +1182,7 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `browser_init_failed` | 500 | The browser did not become ready. Nothing is left behind; create again. |
+| `solve_captchas_rate_limited` | 429 | Your organization created its hourly limit of browsers with `solve_captchas`. Retry after `Retry-After` seconds, or create one without it. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |

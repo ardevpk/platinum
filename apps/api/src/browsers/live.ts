@@ -35,6 +35,8 @@ import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
 import { BrowserError, cdpUrl } from './service';
+import { execInvm } from '../invmAgent';
+import { CAPTCHA_HOLD_CLEAR_CMD, captchaHoldCmd } from './image';
 import type { HandoffBlock, LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
@@ -149,9 +151,11 @@ export type HandoffStatus = 'active' | 'done' | 'failed' | 'timeout';
 export type HandoffRecord = {
   id: string; browser_id: string; org_id: string; sandbox_id: string; status: HandoffStatus; block: HandoffBlock;
   instructions: string | null; link_id: string; started_at: string; expires_at: string; ended_at: string | null; note: string | null;
+  /** The browser has solve_captchas: its solver is held for the handoff (captchaHold). */
+  captcha_hold?: boolean;
 };
 /** What a read shows: no link id, no org. */
-export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id'>;
+export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id' | 'captcha_hold'>;
 export const handoffView = (r: HandoffRecord): HandoffView => ({
   id: r.id, status: r.status, block: r.block, instructions: r.instructions,
   started_at: r.started_at, expires_at: r.expires_at, ended_at: r.ended_at, note: r.note,
@@ -166,6 +170,23 @@ let onEnded: ((r: HandoffRecord) => void) | undefined;
 let onRevoked: ((sandboxId: string, linkId: string) => void) | undefined;
 export function onHandoffChange(h: { started: typeof onStarted; ended: typeof onEnded; revoked: typeof onRevoked }) {
   onStarted = h.started; onEnded = h.ended; onRevoked = h.revoked;
+}
+
+/**
+ * A solve_captchas browser's solver makes no try while a person has the browser: its guest gets the
+ * handoff's end in image.ts CAPTCHA_HOLD_FILE at the start, and loses the file at the end
+ * (`untilMs` null). Best effort, and never fails the handoff: a guest that cannot be reached (a
+ * paused browser) misses it, and the solver also calls a try off on any press it did not send. The
+ * file names the handoff's end, past which it holds nothing, so a timeout needs no write.
+ */
+async function captchaHold(sandboxId: string, untilMs: number | null): Promise<void> {
+  const what = untilMs === null ? 'cleared' : 'written';
+  try {
+    const r = await execInvm(sandboxId, untilMs === null ? CAPTCHA_HOLD_CLEAR_CMD : captchaHoldCmd(untilMs), 10_000);
+    if ((r?.exit_code ?? 1) !== 0) console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what} (exit ${r?.exit_code ?? 'none'})`);
+  } catch (e) {
+    console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what}: ${(e as Error).message}`);
+  }
 }
 
 const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
@@ -189,6 +210,7 @@ export async function expireHandoff(sandboxId: string): Promise<HandoffRecord | 
       actorType: 'system', status: 'ok', metadata: { handoff_id: ended.id, status: 'timeout' },
     });
     onEnded?.(ended);
+    if (ended.captcha_hold) void captchaHold(ended.sandbox_id, null);
   }
   return ended;
 }
@@ -224,6 +246,7 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     id: hid, browser_id: row.id, org_id: row.orgId, sandbox_id: sid, status: 'active', block: input.block,
     instructions: input.instructions?.trim() || null, link_id: link.id,
     started_at: started.toISOString(), expires_at: new Date(expiresAt * 1000).toISOString(), ended_at: null, note: null,
+    ...(row.solveCaptchas ? { captcha_hold: true } : {}),
   };
   const won = rowsOf(await db.execute(sql`
     INSERT INTO region_state (key, value, updated_by, updated_at)
@@ -235,6 +258,8 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     const cur = await readHandoff(sid, row.id);
     throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
   }
+  // Before the person gets the link: the solver holds off from here.
+  if (rec.captcha_hold) await captchaHold(sid, expiresAt * 1000);
   onStarted?.(rec);
   return { handoff: handoffView(rec), ...link };
 }
@@ -264,6 +289,7 @@ export async function endHandoff(
     metadata: { handoff_id: ended.id, status: result, via: actor.via },
   });
   onEnded?.(ended);
+  if (ended.captcha_hold) void captchaHold(ended.sandbox_id, null);
   return ended;
 }
 

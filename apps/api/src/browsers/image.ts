@@ -160,6 +160,14 @@ export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
  *  and the CDP proxy loads it from here (guest/captcha-solver.cjs). */
 export const CAPTCHA_SOLVER_FILE = `${LAUNCH_DIR}/captcha-solver.cjs`;
 export const CAPTCHA_SOLVER_JS = guestFile('captcha-solver.cjs');
+/** While a person has the browser (a handoff, live.ts): the control plane writes the handoff's end
+ *  (epoch ms) here, root's, and removes it when the handoff ends; the solver makes no try while it
+ *  holds (guest/captcha-solver.cjs HOLD_FILE). Past that end it holds nothing, so a handoff that
+ *  times out, or a guest the removal never reached, lets go by itself. */
+export const CAPTCHA_HOLD_FILE = `${LAUNCH_DIR}/captcha-hold`;
+export const captchaHoldCmd = (untilMs: number): string[] => ['sh', '-c',
+  'printf %s "$1" >"$2.new" && chown root:root "$2.new" && chmod 644 "$2.new" && mv -f "$2.new" "$2"', 'captcha-hold', String(Math.floor(untilMs)), CAPTCHA_HOLD_FILE];
+export const CAPTCHA_HOLD_CLEAR_CMD: string[] = ['rm', '-f', CAPTCHA_HOLD_FILE];
 /** What the CDP proxy logs once it has loaded the solver (guest/cdp-proxy.cjs captchaSolver). */
 export const CAPTCHA_SOLVER_LOADED = 'the CAPTCHA solver is loaded';
 /**

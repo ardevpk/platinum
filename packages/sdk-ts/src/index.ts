@@ -1013,6 +1013,8 @@ export interface Browser {
   usage?: BrowserUsage | null;
   /** Whether the browser signs its requests (Web Bot Auth). */
   web_bot_auth: boolean;
+  /** Whether the browser clicks Cloudflare Turnstile checkboxes itself (`solve_captchas` at create). Never changes. */
+  solve_captchas?: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
   /** Set when `status` is `failed` or `unresponsive`. */
@@ -1154,8 +1156,6 @@ export interface BrowserWithCdp extends Browser {
   cdp_url_expires_at: string;
   /** On the create's answer: what a holder of a CDP URL may do. Never changes. */
   cdp_access?: 'full' | 'restricted';
-  /** On the create's answer: whether the browser clicks Cloudflare Turnstile checkboxes itself. Never changes. */
-  solve_captchas?: boolean;
 }
 
 export interface BrowserCreateOptions {
@@ -1194,7 +1194,8 @@ export interface BrowserCreateOptions {
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
   /** The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, for
-   *  any client. Not reCAPTCHA, hCaptcha or GeeTest. 400 with `web_bot_auth` or `fingerprint: false`. Default false. */
+   *  any client. Not reCAPTCHA, hCaptcha or GeeTest. 400 with `web_bot_auth` or `fingerprint: false`;
+   *  429 `solve_captchas_rate_limited` past the organization's hourly limit of such browsers. Default false. */
   solve_captchas?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;

@@ -508,6 +508,10 @@
             "type": "boolean",
             "description": "Whether the browser signs its requests (Web Bot Auth)."
           },
+          "solve_captchas": {
+            "type": "boolean",
+            "description": "Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes."
+          },
           "last_error": {
             "type": [
               "string",
@@ -559,6 +563,7 @@
           "region",
           "idle_timeout_minutes",
           "web_bot_auth",
+          "solve_captchas",
           "last_error",
           "created_at",
           "updated_at",
@@ -725,10 +730,6 @@
                   "restricted"
                 ],
                 "description": "On the create's answer: what a holder of a CDP URL may do, as created. It never changes."
-              },
-              "solve_captchas": {
-                "type": "boolean",
-                "description": "On the create's answer: whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes."
               }
             },
             "required": [
@@ -7926,7 +7927,7 @@
                   "solve_captchas": {
                     "type": "boolean",
                     "default": false,
-                    "description": "The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create. 400 with web_bot_auth or fingerprint false. Sites' terms may forbid automated solving."
+                    "description": "The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create, and shown on every read. While a handoff is active the browser clicks nothing. An organization creates at most browsers.solve_captchas_per_hour of these in any hour (20 unless the installation sets otherwise), deleted ones counted: 429 solve_captchas_rate_limited with Retry-After past it. 400 with web_bot_auth or fingerprint false. Sites' terms may forbid automated solving."
                   },
                   "metadata": {
                     "type": "object",

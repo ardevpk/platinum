@@ -6,7 +6,7 @@
 // skipped without PT_CAPTCHA_E2E=1, like the other tests that reach Cloudflare.
 
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../image';
@@ -62,6 +62,23 @@ const site = Bun.serve({
     // Loops forever from its first mouse move: a try there never gets an answer.
     if (u.pathname === '/busy') return html(`<body style="margin:40px">${widget}<script>addEventListener('mousemove', () => { for (;;) {} }, { once: true });</script></body>`);
     if (u.pathname === '/typing') return html(`<body style="margin:40px">${widget}<input id="t" style="margin-top:20px;width:400px"></body>`);
+    // Another site's frame over the widget only while a frame is drawn: on in requestAnimationFrame, off in a task queued
+    // from it (it runs after the paint). A hit test between frames finds the widget; a press routed from the page went to
+    // the overlay, the last thing drawn there.
+    const flicker = (style: string, on: string, off: string) => `<body style="margin:40px">${widget}<iframe id="v" src="http://localhost:${u.port}/victim"
+      style="position:absolute;left:0;top:0;width:460px;height:200px;border:0;z-index:9;${style}"></iframe><script>
+      const v = document.getElementById('v');
+      const tick = () => { ${on}; setTimeout(() => { ${off}; }, 0); requestAnimationFrame(tick); };
+      requestAnimationFrame(tick);</script></body>`;
+    if (u.pathname === '/flicker-transform') return html(flicker('transform:translateX(-5000px)', "v.style.transform = 'none'", "v.style.transform = 'translateX(-5000px)'"));
+    if (u.pathname === '/flicker-pe') return html(flicker('pointer-events:none;opacity:0.01', "v.style.pointerEvents = 'auto'", "v.style.pointerEvents = 'none'"));
+    // Records the page's own pointer moves (the approach crosses the page before the frame).
+    if (u.pathname === '/moves') return html(`<body style="margin:40px">${widget}<script>window.__m = []; addEventListener('pointermove', (e) => window.__m.push([e.clientX, e.clientY, e.isTrusted]));</script></body>`);
+    // A field with the focus that nobody types into.
+    if (u.pathname === '/focused') return html(`<body style="margin:40px">${widget}<input id="t" autofocus style="margin-top:20px;width:400px"></body>`);
+    // A field in a same-site frame.
+    if (u.pathname === '/inner-field') return html('<body style="margin:0"><input id="t" style="width:380px"></body>');
+    if (u.pathname === '/typing-frame') return html(`<body style="margin:40px">${widget}<iframe id="f" src="/inner-field" style="margin-top:20px;width:400px;height:40px;border:0"></iframe></body>`);
     return html(`<body style="margin:40px">${widget}</body>`);
   },
 });
@@ -81,9 +98,11 @@ async function cdp(url: string) {
 /** Starts Chromium and the proxy (with the solver file or without), opens the page, and waits up to `ms` for a token.
  *  `during(send, sessionId)` runs alongside, as a client typing into the page would. */
 async function tokenAfter(withSolver: boolean, ms: number, path = '/', during?: (send: (m: string, p?: object, s?: string) => Promise<any>, s: string) => Promise<void>,
-  /** A page opened first in a tab of its own (`newWindow`: in a window of its own, so it stays visible). */ first?: { path: string; newWindow?: boolean }): Promise<number> {
+  /** A page opened first in a tab of its own (`newWindow`: in a window of its own, so it stays visible). */ first?: { path: string; newWindow?: boolean },
+  /** What a handoff's hold file says (captcha-solver.cjs HOLD_FILE), when there is one. */ hold?: string): Promise<number> {
   const port = 43000 + Math.floor(Math.random() * 2000);
   const profile = mkdtempSync(join(tmpdir(), 'pt-solver-test-')); dirs.push(profile);
+  if (hold !== undefined) writeFileSync(join(profile, 'captcha-hold'), hold);
   const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
   const env = { ...process.env, ...fingerprintEnv(fingerprintFor('solver-e2e', { country: 'US' }, version)) } as Record<string, string>;
   const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
@@ -93,7 +112,7 @@ async function tokenAfter(withSolver: boolean, ms: number, path = '/', during?: 
     env: { ...env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1',
       PT_CAPTCHA_SOLVER_FILE: withSolver ? join(import.meta.dir, 'captcha-solver.cjs') : join(profile, 'none.cjs'),
       // Each browser its own click history (the cap is per browser; every test page is the same site).
-      PT_CAPTCHA_STATE: join(profile, 'captcha-clicks.json') },
+      PT_CAPTCHA_STATE: join(profile, 'captcha-clicks.json'), PT_CAPTCHA_HOLD_FILE: join(profile, 'captcha-hold') },
     stdout: 'ignore', stderr: 'inherit',
   });
   procs.push(c1, c2);
@@ -137,6 +156,56 @@ test.skipIf(!run)('another site\'s frame laid over the widget gets no click: fro
   expect(await tokenAfter(true, 25_000, '/overlay')).toBe(0);
   expect(await tokenAfter(true, 25_000, '/overlay-late')).toBe(0);
   expect(victimClicks).toBe(0);
+}, 90_000);
+
+test.skipIf(!run)('another site\'s frame shown over the widget only while frames are drawn gets no click: the press goes to the widget\'s own frame, which passes', async () => {
+  victimClicks = 0;
+  expect(await tokenAfter(true, 40_000, '/flicker-transform')).toBeGreaterThan(0);
+  expect(await tokenAfter(true, 40_000, '/flicker-pe')).toBeGreaterThan(0);
+  expect(victimClicks).toBe(0);
+}, 100_000);
+
+test.skipIf(!run)('while a handoff holds the browser nothing clicks; a hold that runs out lets go by itself', async () => {
+  expect(await tokenAfter(true, 20_000, '/', undefined, undefined, String(Date.now() + 3_600_000))).toBe(0);
+  expect(await tokenAfter(true, 45_000, '/', undefined, undefined, String(Date.now() + 12_000))).toBeGreaterThan(0);
+}, 90_000);
+
+test.skipIf(!run)('the approach the page sees moves in whole pixels, every move trusted', async () => {
+  let m: [number, number, boolean][] = [];
+  const tok = await tokenAfter(true, 30_000, '/moves', async (send, s) => {
+    await Bun.sleep(20_000);
+    m = JSON.parse((await send('Runtime.evaluate', { expression: 'JSON.stringify(window.__m)', returnByValue: true }, s))?.result?.value ?? '[]');
+  });
+  expect(tok).toBeGreaterThan(0);
+  expect(m.length).toBeGreaterThanOrEqual(5);
+  expect(m.filter(([x, y, t]) => !Number.isInteger(x) || !Number.isInteger(y) || !t)).toEqual([]);
+}, 60_000);
+
+test.skipIf(!run)('with nobody typing, the focus stays in the widget after its click, as a person\'s click leaves it', async () => {
+  let active = '';
+  const tok = await tokenAfter(true, 30_000, '/focused', async (send, s) => {
+    await Bun.sleep(20_000);
+    active = (await send('Runtime.evaluate', { expression: 'document.activeElement && document.activeElement.id', returnByValue: true }, s))?.result?.value ?? '';
+  });
+  expect(tok).toBeGreaterThan(0);
+  expect(active).not.toBe('t');
+}, 60_000);
+
+test.skipIf(!run)('a client typing into a field in a same-site frame keeps every key: the click waits until it stops', async () => {
+  const typed = 'pack my box with five dozen liquor jugs 0123456789';
+  let value = '';
+  const tok = await tokenAfter(true, 45_000, '/typing-frame', async (send, s) => {
+    for (let i = 0; i < 50; i++) {
+      const ok = (await send('Runtime.evaluate', { expression: `(() => { const d = document.getElementById('f') && document.getElementById('f').contentDocument; const t = d && d.getElementById('t'); if (!t) return false; t.focus(); return d.activeElement === t; })()`, returnByValue: true }, s))?.result?.value;
+      if (ok) break;
+      await Bun.sleep(100);
+    }
+    for (const ch of typed) { await send('Input.insertText', { text: ch }, s); await Bun.sleep(120); }
+    await Bun.sleep(12_000);
+    value = (await send('Runtime.evaluate', { expression: 'document.getElementById("f").contentDocument.getElementById("t").value', returnByValue: true }, s))?.result?.value ?? '';
+  });
+  expect(value).toBe(typed);
+  expect(tok).toBeGreaterThan(0);
 }, 90_000);
 
 test.skipIf(!run)('a client typing into the page keeps every key: the click waits until it stops, and the focus goes back to the field', async () => {

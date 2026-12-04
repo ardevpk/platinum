@@ -990,6 +990,62 @@ dbTest('solve_captchas: the create writes the solver into the guest, root\'s, an
   }
 }, 30_000);
 
+dbTest('solve_captchas is stored: reads and the list show it; an org creates at most browsers.solve_captchas_per_hour an hour, deleted ones counted; audited', async () => {
+  const { flushAudit } = await import('../audit');
+  const { __setConfigValueForTest } = await import('../config');
+  await setFlag(true);
+  bootState = 'running';
+  const org = await makeOrg(pg);
+  __setConfigValueForTest(K.BROWSERS_SOLVE_CAPTCHAS_PER_HOUR, 2);
+  try {
+    const a = await call(org, 'POST', '/v1/browsers', { solve_captchas: true });
+    const plain = await call(org, 'POST', '/v1/browsers', {});
+    expect([a.status, plain.status]).toEqual([201, 201]);
+    // Stored on the browser: GET and the list say it, not only the create's answer.
+    expect((await call(org, 'GET', `/v1/browsers/${a.body.id}`)).body.solve_captchas).toBe(true);
+    expect((await call(org, 'GET', `/v1/browsers/${plain.body.id}`)).body.solve_captchas).toBe(false);
+    const list = await call(org, 'GET', '/v1/browsers');
+    expect(Object.fromEntries(list.body.rows.map((b: any) => [b.id, b.solve_captchas]))).toEqual({ [a.body.id]: true, [plain.body.id]: false });
+    const [row] = await pg`SELECT solve_captchas FROM browsers WHERE id = ${a.body.id}`;
+    expect(row.solve_captchas).toBe(true);
+    // A deleted one still counts: making and deleting browsers does not reset the hour.
+    expect((await call(org, 'DELETE', `/v1/browsers/${a.body.id}`)).status).toBeLessThan(300);
+    const b = await call(org, 'POST', '/v1/browsers', { solve_captchas: true });
+    expect(b.status).toBe(201);
+    calls.length = 0;
+    const over = await call(org, 'POST', '/v1/browsers', { solve_captchas: true });
+    expect(over.status).toBe(429);
+    expect(over.body.code).toBe('solve_captchas_rate_limited');
+    expect(Number(over.headers.get('retry-after'))).toBeGreaterThan(0);
+    // Refused before anything was made; a browser without solve_captchas is not held by it.
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/')).toBe(false);
+    expect((await call(org, 'POST', '/v1/browsers', {})).status).toBe(201);
+    // An hour later the oldest leaves the count.
+    await pg`UPDATE browsers SET created_at = now() - interval '61 minutes' WHERE id = ${a.body.id}`;
+    expect((await call(org, 'POST', '/v1/browsers', { solve_captchas: true })).status).toBe(201);
+    // Concurrent creates cannot all pass one count: at the cap, three at once make none.
+    const many = await Promise.all([0, 1, 2].map(() => call(org, 'POST', '/v1/browsers', { solve_captchas: true })));
+    expect(many.map((r) => r.status)).toEqual([429, 429, 429]);
+    // 0 = none at all.
+    await pg`UPDATE browsers SET created_at = now() - interval '2 hours' WHERE org_id = ${org}`;
+    __setConfigValueForTest(K.BROWSERS_SOLVE_CAPTCHAS_PER_HOUR, 0);
+    expect((await call(org, 'POST', '/v1/browsers', { solve_captchas: true })).status).toBe(429);
+    // Each create says in the audit whether it asked for solve_captchas, the refusals with their code.
+    await flushAudit();
+    const audits = await pg`SELECT status, metadata FROM audit_events WHERE org_id = ${org} AND action = 'browser.create' ORDER BY created_at`;
+    const asked = audits.filter((r: any) => r.metadata?.solve_captchas === true);
+    expect(asked.filter((r: any) => r.status === 'ok')).toHaveLength(3);
+    expect(asked.filter((r: any) => r.status === 'error').map((r: any) => r.metadata.code)).toEqual(Array(5).fill('solve_captchas_rate_limited'));
+    expect(audits.filter((r: any) => !r.metadata?.solve_captchas)).toHaveLength(2);
+  } finally {
+    __setConfigValueForTest(K.BROWSERS_SOLVE_CAPTCHAS_PER_HOUR, undefined);
+    await pg`DELETE FROM browsers WHERE org_id = ${org}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+    await cleanupOrg(pg, org);
+  }
+}, 60_000);
+
 dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that signs until the browser is deleted', async () => {
   const { webBotAuthRoute } = await import('../browsers/webBotAuth');
   const { WBA_CONFIG } = await import('../browsers/image');

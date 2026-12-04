@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_LOADED, BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD, captchaSolverInstallCmd, guestFiles } from '../image';
 
-const { watch, path, readWidget, browserState } = require('./captcha-solver.cjs');
+const { watch, path, readWidget, browserState, FOCUS_ELSEWHERE, WATCH_KEYS, PRESS_FORCE } = require('./captcha-solver.cjs');
 
 const CHALLENGE = 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/light/fbE/new/normal/auto/';
 const FRAME_BOX = { x: 40, y: 250, w: 300, h: 65 };
@@ -37,10 +37,14 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
   hit?: (sent: Sent[], at: { x: number; y: number }) => number; typing?: (t: number) => boolean; page?: string; browser?: any; clock?: { t: number }; log?: Sent[];
   /** The page's scroll offset at each read (n counts the reads). */ scrollY?: (n: number) => number;
   /** A command the tab never answers (a background tab's input, a page that loops). */ hang?: (method: string, params: any, sent: Sent[]) => boolean;
-  hidden?: boolean; top?: string }) {
+  hidden?: boolean; top?: string;
+  /** The focus is in another site's frame (FOCUS_ELSEWHERE). */ focusElsewhere?: (t: number) => boolean;
+  /** A handoff's hold file (captcha-solver.cjs HOLD_FILE). */ holdFile?: string;
+  /** The command and try deadlines (real ms). */ cmdMs?: number; tryMs?: number }) {
   const clock = o.clock ?? { t: 0 };
   let clicks = 0;
-  const page = o.page ?? `PS${++pages}`;
+  const n = ++pages;
+  const page = o.page ?? `PS${n}`, frame = `FS${n}`;
   const sent: Sent[] = [];
   let reads = 0;
   const send = async (method: string, params: any = {}, session?: string): Promise<any> => {
@@ -61,38 +65,50 @@ function fake(o: { state: (clicks: number, t: number) => 'checkbox' | 'verifying
         if (params.expression === 'document.activeElement') return { result: { type: 'object', subtype: 'node', objectId: 'focused-input' } };
         if (params.expression === 'window.__ptKey === true') return { result: { type: 'boolean', value: (o.typing ?? (() => false))(t) } };
         if (params.expression === 'document.visibilityState') return { result: { type: 'string', value: o.hidden ? 'hidden' : 'visible' } };
+        if (params.expression === FOCUS_ELSEWHERE) return { result: { type: 'boolean', value: (o.focusElsewhere ?? (() => false))(t) } };
         return { result: { type: 'undefined' } };
       case 'Input.dispatchMouseEvent': if (params.type === 'mouseReleased') clicks++; return {};
       default: return {};
     }
   };
-  const run = () => watch({ send, page, frame: 'FS', target: { targetId: 'F', type: 'iframe', url: '', parentFrameId: 'P' },
-    sleep: async (ms: number) => { clock.t += ms; }, now: () => clock.t, browser: o.browser ?? browserState(), cmdMs: 20, tryMs: 150 });
-  return { run, sent, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent'), presses: () => sent.filter((s) => s.params?.type === 'mousePressed') };
+  const run = () => watch({ send, page, frame, target: { targetId: 'F', type: 'iframe', url: '', parentFrameId: 'P' },
+    sleep: async (ms: number) => { clock.t += ms; }, now: () => clock.t, browser: o.browser ?? browserState(), cmdMs: o.cmdMs ?? 20, tryMs: o.tryMs ?? 150,
+    holdFile: o.holdFile ?? join(tmpdir(), 'pt-no-such-hold-file') });
+  return { run, sent, page, frame, input: () => sent.filter((s) => s.method === 'Input.dispatchMouseEvent'), presses: () => sent.filter((s) => s.params?.type === 'mousePressed') };
 }
 
-test('an interactive widget: after the wait for a pass without a click, one click on its checkbox, along a path, in the page', async () => {
+test('an interactive widget: after the wait for a pass without a click, one click on its checkbox, along a path in the page, pressed in its frame', async () => {
   const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox') });
   expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
   const ev = f.input();
-  expect(new Set(ev.map((e) => e.session)).size).toBe(1);
-  expect(ev[0].session).toMatch(/^PS\d+$/);
   const moves = ev.filter((e) => e.params.type === 'mouseMoved');
   const press = ev.find((e) => e.params.type === 'mousePressed')!, release = ev.find((e) => e.params.type === 'mouseReleased')!;
+  // The moves go to the page; the press and the release to the widget's own frame.
+  expect(new Set(moves.map((e) => e.session))).toEqual(new Set([f.page]));
+  expect([press.session, release.session]).toEqual([f.frame, f.frame]);
   expect(moves.length).toBeGreaterThanOrEqual(10);
-  // The press lands on the checkbox: the frame's box in the page plus the checkbox's box in the frame.
-  const cx = FRAME_BOX.x + CHECKBOX.x, cy = FRAME_BOX.y + CHECKBOX.y;
+  // The press lands on the checkbox, at the point in the frame: the checkbox's box in the frame.
   for (const e of [press, release]) {
-    expect(e.params.x).toBeGreaterThan(cx); expect(e.params.x).toBeLessThan(cx + CHECKBOX.w);
-    expect(e.params.y).toBeGreaterThan(cy); expect(e.params.y).toBeLessThan(cy + CHECKBOX.h);
+    expect(e.params.x).toBeGreaterThan(CHECKBOX.x); expect(e.params.x).toBeLessThan(CHECKBOX.x + CHECKBOX.w);
+    expect(e.params.y).toBeGreaterThan(CHECKBOX.y); expect(e.params.y).toBeLessThan(CHECKBOX.y + CHECKBOX.h);
   }
-  expect(press.params).toMatchObject({ button: 'left', buttons: 1, clickCount: 1 });
-  // One whole pixel for the hit test, the press and the release; hit-tested as a real click is (pointer-events: none passed
-  // through), twice a frame apart before the press and once before the release.
+  // Pressure 0.5 on the press, as an X11 mouse button gives; none on the release.
+  expect(PRESS_FORCE).toBe(0.5);
+  expect(press.params).toMatchObject({ button: 'left', buttons: 1, clickCount: 1, force: 0.5 });
+  expect(release.params.force).toBeUndefined();
+  // One whole pixel for the hit test, the press and the release (the page point is the frame's box plus the point in it);
+  // hit-tested as a real click is (pointer-events: none passed through), twice a frame apart before the press and once before
+  // the release.
   expect(Number.isInteger(press.params.x) && Number.isInteger(press.params.y)).toBe(true);
   expect(release.params).toMatchObject({ x: press.params.x, y: press.params.y });
+  const at = { x: press.params.x + FRAME_BOX.x, y: press.params.y + FRAME_BOX.y };
   const hits = f.sent.filter((s) => s.method === 'DOM.getNodeForLocation');
-  expect(hits.map((h) => h.params)).toEqual(Array(3).fill({ x: press.params.x, y: press.params.y, includeUserAgentShadowDOM: true, ignorePointerEventsNone: false }));
+  expect(hits.map((h) => h.params)).toEqual(Array(3).fill({ ...at, includeUserAgentShadowDOM: true, ignorePointerEventsNone: false }));
+  // Every move is a whole pixel, and each one moves.
+  for (let i = 0; i < moves.length; i++) {
+    expect(Number.isInteger(moves[i].params.x) && Number.isInteger(moves[i].params.y)).toBe(true);
+    if (i) expect(moves[i].params.x !== moves[i - 1].params.x || moves[i].params.y !== moves[i - 1].params.y).toBe(true);
+  }
   const pressAt = f.sent.indexOf(press), releaseAt = f.sent.indexOf(release);
   expect(hits.filter((h) => f.sent.indexOf(h) < pressAt)).toHaveLength(2);
   expect(hits[1].t - hits[0].t).toBeGreaterThanOrEqual(16);
@@ -100,8 +116,8 @@ test('an interactive widget: after the wait for a pass without a click, one clic
   expect(f.sent.indexOf(hits[2])).toBeLessThan(releaseAt);
   expect(release.params).toMatchObject({ button: 'left', buttons: 0, clickCount: 1 });
   // It came from elsewhere, ended where it presses, pressed after a rest, and held the button.
-  expect(Math.hypot(moves[0].params.x - press.params.x, moves[0].params.y - press.params.y)).toBeGreaterThan(50);
-  expect(moves.at(-1)!.params).toMatchObject({ x: press.params.x, y: press.params.y });
+  expect(Math.hypot(moves[0].params.x - at.x, moves[0].params.y - at.y)).toBeGreaterThan(50);
+  expect(moves.at(-1)!.params).toMatchObject(at);
   expect(press.t - moves.at(-1)!.t).toBeGreaterThanOrEqual(90);
   expect(release.t - press.t).toBeGreaterThanOrEqual(60);
   expect(press.t).toBeGreaterThanOrEqual(3000);
@@ -144,17 +160,18 @@ test('six widgets at once: the slot is taken before the mouse moves, so three pr
   const input = log.filter((s) => s.method === 'Input.dispatchMouseEvent');
   const presses = input.filter((s) => s.params.type === 'mousePressed');
   expect(perMinute(presses)).toBeLessThanOrEqual(3);
-  // From each try's first move to its release, every mouse event is that tab's own.
+  // From each try's first move to its release, every mouse event is that tab's own (its page's moves, its frame's press).
+  const tab = (e: Sent) => e.session!.slice(2);
   for (let k = 0; k < input.length; k++) {
     if (input[k].params.type !== 'mouseReleased') continue;
-    let a = k; while (a > 0 && input[a - 1].session === input[k].session && input[a - 1].params.type === 'mouseMoved' || (a > 0 && input[a - 1].params.type === 'mousePressed' && input[a - 1].session === input[k].session)) a--;
+    let a = k; while (a > 0 && tab(input[a - 1]) === tab(input[k]) && input[a - 1].params.type !== 'mouseReleased') a--;
     const run = input.slice(a, k + 1);
-    expect(new Set(run.map((e) => e.session)).size).toBe(1);
+    expect(new Set(run.map(tab)).size).toBe(1);
     expect(run.filter((e) => e.params.type === 'mouseMoved').length).toBeGreaterThanOrEqual(10);
   }
 });
 
-test('a key reaching the page during a try calls it off before the press; listeners only around a try; the focus goes back after the click', async () => {
+test('a key reaching the page during a try calls it off before the press; listeners only around a try; the focus goes back after the click of a client that was typing', async () => {
   const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), typing: (t) => t < 12_000 });
   expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
   expect(f.presses()[0].t).toBeGreaterThanOrEqual(12_000);
@@ -182,7 +199,7 @@ test('on a scrolled page the hit test is in document coordinates: a victim under
   const ok = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), scrollY: () => 20 });
   expect(await ok.run()).toEqual({ clicks: 1, why: 'passed' });
   const press = ok.presses()[0].params, hit = ok.sent.find((s) => s.method === 'DOM.getNodeForLocation')!.params;
-  expect(hit).toMatchObject({ x: press.x, y: press.y + 20 });
+  expect(hit).toMatchObject({ x: press.x + FRAME_BOX.x, y: press.y + FRAME_BOX.y + 20 });
 });
 
 test('a scroll between the two hit tests calls the press off', async () => {
@@ -244,6 +261,93 @@ test('the click times survive a proxy restart: a browser state read back from it
     await next.run();
     expect(next.presses().filter((p) => p.t < 60_000)).toEqual([]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the press goes to the widget\'s frame, so a page that covers it only while frames are drawn gets nothing: no press ever goes to the page', async () => {
+  // Between frames the hit tests see the widget (the overlay is off), so the solver presses; only the frame's session
+  // takes it, which no overlay can come between (captcha-solver.e2e.test.ts /flicker-* proves it on Chromium).
+  const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox') });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+  expect(f.input().filter((e) => e.session === f.page).map((e) => e.params.type)).not.toContain('mousePressed');
+  expect(f.input().filter((e) => e.session === f.page).map((e) => e.params.type)).not.toContain('mouseReleased');
+});
+
+test('a try stuck after its press releases the button on the widget\'s frame, at the point it pressed', async () => {
+  // The release never answers, and the try's deadline comes before the command's.
+  const f = fake({ state: () => 'checkbox', cmdMs: 2000, tryMs: 150, hang: (m, p) => m === 'Input.dispatchMouseEvent' && p.type === 'mouseReleased' });
+  expect((await f.run()).why).toBe('stuck');
+  const releases = f.input().filter((e) => e.params.type === 'mouseReleased');
+  const press = f.presses()[0];
+  expect(releases.length).toBe(2);
+  for (const r of releases) { expect(r.session).toBe(f.frame); expect(r.params).toMatchObject({ x: press.params.x, y: press.params.y }); }
+});
+
+test('while a handoff holds it (the hold file says a time to come) no try is made; a hold that has ended, or no file, holds nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-solver-hold-'));
+  try {
+    const hold = join(dir, 'captcha-hold');
+    // Held until 40 s on the fake clock: nothing moves before then, and the click comes after.
+    writeFileSync(hold, '40000\n');
+    const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), holdFile: hold });
+    expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+    expect(f.input()[0].t).toBeGreaterThanOrEqual(40_000);
+    // A file that names no time holds it for good (only the control plane writes there).
+    writeFileSync(hold, 'x');
+    const g = fake({ state: () => 'checkbox', holdFile: hold });
+    expect(await g.run()).toEqual({ clicks: 0, why: 'timed out' });
+    expect(g.input()).toEqual([]);
+    // A hold already over holds nothing.
+    writeFileSync(hold, '1');
+    expect(await fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), holdFile: hold }).run()).toEqual({ clicks: 1, why: 'passed' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a handoff that starts during the approach stops the try before the press', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-solver-hold-'));
+  try {
+    const hold = join(dir, 'captcha-hold');
+    // The person takes the browser at the first mouse move, for good.
+    const f = fake({ state: () => 'checkbox', holdFile: hold, hang: (m, p) => { if (m === 'Input.dispatchMouseEvent' && p.type === 'mouseMoved') writeFileSync(hold, String(1e15)); return false; } });
+    expect(await f.run()).toEqual({ clicks: 0, why: 'timed out' });
+    // The first move went; the approach stopped there, and no later try moved at all.
+    expect(f.input().map((e) => e.params.type)).toEqual(['mouseMoved']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the watch hears trusted presses as well as keys, in every same-site frame, and the focus in another site\'s frame stops a try', async () => {
+  for (const t of ['keydown', 'beforeinput', 'input', 'pointerdown', 'mousedown']) expect(WATCH_KEYS).toContain(`"${t}"`);
+  expect(WATCH_KEYS).toContain('w.frames');
+  // The focus in another site's frame (its keys cannot be watched): no press while it stays there.
+  const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox'), focusElsewhere: (t) => t < 20_000 });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+  expect(f.presses()[0].t).toBeGreaterThanOrEqual(20_000);
+});
+
+test('with no client typing, the focus stays in the widget after the click, as a person\'s click leaves it', async () => {
+  const f = fake({ state: (clicks) => (clicks ? 'success' : 'checkbox') });
+  expect(await f.run()).toEqual({ clicks: 1, why: 'passed' });
+  expect(f.sent.some((s) => s.method === 'Runtime.callFunctionOn')).toBe(false);
+  // The handle to what had the focus is still let go.
+  expect(f.sent.some((s) => s.method === 'Runtime.releaseObject' && s.params.objectId === 'focused-input')).toBe(true);
+});
+
+test('path: whole pixels, every step a move, and x and y tremor drawn apart', () => {
+  // A straight vertical move (the bow drawn as 0.5, none): x moves only by its tremor. Each step draws x's tremor and then
+  // y's; with x's always +0.63 and y's always -0.63 every x but the last is 101. One tremor for both made x alternate.
+  let k = 0;
+  const seq = [0.5, 0.5];
+  const rnd = () => (k < seq.length ? seq[k++] : (k++ - seq.length) % 2 === 0 ? 0.95 : 0.05);
+  const p = path({ x: 100, y: 0 }, { x: 100, y: 400 }, 24, rnd);
+  expect(p.at(-1)).toMatchObject({ x: 100, y: 400 });
+  expect(p.slice(0, -1).every((s: { x: number }) => s.x === 101)).toBe(true);
+  for (let s = 1; s <= 20; s++) {
+    let x = s; const r = () => ((x = (x * 16807) % 2147483647) / 2147483647);
+    const q = path({ x: 900.4, y: 600.7 }, { x: 70, y: 280 }, 24, r);
+    for (let i = 0; i < q.length; i++) {
+      expect(Number.isInteger(q[i].x) && Number.isInteger(q[i].y)).toBe(true);
+      if (i) expect(q[i].x !== q[i - 1].x || q[i].y !== q[i - 1].y).toBe(true);
+    }
+  }
 });
 
 test('the key watch counts only trusted keys: keys the page makes up do not call a try off', () => {

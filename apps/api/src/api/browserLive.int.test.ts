@@ -49,10 +49,17 @@ mock.module('../compat/core/dispatch', () => ({
     return { status: 404, body: { error: 'not faked', code: 'not_found' } };
   },
 }));
+// Every guest command, and whether the CAPTCHA hold's guest call cannot reach the guest.
+const guestCmds: { sid: string; cmd: string[] }[] = [];
+let guestDown = false;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
-  execInvm: async () => ({ ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }),
+  execInvm: async (sid: string, cmd: string[]) => {
+    guestCmds.push({ sid, cmd });
+    if (guestDown && cmd.some((a) => a.includes('captcha-hold'))) throw new Error('host unreachable');
+    return { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' };
+  },
   writeFile: async () => {},
   deletePath: async () => ({ ok: true }),
 }));
@@ -258,6 +265,56 @@ dbTest('handoff: complete by the API with a result, and a timeout ends one by it
   expect(ends).toEqual(expect.arrayContaining(['done', 'failed', 'timeout']));
   // No audit row carries a token.
   expect(JSON.stringify(rows)).not.toContain('lv1.');
+});
+
+dbTest('handoff on a solve_captchas browser: the guest holds its solver until the handoff\'s end, from before the link is out; complete and timeout let go; none without it', async () => {
+  const { CAPTCHA_HOLD_FILE, CAPTCHA_HOLD_CLEAR_CMD, captchaHoldCmd } = await import('../browsers/image');
+  const holds = () => guestCmds.filter((g) => g.cmd.includes(CAPTCHA_HOLD_FILE) || g.cmd.includes('captcha-hold'));
+  const settle = () => Bun.sleep(100);
+  _test.reset();
+  try {
+    // Without solve_captchas: no guest call for it.
+    guestCmds.length = 0;
+    expect((await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 })).status).toBe(200);
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await settle();
+    expect(holds()).toEqual([]);
+
+    await pg`UPDATE browsers SET solve_captchas = true WHERE id = ${browserId}`;
+    guestCmds.length = 0;
+    const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
+    expect(h.status).toBe(200);
+    // Written before the start answered, with the handoff's end; root's, moved into place.
+    expect(holds()).toEqual([{ sid: sandboxId, cmd: captchaHoldCmd(Date.parse(h.body.handoff.expires_at)) }]);
+    expect(holds()[0].cmd[2]).toContain('chown root:root');
+    // The record says so, the read does not.
+    expect(h.body.handoff.captcha_hold).toBeUndefined();
+    expect((await call(orgA, 'GET', `/v1/browsers/${browserId}`)).body.handoff.captcha_hold).toBeUndefined();
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await settle();
+    expect(holds().at(-1)).toEqual({ sid: sandboxId, cmd: CAPTCHA_HOLD_CLEAR_CMD });
+
+    // A timeout lets go too.
+    guestCmds.length = 0;
+    expect((await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 30 })).status).toBe(200);
+    await pg`UPDATE region_state SET value = value || ${pg.json({ expires_at: new Date(Date.now() - 1000).toISOString() })}
+             WHERE key = ${`browser.handoff.${sandboxId}`}`;
+    expect((await call(orgA, 'GET', `/v1/browsers/${browserId}`)).body.handoff.status).toBe('timeout');
+    await settle();
+    expect(holds().map((g) => g.cmd)).toEqual([expect.arrayContaining(['captcha-hold']), CAPTCHA_HOLD_CLEAR_CMD]);
+
+    // A hold that cannot reach the guest does not fail the handoff (it is best effort).
+    guestDown = true;
+    const down = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
+    expect(down.status).toBe(200);
+    expect((await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {})).status).toBe(200);
+  } finally {
+    guestDown = false;
+    // A failed check above must not leave a handoff active for the next test.
+    await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+    await settle();
+    await pg`UPDATE browsers SET solve_captchas = false WHERE id = ${browserId}`;
+  }
 });
 
 dbTest('another process: a handoff started or ended elsewhere reaches this one by the poll, and so does a revoke', async () => {
