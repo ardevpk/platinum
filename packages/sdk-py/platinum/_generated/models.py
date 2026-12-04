@@ -1779,11 +1779,11 @@ class SandboxState(BaseModel):
 
 class BrowserLimits(BaseModel):
     """
-    GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.
+    GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, and how many more a create would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.
     """
     running: int = Field(..., description="Browsers whose sandbox runs now; the same count as the list's X-Total-Running header.")
-    max_running: int = Field(..., description='Browsers the pool fits with nothing else running.')
-    available: int = Field(..., description='Browsers that fit now, beside everything the organization runs (its sandboxes included).')
+    max_running: int = Field(..., description="Browsers the pool fits with nothing else running: the organization's ceiling, not a promise that the region has room for them.")
+    available: int = Field(..., description="Browsers a create would place now: what the pool has room for beside everything the organization runs (its sandboxes included), and no more than the region's machines can take, each browser whole on one machine. 0 while no machine has room for one browser, however much room the pool or the region has in total.")
     browser_size: BrowserSize
     pool: BrowserPoolUse
     default_idle_timeout_minutes: int = Field(..., description="The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never.")
