@@ -789,8 +789,8 @@ const HEADFUL_STEPS = [
 
 /** The headful template: its own image and supervisor, the same sandbox shape, built from the
  *  image and HEADFUL_STEPS (POST /v1/templates/from-spec, which reads the capture condition as
- *  capture_condition only). Bigger than the headless one by the image (2.67 GB unpacked against
- *  2.21 GB). */
+ *  capture_condition only). Bigger than the headless one: 2.67 GB unpacked against 2.21 GB and
+ *  its 163 MB of fonts. */
 const HEADFUL_RECIPE = {
   base_image: HEADFUL_IMAGE,
   steps: HEADFUL_STEPS,
