@@ -85,12 +85,12 @@ cd "$ROOT/home/runner/actions-runner"
 # Container jobs and docker actions reach the same address through the VM.
 # Once it answers, CI_CACHE_URL is its URL, for the caches sourced below.
 CI_CACHE_URL=
-ci_cache_connects() { # url: false when nothing at host:port accepts a connect in time
+ci_cache_connects() { # url seconds: false when nothing at host:port accepts a connect in time
   local hp="${1#*://}" host port
   hp="${hp%%/*}"; host="${hp%:*}"; port="${hp##*:}"
   [ "$host" != "$hp" ] && [[ "$port" =~ ^[0-9]{1,5}$ ]] && [[ "$host" != \[* ]] || return 0 # left to curl
   command -v timeout >/dev/null 2>&1 || return 0
-  timeout "${CI_RUNNER_CACHE_CONNECT_S:-0.3}" bash -c ': <>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null
+  timeout "$2" bash -c ': <>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null
 }
 ci_runner_cache() {
   [ "${CI_RUNNER_CACHE:-1}" != 0 ] || return 0
@@ -104,9 +104,13 @@ ci_runner_cache() {
   url="${url%/}/"
   # The runner waits for this: one short connect first, as a host firewall
   # that drops the SYN makes each try below wait out its timeout. The cache
-  # is on the VM's own bridge (a SYN-ACK in well under a millisecond).
-  if ! ci_cache_connects "$url"; then
-    echo "run-job: no runner cache at $url (no connect in ${CI_RUNNER_CACHE_CONNECT_S:-0.3} s); actions/cache goes to GitHub" >&2
+  # is on the VM's own bridge (a SYN-ACK in well under a millisecond). Told
+  # there is one (CI_RUNNER_CACHE=1), a slow first connect on a busy host
+  # must not cost the job its cache: 2 s then.
+  local connect_s="${CI_RUNNER_CACHE_CONNECT_S:-0.3}"
+  [ -n "${CI_RUNNER_CACHE_CONNECT_S:-}" ] || [ "${CI_RUNNER_CACHE:-}" != 1 ] || connect_s=2
+  if ! ci_cache_connects "$url" "$connect_s"; then
+    echo "run-job: no runner cache at $url (no connect in $connect_s s); actions/cache goes to GitHub" >&2
     return 0
   fi
   # Only this exact answer (apps/runner-cache, HEALTHY): it says the cache
@@ -385,9 +389,15 @@ docker_hook() {
 #!/bin/bash
 # dockerd starts alongside the runner: up to 60 s for it before the first step,
 # woken through ready.fifo (opened before the second look, so no wake is
-# missed). Never fails the job.
-[ -e '$READY_DIR/ready' ] || { [ -p '$READY_DIR/ready.fifo' ] && exec 3<>'$READY_DIR/ready.fifo' && { [ -e '$READY_DIR/ready' ] || read -r -t 60 -u 3 _; }; } || true
-exec 3>&-
+# missed); without the fifo, looked for every 0.1 s. Never fails the job.
+if [ ! -e '$READY_DIR/ready' ]; then
+  if [ -p '$READY_DIR/ready.fifo' ] && exec 3<>'$READY_DIR/ready.fifo'; then
+    [ -e '$READY_DIR/ready' ] || read -r -t 60 -u 3 _ || true
+    exec 3>&-
+  else
+    for _ in \$(seq 600); do [ -e '$READY_DIR/ready' ] && break; sleep 0.1; done
+  fi
+fi
 [ -e '$READY_DIR/ready' ] || echo "Docker: the daemon is not answering yet; steps that use it may fail"
 prev='$prev'
 if [ -n "\$prev" ] && [ -f "\$prev" ]; then exec bash "\$prev"; fi

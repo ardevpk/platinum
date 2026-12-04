@@ -131,6 +131,28 @@ describe('run-job.sh: the runner', () => {
     expect(out).toContain('the daemon is not answering yet');
   }, 30_000);
 
+  test('without ready.fifo the job-started hook still waits for ready, looking for it, never letting the first step go early', async () => {
+    const v = vm();
+    v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    expect((await runJob(v.root, '')).code).toBe(0);
+    const dir = join(v.root, 'run/ci-docker');
+    // As if the fifo could not be made: no ready yet, no fifo.
+    rmSync(join(dir, 'ready'));
+    rmSync(join(dir, 'ready.fifo'));
+    const t0 = Date.now();
+    const hook = Bun.spawn(['bash', join(dir, 'job-started.sh')], { stdout: 'pipe' });
+    await Bun.sleep(500);
+    expect(hook.exitCode).toBeNull();
+    writeFileSync(join(dir, 'ready'), '');
+    const out = await new Response(hook.stdout).text();
+    expect(await hook.exited).toBe(0);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(500);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(out).not.toContain('the daemon is not answering yet');
+  }, 30_000);
+
   test('a daemon that never answers stops the runner and exits 3', async () => {
     const v = vm();
     v.exe('bin/docker', 'exit 1');
@@ -238,6 +260,16 @@ describe('run-job.sh: the host runner cache', () => {
     expect(r.stderr).toContain(`no runner cache at ${c.url} (no connect in 0.3 s)`);
     expect(c.hits()).toBe(0);
     expect(read(v.root, 'timeout.args').split('\n')[0]).toBe('0.3');
+  });
+
+  test('told there is a cache (CI_RUNNER_CACHE=1): the connect gets 2 s, so a slow first SYN-ACK does not cost the job its cache', async () => {
+    const c = countingCache();
+    const v = vm();
+    v.exe('bin/timeout', 'printf "%s\\n" "$@" > "$RUN_JOB_ROOT/timeout.args"; shift; exec "$@"');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE: '1', CI_RUNNER_CACHE_URL: c.url } });
+    expect(r.code).toBe(0);
+    expect(read(v.root, 'timeout.args').split('\n')[0]).toBe('2');
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=${c.url}\n`);
   });
 
   test('nothing listening: refused at once, no healthz tries', async () => {

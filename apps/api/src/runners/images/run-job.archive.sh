@@ -164,8 +164,14 @@ ci_archive_hook() {
 # Package archive steering: up to ${wait}s for the probe, so its table
 # is in place before the first step; woken through done.fifo (opened
 # before the second look, so no wake is missed). Never fails the job.
-[ -e '$base/done' ] || { [ -p '$base/done.fifo' ] && exec 3<>'$base/done.fifo' && { [ -e '$base/done' ] || read -r -t $wait -u 3 _; }; } || true
-exec 3>&-
+if [ ! -e '$base/done' ]; then
+  if [ -p '$base/done.fifo' ] && exec 3<>'$base/done.fifo'; then
+    [ -e '$base/done' ] || read -r -t $wait -u 3 _ || true
+    exec 3>&-
+  else
+    for _ in \$(seq $((wait * 10))); do [ -e '$base/done' ] && break; sleep 0.1; done
+  fi
+fi
 if [ -s '$base/done' ]; then echo "Ubuntu archive: \$(cat '$base/done')"
 else echo "Ubuntu archive: probe not finished after ${wait}s; nothing steered yet"; fi
 prev='$prev'
