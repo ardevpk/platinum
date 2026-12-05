@@ -57,6 +57,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
+import { TTL_MAX_S, TTL_MIN_S, expiresAtFor, expiresAtJson, expiresAtSql, ttlRefusal, ttlSecondsSchema } from '../sandboxTtl';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -490,9 +491,11 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
   // the caller loaded it; LIST never does, so it reports [] there exactly as before.
-  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, ...s } = row as T & {
-    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null;
+  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, ...s } = row as T & {
+    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null; expiresAt?: Date | string | null;
   };
+  // The hard lifetime (ttl_seconds), when the row was read with it.
+  const lifetime = Object.hasOwn(row as object, 'expiresAt') ? { expires_at: expiresAtJson(expiresAt) } : {};
   // The spend cap in the dollars it was set in (max_cost_usd); null = none.
   const max_cost_usd = maxCostMicros == null ? null : microsToUsd(Number(maxCostMicros));
   const env_var_keys = envVarKeys ? [...envVarKeys].sort() : Object.keys(envVars ?? {}).sort();
@@ -507,7 +510,7 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // means the next start cold-boots the disk: every process is gone.
   // restart / agent_unready_since / heal_after_s: a guest that stopped
   // answering, and what is being done about it (boxRestart.ts).
-  return { ...s, env_var_keys, max_cost_usd, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
+  return { ...s, env_var_keys, max_cost_usd, ...lifetime, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
 };
 
 /**
@@ -853,6 +856,9 @@ const CreateBody = z.object({
   // Disposable CI jobs do not need periodic recovery snapshots. Opt-in field:
   // omission preserves the existing 60-minute policy for every other caller.
   backup_interval_min: z.number().int().min(0).max(43200).optional(),
+  // Hard lifetime: past it the sandbox is deleted (sandboxTtl.ts). Written by
+  // the create's INSERT (expires_at), in the create transaction.
+  ttl_seconds:        ttlSecondsSchema.optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
   // Public region (e.g. 'eu-west' — see GET /v1/regions). Optional: absent →
   // inherit the template's region, else anywhere. Validated against the region
@@ -3431,21 +3437,6 @@ export function liveUtil(sbx: any): {
   };
 }
 
-// ── resume on call (`?resume=true`) ─────────────────────────────────────────
-//
-// A call that needs a running sandbox answers 409 sandbox_not_running while the
-// sandbox is stopped. With `?resume=true` it starts the sandbox first, as the
-// caller, by driving this module's own POST /:id/start?wait_for_state=running
-// in-process: the same credit gate, capacity check, archive restore, join of a
-// start already in flight and hold as the owner's own start, so nothing here
-// re-decides any of them. The preview edge already wakes a stopped sandbox for
-// an HTTP request (auto_resume); this gives API calls the same, when asked.
-// The time the start takes counts against the call's own request budget.
-//
-// The loopback skips server.ts's scope guard, so the start's own grade is
-// checked here: a key that may only read sandboxes (a GET /files call with
-// `sandboxes:read`) does not get to start one. Object-level confinement of a
-// `sandbox:<id>` key already passed for this id on the call itself.
 /**
  * States a sandbox passes through on its way to `running`. A call that lands in
  * one of them is not refused at once: it waits, bounded, for the sandbox it was
@@ -3469,25 +3460,94 @@ function comingUpWaitMs(): number {
 /** What the call keeps of its request budget for its own work after the wait. */
 const COMING_UP_RESERVE_MS = 20_000;
 
+/** How often the shared poll of a coming-up sandbox reads its row. */
+const COMING_UP_POLL_MS = 100;
+
+/** What a poll of a coming-up sandbox last read: its state, or null once it is gone or deleted. */
+type ComingUpSeen = { state: string } | null;
+interface ComingUpPoll {
+  /** Settles with the first read, so a call never answers from nothing. */
+  first: Promise<void>;
+  last: ComingUpSeen;
+  /** The latest deadline of any call waiting on it: the poll stops reading there. */
+  until: number;
+  /** Settles with the read that ended the poll. */
+  done: Promise<ComingUpSeen>;
+}
+
+/**
+ * ONE POLL PER SANDBOX, whatever the number of calls waiting on it. Each call
+ * reading on its own made 50 parallel execs at one resuming sandbox 500 row
+ * reads a second; they now share a single read every COMING_UP_POLL_MS.
+ */
+const comingUpPolls = new Map<string, ComingUpPoll>();
+
+function comingUpPoll(id: string, until: number): ComingUpPoll {
+  const live = comingUpPolls.get(id);
+  if (live) {
+    live.until = Math.max(live.until, until);
+    return live;
+  }
+  let firstRead!: () => void;
+  const poll: ComingUpPoll = { first: new Promise<void>((r) => { firstRead = r; }), last: null, until, done: null as any };
+  comingUpPolls.set(id, poll);
+  poll.done = (async () => {
+    try {
+      for (;;) {
+        const [r] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+          .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+        poll.last = !r || r.deletedAt ? null : { state: r.state };
+        firstRead();
+        if (!poll.last || !COMING_UP_STATES.has(poll.last.state) || Date.now() >= poll.until) return poll.last;
+        await Bun.sleep(COMING_UP_POLL_MS);
+      }
+    } finally {
+      if (comingUpPolls.get(id) === poll) comingUpPolls.delete(id);
+      firstRead();
+    }
+  })();
+  // Every waiter sees a failed read through its own race; this only keeps one
+  // that outlived all of them from being an unhandled rejection.
+  poll.done.catch(() => {});
+  return poll;
+}
+
 /**
  * Wait until sandbox `id` leaves the coming-up states, reading the row fresh
- * (the request cache would keep answering the state it cached). Returns the
- * state it reached, or null once the row is gone or deleted. The caller already
- * read this row through its org scope.
+ * (the request cache would keep answering the state it cached) through the
+ * sandbox's shared poll. Returns the state it reached, or null once the row is
+ * gone or deleted. The caller already read this row through its org scope.
  */
 async function waitComingUp(id: string, maxMs: number): Promise<string | null> {
   const deadline = Date.now() + maxMs;
-  let state: string | null = null;
   for (;;) {
-    const [r] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
-      .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
-    if (!r || r.deletedAt) return null;
-    state = r.state;
-    if (!COMING_UP_STATES.has(state) || Date.now() >= deadline) return state;
-    await Bun.sleep(100);
+    const poll = comingUpPoll(id, deadline);
+    await poll.first;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<'timeout'>((r) => { timer = setTimeout(() => r('timeout'), Math.max(0, deadline - Date.now())); });
+    const seen = await Promise.race([poll.done, timedOut]).finally(() => clearTimeout(timer));
+    if (seen === 'timeout') return poll.last ? poll.last.state : null;
+    if (!seen || !COMING_UP_STATES.has(seen.state) || Date.now() >= deadline) return seen ? seen.state : null;
+    // The poll stopped at its deadline just before this call joined it with a
+    // later one: read on with a new poll.
   }
 }
 
+// ── resume on call (`?resume=true`) ─────────────────────────────────────────
+//
+// A call that needs a running sandbox answers 409 sandbox_not_running while the
+// sandbox is stopped. With `?resume=true` it starts the sandbox first, as the
+// caller, by driving this module's own POST /:id/start?wait_for_state=running
+// in-process: the same credit gate, capacity check, archive restore, join of a
+// start already in flight and hold as the owner's own start, so nothing here
+// re-decides any of them. The preview edge already wakes a stopped sandbox for
+// an HTTP request (auto_resume); this gives API calls the same, when asked.
+// The time the start takes counts against the call's own request budget.
+//
+// The loopback skips server.ts's scope guard, so the start's own grade is
+// checked here: a key that may only read sandboxes (a GET /files call with
+// `sandboxes:read`) does not get to start one. Object-level confinement of a
+// `sandbox:<id>` key already passed for this id on the call itself.
 function resumeRequested(c: any): boolean {
   const q = c.req.query('resume');
   return q === 'true' || q === '1';
@@ -4501,12 +4561,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (e instanceof JsonBodyTooLargeError) return c.json(spawnTooLarge, 413);
       throw e;
     }
+    // ttl_seconds answers its own code and bounds, before the schema's generic refusal.
+    const ttlBad = createJson && typeof createJson === 'object' && !Array.isArray(createJson)
+      ? ttlRefusal((createJson as Record<string, unknown>).ttl_seconds) : null;
+    if (ttlBad) return c.json({ error: ttlBad, code: 'invalid_ttl', min: TTL_MIN_S, max: TTL_MAX_S }, 400);
     const raw = CreateBody.parse(createJson);
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
     // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
     const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
+    // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
+    // and written by the INSERT itself, so no committed sandbox ever lacks it.
+    const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
     if (lifetime) raw.metadata = { ...raw.metadata, [LIFETIME_KEY]: lifetime };
     // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
     // Create took any number of any length and wrote them all to the guest.
@@ -4613,14 +4680,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const resolveReplay = async (sandboxId: string, stored: Record<string, unknown> | null) => {
       const [row] = await db.select({
         id: sandboxes.id, name: sandboxes.name, state: sandboxes.state,
-        hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt,
+        hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, expiresAt: sandboxes.expiresAt,
       }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (!row || row.deletedAt || TERMINAL_FAIL_STATES.has(row.state)) return null;
       const state = await maybeWait(c, row.id, row.state, raw.wait);
       // MANDATORY: /v1/sandboxes is not in the audit safety net's skip list, so
       // a mutation that returns without audit() lands an unaudited_mutation row.
       await audit(auth, 'sandbox.create.replayed', row.id, c);
-      const replay = { ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }), id: row.id, state, replayed: true };
+      // expires_at as it is now: a PATCH since the first answer moved it.
+      const lifetimeNow = row.expiresAt ? { expires_at: expiresAtJson(row.expiresAt) } : {};
+      const replay = { ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }), ...lifetimeNow, id: row.id, state, replayed: true };
       return createWaitExpired(c, raw.wait, state)
         ? c.json({ ...replay, wait_timed_out: true }, 202, { 'Retry-After': '5' })
         : c.json(replay, 200);
@@ -6317,6 +6386,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         autoResume:       body.auto_resume ?? true,
         maxCostMicros:    body.max_cost_usd == null ? null : usdToMicros(body.max_cost_usd),
         backupIntervalMin: body.backup_interval_min ?? 60,
+        expiresAt:        ttlExpiresAt,
         lastActivityAt:   new Date(),
         language:         body.language ?? null,
         envVars:          body.envVars,
@@ -7314,6 +7384,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
+      ...(ttlExpiresAt ? { expires_at: expiresAtJson(ttlExpiresAt) } : {}),
       ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts, waitedMountsRead ?? createMountsRead) : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
@@ -7893,6 +7964,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       maxCostMicros = v === null ? null : usdToMicros(v);
     }
+    // ttl_seconds: a new hard lifetime counted from now (sandboxTtl.ts expiresAtSql), 60..86400.
+    let ttlSeconds: number | undefined;
+    if ('ttl_seconds' in body) {
+      const refused = body.ttl_seconds === undefined ? 'ttl_seconds must be an integer' : ttlRefusal(body.ttl_seconds);
+      if (refused) return c.json({ error: 'invalid body', code: 'invalid_ttl', detail: refused }, 400);
+      ttlSeconds = body.ttl_seconds as number;
+    }
     const renames = 'name' in body;
     let newName: string | null = sbx.name ?? null;
     if (renames) {
@@ -7905,8 +7983,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
     const maxCostChanges = maxCostMicros !== undefined && maxCostMicros !== (sbx.maxCostMicros ?? null);
+    // A new lifetime always writes: it is counted from now, so it differs every time.
+    const ttlChanges = ttlSeconds !== undefined;
     // Nothing to change — return the current row unchanged (idempotent PATCH).
-    if (!nameChanges && !autoResumeChanges && !maxCostChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
+    if (!nameChanges && !autoResumeChanges && !maxCostChanges && !ttlChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
     if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
@@ -7921,8 +8001,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (autoResumeChanges) patch.autoResume = autoResume;
     if (maxCostChanges) patch.maxCostMicros = maxCostMicros;
     if (maxCostChanges && maxCostMicros != null) noteOrgCap(sbx.orgId);
+    // ONE statement for every field, the lifetime included: a refused rename
+    // (409 above or the unique-index backstop below) changes nothing at all.
+    // The lifetime is counted on the database's clock (the sweep's) and only
+    // on a live row: a sandbox the sweep or its owner already deleted is a 404,
+    // never a lifetime that outlives the delete.
+    let lifetime: { expiresAt: Date } | Record<string, never> = {};
     try {
-      await db.update(sandboxes).set(patch).where(eq(sandboxes.id, id));
+      const [row] = await db.update(sandboxes)
+        .set({ ...patch, ...(ttlChanges ? { expiresAt: expiresAtSql(ttlSeconds!) } : {}) })
+        .where(and(eq(sandboxes.id, id), isNull(sandboxes.deletedAt)))
+        .returning({ expiresAt: sandboxes.expiresAt });
+      if (!row) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      if (ttlChanges && row.expiresAt) lifetime = { expiresAt: row.expiresAt };
     } catch (e: any) {
       // Backstop for the rename-vs-rename / rename-vs-create race (no advisory
       // lock on this path): the partial unique index turns a collision into a
@@ -7936,7 +8027,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
     if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
     if (maxCostChanges) fireForget('audit', audit(auth, 'sandbox.max_cost.update', id, c, { max_cost_usd: maxCostMicros == null ? null : microsToUsd(maxCostMicros) }));
-    return c.json({ ...withPublicRegion({ ...sbx, ...patch } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
+    if ('expiresAt' in lifetime) fireForget('audit', audit(auth, 'sandbox.ttl.update', id, c, { ttl_seconds: ttlSeconds, expires_at: lifetime.expiresAt.toISOString() }));
+    return c.json({ ...withPublicRegion({ ...sbx, ...patch, ...lifetime } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
   })
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
@@ -7971,17 +8063,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ({ sbx, auth, id } = await loadSbxCached(c));
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
+    // The sandbox flood guard runs after the state check, so a 409 spends no
+    // token. A call about to wait for a coming-up sandbox is charged first
+    // instead: a flood at a resuming sandbox is refused at once rather than
+    // parking every call for up to 30 s, and the bucket bounds how many wait.
+    // Its one cost: such a call that then finds the sandbox not running has
+    // spent a token on its 409.
+    let floodChecked = false;
     if (sbx.state !== 'running' && COMING_UP_STATES.has(sbx.state) && execWaitComingUpEnabled(auth.orgId)) {
+      if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
+      floodChecked = true;
       const reached = await waitComingUp(id, Math.min(comingUpWaitMs(), Math.max(0, budget.remainingMs() - COMING_UP_RESERVE_MS)));
       if (reached === null) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-      if (reached === 'running') {
-        invalidateSbx(id);
-        ({ sbx, auth, id } = await loadSbxCached(c));
-        if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-      }
+      // The cached row still says the state the call arrived in.
+      invalidateSbx(id);
+      // Any other state is the one the wait read, not the one the call came in
+      // with (a sandbox that went resuming -> stopped reported "resuming").
+      if (reached !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: reached }, 409);
+      ({ sbx, auth, id } = await loadSbxCached(c));
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-    if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
+    if (!floodChecked && execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
@@ -12927,6 +13030,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // travels with the terminal writes, not during authentication. A local
     // transaction fence makes every write a no-op when admission refuses.
     const scopeRoots = scopedSandboxIds(auth.scopes);
+    // The expiry sweep's delete (sandboxTtl.ts) names the expires_at it saw.
+    // Only the in-process dispatcher can set it: an HTTP request's env is the
+    // Bun server. With it, the row is locked as it is read (FOR UPDATE) and the
+    // delete is admitted only while expires_at is still that value and past: a
+    // PATCH that extended the lifetime after the sweep looked either committed
+    // first (refused here, 409 sandbox_expiry_changed) or waits for this
+    // transaction and then finds the sandbox deleted (404).
+    const expiryGuard = (c.env as { __deleteIfExpiresAt?: unknown } | undefined)?.__deleteIfExpiresAt;
+    const expectExpiresAt = typeof expiryGuard === 'string' ? expiryGuard : null;
     // Set deleted_at NOW (not just state='stopping'). If the host-agent's
     // 'deleted' completion is lost, a stopping + deleted_at-null row would be
     // matched by reconcileStuckTransitions on its stale prior start/stop cmd,
@@ -12975,8 +13087,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               'id', id, 'orgId', org_id, 'createdBy', created_by,
               'state', state, 'deletedAt', deleted_at, 'stoppedAt', stopped_at,
               'metadata', metadata, 'cpu', cpu, 'ramMb', ram_mb, 'diskGb', disk_gb,
-              'hostId', host_id) AS row, deleted_at
+              'hostId', host_id) AS row, deleted_at,
+              ${expectExpiresAt === null ? sqlExpr`true`
+                : sqlExpr`(expires_at = ${expectExpiresAt}::timestamptz AND expires_at <= now())`} AS expiry_due
               FROM sandboxes WHERE id = ${id} AND ${isCrossOrgActor(auth) ? sqlExpr`true` : sqlExpr`org_id = ${auth.orgId}`}
+              ${expectExpiresAt === null ? sqlExpr`` : sqlExpr`FOR UPDATE`}
           ), children AS MATERIALIZED (
             SELECT COALESCE(jsonb_agg(id), '[]'::jsonb) AS ids
               FROM sandboxes WHERE parent_id = ${id} AND deleted_at IS NULL
@@ -12985,8 +13100,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           )
           SELECT (SELECT row FROM target) AS sandbox, (SELECT ids FROM children) AS children,
             (SELECT held FROM memory_forks) AS memory_fork_held,
+            (SELECT expiry_due FROM target) AS expiry_due,
             set_config('pt.delete_admitted', CASE
-              WHEN EXISTS (SELECT 1 FROM target WHERE deleted_at IS NULL)
+              WHEN EXISTS (SELECT 1 FROM target WHERE deleted_at IS NULL AND expiry_due)
                AND NOT ${scopeRoots.includes(id)} AND jsonb_array_length((SELECT ids FROM children)) = 0
                AND NOT (SELECT held FROM memory_forks)
               THEN ${id} ELSE '' END, true) AS admitted
@@ -13069,6 +13185,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         detail: `${children.length} live child sandbox(es) must be deleted first`, children,
       }, 409);
       if (prev?.memory_fork_held) return memoryForkBusy(c);
+      if (expectExpiresAt !== null && prev?.expiry_due !== true) return err(c, 409, 'sandbox_expiry_changed',
+        'the sandbox lifetime changed after the expiry sweep read it; nothing was deleted');
       // Wake only after the terminal batch made tombstone and command durable.
       const hostId: string | null = prev?.host_id ?? null;
       if (hostId) wakeHost(hostId);

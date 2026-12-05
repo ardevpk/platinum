@@ -78,9 +78,9 @@
    "without_change": "main's ORG_OVERRIDE_PATCH_FIELDS lacks the fields, so the grant PATCH is refused and the check fails before the burst"
   },
   {
-   "id": "apps/api/src/spawnAdmission.test.ts (11 tests)",
+   "id": "apps/api/src/spawnAdmission.test.ts (16 tests)",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/spawnAdmission.test.ts: 11 pass (bun 1.3.14)",
+   "command": "cd apps/api && bun test src/spawnAdmission.test.ts: 16 pass (bun 1.3.14)",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "on main df4edce6d, 'with burst room (spawnBurstQueue) the same burst is admitted whole' fails: 30 of 100 shed"

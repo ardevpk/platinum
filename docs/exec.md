@@ -98,6 +98,8 @@ Long commands are an org setting, off by default. Ask support to turn them on fo
 
 With the setting on, an `exec` call with `timeout_ms` over 85000 runs the command for up to 290 s. A larger `timeout_ms` is lowered to 290000, and the response carries `timeout_ms_clamped: true`. Calls at or under 85000 do not change.
 
+One exception: while the platform does not know the sandbox's network address yet, the call stays synchronous, and a `timeout_ms` over 85000 is lowered to about 85 s, as without the setting.
+
 Such a call answers `200` at once and keeps the connection open. It sends a space every 15 s while the command runs, then the JSON result. JSON allows leading whitespace, so the SDKs and JSON parsers read the result as usual. The response carries the header `x-pt-exec-streamed: 1`.
 
 The status is sent before the command ends. An error after that arrives in the `200` body, with the `code` the status would carry. For example, output over 16 MiB gives `code: "output_too_large"`.

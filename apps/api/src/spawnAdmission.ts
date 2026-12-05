@@ -51,7 +51,8 @@ const POOL_RESERVE = 2;
  * to 86th waited and the rest were shed at once (503 spawn_busy), each retried
  * by the SDK after a spread Retry-After, which is the benchmark's p95. A waiter
  * is a pending promise, so 256 costs nothing. The default stays 64; an org with
- * the spawnBurstQueue setting (orgSpawnBurstQueue) waits with 256 room.
+ * the spawnBurstQueue setting (orgSpawnBurstQueue) waits in a queue of its own
+ * class with 256 room, which never counts against the default's (burstWaiters).
  * PT_SPAWN_TX_WAITERS overrides both, read per call like PT_SPAWN_TX_MAX.
  */
 export function spawnWaiterCap(burst = false): number {
@@ -108,30 +109,82 @@ export function spawnAdmissionCap(): number {
 }
 
 let inFlight = 0;
+/** Slots held by burst-class spawns (a subset of inFlight). */
+let burstHeld = 0;
 let peak = 0;
 let shed = 0;
 let waited = 0;
 
 interface Waiter { resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; done: boolean }
-const waiters: Waiter[] = [];
 
-function release(): void {
-  // Hand the slot straight to the next live waiter rather than decrementing and
-  // letting it re-race — otherwise a waiter can time out with a slot sitting free.
-  while (waiters.length) {
-    const w = waiters.shift()!;
+/**
+ * TWO WAITER QUEUES, ONE SLOT COUNT. The slots (spawnAdmissionCap) are shared
+ * by every caller exactly as before; only waiting is split by class.
+ *
+ * `waiters` is the default class, every org without spawnBurstQueue, and it is
+ * main's queue unchanged: 64 room counted over its own entries, 750 ms each,
+ * FIFO, a timed-out entry dropped when a release reaches it. `burstWaiters` is
+ * the class with the setting (256 room, 2 s). One shared queue let a burst org
+ * that parked 100 waiters shed every default-class spawn at once (the default
+ * room counted the burst org's waiters) and time out the rest behind them (750
+ * ms of grace queued behind 2 s ones).
+ *
+ * A freed slot goes to the default class first. Its grace is the shorter, and
+ * the default class must see exactly the admission it had before the setting
+ * existed, which any slot handed to a burst waiter ahead of a default one would
+ * break. The burst class is not starved by it: it gets every slot freed while
+ * no default-class spawn waits, which is every slot except while default-class
+ * demand alone keeps all of them busy. That is an overloaded control plane,
+ * where the default class is shedding too; a burst waiter is then shed after its
+ * own 2 s with a Retry-After, the answer main gives any spawn in an overload.
+ * Its timed-out entries leave its queue at once, so they never take room from
+ * the burst waiters behind them while default-class spawns hold the slots.
+ */
+const waiters: Waiter[] = [];
+const burstWaiters: Waiter[] = [];
+
+/**
+ * ONE SLOT IS NEVER THE BURST CLASS'S. A burst waiter outlives main's 750 ms
+ * and takes a slot freed while no default-class spawn waits; a default spawn
+ * arriving just after then queued behind that slot's transaction where main
+ * (which had shed the burst spawn at 750 ms) would have admitted it at once.
+ * Holding the burst class to cap - 1 slots keeps one slot that a burst spawn
+ * can never occupy. With a cap below 2 there is no slot to spare, so the
+ * setting does nothing and a burst caller is a default-class caller.
+ */
+export function burstSlotCap(cap: number): number {
+  return cap >= 2 ? cap - 1 : 0;
+}
+
+function handOff(q: Waiter[]): boolean {
+  while (q.length) {
+    const w = q.shift()!;
     if (w.done) continue;
     w.done = true;
     clearTimeout(w.timer);
     w.resolve();
-    return;
+    return true;
   }
+  return false;
+}
+
+function release(cap: number, wasBurst: boolean): void {
+  if (wasBurst) burstHeld = Math.max(0, burstHeld - 1);
+  // Hand the slot straight to the next live waiter rather than decrementing and
+  // letting it re-race — otherwise a waiter can time out with a slot sitting free.
+  if (handOff(waiters)) return;
+  if (burstHeld < burstSlotCap(cap) && handOff(burstWaiters)) { burstHeld += 1; return; }
   inFlight = Math.max(0, inFlight - 1);
 }
 
 function acquire(cap: number, burst: boolean): Promise<void> | null {
-  if (inFlight < cap) { inFlight += 1; if (inFlight > peak) peak = inFlight; return null; }
-  if (waiters.length >= spawnWaiterCap(burst)) { shed += 1; throw new SpawnBusyError(cap); }
+  if (inFlight < cap && (!burst || burstHeld < burstSlotCap(cap))) {
+    inFlight += 1; if (burst) burstHeld += 1;
+    if (inFlight > peak) peak = inFlight;
+    return null;
+  }
+  const q = burst ? burstWaiters : waiters;
+  if (q.length >= spawnWaiterCap(burst)) { shed += 1; throw new SpawnBusyError(cap); }
   waited += 1;
   return new Promise<void>((resolve, reject) => {
     const w: Waiter = {
@@ -140,10 +193,11 @@ function acquire(cap: number, burst: boolean): Promise<void> | null {
         if (w.done) return;
         w.done = true;
         shed += 1;
+        if (burst) { const i = burstWaiters.indexOf(w); if (i >= 0) burstWaiters.splice(i, 1); }
         reject(new SpawnBusyError(cap));
       }, spawnWaitGraceMs(burst)),
     };
-    waiters.push(w);
+    q.push(w);
   });
 }
 
@@ -158,14 +212,15 @@ function acquire(cap: number, burst: boolean): Promise<void> | null {
 export async function withSpawnSlot<T>(fn: () => Promise<T>, opts: { burst?: boolean } = {}): Promise<T> {
   const cap = spawnAdmissionCap();
   if (cap === 0) return fn();                   // disabled
-  const wait = acquire(cap, !!opts.burst);      // may throw SpawnBusyError
+  const burst = !!opts.burst && burstSlotCap(cap) > 0;
+  const wait = acquire(cap, burst);             // may throw SpawnBusyError
   // A queued waiter is handed an ALREADY-COUNTED slot by release(), so inFlight
   // is not incremented again here.
   if (wait) await wait;                         // may reject with SpawnBusyError
   try {
     return await fn();
   } finally {
-    release();
+    release(cap, burst);
   }
 }
 
@@ -173,11 +228,12 @@ export async function withSpawnSlot<T>(fn: () => Promise<T>, opts: { burst?: boo
 export function spawnAdmissionCounters(): {
   inFlight: number; peak: number; shed: number; waited: number; waiting: number; cap: number;
 } {
-  return { inFlight, peak, shed, waited, waiting: waiters.length, cap: spawnAdmissionCap() };
+  return { inFlight, peak, shed, waited, waiting: waiters.length + burstWaiters.length, cap: spawnAdmissionCap() };
 }
 
 export function __resetSpawnAdmissionForTest(): void {
-  for (const w of waiters) { clearTimeout(w.timer); w.done = true; }
+  for (const w of [...waiters, ...burstWaiters]) { clearTimeout(w.timer); w.done = true; }
   waiters.length = 0;
-  inFlight = 0; peak = 0; shed = 0; waited = 0;
+  burstWaiters.length = 0;
+  inFlight = 0; burstHeld = 0; peak = 0; shed = 0; waited = 0;
 }

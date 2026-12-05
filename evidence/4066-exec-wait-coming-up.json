@@ -26,9 +26,9 @@
  ],
  "tests": [
   {
-   "id": "apps/api/src/api/exec-comingUp.test.ts (6 tests)",
+   "id": "apps/api/src/api/exec-comingUp.test.ts (10 tests)",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/api/exec-comingUp.test.ts: 6 pass (bun 1.3.14)",
+   "command": "cd apps/api && bun test src/api/exec-comingUp.test.ts: 10 pass (bun 1.3.14)",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "with main's sandboxes.ts: 3 of the first 4 fail (a resuming sandbox that comes up answers 409; a deleted one 409 not 404)"
@@ -47,7 +47,7 @@
    "kind": "ci",
    "commit": "4a8fcb0cb0d13bcf42488bfcc2cb7028b116e373",
    "result": "pass",
-   "detail": "exec-comingUp 6 pass; exec-no-requeue, exec-retry, exec-budgetRefusal, exec-outputTooLarge, exec.timeoutcap (27), config.validate (32), configWriters.lint and the config unit tests pass unchanged; tsc --noEmit clean",
+   "detail": "exec-comingUp 10 pass; exec-no-requeue, exec-retry, exec-budgetRefusal, exec-outputTooLarge, exec.timeoutcap (27), config.validate (32), configWriters.lint and the config unit tests pass unchanged; tsc --noEmit clean",
    "source": "the commands in tests[], on the PTXP box (bun 1.3.14)"
   }
  ],
