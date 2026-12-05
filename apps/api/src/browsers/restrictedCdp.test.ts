@@ -102,7 +102,10 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
  *  pair here; a change it need not get (a comment, a test seam) only pins the new pair. Either way
  *  it is a decision, not an accident: existing restricted browsers are upgraded in place (a CDP
  *  proxy and Chromium restart) only when the generation moves. */
-const PINNED = { generation: 3, filter: '290d5382a63687324f440b4188a9a45dbaf3c19f8478feb12b1d43b38cf6885c', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+// Generation 3 stays with #3923's filter changes merged in (its per-answer filter, private contexts, remote
+// objects): no guest was ever recorded at 3 before this merge (#4063 was unmerged), and every browser made
+// before it is recorded null, so stale, and upgraded to this filter either way.
+const PINNED = { generation: 3, filter: 'f43ca2d6e2e2295b229fb9e7609db0a857e757083e70d083192164bc0ecacde4', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {

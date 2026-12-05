@@ -52,7 +52,7 @@ function proxyOn(port: number) {
   // Below Linux's ephemeral range (#3934).
   const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
     env: { ...process.env, PT_PROXY_PORT: String(20400 + Math.floor(Math.random() * 500)), PT_CHROMIUM_PORT: String(port), PT_PROXY_HOST: '127.0.0.1',
-      PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CAPTCHA_SOLVER_FILE: '/nonexistent' },
+      PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CAPTCHA_SOLVER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '' },
     stdout: 'ignore', stderr: 'inherit',
   });
   procs.push(p);

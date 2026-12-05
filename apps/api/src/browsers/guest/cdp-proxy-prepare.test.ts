@@ -131,7 +131,7 @@ const until = async (f: () => boolean, ms: number) => { for (const end = perform
 function spawnProxy(c: ReturnType<typeof chromium>, port: number, out: string[]) {
   const p = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
     env: { ...process.env, ...fingerprintEnv(fp), PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(c.srv.port), PT_PROXY_HOST: '127.0.0.1',
-      PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CAPTCHA_SOLVER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: '/nonexistent' },
+      PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CAPTCHA_SOLVER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '' },
     stdout: 'pipe', stderr: 'ignore',
   });
   procs.push(p);
