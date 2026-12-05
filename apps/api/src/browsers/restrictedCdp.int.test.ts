@@ -213,7 +213,7 @@ dbTest('restricted: a proof that gets the cookies, or a write that fails, fails 
     reset();
     if (fail === 'proof') proofExits = [3]; else writeFails = true;
     const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
-    expect(r.status).toBe(502);
+    expect(r.status).toBe(500);
     expect(r.body.code).toBe('browser_cdp_restrict_failed');
     const [row] = await pg`SELECT b.failed_at, b.last_error, s.state FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
                            WHERE b.org_id = ${org} ORDER BY b.created_at DESC LIMIT 1`;
@@ -241,7 +241,7 @@ dbTest('restricted: a policy still not in force after the restart fails the crea
   via = 'restore';
   proofExits = [4];
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('browser_cdp_restrict_failed');
   expect(steps.filter((s) => s.op === 'restart')).toHaveLength(1);
   expect(steps.filter((s) => s.op === 'proof')).toHaveLength(2);

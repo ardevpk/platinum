@@ -18,6 +18,7 @@
 //     console use (guest/cdp-proxy.cjs part 4), unless the browser was created with console_events.
 
 import { createHash } from 'node:crypto';
+import { FONTS_ENV, fontSetFor } from './fontPersona';
 import { type WebglProfile, webglProfileFor } from './webglProfile';
 
 /** Bump on any change to the tables or the draw: fingerprints drawn before it change. */
@@ -37,9 +38,47 @@ export type FingerprintInput = {
   timezone?: string;
   /** BCP 47, over the country's, e.g. "de-DE". */
   locale?: string;
-  /** Default linux: the guest's real OS, so its fonts, emoji and TCP stack agree with the UA. */
+  /** Left out: the profile's pinned platform, else browsers.default_platform (machineFor), linux:
+   *  the guest's real OS, so its fonts, emoji and TCP stack agree with the UA. */
   platform?: Platform;
 };
+
+/**
+ * The machine a browser is, apart from where it is: the seed its fingerprint is drawn from and its
+ * platform. Screen, cores, memory, GPU and OS version all follow from these two. The place
+ * (country, timezone, languages) is not part of it: it follows each browser's proxy or create.
+ *
+ * A saved profile is pinned to the machine of the first browser saved into it
+ * (browser_profiles.fingerprint), because sites tie a login to the device it was made on. A
+ * browser's own row records the machine it presents (browsers.fingerprint): `seed` is absent for
+ * one that presents Chromium as it is (no fingerprint), whose platform is the guest's own, linux.
+ */
+export type Machine = { platform: Platform; seed?: string };
+
+/** A stored machine (either column), or null for none or anything that is not one. */
+export function parseMachine(v: unknown): Machine | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const { platform, seed } = v as { platform?: unknown; seed?: unknown };
+  if (typeof platform !== 'string' || !PLATFORMS.includes(platform as Platform)) return null;
+  return typeof seed === 'string' && seed ? { platform: platform as Platform, seed } : { platform: platform as Platform };
+}
+
+/**
+ * The machine a new browser presents. The platform: the create's own fingerprint.platform, else the
+ * profile's pin, else `defaultPlatform` (browsers.default_platform). The seed: the profile's pinned
+ * seed, else the profile, else the browser. So every browser from a pinned profile is the machine
+ * the profile was saved from, and an explicit platform on a create still wins for that browser.
+ */
+export function machineFor(
+  input: { fingerprint?: FingerprintInput | false; profileId?: string; profilePin?: Machine | null },
+  browserId: string, defaultPlatform: Platform,
+): Required<Machine> {
+  const asked = input.fingerprint ? input.fingerprint.platform : undefined;
+  return {
+    seed: input.profilePin?.seed ?? input.profileId ?? browserId,
+    platform: asked ?? input.profilePin?.platform ?? defaultPlatform,
+  };
+}
 
 export type Fingerprint = {
   v: number;
@@ -475,7 +514,16 @@ export function countryPlace(country: string): { timezone: string; locale: strin
   return { timezone, locale: COUNTRIES[cc].languages[0] };
 }
 
-/** Without a country: a US desktop, the most common one there is. */
+/** The zones a country's fingerprints are drawn from; empty for a country with no row. A country
+ *  with one zone gives every fingerprint drawn for it that zone. */
+export function countryZones(country: string): string[] {
+  const cc = country.toUpperCase();
+  return Object.hasOwn(COUNTRIES, cc) ? COUNTRIES[cc].zones.map(([zone]) => zone) : [];
+}
+
+/** Without a country: a US desktop, the most common one there is. A create that names no place
+ *  passes the proxy's country, or with no proxy its region's (service.ts); a profile's browser
+ *  with no proxy keeps this one. */
 const DEFAULT_COUNTRY = 'US';
 
 // Intl knows every IANA zone and link (UTC, Asia/Calcutta); the charset keeps the value a plain word.
@@ -569,6 +617,49 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
   return { ...fp, webgl: { ...gpu, ...webglProfileFor(gpu.renderer) }, jsHeapSizeLimit: heapLimitFor(physicalMiB * 1024 * 1024) };
 }
 
+// ── a viewport the caller chose ─────────────────────────────────────────────
+
+/** What the pinned build's headless Chromium draws around the page: its window is this much taller
+ *  than the page's viewport (window.innerHeight), and as wide. Moves with CHROME_FULL_VERSION.
+ *  Measured on Dev 2026-12-04 with the guest's own switches: windows 1920x1080, 1920x1048 and
+ *  1600x868 gave viewports 1920x937, 1920x905 and 1600x725 (Chromium 159 draws 200, not 143).
+ *  giga browsers.recording_viewport checks it on a real guest. */
+export const HEADLESS_FRAME_HEIGHT = 143;
+/** A viewport a create may ask for. Headless Chromium draws no window narrower than 500 px; the
+ *  largest is 1920x1080, the page the software renderer draws per frame being the cost. */
+export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;
+export type Viewport = { width: number; height: number };
+
+/** Why a viewport is refused, or null. */
+export function viewportError(v: Viewport): string | null {
+  const L = VIEWPORT_LIMITS;
+  if (!Number.isInteger(v.width) || v.width < L.minWidth || v.width > L.maxWidth) return `viewport.width must be an integer from ${L.minWidth} to ${L.maxWidth}`;
+  if (!Number.isInteger(v.height) || v.height < L.minHeight || v.height > L.maxHeight) return `viewport.height must be an integer from ${L.minHeight} to ${L.maxHeight}`;
+  return null;
+}
+
+/**
+ * The fingerprint with its window sized so the page's viewport is `vp`, on a screen that holds
+ * that window in its work area: the drawn screen when it does, else the smallest of the platform's
+ * common screens that does, else one exactly that large (an uncommon size, which the caller chose).
+ * Everything else drawn stays, so a profile's machine changes only in what the viewport needs.
+ */
+export function withViewport(fp: Fingerprint, vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Fingerprint {
+  const window = { width: vp.width, height: vp.height + frameHeight };
+  const insets = fp.workArea.top + fp.workArea.bottom;
+  const fits = (s: { width: number; height: number }) => s.width >= window.width && s.height - insets >= window.height;
+  const common = SCREENS[fp.platform].map(([s]) => s).sort((a, b) => a.width * a.height - b.width * b.height);
+  const screen = fits(fp.screen) ? fp.screen : common.find(fits) ?? { width: window.width, height: window.height + insets };
+  return { ...fp, screen, window };
+}
+
+/** A viewport without a fingerprint (fingerprint: false): the window it needs, on a screen of
+ *  exactly that size with no OS bars. */
+export function viewportEnv(vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Record<string, string> {
+  const h = vp.height + frameHeight;
+  return { PT_BROWSER_SCREEN: `{0,0 ${vp.width}x${h} workAreaTop=0 workAreaBottom=0}`, PT_BROWSER_WINDOW: `${vp.width},${h}` };
+}
+
 /**
  * The sandbox env that carries a fingerprint into the guest: one value per Chromium switch, each
  * passed quoted by the supervisor (image.ts), never evaluated, and the whole fingerprint for the
@@ -586,5 +677,8 @@ export function fingerprintEnv(fp: Fingerprint): Record<string, string> {
     // Where a maximized window sits: the left edge, below the work area's top (a taskbar or menu bar).
     PT_BROWSER_WINDOW_POS: `0,${fp.workArea.top}`,
     PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'),
+    // A Windows fingerprint's font set (fontPersona.ts): Chromium starts with it, so a page finds
+    // Windows' families by name and none of Linux's. Not drawn, so no fingerprint moves with it.
+    ...(fontSetFor(fp) ? { [FONTS_ENV]: fontSetFor(fp)! } : {}),
   };
 }

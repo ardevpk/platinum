@@ -11,7 +11,7 @@ import {
 import { Api, readKey, scrub } from './api.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { CONFIGS, HEADLINE, cell, configFor, lostConnection, markdown, selectConfigs, visit, type ConfigResult } from './scorecard.ts';
+import { CONFIGS, HEADLINE, cell, configFor, localApi, lostConnection, markdown, selectConfigs, visit, type ConfigResult } from './scorecard.ts';
 import type { Driver } from './drivers.ts';
 
 const fx = (name: string): Capture => JSON.parse(readFileSync(join(import.meta.dir, 'fixtures', `${name}.json`), 'utf8'));
@@ -231,6 +231,17 @@ describe('configs and report', () => {
     expect(configFor('playwright', { proxy: { type: 'managed', country: 'US' }, headful: false })).toEqual({ id: HEADLINE, client: 'playwright', residential: true, headful: false });
     expect(configFor('raw', { proxy: null, headful: true }).id).toBe('raw-direct-headful');
     expect(configFor('playwright', { proxy: { type: 'custom' }, headful: false }).id).toBe('pw-custom-headless');
+  });
+  test('a local guest (--cdp) is a config of its own and uses no API: nothing created, listed or deleted', async () => {
+    const { api, row } = localApi('ws://127.0.0.1:39300/', true);
+    expect(configFor('raw', row, 'windows')).toEqual({ id: 'raw-local-headful-windows', client: 'raw', residential: false, headful: true });
+    expect(configFor('playwright', localApi('ws://localhost:3000/', false).row).id).toBe('pw-local-headless');
+    expect(await api.existingBrowser(row.id)).toBe(row);
+    expect(await api.listTagged({ camo_score_run: 'x' })).toEqual([]);
+    expect(await api.deleteBrowser(row.id)).toBe(true);
+    await expect(api.createBrowser({}, 'k')).rejects.toThrow(/never created/);
+    // A browser's own cdp_url (a credential, on the edge) is not a local guest.
+    expect(() => localApi('wss://brw-x.example.dev/cdp?t=1', false)).toThrow(/on this machine/);
   });
   test('the table marks a second-try pass, a config error and the headline score', () => {
     const checks = CHECKS.slice(0, 2);
