@@ -92,11 +92,11 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'", "persist": true}'
 ```
 
-`persist` without `profile_id` fails with `400`. The browser is the profile's one writer until it is deleted, paused or not. Another `persist` create from the profile, or a `save-profile` into it from another browser, fails with `409 profile_in_use`, and the body's `browser_id` names the holder. Reads of the profile show the holder in `persist_browser_id`. Browsers created without `persist` still start from the profile and never write to it. Uploads and rollbacks still work; the holder's next stop replaces them.
+`persist` without `profile_id` fails with `400`. The browser holds the profile until it is deleted, paused or not, the same hold as [`exclusive: true`](#run-one-profile-per-user-account) but without its grant. Any other create from the profile, a `load-profile` of it into another browser, or a `save-profile` into it from another browser fails with `409 profile_in_use`, and the body's `browser_id` names the holder. Reads of the profile show the holder in `exclusive_browser_id`. Uploads and rollbacks still work; the holder's next stop replaces them. Deleting the holder saves it first, then lets the profile go, so the next browser starts from that save.
 
-A persist browser presents the machine the profile is [pinned to](#keep-a-profile-on-one-machine), read after it takes the writer lease, and its first save pins an unpinned profile.
+A persist browser presents the machine the profile is [pinned to](#keep-a-profile-on-one-machine), read after it takes the profile, and its first save pins an unpinned profile.
 
-To take a profile back from its holder, for example one lost with its region, release the lease. The holder keeps running and saves nothing more into the profile.
+To take a profile back from its holder, for example one lost with its region, release it. The holder keeps running and saves nothing more into the profile.
 
 ```bash
 curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/lease" -H "Authorization: Bearer $PT_TOKEN"
@@ -149,6 +149,41 @@ Sites tie a login to the device it was made on, so a saved profile is pinned to 
 - An uploaded state pins nothing. The first browser saved into the profile does.
 
 Reads show the pin as `fingerprint`, such as `{"platform": "linux"}`. It is `null` until a browser saves into the profile. Sealed profiles are pinned the same way.
+## Guard a save
+
+Guard a save so a signed-out browser cannot replace a good profile. Name the sites the profile signs in to in `require_origins`. When the browser holds no cookie for one of them, the save is refused with `profile_save_refused` and the profile keeps what it had.
+
+```ts
+const saved = await client.browsers.saveProfile(browser.id, profile.id, {
+  requireOrigins: ["https://accounts.example.com"],
+  minCookies: 2,
+});
+```
+```python
+saved = client.browsers.save_profile(browser["id"], profile["id"],
+                                     require_origins=["https://accounts.example.com"], min_cookies=2)
+```
+```bash
+pt browser save-profile brw_01... bpf_01... --require-origins https://accounts.example.com --min-cookies 2
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "'$PROFILE_ID'", "require_origins": ["https://accounts.example.com"], "min_cookies": 2}'
+```
+
+| Field | Meaning |
+| --- | --- |
+| `require_origins` | 1 to 20 origins, such as `https://accounts.example.com` (scheme, host and port only). Each needs at least `min_cookies` cookies. |
+| `min_cookies` | With `require_origins`, the cookies each origin needs, default 1. Alone, the cookies the whole browser needs. |
+
+A cookie counts for an origin when the browser would send it there: its domain is the origin's host or a parent domain, it is not `Secure` on an `http` origin, and it has not expired.
+
+Many sites keep a preference cookie after you sign out. Set `min_cookies` to the count a signed-in browser has, so a signed-out one falls short.
+
+A refusal answers 409 with `missing_origins`, the origins that fell short, and `cookie_count`, the cookies the browser held. It never shows a cookie's name or value. Sign in again in the browser, then save.
+
+The Python SDK's [browser-use adapter](frameworks/browser-use.md) guards the save it makes on exit with `save_require_origins` and `save_min_cookies`.
 
 ## Upload or download a profile
 
@@ -290,6 +325,78 @@ curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization:
 ```
 
 Deleting a profile does not change browsers already started from it.
+
+## Name a profile by your own id
+
+Give a profile your own id for it, such as the id of your user's account, with `external_id`. The id is unique in your organization. A create that names an `external_id` your organization already has returns that profile. So a create you retry after a lost answer never makes a second profile.
+
+`external_id` is enabled per organization. Without it, any request that sends `external_id` answers 403 `browser_accounts_not_enabled`.
+
+```ts
+const profile = await client.browsers.profiles.create(null, { external_id: "acct_123", exportable: false });
+console.log(profile.created); // true; false when acct_123 already had a profile
+const found = await client.browsers.profiles.findByExternalId("acct_123");
+await client.browsers.profiles.update(profile.id, { external_id: null });
+```
+```python
+profile = client.browsers.profiles.create(external_id="acct_123", exportable=False)
+print(profile["created"])  # True; False when acct_123 already had a profile
+found = client.browsers.profiles.find_by_external_id("acct_123")
+client.browsers.profiles.update(profile["id"], clear_external_id=True)
+```
+```bash
+pt api POST /v1/browsers/profiles -d '{"external_id": "acct_123", "exportable": false}'
+pt api "/v1/browsers/profiles?external_id=acct_123"
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"external_id": "acct_123", "exportable": false}'
+curl "$PT_API_URL/v1/browsers/profiles?external_id=acct_123" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+| Call | Answer |
+| --- | --- |
+| Create with a new `external_id` | 201, the new profile with `created: true`. Without a `name`, the profile is named after the id. |
+| Create with an `external_id` you already have | 200, that profile as it is, with `created: false`. Nothing else in the body is applied. |
+| Several creates of one new `external_id` at once | One profile. Each create returns its id. |
+| `GET /v1/browsers/profiles?external_id=` | The one profile with that id, or no rows. |
+| `PATCH` with `external_id` | Sets it, or clears it with `null`. An id another profile has answers 409 `external_id_taken` with that profile's `profile_id`. |
+
+An `external_id` is 1 to 128 of `A-Z a-z 0-9 _ . : @ = + -`. Give a `name` too when the id is over 64 characters. Reads show `external_id`, or `null`.
+
+## Run one profile per user account
+
+A platform that signs in to sites for its users can keep each user's account as one sealed profile, named by the user's account id. `exclusive`, `usage.final` and `include=browser` below are enabled per organization with `external_id`.
+
+1. **Create the account's profile.** `create` with `external_id` and `exportable: false`.
+2. **Let the person sign in.** Create a browser from the profile with `cdp_access: "restricted"` and the [managed proxy](browsers-identity.md#use-the-managed-residential-proxy). Mint a `drive` [live link](browsers-manage.md#share-a-live-view) and embed its page. Open the site's sign-in page with `Page.navigate` or `Target.createTarget` on the link's `cdp_url`. When the person is done, `save-profile`, then delete the browser.
+3. **Run an agent as the account.** Create a browser from the profile, with the same proxy `country`. Hand the agent its CDP URL. Save the profile before you delete the browser.
+4. **Keep one browser per account.** Create each browser from the profile with `exclusive: true`. Until that browser is deleted, paused or not, any other create from the profile answers 409 `profile_in_use` with the holder's `browser_id`. The profile shows the holder as `exclusive_browser_id`. A [`persist`](#keep-a-profile-up-to-date) browser holds its profile the same way.
+5. **Bill the account.** Tag each browser with the account id in `metadata`. After the delete, poll `GET /v1/browsers/{id}` until `usage.final` is `true`, then bill its `running_seconds` and `residential_bytes`. Or read the charges themselves from `GET /v1/billing/events?include=browser`: each charge of a browser's sandbox carries `browser` with its `id`, `metadata` and `profile_id`.
+6. **Show what the account used.** `GET /v1/browsers/profiles/{id}/usage` adds up the bytes of every browser started from the profile, deleted ones included (see below).
+
+Browsers started from one profile with the same proxy `country` leave from the same residential address, while the provider keeps that address online. Sites see the same network place and the same [fingerprint](browsers-identity.md) at each sign-in.
+
+A deleted browser's `usage` keeps growing for a short while, as the last proxy bytes are counted. On Development, one browser's count read at the delete was 20% of its final count. Both browsers measured had their final count 2 minutes after the delete, unchanged at 12 minutes. `usage.final` turns `true` once nothing more is expected: 2 minutes or more after the delete, with its compute closed out and its proxy meter quiet for a minute. A host that could not be reached at the delete reports its last bytes when it is back. `usage` is an estimate; the billing feed holds the charges.
+
+### Read a profile's network use
+
+`GET /v1/browsers/profiles/{id}/usage` answers what the browsers started from the profile sent: `browsers` (this region's, deleted ones included), `egress_bytes`, `residential_bytes` (the profile's managed exit) and an `estimated_cost_usd` with its `breakdown_usd`. Compute is not in it; each browser's `usage` has its own. It counts the hourly meter rows, which are kept 30 days after they are billed, so older bytes drop out of it. Like a browser's `usage`, it is an estimate, and the newest minute or two is not in it yet.
+
+```ts
+const used = await client.browsers.profiles.usage(profile.id);
+console.log(used.browsers, used.residential_bytes);
+```
+```python
+used = client.browsers.profiles.usage(profile["id"])
+print(used["browsers"], used["residential_bytes"])
+```
+```bash
+pt api "/v1/browsers/profiles/$PROFILE_ID/usage"
+```
+```curl
+curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/usage" -H "Authorization: Bearer $PT_TOKEN"
+```
 
 ## Seal a profile
 
@@ -436,10 +543,13 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state, or read it through the sandbox of a browser that holds it. |
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
 | `browser_not_running` | 409 | `save-profile` and `load-profile` need a `running` browser. |
-| `profile_in_use` | 409 | A `persist` browser, named by `browser_id`, holds the profile. Another `persist` create or another browser's `save-profile` cannot write it until that browser is deleted, or its lease is released. |
+| `browser_accounts_not_enabled` | 403 | `external_id`, `exclusive`, `include=browser` or a profile's `usage` is not enabled for your organization. |
+| `profile_save_refused` | 409 | A [guarded save](#guard-a-save) found too few cookies for `require_origins` or `min_cookies`. The profile is unchanged. |
+| `name_taken` | 409 | A profile with that name already exists in your organization. With `external_id` enabled, `profile_id` names it. |
+| `external_id_taken` | 409 | Another profile has that `external_id`. `profile_id` names it. |
+| `profile_in_use` | 409 | Another browser holds the profile (`persist: true` or `exclusive: true`). `browser_id` names it. No other browser starts from, loads or saves into the profile until that browser is deleted, or the profile is released. |
 | `persist_profile_mismatch` | 409 | A `persist` browser loads only its own profile. |
 | `extension_not_allowed` | 409 | The browser carries an extension a sealed browser does not allow, so it cannot save into or load a sealed profile. A create fails with 400 instead. |
-| `name_taken` | 409 | A profile with that name already exists in your organization. |
 | `profile_format_mismatch` | 409 | The call needs the other format. A state profile has no archive, and a full profile has no state. |
 | `profile_chromium_newer` | 409 | A newer Chromium wrote the full profile than the browser runs. It never loads into an older one. |
 | `profile_sealed` | 409 | A sealed profile cannot be made exportable again, a browser that holds a sealed profile's state cannot save into an exportable one, and `load-profile` refuses a sealed profile for a browser the sandbox API already reached. |

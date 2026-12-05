@@ -56,6 +56,7 @@ import { DOH_TEMPLATES, KILL_CHROMIUM, LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROX
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
+import { AD_HOSTS_MARK, adHostsLines } from './adHosts';
 
 // ── input ───────────────────────────────────────────────────────────────────
 
@@ -279,9 +280,65 @@ const TRY_EXEC_SLACK_MS = 5_000;
 const UPSTREAM_FILE = `${LAUNCH_DIR}/upstream.json`;
 const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
 
+/**
+ * The residential bytes saver (config.ts browserProxySaver): Chromium's own fetches that would
+ * cross a managed proxy's residential exit, switched off. Measured on Dev (2026-12-05, NetLog of
+ * every socket Chromium opened, Chrome for Testing 155): a fresh browser's first minute sent 45-55
+ * KB of its own, and none of it was a page's:
+ *
+ * - the component updater asking update.googleapis.com about the one component it registers even
+ *   with --disable-component-update (Optimization Guide On Device Models Manifest), at the start
+ *   and again a minute later: about 14 KB. Its URL now points at a closed local port. What a page
+ *   reads is the same: the built-in AI APIs answer the same availability() (LanguageDetector and
+ *   Translator "downloadable", LanguageModel and Summarizer "unavailable"). The features that
+ *   unregister the component (OptimizationGuideOnDeviceModel, OptimizationHints) turn
+ *   LanguageDetector to "unavailable", a value a page can read, so they are not used;
+ * - GCM, Chrome's push channel: a check-in and four registrations at android.clients.google.com
+ *   (about 13 KB, with retries every 30-170 s after) and a connection held to mtalk.google.com:5228.
+ *   Chrome for Testing has no Google API keys, so these registrations fail and retry on every
+ *   browser already; pointed at a closed local port, they fail without leaving the guest;
+ *
+ * What stays: the Gaia account list (accounts.google.com/ListAccounts, about 9 KB at each start),
+ * since accounts.google.com sees it with the profile's own Google cookies, as from any Chrome; and
+ * the network time query (clients2.google.com/time, 1.5 KB), whose only off switch is a feature in
+ * --disable-features. Chromium keeps only the LAST --disable-features of its command line, so a list
+ * here would replace the template's own, and that list differs between templates (camouflage wave
+ * 3, #4091, drops ThirdPartyStoragePartitioning from it): one list for all would turn page-visible
+ * features back on. The saver adds no --disable-features at all (proxySaver.test.ts).
+ * Nothing a page reads changes: no switch here is a Blink or renderer setting, and none is on the
+ * camouflage report's list of page-visible switches.
+ */
+export const SAVER_SWITCHES: readonly string[] = [
+  '--component-updater=url-source=http://127.0.0.1:9/',
+  '--gcm-checkin-url=http://127.0.0.1:9/checkin',
+  '--gcm-registration-url=http://127.0.0.1:9/register',
+  '--gcm-mcs-endpoint=https://127.0.0.1:9',
+];
+
+/**
+ * The saver's ad and tracker sub-flag (config.ts browserProxySaverAds): the guest's /etc/hosts gets
+ * the list of adHosts.ts, each name on an address that never leaves the guest, in place of the
+ * lines an earlier run wrote (one marked block, so a resume or a second call writes it once).
+ * Chromium's resolver reads /etc/hosts before any DNS query and reloads it when it changes, so a
+ * running Chromium follows it too. The names are plain hostnames (adHosts.test.ts), and the block
+ * goes in by a quoted heredoc: nothing in it is expanded by the shell.
+ */
+export const adHostsCmd = (lines: readonly string[] = adHostsLines(), hostsFile = '/etc/hosts') => `set -e
+h=${hostsFile}; t=${hostsFile}.pt-saver
+grep -v ' ${AD_HOSTS_MARK}$' "$h" > "$t" || true
+cat >> "$t" <<'PT_SAVER_ADS'
+${lines.join('\n')}
+PT_SAVER_ADS
+chmod 644 "$t"; cat "$t" > "$h"; rm -f "$t"
+grep -c ' ${AD_HOSTS_MARK}$' "$h"`;
+
+/** The saver's switches (SAVER_SWITCHES): each one plain word, none a --disable-features. */
+export const saverFlags = (): string[] => [...SAVER_SWITCHES];
+
 /** The flags a browser with this geo (and proxy, when it has one) starts with. Each is one
- *  shell word: the supervisor splits the file on whitespace. */
-export function launchFlags(geo: Geo | null, proxy: 'custom' | 'managed' | null): string[] {
+ *  shell word: the supervisor splits the file on whitespace. `saver`: a managed proxy's browser
+ *  also starts with the residential bytes saver (saverFlags); a custom proxy's never does. */
+export function launchFlags(geo: Geo | null, proxy: 'custom' | 'managed' | null, saver = false): string[] {
   const langs = geo ? geo.languages.filter((l) => LANG_TOKEN.test(l)) : [];
   const flags = [
     ...(geo && LANG_TOKEN.test(geo.locale) ? [`--lang=${geo.locale}`] : []),
@@ -296,6 +353,7 @@ export function launchFlags(geo: Geo | null, proxy: 'custom' | 'managed' | null)
       '--disable-quic',
     );
   }
+  if (proxy === 'managed' && saver) flags.push(...saverFlags());
   return flags;
 }
 
@@ -343,7 +401,7 @@ export function launchEnv(geo: Geo): string[] {
   return env;
 }
 
-const PLAIN_FLAG = /^--[a-z0-9-]+(=[^\s'"`$\\;&|<>()]*)?$/;
+export const PLAIN_FLAG = /^--[a-z0-9-]+(=[^\s'"`$\\;&|<>()]*)?$/;
 const PLAIN_ENV = /^(TZ|LANG)=[A-Za-z0-9_+\/.-]+$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 /** The fingerprint a launch replaces the create's with (guest/cdp-proxy.cjs reads it first). */
@@ -506,10 +564,27 @@ export type Follow = (geo: Geo, lookup: ExitLookup | null) => Fingerprint | null
  * a fingerprint that named no place is drawn again for the exit (null when it is not), and the
  * browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
  * opts.launch false (with opts.geo false and no follow that applies): the switches are already in
- * Chromium's env, and the check alone runs.
+ * Chromium's env, and the check alone runs. opts.saver: a launch file written here carries the
+ * residential bytes saver's switches too (launchFlags), as the create's env did. opts.ads (a managed
+ * proxy only): the ad and tracker hosts go into the guest's /etc/hosts (adHostsCmd) before the
+ * browser is handed out.
  * opts.rotate: a managed proxy's next exit (managedExit), for an exit outside the country;
  * opts.sticky: the browser is a saved profile's.
  */
+/**
+ * A running managed browser's exit, looked at from its guest after a move made once the browser
+ * runs (browsers/captcha.ts rotateCaptchaExit): the lookup through it (GEO_LOOKUP_URL) and every
+ * DNS-over-HTTPS resolver side by side, each cut off in the guest after `tryS`. Chromium keeps
+ * running as it is: nothing is written and nothing restarts. `doh` is whether any resolver
+ * answered, which Chromium needs to resolve a name through this exit.
+ */
+export async function lookAtRunningExit(sandboxId: string, tryS = 6): Promise<{ lookup: Lookup | null; doh: boolean }> {
+  const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url, tryS), tryS * 1000 + TRY_EXEC_SLACK_MS)
+    .then(answerOf).catch(() => ({ ok: false }));
+  const [lookup, ...doh] = await Promise.all([run(GEO_LOOKUP_URL), ...DOH_PROBE_URLS.map(run)]);
+  return { lookup: lookupOf(lookup), doh: doh.some(answered) };
+}
+
 /** How proxy_exit_unreachable ends. A browser from a saved profile shares the profile's exit
  *  (residentialProxy.ts residentialSessionId): creating it again from that profile gets the same
  *  exit until the provider replaces it, so it is told that instead (service.ts setUpProxy). */
@@ -519,7 +594,12 @@ export const PROFILE_EXIT_ADVICE = 'Browsers from one saved profile share its ex
 
 export async function applyProxy(
   sandboxId: string, p: ResolvedProxy,
-  opts: { geo?: boolean; follow?: Follow; launch?: boolean; rotate?: () => Promise<void>; sticky?: boolean } = {},
+  opts: {
+    geo?: boolean; follow?: Follow; launch?: boolean; rotate?: () => Promise<void>; sticky?: boolean; saver?: boolean; ads?: boolean;
+    /** A managed proxy's exit as the exit race found it (exitRace.ts), in the asked country, through
+     *  the session the sandbox uses: it is the lookup, and none runs (the resolvers are still asked). */
+    exit?: { ip: string; country: string | null };
+  } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -543,6 +623,8 @@ export async function applyProxy(
     }
     lookup = lookupOf(answer);
   } else {
+    // Before the exit check, so no request the browser sends after the create can miss it.
+    if (opts.ads) await sh(sandboxId, adHostsCmd());
     // The host re-originates every request through the residential exit (EXIT_CHECK_URL says
     // why a second one decides a dead exit). With a country, the exit must be located in it
     // before Chromium is first asked (managedExit); with none, a lookup that fails only leaves
@@ -602,7 +684,7 @@ export async function applyProxy(
     let dohOk = false as boolean;
     const acquire = (async () => {
       const doh = dohCheck();
-      lookup = await managedExit(run, p.country?.toUpperCase() ?? null, rotate, { sticky: opts.sticky, deadlineMs: capMs })
+      lookup = opts.exit ? parseLookup({ ip: opts.exit.ip, ...(opts.exit.country ? { country: opts.exit.country } : {}) }) : await managedExit(run, p.country?.toUpperCase() ?? null, rotate, { sticky: opts.sticky, deadlineMs: capMs })
         .catch((e) => { lookupErr = e; return null; });
       dohOk = await doh;
       // Moved to another exit: its resolvers are asked through the exit it settled on.
@@ -644,7 +726,7 @@ export async function applyProxy(
   if (followed) {
     await writeDoh();
     const id = fingerprintLaunch(followed);
-    await applyLaunch(sandboxId, { flags: [...launchFlags(null, p.type), ...id.flags], env: id.env, fp: id.fp });
+    await applyLaunch(sandboxId, { flags: [...launchFlags(null, p.type, opts.saver), ...id.flags], env: id.env, fp: id.fp });
     return { exitIp: lookup?.ip ?? null, geo, fingerprint: followed };
   }
   const withGeo = opts.geo !== false;
@@ -659,7 +741,7 @@ export async function applyProxy(
   }
   await writeDoh();
   await applyLaunch(sandboxId, {
-    flags: launchFlags(withGeo ? geo : null, p.type),
+    flags: launchFlags(withGeo ? geo : null, p.type, opts.saver),
     env: withGeo ? launchEnv(geo) : [],
   });
   return { exitIp: lookup?.ip ?? null, geo };

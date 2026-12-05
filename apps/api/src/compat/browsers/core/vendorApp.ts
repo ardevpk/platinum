@@ -22,6 +22,9 @@ export type VendorSpec = {
   tokenHeaders: string[];
   /** The vendor's error body for an error. */
   envelope: (e: BrowserCompatError) => unknown;
+  /** The status the vendor answers an error with, when it is not the error's own (Browser Use
+   *  answers a request it cannot take with FastAPI's 422, not 400). */
+  status?: (e: BrowserCompatError) => number;
 };
 
 export type VendorDeps = {
@@ -60,7 +63,7 @@ export function respondError(c: any, spec: VendorSpec, e: BrowserCompatError): R
   // A 501, or an error after the work was done, is final: a Stainless SDK retries every 5xx
   // unless told not to, and a retried release would find the browser gone and report a success.
   if (e.status === 501 || e.final) headers['x-should-retry'] = 'false';
-  return c.json(spec.envelope(e), e.status as any, headers);
+  return c.json(spec.envelope(e), (spec.status?.(e) ?? e.status) as any, headers);
 }
 
 /** The app with auth, backend and error handling in place; the vendor adds its routes, then
@@ -179,3 +182,15 @@ export async function held<T>(c: any, deps: VendorDeps, fn: () => Promise<T>): P
 }
 
 export { reasonPhrase };
+
+/**
+ * A page-numbered vendor list that read its scan cap (session.ts SCAN_MAX): the page is answered
+ * while it lies within the rows read, with X-Pt-List-Capped naming the cap; a page past them is
+ * refused, never answered empty as if the list ended there.
+ */
+export function capNote(c: any, kept: number, page: number, size: number, what: string, cap: number, param = 'page'): void {
+  if (page > 1 && (page - 1) * size >= kept) {
+    throw new BrowserCompatError(400, `${param} is past the newest ${cap} ${what} this list reads; narrow it with filters`, { code: 'bad_request', param });
+  }
+  c.header('X-Pt-List-Capped', String(cap));
+}

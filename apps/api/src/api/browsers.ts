@@ -4,7 +4,8 @@
 
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { browserProfilesRoute } from './browserProfiles';
+import { accountsOff, accountsOn, browserProfilesRoute } from './browserProfiles';
+import { checkNotHeld } from '../browsers/profileLease';
 import { browserFilesRoute } from './browserFiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { browserExtensionsRoute } from './browserExtensions';
@@ -24,8 +25,10 @@ import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
 import { MetadataBody, metadataFilter, reservedMetadataKeys, reservedMetadataRefusal } from '../browsers/metadata';
+import { START_URL_MAX_LENGTH } from '../browsers/startUrl';
 import { deleteRecording, getRecording, listRecordings } from '../browsers/recordings';
 import { internalAuth } from '../internalRequest';
+import { CaptchaBody, ManualSolveBody, captchaSettingsFrom } from '../browsers/captchaBody';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -47,8 +50,12 @@ const CreateFields = z.object({
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
-  // Save into profile_id at every stop the API makes, as the profile's one writer (browsers/persist.ts).
+  // Save into profile_id at every stop the API makes, holding the profile until it is deleted
+  // (browsers/persist.ts, browsers/profileLease.ts).
   persist: z.boolean().optional(),
+  // true (with profile_id): this browser holds the profile until it is deleted, and every other
+  // create from it is refused (browsers/profileLease.ts). Behind the org's browserAccounts grant.
+  exclusive: z.boolean().optional(),
   // "restricted": CDP clients can drive pages but not read cookies (browsers/guest/cdp-filter.cjs).
   cdp_access: z.enum(['full', 'restricted']).optional(),
   // true: CDP clients get the page's console calls and uncaught errors, and pages can tell a
@@ -62,12 +69,18 @@ const CreateFields = z.object({
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
   headful: z.boolean().optional(),
+  // The start tab opens it before the create answers (browsers/startUrl.ts): http(s), at most
+  // START_URL_MAX_LENGTH characters; with restricted CDP, the public web only (checked in createBrowser).
+  start_url: z.string().min(1).max(START_URL_MAX_LENGTH).refine((u) => /^https?:\/\//i.test(u), { message: 'must be an http or https URL' }).optional(),
   // Sign every request the browser sends (browsers/webBotAuth.ts); widened below to take an org key.
   web_bot_auth: z.boolean().optional(),
   // The browser clicks Cloudflare Turnstile and challenge checkboxes itself (browsers/guest/captcha-solver.cjs).
   solve_captchas: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // CAPTCHA solving (browsers/captcha.ts): "auto" (the browser solves what it meets), "manual"
+  // (POST /:id/captcha/solve), "off". Granted per org (limits.org_overrides[org].captchaSolving).
+  captcha: CaptchaBody.optional(),
   // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
   record: z.boolean().optional(),
   // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
@@ -163,7 +176,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, extensions: extensionIds, credentials, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, extensions: extensionIds, credentials, exclusive, captcha, ...input } = parsed.data;
+      if (exclusive !== undefined && !accountsOn(auth)) return accountsOff(c, 'exclusive');
+      if (exclusive && !profile_id) return c.json({ error: 'exclusive: holds a profile, so it needs a profile_id', code: 'bad_request' }, 400);
       // Saved logins ship off: an org without the grant may not name any.
       if (credentials && !credentialsOn(auth)) throw new BrowserError(403, NOT_ENABLED.code, NOT_ENABLED.error);
       // Credentials sign in where no CDP client can see (browsers/credentialGuest.ts), which only a
@@ -191,26 +206,32 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
-      // A persist create reads the profile only once it holds the profile's lease (service.ts), so it
-      // starts from the last save its previous holder made, and presents the machine pinned then; any
-      // other create reads it here, from the one read its pinned machine (fingerprint.ts Machine) and
-      // seal come from: the create's own fingerprint.platform still wins over the pin for this browser.
+      // A create that holds the profile (persist, or exclusive) reads it only once it holds it
+      // (service.ts), so it starts from the last save its previous holder made, and presents the
+      // machine pinned then; any other create reads it here, from the one read its pinned machine
+      // (fingerprint.ts Machine), seal and holder come from: the create's own fingerprint.platform
+      // still wins over the pin for this browser.
+      const holds = !!profile_id && (!!input.persist || !!exclusive);
       const loadProfile = profile_id ? () => profileLoader(auth, profile_id) : undefined;
-      const loaded = loadProfile && !input.persist ? await loadProfile() : undefined;
-      // An unknown profile is a 404 before anything else, persist or not.
-      if (input.persist && profile_id) await getProfile(auth, profile_id);
+      const loaded = loadProfile && !holds ? await loadProfile() : undefined;
+      // An unknown profile is a 404 before anything else, held or not.
+      if (holds) await getProfile(auth, profile_id!);
       // Extensions are the org's own, and none that could export cookies goes into a browser with
       // restricted CDP or a sealed profile: refused here, before anything is made. The seal is the
-      // one the read above saw (the mark the browser gets); a persist create's is read at its lease,
+      // one the read above saw (the mark the browser gets); a holding create's is read at its lease,
       // and checked again there (service.ts).
       const extensions = extensionIds?.length
         ? await extensionsForCreate(auth, extensionIds, { restricted: input.cdp_access === 'restricted', profileId: profile_id, sealed: loaded?.sealed })
         : undefined;
+      // One browser per held profile (browsers/profileLease.ts), checked against the holder the read
+      // above saw: no statement unless the profile is held.
+      if (loaded) await checkNotHeld(profile_id!, loaded.holder);
       // The request's own signal: a create without an Idempotency-Key whose client disconnects
       // before it answers is stopped and leaves nothing behind (browsers/service.ts abandon).
       const out = await held(c, () => createBrowser(auth, {
         ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: loaded?.pin,
-        prepare: loaded?.prepare, extensions, credentialIds, sealed: loaded?.sealed, loadProfile: input.persist ? loadProfile : undefined,
+        prepare: loaded?.prepare, extensions, credentialIds, sealed: loaded?.sealed, exclusive, captcha: captchaSettingsFrom(captcha),
+        loadProfile: holds ? loadProfile : undefined,
       }, idemKey, c.req.raw.signal));
       await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
@@ -316,6 +337,27 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const res = await answer(c, () => deleteRecording(c.get('auth'), id, c.req.param('rid')));
     await audit(c, 'browser.recording_delete', { ...on(id, res.status < 400), metadata: { recording_id: c.req.param('rid') } });
+    return res;
+  })
+
+  // CAPTCHA solving (browsers/captcha.ts), loaded on use: what the browser solved and spent, and
+  // one manual pass of its agent over the open pages.
+  .get('/:id/captcha', (c) => answer(c, async () => {
+    const [{ captchaRow }, { captchaReport }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
+    const row = await captchaRow(c.get('auth'), c.req.param('id'));
+    return captchaReport(row, Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200));
+  }))
+  .post('/:id/captcha/solve', async (c) => {
+    const id = c.req.param('id');
+    const parsed = ManualSolveBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return bad(c, parsed.error);
+    const res = await held(c, () => answer(c, async () => {
+      const [{ captchaRow }, { CaptchaError, manualSolve }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
+      const row = await captchaRow(c.get('auth'), id);
+      try { return await manualSolve(row, parsed.data); }
+      catch (e) { if (e instanceof CaptchaError) throw new BrowserError(e.status, e.code, e.message); throw e; }
+    }));
+    await audit(c, 'browser.captcha_solve', on(id, res.status < 400));
     return res;
   })
 

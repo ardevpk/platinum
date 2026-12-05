@@ -1,5 +1,5 @@
-// Persist profiles. A browser created with `persist: true` and a `profile_id` is that profile's one
-// writer (profiles.ts takePersistLease) until it is deleted, and every stop the API makes saves it
+// Persist profiles. A browser created with `persist: true` and a `profile_id` holds that profile
+// (profileLease.ts takeLease) until it is deleted, and every stop the API makes saves it
 // into the profile first, in the profile's format, then stops it:
 //   - pause and delete (service.ts pauseBrowser, deleteBrowser) call saveBeforeStop around their stop;
 //   - max_duration_minutes, pause or delete (expiry.ts), runs the same off the sweep's pass;

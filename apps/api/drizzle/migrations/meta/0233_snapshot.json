@@ -1,6 +1,6 @@
 {
-  "id": "1bcec9e9-12cd-45ef-ad82-629fa3a45751",
-  "prevId": "50ef435d-54a3-443a-9ff4-80f375a42983",
+  "id": "98c60570-2450-4b9f-9b62-6a3cf73474b2",
+  "prevId": "6b1e7e11-4d93-403a-a41f-e25cfb4b3598",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4751,6 +4751,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "external_id": {
+          "name": "external_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "exclusive_browser_id": {
+          "name": "exclusive_browser_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "format": {
           "name": "format",
           "type": "text",
@@ -4777,12 +4789,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'[]'::jsonb"
-        },
-        "persist_browser_id": {
-          "name": "persist_browser_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         },
         "fingerprint": {
           "name": "fingerprint",
@@ -4835,6 +4841,44 @@
             }
           ],
           "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "browser_profiles_org_external_uniq": {
+          "name": "browser_profiles_org_external_uniq",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "external_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"browser_profiles\".\"external_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "browser_profiles_exclusive_browser_idx": {
+          "name": "browser_profiles_exclusive_browser_idx",
+          "columns": [
+            {
+              "expression": "exclusive_browser_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"browser_profiles\".\"exclusive_browser_id\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -5489,43 +5533,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "profile_id": {
-          "name": "profile_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist": {
-          "name": "persist",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "last_persist_at": {
-          "name": "last_persist_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_persist_error": {
-          "name": "last_persist_error",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist_claim": {
-          "name": "persist_claim",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "persist_claim_at": {
-          "name": "persist_claim_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "solve_captchas": {
           "name": "solve_captchas",
           "type": "boolean",
@@ -5594,8 +5601,21 @@
           "primaryKey": false,
           "notNull": false
         },
-        "pristine_at": {
-          "name": "pristine_at",
+        "restricted_cdp_version": {
+          "name": "restricted_cdp_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "restricted_upgrade_failures": {
+          "name": "restricted_upgrade_failures",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "restricted_upgrade_failed_at": {
+          "name": "restricted_upgrade_failed_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

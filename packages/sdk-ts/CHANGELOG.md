@@ -3,6 +3,25 @@
 ## Unreleased
 
 ### Added
+- `browsers.create({ profile_id, persist: true })` makes the browser save itself into the profile at every stop (pause,
+  delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. A browser carries `profile_id`, `persist`,
+  `last_persist_at` and `last_persist_error`. `browsers.loadProfile(id, profileId)` loads a profile into a running browser,
+  replacing what it stores. `browsers.delete` waits as long as `pause`, since a persist browser saves first.
+- `browsers.profiles.create(name | null, { external_id })`: your own id for a profile, unique in the organization. A create
+  that names one the organization already has returns that profile as it is (`created: false`), so a retry never makes a
+  second one. `profiles.list({ external_id })`, `profiles.findByExternalId(id)` and `profiles.update(id, { external_id })`
+  (`null` clears it). `BrowserProfile` gains `external_id` and, on a create that named one, `created`. Needs the
+  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it).
+- `browsers.create({ profile_id, exclusive: true })`: the browser holds the profile until it is deleted; any other
+  create from it answers 409 `profile_in_use` with the holder's `browser_id`. `BrowserProfile.exclusive_browser_id`
+  names the holder, and `BrowserUsage.final` says a deleted browser's usage no longer changes. Same grant.
+- `browsers.profiles.usage(id)`: what the browsers started from a profile sent (`BrowserProfileUsage`: `browsers`,
+  `egress_bytes`, `residential_bytes`, `estimated_cost_usd`), this region's, deleted ones included. Same grant.
+- `browsers.create({ start_url })`: the start tab opens an http(s) URL before `create` resolves, which it does once the
+  navigation committed. A navigation that fails fails the create (422 `start_url_failed`).
+- `browsers.saveProfile(id, profileId, { requireOrigins, minCookies })`: a guarded save. A browser whose cookie jar is
+  short of them is refused with a `ConflictError` (`profile_save_refused`, `missing_origins` on its body) and the
+  profile keeps what it had.
 - `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
   pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
   `path` there; `browsers.setFileInput(cdp, selector, paths)` sets those paths on a file input over a CDP session you hold.
@@ -17,10 +36,6 @@
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.
 
 ### Added
-- `browsers.create({ profile_id, persist: true })` makes the browser save itself into the profile at every stop (pause,
-  delete, the idle timeout, `max_duration_minutes`), as the profile's one writer. A browser carries `profile_id`, `persist`,
-  `last_persist_at` and `last_persist_error`. `browsers.loadProfile(id, profileId)` loads a profile into a running browser,
-  replacing what it stores. `browsers.delete` waits as long as `pause`, since a persist browser saves first.
 - A live link of a headful browser carries `screen_url`: its whole screen as RFB (VNC) in a WebSocket, for noVNC or any
   RFB 3.8 client, pixels only. `null` for a headless browser, for a drive link, and while display streaming
   (early access) is off for the organization.

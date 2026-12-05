@@ -174,3 +174,50 @@ test('wave 3 off: the init script is the one every browser had before, byte for 
   expect(on.ptStealth3).toMatch(/^function ptStealth3\([^)]*\)\{"use strict";/);
   expect(on.scripts.every((x) => x.startsWith(`(${on.ptStealth3})(`))).toBe(true);
 });
+
+// Camouflage wave 4 (PT_BROWSER_CAMO=4): wave 3's script, with the one field only wave 4 reads. A
+// Windows or macOS fingerprint's gzip CompressionStream writes that OS's zlib byte at offset 9 of
+// its header (fingerprint-scan.com reads it): 10 and 19, where the guest's own zlib writes 3.
+test('wave 4: the wave-3 script plus gzipOs (Windows 10, macOS 19, none on Linux); wave 3 unchanged', () => {
+  const fps = (['linux', 'windows', 'mac'] as const).map((pl) => fingerprintFor(`pin4-${pl}`, { country: 'US', platform: pl }, '155.0.8059.84', true));
+  const program = `const m = require(process.argv[1]), fps = JSON.parse(process.argv[2]), out = {};
+    for (const w of ['3', '4']) { process.env.PT_BROWSER_CAMO = w; out[w] = fps.map((f) => m.scriptFor(f, false, false)); }
+    process.stdout.write(JSON.stringify(out));`;
+  const r = spawnSync('node', ['-e', program, SHIPPED, JSON.stringify(fps)], { encoding: 'utf8', timeout: 30_000, maxBuffer: 1 << 28 });
+  expect(r.status).toBe(0);
+  const out = JSON.parse(r.stdout) as Record<'3' | '4', string[]>;
+  // Linux: wave 4's script is wave 3's, byte for byte; Windows and macOS: the same but for gzipOs.
+  expect(out['4'][0]).toBe(out['3'][0]);
+  expect(out['3'].some((x) => x.includes('"gzipOs"'))).toBe(false);
+  expect(out['4'][1]).toBe(out['3'][1].replace(/,"mark":"([0-9a-f]+)"\}/, ',"mark":"$1","gzipOs":10}'));
+  expect(out['4'][2]).toBe(out['3'][2].replace(/,"mark":"([0-9a-f]+)"\}/, ',"mark":"$1","gzipOs":19}'));
+});
+
+test('wave 4: a gzip CompressionStream says Windows (10) at byte 9; the rest, deflate, deflate-raw and the decompressed data are Chromium\'s', () => {
+  const program = `const { ptStealth3 } = require(process.argv[1]);
+    const run = async (fmt, data) => new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream(fmt))).arrayBuffer());
+    const byReader = async (fmt, data) => { const cs = new CompressionStream(fmt); const w = cs.writable.getWriter(); w.write(new TextEncoder().encode(data)); w.close();
+      const parts = []; for (const rd = cs.readable.getReader();;) { const x = await rd.read(); if (x.done) break; parts.push(...x.value); } return new Uint8Array(parts); };
+    (async () => {
+      const before = { gz: await run('gzip', 'x'), big: await run('gzip', 'y'.repeat(300000)), d: await run('deflate', 'x'), raw: await run('deflate-raw', 'x') };
+      globalThis.self = globalThis;
+      ptStealth3({ gzipOs: 10, mark: 'm' }, false);
+      const after = { gz: await run('gzip', 'x'), big: await run('gzip', 'y'.repeat(300000)), d: await run('deflate', 'x'), raw: await run('deflate-raw', 'x'), reader: await byReader('gzip', 'x') };
+      const cs = new CompressionStream('gzip');
+      const text = await new Response(new Blob([after.big]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+      let wrong = null; try { Object.getOwnPropertyDescriptor(CompressionStream.prototype, 'readable').get.call({}); } catch (e) { wrong = e instanceof TypeError; }
+      const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+      process.stdout.write(JSON.stringify({
+        before9: before.gz[9], after9: after.gz[9], big9: after.big[9], reader9: after.reader[9],
+        restSame: same(before.gz.subarray(10), after.gz.subarray(10)) && same(before.gz.subarray(0, 9), after.gz.subarray(0, 9)),
+        bigSame: same(before.big.subarray(10), after.big.subarray(10)), deflateSame: same(before.d, after.d), rawSame: same(before.raw, after.raw),
+        roundTrip: text.length === 300000, oneReadable: cs.readable === cs.readable, wrongReceiverThrows: wrong,
+      }));
+    })();`;
+  const r = spawnSync('node', ['-e', program, SHIPPED], { encoding: 'utf8', timeout: 30_000 });
+  expect(r.stderr).toBe('');
+  expect(JSON.parse(r.stdout)).toEqual({
+    before9: 3, after9: 10, big9: 10, reader9: 10, restSame: true, bigSame: true, deflateSame: true, rawSame: true,
+    roundTrip: true, oneReadable: true, wrongReceiverThrows: true,
+  });
+});

@@ -167,6 +167,9 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.',
       },
       expires_at: { type: 'string' },
+      allowed_origins: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: the origins as you named them, each written as its origin.' },
+      allow_subdomains: { type: 'boolean', description: 'Only on a link limited to origins: whether each origin\'s site and its subdomains are allowed.' },
+      origin_rules: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).' },
     },
     required: ['id', 'mode', 'url', 'cdp_url', 'screen_url', 'expires_at'],
   },
@@ -218,12 +221,13 @@ export const COMPONENTS: Record<string, JSON> = {
       web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
       profile_id: { type: ['string', 'null'], description: 'The saved profile the browser was created from; null without one. load-profile does not change it.' },
-      persist: { type: 'boolean', description: 'Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it is the profile\'s one writer until it is deleted.' },
+      persist: { type: 'boolean', description: 'Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted.' },
       last_persist_at: { type: ['string', 'null'], description: 'When the last save at a stop succeeded; null before the first.' },
       last_persist_error: {
         description: 'Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.',
         oneOf: [{ type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' }, at: { type: 'string' } }, required: ['code', 'message', 'at'] }, { type: 'null' }],
       },
+      captcha: ref('BrowserCaptcha'),
       solve_captchas: { type: 'boolean', description: 'Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.' },
       credential_ids: {
         type: 'array', items: { type: 'string' },
@@ -314,13 +318,43 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'version', 'description', 'chrome_id', 'permissions', 'host_permissions', 'allowed_permissions', 'restricted_blockers', 'size_bytes', 'unpacked_bytes', 'files', 'sha256', 'created_at'],
   },
+  BrowserCaptcha: {
+    type: 'object',
+    description: 'CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser.',
+    properties: {
+      solve: { type: 'string', enum: ['auto', 'manual', 'off'], description: 'auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.' },
+      max_solves: { type: 'integer', description: 'The most solves this browser may ask for in its life (the create\'s, or the platform default when lower).' },
+      max_spend_usd: { type: 'number', description: 'The most this browser may spend on solves, USD.' },
+      share_proxy: { type: 'boolean', description: 'Whether a custom proxy\'s address and credentials may go to the solver for IP-bound CAPTCHAs.' },
+    },
+    required: ['solve'],
+  },
+  BrowserCaptchaSolve: {
+    type: 'object',
+    description: 'One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).',
+    properties: {
+      id: { type: 'string', description: 'cap_<ulid>' },
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] },
+      host: { type: ['string', 'null'], description: 'The page\'s host (never its path).' },
+      mode: { type: 'string', enum: ['auto', 'manual'] },
+      status: { type: 'string', enum: ['pending', 'passed', 'solved', 'failed'] },
+      method: { type: 'string', enum: ['waited', 'solver'] },
+      code: { type: ['string', 'null'], description: 'Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ...' },
+      via_exit: { type: 'boolean', description: 'Solved through the browser\'s own exit (IP-bound types).' },
+      price_usd: { type: 'number', description: 'What this solve cost; 0 unless solved.' },
+      latency_ms: { type: ['integer', 'null'] },
+      created_at: { type: 'string' },
+      settled_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'type', 'status', 'price_usd', 'created_at'],
+  },
   BrowserProxyView: {
     type: 'object',
     properties: {
       type: { type: 'string', enum: ['custom', 'managed'] },
       server: { type: ['string', 'null'], description: 'scheme://host:port of a custom proxy, never with credentials; null for a managed one.' },
       authenticated: { type: 'boolean', description: 'Whether a username was given.' },
-      exit_ip: { type: ['string', 'null'], description: 'The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer.' },
+      exit_ip: { type: ['string', 'null'], description: 'The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer.' },
       country: { type: ['string', 'null'], description: 'ISO 3166-1 alpha-2 the browser presents as.' },
       timezone: { type: ['string', 'null'], description: 'IANA zone the browser runs in.' },
       locale: { type: ['string', 'null'], description: 'BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).' },
@@ -389,7 +423,6 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       archive: { anyOf: [ref('BrowserProfileArchive'), { type: 'null' }], description: 'A full profile\'s current version; null for a state profile or before the first save.' },
       chromium_restarted: { type: 'boolean', description: 'Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.' },
-      persist_browser_id: { type: ['string', 'null'], description: 'The persist browser that is the profile\'s one writer (created with persist: true), null when none. DELETE /v1/browsers/profiles/{id}/lease takes it back.' },
       cookie_count: { type: 'integer' },
       origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
       state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
@@ -402,6 +435,13 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
       },
       metadata: OwnerMetadata(' `{}` when none was given.'),
+      external_id: {
+        type: ['string', 'null'],
+        description: 'Your own id for the profile (for example your user\'s account id), unique in the organization; null when none was given. '
+          + 'GET /v1/browsers/profiles?external_id= finds it.',
+      },
+      exclusive_browser_id: { type: ['string', 'null'], description: 'The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back.' },
+      created: { type: 'boolean', description: 'Only on a create that named an external_id: true when this create made the profile, false when it already existed.' },
       fingerprint: {
         oneOf: [ref('BrowserProfileMachine'), { type: 'null' }],
         description: 'The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents '
@@ -410,7 +450,28 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'pinning existed are pinned to linux.',
       },
     },
-    required: ['id', 'name', 'format', 'cookie_count', 'origins', 'state_bytes', 'archive', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'fingerprint'],
+    required: ['id', 'name', 'format', 'cookie_count', 'origins', 'state_bytes', 'archive', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'fingerprint', 'external_id', 'exclusive_browser_id'],
+  },
+  BrowserProfileCostBreakdown: {
+    type: 'object',
+    description: 'The network part of the estimate, in US dollars at the list per-GiB prices.',
+    properties: { egress: { type: 'number' }, residential: { type: 'number' } },
+    required: ['egress', 'residential'],
+  },
+  BrowserProfileUsage: {
+    type: 'object',
+    description: 'What the browsers started from a saved profile sent: this region\'s browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). '
+      + 'Network only; a browser\'s compute is in GET /v1/browsers/{id} usage. An estimate, like a browser\'s: the newest minute or two is not in it.',
+    properties: {
+      profile_id: { type: 'string' },
+      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
+      browsers: { type: 'integer', description: 'This region\'s browsers started from the profile, deleted ones included.' },
+      egress_bytes: { type: 'integer', description: 'Bytes those browsers sent out, the residential proxy\'s included.' },
+      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions: the profile\'s exit. Billed on top of egress.' },
+      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
+      breakdown_usd: ref('BrowserProfileCostBreakdown'),
+    },
+    required: ['profile_id', 'estimate', 'browsers', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
   },
   BrowserProfileArchive: {
     type: 'object',
@@ -835,6 +896,17 @@ export const COMPONENTS: Record<string, JSON> = {
       amount_micros: { type: 'integer', description: 'The metered charge in µ$.' },
       ts: { type: 'string', format: 'date-time', description: 'When the charge settled.' },
       resource: { oneOf: [ref('BillingEventResource'), { type: 'null' }], description: 'Set on `volume.storage` events; null on the others.' },
+      browser: {
+        oneOf: [{
+          type: 'object',
+          properties: {
+            id: { type: 'string' }, metadata: { type: 'object', additionalProperties: { type: 'string' } },
+            profile_id: { type: ['string', 'null'], description: 'The saved profile (bpf_…) the browser started from; null when none.' },
+          },
+          required: ['id', 'metadata', 'profile_id'],
+        }, { type: 'null' }],
+        description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.',
+      },
     },
     required: ['id', 'cursor', 'sandbox_id', 'event_type', 'size_class', 'quantity', 'unit_price_micros', 'amount_micros', 'ts', 'resource'],
   },
@@ -1769,6 +1841,12 @@ export const COMPONENTS: Record<string, JSON> = {
       residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions. Billed on top of egress.' },
       estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
       breakdown_usd: ref('BrowserCostBreakdown'),
+      final: {
+        type: 'boolean',
+        description: 'Only for an organization with the browserAccounts grant. true once a deleted browser\'s usage no longer changes: 2 minutes or more '
+          + 'after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser '
+          + 'from the usage you read once this is true.',
+      },
     },
     required: ['estimate', 'since', 'running_seconds', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
   },
@@ -1956,17 +2034,22 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
-      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint).' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (persist or exclusive) answers 409 profile_in_use with that browser\'s `browser_id`.' },
       persist: {
         type: 'boolean', default: false,
         description: 'Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile\'s format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. '
-          + 'The browser is the profile\'s one writer until it is deleted: another persist create, or another browser\'s save-profile, into the profile answers 409 profile_in_use with the holder\'s browser_id. Creates without persist still start from it.',
+          + 'The browser holds the profile until it is deleted (the profile reads it as exclusive_browser_id): any other create from the profile, or another browser\'s save-profile into it, answers 409 profile_in_use with the holder\'s browser_id.',
       },
       extensions: {
         type: 'array', maxItems: 5, items: { type: 'string' },
         description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
           + 'An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page\'s own world ("world": "MAIN"); an extension\'s restricted_blockers say why not: 400 extension_not_allowed. '
           + '502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
+      },
+      exclusive: {
+        type: 'boolean',
+        description: 'true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the '
+          + 'profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it. persist: true holds the profile the same way, without the grant.',
       },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
@@ -2002,9 +2085,31 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       },
       proxy: ref('BrowserProxy'),
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
+      start_url: {
+        type: 'string', maxLength: 4096,
+        description: 'An http(s) URL the browser\'s start tab opens before the create answers, so the browser is handed out (a CDP URL, a live link) already on that page. '
+          + 'The create answers once the navigation COMMITTED: the site\'s response headers arrived and the tab holds its document; the page may still be loading (DOMContentLoaded and load can come later). '
+          + 'It opens last, after the proxy, the profile\'s cookies and the request signer are in, so its first request goes out as every later one does. An HTTP error page (404, 500) commits like any page. '
+          + 'With cdp_access "restricted": the public web only (no loopback, private, link-local or local address, nor Chromium\'s DevTools port on any host), 400 otherwise. '
+          + 'A navigation Chromium ends with an error (a name that does not resolve, a refused connection, a TLS error, a download, a 204) or that does not commit within 30 s fails the create with 422 start_url_failed and Chromium\'s reason (net::ERR_...), and the browser is cleaned up. '
+          + 'Omitted: the browser starts on about:blank.',
+      },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
       solve_captchas: { type: 'boolean', default: false, description: 'The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create, and shown on every read. While a handoff is active the browser clicks nothing. An organization creates at most browsers.solve_captchas_per_hour of these in any hour in each region (20 unless the installation sets otherwise), deleted ones counted: 429 solve_captchas_rate_limited with Retry-After past it. 400 with web_bot_auth or fingerprint false. Sites\' terms may forbid automated solving.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
+      captcha: {
+        type: 'object', additionalProperties: false,
+        description: 'CAPTCHA solving (docs/browsers-captcha.md). "auto" (recommended): the browser waits for a widget to pass by itself, then solves it and puts the token in the page, so the client never sees a CAPTCHA. '
+          + '"manual": only when POST /v1/browsers/{id}/captcha/solve asks. Each successful solve is billed (billing event browser.captcha_solve); failures are free. '
+          + '403 captcha_solving_not_enabled unless the organization has been granted it; 400 with web_bot_auth.',
+        properties: {
+          solve: { type: 'string', enum: ['auto', 'manual', 'off'] },
+          max_solves: { type: 'integer', minimum: 1, maximum: 100000, description: 'At most this many solves in the browser\'s life (the platform default caps it too).' },
+          max_spend_usd: { type: 'number', minimum: 0.001, maximum: 10000, description: 'At most this much spent on solves in the browser\'s life.' },
+          share_proxy: { type: 'boolean', default: false, description: 'With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy\'s address and credentials for the solve. A managed proxy is used without this.' },
+        },
+        required: ['solve'],
+      },
       record: {
         type: 'boolean', default: false,
         description: 'Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser\'s own recorder outside every page, '
@@ -2073,13 +2178,18 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/browsers/profiles': {
     type: 'object',
+    description: 'Give a name, an external_id, or both.',
     properties: {
-      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' },
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder\'s `profile_id`). Left out with an external_id: the profile is named after it.' },
       format: { type: 'string', enum: ['state', 'full'], default: 'state', description: 'full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload.' },
       exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
+      external_id: {
+        type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:@=+-]+$',
+        description: 'Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered '
+          + 'as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+      },
     },
-    required: ['name'],
   },
   'PUT /v1/browsers/profiles/{id}/archive': {
     type: 'string', format: 'binary',
@@ -2096,6 +2206,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       exportable: { type: 'boolean', description: 'false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed.' },
       metadata: OwnerMetadata(' Replaces the profile\'s metadata whole.'),
+      external_id: {
+        type: ['string', 'null'], minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:@=+-]+$',
+        description: 'Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile\'s `profile_id`. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+      },
     },
   },
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
@@ -2105,6 +2219,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced.' },
       format: { type: 'string', enum: ['state', 'full'], description: 'The profile\'s own format when left out. full closes and restarts the browser\'s Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.' },
       service_worker_cache: { type: 'boolean', default: false, description: 'Full only: keep the Cache API storage of service workers, which is left out by default.' },
+      require_origins: {
+        type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', maxLength: 2048 },
+        description: 'A guarded save: http(s) origins (scheme, host and optional port, such as https://github.com) the browser\'s cookie jar must hold cookies for. '
+          + 'A cookie counts for an origin when the browser would send it there: its domain is the origin\'s host (or a parent domain, for a domain cookie), it is not Secure on an http origin, and it has not expired. '
+          + 'A jar short of any origin is refused with 409 profile_save_refused and the profile is left exactly as it was, so a browser that was signed out (or never signed in) cannot replace a good profile.',
+      },
+      min_cookies: {
+        type: 'integer', minimum: 1, maximum: 10000,
+        description: 'With require_origins: the cookies each origin needs (default 1); a site that keeps a preference cookie after sign-out needs its signed-in count here. '
+          + 'Alone: the cookies the whole jar needs. Short of it, 409 profile_save_refused and the profile is left as it was.',
+      },
     },
     required: ['profile_id'],
   },
@@ -2127,6 +2252,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       mode: { type: 'string', enum: ['view', 'control', 'drive'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+      allowed_origins: {
+        type: 'array', items: { type: 'string', maxLength: 300 }, minItems: 1, maxItems: 20,
+        description: 'control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins '
+          + '(e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link\'s own address bar that would leave them is '
+          + 'stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser\'s guest, not by the page. Frames inside an allowed page '
+          + 'are not limited. The agent\'s own CDP connection is not limited. Omitted: no limit.',
+      },
+      allow_subdomains: { type: 'boolean', default: false, description: 'With allowed_origins: allow each origin\'s site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.' },
     },
   },
   'POST /v1/browsers/{id}/handoff': {
@@ -2143,6 +2276,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
       note: { type: 'string', maxLength: 500 },
       handoff_id: { type: 'string', pattern: '^hnd_[0-9A-HJKMNP-TV-Z]{26}$', description: 'End only this handoff: 409 no_active_handoff when another one, or none, is active.' },
+    },
+  },
+  'POST /v1/browsers/{id}/captcha/solve': {
+    type: 'object', additionalProperties: false,
+    description: 'One pass over the browser\'s open pages now: each open CAPTCHA (of `type`, when given) is solved and its token put in the page. Needs a browser created with captcha "manual" or "auto".',
+    properties: {
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] },
+      action: { type: 'string', maxLength: 200, description: 'reCAPTCHA v3: the action the site asks its token for. The token is returned, for the site\'s own call.' },
     },
   },
   'POST /v1/browsers/{id}/cdp-url': {
@@ -2573,7 +2714,10 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
-  'POST /v1/browsers': { '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl') },
+  'POST /v1/browsers': {
+    '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl'),
+    '422': { ...ref('ApiError'), description: 'start_url_failed: the start tab could not open start_url (Chromium\'s net::ERR_ reason, or no commit within 30 s); the browser was cleaned up.' } as JSON,
+  },
   'GET /v1/browsers': {
     '200': {
       type: 'object',
@@ -2607,6 +2751,45 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
+  'POST /v1/browsers/{id}/captcha/solve': {
+    '200': {
+      type: 'object',
+      properties: {
+        captchas: {
+          type: 'array',
+          description: 'One entry per CAPTCHA the pass found open: outcome solved (billed) or failed (free, with its code).',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string' }, url: { type: 'string' }, outcome: { type: 'string', enum: ['solved', 'passed', 'failed'] },
+              code: { type: 'string' }, ms: { type: 'integer' }, solve_id: { type: 'string' },
+              token: { type: 'string', description: 'reCAPTCHA v3 only: the token, for the site\'s own call.' },
+            },
+          },
+        },
+      },
+      required: ['captchas'],
+    },
+  },
+  'GET /v1/browsers/{id}/captcha': {
+    '200': {
+      type: 'object',
+      properties: {
+        settings: ref('BrowserCaptcha'),
+        totals: {
+          type: 'object',
+          properties: {
+            solved: { type: 'integer' }, passed: { type: 'integer' }, failed: { type: 'integer' }, pending: { type: 'integer' },
+            spend_usd: { type: 'number', description: 'What the solved ones cost, USD.' },
+            exit_moves: { type: 'integer', description: 'Times the ladder moved (or tried to move) this browser to another exit because a site kept rejecting it. Free.' },
+          },
+          required: ['solved', 'passed', 'failed', 'pending', 'spend_usd', 'exit_moves'],
+        },
+        solves: { type: 'array', items: ref('BrowserCaptchaSolve'), description: 'Newest first (?limit=, at most 200).' },
+      },
+      required: ['settings', 'totals', 'solves'],
+    },
+  },
   'GET /v1/browsers/{id}/recordings': {
     '200': {
       type: 'object',
@@ -2663,10 +2846,24 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/browsers/{id}/uploads/{name}': {
     '200': { type: 'object', properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['name', 'deleted'] },
   },
-  'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
+  'POST /v1/browsers/{id}/save-profile': {
+    '200': ref('BrowserProfile'),
+    '409': {
+      type: 'object', required: ['error', 'code'],
+      description: 'code browser_not_running: save from a running browser. code profile_save_refused: the cookie jar is short of require_origins or min_cookies; the profile was not written.',
+      properties: {
+        error: { type: 'string' }, code: { type: 'string' },
+        missing_origins: { type: 'array', items: { type: 'string' }, description: 'profile_save_refused: the origins of require_origins the jar is short of; empty when min_cookies alone counted the whole jar. Never a cookie\'s name or value.' },
+        cookie_count: { type: 'integer', description: 'profile_save_refused: the cookies the jar held.' },
+      },
+    },
+  },
   'POST /v1/browsers/{id}/load-profile': { '200': ref('BrowserProfile') },
   'DELETE /v1/browsers/profiles/{id}/lease': { '200': ref('BrowserProfile') },
-  'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
+  'POST /v1/browsers/profiles': {
+    '201': ref('BrowserProfile'),
+    '200': { ...ref('BrowserProfile'), description: 'The external_id named a profile the organization already has: that profile, as it is, with `created: false`.' },
+  },
   'GET /v1/browsers/profiles': {
     '200': {
       type: 'object',
@@ -2675,6 +2872,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles/{id}/usage': { '200': ref('BrowserProfileUsage') },
   'PATCH /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
   'DELETE /v1/browsers/profiles/{id}': {
     '200': {
@@ -3290,7 +3488,10 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
     q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
   ],
-  'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/profiles': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('external_id', 'string', false, { maxLength: 128, description: 'Only the profile with this external_id. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
+  ],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'POST /v1/browsers/{id}/uploads': [q('name', 'string', false, { minLength: 1, maxLength: 255, description: 'The file\'s name in the browser. Required for a raw body; for multipart, it replaces the part\'s filename.' })],
   'GET /v1/browsers/extensions': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
@@ -3303,6 +3504,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
     q('event_type', 'string', false, { description: 'Only this meter, e.g. `volume.storage` or `sandbox.residential_proxy`.' }),
+    q('include', 'string', false, { description: '`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 500, description: 'Default 100.' }),
   ],
   'GET /v1/billing/volume-usage': [

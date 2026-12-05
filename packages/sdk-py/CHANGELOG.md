@@ -3,6 +3,26 @@
 ## Unreleased
 
 ### Added
+- `browsers.create(profile_id=..., persist=True)` makes the browser save itself into the profile at every stop (pause,
+  delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. `browsers.load_profile(browser_id,
+  profile_id)` loads a profile into a running browser, replacing what it stores. `browsers.delete` waits as long as
+  `pause`, since a persist browser saves first. The async client has the same.
+- `browsers.profiles.create(external_id=...)`: your own id for a profile, unique in the organization. A create that names
+  one the organization already has returns that profile as it is (`created: False`), so a retry never makes a second one;
+  `name` is then optional. `profiles.list(external_id=...)`, `profiles.find_by_external_id(id)` and
+  `profiles.update(id, external_id=...)` (`clear_external_id=True` removes it). Profiles read `external_id`. Needs the
+  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it). The async client has each of these.
+- `browsers.create(profile_id=..., exclusive=True)`: the browser holds the profile until it is deleted; any other
+  create from it answers 409 `profile_in_use` with the holder's `browser_id`. Profiles read `exclusive_browser_id`, and
+  a deleted browser's `usage` reads `final`. Same grant; the async client has it too.
+- `browsers.profiles.usage(profile_id)`: what the browsers started from a profile sent (`browsers`, `egress_bytes`,
+  `residential_bytes`, `estimated_cost_usd`), this region's, deleted ones included. Same grant; the async client has it too.
+- `browsers.create(start_url=...)`: the start tab opens an http(s) URL before `create` returns, which it does once the
+  navigation committed. A navigation that fails fails the create (422 `start_url_failed`).
+- `browsers.save_profile(browser_id, profile_id, require_origins=[...], min_cookies=n)`: a guarded save. A browser whose
+  cookie jar is short of them is refused with `ConflictError` (`profile_save_refused`) and the profile keeps what it had.
+- `platinum.browser_use.PlatinumBrowser(save_profile=True, save_require_origins=[...], save_min_cookies=n)` guards the
+  save it makes on exit the same way. The async client takes all of these too.
 - `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
   pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
   `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you
@@ -20,10 +40,6 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa
 The async client (`platinum.aio`) has each of these too.
 
 ### Added
-- `browsers.create(profile_id=..., persist=True)` makes the browser save itself into the profile at every stop (pause,
-  delete, the idle timeout, `max_duration_minutes`), as the profile's one writer. `browsers.load_profile(browser_id,
-  profile_id)` loads a profile into a running browser, replacing what it stores. `browsers.delete` waits as long as
-  `pause`, since a persist browser saves first. The async client has the same.
 - A live link of a headful browser carries `screen_url`: its whole screen as RFB (VNC) in a WebSocket, for noVNC or any
   RFB 3.8 client, pixels only. `None` for a headless browser, for a drive link, and while display streaming
   (early access) is off for the organization.

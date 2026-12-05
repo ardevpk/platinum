@@ -191,12 +191,14 @@ export class FakeBackend implements BrowserBackend {
     return v;
   }
 
-  async listProfiles(q: { limit: number; metadata?: Record<string, string> }) {
+  async listProfiles(q: { limit: number; offset?: number; metadata?: Record<string, string> }) {
     this.log('listProfiles', q);
+    const offset = q.offset ?? 0;
     return [...this.profiles.values()]
       .filter((p) => Object.entries(q.metadata ?? {}).every(([k, v]) => p.metadata[k] === v))
-      .slice(0, q.limit)
-      .map(({ cookies: _c, ...v }) => v);
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : a.id < b.id ? 1 : -1))
+      .slice(offset, offset + q.limit)
+      .map(({ cookies: _c, ...v }) => structuredClone(v));
   }
 
   async getProfile(id: string) {
@@ -209,6 +211,15 @@ export class FakeBackend implements BrowserBackend {
     this.log('deleteProfile', id);
     this.profile(id);
     this.profiles.delete(id);
+  }
+
+  async updateProfile(id: string, patch: { metadata: Record<string, string> }) {
+    this.log('updateProfile', id, patch);
+    const p = this.profile(id);
+    p.metadata = { ...patch.metadata };
+    p.updated_at = new Date().toISOString();
+    const { cookies: _c, ...v } = p;
+    return structuredClone(v);
   }
 
   ops(): string[] { return this.calls.map((c) => c.op); }

@@ -274,6 +274,21 @@ export const DESTROY_SITES = {
        + '(deleteSandboxes; #3925 registers that in-process call as browser-sandbox-delete), the row marked only once that answered. '
        + 'A sandbox with a live child (409 sandbox_has_children) is paused instead, memory and disk kept.',
   },
+  'browser-compat-idle-end': {
+    file: 'compat/browsers/idleEnd.ts', sites: 1, safety: 'user-requested',
+    why: 'the compat idle sweep ends a Kernel or Anchor session left idle past the inactivity timeout its create asked for '
+       + '(Kernel timeout_seconds, Anchor session.timeout.idle_timeout: in both vendors\' contracts the session is terminated then). '
+       + 'Proof that the owner asked: the minutes are pt.compat.idle_end_minutes in the browser\'s own metadata, a reserved key only '
+       + 'the compat layer\'s in-process create can write (api/browsers.ts refuses pt.compat. keys from any other caller), beside '
+       + 'pt.compat.vendor kernel or anchor. It acts only on ready, undeleted, unfailed browsers of its own region whose sandbox has had no '
+       + 'activity for that long (the auto-stop idle clock, with a fresh start\'s grace; an open CDP or live-view socket refreshes it, '
+       + 'compat/browsers/heldActivity.ts), never on one a person holds (an active handoff) nor on a paused one whose profile this layer saves. '
+       + 'It claims each, atomically with that condition, by taking the browser delete mark the start and resume claims refuse '
+       + '(browsers/lifetimeKey.ts deletingSql), re-checks the mark, the state and the absence of activity since the claim before the profile '
+       + 'save and again before the delete (any doubt gives the mark back), checks it still leads before each browser, and deletes through '
+       + 'deleteBrowser, exactly as DELETE /v1/browsers/:id (the sandbox through DELETE /v1/sandboxes/:id first; a live child refuses it, the '
+       + 'mark goes back and the browser is retried after 10 minutes).',
+  },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
     why: 'POST /admin/orgs/:orgId/purge-storage, dryRun-first + audited: an operator explicitly asking to reclaim ONE named org.',

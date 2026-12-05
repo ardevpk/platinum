@@ -2558,6 +2558,31 @@ def test_browser_profiles_routes_and_bodies():
     assert len(seen) == 8
 
 
+def test_browser_start_url_and_guarded_save():
+    seen = []
+    refuse = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        if refuse:
+            return httpx.Response(409, json={"code": "profile_save_refused", "error": "save refused",
+                                             "missing_origins": ["https://app.example.com"], "cookie_count": 0})
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(profile_id="bpf_1", start_url="https://app.example.com/login")
+    dn.browsers.save_profile("brw_1", "bpf_1", require_origins=["https://app.example.com"], min_cookies=2)
+    dn.browsers.save_profile("brw_1", "bpf_1")
+    assert seen[0][2] == {"profile_id": "bpf_1", "start_url": "https://app.example.com/login"}
+    assert seen[1][2] == {"profile_id": "bpf_1", "require_origins": ["https://app.example.com"], "min_cookies": 2}
+    assert seen[2][2] == {"profile_id": "bpf_1"}
+    refuse.append(1)
+    with pytest.raises(ConflictError) as error:
+        dn.browsers.save_profile("brw_1", "bpf_1", require_origins=["https://app.example.com"])
+    assert error.value.code == "profile_save_refused"
+    assert error.value.body["missing_origins"] == ["https://app.example.com"]
+
+
 def test_full_browser_profiles_sync_and_async():
     archive = bytes([0x28, 0xB5, 0x2F, 0xFD, 1, 2, 3])
     seen = []

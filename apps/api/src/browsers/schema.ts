@@ -12,6 +12,7 @@ import { sql } from 'drizzle-orm';
 import { primaryKey } from 'drizzle-orm/pg-core';
 import { bauthOrganization } from '../auth/schema';
 import type { ProxyView } from './proxy';
+import type { CaptchaSettings } from './captchaBody';
 import type { Machine } from './fingerprint';
 
 const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({ dataType: () => 'bytea' });
@@ -59,10 +60,10 @@ export const browsers = pgTable('browsers', {
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
   // The saved profile the create started from (browser_profiles.id), null without one. With
-  // `persist`, every stop the API makes saves the browser into it first (browsers/persist.ts), and
-  // the profile's persist_browser_id names this browser until it is deleted. The outcome of the
-  // last such save: `last_persist_at` when one succeeded, `last_persist_error` ({ code, message, at })
-  // when the latest one failed, cleared by the next success.
+  // `persist`, the browser holds the profile (browser_profiles.exclusive_browser_id, profileLease.ts)
+  // until it is deleted, and every stop the API makes saves it into the profile first
+  // (browsers/persist.ts). The outcome of the last such save: `last_persist_at` when one succeeded,
+  // `last_persist_error` ({ code, message, at }) when the latest one failed, cleared by the next success.
   profileId: text('profile_id'),
   persist: boolean('persist').notNull().default(false),
   lastPersistAt: timestamp('last_persist_at', { withTimezone: true }),
@@ -71,6 +72,18 @@ export const browsers = pgTable('browsers', {
   // A pause, a delete and a sweep that find it held wait for it instead of saving again.
   persistClaim: text('persist_claim'),
   persistClaimAt: timestamp('persist_claim_at', { withTimezone: true }),
+  // CAPTCHA solving (browsers/captcha.ts): the create's `captcha` ({ solve, max_solves,
+  // max_spend_micros }), null = off. The guest's agent presents a per-browser token whose sha256
+  // hex is kept here (the token itself only ever reaches the guest, as a root-owned 0600 file).
+  captcha: jsonb('captcha').$type<CaptchaSettings>(),
+  captchaTokenHash: text('captcha_token_hash'),
+  // Restricted CDP (service.ts keepRestrictedCurrent): the filter generation its guest was last
+  // proven to run (guest/cdp-filter.cjs GENERATION; null = full access, or set up before it was
+  // recorded), how many upgrades in place have failed in a row since, and when the last one did
+  // (an hour later the count starts over).
+  restrictedCdpVersion: integer('restricted_cdp_version'),
+  restrictedUpgradeFailures: integer('restricted_upgrade_failures').notNull().default(0),
+  restrictedUpgradeFailedAt: timestamp('restricted_upgrade_failed_at', { withTimezone: true }),
   // solve_captchas at create (guest/captcha-solver.cjs): reads show it, the org's hourly cap counts
   // it (deleted browsers included; index browsers_org_solve_captchas_idx, migrations/
   // 2026-12-04-browsers-solve-captchas-index.sql), and a handoff holds the solver (live.ts).
@@ -147,10 +160,6 @@ export const browserProfiles = pgTable('browser_profiles', {
   archiveSeq: integer('archive_seq').notNull().default(0),
   archiveVersion: integer('archive_version'),
   archives: jsonb('archives').$type<import('./profileArchive').ArchiveVersion[]>().notNull().default(sql`'[]'::jsonb`),
-  // The one browser that writes this profile back at its stops (a create with `persist: true`),
-  // null when none. Taken with a conditional update, so two persist creates never both hold it;
-  // released when that browser is deleted or its create fails (browsers/profiles.ts).
-  persistBrowserId: text('persist_browser_id'),
   // The machine the profile is pinned to (fingerprint.ts Machine): the first browser saved into
   // it sets it, and every browser started from it presents it unless its create names another
   // platform. Null until then (a create draws browsers.default_platform). Migration 0228 pinned
@@ -165,11 +174,22 @@ export const browserProfiles = pgTable('browser_profiles', {
   // its own session's entry. Not on reads. Null until a browser of it first follows an exit behind
   // a proxy that names a country.
   exitZones: jsonb('exit_zones').$type<Record<string, { ip: string; tz: string; at?: number }>>(),
+  // The caller's own id for the profile (a platform customer's account id), unique in the org:
+  // a create that names one already there answers that profile (profiles.ts createProfile). Null = none.
+  externalId: text('external_id'),
+  // The browser that holds the profile (profileLease.ts) until it is deleted: a create with
+  // persist: true always, one with exclusive: true under the org's grant. Any other create from the
+  // profile is refused with 409 profile_in_use, and only the holder saves into it. Null = none.
+  exclusiveBrowserId: text('exclusive_browser_id'),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgName: uniqueIndex('browser_profiles_org_name_uniq').on(t.orgId, t.name),
+  // Built CONCURRENTLY by apps/api/migrations/2026-12-05-browser-profiles-accounts.sql.
+  orgExternal: uniqueIndex('browser_profiles_org_external_uniq').on(t.orgId, t.externalId).where(sql`${t.externalId} is not null`),
+  // Built CONCURRENTLY by the same hand migration.
+  exclusiveBrowser: index('browser_profiles_exclusive_browser_idx').on(t.exclusiveBrowserId).where(sql`${t.exclusiveBrowserId} is not null`),
 }));
 
 // A login an organization's browsers may sign in with (browsers/credentials.ts): a username,
@@ -246,6 +266,45 @@ export const browserSigningKeys = pgTable('browser_signing_keys', {
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.kid] }),
   directory: index('browser_signing_keys_directory_idx').on(t.directoryId),
+}));
+
+// One CAPTCHA solve asked of the solver (browsers/captcha.ts), per browser. The row is written
+// BEFORE the solver is asked (status 'pending'), so a solve the solver charged us for is found
+// again after a crash and billed once (the sweep), and the caps count what is still pending.
+// 'solved' rows carry the charge (billing_events id bill_captcha:<id>); 'failed' rows are free.
+// Regional, with its browser. `solution_enc` holds the answer sealed (secrets.ts AES-256-GCM, AAD
+// naming the org and the solve) until the guest has taken it, then null.
+export const browserCaptchaSolves = pgTable('browser_captcha_solves', {
+  id: text('id').primaryKey(),                                   // cap_<ulid>
+  orgId: text('org_id').notNull(),
+  browserId: text('browser_id').notNull(),
+  sandboxId: text('sandbox_id'),
+  // recaptcha_v2 | recaptcha_v3 | turnstile | cloudflare_challenge | aws_waf | geetest
+  type: text('type').notNull(),
+  // The page's host (never its path or query): what the event and the list show.
+  host: text('host'),
+  // auto (the browser's own agent) | manual (POST /v1/browsers/:id/captcha/solve)
+  mode: text('mode').notNull(),
+  // pending | solved | failed
+  status: text('status').notNull(),
+  errorCode: text('error_code'),
+  // The solver's own task id, once it took the task: the sweep asks it again by this.
+  taskId: text('task_id'),
+  // The solve went through the browser's own exit (IP-bound types, captcha.ts).
+  viaExit: boolean('via_exit').notNull().default(false),
+  // What a success costs the org (µ$, the price table times the markup) and what the solver
+  // charges us for it (µ$, the price table): equal while the markup is 0.
+  priceMicros: bigint('price_micros', { mode: 'number' }).notNull().default(0),
+  providerMicros: bigint('provider_micros', { mode: 'number' }).notNull().default(0),
+  solutionEnc: jsonb('solution_enc').$type<{ v: 2; n: string; c: string }>(),
+  latencyMs: integer('latency_ms'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  settledAt: timestamp('settled_at', { withTimezone: true }),
+}, (t) => ({
+  browserCreated: index('browser_captcha_solves_browser_created_idx').on(t.browserId, t.createdAt),
+  orgCreated: index('browser_captcha_solves_org_created_idx').on(t.orgId, t.createdAt),
+  pending: index('browser_captcha_solves_pending_idx').on(t.updatedAt).where(sql`${t.status} = 'pending'`),
 }));
 
 // A session recording (browsers/recordings.ts): one running period of a browser created with

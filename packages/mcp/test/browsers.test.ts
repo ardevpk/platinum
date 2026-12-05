@@ -28,6 +28,27 @@ async function server(routes: Route[], opts: { permissions?: any; confinedSandbo
 }
 
 describe('browser lifecycle tools', () => {
+  it('browser_live_url: a link for a person, limited to origins when asked; the browser\'s CDP URL never in it', async () => {
+    const LINK = 'https://platinum.dev/live#wss://9222-sbx-abc.preview.example/?t=lv1.link-token';
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers/brw_1/live-url', respond: ({ body }) => ({ status: 200, json: {
+        id: 'lvl_1', mode: (body as any).mode ?? 'view', url: LINK, cdp_url: 'wss://9222-sbx-abc.preview.example/?t=lv1.link-token', expires_at: '2099-01-01T00:00:00Z',
+        ...((body as any).allowed_origins ? { allowed_origins: (body as any).allowed_origins, allow_subdomains: !!(body as any).allow_subdomains, origin_rules: ['https://*.linkedin.com'] } : {}),
+      } }) },
+    ]);
+    const r = await call('browser_live_url', { browser_id: 'brw_1', mode: 'drive', allowed_origins: ['https://www.linkedin.com'], allow_subdomains: true });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body).toEqual({ mode: 'drive', allowed_origins: ['https://www.linkedin.com'], allow_subdomains: true });
+    expect(r.structuredContent).toEqual({ browser_id: 'brw_1', link_id: 'lvl_1', mode: 'drive', url: LINK, expires_at: '2099-01-01T00:00:00Z', origin_rules: ['https://*.linkedin.com'] });
+    expect(r.text).toContain('limited to https://*.linkedin.com');
+    expect(r.text).toContain('credential');
+    const plain = await call('browser_live_url', { browser_id: 'brw_1' });
+    expect(m.calls[1].body).toEqual({});
+    expect(plain.structuredContent.origin_rules).toBeNull();
+    expect((await call('browser_live_url', { browser_id: 'brw_1', allowed_origins: [] })).isError).toBe(true);
+    await c.close();
+  });
+
   it('browser_create: no CDP URL in the result, an idempotency key, idle timeout 15 by default, billing said', async () => {
     const { m, c, call } = await server([
       { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
@@ -137,6 +158,20 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('browser_create start_url: the browser comes back on the page, and a non-http URL is refused before any call', async () => {
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const r = await call('browser_create', { name: 'b', start_url: 'https://example.com/login' });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body).toEqual({ name: 'b', idle_timeout_minutes: 15, start_url: 'https://example.com/login' });
+    expect(r.text).toContain('on https://example.com/login');
+    const bad = await call('browser_create', { start_url: 'file:///etc/passwd' });
+    expect(bad.isError).toBe(true);
+    expect(m.calls).toHaveLength(1);
+    await c.close();
+  });
+
   it('browser_create description warns about billing; delete is destructive and idempotent; page reads are read-only', async () => {
     const { c } = await server([]);
     const tools = Object.fromEntries((await c.client.listTools()).tools.map((t) => [t.name, t]));
@@ -182,6 +217,22 @@ describe('browser lifecycle tools', () => {
     // An older API without these fields still reads as before.
     const p = await call('browser_get', { browser_id: 'brw_p' });
     expect(p.structuredContent).toMatchObject({ expires_at: null, max_duration_minutes: null, usage: null });
+    await c.close();
+  });
+
+  it('browser_get says when a deleted browser\'s usage is final (browser profile accounts) and passes final through', async () => {
+    const base = { estimate: true, since: '2026-12-03T08:00:00Z', running_seconds: 600, egress_bytes: 2 ** 20, residential_bytes: 2 ** 20,
+      estimated_cost_usd: 0.02, breakdown_usd: { compute: 0.01, storage: 0, requests: 0, egress: 0, residential: 0.01 } };
+    const { c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/brw_d', respond: () => ({ json: row({ id: 'brw_d', status: 'deleted', usage: { ...base, final: true } }) }) },
+      { method: 'GET', path: '/v1/browsers/brw_n', respond: () => ({ json: row({ id: 'brw_n', status: 'deleted', usage: { ...base, final: false } }) }) },
+    ]);
+    const d = await call('browser_get', { browser_id: 'brw_d' });
+    expect(d.structuredContent.usage).toMatchObject({ residential_bytes: 2 ** 20, final: true });
+    expect(d.text).toContain('about $0.0200 in all (final: it no longer changes)');
+    const n = await call('browser_get', { browser_id: 'brw_n' });
+    expect(n.structuredContent.usage.final).toBe(false);
+    expect(n.text).toContain('about $0.0200 so far (an estimate)');
     await c.close();
   });
 

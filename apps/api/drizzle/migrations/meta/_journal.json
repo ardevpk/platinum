@@ -1560,14 +1560,35 @@
       "idx": 232,
       "version": "7",
       "when": 1796476787718,
-      "tag": "0232_browser_profile_persist",
+      "tag": "0232_browser_restricted_cdp_version",
       "breakpoints": true
     },
     {
       "idx": 233,
       "version": "7",
       "when": 1796476788718,
-      "tag": "0233_browser_pristine",
+      "tag": "0233_browser_profile_accounts",
+      "breakpoints": true
+    },
+    {
+      "idx": 234,
+      "version": "7",
+      "when": 1796478727937,
+      "tag": "0234_browser_captcha_solving",
+      "breakpoints": true
+    },
+    {
+      "idx": 235,
+      "version": "7",
+      "when": 1796489008587,
+      "tag": "0235_browser_profile_persist",
+      "breakpoints": true
+    },
+    {
+      "idx": 236,
+      "version": "7",
+      "when": 1796489013210,
+      "tag": "0236_browser_pristine",
       "breakpoints": true
     }
   ]

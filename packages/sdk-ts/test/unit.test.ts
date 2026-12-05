@@ -1308,6 +1308,24 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 
+test('start_url rides on create, and a guarded save sends its guard; a refused one is a ConflictError with its origins', async () => {
+  let refuse = false;
+  const { dn, calls } = client(() => refuse
+    ? json(409, { code: 'profile_save_refused', error: 'save refused', missing_origins: ['https://app.example.com'], cookie_count: 0 })
+    : json(200, { id: 'bpf_1' }));
+  await dn.browsers.create({ profile_id: 'bpf_1', start_url: 'https://app.example.com/login' });
+  await dn.browsers.saveProfile('brw_1', 'bpf_1', { requireOrigins: ['https://app.example.com'], minCookies: 2 });
+  await dn.browsers.saveProfile('brw_1', 'bpf_1', {});
+  expect(JSON.parse(calls[0].body as string)).toEqual({ profile_id: 'bpf_1', start_url: 'https://app.example.com/login' });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ profile_id: 'bpf_1', require_origins: ['https://app.example.com'], min_cookies: 2 });
+  expect(JSON.parse(calls[2].body as string)).toEqual({ profile_id: 'bpf_1' });
+  refuse = true;
+  const err = await dn.browsers.saveProfile('brw_1', 'bpf_1', { requireOrigins: ['https://app.example.com'] }).catch((e) => e);
+  expect(err).toBeInstanceOf(ConflictError);
+  expect(err.code).toBe('profile_save_refused');
+  expect(err.body).toMatchObject({ missing_origins: ['https://app.example.com'], cookie_count: 0 });
+});
+
 test('full browser profiles: create full, save full, upload and download the archive raw, versions, rollback', async () => {
   const archive = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3]);
   const { dn, calls } = client((c) => c.method === 'GET' && c.url.pathname.endsWith('/archive')

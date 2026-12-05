@@ -19,7 +19,7 @@ beforeAll(() => {
     async fetch(req) {
       const u = new URL(req.url);
       seen.push({ method: req.method, path: u.pathname, body: req.method === 'GET' || req.method === 'DELETE' ? undefined : await req.json() });
-      if (u.pathname.endsWith('/lease')) return Response.json({ ...STATE_PROFILE, persist_browser_id: null });
+      if (u.pathname.endsWith('/lease')) return Response.json({ ...STATE_PROFILE, exclusive_browser_id: null });
       if (u.pathname.endsWith('/load-profile')) return Response.json(full ? { ...FULL_PROFILE, chromium_restarted: true } : { ...STATE_PROFILE, chromium_restarted: false });
       return Response.json({ id: 'brw_1', status: 'running', cdp_url: 'wss://cdp.example/x?t=secret', persist: true, profile_id: BPF }, { status: 201 });
     },

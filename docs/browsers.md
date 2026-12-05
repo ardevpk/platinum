@@ -160,9 +160,11 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `idle_timeout_minutes` | `0` (never) | Pause after this many idle minutes, at most 43200. See [Manage browsers](browsers-manage.md#set-an-idle-timeout). |
 | `headful` | `false` | Run a real Chromium window instead of headless. |
 | `viewport` | the fingerprint's | `{ "width", "height" }`: a headless browser's page viewport, in CSS pixels. See [Set the viewport](#set-the-viewport). |
+| `start_url` | none | An http(s) URL the start tab opens before `create` returns. See [Open a page at create](#open-a-page-at-create). |
 | `region` | the platform's choice | The [region](regions.md) to run in. |
 | `profile_id` | none | A [saved profile](browsers-profiles.md) to start from, already signed in. |
-| `persist` | `false` | With `profile_id`: every stop the API makes saves the browser into the profile first, and it is the profile's one writer. See [Keep a profile up to date](browsers-profiles.md#keep-a-profile-up-to-date). |
+| `persist` | `false` | With `profile_id`: every stop the API makes saves the browser into the profile first, and it holds the profile until it is deleted. See [Keep a profile up to date](browsers-profiles.md#keep-a-profile-up-to-date). |
+| `exclusive` | `false` | With `profile_id`: this browser holds the profile until it is deleted, and any other create from it answers 409 `profile_in_use`. Enabled per organization. See [Run one profile per user account](browsers-profiles.md#run-one-profile-per-user-account). |
 | `extensions` | none | Up to 5 Chrome extensions from your organization's store, loaded before `create` returns. See [Extensions](browsers-extensions.md). |
 | `fingerprint` | on | The desktop the browser presents. See [Fingerprint and proxies](browsers-identity.md). |
 | `proxy` | none | A proxy for the browser's traffic. See [Fingerprint and proxies](browsers-identity.md#route-through-your-own-proxy). |
@@ -226,6 +228,38 @@ With it on, a page sees what it would see in Chrome, so some things wait for a u
 - Pages get the WebMCP interfaces (`ModelContext`, `WebMCPEvent`) only with Chrome's origin trial token. The `WebMCP` CDP domain still answers your client.
 
 Some things stay the guest's own, whatever the [fingerprint](browsers-identity.md): `navigator.gpu.requestAdapter()` resolves `null`, and with a `windows` or `mac` fingerprint the CSS system colors are Linux's (`ActiveText` is red, where Windows uses its link color).
+### Open a page at create
+
+Pass `start_url` to `create` to get the browser back already on a page. You skip the `connectOverCDP` and `goto` you would run before handing the browser to an agent or a person, for example a sign-in page behind a [live link](browsers-manage.md#share-a-live-view).
+
+```ts
+const browser = await client.browsers.create({
+  profile_id: "bpf_01...",
+  start_url: "https://accounts.example.com/login",
+});
+```
+```python
+browser = client.browsers.create(profile_id="bpf_01...", start_url="https://accounts.example.com/login")
+```
+```bash
+pt browser create --browser-profile bpf_01... --start-url https://accounts.example.com/login
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "bpf_01...", "start_url": "https://accounts.example.com/login"}'
+```
+
+- `create` returns once the navigation has **committed**: the site's response headers arrived and the start tab holds its document. The page can still be loading. Wait for `load` in your client if you need it.
+- The URL opens last, after the proxy, the profile's cookies and request signing are set up. Its first request goes out like every later one.
+- The start tab is the browser's first page, the one that was `about:blank`. A 404 or 500 page commits like any page.
+- `start_url` takes `http` and `https` URLs of up to 4096 characters. With `cdp_access: "restricted"` it takes public web addresses only: not a loopback, private, link-local or `localhost` address, and not Chromium's DevTools port. Anything else is a 400 before any browser is made.
+- A navigation that fails (a name that does not resolve, a refused connection, a TLS error, a download) or does not commit within 30 seconds fails the create with `start_url_failed` and Chromium's reason, such as `net::ERR_NAME_NOT_RESOLVED`. No browser is left behind.
+
+Camouflage wave 4 adds two more, also off by default and turned on per organization. It includes everything in wave 3.
+
+- Code your client runs in a page carries none of its library's names. A page that reads a stack from inside your `evaluate` sees no `UtilityScript` (Playwright) and no `pptr:` script URL (Puppeteer). Your code runs as you sent it.
+- With a `windows` or `mac` fingerprint, a page's `CompressionStream("gzip")` names that system in its header, as Chrome there does.
 
 ### Console events
 
@@ -251,7 +285,9 @@ open" or "CDP detected". The browser answers the Runtime domain for your client 
 copying never happens.
 
 Create the browser with `console_events: true` when you need the page's console calls or errors,
-for example to debug a page. Pages can then tell that a client is attached. Your client's commands
+for example to debug a page. Pages can then tell that a client is attached, and a page your client
+opens with its URL in one step (CDP's `Target.createTarget` with a `url`, not `newPage()` then
+`goto()`) can run its first document before the fingerprint is in place. Your client's commands
 also reach the browser exactly as sent, so even with human-like input on a mouse event with no `force`
 reads `pressure` 0 (see [Fingerprint and proxies](browsers-identity.md#set-the-fingerprint)). The setting is fixed at
 create, kept across pause and resume, and applies to every CDP client of the browser, the
@@ -299,13 +335,19 @@ A restricted browser refuses:
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
 - The browser's own files, file uploads by path, and `file://` pages. A page can still take [files you uploaded](browsers-files.md#upload-a-file-to-a-page).
 - `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL.
+- A browser context with a proxy or network access of its own. Playwright's `browser.newContext({ proxy })` and Puppeteer's `createBrowserContext({ proxyServer })` fail. Without a proxy they work. Local network access permissions are not granted.
+- Turning certificate checks off, such as `Security.setIgnoreCertificateErrors`, and getting past a certificate warning page. A proxy or network between the browser and a site cannot read its HTTPS traffic or the cookies sent with it.
+- An intercepted `https` request sent on as `http`. Playwright's `route.continue({ url })` works within one scheme.
 - Intercepting requests for the whole browser (`Fetch.enable` on the browser target). Intercept per page, as Playwright's and Puppeteer's routes do.
 - The tab a [saved login](browsers-profiles.md#sign-in-with-a-saved-login) signs in with. A client never sees it.
 
 A refused call answers a CDP error that names the method. The connection stays open. Playwright and Puppeteer drive pages as usual.
 
+A client set to ignore certificate errors fails on a restricted browser. Turn the setting off: Playwright `ignoreHTTPSErrors`, Puppeteer `acceptInsecureCerts`, crawl4ai `ignore_https_errors`. crawl4ai turns it on by default (0.9.6), so a crawl that opens its own browser context fails until you pass `ignore_https_errors=False`.
+
 Restricted CDP does not stop a page's own script. `document.cookie` still returns the cookies that are not httpOnly. And while the agent holds the URL, it acts as the signed-in user.
 
+A restricted browser created before an update to these rules is brought up to date the next time it is resumed, or a CDP URL or live link is made for it while it runs. Its CDP connections close and Chromium restarts once, without its open tabs. Until then its earlier URLs and live links do not work, and a connection does not wake it while it is paused: resume it, then ask for a CDP URL. A failed update answers 503: ask for a CDP URL again. After three failures within an hour it answers `browser_cdp_restrict_stale`: create a new browser from the same profile. See [the errors](browsers-manage.md#errors).
 A restricted browser takes only [extensions](browsers-extensions.md#restricted-cdp-and-sealed-profiles) that read no cookie or stored data and run no code of their own inside a page.
 
 ### When a browser runs out of memory
@@ -346,6 +388,7 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Viewport | 500 to 1920 wide, 300 to 1080 high, headless only |
 | Recordings | 240 minutes or 1 GiB each, kept 7 days, 100 GiB per organization. See [Record sessions](browsers-recordings.md#limits). |
 | Name | 1 to 64 characters |
+| `start_url` | 4096 characters, committed within 30 seconds |
 | Saved profile state | 4 MiB of JSON |
 | Full profile archive | 256 MiB compressed, 1 GiB unpacked, 200,000 files; 100 MiB per upload through `api.platinum.dev` |
 | Full profile versions kept | 3, the current one included |
@@ -373,6 +416,7 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `browser_recording_unavailable` | 503 | `record: true`, and the region cannot reach the object storage that recordings are kept in. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. From `create`: the browser started, but its CDP URL could not be issued. The browser is kept. Retry with the same `Idempotency-Key`, or [mint a CDP URL](browsers-manage.md#mint-a-fresh-cdp-url) for the id in the message. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |
+| `start_url_failed` | 422 | The start tab could not open `start_url`. The message names Chromium's reason. No browser is left behind. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 

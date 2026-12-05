@@ -18,10 +18,13 @@ import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
-import { execInvm, writeFile } from '../invmAgent';
+import { deletePath, execInvm, writeFile } from '../invmAgent';
+import { openStartUrl, startUrlProblem } from './startUrl';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
+import { browserAgentCompatEnabled } from '../config';
+import { AGENT_COMPAT_ENV } from './image';
 import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
 import { browserUsage, usageWanted } from './usage';
 import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter, resolveRegionToDatacenters } from '../regions';
@@ -30,13 +33,14 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAnswerAtRestoreOn, browserCamoWave3, browserDefaultPlatform, browserHumanLikeEnabled, cfgBool, cfgNumber, K } from '../config';
+import { browserAccountsEnabled, browserAnswerAtRestoreOn, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
 } from './image';
 import {
@@ -48,10 +52,13 @@ import {
   EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
   type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
+import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, sealedExtensionRefusal, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
 import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
+import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { inFlightOnce } from './inflight';
 import { waitForCdp } from './cdpWait';
 import { finishRecording, reassertHandoffHold, recorderSettings, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
@@ -86,8 +93,8 @@ const INTERRUPTED = 'browser creation was interrupted before Chromium was ready'
 export const DEFAULT_CDP_TTL_S = 3600;
 
 export class BrowserError extends Error {
-  /** `extra`: fields the refusal's body carries beside `error` and `code` (profile_in_use's `browser_id`). */
-  constructor(public status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, string>) { super(message); }
+  /** `extra`: fields the refusal's body carries beside `error` and `code` (external_id_taken's `profile_id`). */
+  constructor(public status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, unknown>) { super(message); }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
 // The browser API never answers 502 or 504: the edge in front of the API (Cloudflare) swaps those
@@ -149,6 +156,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     // The org's own key it signs with; null = the platform's key (or not signing).
     web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    // CAPTCHA solving (captcha.ts): off, or the mode and the caps in force.
+    captcha: captchaView(b.captcha),
     // Whether it clicks Cloudflare Turnstile checkboxes itself (guest/captcha-solver.cjs), as created.
     solve_captchas: b.solveCaptchas,
     // The org's login credentials it may sign in with (credentials.ts): ids, never a value.
@@ -706,8 +715,8 @@ async function failAndClean(auth: AuthCtx, id: string, why: string, afterReady =
   let swept = true;
   try { await deleteSandboxes(auth, row); }
   catch (e) { console.warn('[browsers] cleanup', id, (e as Error).message); swept = false; }
-  // A create that failed never writes its profile: another persist create may take it now.
-  if (row.persist) await releaseLease(row);
+  // A create that failed gives its profile back: another create may take it now.
+  await releaseProfile(row, auth.role === 'admin');
   if (!swept) return true;
   const done = new Date();
   await db.update(browsers).set({ deletedAt: done, updatedAt: done })
@@ -715,11 +724,13 @@ async function failAndClean(auth: AuthCtx, id: string, why: string, afterReady =
   return true;
 }
 
-/** A persist browser that is gone (deleted, or its create failed) gives up its profile's writer lease. */
-async function releaseLease(b: Pick<Row, 'id' | 'profileId'>): Promise<void> {
-  if (!b.profileId) return;
-  const { releasePersistLease } = await import('./profiles');
-  await releasePersistLease(b.profileId, b.id).catch((e) => console.warn('[browsers] lease release', b.id, (e as Error).message));
+/** A browser that is gone (deleted, or its create failed) gives up the profile it holds
+ *  (profileLease.ts). Only one that may hold one costs a statement: a persist browser always took
+ *  it, any other only under the org's browserAccounts grant (exclusive: true). */
+async function releaseProfile(b: Pick<Row, 'id' | 'orgId' | 'persist'>, isAdmin = false): Promise<void> {
+  if (!b.persist && !browserAccountsEnabled(b.orgId, isAdmin)) return;
+  const { releaseLease } = await import('./profileLease');
+  await releaseLease(b.orgId, b.id).catch((e) => console.warn('[browsers] profile release', b.id, (e as Error).message));
 }
 
 // A create whose client closed the request before the browser was handed out, and that sent no
@@ -765,6 +776,8 @@ type CreateInput = {
   console_events?: boolean;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
+  /** The start tab opens it before the create answers, committed (startUrl.ts). */
+  start_url?: string;
   /** With web_bot_auth: sign under this org key (signingKeys.ts keyForCreate) instead of the platform's. */
   web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
@@ -779,6 +792,8 @@ type CreateInput = {
   loadProfile?: () => Promise<{ pin: Machine | null; sealed: boolean; prepare?: ProfileStep }>;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
+  /** CAPTCHA solving (captcha.ts), checked by the route; null or absent = off. */
+  captcha?: CaptchaSettings | null;
   /** Record every running period as video (recordings.ts). */
   record?: boolean;
   /** The page's viewport, headless only (fingerprint.ts withViewport). */
@@ -794,6 +809,9 @@ type CreateInput = {
    *  marked `early`, at once on a restored create (it waits for Chromium itself).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: ProfileStep;
+  /** With profileId and the org's browserAccounts grant (checked by the route): hold the profile
+   *  without persisting into it (profileLease.ts). A persist create always holds it. */
+  exclusive?: boolean;
 };
 
 /** `clientSignal`: the create request's own (the route passes it), aborted when the client
@@ -819,6 +837,11 @@ export async function createBrowser(
     try { checkFingerprintInput(input.fingerprint); }
     catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
   }
+  // An address restricted CDP would refuse to navigate to is refused before anything is made.
+  if (input.start_url !== undefined) {
+    const problem = startUrlProblem(input.start_url, input.cdp_access);
+    if (problem) throw new BrowserError(400, 'bad_request', problem);
+  }
   // A browser that says it is an agent does not get past the challenges a site sets for agents;
   // and the solver runs on the fingerprint's CDP session in the guest, which a browser without one has not.
   if (input.solve_captchas && input.web_bot_auth) {
@@ -830,6 +853,8 @@ export async function createBrowser(
   if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
+  try { checkCaptchaCreate(auth.orgId, input.captcha ?? null, { webBotAuth: !!input.web_bot_auth }); }
+  catch (e) { if (e instanceof CaptchaError) throw new BrowserError(e.status, e.code, e.message); throw e; }
   if (input.viewport) {
     if (input.headful) throw new BrowserError(400, 'bad_request', 'viewport is for headless browsers: a headful browser\'s window fills its 1920x1080 display');
     const why = viewportError(input.viewport);
@@ -844,11 +869,12 @@ export async function createBrowser(
   // the control plane holds its recordings to, whatever the config says later.
   if (input.record) input = { ...input, recorder: recorderSettings() };
   // A proxy, request signing, restricted CDP, the CAPTCHA solver, recording, a viewport and extensions all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha
     || !!input.record || !!input.viewport || !!input.extensions?.length);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
+  const cap = input.captcha ? mintCaptchaToken(id) : null;
   // The machine it presents (fingerprint.ts machineFor), drawn only for the current recipe's
   // guest. It goes on the row for a save to pin; a browser without one presents Chromium as it
   // is, on the guest's own OS.
@@ -858,6 +884,7 @@ export async function createBrowser(
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
+    ...(cap ? { captcha: input.captcha!, captchaTokenHash: cap.hash } : {}),
     metadata: input.metadata ?? null, profileId: input.profileId ?? null, persist: !!input.persist,
     solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? null,
     fingerprint: machine ?? { platform: 'linux' },
@@ -880,11 +907,13 @@ export async function createBrowser(
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
   }
-  // The profile's one writer: taken once the row exists (the lease names it), before any sandbox.
-  // Refused, the row goes as a refusal before any sandbox does, so a retry with the key tries again.
-  if (input.persist && input.profileId) {
-    const { takePersistLease } = await import('./profiles');
-    try { await takePersistLease(auth.orgId, input.profileId, id); }
+  // The profile's one holder (profileLease.ts): a persist create always, an exclusive one under the
+  // grant. Taken once the row exists, so a holder left by a create that died is judged by its row;
+  // before any sandbox. Refused, the row goes as a refusal before any sandbox does, so a retry with
+  // the key tries again.
+  if (input.profileId && (input.persist || input.exclusive)) {
+    const { takeLease } = await import('./profileLease');
+    try { await takeLease(auth.orgId, input.profileId, id); }
     catch (e) { await db.delete(browsers).where(eq(browsers.id, id)); throw e; }
   }
   // The profile is read once the lease is held: no save of a previous holder lands after the read.
@@ -908,12 +937,12 @@ export async function createBrowser(
           .where(eq(browsers.id, id));
       }
     } catch (e) {
-      await releaseLease({ id, profileId: input.profileId ?? null });
+      await releaseProfile({ id, orgId: auth.orgId, persist: !!input.persist }, auth.role === 'admin');
       await db.delete(browsers).where(eq(browsers.id, id));
       throw e;
     }
   }
-  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal, cap?.token ?? null) };
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
@@ -962,6 +991,12 @@ type ExitOptions = {
   readonly rotate?: (sandboxId: string) => Promise<void>;
   /** The exit is a saved profile's sticky session (exitSession.ts): kept unless it is elsewhere. */
   readonly sticky?: boolean;
+  /** The exit race of this create (exitRace.ts), set once the sandbox exists; null without one. */
+  readonly race?: { settled: Promise<ExitRaceSettled> | null };
+  /** The residential bytes saver (proxy.ts SAVER_SWITCHES) and its ad and tracker sub-flag (adHosts.ts),
+   *  decided once at the create so the env and any launch file carry the same switches. */
+  readonly saver?: boolean;
+  readonly ads?: boolean;
 };
 
 /**
@@ -973,8 +1008,20 @@ type ExitOptions = {
  */
 async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, launch: boolean): Promise<void> {
   const rotate = opts.rotate;
+  // With the exit race on (exitRace.ts), its answer is the exit lookup: the winner's IP and country,
+  // through the session the sandbox now uses. No exit in the asked country within its budget fails
+  // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
+  // its own session first) leaves the lookup to the guest, as with the race off.
+  const r = opts.race?.settled ? await opts.race.settled : null;
+  if (r && !r.win && r.tried > 0) {
+    throw new BrowserError(502, 'proxy_exit_unreachable',
+      `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
+      + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
+  }
+  const exit = r?.win && r.kept ? { ip: r.win.ip, country: r.win.country } : undefined;
   const applied = await applyProxy(sandboxId, proxy, {
-    geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false,
+    geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
+    saver: opts.saver ?? false, ads: opts.ads ?? false,
   });
   // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
   // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
@@ -1119,7 +1166,7 @@ export function drawFingerprint(seed: string, kind: BrowserKind, fin: Fingerprin
 
 async function initialize(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
-  proxy: ResolvedProxy | null = null, wbaToken: string | null = null, machine: Required<Machine> | null = null, gone?: AbortSignal,
+  proxy: ResolvedProxy | null = null, wbaToken: string | null = null, machine: Required<Machine> | null = null, gone?: AbortSignal, captchaToken: string | null = null,
 ) {
   // Its client left (createBrowser): the browser is deleted at once, and the waits below stop.
   let abandoning: Promise<void> | null = null;
@@ -1127,7 +1174,7 @@ async function initialize(
   gone?.addEventListener('abort', onGone, { once: true });
   if (gone?.aborted) onGone();
   try {
-    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, machine, gone);
+    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, machine, gone, captchaToken);
   } catch (e) {
     if (!abandoning) throw e;
     await abandoning;
@@ -1139,7 +1186,7 @@ async function initialize(
 
 async function initializeSteps(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
-  proxy: ResolvedProxy | null, wbaToken: string | null, machine: Required<Machine> | null, gone: AbortSignal | undefined,
+  proxy: ResolvedProxy | null, wbaToken: string | null, machine: Required<Machine> | null, gone: AbortSignal | undefined, captchaToken: string | null,
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
@@ -1181,13 +1228,15 @@ async function initializeSteps(
     }
     // Camouflage wave 3 (browsers.camo_wave3, per org): the draw, Chromium's switches and the init
     // script of a browser created with it on (image.ts CAMO_ENV); off, all three as they always were.
-    const camo = browserCamoWave3(auth.orgId);
+    // Wave 4 (browsers.camo_wave4) is wave 3's draw and switches, and more of the proxy's and the
+    // init script's: the env names the wave.
+    const camo = browserCamoWave(auth.orgId);
     // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like).
     const human = browserHumanLikeEnabled(auth.orgId);
     // Headful: the screen is the virtual display's and the window is maximized in its work area
     // (drawFingerprint); headless with a viewport: the page's viewport the create asked for.
     const draw = (fin: FingerprintInput): Fingerprint => {
-      const drawn = drawFingerprint(machine?.seed ?? id, kind, fin, camo);
+      const drawn = drawFingerprint(machine?.seed ?? id, kind, fin, camo >= 3);
       return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : drawn;
     };
     const fp = machine ? draw(fpIn) : null;
@@ -1224,6 +1273,14 @@ async function initializeSteps(
     // redraws it); a place known at create, a country of one zone, or an exit in the zone drawn
     // keeps it as it started. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null;
+    // flags.browser_agent_compat, read once per create: the guest's input focus and upload paths
+    // (image.ts AGENT_COMPAT_ENV) and the restored path's wait for Chromium (below).
+    const agentCompat = browserAgentCompatEnabled(auth.orgId);
+    // The residential bytes saver (proxy.ts SAVER_SWITCHES), for an org that has it: decided once, here,
+    // so the create's env and any launch file written later carry the same switches. Its ad and
+    // tracker sub-flag (adHosts.ts) writes the guest's /etc/hosts before the exit check.
+    const saver = proxy?.type === 'managed' && browserProxySaver(auth.orgId);
+    const ads = saver && browserProxySaverAds(auth.orgId);
     // A managed exit outside the country asked for is moved on from (exitSession.ts). A browser from
     // a profile starts on the exit its profile last kept in this country, and the exit it ends on
     // is the profile's from then on. One that found no exit in the country leaves the profile past
@@ -1239,8 +1296,11 @@ async function initializeSteps(
     // rotation and a profile's sticky session.
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
-      rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky,
+      rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky, saver, ads,
+      race: { settled: null },
     };
+    // The exit race (exitRace.ts): beside the sandbox create, so the create waits for none of it.
+    const race = startExitRace(auth.orgId, id, proxy?.type === 'managed' ? proxy : null, input.profileId);
     const proxyStep = async (sid: string, launch: boolean) => {
       try {
         await setUpProxy(auth, id, sid, proxy!, exitOpts!, launch);
@@ -1267,8 +1327,9 @@ async function initializeSteps(
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
-      ...(camo ? { [CAMO_ENV]: '3' } : {}),
-      ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
+      ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
+      ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
+      ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
       // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
       // the guest focuses the start page, presses like a mouse and starts headful Chromium sooner.
       ...(human ? { [HUMAN_ENV]: '1' } : {}),
@@ -1281,7 +1342,7 @@ async function initializeSteps(
       kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo || human,
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
@@ -1301,7 +1362,9 @@ async function initializeSteps(
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}), ...(startSession ? { residentialSession: startSession } : {}) });
+    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}), ...(startSession ? { residentialSession: startSession } : {}),
+      ...(race ? { residentialExitRaceUntil: race.until } : {}),
+    });
     let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
     // The live template went between the lookup and the create (the keeper retired it, or it is no
     // longer ready): the regular template, with the env a create without live images sends.
@@ -1310,11 +1373,18 @@ async function initializeSteps(
       res = await createOn(template, withEnvSum(baseEnv));
     }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
+    // The winner goes on the sandbox as soon as both exist (its first grant waits for it); the exit
+    // step reads the outcome.
+    if (race && sandboxId) {
+      const settled = race.settle(sandboxId);
+      settled.catch(() => {});
+      exitOpts.race!.settled = settled;
+    }
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.
       // The lease first: a row deleted before its lease is released would name a holder no region has.
-      if (input.persist) await releaseLease({ id, profileId: input.profileId ?? null });
+      await releaseProfile({ id, orgId: auth.orgId, persist: !!input.persist }, auth.role === 'admin');
       await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt)));
       throw passthrough(res);
     }
@@ -1363,8 +1433,19 @@ async function initializeSteps(
     answerEarly = restorable && !input.prepare && !input.profileId && !follow && proxy?.type === 'managed' && browserAnswerAtRestoreOn(auth.orgId);
     const restored = restorable && await proxyListening(sid, answerEarly);
     if (restored) {
+      // flags.browser_agent_compat: the create answers once a client's upgrade is answered at once. A
+      // client with a short connect deadline (agent-browser gives up after 5 s) otherwise met Chromium
+      // still starting behind the proxy's hold: Dev 2026-12-05, the first upgrade after a 2.6 s create
+      // took 1.6-6.5 s, later ones 0.1 s, and agent-browser's connect timed out at 5.1 s. Off: no probe
+      // runs, as before. Not with answer_at_restore (answerEarly): its exit hold keeps every client
+      // out until the check after the answer, by design. Same total time to a working connection.
+      const ready: Promise<Error | null> = agentCompat && !answerEarly
+        ? waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS, gone).then(() => null, (e: Error) => e)
+        : Promise.resolve(null);
       // The exit check runs while Chromium starts; a dead exit still fails the create.
       if (proxy && !answerEarly) await proxyStep(sid, false);
+      const notReady = await ready;
+      if (notReady) throw notReady;
     } else {
       // A hold asked for and not confirmed (the proxy did not listen in time) is dropped, not released:
       // this create checks its exit before it answers, and nothing in its guest may read as a check that
@@ -1382,7 +1463,7 @@ async function initializeSteps(
         if (proxy) await proxyStep(sid, !quickProxy);
         // After the proxy's step, which may have written the launch flags: the extensions' switch
         // joins them. Without a flags file, Chromium's are the env's (a quick proxy's switches).
-        if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed') : [], restricted);
+        if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed', saver) : [], restricted);
       }, gone);
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
@@ -1415,6 +1496,17 @@ async function initializeSteps(
       await failAndClean(auth, id, why);
       throw initFailed(why);
     }
+    // The CAPTCHA agent goes in once the page's identity and proxy are settled, and is proven to run.
+    if (captchaToken && input.captcha) {
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha); }
+      catch (e) {
+        await failAndClean(auth, id, (e as Error).message);
+        throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
+      }
+    }
+    // Last, so the start tab's first request goes out as every later one will: through the proxy,
+    // signed, with the profile's cookies, through a restricted browser's filter.
+    if (input.start_url) await openStart(auth, id, sandboxId, input.start_url);
     // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
@@ -1489,6 +1581,16 @@ async function initializeSteps(
   }
 }
 
+// start_url (startUrl.ts): the start tab commits it, or the create fails and the browser is cleaned
+// up, like any other step a create asked for. 422: the caller's URL did not open, nothing of ours broke.
+async function openStart(auth: AuthCtx, id: string, sandboxId: string, url: string): Promise<void> {
+  const r = await openStartUrl(sandboxId, url);
+  if (r.ok) return;
+  const why = `the start tab could not open start_url: ${r.error}`;
+  await failAndClean(auth, id, why);
+  throw new BrowserError(422, 'start_url_failed', `${why}. The browser was cleaned up; create it again, or without start_url and navigate yourself.`);
+}
+
 // console_events in the guest as a file too (image.ts CONSOLE_EVENTS_FILE), written before the
 // create answers, so the CDP proxy sees it at the first client even on a guest restored from the
 // template's image that started before the host wrote the create's env (image.ts CAPTURE_HOLD). A
@@ -1558,22 +1660,13 @@ async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: '
   let ok = false;
   try {
     if (step === 'write') {
-      const tmp = `${CDP_FILTER_FILE}.new`;
-      const r0 = await execInvm(sandboxId, ['sh', '-c', `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`], 15_000);
-      if ((r0?.exit_code ?? 1) !== 0) throw new Error('no launch directory');
-      await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
-      const r = await execInvm(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CDP_FILTER_FILE}`], 15_000);
-      if ((r?.exit_code ?? 1) !== 0) throw new Error('the filter was not moved into place');
-      const p = await execInvm(sandboxId, writeRestrictedPolicyCmd(), 15_000);
-      ok = (p?.exit_code ?? 1) === 0;
+      await writeFilter(sandboxId);
+      ok = await execOk(sandboxId, writeRestrictedPolicyCmd());
     } else {
-      const prove = () => execInvm(sandboxId, restrictedCdpProbeCmd(RESTRICT_PROVE_WAIT_S), RESTRICT_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
-      let r = await prove();
-      if ((r?.exit_code ?? 1) === RESTRICT_POLICY_NOT_IN_FORCE) {
-        await execInvm(sandboxId, RESTART_CHROMIUM_CMD, 15_000);
-        r = await prove();
-      }
-      ok = (r?.exit_code ?? 1) === 0;
+      // Proven, then recorded as this control plane's generation, in the guest and here
+      // (keepRestrictedCurrent and restrictedGate.ts read them).
+      ok = await proveRestricted(sandboxId) && await execOk(sandboxId, restrictedMarkCmd());
+      if (ok) await recordGeneration(id, RESTRICTED_GENERATION);
     }
   } catch { /* reported below */ }
   if (ok) return;
@@ -1583,6 +1676,194 @@ async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: '
   throw new BrowserError(500, 'browser_cdp_restrict_failed', why);
 }
 
+const execOk = async (sandboxId: string, cmd: string[], timeoutMs = 15_000) => ((await execInvm(sandboxId, cmd, timeoutMs))?.exit_code ?? 1) === 0;
+
+/** The filter into the guest as a temporary file moved into place, root's and 0644, so the proxy
+ *  never loads half of one (the launch directory is the supervisor's, made at boot). Throws when
+ *  it is not in place. */
+async function writeFilter(sandboxId: string): Promise<void> {
+  const tmp = `${CDP_FILTER_FILE}.new`;
+  if (!await execOk(sandboxId, ['sh', '-c', `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`])) throw new Error('no launch directory');
+  await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
+  if (!await execOk(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CDP_FILTER_FILE}`])) throw new Error('the filter was not moved into place');
+}
+
+/** The proof from inside the guest (image.ts restrictedCdpProbeCmd); Chromium reads the policy
+ *  only when it starts, so a proof that finds it not in force restarts Chromium once and asks
+ *  again. True when proven. */
+async function proveRestricted(sandboxId: string): Promise<boolean> {
+  const prove = () => execInvm(sandboxId, restrictedCdpProbeCmd(RESTRICT_PROVE_WAIT_S), RESTRICT_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+  let r = await prove();
+  if ((r?.exit_code ?? 1) === RESTRICT_POLICY_NOT_IN_FORCE) {
+    await execInvm(sandboxId, RESTART_CHROMIUM_CMD, 15_000);
+    r = await prove();
+  }
+  return (r?.exit_code ?? 1) === 0;
+}
+
+/** The generation a browser's guest was proven to run, recorded (never lowered: a newer control
+ *  plane's record stands), and its failed upgrades cleared. */
+async function recordGeneration(id: string, generation: number): Promise<void> {
+  await db.update(browsers).set({
+    restrictedCdpVersion: sql`greatest(coalesce(${browsers.restrictedCdpVersion}, 0), ${generation})`, restrictedUpgradeFailures: 0, restrictedUpgradeFailedAt: null,
+  }).where(eq(browsers.id, id));
+}
+
+/** Every CDP URL minted for a browser stops working: unexposing moves the port's generation (as a
+ *  rotate does), and nothing reaches the guest until a mint exposes it again. */
+async function revokeUrls(auth: AuthCtx, sandboxId: string): Promise<number | null> {
+  const del = await sbxCall(auth, 'DELETE', `/${sandboxId}/expose/${BROWSER_PORT}`).catch(() => null);
+  return del?.status ?? null;
+}
+
+const STALE_RESTRICTED = 'this restricted browser was set up under earlier restricted CDP rules and could not be brought '
+  + 'up to date in place; its CDP URLs no longer work. Create a new browser (from the same profile to keep its sign-ins).';
+/** Failed upgrades in a row after which a browser is given up on (409, recreate): before it, a
+ *  failure is a 503 to retry. Only an upgrade that ran and failed counts: not one that waited too
+ *  long for the guest's lock (exit 20), nor one whose exec never answered. */
+export const RESTRICTED_UPGRADE_GIVE_UP = 3;
+/** An hour after the last counted failure, the count starts over. */
+const RESTRICTED_FAILURE_DECAY_MS = 60 * 60 * 1000;
+/** The lock-wait exit of image.ts restrictedUpgradeCmd: another upgrade held the guest. */
+const LOCK_TIMEOUT_EXIT = 20;
+const givenUp = (rec: { failures: number; failedAt: Date | null }) =>
+  rec.failures >= RESTRICTED_UPGRADE_GIVE_UP && !!rec.failedAt && Date.now() - rec.failedAt.getTime() < RESTRICTED_FAILURE_DECAY_MS;
+/** How long the upgrade exec may take: the guest lock's wait, a restart, and two proofs. */
+const UPGRADE_EXEC_MS = (RESTRICTED_LOCK_WAIT_S + 2 * RESTRICT_PROVE_WAIT_S + 30) * 1000;
+
+/**
+ * Before a restricted browser's CDP URL or live link is handed out, and once it resumes. Its guest
+ * holds this control plane's filter generation and policy, or one a newer control plane brought it
+ * to (image.ts restrictedStateCmd), or it is upgraded in place first. The filter and policy go in
+ * only at a create and the CDP proxy keeps the filter it loaded for its life, so a browser an
+ * older control plane set up keeps the older rules otherwise.
+ *
+ * A browser that is not running is not woken here. Recorded current (browsers.restricted_cdp_version),
+ * its URL is minted as it is, and a connection may wake it (its guest's proof then holds it to the
+ * rules it was proven with). Recorded stale, its URLs are revoked and the mint is refused: the edge
+ * does not wake it either (restrictedGate.ts wakeRefused); its resume brings it up to date.
+ *
+ * Never fails open: a guest that cannot be checked is not handed out; an upgrade that fails revokes
+ * every URL and answers 503 to retry, and after RESTRICTED_UPGRADE_GIVE_UP failures in a row, 409:
+ * recreate it.
+ */
+async function keepRestrictedCurrent(auth: AuthCtx, id: string, sandboxId: string, status: BrowserStatus = 'running'): Promise<void> {
+  const rec = await restrictedRecord(sandboxId);
+  if (!rec.restricted) return;
+  if (status !== 'running') {
+    if (isCurrent(rec.version)) return;
+    await revokeUrls(auth, sandboxId);
+    throw new BrowserError(409, 'browser_not_running', 'this restricted browser was set up under earlier restricted CDP rules, and is brought up to date '
+      + 'when it resumes: resume it (POST /v1/browsers/{id}/resume), then ask for its CDP URL. Its earlier URLs no longer work.');
+  }
+  if (givenUp(rec)) { await revokeUrls(auth, sandboxId); throw new BrowserError(409, 'browser_cdp_restrict_stale', STALE_RESTRICTED); }
+  let state = -1, guest = 0;
+  try {
+    const r = await execInvm(sandboxId, restrictedStateCmd(), 15_000);
+    state = r?.exit_code ?? -1;
+    guest = Number.parseInt(String(r?.stdout ?? '').trim(), 10) || 0;
+  } catch { /* not answered */ }
+  if (state === RESTRICTED_STATE.current) {
+    if ((rec.version ?? 0) < guest) await recordGeneration(id, guest);
+    return;
+  }
+  if (state !== RESTRICTED_STATE.older && state !== RESTRICTED_STATE.policyStale) {
+    throw new BrowserError(503, 'browser_not_ready', 'the browser\'s restricted CDP could not be checked; retry shortly', NOT_ANSWERING_RETRY_S);
+  }
+  // One upgrade per guest at a time in this process; across control planes, the guest's own lock.
+  let run = restrictedUpgrades.get(sandboxId);
+  if (!run) {
+    run = upgradeRestricted(auth, id, sandboxId).finally(() => restrictedUpgrades.delete(sandboxId));
+    restrictedUpgrades.set(sandboxId, run);
+  }
+  await run;
+}
+const restrictedUpgrades = new Map<string, Promise<void>>();
+
+/** keepRestrictedCurrent's upgrade of a stale guest (image.ts restrictedUpgradeCmd): the filter goes
+ *  in under a name of this upgrade's own, then one exec under the guest's lock asks again and does
+ *  the rest. Recorded on success; on failure every URL is revoked, the guest's CDP proxy restarted
+ *  (the WebSockets already open through an older filter close with it), the failure counted, and
+ *  the caller told to retry, or after RESTRICTED_UPGRADE_GIVE_UP in a row, to recreate. */
+async function upgradeRestricted(auth: AuthCtx, id: string, sandboxId: string): Promise<void> {
+  const tmp = `${CDP_FILTER_FILE}.${ulid()}.new`;
+  let r: Awaited<ReturnType<typeof execInvm>> | null = null;
+  let why = '';
+  try {
+    await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
+    r = await execInvm(sandboxId, restrictedUpgradeCmd(tmp, RESTRICT_PROVE_WAIT_S), UPGRADE_EXEC_MS);
+  } catch (e) {
+    why = (e as Error).message;
+    // The exec never answered (or never ran): its temporary filter goes, as its own exit would remove it.
+    await deletePath(sandboxId, tmp).catch(() => {});
+  }
+  const done = r?.exit_code === 0 ? /^(current|upgraded) (\d+)$/m.exec(String(r.stdout ?? '')) : null;
+  if (done) {
+    await recordGeneration(id, Number(done[2]));
+    console.log(`[browsers] restricted CDP: ${id} ${done[1] === 'upgraded' ? 'brought up to date in place' : 'found up to date'} (generation ${done[2]})`);
+    return;
+  }
+  const code = r?.exit_code;
+  why ||= code === undefined ? 'the upgrade did not answer' : RESTRICTED_UPGRADE_EXIT[code] ?? (code >= 30 ? `its proof exited ${code - 30}` : `it exited ${code}`);
+  // Counted only when the upgrade ran and failed; an hour after the last counted one, from 1 again.
+  const counted = code !== undefined && code !== LOCK_TIMEOUT_EXIT;
+  const [n] = counted
+    ? await db.update(browsers).set({
+      restrictedUpgradeFailures: sql`CASE WHEN ${browsers.restrictedUpgradeFailedAt} > now() - make_interval(secs => ${RESTRICTED_FAILURE_DECAY_MS / 1000})
+        THEN ${browsers.restrictedUpgradeFailures} + 1 ELSE 1 END`,
+      restrictedUpgradeFailedAt: sql`now()`,
+    }).where(eq(browsers.id, id)).returning({ failures: browsers.restrictedUpgradeFailures })
+    : [];
+  const revoked = await revokeUrls(auth, sandboxId);
+  // The upgrade restarts the proxy on every way out once it has taken the mark off; this covers the
+  // rest (an exec that never ran or never answered, a lock wait). Under an upgrade that holds the
+  // guest's lock (RESTRICTED_SWEEP_HELD), that upgrade restarts it.
+  const restart = await execInvm(sandboxId, restrictedSweepRestartCmd(), 15_000).then((x) => x?.exit_code ?? null, () => null);
+  const failures = n?.failures ?? 0;
+  console.warn(`[browsers] restricted CDP: ${id} could not be brought up to date (${why}; ${counted ? `${failures} in a row` : 'not counted'}; `
+    + `unexpose answered ${revoked ?? 'nothing'}; proxy restart exited ${restart ?? 'nothing'})`);
+  if (failures >= RESTRICTED_UPGRADE_GIVE_UP) throw new BrowserError(409, 'browser_cdp_restrict_stale', STALE_RESTRICTED);
+  throw new BrowserError(503, 'browser_not_ready', `this restricted browser is being brought up to date to the current restricted CDP rules, and that `
+    + `failed (${why}); its CDP URLs are off until it succeeds. Ask for its CDP URL again shortly.`, RESTRICTED_RETRY_S);
+}
+/** How long a caller waits before asking again after a failed upgrade. */
+const RESTRICTED_RETRY_S = 10;
+
+/**
+ * The operator's sweep right after a deploy that raised the filter generation (OPS.md): every live
+ * restricted browser not recorded current loses every CDP URL minted for it (the port unexposed;
+ * nothing is resumed, so nothing is billed), and a running one's CDP proxy restarts, so the
+ * WebSockets already open through it drop too. Each comes back through a mint or a resume, which
+ * brings it up to date first; one an upgrade holds right now is left to it (proxies_upgrading).
+ * `dryRun` (the default) only counts.
+ */
+export async function revokeStaleRestricted(auth: AuthCtx, dryRun = true): Promise<{
+  dry_run: boolean; generation: number; stale: number; running: number; not_running: number; revoked: number; proxies_restarted: number;
+  proxies_upgrading: number; failed: string[];
+}> {
+  const rows = await db.select({ id: browsers.id, sandboxId: browsers.sandboxId, state: sandboxes.state }).from(browsers)
+    .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(sandboxes.deletedAt), sql`${sandboxes.state} <> 'deleted'`, RESTRICTED_ENV_SQL,
+      sql`coalesce(${browsers.restrictedCdpVersion}, 0) < ${RESTRICTED_GENERATION}`));
+  const out = { dry_run: dryRun, generation: RESTRICTED_GENERATION, stale: rows.length, running: 0, not_running: 0, revoked: 0, proxies_restarted: 0, proxies_upgrading: 0, failed: [] as string[] };
+  for (const b of rows) {
+    const running = b.state === 'running';
+    if (running) out.running++; else out.not_running++;
+    if (dryRun) continue;
+    const status = await revokeUrls(auth, b.sandboxId!);
+    if (status !== null && status < 400 || status === 404) out.revoked++; else { out.failed.push(`${b.id}: unexpose answered ${status ?? 'nothing'}`); continue; }
+    if (!running) continue;
+    try {
+      // Not under an upgrade that holds the guest's lock: it restarts the proxy itself.
+      const exit = (await execInvm(b.sandboxId!, restrictedSweepRestartCmd(), 15_000))?.exit_code ?? 1;
+      if (exit === RESTRICTED_SWEEP_HELD) out.proxies_upgrading++;
+      else if (exit <= 1) out.proxies_restarted++;
+      else out.failed.push(`${b.id}: the CDP proxy restart failed`);
+    } catch (e) { out.failed.push(`${b.id}: ${(e as Error).message}`); }
+  }
+  console.log(`[browsers] restricted CDP revoke (${dryRun ? 'dry run' : 'done'}): ${JSON.stringify({ ...out, failed: out.failed.length })}`);
+  return out;
+}
 /** A ready browser the create could not hand out this time; it stays, and a retry gets it. */
 const notHandedOut = (id: string, why: string) => new BrowserError(503, 'browser_not_ready',
   `browser ${id} started, but its CDP URL could not be issued (${why}); retry with the same Idempotency-Key, `
@@ -1618,6 +1899,7 @@ async function replay(auth: AuthCtx, b: Row) {
     throw initFailed(v.last_error ?? INTERRUPTED);
   }
   if (v.status === 'deleted' || v.status === 'failed' || v.status === 'unresponsive' || !row.sandboxId) return v;
+  await keepRestrictedCurrent(auth, row.id, row.sandboxId, v.status);
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
 
@@ -1693,6 +1975,14 @@ export async function listBrowsers(auth: AuthCtx, limit: number, offset: number,
 
 const touch = (id: string) => db.update(browsers).set({ updatedAt: new Date() }).where(eq(browsers.id, id));
 
+/** What the CAPTCHA routes need of a browser (captcha.ts): its org, sandbox and settings. A deleted one is not found. */
+export async function captchaRow(auth: AuthCtx, id: string) {
+  const [r] = await db.select({ id: browsers.id, orgId: browsers.orgId, sandboxId: browsers.sandboxId, captcha: browsers.captcha })
+    .from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.deletedAt))).limit(1);
+  if (!r) throw notFound();
+  return r;
+}
+
 export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'browser is not running');
@@ -1719,8 +2009,44 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
   const sid = row.sandboxId!;
+  // A restricted browser recorded stale wakes with no URL that reaches it, until it is up to date.
+  const rec = await restrictedRecord(sid);
+  if (rec.restricted && !isCurrent(rec.version)) await revokeUrls(auth, sid);
+  await resumeSandbox(auth, id, sid);
+  // A pause that kept memory resumes the recorder under the pause's hold: it records again at once.
+  // An active handoff with block "all" is held first, so nothing it covers is recorded in between;
+  // if that hold is not acknowledged, the pause's stays and runs out by itself.
+  if (row.record) {
+    try { await reassertHandoffHold(sid); await releasePauseHold(sid); }
+    catch (e) { console.warn(`[browsers] recording of ${id} after a resume: ${(e as Error).message}; the pause's hold runs out by itself`); }
+  }
+  // A maximum run time counts from here, as on a create, not from the resume call: the start
+  // claim restarted it (lifetimeKey.ts clockRestartSql), but the wait for Chromium is no time to use.
+  if (sbx?.lifetime) await restartClock(sid);
+  // Chromium answered: a browser paused before its first answer has one now.
+  if (!row.chromiumAnsweredAt) await markAnswered(id).catch(() => {});
+  const v = await loadView(auth, id);
+  await recordBrowserEvent(id, 'browser.resumed', v.status);
+  try {
+    await keepRestrictedCurrent(auth, id, sid);
+  } catch (e) {
+    // It runs now: a second /resume would answer browser_not_paused. The CDP URL is what to ask for.
+    if (e instanceof BrowserError && e.status === 503) {
+      const why = e.message.replace(/[;.]?\s*(retry shortly|Ask for its CDP URL again shortly)\.?$/i, '');
+      throw new BrowserError(503, e.code, `the browser resumed and is running, but ${why}. Ask for its CDP URL `
+        + '(POST /v1/browsers/{id}/cdp-url) shortly; do not resume it again.', e.retryAfterS);
+    }
+    throw e;
+  }
+  return withCdp(v, await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
+}
+
+/** Resumes a paused browser's sandbox and waits until Chromium answers. */
+async function resumeSandbox(auth: AuthCtx, id: string, sid: string): Promise<void> {
   const t0 = Date.now();
-  const res = await sbxCall(auth, 'POST', `/${sid}/resume`, {}, { wait_for_state: 'running', wait_timeout_ms: 60_000 });
+  // Marked as this browser's own resume (service metadata), the one start a restricted browser
+  // recorded stale may have (api/sandboxes.ts restrictedStartRefusal): its URLs are revoked first.
+  const res = await sbxCall(auth, 'POST', `/${sid}/resume`, {}, { wait_for_state: 'running', wait_timeout_ms: 60_000 }, { browser_id: id });
   if (res.status === 409 && res.body?.code === 'sandbox_not_paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
   if (res.status >= 400) throw passthrough(res);
   await touch(id);
@@ -1738,21 +2064,6 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
     throw new BrowserError(500, 'browser_not_ready', `browser resumed but is not ready yet: ${(e as Error).message}. `
       + 'It stays running; call get and connect when it is running.');
   }
-  // A pause that kept memory resumes the recorder under the pause's hold: it records again at once.
-  // An active handoff with block "all" is held first, so nothing it covers is recorded in between;
-  // if that hold is not acknowledged, the pause's stays and runs out by itself.
-  if (row.record) {
-    try { await reassertHandoffHold(sid); await releasePauseHold(sid); }
-    catch (e) { console.warn(`[browsers] recording of ${id} after a resume: ${(e as Error).message}; the pause's hold runs out by itself`); }
-  }
-  // A maximum run time counts from here, as on a create, not from the resume call: the start
-  // claim restarted it (lifetimeKey.ts clockRestartSql), but the wait for Chromium is no time to use.
-  if (sbx?.lifetime) await restartClock(sid);
-  // Chromium answered: a browser paused before its first answer has one now.
-  if (!row.chromiumAnsweredAt) await markAnswered(id).catch(() => {});
-  const v = await loadView(auth, id);
-  await recordBrowserEvent(id, 'browser.resumed', v.status);
-  return withCdp(v, await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
 
 export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: boolean) {
@@ -1761,6 +2072,7 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   if (rotate) {
     // Cutting off earlier URLs never waits on Chromium: the guest is not asked.
     if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'rotating the CDP URL needs a running browser');
+    await keepRestrictedCurrent(auth, id, sid);
     // Unexpose bumps the port's generation, which kills every earlier token.
     const del = await sbxCall(auth, 'DELETE', `/${sid}/expose/${BROWSER_PORT}`);
     if (del.status >= 400 && del.status !== 404) throw passthrough(del);
@@ -1779,6 +2091,7 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   if (!handedOut && !['running', 'paused', 'pausing', 'resuming'].includes(status)) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${status}`);
   }
+  await keepRestrictedCurrent(auth, id, sid, status);
   return mintCdp(auth, sid, ttlS);
 }
 
@@ -1811,8 +2124,9 @@ export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: nu
       if (!had) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
     }
   } finally { await release(); }
-  // Released on every DELETE, a repeated one too: that is how a release that failed is retried.
-  if (row.persist) await releaseLease(row);
+  // The profile it held is let go after its last save, so the next holder starts from that save. On
+  // every DELETE, a repeated one too: that is how a release that failed is retried.
+  await releaseProfile(row, auth.role === 'admin');
   // Its recordings stay (until their retention); one still open ended with it.
   if (row.record) await settleOpen(id).catch((e) => console.warn(`[browsers] recordings of ${id}: ${(e as Error).message}`));
   return { id, status: 'deleted' };
@@ -1848,12 +2162,12 @@ export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> 
           AND COALESCE(s.deleted_at, b.updated_at) < ${cutoff.toISOString()}::timestamptz
         LIMIT ${ORPHAN_BATCH})
        AND browsers.deleted_at IS NULL
-    RETURNING browsers.id, browsers.profile_id, browsers.persist`) as unknown as { id: string; profile_id: string | null; persist: boolean }[];
+    RETURNING browsers.id, browsers.org_id, browsers.persist`) as unknown as { id: string; org_id: string; persist: boolean }[];
   const ids = Array.from(rows, (r) => r.id);
   // Each row this UPDATE changed, once: browser.deleted, as a DELETE of the browser records it.
   for (const id of ids) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
   if (ids.length) console.log(`[browsers] marked ${ids.length} browser(s) deleted whose sandbox was deleted`);
-  for (const r of rows) if (r.persist) await releaseLease({ id: r.id, profileId: r.profile_id });
+  for (const r of rows) await releaseProfile({ id: r.id, orgId: r.org_id, persist: r.persist });
   return ids;
 }
 
