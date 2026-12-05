@@ -1505,6 +1505,21 @@ test('an agent that reconnects as this process goes idle waits for the read its 
   expect(cdpMessage(ws, msg({ id: 3, method: 'Browser.getVersion' }))).toBe(false);
 });
 
+test('a first read slower than the connect\'s own 2 s wait: the agent opens fenced, and its commands wait for that read instead of being refused', async () => {
+  // A process's first read opens its own database client: it can outlast ensureFresh's 2 s.
+  const fake = fakeDb({ ms: 900 });
+  const { ws, s, openedMs } = await agentOn(fake);
+  expect(openedMs).toBeGreaterThanOrEqual(1900);
+  expect(_test.fenced()).toBe(true);
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Browser.setDownloadBehavior', params: { behavior: 'default' } }))).toBe(true);
+  expect(s.toClient).toEqual([]);
+  // The read (an ack write, the read, its ack: 3 x 0.9 s) lands; the command goes on.
+  await Bun.sleep(1500);
+  expect(_test.fenced()).toBe(false);
+  expect(s.toGuest.map((m) => JSON.parse(m).method)).toContain('Browser.setDownloadBehavior');
+  expect(s.toClient).toEqual([]);
+});
+
 test('a read that shows a handoff holds the waiting commands under it, never lets them through unjudged', async () => {
   const fake = fakeDb({ ms: 20, active: () => [handoff({ block: 'all' })] });
   _test.setPolling(true);

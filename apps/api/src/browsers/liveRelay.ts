@@ -164,8 +164,10 @@ const FRESH_MS = POLL_MS;
 const CONNECT_READ_TIMEOUT_MS = 2000;
 /** How long an agent's command waits for a read of the handoffs, when it meets this process fenced
  *  with no handoff known (agentWaits), before it is refused as fenced. One poll is three statements;
- *  the connect's own wait (ensureFresh) is the same 2 s. */
-let agentWaitMs = CONNECT_READ_TIMEOUT_MS;
+ *  a process's first one also opens its own database client, which can take longer than the connect's
+ *  own 2 s wait (ensureFresh). With that wait, under FENCE_AFTER_MS: past it, an outage. */
+const AGENT_WAIT_MS = 5000;
+let agentWaitMs = AGENT_WAIT_MS;
 /** Commands, or bytes of them, an agent may have waiting at once; past either, refused as fenced. */
 const AGENT_WAIT_MAX = 256, AGENT_WAIT_BYTES = 1 << 20;
 /** How long a display stream waits for the display's RFB greeting before it closes. */
@@ -1712,7 +1714,7 @@ export const _test = {
     lastReadAt = 0; ackedAt = null; ackSentAt = -Infinity; wroteRow = false; gcAt = 0; steps = Promise.resolve(); retired = false;
     pollSeq = 0; seenIn.clear(); redo = false;
     pollingOn = true; discoveryStartMs = 10_000; screenGreetingMs = 10_000; holdMs = 300; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;
-    watchdogMs = POLL_DEADLINE_MS + 1000; localSlackMs = 5000; agentWaitMs = CONNECT_READ_TIMEOUT_MS;
+    watchdogMs = POLL_DEADLINE_MS + 1000; localSlackMs = 5000; agentWaitMs = AGENT_WAIT_MS;
     if (timer) { clearInterval(timer); timer = null; }
   },
 };
