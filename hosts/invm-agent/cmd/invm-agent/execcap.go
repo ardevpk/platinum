@@ -129,6 +129,15 @@ func (s *countSink) WriteByte(byte) error              { s.n++; return nil }
 
 const jsonHex = "0123456789abcdef"
 
+// invalidUTF8 is what this build's json.Marshal writes for one invalid UTF-8
+// byte: the six characters \ufffd up to Go 1.26 (the toolchain go.mod pins),
+// the rune itself from Go 1.27. Asked once, so the capped reply stays the
+// bytes an uncapped one is whatever toolchain builds the agent.
+var invalidUTF8 = func() string {
+	b, _ := json.Marshal("\xff")
+	return string(b[1 : len(b)-1])
+}()
+
 // htmlSafe is encoding/json's htmlSafeSet: printable ASCII except " \ < > &.
 func htmlSafe(b byte) bool {
 	return b >= 0x20 && b < utf8.RuneSelf && b != '"' && b != '\\' && b != '<' && b != '>' && b != '&'
@@ -172,12 +181,12 @@ func writeJSONStringBody(dst jsonSink, src []byte) {
 		c, size := utf8.DecodeRune(src[i:])
 		if c == utf8.RuneError && size == 1 {
 			_, _ = dst.Write(src[start:i])
-			_, _ = dst.WriteString(`�`)
+			_, _ = dst.WriteString(invalidUTF8)
 			i += size
 			start = i
 			continue
 		}
-		if c == ' ' || c == ' ' {
+		if c == '\u2028' || c == '\u2029' {
 			_, _ = dst.Write(src[start:i])
 			_, _ = dst.WriteString(`\u202`)
 			_ = dst.WriteByte(jsonHex[c&0xF])

@@ -147,11 +147,6 @@ type req struct {
 }
 type resp struct {
 	OK       bool   `json:"ok"`
-	// exec with max_output_bytes only (execcap.go): the output was over the cap
-	// and is not in this reply; OutputBytes is how much there was (at least).
-	// omitempty: absent from every other reply.
-	OutputTooLarge bool  `json:"output_too_large,omitempty"`
-	OutputBytes    int64 `json:"output_bytes,omitempty"`
 	Stdout   string `json:"stdout,omitempty"`
 	Stderr   string `json:"stderr,omitempty"`
 	ExitCode int    `json:"exit_code"`
@@ -262,6 +257,12 @@ type resp struct {
 	Reseed *reseedResult `json:"reseed,omitempty"`
 	// run_env: the keys refused because they are not POSIX names.
 	Rejected []string `json:"rejected,omitempty"`
+
+	// exec with max_output_bytes only (execcap.go): the output was over the cap
+	// and is not in this reply; OutputBytes is how much there was (at least).
+	// omitempty: absent from every other reply.
+	OutputTooLarge bool  `json:"output_too_large,omitempty"`
+	OutputBytes    int64 `json:"output_bytes,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where

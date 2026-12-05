@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"math/rand"
 	"testing"
 )
@@ -76,7 +77,12 @@ func TestWriteExecReplyOverTheLimitAfterEscaping(t *testing.T) {
 	if err := writeExecReply(&got, d, so.sealChunks(), se.sealChunks(), 0, 2000); err != nil {
 		t.Fatal(err)
 	}
-	if want := `{"ok":false,"output_too_large":true,"output_bytes":`; !bytes.Contains(got.Bytes(), []byte(want)) || got.Len() > 200 {
+	var r struct {
+		OK             bool  `json:"ok"`
+		OutputTooLarge bool  `json:"output_too_large"`
+		OutputBytes    int64 `json:"output_bytes"`
+	}
+	if got.Len() > 200 || json.Unmarshal(got.Bytes()[4:], &r) != nil || r.OK || !r.OutputTooLarge || r.OutputBytes <= 2000 {
 		t.Fatalf("reply %q, wanted a small output_too_large reply", got.Bytes())
 	}
 }
