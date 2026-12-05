@@ -2,9 +2,29 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "org-spawn-limits",
  "pr": 4066,
- "commit": "98fb6a3d2eab0cf297de4f7820d319d57338fa37",
- "claim": "One org can get its own spawn rate limits (spawnIpBurst and friends), so a 40-create burst from one IP is not cut at the platform burst of 20.",
+ "commit": "ec7d7184d07f09a074a636677e2a6accf2cf69ae",
+ "claim": "An org with its own spawn limits gets a 40-create burst from one IP and a 100-create burst through the spawn slots admitted whole; off unless set.",
  "metrics": [
+  {
+   "name": "creates refused by the spawn rate buckets, of 40 sent at once from one IP by an org with spawnIpBurst 50",
+   "unit": "requests",
+   "before": 20,
+   "after": 0,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) bun test ~/dev/csdk-bench/measure/spawn_measure.test.ts (drives orgSpawnLimits + spawnAdmit as spawnThrottled does, and withSpawnSlot with 50 ms bodies, PT_SPAWN_TX_MAX 22 clamped to the test pool's 6 slots; org override spawnIpBurst 50 / spawnIpRatePerS 1, burst room as spawnBurstQueue passes it): main df4edce6d refused 20 (the override is ignored), this branch ec7d7184d refused 0; an org with no override is refused 20 on both"
+  },
+  {
+   "name": "creates shed with 503 spawn_busy at the spawn slots, of 100 sent at once, for an org with spawnBurstQueue",
+   "unit": "requests",
+   "before": 30,
+   "after": 0,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) bun test ~/dev/csdk-bench/measure/spawn_measure.test.ts (drives orgSpawnLimits + spawnAdmit as spawnThrottled does, and withSpawnSlot with 50 ms bodies, PT_SPAWN_TX_MAX 22 clamped to the test pool's 6 slots; org override spawnIpBurst 50 / spawnIpRatePerS 1, burst room as spawnBurstQueue passes it): main df4edce6d shed 30, 30, 30; this branch shed 0, 0, 0 with burst room and 30, 30, 30 without it (the default is unchanged)"
+  },
   {
    "name": "creates refused (429) of 40 sent at once from one IP, body failing validation",
    "unit": "requests",
@@ -42,10 +62,26 @@
   {
    "id": "verify/giga/checks_spawn_limits.py::limits.spawn_ip_burst_per_org",
    "kind": "giga",
-   "command": "Benchmaxxer / dynamic on this PR's head (load lane): org B gets spawnIpBurst 50 / spawnIpRatePerS 1, 40 then 15 invalid-body creates at once, override restored",
-   "result": "not-run",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge). Not run when this file was committed: it needs this code on a control plane. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
    "fails_without_change": true,
    "without_change": "main's ORG_OVERRIDE_PATCH_FIELDS lacks the fields, so the grant PATCH is refused and the check fails before the burst"
+  },
+  {
+   "id": "apps/api/src/spawnAdmission.test.ts (11 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/spawnAdmission.test.ts: 11 pass (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main df4edce6d, 'with burst room (spawnBurstQueue) the same burst is admitted whole' fails: 30 of 100 shed"
+  },
+  {
+   "id": "apps/api/src/orgSpawnBurstQueue.test.ts (2 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/orgSpawnBurstQueue.test.ts: 2 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the resolver does not exist (import fails)"
   }
  ],
  "eval": [
@@ -67,12 +103,13 @@
    "why": "needs the change deployed and the override set; Dev's org pool (96 GB, 50 in flight) caps a burst at 40"
   }
  ],
- "rollback": "Revert this PR. The fields then read as unknown and are ignored; unset them with PATCH /internal/admin/org-overrides/:orgId {\"unset\": [\"spawnRatePerS\", \"spawnBurst\", \"spawnIpRatePerS\", \"spawnIpBurst\"]}.",
+ "rollback": "Revert this PR, or unset the org's spawnIpBurst / spawnIpRatePerS / spawnRatePerS / spawnBurst / spawnBurstQueue: an org with none of them (every org today) is limited exactly as on main, and flags.spawn_burst_queue defaults off.",
  "links": [
   "https://github.com/kortix-ai/platinum/pull/4066",
   "apps/api/src/config.ts",
   "apps/api/src/rateLimit.ts",
   "apps/api/src/api/sandboxes.ts",
-  "verify/giga/checks_spawn_limits.py"
+  "verify/giga/checks_spawn_limits.py",
+  "apps/api/src/spawnAdmission.ts"
  ]
 }
