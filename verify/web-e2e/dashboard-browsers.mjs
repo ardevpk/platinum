@@ -303,9 +303,10 @@ function view(page) {
   const root = page.locator(VIEW_ROOT).first();
   return {
     root,
-    // The canvas that is shown: the screencast's, or, while a headful browser's display stream is
-    // live, noVNC's (the screencast canvas under it is then visibility: hidden).
-    canvas: root.locator('canvas').filter({ visible: true }).first(),
+    // The screen's canvas: the screencast's, or, while a headful browser's display stream is live,
+    // noVNC's (BrowserView then sets visibility: hidden on the screencast canvas under it). Not a
+    // visibility filter: the screencast canvas keeps its last frame while the New Tab surface hides its frame.
+    canvas: root.locator('canvas:not([style*="visibility: hidden"])').first(),
     cast: root.locator('canvas.bv-canvas').first(),
     screen: root.locator(`${SCREEN_BOX} canvas`).first(),
     address: root.getByRole('textbox', { name: /^Address/ }).first(),
