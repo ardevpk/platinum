@@ -253,20 +253,23 @@ func (t *Tree) Move(n, newParent *Node, newName, stamp string) {
 	n.parent, n.name = newParent, newName
 	newParent.kids[newName] = n
 	touchDir(newParent)
-	t.repathLocked(n, path.Join(newParent.path, newName))
+	t.repathLocked(n, path.Join(newParent.path, newName), stamp)
 	t.tomb[old] = maxStamp(t.tomb[old], stamp)
 	delete(t.tomb, n.path)
 	n.local = maxStamp(n.local, stamp)
 }
 
-func (t *Tree) repathLocked(n *Node, p string) {
+func (t *Tree) repathLocked(n *Node, p, stamp string) {
 	if t.byPath[n.path] == n {
 		delete(t.byPath, n.path)
 	}
 	n.path = p
 	t.byPath[p] = n
+	if stamp != pendingStamp {
+		n.at = stamp // its bytes are at the new path from the move on
+	}
 	for _, c := range n.kids {
-		t.repathLocked(c, path.Join(p, c.name))
+		t.repathLocked(c, path.Join(p, c.name), stamp)
 	}
 }
 
@@ -336,10 +339,18 @@ func (t *Tree) Apply(stamp string, entries []Entry) []Change {
 			t.removeLocked(n)
 			n = nil
 		}
+		changed := n == nil
 		if n == nil {
 			n = t.newNodeLocked(parent, path.Base(p), typ)
 		} else if n.typ == "file" && (n.version != e.Version || n.size != e.Size || n.mtime.UnixMilli() != e.Mtime) {
 			out = append(out, Change{Node: n, Parent: n.parent, Name: n.name, Content: true})
+			changed = true
+		}
+		// The stamp a file is read at moves only when the file did: its
+		// cached bytes (keyed by version, or by stamp and path where the API
+		// names no version) stay good while it is unchanged.
+		if changed || n.at == "" {
+			n.at = stamp
 		}
 		n.size = e.Size
 		if typ == "dir" {
@@ -349,7 +360,7 @@ func (t *Tree) Apply(stamp string, entries []Entry) []Change {
 			n.mtime = mt // a folder's only moves forward (touchDir)
 		}
 		n.uid, n.gid = e.UID, e.GID
-		n.version, n.at = e.Version, stamp
+		n.version = e.Version
 		switch {
 		case e.Mode != nil && *e.Mode&0o7777 != 0:
 			n.mode = *e.Mode & 0o7777

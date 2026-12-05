@@ -37,7 +37,8 @@ func errnoOf(err error) syscall.Errno {
 			return syscall.EFBIG
 		case "insufficient_scope":
 			return syscall.EROFS
-		case "block_unsupported", "sharedfs_unsupported":
+		case "block_unsupported", "sharedfs_unsupported", "not_found":
+			// not_found: an API without the route (one older than this ptfs)
 			return syscall.ENOTSUP
 		case "read_point_gone", "precondition_failed":
 			return syscall.ESTALE

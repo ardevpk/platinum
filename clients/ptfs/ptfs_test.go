@@ -528,6 +528,7 @@ func TestErrnoMapping(t *testing.T) {
 		"path_not_found": syscall.ENOENT, "path_exists": syscall.EEXIST, "not_empty": syscall.ENOTEMPTY,
 		"not_a_directory": syscall.ENOTDIR, "is_a_directory": syscall.EISDIR, "quota_exceeded": syscall.ENOSPC,
 		"insufficient_scope": syscall.EROFS, "block_unsupported": syscall.ENOTSUP, "read_point_gone": syscall.ESTALE,
+		"not_found": syscall.ENOTSUP, // a route this API does not have yet
 	} {
 		if got := errnoOf(&APIError{Status: 400, Code: code}); got != want {
 			t.Errorf("%s -> %v, want %v", code, got, want)
