@@ -1,4 +1,4 @@
-"""The New browser panel, as a browser downloads it (apps/web/app/dashboard/BrowsersTab.tsx NewBrowserPanel).
+"""The New browser panel, as a browser downloads it (apps/web/app/dashboard/NewBrowserPanel.tsx).
 
 The Browsers tab's "New browser" opens a side panel with every option POST /v1/browsers takes: name, saved
 profile, display, network (direct, the managed residential proxy, your own proxy), identity (fingerprint),
@@ -19,13 +19,14 @@ import checks_web_balance_art as art
 import checks_web_cm as web
 from core import Fail, Skip, check
 
-# What only the panel ships: three section and control names, the copy action, and the POST /v1/browsers fields
-# the old modal never set (it sent name and profile_id only).
+# What only the panel ships (#4016's NewBrowserPanel.tsx): the own-proxy choice, the Web Bot Auth switch, the plain
+# Chromium (no fingerprint) choice, the copy action, and the POST /v1/browsers fields the old modal never set (it sent
+# name and profile_id only). Keep these in step with the panel's labels: a rename fails every PR's light suite.
 MARKERS = (
-    "Identity (fingerprint)",
-    "Request signing",
-    "Your own proxy",
-    "Copy as cURL",
+    "Use my own proxy",
+    "Web Bot Auth",
+    "Plain Chromium, for a client that applies a fingerprint of its own.",
+    "Copy for agents",
     "idle_timeout_minutes",
     "web_bot_auth",
     "headful",
@@ -79,4 +80,4 @@ def _assert_panel(ctx, origin: str):
     if OLD_MODAL in text:
         problems.append("the name-only New browser modal is still shipped")
     if problems:
-        raise Fail("; ".join(problems) + " (NewBrowserPanel in app/dashboard/BrowsersTab.tsx)")
+        raise Fail("; ".join(problems) + " (app/dashboard/NewBrowserPanel.tsx)")
