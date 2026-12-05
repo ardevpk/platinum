@@ -1,5 +1,5 @@
 {
-  "id": "6b1e7e11-4d93-403a-a41f-e25cfb4b3598",
+  "id": "7b3b499b-f0b8-4ed2-a586-8e289f4fd646",
   "prevId": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "version": "7",
   "dialect": "postgresql",
@@ -4594,25 +4594,6 @@
         "metadata": {
           "name": "metadata",
           "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "restricted_cdp_version": {
-          "name": "restricted_cdp_version",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "restricted_upgrade_failures": {
-          "name": "restricted_upgrade_failures",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "restricted_upgrade_failed_at": {
-          "name": "restricted_upgrade_failed_at",
-          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         }
@@ -19226,6 +19207,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "last_activity_at": {
           "name": "last_activity_at",
           "type": "timestamp with time zone",
@@ -19684,6 +19671,22 @@
           ],
           "isUnique": false,
           "where": "\"sandboxes\".\"region\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sandboxes_expires_at_idx": {
+          "name": "sandboxes_expires_at_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"sandboxes\".\"expires_at\" is not null and \"sandboxes\".\"deleted_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
