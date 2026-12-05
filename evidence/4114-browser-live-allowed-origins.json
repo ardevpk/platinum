@@ -62,6 +62,14 @@
       "without_change": "With guest/cdp-proxy.cjs from #3923's head (no guard): 0 pass, 11 fail; the first waits 5 s for the Platinum.originGuard message the old proxy never sends and the relay closes the link."
     },
     {
+      "id": "apps/api/src/browsers/live.origins.e2e.test.ts (the #4056 security review's R1, R3 and R4) and apps/api/src/api/browserLive.int.test.ts (M2)",
+      "kind": "e2e",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/live.origins.e2e.test.ts (13 pass, 0 fail, real Chromium 159.0.8154.6); DATABASE_URL=<private Postgres 18, migrated> bun test src/api/browserLive.int.test.ts (10 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin-guard.cjs, live.ts and liveRelay.ts before the review fixes: -t review 0 pass, 2 fail (R1: the person's click after the agent's same-URL history step reached the other origin; R4: an agent-navigated tab took the prefetched other-origin page with no revert); the display stream int test fails at a limited control link's screen_url (a stream URL, expected null)."
+    },
+    {
       "id": "apps/api/src/browsers/guest/origin-guard.test.ts and liveOrigins.test.ts and liveScope.test.ts",
       "kind": "unit",
       "command": "cd apps/api && mise exec bun@1.4.2 -- scripts/test-files.sh over 72 unit files, 3 wide (70 pass; extensions.test.ts and liveImage.test.ts fail locally; this PR does not touch them)",
