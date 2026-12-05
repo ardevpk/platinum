@@ -146,7 +146,7 @@ var (
 // could not be done come back as warnings in the outcome (and the log), since a
 // sandbox with a fresh CRNG and a copied machine-id is still safe to run.
 func guestCloneHygiene(sandboxID string, mode hygieneMode) (hygieneOutcome, error) {
-	finish, _, err := startCloneHygiene(sandboxID, mode)
+	finish, err := startCloneHygiene(sandboxID, mode)
 	if err != nil {
 		return hygieneOutcome{}, err
 	}
@@ -160,16 +160,11 @@ func guestCloneHygiene(sandboxID string, mode hygieneMode) (hygieneOutcome, erro
 // returns. The reseed's reply says what the identity half would find, so a
 // disk that is already this sandbox's costs no second call, and an RSA host
 // key is brought pre-generated instead of searched for on the guest's vCPU.
-//
-// native reports that the guest's own agent answered the reseed (path
-// "native"): an agent built after 2026-11-02, which also sets its MAC inside
-// reconfigure_net by netlink (invm-agent netconfApply, since 2026-06-24).
-func startCloneHygiene(sandboxID string, mode hygieneMode) (finish func() hygieneOutcome, native bool, err error) {
+func startCloneHygiene(sandboxID string, mode hygieneMode) (finish func() hygieneOutcome, err error) {
 	first, err := hygieneCall(sandboxID, mode, "crng", reseedReq{Op: "reseed"}, false)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	native = first.path == "native"
 	r := reseedReq{Op: "reseed"}
 	switch mode {
 	case hygieneSharedImage, hygieneNewDisk:
@@ -178,7 +173,7 @@ func startCloneHygiene(sandboxID string, mode hygieneMode) (finish func() hygien
 		r.Identity = sandboxID
 	}
 	if r.Identity == "" || first.report.Marker == r.Identity {
-		return func() hygieneOutcome { return first }, native, nil
+		return func() hygieneOutcome { return first }, nil
 	}
 	if bits := first.report.RSAHostBits; bits == rsaHostKeyBits && (r.NewIdentity || first.report.Marker != "") {
 		if k, ok := rsaHostKeys.take(); ok {
@@ -191,7 +186,7 @@ func startCloneHygiene(sandboxID string, mode hygieneMode) (finish func() hygien
 		out, _ := hygieneCall(sandboxID, mode, "identity", r, first.path == "exec")
 		done <- out
 	}()
-	return func() hygieneOutcome { return <-done }, native, nil
+	return func() hygieneOutcome { return <-done }, nil
 }
 
 func hygieneCall(sandboxID string, mode hygieneMode, phase string, r reseedReq, viaExec bool) (hygieneOutcome, error) {

@@ -12,7 +12,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from checks_deep_template import BASE_IMAGE, create_bare, drop_template, wait_template
-from core import Fail, Skip, check, clock
+import json
+import os
+
+import gutil as g
+from core import Fail, Skip, check, clock, request_pause
 
 WARM_AFTER_S = 20
 ENTRYPOINT = (f"sleep {WARM_AFTER_S}; echo $$ > /dev/shm/giga-warm-pid; "
@@ -105,6 +109,45 @@ def stateful_burst_restore(ctx):
     burst_restore_create_p50_ms / _max_ms next to solo_restore_create_ms, the one-at-a-time restore."""
     if ctx.created + BURST + 4 > ctx.t.budget_sandboxes:
         raise Skip("sandbox budget")
+    restore_densify = _densify_on(ctx)
+    try:
+        _stateful_burst_restore(ctx)
+    finally:
+        restore_densify()
+
+
+DENSIFY_SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node
+
+
+def _densify_on(ctx):
+    """With the operator key (meta.admin_key_file), turn templateDensify on for this run's org so the
+    capture below is densified on its host (host-agent densify.go); returns the undo. Without the key the
+    check still runs, on a sparse capture."""
+    p = ctx.t.meta.get("admin_key_file")
+    admin = open(os.path.expanduser(p)).read().strip() if p and os.path.exists(os.path.expanduser(p)) else None
+    if not admin:
+        ctx.metric("template_densify", "not set (no operator key)")
+        return lambda: None
+    code, me, _ = ctx.req("GET", "/v1/me")
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}")
+
+    def patch(body):
+        c, b = g.raw(ctx, "PATCH", f"/internal/admin/org-overrides/{org}", data=json.dumps(body).encode(), auth=False,
+                     timeout=30, headers={"Authorization": f"Bearer {admin}", "Content-Type": "application/json"})
+        b = g.jbody(b)
+        if c != 200 or not isinstance(b, dict):
+            raise Fail(f"PATCH org-overrides {body} -> {c}: {str(b)[:200]}")
+        return b
+
+    old = (patch({"set": {"templateDensify": True}}).get("old") or {}).get("templateDensify")
+    ctx.metric("template_densify", True)
+    request_pause(ctx, DENSIFY_SETTLE_S)
+    return lambda: patch({"set": {"templateDensify": old}} if isinstance(old, bool) else {"unset": ["templateDensify"]})
+
+
+def _stateful_burst_restore(ctx):
     name = f"giga-burst-{ctx.run_id.lower()}"[:64]
     code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
         "name": name, "base_image": BASE_IMAGE, "size_mb": 1024, "default_ram_mb": 512, "capture": "stateful",

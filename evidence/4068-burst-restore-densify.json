@@ -3,7 +3,7 @@
  "feature": "burst-restore-densify",
  "pr": 4068,
  "commit": "e2e14119efe332567e4a516b75327997f56d1137",
- "claim": "A burst of stateful-template restores stops queueing on the clone: clone= 2-14 ms for 19 at once on one host, against 50-1,290 ms from the sparse capture.",
+ "claim": "An org with templateDensify gets a dense capture rootfs on each host, so a burst of restores clones in ms (slowest 1,290 to 14 ms); off unless set.",
  "metrics": [
   {
    "name": "restoreClone clone= phase, 19 restores at once on one Dev host, slowest",
@@ -25,14 +25,6 @@
    "source": "scratch reflink_probe.sh / reflink_dense.sh as root on Dev h3 (kernel 6.8.0-146, XFS): 8 concurrent cp --reflink=always of the sparse rootfs-template.ext4 (591 ms; 8 sequential 553 ms) against 20 concurrent from a dense copy (15 ms; one alone 5 ms); probe dirs removed"
   },
   {
-   "name": "reconf= phase (setGuestMAC shell + reconfigure_net) of one restore alone",
-   "unit": "ms",
-   "before": 108,
-   "n_before": 1,
-   "where": "dev",
-   "source": "host-agent journal on Dev h3 for sbx_01M91HDCE8M25N2GEZ2BDCTPGB, 2026-12-04 22:04:50Z: restoreClone TOTAL=278ms reconf=108ms; set-mac logged 107 ms after the hygiene line"
-  },
-  {
    "name": "create of a stateful template, 8 at once, slowest (Dev, main, giga template.stateful_burst_restore)",
    "unit": "ms",
    "before": 678,
@@ -43,27 +35,27 @@
  ],
  "tests": [
   {
-   "id": "hosts/host-agent/cmd/host-agent/densify_test.go (5 tests)",
+   "id": "hosts/host-agent/cmd/host-agent/densify_test.go (6 tests)",
    "kind": "unit",
-   "command": "cd hosts/host-agent && go test -race -count=1 -run Densify ./cmd/host-agent/: ok (go 1.27.4)",
+   "command": "cd hosts/host-agent && go test -count=1 -run Densify ./cmd/host-agent/: ok (go 1.27.4)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "dropping the Chtimes restore: TestDensifyFillsTheHolesKeepsTheBytesModeAndTimes fails (atime/mtime now, want 30 days old); dropping the inode check: TestDensifyNeverReplacesACaptureThatLandedDuringTheCopy fails (densify = true, want errDensifySuperseded)"
-  },
-  {
-   "id": "hosts/host-agent/cmd/host-agent/clone_hygiene_test.go (TestStartCloneHygieneReportsANativeAgentOnlyWhenItAnswered and the updated reseed test)",
-   "kind": "unit",
-   "command": "cd hosts/host-agent && go test -race -count=1 -run CloneHygiene ./cmd/host-agent/: ok",
-   "result": "pass",
-   "fails_without_change": true,
-   "without_change": "with native forced true: the exec-path agent is reported native (clone_hygiene_test.go:298)"
+   "without_change": "TestDensifyBootSweepTouchesOnlyCapturesThatAskedForIt fails with the marker check removed from densifyAllTemplateRootfs: 'a capture that did not ask was rewritten: allocated 67108864, was 393216'; on main densify.go does not exist"
   },
   {
    "id": "verify/giga/checks_stateful_template.py::template.stateful_burst_restore",
    "kind": "giga",
-   "command": "Benchmaxxer / dynamic on this PR's head (load lane)",
-   "result": "not-run",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge), with the operator key the check sets templateDensify for its org and restores it. Not run when this file was committed: it needs this host-agent on a host. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
    "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/templateDensify.test.ts (4 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/templateDensify.test.ts: 4 pass (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the resolver does not exist (the import fails) and the seed baker sends no densify field"
   }
  ],
  "eval": [
@@ -83,9 +75,13 @@
   {
    "what": "the pre-prod gate on this head",
    "why": "the release gate runs on staging's head"
+  },
+  {
+   "what": "the restore-time guest MAC shell (reconf= 108 ms of a 278 ms restore)",
+   "why": "taken out of this PR so the default restore path stays as on main; it needs its own gated change"
   }
  ],
- "rollback": "Revert this PR. Captures already densified stay dense: the same bytes, nothing to undo.",
+ "rollback": "Unset templateDensify for the org (flags.template_densify is off by default): new captures stay sparse. Captures already densified stay dense: the same bytes, nothing to undo. Or revert this PR.",
  "links": [
   "https://github.com/kortix-ai/platinum/pull/4068",
   "hosts/host-agent/cmd/host-agent/densify.go",

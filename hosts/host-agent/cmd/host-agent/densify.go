@@ -193,8 +193,32 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 	return true, nil
 }
 
-// densifyAllTemplateRootfs densifies every capture already on the host, one at
-// a time. Run once at boot after the page-cache warm.
+// densifyWantedMarker sits in a capture's directory when its control plane asked
+// for a dense rootfs (template.snapshot payload densify, the org's
+// templateDensify). A capture without it is never rewritten: densify is off by
+// default. A recapture recreates the directory, so the marker goes with it.
+const densifyWantedMarker = "densify-wanted"
+
+func markDensifyWanted(snapDir string) error {
+	f, err := os.OpenFile(filepath.Join(snapDir, densifyWantedMarker), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return fsyncPath(snapDir)
+}
+
+func densifyWanted(snapDir string) bool {
+	_, err := os.Stat(filepath.Join(snapDir, densifyWantedMarker))
+	return err == nil
+}
+
+// densifyAllTemplateRootfs densifies, one at a time, every capture on the host
+// that asked for it (densifyWantedMarker): a copy a restart cut short is
+// finished; one already dense is left alone. Run once at boot after the
+// page-cache warm.
 func densifyAllTemplateRootfs() {
 	root := filepath.Join(dataRoot, "snapshot-templates")
 	dirs, err := os.ReadDir(root)
@@ -202,7 +226,7 @@ func densifyAllTemplateRootfs() {
 		return
 	}
 	for _, d := range dirs {
-		if !d.IsDir() {
+		if !d.IsDir() || !densifyWanted(filepath.Join(root, d.Name())) {
 			continue
 		}
 		if _, err := densifyTemplateRootfs(d.Name(), filepath.Join(root, d.Name(), "rootfs-template.ext4")); err != nil {

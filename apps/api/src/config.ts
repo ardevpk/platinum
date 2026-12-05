@@ -214,7 +214,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'templateDensify']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -256,6 +256,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialProvider',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
+  // The org's stateful-template captures get a dense rootfs on each host: templateDensifyEnabled().
+  'templateDensify',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
@@ -1039,6 +1041,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. The bounded RPO is on for everyone; per-org volRpo = false stays as the incident switch.', internal: true },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured providers (RESIDENTIAL_PROXY_PROVIDERS, an ordered list such as brightdata,iproyal; RESIDENTIAL_PROXY_PROVIDER is a list of one; default iproyal; each provider credential in its own env keys, OPS.md 6c), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off. limits.org_overrides[orgId].residentialProvider = "brightdata" puts the new residential sessions of one org on that provider while it is configured and healthy; a session keeps its provider afterwards.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
+  'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume blocks through the regional L2 (policy.l2). Rollout switch (on in production since 2026-11-06): flip the code default, then delete.', internal: true },
@@ -1583,6 +1586,7 @@ export const K = {
   RESIDENTIAL_MONTHLY_CAP_GB: 'residential.monthly_cap_gb',
   RESIDENTIAL_FAILOVER_PAST_CAP: 'residential.failover_past_cap',
   PTXP:             'flags.ptxp_enabled',
+  TEMPLATE_DENSIFY: 'flags.template_densify',
   SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
@@ -2590,6 +2594,22 @@ export function scratchDiskEnabled(orgId: string): boolean {
  * answer 404, never 403), GET /v1/auth/me features.ptxpEnabled (what the web
  * pages, the installer/releases routes and both CLIs check), and nothing else.
  */
+/**
+ * Should a capture of this org's template be densified on the host? The org's
+ * own templateDensify (true/false), else flags.template_densify (default off).
+ * A platform template (no org) follows the flag. Never throws.
+ */
+export function templateDensifyEnabled(orgId: string | null | undefined): boolean {
+  if (orgId) {
+    let override: unknown;
+    try { override = (cfgJson<Record<string, { templateDensify?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.templateDensify; }
+    catch { override = undefined; }
+    if (override === true) return true;
+    if (override === false) return false;
+  }
+  try { return cfgBool(K.TEMPLATE_DENSIFY); } catch { return false; }
+}
+
 export function ptxpEnabled(orgId: string | null | undefined): boolean {
   if (!orgId) return false;
   let override: unknown;

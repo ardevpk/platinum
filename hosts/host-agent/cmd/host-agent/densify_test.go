@@ -187,3 +187,45 @@ func TestDensifyLeavesADenseRootfsAlone(t *testing.T) {
 		t.Fatal("a dense rootfs was rewritten")
 	}
 }
+
+// Densify is off by default: the boot sweep rewrites only a capture whose
+// control plane asked for it (densifyWantedMarker), and leaves every other
+// capture byte for byte and extent for extent as it was.
+func TestDensifyBootSweepTouchesOnlyCapturesThatAskedForIt(t *testing.T) {
+	useTestDensifySeams(t, 50<<30)
+	old := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = old })
+	root := filepath.Join(dataRoot, "snapshot-templates")
+	asked, plain := filepath.Join(root, "tpl-asked"), filepath.Join(root, "tpl-plain")
+	for _, d := range []string{asked, plain} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const size = 64 << 20
+	wantAsked := writeSparseRootfs(t, filepath.Join(asked, "rootfs-template.ext4"), size)
+	wantPlain := writeSparseRootfs(t, filepath.Join(plain, "rootfs-template.ext4"), size)
+	_, plainAllocBefore := densifyAllocated(t, filepath.Join(plain, "rootfs-template.ext4"))
+	if plainAllocBefore >= size {
+		t.Skip("this filesystem does not keep holes")
+	}
+	if err := markDensifyWanted(asked); err != nil {
+		t.Fatal(err)
+	}
+
+	densifyAllTemplateRootfs()
+
+	if _, alloc := densifyAllocated(t, filepath.Join(asked, "rootfs-template.ext4")); alloc < size {
+		t.Fatalf("the capture that asked was not densified: %d of %d bytes allocated", alloc, size)
+	}
+	if _, alloc := densifyAllocated(t, filepath.Join(plain, "rootfs-template.ext4")); alloc != plainAllocBefore {
+		t.Fatalf("a capture that did not ask was rewritten: allocated %d, was %d", alloc, plainAllocBefore)
+	}
+	for path, want := range map[string][]byte{filepath.Join(asked, "rootfs-template.ext4"): wantAsked, filepath.Join(plain, "rootfs-template.ext4"): wantPlain} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s: bytes changed (err %v)", path, err)
+		}
+	}
+}

@@ -1254,7 +1254,8 @@ func main() {
 	go func() {
 		defer guard("warmSnapshotPageCache")
 		warmSnapshotPageCache()
-		// Captures made before densify.go existed, or by an agent that died mid-copy.
+		// Captures asked to be densified whose copy never finished (the agent
+		// restarted mid-copy): only those carry the densify marker.
 		densifyAllTemplateRootfs()
 	}()
 	// 1.7. Sweep orphan tuntap devices — created by setupTAP but never
@@ -5182,6 +5183,9 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID    string `json:"sandboxId"`
 			TemplateName string `json:"templateName"`
+			// Densify the capture's rootfs after the snapshot (densify.go). Set by
+			// the control plane for an org with templateDensify; absent = no.
+			Densify bool `json:"densify"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Serialize on templateName: two builders snapshotting into the
@@ -5192,7 +5196,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// real risk: cross-sandbox same-template clobber.
 		muT, releaseT := snapTemplateLock("tplsnap:" + p.TemplateName)
 		muT.Lock()
-		res, err := snapshotTemplate(p.SandboxID, p.TemplateName)
+		res, err := snapshotTemplate(p.SandboxID, p.TemplateName, p.Densify)
 		releaseT()
 		if err != nil {
 			errMsg = err.Error()

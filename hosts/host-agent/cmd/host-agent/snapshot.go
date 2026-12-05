@@ -718,7 +718,7 @@ type snapshotMeta struct {
 // /var/platinum/data/snapshot-templates/<name>/, and copies the live rootfs into
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
 // the source sandbox is deleted). Source VM is killed afterwards.
-func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
+func snapshotTemplate(sandboxID, templateName string, densify bool) (_ any, err error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -819,7 +819,15 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	go warmOneSnapshot(snapDir)
 	// One extent instead of the sparse image's thousand, so a burst of restores
 	// does not queue on the source inode inside XFS (densify.go).
-	densifyTemplateRootfsAsync(templateName, snapDir)
+	if densify {
+		// Only when the control plane asks (the template's org has templateDensify).
+		// The marker lets the boot sweep finish a copy a restart cut short.
+		if err := markDensifyWanted(snapDir); err != nil {
+			log.Printf("[host-agent] densify %s: marker: %v (restores keep the sparse rootfs)", templateName, err)
+		} else {
+			densifyTemplateRootfsAsync(templateName, snapDir)
+		}
+	}
 
 	totalMs := time.Since(start).Milliseconds()
 	var size int64
@@ -1275,7 +1283,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// (restoreColdFallback.ts), whose CRNG is its own.
 	// The new machine-id and host keys are made alongside the network steps
 	// below and waited for before the clone is reported running.
-	finishHygiene, nativeAgent, err := startCloneHygiene(sandboxID, hygieneSharedImage)
+	finishHygiene, err := startCloneHygiene(sandboxID, hygieneSharedImage)
 	if err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("clone hygiene: CRNG reseed refused, not serving a clone of a shared memory image: %w", err)
@@ -1295,16 +1303,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Stamp the unique per-clone MAC BEFORE reconfigure_net (so the IP lands on it).
 	// Stateful clones share the snapshot's baked MAC otherwise → bridge can only
 	// unicast to one of them and the rest stall on inbound. Synchronous + idempotent.
-	//
-	// Only for an agent that is not native. A native one (it answered the
-	// reseed itself) sets the MAC inside reconfigure_net below, by netlink,
-	// before the address (invm-agent netconfApply). This shell restamp is a fork
-	// of sh, two cats and three ip in the guest: on Dev h3 (2026-12-04) it was
-	// 107 ms of a 278 ms restore, and 19 restores at once on one host ran five
-	// process spawns each in their guests while every one of them waited.
-	if !nativeAgent {
-		setGuestMAC(sandboxID, newMac)
-	}
+	setGuestMAC(sandboxID, newMac)
 
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
