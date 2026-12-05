@@ -321,7 +321,10 @@ test.skipIf(!chrome)('a handoff holds the agent: input refused while the person 
   // block "all": reads stop too, but a new target is still let go.
   _test.started({ ...handoff, id: 'hnd_E2E2', block: 'all' });
   _test.gates.set(SBX, { ...handoff, id: 'hnd_E2E2', block: 'all' });
-  expect((await agent.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a)).error?.message).toContain('handoff hnd_E2E2');
+  // The agent's script is refused as the script throwing the refusal (Playwright reads a CDP error there as a navigation).
+  const refusedScript = await agent.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a);
+  expect(refusedScript.error).toBeUndefined();
+  expect(refusedScript.result.exceptionDetails.text).toContain('handoff hnd_E2E2');
   expect((await agent.call('Runtime.runIfWaitingForDebugger', {}, a)).error).toBeUndefined();
   _test.ended({ ...handoff, id: 'hnd_E2E2', status: 'done' });
   const after = await agent.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }, a);
@@ -674,9 +677,11 @@ test.skipIf(!chrome)('block "all": an answer to a command sent before the handof
   const seen = JSON.stringify(agent.events.splice(0));
   _test.ended({ ...h, status: 'done' });
   person.close();
-  console.log(`[live e2e] block all: the agent's earlier evaluate answered ${answer.error ? `an error (${String(answer.error.message).slice(0, 40)}...)` : 'with ' + JSON.stringify(answer.result).slice(0, 60)}; code in its events: ${seen.includes('913577')}`);
+  const withheldText = answer.error?.message ?? answer.result?.exceptionDetails?.text;
+  console.log(`[live e2e] block all: the agent's earlier evaluate answered ${withheldText ? `an exception (${String(withheldText).slice(0, 40)}...)` : 'with ' + JSON.stringify(answer.result).slice(0, 60)}; code in its events: ${seen.includes('913577')}`);
   expect(JSON.stringify(answer)).not.toContain('913577');
-  expect(answer.error?.message).toContain('the answer is withheld');
+  // An evaluation's answer is withheld as its script throwing the refusal.
+  expect(answer.result?.exceptionDetails?.text).toContain('the answer is withheld');
   expect(seen).not.toContain('913577');
   // The page did move to ?code=: the agent saw the move, without the query.
   expect(seen).toContain('Page.navigatedWithinDocument');
@@ -709,10 +714,11 @@ test.skipIf(!chrome)('block "all": an id the agent reuses during the handoff doe
   _test.ended({ ...h, status: 'done' });
   person.close();
   const answers = agent.received.filter((m) => JSON.parse(m).id === 9001).map((m) => JSON.parse(m));
-  console.log(`[live e2e] block all, id 9001 reused: ${answers.length} answers (${answers.map((x) => x.error ? 'error' : 'result').join(', ')}); code in them: ${JSON.stringify(answers).includes('604412')}`);
+  const withheldOne = (x: Msg) => !!x.result?.exceptionDetails?.text?.includes('the answer is withheld');
+  console.log(`[live e2e] block all, id 9001 reused: ${answers.length} answers (${answers.map((x) => withheldOne(x) ? 'withheld' : x.error ? 'error' : 'result').join(', ')}); code in them: ${JSON.stringify(answers).includes('604412')}`);
   expect(JSON.stringify(answers)).not.toContain('604412');
-  expect(answers.some((x) => x.error?.message?.includes('the answer is withheld'))).toBe(true);
-  expect(answers.some((x) => x.result && !x.error)).toBe(true);
+  expect(answers.some(withheldOne)).toBe(true);
+  expect(answers.some((x) => x.result && !x.error && !withheldOne(x))).toBe(true);
   agent.close();
 }, 20_000);
 
@@ -1032,8 +1038,8 @@ test.skipIf(!chrome)('a drive link clicks and types into a page while a handoff 
         // Under block "input" the agent keeps its reads: it sees the value in the field.
         expect(await evalIn(agent, a, 'pw.value')).toBe(text);
       } else {
-        // Under block "all" it does not.
-        expect((await agent.call('Runtime.evaluate', { expression: 'pw.value', returnByValue: true }, a)).error?.message).toContain(`handoff ${h.id}`);
+        // Under block "all" it does not: the refusal comes back as the script throwing it (liveScope.ts thrownAnswer).
+        expect((await agent.call('Runtime.evaluate', { expression: 'pw.value', returnByValue: true }, a)).result?.exceptionDetails?.text).toContain(`handoff ${h.id}`);
         expect((await agent.call('Input.dispatchKeyEvent', key('x')[0]!, a)).error?.message).toContain(`handoff ${h.id}`);
       }
     } finally {

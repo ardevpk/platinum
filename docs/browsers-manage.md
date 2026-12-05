@@ -372,7 +372,14 @@ While the handoff is active, connections made with the browser's CDP URL (the ag
 - `block: "input"`, the default, refuses input, navigation, and opening, closing or switching tabs. Other commands pass, script included, so script can still change the page.
 - `block: "all"` refuses every command except what keeps the browser responsive, and sends the agent no page content. Use it when the person types a password or a code.
 
-In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
+In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers an error that names the handoff and says when to retry, for example `Page.navigate is refused: a person has control of this browser (handoff hnd_…); retry once it ends`. The connection stays open, and the agent can retry after the handoff ends.
+
+Playwright and Puppeteer agents read that message:
+
+- `page.goto`, `page.evaluate`, `keyboard.type`, `locator.click` and `locator.fill` fail at once with it, instead of retrying until their timeout. A refused script call throws the message inside the script.
+- Once the handoff ends, the agent's next `page.evaluate` or click works without a reconnect, also on a page the person opened during the handoff. An execution context named by a refused evaluation starts afresh and loses the handles taken in it.
+- An action inside an out-of-process iframe still retries until its timeout.
+- A worker evaluate refused during the handoff keeps failing until the worker restarts.
 
 Live links are not held: every `control` or `drive` link can act during a handoff. So give an agent the CDP URL, never a control link.
 
