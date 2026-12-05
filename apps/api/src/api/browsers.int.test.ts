@@ -12,7 +12,7 @@ import { withEnvSum } from '../browsers/service';
 import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
+import { makeOrg, makeTemplate, makeSandbox, makeHost, cleanupOrg } from '../test/factories';
 import { BROWSER_SANDBOX, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, HEADFUL_SANDBOX, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, envFor } from '../browsers/image';
 import { fingerprintFor } from '../browsers/fingerprint';
 
@@ -29,6 +29,8 @@ let via = 'cold-boot';
 // while the sandbox is still being made.
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 let lastSandbox = '';
+// A template the faked create answers 404 template_not_found for (it went between a lookup and the create).
+let goneTemplate: string | null = null;
 let templateId = '';
 // Templates a test made besides templateId, removed once their sandboxes are.
 const moreTemplates: string[] = [];
@@ -51,6 +53,9 @@ mock.module('../compat/core/dispatch', () => ({
   // the real create adds after it strips the caller's (sandboxes.ts serviceMetadataOf).
   internalRequest: async (auth: any, method: string, path: string, body?: any, _query?: any, service?: any) => {
     calls.push({ orgId: auth.orgId, method, path, body, service });
+    if (method === 'POST' && path === '/' && goneTemplate && body.template === goneTemplate) {
+      return { status: 404, body: { error: 'template not found', code: 'template_not_found', template: body.template } };
+    }
     if (method === 'POST' && path === '/') {
       const { browser_id: _callerTag, browser_profile_id: _callerProfile, ...callerMeta } = body.metadata ?? {};
       const metadata = { ...callerMeta, ...(service ?? {}) };
@@ -1020,5 +1025,163 @@ dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that
   } finally {
     wbaReady = true;
     if (prev === undefined) delete process.env.PT_WEB_BOT_AUTH_KEYS; else process.env.PT_WEB_BOT_AUTH_KEYS = prev;
+  }
+}, 30_000);
+
+// ── live images (browsers/liveImage.ts) ─────────────────────────────────────
+
+dbTest('live images: off (the default), an in-class create takes the regular template with no live line in its env', async () => {
+  const { __setConfigValueForTest } = await import('../config');
+  const { __setFleetForTest, liveTemplateName } = await import('../browsers/liveImage');
+  await setFlag(true);
+  bootState = 'running'; via = 'restore'; calls.length = 0;
+  await pg`UPDATE templates SET state = 'deprecated' WHERE org_id IS NULL AND name LIKE 'live-browser-%'`;
+  // A ready live template is there and every host is Intel: only the flag is off.
+  const live = await makeTemplate(pg);
+  moreTemplates.push(live);
+  await pg`UPDATE templates SET name = ${liveTemplateName('us-en-bare', new Date(Date.now() - 20 * 60_000))}, org_id = NULL, state = 'ready',
+             created_at = now() - interval '20 minutes' WHERE id = ${live}`;
+  __setFleetForTest([true]);
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(r.status).toBe(201);
+    const create = calls.find((c) => c.method === 'POST' && c.path === '/')!.body;
+    expect(create.template).toBe(templateId);
+    expect(Object.keys(create.envVars).filter((k) => k.startsWith('PT_BROWSER_LIVE'))).toEqual([]);
+    // What a create sent before live images: the fingerprint's lines, START and SUM.
+    const { PT_BROWSER_SUM: _s, ...rest } = create.envVars;
+    expect(create.envVars).toEqual(withEnvSum({ ...rest, PT_BROWSER_START: '1' }));
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // On for another org only: still the regular template here.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgB]: { browserLiveImage: true } });
+    calls.length = 0;
+    const r2 = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.template).toBe(templateId);
+    await call(orgA, 'DELETE', `/v1/browsers/${r2.body.id}`);
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    __setFleetForTest(null);
+    via = 'cold-boot';
+  }
+}, 30_000);
+
+dbTest('live images: on for the org, an in-class create takes the live template most hosts hold, with the guest\'s checks in its summed env; out of class, a template no host holds or too old, or any host that is not Intel with RDRAND: the regular template', async () => {
+  const { __setConfigValueForTest } = await import('../config');
+  const { __setFleetForTest, liveTemplateName } = await import('../browsers/liveImage');
+  await setFlag(true);
+  bootState = 'running'; via = 'restore';
+  // A ready host, whose heartbeat lists the live images the seed baker captured there.
+  const host = await makeHost(pg, { state: 'ready' });
+  const baked: string[] = [];
+  const seedLive = async (cls: 'us-en-bare' | 'us-en-managed', ageMs: number, onHost = true) => {
+    const id = await makeTemplate(pg);
+    moreTemplates.push(id);
+    await pg`UPDATE templates SET name = ${liveTemplateName(cls, new Date(Date.now() - ageMs))}, org_id = NULL, state = 'ready',
+               created_at = now() - ${`${Math.round(ageMs / 1000)} seconds`}::interval WHERE id = ${id}`;
+    if (onHost) baked.push(id);
+    await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: baked.map((t) => ({ name: `stateful-${t}` })) })} WHERE id = ${host}`;
+    return id;
+  };
+  const created = async (body: object) => {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', body);
+    expect(r.status).toBe(201);
+    const c = calls.find((x) => x.method === 'POST' && x.path === '/')!.body;
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    return c;
+  };
+  await pg`UPDATE templates SET state = 'deprecated' WHERE org_id IS NULL AND name LIKE 'live-browser-%'`;
+  // Too old (25 h), then the one that serves (2 h), then one just baked that no host holds yet.
+  await seedLive('us-en-bare', 25 * 3_600_000);
+  const bare = await seedLive('us-en-bare', 2 * 3_600_000);
+  const fresh = await seedLive('us-en-bare', 2 * 60_000, false);
+  const managed = await seedLive('us-en-managed', 60_000);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: true } });
+  __setFleetForTest([true, true]);
+  try {
+    const t0 = Math.floor(Date.now() / 1000);
+    const c = await created({});
+    expect(c.template).toBe(bare);
+    expect(c.envVars).toMatchObject({ PT_BROWSER_LIVE: '1', PT_BROWSER_LIVE_MAX_AGE_S: '86400', PT_BROWSER_START: '2' });
+    // The control plane's clock, which the guest counts the image's age to and waits for.
+    expect(Number(c.envVars.PT_BROWSER_LIVE_NOW)).toBeGreaterThanOrEqual(t0);
+    expect(Number(c.envVars.PT_BROWSER_LIVE_NOW)).toBeLessThanOrEqual(t0 + 5);
+    expect(Object.keys(c.envVars).filter((k) => /LIVE_(VENDORS|SELFTEST)/.test(k))).toEqual([]);
+    // The live lines are in the whole-env sum the guest checks before it uses the live Chromium.
+    const { PT_BROWSER_SUM: _s, ...rest } = c.envVars;
+    expect(c.envVars).toEqual(withEnvSum(rest));
+    // The managed proxy's class.
+    const m = await created({ proxy: { type: 'managed', country: 'us' } });
+    expect(m.template).toBe(managed);
+    expect(m.envVars.PT_BROWSER_LAUNCH_FLAGS).toBe('--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
+    // Out of class: another locale, platform or country, no fingerprint, restricted CDP, console events.
+    for (const body of [{ fingerprint: { locale: 'fr-FR' } }, { fingerprint: { platform: 'windows' } }, { fingerprint: { country: 'GB' } },
+      { fingerprint: false }, { cdp_access: 'restricted' }, { console_events: true }]) {
+      const x = await created(body);
+      expect(x.template).toBe(templateId);
+      expect(Object.keys(x.envVars ?? {}).filter((k) => k.startsWith('PT_BROWSER_LIVE'))).toEqual([]);
+    }
+    // One ready host that does not qualify (AMD, or Intel without RDRAND, or not reported): the
+    // regular template for every create; there is no way to let it in.
+    __setFleetForTest([true, false]);
+    expect((await created({})).template).toBe(templateId);
+    __setFleetForTest([]);
+    expect((await created({})).template).toBe(templateId);
+    __setFleetForTest([true, true]);
+    // The newest one, captured on one host while the one before is on two: the one before serves
+    // (no herd onto the first host); once as many hold the newest, it does.
+    const other = await makeHost(pg, { state: 'ready' });
+    try {
+      baked.push(fresh);
+      await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: baked.map((t) => ({ name: `stateful-${t}` })) })} WHERE id = ${host}`;
+      await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: [{ name: `stateful-${bare}` }] })} WHERE id = ${other}`;
+      expect((await created({})).template).toBe(bare);
+      await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: [{ name: `stateful-${bare}` }, { name: `stateful-${fresh}` }] })} WHERE id = ${other}`;
+      expect((await created({})).template).toBe(fresh);
+    } finally { await pg`DELETE FROM hosts WHERE id = ${other}`; }
+    // The org switched off while the flag is on: the regular template.
+    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE, true);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: false } });
+    expect((await created({})).template).toBe(templateId);
+  } finally {
+    await pg`DELETE FROM hosts WHERE id = ${host}`;
+    for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE]) __setConfigValueForTest(k, undefined);
+    __setFleetForTest(null);
+    via = 'cold-boot';
+  }
+}, 60_000);
+
+dbTest('live images: a live template gone between the lookup and the create (404, 409): the browser starts on the regular template, with the env of a create without live images', async () => {
+  const { __setConfigValueForTest } = await import('../config');
+  const { __setFleetForTest, liveTemplateName } = await import('../browsers/liveImage');
+  await setFlag(true);
+  bootState = 'running'; via = 'restore';
+  await pg`UPDATE templates SET state = 'deprecated' WHERE org_id IS NULL AND name LIKE 'live-browser-%'`;
+  const host = await makeHost(pg, { state: 'ready' });
+  const live = await makeTemplate(pg);
+  moreTemplates.push(live);
+  await pg`UPDATE templates SET name = ${liveTemplateName('us-en-bare', new Date(Date.now() - 3_600_000))}, org_id = NULL, state = 'ready',
+             created_at = now() - interval '1 hour' WHERE id = ${live}`;
+  await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: [{ name: `stateful-${live}` }] })} WHERE id = ${host}`;
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: true } });
+  __setFleetForTest([true]);
+  goneTemplate = live;
+  try {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(r.status).toBe(201);
+    expect(r.body.status).toBe('running');
+    const creates = calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body);
+    expect(creates.map((c) => c.template)).toEqual([live, templateId]);
+    expect(Object.keys(creates[1].envVars).filter((k) => k.startsWith('PT_BROWSER_LIVE'))).toEqual([]);
+    const { PT_BROWSER_SUM: _s, ...rest } = creates[1].envVars;
+    expect(creates[1].envVars).toEqual(withEnvSum(rest));
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    goneTemplate = null;
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    __setFleetForTest(null);
+    via = 'cold-boot';
+    await pg`DELETE FROM hosts WHERE id = ${host}`;
   }
 }, 30_000);

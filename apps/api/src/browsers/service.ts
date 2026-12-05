@@ -40,6 +40,7 @@ import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealU
 import { attachedView, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -249,6 +250,9 @@ export async function buildBrowserTemplates(as?: AuthCtx): Promise<void> {
 export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<boolean> {
   if (!isHomeRegion() || !isLeader() || !cfgBool(K.BROWSERS_ENABLED)) return false;
   await buildBrowserTemplates();
+  // Live images (liveImage.ts): baked and retired here; nothing while browsers.live_image is off
+  // everywhere and none exists.
+  await keepLiveTemplates().catch((e) => console.warn(`[browsers] live template keeper failed: ${(e as Error).message}`));
   return true;
 }
 
@@ -626,14 +630,23 @@ async function initialize(
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     // console_events in the env as well, so every start and resume of the box keeps it.
-    const envVars = withEnvSum({
+    const baseEnv: Record<string, string> = {
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
-    });
-    const res = await sbxCall(auth, 'POST', '/', {
-      template: template.id,
-      envVars: Object.keys(envVars).length ? envVars : undefined,
+    };
+    // A live image (liveImage.ts): the same browser from a template whose image holds Chromium
+    // already running, for a create in a live class while browsers.live_image is on for the org.
+    // Its env adds what the guest checks at the restore; anything else is the regular template.
+    const live = await liveTemplateFor(auth.orgId, baseEnv, liveEligible({
+      kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
+      restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
+      proxy: proxy?.type ?? null, quickProxy,
+    }));
+    if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
+    const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
+      template: tpl.id,
+      envVars: Object.keys(env).length ? env : undefined,
       // A restricted browser's CDP port is exposed only once its filter is in and proven (the
       // mint at the end exposes it): a guest restored without the create's env serves full CDP
       // until the filter is written, and no URL can reach it before then.
@@ -649,6 +662,13 @@ async function initialize(
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
     }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
+    let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
+    // The live template went between the lookup and the create (the keeper retired it, or it is no
+    // longer ready): the regular template, with the env a create without live images sends.
+    if (live && !(res.body?.id ?? res.body?.sandbox_id) && (res.status === 404 || res.status === 409)) {
+      console.log(`[browsers] ${id}: live image ${live.name} gone (${res.status} ${res.body?.code ?? res.body?.error ?? ''}); the regular template`);
+      res = await createOn(template, withEnvSum(baseEnv));
+    }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
