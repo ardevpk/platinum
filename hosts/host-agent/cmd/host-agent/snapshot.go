@@ -559,7 +559,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		"--seccomp", "true",
 	}
 	_ = vsockCid
-	cmd, err := startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
+	cmd, err := restoreVMLaunch.startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
 	if err != nil {
 		if tapName != "" {
 			teardownTAP(tapName)
@@ -589,8 +589,8 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	// burst, one restore 31.6 s; the only resume warn and the only
 	// "guest unreachable post-restore" on the host in two hours).
 	// waitCHAPIReady is the wait loadAndResume already uses for the same reason.
-	if err := waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
-		stopVM(sandboxID)
+	if err := restoreVMLaunch.waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
+		restoreVMFailTeardown(sandboxID, clone)
 		return "", fmt.Errorf("restore: %w", err)
 	}
 
@@ -610,7 +610,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	// leaves the guest paused, so fail now: waiting on its agent only delays
 	// the caller's fallback.
 	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil && !resumeAlreadyRunning(out) {
-		stopVM(sandboxID)
+		restoreVMFailTeardown(sandboxID, clone)
 		return "", fmt.Errorf("resume after restore: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
@@ -649,6 +649,27 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	}
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
+}
+
+// restoreVMLaunch is how restoreVM starts the hypervisor and waits for its API:
+// a var so tests can drive its failure branches without a hypervisor.
+var restoreVMLaunch = struct {
+	startCH        func(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*exec.Cmd, error)
+	waitCHAPIReady func(sandboxID, apiSock, chLogPath string, chPid int) error
+}{startCH, waitCHAPIReady}
+
+// restoreVMFailTeardown stops a restore that failed with its hypervisor
+// launched. An in-place restore (sandbox.restore) runs in the jail of a STOPPED
+// sandbox: its rootfs and stop-snap are the user's, so the disk is kept, as
+// every other failure branch of that handler keeps it (main.go sandbox.restore:
+// stopVM there would turn a transient failure into data loss). A clone's jail
+// is the new sandbox's own and goes, as on the clone handler's other failures.
+func restoreVMFailTeardown(sandboxID string, clone bool) {
+	if clone {
+		stopVM(sandboxID)
+		return
+	}
+	stopVMKeepDisk(sandboxID)
 }
 
 // ─────────────── snapshot template + restore-clone ───────────────
