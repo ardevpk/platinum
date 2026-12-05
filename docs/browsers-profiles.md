@@ -219,7 +219,7 @@ A saved login and a [profile](#save-a-login-to-a-profile) work together. Call `l
 - **Restricted CDP only.** A browser with logins is created with `cdp_access: "restricted"`. With `cdp_access: "full"`, a client can attach to any tab, read a filled field or the request that sends it, and read the cookie jar.
 - **Exact origins.** The browser types only on a secure https page on one of the login's origins. It types only in the top frame, or in a frame of that same origin. A lookalike host, a subdomain, an `http://` page, a redirect to another site and a cross-origin iframe get nothing.
 - **Every response checked.** Every response in the login's tab, of every frame, script and worker, must come over a secure https connection. This is checked again before each value and each submit. One that does not stops the login before anything more is typed. CDP clients cannot turn certificate checks off.
-- **Nothing sent elsewhere.** The login's tab refuses requests other than `GET` and `HEAD` to origins the login does not name, and any request to them whose URL, headers or body carries a typed value. A form gets nothing when its submit would go to another origin or another window, including through a hidden button or one outside the form. A window the page opens is closed before its first request. Name every origin your login form posts to.
+- **Nothing sent elsewhere.** The login's tab refuses requests other than `GET` and `HEAD` to origins the login does not name, and any request to them whose URL, headers or body carries a typed value as typed or URL-encoded. This covers the requests the browser's request interception sees. It does not cover WebSocket connections, values in another encoding such as base64, or DNS lookups. A form gets nothing when its submit would go to another origin or another window, including through a hidden button or one outside the form. A window the page opens is closed before its first request. Name every origin your login form posts to.
 - **Each value once, in order.** The username, then the password, then a code right after the password. A code field must say it is one, and a zip, postal, promo or coupon code field never gets one.
 - **A clean start.** The login's context starts with no cookies, so nothing an agent set in the browser can steer where the login lands.
 - **The TOTP secret never enters the browser.** Platinum computes the codes for the minutes around the login and sends only those.
@@ -229,7 +229,8 @@ A saved login and a [profile](#save-a-login-to-a-profile) work together. Call `l
 
 What a login cannot do:
 
-- A page's own script still reads what the page can, and the agent acts as the signed-in user while it drives the browser.
+- A login page's own scripts, including third-party scripts it loads, can still read what is typed and send it anywhere, as they can when a person types there. Use saved logins only on sites you trust.
+- The agent acts as the signed-in user while it drives the browser.
 - Only cookies are copied into the browser. A site that keeps its session in `localStorage`, `sessionStorage` or IndexedDB is signed in only in the login's own tab, which closes, so the answer says `logged_in` while the agent's tabs are not signed in. For such a site, sign in once through the agent's tab (or [hand off](browsers-manage.md#hand-off-to-a-person) to a person) and [save a profile](#save-a-login-to-a-profile). Later browsers start from the profile.
 - Passkeys, SMS and email codes are not typed. Hand those steps to a person.
 - Pausing a browser saves its memory. A pause right after a login can keep pieces of the closed login tab's memory, the password among them, in the saved state. Wait a minute after a login before you pause, or delete the browser instead.

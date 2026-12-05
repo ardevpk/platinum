@@ -48,8 +48,11 @@
 // connection, or nothing more is typed ("insecure", checked again right before each value and
 // each submit): a script that a network path served despite a certificate error could read the
 // fields. Requests to origins the credential does not name are refused when they are not GET or
-// HEAD, or when their URL, headers or body carry a value typed so far (raw or URL-encoded). A
-// window the login's page opens is closed before its first request. Each value is typed at most
+// HEAD, or when their URL, headers or body carry a value typed so far (raw or URL-encoded). That
+// covers the requests Chromium's request interception sees: not WebSocket handshakes, not a value
+// in another encoding (base64, or any a script picks), not DNS lookups. A page's own scripts,
+// third-party ones it loads included, can still send what is typed there anywhere, as when a
+// person types there. A window the login's page opens is closed before its first request. Each value is typed at most
 // once, in order (username, password, then a code right after the password); a code field must
 // say it is one (autocomplete one-time-code or one-time-code wording; never a zip, postal, promo or
 // coupon code). A form is typed into only when the submit Enter makes (the form's first submit
@@ -217,7 +220,8 @@ async function copyCookies(cdp, ctx) {
 // ── what leaves the tab ─────────────────────────────────────────────────────
 /** A request's URL, headers (a Referer) and body, as sent and URL-decoded (once and twice), carry
  *  one of the values typed so far. Case-insensitive; a value's UTF-8 bytes read as Latin-1 too
- *  (what a lenient decode of a percent-encoded value gives). */
+ *  (what a lenient decode of a percent-encoded value gives). Only requests Fetch pauses are seen:
+ *  a WebSocket handshake, a value in another encoding (base64) or a DNS lookup is not. */
 function decodeOnce(t) {
   const plus = t.replace(/\+/g, ' ');
   try { return decodeURIComponent(plus); } catch { return plus.replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))); }
