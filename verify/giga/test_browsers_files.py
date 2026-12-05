@@ -1,5 +1,15 @@
 """Local tests for checks_browsers.browsers_files_contract; they do not replace the live checks."""
+import base64
+import hashlib
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
 import unittest
+import urllib.request
 from unittest.mock import Mock, patch
 
 import checks_browsers as c
@@ -81,3 +91,58 @@ class FilesContract(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+NODE = shutil.which("node")
+# The form page's script, run in node as a page of FILES_SITE runs it: an http page by name is not a
+# secure context, so it has no crypto.subtle; its file input holds one chosen file.
+PAGE_RUN = r"""
+const [script, b64] = [process.argv[1], process.argv[2]];
+Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true, writable: true });
+// A page's rejected promise nobody handles is only logged; the page goes on.
+process.on('unhandledRejection', () => {});
+globalThis.window = globalThis;
+const file = new File([Buffer.from(b64, 'base64')], 'giga-x.txt');
+globalThis.document = { getElementById: (id) => (id === 'f' ? { files: [file] } : null) };
+new Function(script)();
+const pending = setTimeout(() => { console.log('PENDING'); process.exit(0); }, 3000);
+window.read().then((v) => { clearTimeout(pending); console.log(v); });
+"""
+
+
+@unittest.skipUnless(NODE, "no node")
+class FilesFormPage(unittest.TestCase):
+    """The page browsers.files serves at /form (the guest's site, _FILES_SERVER) reads the file set on its input."""
+
+    def form_script(self):
+        # The site as the guest runs it, on a free port and its own ready file.
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        ready = os.path.join(d, "ready")
+        src = c._FILES_SERVER.replace(f"listen({c.FILES_PORT},", f"listen({port},").replace("/tmp/giga-files.ready", ready)
+        p = subprocess.Popen([NODE, "-e", src, "7", "x.bin"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        end = time.monotonic() + 10
+        while not os.path.exists(ready) and time.monotonic() < end:
+            time.sleep(0.05)
+        html = urllib.request.urlopen(f"http://127.0.0.1:{port}/form", timeout=5).read().decode()
+        self.assertIn("<input type=file id=f>", html)
+        return re.search(r"<script>(.*)</script>", html, re.S).group(1)
+
+    def read(self, data):
+        out = subprocess.run([NODE, "-e", PAGE_RUN, self.form_script(), base64.b64encode(data).decode()],
+                             capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertNotEqual(out, "PENDING", "the page's read() never settled: Runtime.evaluate with awaitPromise gets no answer")
+        return c._files_page_read(out)
+
+    def test_the_page_reads_the_chosen_file_without_a_secure_context(self):
+        data = ("giga 0a1b2c3d upload\n" * 4000).encode() + bytes(range(256))
+        self.assertEqual(self.read(data), {"name": "giga-x.txt", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+
+    def test_no_file_reads_none(self):
+        self.assertIsNone(c._files_page_read("null"))
+        self.assertIsNone(c._files_page_read(None))
