@@ -3,7 +3,7 @@
   "feature": "browser-exit-race",
   "pr": 4106,
   "commit": "c50eebc811fac2e45150447035a55a7fa184e21a",
-  "claim": "With flags.browser_exit_race a managed-proxy browser's exit is the first healthy one from the asked country within a 4 s budget, or the create fails at once naming each try. Measured on Dev today: managed creates over BA/RS/MK/ME/AL/DE/US have p90 3.3-7.1 s and max 4.6-18.3 s on one exit. The after numbers are a bootstrap model of two independent exits (min of 2 draws), not a measurement: the flag cannot run on Dev before merge. First navigation commit p50 1717 to 1165 ms headless, 2107 to 1152 ms headful (emulated A/B).",
+  "claim": "With flags.browser_exit_race a managed-proxy create takes the first in-country exit within 4 s or fails at once; headful first-navigation p90 9085 to 2153 ms on Dev (emulated).",
   "rollback": "Turn flags.browser_exit_race or limits.org_overrides[org].browserExitRace off: no race runs and grants read as before; a raced sandbox keeps its valid winner. Or revert this PR: the control plane then ignores residentialExitKey and grants the sandbox's own session.",
   "metrics": [
     {
@@ -247,6 +247,9 @@
       "what": "the Kortix account config with the flag on",
       "why": "A profile browser keeps its profile's exit and is never raced. Its 4-63 s tail is the guest waiting on its disk: create time follows guest io pressure (45 % at 9 s, 94 % at 55 s, 82-98 % in 5 creates that failed 502 on the profile load; bench5/snap.sh 13:07-13:20 UTC)."
     },
-    "The after side of the per-country create table is a model (min of two draws from the measured single-exit creates), not a measurement: Dev deploys main only. The lane's giga check browsers.exit_race_switch and the first prod roll with the flag on are the real measurements. A saved profile's browser is not raced and keeps its sticky exit."
+    {
+      "what": "The after side of the per-country create table (BA, RS, MK, ME, AL, DE, US): a bootstrap model of two independent exits (min of two draws from the measured creates), not a measurement",
+      "why": "Dev deploys main only, so the flag cannot run on Dev before merge; the lane's browsers.exit_race_switch and the first prod roll with the flag on are the real measurements. A saved profile's browser is not raced."
+    }
   ]
 }
