@@ -308,6 +308,31 @@ describe('POST /:id/exec over MAX_EXEC_TIMEOUT_MS, long commands on', () => {
     expect(body.timeout_ms_clamped).toBe(true);
   });
 
+  // Review of #4066: docs/exec.md promised 290 s to every call of an org with
+  // the setting; without the guest's address there is no direct attempt to
+  // hold the connection for, and the call stays synchronous and clamped.
+  test('a sandbox without an internal address stays synchronous and clamped, and the docs say so', async () => {
+    const m = read('docs/exec.md').match(/does not know the sandbox's network address yet, the call stays synchronous, and a `timeout_ms` over (\d+) is lowered to about (\d+) s/);
+    expect(m, 'docs/exec.md must state the no-address exception to long commands').toBeTruthy();
+    expect(Number(m![1])).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(Number(m![2])).toBe(Math.round(MAX_EXEC_TIMEOUT_MS / 1000));
+    execError = null;
+    execTimeoutSeen = null;
+    callerOrg = ORG;
+    selectQueue = Array.from({ length: 4 }, () => [{ ...RUNNING_SBX, id: 'sbx_noip', internalIp: null }]);
+    queuedPayloadTimeoutMs = null;
+    requestStartedAt = Date.now();
+    const res = await app.request('/sbx_noip/exec', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cmd: ['sh', '-c', 'sleep 200'], timeout_ms: 240_000 }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-pt-exec-streamed')).toBeNull();
+    // Queued, inside the synchronous budget (less the queued dispatch slack).
+    expect(queuedPayloadTimeoutMs!).toBeLessThanOrEqual(MAX_EXEC_TIMEOUT_MS);
+    expect(queuedPayloadTimeoutMs!).toBeGreaterThan(MAX_EXEC_TIMEOUT_MS - execRouteConstMs('QUEUED_DISPATCH_SLACK_MS') - 1_000);
+  });
+
   // Same shape as PUT /v1/billing/limits' usage_alert_clamped: the value that
   // applied, plus a flag saying it moved. 300000 is the field's own max.
   test('above STREAMED_EXEC_MAX_MS the clamp is reported, never applied silently', async () => {
