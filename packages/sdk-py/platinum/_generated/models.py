@@ -152,9 +152,6 @@ class BrowserLiveUrl(BaseModel):
     cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
     screen_url: str | None = Field(..., description="wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.")
     expires_at: str
-    allowed_origins: list[str] | None = Field(None, description='Only on a link limited to origins: the origins as you named them, each written as its origin.')
-    allow_subdomains: bool | None = Field(None, description="Only on a link limited to origins: whether each origin's site and its subdomains are allowed.")
-    origin_rules: list[str] | None = Field(None, description='Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).')
 
 
 class BrowserHandoff(BaseModel):
@@ -284,7 +281,7 @@ class BrowserCaptcha(BaseModel):
     solve: Solve = Field(..., description='auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.')
     max_solves: int | None = Field(None, description="The most solves this browser may ask for in its life (the create's, or the platform default when lower).")
     max_spend_usd: float | None = Field(None, description='The most this browser may spend on solves, USD.')
-    share_proxy: bool | None = Field(None, description="Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs.")
+    share_custom_proxy: bool | None = Field(None, description="Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs.")
 
 
 class Type(Enum):
@@ -323,8 +320,8 @@ class BrowserCaptchaSolve(BaseModel):
     mode: Mode | None = None
     status: Status2
     method: Method | None = None
-    code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ...')
-    via_exit: bool | None = Field(None, description="Solved through the browser's own exit (IP-bound types).")
+    code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ...')
+    via_exit: bool | None = Field(None, description="Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver).")
     price_usd: float = Field(..., description='What this solve cost; 0 unless solved.')
     latency_ms: int | None = None
     created_at: str

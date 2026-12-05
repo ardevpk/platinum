@@ -20,7 +20,7 @@ import { cleanupOrg, makeCreditAccount, makeOrg, makeSandbox, makeTemplate } fro
 import { K, loadConfig, setConfig, __resetPolicyForTest } from '../config';
 import { listBillingEvents } from '../billingEvents';
 import {
-  GUEST_PREFIX, __setCaptchaEventSinkForTests, __setCaptchaHoldForTests, __setCaptchaSleepForTests, __setExitLookupForTests, __setExitMoveDepsForTests, captchaGuestRoute, captchaReport,
+  GUEST_PREFIX, __setCaptchaEventSinkForTests, __setCaptchaHoldForTests, __setCaptchaSleepForTests, __setExitLookupForTests, __setExitMoveDepsForTests, captchaGuestRoute, captchaReport, solverExitFor,
   checkSolverBalance, mintCaptchaToken, settleSolved, sweepCaptchaSolves, type CaptchaEvent,
 } from './captcha';
 import { __setSolverFetchForTests } from './captchaSolver';
@@ -30,19 +30,21 @@ const ACTOR = 'captcha.int';
 const pg = intPg(2);
 const RUN = `${process.pid}_${Date.now().toString(36)}`;
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED, K.ENFORCE_ORG_ALLOWLIST, K.ORG_OVERRIDES, K.CAPTCHA_SOLVING_ENABLED,
-  K.BROWSERS_ENABLED, K.CAPTCHA_PRICES, K.CAPTCHA_MARKUP_PCT, K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY, K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER] as const;
+  K.BROWSERS_ENABLED, K.CAPTCHA_PRICES, K.CAPTCHA_MARKUP_PCT, K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY, K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER,
+  K.CAPTCHA_MAX_ATTEMPTS_PER_BROWSER] as const;
 let snapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 let templateId = '';
 const orgs: string[] = [];
 const events: Array<{ orgId: string; event: CaptchaEvent; payload: Record<string, any> }> = [];
 
 // ── the mock solver: what the adapter's HTTP sees ──
-type Mock = { creates: number; results: number; createReply: () => any; resultReply: () => any; down: boolean };
-const mock: Mock = { creates: 0, results: 0, createReply: () => ({ errorId: 0, taskId: 't1' }), resultReply: () => ({ errorId: 0, status: 'ready', solution: { token: 'TOKEN-1' } }), down: false };
-const reset = () => { Object.assign(mock, { creates: 0, results: 0, down: false,
+type Mock = { creates: number; results: number; createReply: () => any; resultReply: () => any; down: boolean; bodies: string[] };
+const mock: Mock = { bodies: [], creates: 0, results: 0, createReply: () => ({ errorId: 0, taskId: 't1' }), resultReply: () => ({ errorId: 0, status: 'ready', solution: { token: 'TOKEN-1' } }), down: false };
+const reset = () => { Object.assign(mock, { bodies: [], creates: 0, results: 0, down: false,
   createReply: () => ({ errorId: 0, taskId: `t${++seqTask}` }), resultReply: () => ({ errorId: 0, status: 'ready', solution: { token: 'TOKEN-1' } }) }); };
 let seqTask = 0;
-const fakeFetch = async (url: string): Promise<Response> => {
+const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+  mock.bodies.push(String(init?.body ?? ''));
   if (mock.down) throw new Error('connect ECONNREFUSED');
   const j = (o: unknown) => new Response(JSON.stringify(o), { status: 200 });
   if (url.endsWith('/createTask')) { mock.creates++; return j(mock.createReply()); }
@@ -96,7 +98,7 @@ beforeAll(async () => {
   await setConfig(K.ENFORCE_ORG_ALLOWLIST, [], ACTOR);
   await setConfig(K.BROWSERS_ENABLED, true, ACTOR);
   await setConfig(K.CAPTCHA_SOLVING_ENABLED, true, ACTOR);
-  await setConfig(K.CAPTCHA_PRICES, { turnstile: 1200, recaptcha_v2: 800, geetest: 1200, cloudflare_challenge: 1200 }, ACTOR);
+  await setConfig(K.CAPTCHA_PRICES, { turnstile: 1200, recaptcha_v2: 800, recaptcha_v3: 1000, geetest: 1200, cloudflare_challenge: 1200, aws_waf: 2000 }, ACTOR);
   await setConfig(K.CAPTCHA_MARKUP_PCT, 0, ACTOR);
   await loadConfig();
   templateId = await makeTemplate(pg);
@@ -328,17 +330,30 @@ describe('who may solve', () => {
     expect(bad.status).toBe(401);
   });
 
-  dbTest('an IP-bound type with no exit is refused free (needs_exit_proxy); with an exit it is asked through it', async () => {
+  dbTest('an IP-bound type with no exit is refused free (needs_own_exit); with an exit it is asked through it', async () => {
     const fx = await fixture();
     __setExitLookupForTests(async () => null);
     const refused = await (await api(fx)('POST', '/solves', { challenge: { type: 'cloudflare_challenge', url: 'https://x.example.com/', user_agent: 'UA' } })).json() as any;
-    expect(refused).toMatchObject({ status: 'failed', code: 'needs_exit_proxy' });
+    expect(refused).toMatchObject({ status: 'failed', code: 'needs_own_exit' });
     expect(mock.creates).toBe(0);
     __setExitLookupForTests(async () => 'http://exit.invalid:8080');
     mock.resultReply = () => ({ errorId: 0, status: 'ready', solution: { cookies: { cf_clearance: 'CLR' }, userAgent: 'UA' } });
     const ok = await (await api(fx)('POST', '/solves', { challenge: { type: 'cloudflare_challenge', url: 'https://x.example.com/', user_agent: 'UA' } })).json() as any;
     expect(ok).toMatchObject({ status: 'solved', solution: { cookies: [{ name: 'cf_clearance', value: 'CLR' }] } });
     expect((await rows(fx.browserId)).find((r) => r.status === 'solved')?.via_exit).toBe(true);
+  });
+
+  dbTest('the solver is given a proxy only of the customer\'s own with share_custom_proxy; never a managed exit (its login is Platinum\'s provider account)', async () => {
+    const { sealUpstream } = await import('./proxy');
+    const id = `brw_${ulid()}`, orgId = 'org_exit_test';
+    const custom = { type: 'custom' as const, server: 'http://proxy.example.com:8080', authenticated: true, exit_ip: null, country: null, timezone: null, locale: null };
+    const proxyEnc = sealUpstream({ scheme: 'http', host: 'proxy.example.com', port: 8080, username: 'u', password: 'p@ss' }, orgId, id);
+    expect(await solverExitFor({ id, orgId, proxy: custom, proxyEnc, captcha: { solve: 'auto', share_custom_proxy: true } })).toBe('http://u:p%40ss@proxy.example.com:8080');
+    expect(await solverExitFor({ id, orgId, proxy: custom, proxyEnc, captcha: { solve: 'auto' } })).toBeNull();
+    // A managed exit, shared or not: null, and nothing is read for it.
+    const managed = { ...custom, type: 'managed' as const, server: null, authenticated: false };
+    expect(await solverExitFor({ id, orgId, proxy: managed, proxyEnc: null, captcha: { solve: 'auto', share_custom_proxy: true } })).toBeNull();
+    expect(await solverExitFor({ id, orgId, proxy: null, proxyEnc: null, captcha: { solve: 'auto' } })).toBeNull();
   });
 });
 
@@ -462,5 +477,81 @@ describe('the exit rung: another exit when a site keeps rejecting this one', () 
     const res = await moveOf(fx);
     expect(res.status).toBe(409);
     expect(calls.rotate).toBe(0);
+  });
+});
+
+describe('the solver never gets Platinum\'s residential login', () => {
+  // Every provider's account login, as residentialProxy.ts would put it in a managed exit's URL.
+  const PROVIDER_ENV: Record<string, Record<string, string>> = {
+    iproyal: { IPROYAL_PROXY_USERNAME: 'SENTINEL-iproyal-user', IPROYAL_PROXY_PASSWORD: 'SENTINEL-iproyal-pass' },
+    brightdata: { BRIGHTDATA_CUSTOMER_ID: 'SENTINEL-bd-customer', BRIGHTDATA_ZONE: 'SENTINEL-bd-zone', BRIGHTDATA_ZONE_PASSWORD: 'SENTINEL-bd-pass' },
+    massive: { MASSIVE_PROXY_USERNAME: 'SENTINEL-massive-user', MASSIVE_API_KEY: 'SENTINEL-massive-key' },
+  };
+  const CHALLENGES: Record<string, Record<string, unknown>> = {
+    turnstile: { type: 'turnstile', url: 'https://shop.example.com/login', sitekey: '0x4AAAAAAAkg0s2VIOD34y5h' },
+    recaptcha_v2: { type: 'recaptcha_v2', url: 'https://shop.example.com/login', sitekey: 'test-sitekey-recaptcha-v2' },
+    recaptcha_v3: { type: 'recaptcha_v3', url: 'https://shop.example.com/login', sitekey: 'test-sitekey-recaptcha-v3', action: 'login' },
+    geetest: { type: 'geetest', url: 'https://shop.example.com/login', version: 4, captcha_id: 'e392e1d7fd421dc63325744d5a2b9c73' },
+    aws_waf: { type: 'aws_waf', url: 'https://shop.example.com/', aws_key: 'k', aws_iv: 'iv', aws_context: 'ctx', user_agent: 'UA' },
+    cloudflare_challenge: { type: 'cloudflare_challenge', url: 'https://shop.example.com/', user_agent: 'UA' },
+  };
+  const MANAGED = { type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.7', country: 'US', timezone: 'America/New_York', locale: 'en-US' };
+  afterEach(() => __setExitLookupForTests(async () => 'http://exit.invalid:8080'));
+
+  dbTest('every task type x every provider: no request to the solver carries a managed exit or its login; the IP-bound challenge page is refused free', async () => {
+    __setExitLookupForTests(solverExitFor);
+    const saved = { ...process.env };
+    try {
+      for (const [provider, env] of Object.entries(PROVIDER_ENV)) {
+        Object.assign(process.env, env);
+        // Even a managed browser that set share_custom_proxy (it has no custom proxy to share).
+        const fx = await fixture({ captcha: { solve: 'auto', share_custom_proxy: true } });
+        await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
+        mock.resultReply = () => ({ errorId: 0, status: 'ready', solution: { token: 'TOKEN-1', gRecaptchaResponse: 'TOKEN-1', cookie: 'aws-waf-token=AWS', captcha_id: 'x', lot_number: 'l', pass_token: 'p', gen_time: '1', captcha_output: 'o' } });
+        for (const [type, challenge] of Object.entries(CHALLENGES)) {
+          const before = { creates: mock.creates, bodies: mock.bodies.length };
+          const res = await (await api(fx)('POST', '/solves', { challenge })).json() as any;
+          const sent = mock.bodies.slice(before.bodies);
+          for (const body of sent) {
+            for (const secret of Object.values(env)) expect({ provider, type, leaked: body.includes(secret) }).toEqual({ provider, type, leaked: false });
+            const task = JSON.parse(body).task;
+            if (task) expect({ provider, type, proxy: task.proxy ?? null }).toEqual({ provider, type, proxy: null });
+          }
+          if (type === 'cloudflare_challenge') {
+            expect(res).toMatchObject({ status: 'failed', code: 'needs_own_exit' });
+            expect(mock.creates).toBe(before.creates);
+          } else {
+            expect({ type, status: res.status }).toEqual({ type, status: 'solved' });
+            expect(mock.creates).toBe(before.creates + 1);
+          }
+        }
+        // Five solved and billed; the refused one: no row, no billing event, a failed event.
+        expect(await billed(fx.sandboxId)).toHaveLength(5);
+        expect((await rows(fx.browserId)).map((r) => r.type).sort()).toEqual(['aws_waf', 'geetest', 'recaptcha_v2', 'recaptcha_v3', 'turnstile']);
+        expect(events.find((e) => e.event === 'browser.captcha_failed' && e.payload.browser_id === fx.browserId)?.payload).toMatchObject({ code: 'needs_own_exit', type: 'cloudflare_challenge' });
+        for (const k of Object.keys(env)) delete process.env[k];
+      }
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+    }
+  });
+
+  dbTest('the per-browser attempt cap counts failed solves too: past it the solver is not asked', async () => {
+    await setConfig(K.CAPTCHA_MAX_ATTEMPTS_PER_BROWSER, 2, ACTOR); await loadConfig();
+    try {
+      const fx = await fixture();
+      mock.resultReply = () => ({ errorId: 1, errorCode: 'ERROR_CAPTCHA_UNSOLVABLE' });
+      for (let i = 0; i < 2; i++) {
+        expect(await (await api(fx)('POST', '/solves', { challenge: { ...TURNSTILE, sitekey: `0x4AAAAAAAattempt${i}000000` } })).json()).toMatchObject({ status: 'failed', code: 'captcha_unsolvable' });
+      }
+      const third = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+      expect(third).toMatchObject({ status: 'failed', code: 'captcha_limit_reached' });
+      expect(mock.creates).toBe(2);
+      expect(events.find((e) => e.event === 'browser.captcha_limit_reached')?.payload).toMatchObject({ scope: 'browser', limit: 'attempts', value: 2 });
+      expect(await billed(fx.sandboxId)).toHaveLength(0);
+    } finally {
+      await pg`DELETE FROM app_config WHERE key = ${K.CAPTCHA_MAX_ATTEMPTS_PER_BROWSER} AND updated_by = ${ACTOR}`; await loadConfig();
+    }
   });
 });

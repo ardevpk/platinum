@@ -27,7 +27,8 @@
 // The escalation ladder for each CAPTCHA it finds (docs/browsers-captcha.md):
 //   (a) the browser's identity alone: many widgets pass without asking anything;
 //   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it;
-//   (c) the control plane's solver; IP-bound types through the browser's own exit (captcha.ts);
+//   (c) the control plane's solver; IP-bound types only through a proxy of the customer's own
+//       (captcha.ts solverExitFor: a managed exit is never given to the solver);
 //   (d) another exit, once per site, when the site is rejecting this one: MOVE_AFTER hard
 //       challenges (no wait passed them) on one site within HARD_WINDOW_MS, or a clearance it
 //       rejected. The control plane moves a managed browser to an exit in the same country and
@@ -259,10 +260,21 @@ async function scanTarget(c, sessionId) {
     try {
       const w = await c.send('Page.createIsolatedWorld', { frameId: f.id, worldName: WORLD, grantUniveralAccess: false }, sessionId);
       const r = await c.send('Runtime.evaluate', { expression: DETECT, contextId: w.executionContextId, returnByValue: true, silent: true }, sessionId);
-      for (const x of (r.result && r.result.value) || []) found.push({ frameId: f.id, ...x });
+      for (const x of (r.result && r.result.value) || []) found.push({ frameId: f.id, loaderId: f.loaderId, ...x });
     } catch { /* a frame that went away */ }
   }));
   return found;
+}
+
+/** Whether the frame a CAPTCHA was found in still holds the document it was found in (the
+ *  frame's loader changes with each navigation): a token for a document that is gone is dropped. */
+async function sameDocument(c, sessionId, cap) {
+  if (!cap.loaderId) return true;
+  const tree = await c.send('Page.getFrameTree', {}, sessionId).catch(() => null);
+  if (!tree) return false;
+  const find = (t) => !t ? null : t.frame.id === cap.frameId ? t.frame : (t.childFrames || []).map(find).find(Boolean) || null;
+  const f = find(tree.frameTree);
+  return !!f && f.loaderId === cap.loaderId;
 }
 
 /** Runs fn(...args) in the page's own world with `this` = the frame's document. */
@@ -474,13 +486,26 @@ class Agent {
       return { ...view, outcome: 'failed', code: 'captcha_repeats', rung: 'exit', exit_moved: true, ms: Date.now() - t0 };
     }
     // (c) the solver.
-    const { frameId, solved, visible, callback, ...challenge } = cap;
+    const { frameId, loaderId, solved, visible, callback, ...challenge } = cap;
     if (opts.action && cap.type === 'recaptcha_v3') challenge.action = opts.action;
     const ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
     if (!ans || !ans.solution) {
       this.markDone(sessionId, key, nav);
       const r = { ...view, outcome: 'failed', code: (ans && ans.code) || 'solver_failed', error: ans && ans.error, ms: Date.now() - t0 };
       this.report({ event: 'captcha.failed', ...r, solve_id: ans && ans.id });
+      // A challenge page no solve can be asked for here (a managed exit is never given to the
+      // solver): another exit is the rung left, and the page again from it.
+      if (!opts.manual && CLEARANCE.has(cap.type) && r.code === 'needs_own_exit' && await this.tryMove(cap, view)) {
+        await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+        return { ...r, exit_moved: true };
+      }
+      return r;
+    }
+    // A solve takes seconds: the page may have moved on meanwhile. A token is put only into the
+    // document it was asked for.
+    if (!await sameDocument(this.c, sessionId, cap)) {
+      const r = { ...view, outcome: 'failed', code: 'page_navigated', ms: Date.now() - t0, solve_id: ans.id };
+      this.report({ event: 'captcha.failed', ...r, reason: 'the page changed while the CAPTCHA was solved: the token was not used' });
       return r;
     }
     let did = null;
@@ -556,7 +581,7 @@ function controlPlane(cfg, log) {
     report(ev) {
       // Only what the control plane does not see itself: the free passes and what the agent found.
       // The exit move's own event comes from the control plane.
-      if (ev.event !== 'captcha.detected' && !(ev.event === 'captcha.solved' && ev.method === 'waited') && ev.code !== 'captcha_repeats' && ev.code !== 'clearance_rejected') return;
+      if (ev.event !== 'captcha.detected' && !(ev.event === 'captcha.solved' && ev.method === 'waited') && !['captcha_repeats', 'clearance_rejected', 'page_navigated'].includes(ev.code)) return;
       call('POST', '/v1/browser-captcha/events', ev, 10_000).catch((e) => log('captcha event not sent:', e.message));
     },
   };
@@ -603,5 +628,5 @@ async function main(argv) {
   process.exit(0);
 }
 
-module.exports = { DETECT, Agent, controlPlane, connect, scanTarget, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
+module.exports = { DETECT, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

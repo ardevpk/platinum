@@ -17,8 +17,8 @@
 //                         User-Agent it was earned with), the browser's User-Agent
 //   aws_waf               page URL; the captcha page's key, iv, context and challenge script
 //   geetest               page URL; v3: gt + challenge, v4: captcha_id
-// Proxy: IP-bound types go through the browser's own exit (captcha.ts exitProxyFor); every
-// other type is solved proxyless.
+// Proxy: IP-bound types go through a proxy of the customer's own when they shared it
+// (captcha.ts solverExitFor), never through a managed exit; every other type is solved proxyless.
 
 export const CAPTCHA_TYPES = ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] as const;
 export type CaptchaType = (typeof CAPTCHA_TYPES)[number];

@@ -44,10 +44,16 @@ const site = Bun.serve({
       return html(widget('0x4AAAAAAAselfpass0000000', `setTimeout(() => { const i = document.createElement('input'); i.name = 'cf-turnstile-response'; i.value = 'SELF-PASSED-TOKEN-0123456789'; document.getElementById('f').appendChild(i); }, 2000);`));
     }
     if (u.pathname === '/none') return html('<h1>no widget here</h1>');
+    if (u.pathname === '/moves-on') {
+      // A reCAPTCHA-shaped widget whose page goes elsewhere 3.5 s after load: after the agent's
+      // wait (1.5 s) and while the (slow, 4 s) solve runs.
+      return html(`<form><div class="g-recaptcha" data-sitekey="6LstaleSTALEstaleSTALEstale0000000000000"></div></form>
+        <script>setTimeout(() => { location.href = '/none'; }, 3500);</script>`);
+    }
     if (u.pathname === '/cf') {
       // A challenge page that takes the clearance only from an exit it does not reject: the mock
       // control plane's move is the browser's new exit.
-      const ok = /(^|;\s*)cf_clearance=GOOD/.test(req.headers.get('cookie') ?? '') && cp.moved;
+      const ok = (u.searchParams.has('exit-only') || /(^|;\s*)cf_clearance=GOOD/.test(req.headers.get('cookie') ?? '')) && cp.moved;
       return ok ? html('<h1>welcome behind the challenge</h1>')
         : new Response(`<!doctype html><title>Just a moment...</title><body><form id="challenge-form"></form></body>`, { status: 403, headers: { 'content-type': 'text/html' } });
     }
@@ -56,7 +62,7 @@ const site = Bun.serve({
 });
 
 // ── the control plane, as the agent sees it ──
-const cp = { solves: [] as any[], events: [] as any[], exits: [] as any[], moved: false, auth: new Set<string>(), mode: 'ok' as 'ok' | 'down' };
+const cp = { solves: [] as any[], events: [] as any[], exits: [] as any[], moved: false, auth: new Set<string>(), mode: 'ok' as 'ok' | 'down' | 'no-exit' };
 const plane = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   async fetch(req) {
@@ -66,6 +72,14 @@ const plane = Bun.serve({
       const body = await req.json() as any;
       cp.solves.push(body);
       if (cp.mode === 'down') return Response.json({ id: null, status: 'failed', type: 'turnstile', code: 'solver_unavailable', error: 'the solver is unavailable' });
+      if (body.challenge.sitekey === '6LstaleSTALEstaleSTALEstale0000000000000') {
+        await Bun.sleep(4000);
+        return Response.json({ id: 'cap_SLOW', status: 'solved', type: 'recaptcha_v2', solution: { token: 'SLOW-TOKEN-0123456789' }, price_usd: 0.0008 });
+      }
+      if (body.challenge.type === 'cloudflare_challenge' && cp.mode === 'no-exit') {
+        // A managed browser: its exit is never given to the solver, so this type is refused.
+        return Response.json({ id: null, status: 'failed', type: 'cloudflare_challenge', code: 'needs_own_exit', error: 'bound to the browser\'s IP' });
+      }
       if (body.challenge.type === 'cloudflare_challenge') {
         return Response.json({ id: `cap_MOCK${cp.solves.length}`, status: 'solved', type: 'cloudflare_challenge', solution: { cookies: [{ name: 'cf_clearance', value: 'GOOD' }] }, price_usd: 0.0012 });
       }
@@ -193,6 +207,30 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
     expect(cp.solves.map((x) => x.challenge.type)).toEqual(['cloudflare_challenge']);
     expect(cp.exits).toEqual([{ type: 'cloudflare_challenge', url: `http://127.0.0.1:${site.port}/cf` }]);
     expect(cp.events.some((e) => e.event === 'captcha.failed' && e.code === 'clearance_rejected')).toBe(true);
+    c.close();
+  }, 60_000);
+
+  test('a challenge page no solve can be asked for (a managed exit is never given to the solver): the exit moves and the page passes from it', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'no-exit' });
+    const c = await launch('auto');
+    const r = await visit(c, '/cf?exit-only', `document.querySelector('h1')?.textContent || null`, 30_000);
+    expect(r.value).toBe('welcome behind the challenge');
+    expect(cp.solves.map((x) => x.challenge.type)).toEqual(['cloudflare_challenge']);
+    expect(cp.exits).toHaveLength(1);
+    c.close();
+  }, 60_000);
+
+  test('a solve that ends after the page moved on: the token is dropped, not put into the new document, and the failure is reported', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto');
+    const r = await visit(c, '/moves-on', `location.pathname === '/none' ? document.querySelector('h1')?.textContent : null`, 15_000);
+    expect(r.value).toBe('no widget here');
+    for (const t0 = Date.now(); !cp.events.some((e) => e.code === 'page_navigated') && Date.now() - t0 < 10_000;) await Bun.sleep(200);
+    expect(cp.solves.map((x) => x.challenge.type)).toEqual(['recaptcha_v2']);
+    expect(cp.events.find((e) => e.event === 'captcha.failed' && e.code === 'page_navigated')).toMatchObject({ type: 'recaptcha_v2', solve_id: 'cap_SLOW' });
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId: (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.url.includes('/none')).targetId, flatten: true });
+    const leaked = await c.send('Runtime.evaluate', { expression: `document.documentElement.outerHTML.includes('SLOW-TOKEN')`, returnByValue: true }, sessionId);
+    expect(leaked.result.value).toBe(false);
     c.close();
   }, 60_000);
 

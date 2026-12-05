@@ -60,7 +60,7 @@ export { CaptchaBody, captchaSettingsFrom, ManualSolveBody, type CaptchaMode, ty
 export function captchaView(s: CaptchaSettings | null | undefined) {
   if (!s) return { solve: 'off' as const };
   const lim = browserCaps(s);
-  return { solve: s.solve, max_solves: lim.solves, max_spend_usd: lim.spendMicros / 1e6, share_proxy: !!s.share_proxy };
+  return { solve: s.solve, max_solves: lim.solves, max_spend_usd: lim.spendMicros / 1e6, share_custom_proxy: !!s.share_custom_proxy };
 }
 
 const browserCaps = (s: CaptchaSettings) => ({
@@ -153,7 +153,7 @@ const lazy = {
   proxy: () => import('./proxy'),
 };
 
-// ── the browser's own exit ──────────────────────────────────────────────────
+// ── the proxy an IP-bound solve goes through ────────────────────────────────
 
 /** A proxy URL for the solver from an upstream (scheme://user:pass@host:port). */
 export function upstreamUrl(u: Upstream): string {
@@ -161,23 +161,21 @@ export function upstreamUrl(u: Upstream): string {
   return `${u.scheme === 'socks5' ? 'socks5' : u.scheme}://${auth}${u.host.includes(':') ? `[${u.host}]` : u.host}:${u.port}`;
 }
 
-let exitLookup = async (b: TokenBrowser): Promise<string | null> => {
-  if (b.proxy?.type === 'custom' && b.proxyEnc) {
-    if (!b.captcha.share_proxy) return null;
-    const { openUpstream } = await lazy.proxy();
-    return upstreamUrl(openUpstream(b.proxyEnc, b.orgId, b.id));
-  }
-  if (b.proxy?.type === 'managed' && b.sandboxId) {
-    // The very grant the host holds for this sandbox: the same provider and sticky session, so
-    // the solver leaves from the browser's own exit address.
-    const [s] = await db.select({ hostId: sandboxes.hostId }).from(sandboxes).where(eq(sandboxes.id, b.sandboxId)).limit(1);
-    if (!s?.hostId) return null;
-    const { residentialGrants } = await import('../residentialGrants');
-    const g = await residentialGrants(s.hostId, [b.sandboxId]);
-    return g[0]?.url ?? null;
-  }
-  return null;
-};
+/**
+ * The proxy an IP-bound solve goes through, or null. Only a proxy of the customer's own, and only
+ * with captcha.share_custom_proxy: its address and login are theirs to give. A managed exit is never
+ * given to the solver: its login is Platinum's residential provider account (residentialProxy.ts
+ * PROVIDERS: the session and country are only suffixes on the account's own username or
+ * password), which would let a third party use that account. A managed browser's IP-bound
+ * CAPTCHAs are left to its identity, the wait and the exit rung (AWS WAF is still solved without
+ * a proxy; Cloudflare's challenge page needs one: needs_own_exit).
+ */
+export async function solverExitFor(b: Pick<TokenBrowser, 'id' | 'orgId' | 'proxy' | 'proxyEnc' | 'captcha'>): Promise<string | null> {
+  if (b.proxy?.type !== 'custom' || !b.proxyEnc || !b.captcha.share_custom_proxy) return null;
+  const { openUpstream } = await lazy.proxy();
+  return upstreamUrl(openUpstream(b.proxyEnc, b.orgId, b.id));
+}
+let exitLookup: (b: TokenBrowser) => Promise<string | null> = solverExitFor;
 /** Test-only. */
 export function __setExitLookupForTests(f: typeof exitLookup): void { exitLookup = f; }
 
@@ -406,7 +404,7 @@ export function __setCaptchaSleepForTests(f: ((ms: number) => Promise<void>) | n
 
 /** The caps, then the pending row, in one transaction under the org's lock. */
 async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price: { price: number; provider: number }, viaExit: boolean):
-  Promise<{ id: string } | { scope: 'browser' | 'org'; what: 'solves' | 'spend'; limit: number }> {
+  Promise<{ id: string } | { scope: 'browser' | 'org'; what: 'solves' | 'spend' | 'attempts'; limit: number }> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`browser-captcha:${b.orgId}`}, 0))`);
     const bl = browserCaps(b.captcha);
@@ -414,6 +412,13 @@ async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price:
       SELECT count(*)::int AS n, COALESCE(sum(price_micros), 0)::float8 AS spend FROM browser_captcha_solves
        WHERE browser_id = ${b.id} AND status IN ('pending', 'solved')`) as unknown as Array<{ n: number; spend: number }>;
     if (mine.n + 1 > bl.solves) return { scope: 'browser' as const, what: 'solves' as const, limit: bl.solves };
+    // Every solve asked, failed ones too: a page that keeps showing CAPTCHAs the solver cannot
+    // solve (free to the org) still cannot drive the solver without end.
+    const [tried] = await tx.execute(sql`
+      SELECT count(*)::int AS n FROM browser_captcha_solves
+       WHERE browser_id = ${b.id} AND status IN ('pending', 'solved', 'failed')`) as unknown as Array<{ n: number }>;
+    const attempts = cfgNumber(K.CAPTCHA_MAX_ATTEMPTS_PER_BROWSER);
+    if (tried.n + 1 > attempts) return { scope: 'browser' as const, what: 'attempts' as const, limit: attempts };
     if (mine.spend + price.price > bl.spendMicros) return { scope: 'browser' as const, what: 'spend' as const, limit: bl.spendMicros };
     const ol = orgCaptchaCaps(b.orgId);
     const [org] = await tx.execute(sql`
@@ -528,12 +533,12 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
   if (IP_BOUND_TYPES.has(ch.type)) {
     try { proxy = await exitLookup(b); } catch { proxy = null; }
     if (!proxy && NEEDS_PROXY.has(ch.type)) {
-      return refuse('needs_exit_proxy', `${ch.type} is bound to the browser's IP: it is solved only for a browser with a managed proxy (or a custom one with captcha.share_proxy)`);
+      return refuse('needs_own_exit', `${ch.type} is bound to the browser's IP: it is solved only through a proxy of your own with captcha.share_custom_proxy (a managed exit is never given to the solver)`);
     }
   }
   const r = await reserve(b, ch, mode, price, !!proxy);
   if (!('id' in r)) {
-    const error = `the ${r.scope}'s CAPTCHA ${r.what === 'solves' ? 'solve' : 'spend'} limit (${r.what === 'spend' ? `$${(r.limit / 1e6).toFixed(4)}` : r.limit}${r.scope === 'org' ? ' per day' : ''}) is reached`;
+    const error = `the ${r.scope}'s CAPTCHA ${r.what === 'solves' ? 'solve' : r.what === 'attempts' ? 'attempt' : 'spend'} limit (${r.what === 'spend' ? `$${(r.limit / 1e6).toFixed(4)}` : r.limit}${r.scope === 'org' ? ' per day' : ''}) is reached`;
     emit(b, 'browser.captcha_limit_reached', { type: ch.type, host: hostOf(ch.url), scope: r.scope, limit: r.what, value: r.what === 'spend' ? r.limit / 1e6 : r.limit });
     return { id: null, status: 'failed', type: ch.type, code: 'captcha_limit_reached', error };
   }
@@ -613,7 +618,7 @@ export const AgentEventBody = z.object({
   url: S(4096),
   method: z.enum(['waited']).optional(),
   ms: z.number().int().min(0).max(3_600_000).optional(),
-  code: z.enum(['captcha_repeats', 'clearance_rejected']).optional(),
+  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated']).optional(),
   solve_id: S(64).optional(),
   reason: S(300).optional(),
 });

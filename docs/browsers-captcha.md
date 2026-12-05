@@ -33,7 +33,7 @@ pt browser create --captcha auto --captcha-max-solves 20 --captcha-max-spend 0.0
 | `solve` | `auto` (recommended), `manual` or `off`. |
 | `max_solves` | At most this many solves in the browser's life. |
 | `max_spend_usd` | At most this much spent on solves in the browser's life. |
-| `share_proxy` | With a [proxy of your own](browsers-identity.md): let CAPTCHAs bound to the browser's address be solved through it. The solver then receives that proxy's address and credentials. Default `false`. |
+| `share_custom_proxy` | With a [proxy of your own](browsers-identity.md): let CAPTCHAs bound to the browser's address be solved through it. The solver then receives that proxy's address and credentials. Default `false`. A managed proxy is never shared with the solver. |
 
 `captcha` cannot be combined with `web_bot_auth`: a browser that tells sites it is an agent should not solve the challenges they put up for agents. It is fixed when the browser is created.
 
@@ -103,7 +103,7 @@ The older `solve_captchas: true` option, which clicks Cloudflare Turnstile check
 
 Most tokens (reCAPTCHA, Turnstile widgets, GeeTest) are not bound to an address, so they are solved without a proxy and the solver never sees your browser's address.
 
-Cloudflare's challenge page and AWS WAF issue a clearance cookie that holds only from the address and User-Agent it was earned with. Those go through the browser's own exit: the solver leaves from the same residential address the browser uses, and the cookie then works in the browser. The trade-off is that the solver learns the exit address and a short-lived proxy login for it. With a managed proxy this is a session login for that browser's exit only. With a proxy of your own it is refused unless you set `share_proxy: true`, because it gives the solver your proxy's address and credentials. Without a proxy these two types are not solved (`needs_exit_proxy`).
+Cloudflare's challenge page and AWS WAF issue a clearance cookie that holds only from the address and User-Agent it was earned with. With a [proxy of your own](browsers-identity.md) and `share_custom_proxy: true`, they are solved through that proxy, so the cookie works in the browser; the trade-off is that the solver receives that proxy's address and credentials, which is why it is off by default. A managed proxy's exit is never given to the solver. On a managed browser, AWS WAF is solved without a proxy (the cookie may not hold, and then the exit rung below applies), and Cloudflare's challenge page is left to the browser's identity, the wait and the exit rung (`needs_own_exit` if a solve is asked). Without any proxy, the same applies.
 
 An exit move changes the browser's address in the middle of its session. Cookies and storage stay, and the country and timezone offset stay, so to a site it looks like a network change. A site that ties a sign-in to one address may ask to sign in again. A browser from a saved profile keeps the new exit for the profile's next browser too, so it does not start on the rejected one. Only `auto` moves an exit, only for a managed proxy, at most three times per browser. If your site binds sessions to an address, use `manual`.
 
@@ -115,8 +115,8 @@ Webhook events (subscribe like any other):
 | --- | --- |
 | `browser.captcha_detected` | A browser found a CAPTCHA. |
 | `browser.captcha_solved` | It passed. `method` is `waited` (free) or `solver` (billed). Carries `browser_id`, `type`, `host`, `price_usd`. |
-| `browser.captcha_failed` | It did not pass. Carries `code`: `captcha_unsolvable`, `captcha_repeats`, `clearance_rejected` (the site did not take a solved clearance), `solver_unavailable`, `solver_out_of_balance`, `needs_exit_proxy`, `captcha_unsupported`. Free. |
-| `browser.captcha_limit_reached` | A cap refused a solve or an exit move. Carries `scope` (`browser` or `org`) and `limit` (`solves`, `spend` or `exit_moves`). |
+| `browser.captcha_failed` | It did not pass. Carries `code`: `captcha_unsolvable`, `captcha_repeats`, `clearance_rejected` (the site did not take a solved clearance), `page_navigated` (the page moved on while it was solved: the token was not used, the solve is still billed), `solver_unavailable`, `solver_out_of_balance`, `needs_own_exit` (a challenge page bound to the browser's address, on a browser without a shared proxy of its own), `captcha_unsupported`. Free unless noted. |
+| `browser.captcha_limit_reached` | A cap refused a solve or an exit move. Carries `scope` (`browser` or `org`) and `limit` (`solves`, `spend`, `attempts` or `exit_moves`). |
 | `browser.captcha_exit_moved` | The browser moved to another exit (`moved: true`, the new `exit_ip`) or kept its own (`moved: false`, `code`: `no_matching_exit`, `exit_not_movable`). Free. |
 
 `GET /v1/browsers/{id}` shows `captcha` (the mode and the caps in force) and the current `proxy.exit_ip`. `GET /v1/browsers/{id}/captcha` lists the solves and their prices and totals them, with the number of exit moves.
@@ -150,7 +150,7 @@ Five of the ten pages that showed one only load reCAPTCHA v3, which is invisible
 
 ## Limits
 
-A solve is asked only after both caps allow it, counting solves still in progress at their price. The per-browser caps are yours (`max_solves`, `max_spend_usd`) up to a platform default of 100 solves and $0.50 per browser. Each organization has a per-day cap of 10,000 solves and $20. A browser moves its exit at most three times. When one is reached the page is left alone, `browser.captcha_limit_reached` fires and the browser carries on.
+A solve is asked only after both caps allow it, counting solves still in progress at their price. The per-browser caps are yours (`max_solves`, `max_spend_usd`) up to a platform default of 100 solves and $0.50 per browser. Each organization has a per-day cap of 10,000 solves and $20. A browser asks for at most 200 solves, failed ones included, and moves its exit at most three times. When one is reached the page is left alone, `browser.captcha_limit_reached` fires and the browser carries on.
 
 If the solver is down or out of balance, the page is left untouched, a `browser.captcha_failed` event says why and your code is not blocked. Nothing is charged.
 

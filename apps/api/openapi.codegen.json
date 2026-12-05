@@ -368,24 +368,6 @@
           },
           "expires_at": {
             "type": "string"
-          },
-          "allowed_origins": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Only on a link limited to origins: the origins as you named them, each written as its origin."
-          },
-          "allow_subdomains": {
-            "type": "boolean",
-            "description": "Only on a link limited to origins: whether each origin's site and its subdomains are allowed."
-          },
-          "origin_rules": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it)."
           }
         },
         "required": [
@@ -915,7 +897,7 @@
             "type": "number",
             "description": "The most this browser may spend on solves, USD."
           },
-          "share_proxy": {
+          "share_custom_proxy": {
             "type": "boolean",
             "description": "Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs."
           }
@@ -978,11 +960,11 @@
               "string",
               "null"
             ],
-            "description": "Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ..."
+            "description": "Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ..."
           },
           "via_exit": {
             "type": "boolean",
-            "description": "Solved through the browser's own exit (IP-bound types)."
+            "description": "Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver)."
           },
           "price_usd": {
             "type": "number",
@@ -9830,10 +9812,10 @@
                         "maximum": 10000,
                         "description": "At most this much spent on solves in the browser's life."
                       },
-                      "share_proxy": {
+                      "share_custom_proxy": {
                         "type": "boolean",
                         "default": false,
-                        "description": "With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. A managed proxy is used without this."
+                        "description": "With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. Default false. A managed proxy's exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit)."
                       }
                     },
                     "required": [
@@ -15392,21 +15374,6 @@
                     "maximum": 86400,
                     "default": 3600,
                     "description": "How long the link opens new connections. An open one stays until closed, revoked or rotated."
-                  },
-                  "allowed_origins": {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "maxLength": 300
-                    },
-                    "minItems": 1,
-                    "maxItems": 20,
-                    "description": "control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins (e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link's own address bar that would leave them is stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser's guest, not by the page. Frames inside an allowed page are not limited. The agent's own CDP connection is not limited. Omitted: no limit."
-                  },
-                  "allow_subdomains": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "With allowed_origins: allow each origin's site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site."
                   }
                 }
               }
