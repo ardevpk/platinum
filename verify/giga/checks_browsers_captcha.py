@@ -9,7 +9,7 @@ with no CAPTCHA answers an empty list and bills nothing, and `web_bot_auth` toge
 The paid solves themselves are proven in the PR's evidence (a real solver, a spend cap), not on the lane.
 """
 from checks_browsers import browsers_on, failure_metric
-from core import Fail, check
+from core import Fail, Skip, check
 
 
 @check("browsers.captcha_contract", "browsers", kind="correctness", cost="light")
@@ -20,6 +20,8 @@ def browsers_captcha_contract(ctx):
         if code != 400:
             raise Fail(f"captcha.solve 'sometimes' -> {code}: {str(b)[:200]}")
         code, b, _ = ctx.req("POST", "/v1/browsers", {"captcha": {"solve": "auto"}}, retry_503=False)
+        if code == 400 and "Unrecognized key" in str(b):
+            raise Skip("this target runs a control plane without CAPTCHA solving (it does not know the captcha field)")
         if code == 403:
             if not isinstance(b, dict) or b.get("code") != "captcha_solving_not_enabled":
                 raise Fail(f"ungranted create -> 403 without captcha_solving_not_enabled: {str(b)[:200]}")
