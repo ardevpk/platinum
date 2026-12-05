@@ -96,6 +96,14 @@ At the deadline the command is stopped and the result has `timed_out: true`. The
 
 Output over 16 MiB fails the call, but the command has already run, so sending the call again runs it again. Redirect large output to a file, then [download it](filesystem.md#read-and-write).
 
+### More output for one organization
+
+Platinum can raise the output cap of `exec` for one organization, up to 192 MiB. An operator sets `execOutputMaxMiB` on the organization, from 17 to 192. Every other organization keeps 16 MiB.
+
+The higher cap applies to `exec` only. `run-code`, `files` replies and managed process logs keep their limits. Output over the organization's cap fails with `413 output_too_large`, and `max_bytes` holds that cap.
+
+Large replies share a memory budget on each control plane and host. When the budget is full, the call fails with `503 exec_output_budget_exhausted`. `command_ran: false` means the command did not run, so send it again after `Retry-After`.
+
 ## Run a code snippet
 
 Run a snippet by passing the code and a `lang`. `lang` is `python`, `node`, `bash` or `sh`.
@@ -180,7 +188,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 | Limit | Value |
 | --- | --- |
 | `timeout_ms` | Default 30000. Accepted 100 to 300000, applied up to about 85 s |
-| Output per call | 16 MiB of `stdout` and `stderr` together |
+| Output per call | 16 MiB of `stdout` and `stderr` together, or the organization's `execOutputMaxMiB` (up to 192 MiB) |
 | `run-code` code | 1 MiB |
 | Code sent to a `context` | 64 KiB |
 | Calls per sandbox | 50 per second, bursts of 100, shared with managed processes |
@@ -194,4 +202,5 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 | `413` | `output_too_large` | `stdout` and `stderr` passed 16 MiB. The command has run. `max_bytes` holds the limit. |
 | `413` | `code_too_large` | The code sent to a `context` is over 64 KiB. |
 | `429` | `rate_limited` | Over 50 calls per second. Retry after `Retry-After`. |
+| `503` | `exec_output_budget_exhausted` | An organization with a raised output cap: too many large replies are in memory. `command_ran` says whether the command ran. |
 | `504` | `exec_timeout` | The sandbox did not answer in time. The command can still be running, so check before you send it again. |

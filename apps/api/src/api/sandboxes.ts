@@ -45,7 +45,7 @@ import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
+import { execInvm, execInvmLargeReply, isRawExecReply, type RawExecReply, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -100,7 +100,9 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, orgExecOutputMaxBytes } from '../config';
+import { ExecReplyBudgetExhausted, fitsBeforeRun, refusedBeforeRun } from '../execReplyBudget';
+import { execAnswerParts, partsStream } from './execLargeReply';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -1105,15 +1107,50 @@ function clampEcho(clamped: boolean, timeoutMs: number) {
  * answered plain-text "error code: 502" and a bodiless 504, nothing an SDK
  * could surface. Not retryable: asking again runs the command again.
  */
-function execOutputTooLarge(): { error: string; code: 'output_too_large'; max_bytes: number } {
+function execOutputTooLarge(maxBytes?: number): { error: string; code: 'output_too_large'; max_bytes: number } {
+  // An org's own cap (execOutputMaxMiB) when its call was refused by one; every other call, 16 MiB as always.
+  const max = Number.isSafeInteger(maxBytes) && maxBytes! > 0 ? maxBytes! : MAX_RPC_REPLY_BYTES;
   return {
-    error: `the command ran, but its output (stdout and stderr together) is larger than the ${MAX_RPC_REPLY_BYTES / (1024 * 1024)} MiB one call can return, `
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${max / (1024 * 1024)} MiB one call can return, `
       + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
       + '(`cmd > /tmp/out.log 2>&1`) and download it with GET /v1/sandboxes/:id/files, or start it as a managed '
       + 'process (POST /v1/sandboxes/:id/processes) and page through its logs.',
     code: 'output_too_large',
-    max_bytes: MAX_RPC_REPLY_BYTES,
+    max_bytes: max,
   };
+}
+
+/**
+ * /exec refused by a large-reply budget (execReplyBudget.ts here, the host
+ * agent's on its host): 503 with Retry-After. `command_ran` false means it was
+ * refused before running and sending it again is safe.
+ */
+function execReplyBudgetAnswer(c: any, e: ExecReplyBudgetExhausted, extra: Record<string, unknown>) {
+  c.header('retry-after', String(e.retryAfterS));
+  return c.json({
+    error: e.message, code: e.code, retryable: !e.ran, command_ran: e.ran, budget_where: e.where,
+    ...(e.budgetBytes !== null ? { budget_bytes: e.budgetBytes } : {}),
+    retry_after_s: e.retryAfterS, ...extra,
+  }, 503);
+}
+
+/**
+ * /exec's 200 for a reply over 16 MiB: the guest's JSON spliced into the answer
+ * and streamed out (execLargeReply.ts), never parsed. The reply's budget lease is
+ * held until the client has it all, or goes away. A reply that is not a flat
+ * JSON object is parsed whole and answered as the small path does.
+ */
+function largeExecResponse(c: any, raw: RawExecReply, extra: Record<string, unknown>): Response {
+  const parts = execAnswerParts(raw.json, extra);
+  if (!parts) {
+    try {
+      const result = JSON.parse(new TextDecoder().decode(raw.json));
+      return c.json({ result, error: result?.ok ? undefined : result?.error, ...extra });
+    } finally { raw.release(); }
+  }
+  const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+  const body = releaseOnSettle(partsStream(parts), (failed) => { try { raw.release(); } finally { restoreIdle(failed); } }, { views: 1024 * 1024 });
+  return c.body(body, 200, { 'content-type': 'application/json' });
 }
 
 // ── managed processes: request bodies ───────────────────────────────────────
@@ -7764,8 +7801,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // is what the command can actually be given.
     const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
 
+    // An org with execOutputMaxMiB may get up to that much back (orgExecOutputMaxBytes);
+    // every other org gets 16 MiB, and the code below runs exactly as before.
+    const maxReplyBytes = orgExecOutputMaxBytes(sbx.orgId);
+    const largeReply = maxReplyBytes > MAX_RPC_REPLY_BYTES;
+
     // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
     if (sbx.internalIp) {
+      // Decided before the command runs: no room in this process's budget for
+      // one more reply of this org's cap is a 503, and nothing ran.
+      if (largeReply && !fitsBeforeRun(maxReplyBytes)) {
+        return execReplyBudgetAnswer(c, refusedBeforeRun(maxReplyBytes), clampEcho(clamped, timeoutMs));
+      }
       // Bump activity BEFORE the call so a long-running exec (heavy CUDA
       // init, ML inference) is treated as "user is here" by the phantom
       // reaper even while invm-agent is too busy to answer pingInvm. Without
@@ -7773,14 +7820,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // bump until completion, and the reaper kills the live sandbox mid-call.
       bumpActivity(id);   // throttled; covers the reaper's 90s window
       try {
+        if (largeReply) {
+          const r = await execInvmLargeReply(sbx.id, cmdToRun, timeoutMs, maxReplyBytes);
+          fireForget('audit', audit(auth, 'sandbox.exec', id, c));
+          if (isRawExecReply(r)) return largeExecResponse(c, r, clampEcho(clamped, timeoutMs));
+          return c.json({ result: r, error: r.ok ? undefined : r.error, ...clampEcho(clamped, timeoutMs) });
+        }
         const result = await execInvm(sbx.id, cmdToRun, timeoutMs);
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
         return c.json({ result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) });
       } catch (e: any) {
+        // A large-reply budget (here or on the host) refused it: a 503 that says
+        // whether the command ran. Never the queue below.
+        if (e instanceof ExecReplyBudgetExhausted) return execReplyBudgetAnswer(c, e, clampEcho(clamped, timeoutMs));
         // The command ran; its output is over the reply cap. Typed 413, never
         // the 504 below (it did not time out) and never the queue (it would
-        // run the command a second time).
-        if (isRpcReplyTooLarge(e)) return c.json({ ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) }, 413);
+        // run the command a second time). An org with its own cap is told the
+        // cap that refused it (an older host or guest holds it to 16 MiB).
+        if (isRpcReplyTooLarge(e)) return c.json({ ...execOutputTooLarge(largeReply ? e?.maxBytes : undefined), ...clampEcho(clamped, timeoutMs) }, 413);
         // Fall through to the queued path ONLY on a real vsock failure (CH
         // crash, agent restart) — i.e. one where the request provably never
         // reached the guest. A TIMEOUT is the opposite: the command WAS
