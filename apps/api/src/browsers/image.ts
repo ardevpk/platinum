@@ -117,6 +117,12 @@ export const CONSOLE_EVENTS_FILE = `${LAUNCH_DIR}/console-events`;
 /** Writes CONSOLE_EVENTS_FILE, once the supervisor has made the launch directory. */
 export const consoleEventsMarkCmd = (): string[] => ['sh', '-c',
   `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done; : >${CONSOLE_EVENTS_FILE} && chmod 644 ${CONSOLE_EVENTS_FILE}`];
+/** In the env of a browser whose org has flags.browser_input_focus (service.ts): the CDP proxy puts a
+ *  page in front for a client's session at its first input, screenshot or screencast there
+ *  (guest/cdp-proxy.cjs INPUT_FOCUS), so a tab not in front takes a click at once instead of after
+ *  Chromium's 5 s. A PT_BROWSER_ name, so a guest restored from the template's image exports it
+ *  before the proxy starts (CAPTURE_HOLD). */
+export const INPUT_FOCUS_ENV = 'PT_BROWSER_INPUT_FOCUS';
 /** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
 export const PROXY_FORWARDER_PORT = 18120;
 export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;

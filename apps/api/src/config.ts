@@ -1050,6 +1050,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A browser (its sandbox is a warm fork, restored from the browser template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only, so its resume restores memory (Chromium and its open tabs alive) rather than cold-booting. Browsers only: other warm forks (Kortix pool forks of up to 8 GiB) keep disk-only stops. The host still falls back to disk-only when it cannot confirm the restore finished loading memory, or the fork carries no restore marker. A stop that asks memory "discard" never keeps it. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it.' },
+  'flags.browser_input_focus': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: input focus for every new browser (browsers/image.ts INPUT_FOCUS_ENV, guest/cdp-proxy.cjs INPUT_FOCUS). On: the guest\'s CDP proxy sends Emulation.setFocusEmulationEnabled on a page\'s session just before the first input, screenshot or screencast a client sends there, so a tab that is not in front draws and takes the click at once. Off (the default): Chromium holds each mouse move on such a tab until its 5 s fallback; agent-browser, which drives the tab it attached to without bringing it to the front, took 5018-5034 ms per click on Dev (2026-12-05) once another tab was in front. The page reads visible and focused while that client is attached, as a tab a person switched to does. Not in browsers created with console_events (their relay is byte for byte). Read at each create; a browser keeps what it got. Per-org: limits.org_overrides[orgId].browserInputFocus = true enables one org while this is off, false disables one org while it is on.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
@@ -2457,6 +2458,28 @@ export function inferenceEnabled(orgId: string): boolean {
 export function namedInferenceAllowed(orgId: string): boolean {
   try { return (cfgJson<Record<string, { inference?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.inference !== false; }
   catch { return true; }
+}
+
+/** The flag browserInputFocusEnabled reads (REGISTRY 'flags.browser_input_focus'). */
+const BROWSER_INPUT_FOCUS = 'flags.browser_input_focus';
+// browserInputFocus turns input focus on or off for one org's new browsers: a boolean and nothing
+// else, and patchable from the Admin UI (the org-overrides PATCH).
+ORG_BOOL_FIELDS.add('browserInputFocus');
+ORG_OVERRIDE_PATCH_FIELDS.add('browserInputFocus');
+
+/**
+ * Input focus for one org's new browsers (browsers/image.ts INPUT_FOCUS_ENV, guest/cdp-proxy.cjs
+ * INPUT_FOCUS): its explicit browserInputFocus override, else flags.browser_input_focus (default
+ * off). `true` enables one org while the flag is off; `false` disables one org while it is on.
+ * Read at each create; a browser keeps what it got. Never throws: a broken map reads as the flag.
+ */
+export function browserInputFocusEnabled(orgId: string | null | undefined): boolean {
+  let override: unknown;
+  try { override = orgId ? (cfgJson<Record<string, { browserInputFocus?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserInputFocus : undefined; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(BROWSER_INPUT_FOCUS); } catch { return false; }
 }
 
 /**

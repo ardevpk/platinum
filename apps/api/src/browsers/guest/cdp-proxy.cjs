@@ -397,6 +397,19 @@ const stubFor = (name, secret) => `(() => { const g = globalThis, n = ${JSON.str
 /** Called on the stand-in, once the binding has replaced it: each kept call, through the binding. */
 const FLUSH = 'function (k, n) { const q = this(k); if (Array.isArray(q)) for (const p of q) globalThis[n](p); }';
 
+/** Input focus (image.ts INPUT_FOCUS_ENV, the org's flags.browser_input_focus). A tab that is not in
+ *  front draws no frames, so Chromium holds a mouse move for it until its 5 s fallback and a
+ *  screenshot waits for a frame. agent-browser drives the tab it attached to without bringing it to
+ *  the front (Playwright turns on focus emulation for every page it drives; agent-browser only for
+ *  `tab keep live`), so once another tab was in front, each of its clicks took 5 s (Dev 2026-12-05:
+ *  5018-5034 ms per Input.dispatchMouseEvent, the same against a local Chrome). With this on, the
+ *  first input, screenshot or screencast a client sends on a page's session goes after
+ *  Emulation.setFocusEmulationEnabled on that same session: the page draws and has the focus while
+ *  that client is attached, as a tab does once a person switches to it, and Chromium ends it with
+ *  the session. Once per session, so a client's own later setFocusEmulationEnabled stands. */
+const INPUT_FOCUS = process.env.PT_BROWSER_INPUT_FOCUS === '1';
+const NEEDS_FRONT = /"method"\s*:\s*"(Input\.(dispatch(Mouse|Key|Touch|Drag)Event|insertText|imeSetComposition|synthesize\w+Gesture|emulateTouchFromMouseEvent)|Page\.(captureScreenshot|startScreencast))"/;
+
 /** Relays one client connection (c, the client's side; u, Chromium's socket with the upgrade
  *  request written) and answers the client's Runtime.enable on pages, frames and workers itself
  *  (part 4). Chromium's handshake answer goes on as it is; any error closes both. */
@@ -490,9 +503,24 @@ function hide(c, u, first) {
     toClient({ id, result: {}, sessionId });
   }
 
+  /** Input focus (INPUT_FOCUS above): a page's session is put in front of its first command that
+   *  needs it, before that command, once. The answer is the proxy's own and reaches no client. */
+  const fronted = new Set();
+  const front = (text) => {
+    if (!NEEDS_FRONT.test(text)) return;
+    const sid = /"sessionId"\s*:\s*"([^"]+)"/.exec(text)?.[1];
+    if (!sid || fronted.has(sid) || sessions.get(sid)?.type !== 'page') return;
+    let m = null;
+    try { m = JSON.parse(text); } catch { return; }
+    if (m.sessionId !== sid || !NEEDS_FRONT.test(`"method":"${m.method}"`)) return;
+    fronted.add(sid);
+    call(sid, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+  };
+
   const fromClient = frames(true, (p, raw, op) => {
     if (!p) return write(u, c, raw);
     const text = p.toString();
+    if (INPUT_FOCUS) front(text);
     let m = null;
     if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)
       || text.includes('--playwright--set--content--')) {
