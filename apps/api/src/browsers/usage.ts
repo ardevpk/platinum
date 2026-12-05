@@ -84,7 +84,7 @@ async function sandboxBytes(sandboxId: string, since: Date): Promise<{ egress: n
 export async function browserUsage(b: { orgId: string; sandboxId: string | null; createdAt: Date }, cpu: number | null): Promise<BrowserUsage> {
   const prices = { egress: meterPrice(K.EGRESS_PRICE), residential: meterPrice(K.RESIDENTIAL_PRICE) };
   if (!b.sandboxId) {
-    return usageEstimate({ since: b.createdAt.toISOString(), cpu_seconds: 0, cost_breakdown_usd: { cpu: 0, ram: 0, storage: 0, requests: 0 } },
+    return usageEstimate({ since: b.createdAt.toISOString(), cpu_seconds: 0, cost_breakdown_usd: { cpu: 0, ram: 0, storage: 0, requests: 0, residential: 0 } },
       0, { egress: 0, residential: 0 }, prices);
   }
   const [billed, bytes] = await Promise.all([

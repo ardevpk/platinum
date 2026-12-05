@@ -302,7 +302,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 | Parameter | Effect |
 |---|---|
 | `since_ms` | Window start, epoch milliseconds |
-| `group=sandbox` | One row per sandbox, highest spend first |
+| `group=sandbox` | One row per sandbox, highest spend first. A row's spend is its compute, disk, requests and residential proxy. Egress counts only in the organization total. |
 | `series` | `hour` or `day` buckets. `hour` covers the last 24 hours by default. |
 
 ### Stored resources
