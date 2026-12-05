@@ -25,7 +25,7 @@ import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, 
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { cfgBool, K } from '../config';
+import { browserProxySaver, browserProxySaverAds, cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -528,10 +528,10 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null, launch = true,
+  follow?: (geo: Geo) => Fingerprint | null, launch = true, saver = false, ads = false,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch, saver, ads }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
@@ -595,12 +595,17 @@ async function initialize(
     // Chromium start), and the browser takes the restored path. The exit is still checked before
     // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
+    // The residential bytes saver (proxy.ts SAVER_SWITCHES), for an org that has it: decided once,
+    // here, so the create's env and any launch file written later carry the same switches.
+    const saver = proxy?.type === 'managed' && browserProxySaver(auth.orgId);
+    // Its ad and tracker sub-flag (adHosts.ts): the guest's /etc/hosts, written before the exit check.
+    const ads = saver && browserProxySaverAds(auth.orgId);
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     // console_events in the env as well, so every start and resume of the box keeps it.
     const envVars = withEnvSum({
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
-      ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
+      ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
     });
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
@@ -650,7 +655,7 @@ async function initialize(
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false, saver, ads);
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
@@ -658,7 +663,7 @@ async function initialize(
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy, saver, ads);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

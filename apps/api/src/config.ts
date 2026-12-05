@@ -214,7 +214,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+// proxySaver turns the residential bytes saver on or off for one org's managed-proxy
+// browsers (browserProxySaver); proxySaverAds its ad and tracker sub-flag (browserProxySaverAds).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'proxySaver', 'proxySaverAds']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -262,6 +264,10 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Browsers: the residential bytes saver for one org, browserProxySaver(), and its ad and
+  // tracker sub-flag, browserProxySaverAds().
+  'proxySaver',
+  'proxySaverAds',
 ]);
 
 /**
@@ -1052,6 +1058,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A browser (its sandbox is a warm fork, restored from the browser template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only, so its resume restores memory (Chromium and its open tabs alive) rather than cold-booting. Browsers only: other warm forks (Kortix pool forks of up to 8 GiB) keep disk-only stops. The host still falls back to disk-only when it cannot confirm the restore finished loading memory, or the fork carries no restore marker. A stop that asks memory "discard" never keeps it. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
+  'flags.browser_proxy_saver': { type: 'boolean', default: false, category: 'flags', description: 'Residential bytes saver for browsers on a managed proxy (browsers/proxy.ts SAVER_SWITCHES): Chromium starts with its own background fetches (the component updater and GCM, its push channel) pointed at a closed port in the guest, so they never cross the residential exit. Pages see the same browser: no Blink setting and no --disable-features (the template\'s own list stays the one Chromium keeps). Read at each create (the switches ride on the create\'s env), so it applies to browsers created after a change. OFF = every org, unless limits.org_overrides[orgId].proxySaver = true; ON = every org, unless that override is false.' },
+  'flags.browser_proxy_saver_ads': { type: 'boolean', default: false, category: 'flags', description: 'Sub-flag of the residential bytes saver (flags.browser_proxy_saver): a browser that has the saver also never sends requests to a built-in list of ad, ad-measurement and analytics-beacon hostnames (browsers/adHosts.ts). They resolve to an address inside the guest (its /etc/hosts), so the request fails at once and nothing crosses the residential exit. A page can tell those requests failed, as for any person\'s ad blocker, which is why it is a flag of its own. No effect without the saver. Read at each create. OFF = every org, unless limits.org_overrides[orgId].proxySaverAds = true; ON = every org, unless that override is false.' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
@@ -1563,6 +1571,8 @@ export const K = {
   APPS_ENABLED:     'flags.apps_enabled',
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
+  BROWSER_PROXY_SAVER: 'flags.browser_proxy_saver',
+  BROWSER_PROXY_SAVER_ADS: 'flags.browser_proxy_saver_ads',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
@@ -2404,6 +2414,38 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * The residential bytes saver for an org's browsers on a managed proxy (browsers/proxy.ts
+ * SAVER_SWITCHES): its explicit `proxySaver` override, else flags.browser_proxy_saver (default
+ * off). `true` turns it on for one org while the flag is off; `false` keeps one org off while it
+ * is on. Read at each create only: the switches ride on the create's env, so a browser keeps what
+ * it was created with across pauses and resumes.
+ */
+export function browserProxySaver(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { proxySaver?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.proxySaver; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_PROXY_SAVER);
+}
+
+/**
+ * The saver's ad and tracker sub-flag (browsers/adHosts.ts): only for an org that has the saver
+ * (browserProxySaver), then its explicit `proxySaverAds` override, else
+ * flags.browser_proxy_saver_ads (default off). Read at each create.
+ */
+export function browserProxySaverAds(orgId: string | null | undefined): boolean {
+  if (!orgId || !browserProxySaver(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { proxySaverAds?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.proxySaverAds; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_PROXY_SAVER_ADS);
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */

@@ -101,6 +101,8 @@ mock.module('../invmAgent', () => ({
       const answer = url === GEO_LOOKUP_URL ? proxyAnswer : exitCheckAnswer;
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
     }
+    // The residential bytes saver's ad and tracker hosts (browsers/proxy.ts adHostsCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('pt-saver-ads')) { guestCalls.push({ op: 'ads-hosts', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '448\n' }; }
     // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
     if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
@@ -627,6 +629,50 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   expect(probes[0].argv!.join(' ')).toContain('probe direct');
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
+
+dbTest('an org with the residential bytes saver starts its managed browsers with the saver switches (and its ad hosts with the sub-flag); others without', async () => {
+  await setFlag(true);
+  const { saverFlags } = await import('../browsers/proxy');
+  const { cfgJson } = await import('../config');
+  const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  await setConfig(K.ORG_OVERRIDES, { ...before, [orgA]: { ...((before[orgA] as object) ?? {}), proxySaver: true, proxySaverAds: true } }, 'browsers.int.test');
+  await loadConfig();
+  const envOf = () => calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars;
+  const quick = '--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic';
+  try {
+    bootState = 'running'; cdpUp = true;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.20","country":"US","timezone":"America/Chicago"}}';
+    // Quick path: the switches ride on the create's env, Chromium starts with them, no restart.
+    guestCalls.length = 0; calls.length = 0;
+    let r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBe(201);
+    expect(envOf().PT_BROWSER_LAUNCH_FLAGS).toBe([quick, ...saverFlags()].join(' '));
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+    // The ad hosts went in before the exit check: no request of the browser's can come before them.
+    const hostsAt = guestCalls.findIndex((g) => g.op === 'ads-hosts');
+    expect(hostsAt).toBeGreaterThanOrEqual(0);
+    expect(hostsAt).toBeLessThan(guestCalls.findIndex((g) => g.op === 'proxy-probe'));
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // No fingerprint: the geo goes in by a launch file and a restart, which carries them too.
+    guestCalls.length = 0; calls.length = 0;
+    r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' }, fingerprint: false });
+    expect(r.status).toBe(201);
+    expect(envOf().PT_BROWSER_LAUNCH_FLAGS).toBeUndefined();
+    const flags = guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))?.body ?? '';
+    expect(flags).toContain(saverFlags().join(' '));
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // Another org: the switches as before.
+    guestCalls.length = 0; calls.length = 0;
+    r = await call(orgB, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBe(201);
+    expect(envOf().PT_BROWSER_LAUNCH_FLAGS).toBe(quick);
+    expect(guestCalls.some((g) => g.op === 'ads-hosts')).toBe(false);
+    await call(orgB, 'DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, before, 'browsers.int.test');
+    await loadConfig();
+  }
+}, 30_000);
 
 dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit answers elsewhere', async () => {
   await setFlag(true);
