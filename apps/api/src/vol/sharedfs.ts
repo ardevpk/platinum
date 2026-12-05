@@ -27,8 +27,9 @@
 // advisory lock of the volume. Past it a mount is refused at once with 409
 // sharedfs_writers_full, never queued into a timeout.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { inOrder } from '../db/pipeline';
 import { volumeMounts } from '../db/schema';
 import { K, retiredNumber } from '../config';
 import { VolConflict } from './commits';
@@ -138,19 +139,36 @@ export function sharedfsSpecProblem(s: { mountPath: string; ref?: unknown; exclu
  * and the drive converter's flip all meet the cap here.
  */
 export async function admitSharedfsWriter(tx: Tx, volumeId: string, readOnly: boolean, exclude: string[] = []): Promise<void> {
-  if (readOnly) return;
+  const c = sharedfsWriterChecks(volumeId, readOnly, exclude);
+  if (c.queries.length) c.check(await Promise.all(inOrder(tx, c.queries)));
+}
+
+/**
+ * admitSharedfsWriter's lock and count, for a transaction that sends them in
+ * one batch (db/pipeline.ts inOrder): `queries` in this order (none for a
+ * read-only mount), then `check` with their answers in the same order, which
+ * throws what admitSharedfsWriter would. The count runs once the lock is held.
+ */
+export function sharedfsWriterChecks(volumeId: string, readOnly: boolean, exclude: string[] = []): { queries: SQL[]; check(rows: unknown[][]): void } {
+  if (readOnly) return { queries: [], check() {} };
   const cap = sharedfsWriterCap();
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sharedfs:' + volumeId}))`);
   const ex = exclude.length ? sql`AND id NOT IN (${sql.join(exclude.map((id) => sql`${id}`), sql`, `)})` : sql``;
-  const rows = await tx.execute(sql`
+  return {
+    queries: [
+      sql`SELECT pg_advisory_xact_lock(hashtext(${'sharedfs:' + volumeId}))`,
+      sql`
     SELECT count(*)::int AS n FROM volume_mounts
      WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND read_only = false
        AND state IN (${sql.join(SHAREDFS_LIVE_WRITER_STATES.map((st) => sql`${st}`), sql`, `)}) ${ex}
-  `) as Array<{ n: number }>;
-  const n = Number(rows[0]?.n ?? 0);
-  if (n >= cap) {
-    throw new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
-  }
+  `,
+    ],
+    check([, rows]) {
+      const n = Number((rows as Array<{ n: number }> | undefined)?.[0]?.n ?? 0);
+      if (n >= cap) {
+        throw new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
+      }
+    },
+  };
 }
 
 /** The mount states that hold a writer slot: a mount on a running box (or on its way on or off one). */

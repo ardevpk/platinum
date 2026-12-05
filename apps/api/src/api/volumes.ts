@@ -20,8 +20,8 @@ import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled, oneSyncMode } from '../config';
-import { enqueueHostCommand, enqueueHostCommandUnless } from '../hostCommandPolicy';
-import { inOrder } from '../db/pipeline';
+import { enqueueHostCommand, enqueueHostCommandUnless, hostCommandInsert } from '../hostCommandPolicy';
+import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
@@ -68,7 +68,7 @@ import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
-import { admitSharedfsWriter, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
+import { sharedfsWriterChecks, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { versionSharedfsWrite } from '../vol/sharedfsCheckpoint';
@@ -404,6 +404,10 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/', wrap(async (c) => {
     const auth = c.get('auth');
+    // Read beside the spend gate (one round trip, not two); asked only when
+    // the create turns out to want a shared volume (createFsType).
+    const servedP = sharedfsServed(db);
+    servedP.catch(() => {});
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
@@ -429,7 +433,7 @@ export const volumesRoute = new Hono<Env>()
     // explicit "sharedfs" where no host serves shared volumes is refused,
     // never made a block volume instead; a create that names no type is block
     // there, as before shared volumes.
-    const fsType = await createFsType(body, () => sharedfsServed(db));
+    const fsType = await createFsType(body, () => servedP);
     if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
     if (typeof fsType !== 'string') {
       return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
@@ -1942,10 +1946,20 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // Retrying the whole transaction on a dropped connection is safe because
     // of the replay check inside it: a first try whose COMMIT landed before
     // the drop leaves its row, and the second try answers with that row.
-    const out = await withRetry(() => db.transaction(async (tx: any) => {
-      const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
+    // Pipelined (db/pipeline.ts): the statements go out in batches, in the
+    // order they ran when each was awaited, so the server runs them in that
+    // order under the same locks; the attach waits four round trips to the
+    // database, not ten. A refusal found in a batch's answers throws, and the
+    // transaction rolls back whatever that batch wrote.
+    const out = await withRetry(() => pipelinedTransaction(db, async (tx: any) => {
+      // The live rows are read once the sandbox row is locked: the server
+      // runs the second statement after the first.
+      const [[locked], liveFirst] = await tx.send([
+        tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update'),
+        tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt))),
+      ]);
       if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) throw new VolConflict(409, 'sandbox_not_running', 'sandbox is not running');
-      let liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      let liveRows = liveFirst;
       // A held optional mount at this path is a request, not a device: this
       // attach takes the path over (a required attach, or a different one).
       const heldHere = liveRows.find((m: any) => isHeld(m) && volumeMountPathsOverlap(m.mountPath, mountPath));
@@ -1976,12 +1990,19 @@ export const sandboxVolumesRoute = new Hono<Env>()
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
       // A volume some sandbox boots from, or mounts exclusively, has one
-      // writer: rechecked under the lock a create takes for it.
-      await (await import('../vol/rootVolume')).assertAttachBeside(tx, prepared!.vol);
-      // A shared volume (vol/sharedfs.ts) is always a share from the host's
-      // client mount, and takes a writer slot when writable. A block mount is
-      // private whatever `share` says, and counts toward the private cap.
-      if (prepared!.sharedfs) await admitSharedfsWriter(tx, prepared!.vol.id, prepared!.readOnly);
+      // writer: rechecked under the lock a create takes for it
+      // (assertAttachBeside, in one batch). A shared volume (vol/sharedfs.ts)
+      // is always a share from the host's client mount, and takes a writer
+      // slot when writable (admitSharedfsWriter, in the same batch, its lock
+      // after the ownership release as before). A block mount is private
+      // whatever `share` says, and counts toward the private cap.
+      const { attachBesideChecks, releaseOwnershipQuery } = await import('../vol/rootVolume');
+      const beside = attachBesideChecks(prepared!.vol);
+      const release = prepared!.vol.deleteWithSandbox !== false ? [releaseOwnershipQuery(tx, prepared!.vol.id)] : [];
+      const writers = prepared!.sharedfs ? sharedfsWriterChecks(prepared!.vol.id, prepared!.readOnly) : null;
+      const checked = await tx.send([...beside.queries, ...release, ...(writers?.queries ?? [])]);
+      beside.check(checked.slice(0, beside.queries.length));
+      writers?.check(checked.slice(beside.queries.length + release.length));
       const shareCols = prepared!.sharedfs ? { ...SHAREDFS_SHARE_COLUMNS } : shareColumns(share);
       if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) throw privateMountRefusal(maxPrivate);
       const [row] = await tx.insert(volumeMounts).values({
@@ -1992,11 +2013,13 @@ export const sandboxVolumesRoute = new Hono<Env>()
         ...shareCols,
       }).returning();
       // A shared-volume attachment has no device: the host serves it from its client mount.
-      const cmd = prepared!.sharedfs
-        ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, sharedfsAttachPayload(row), tx)
-        : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
-            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) }, tx);
-      await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
+      const enq = prepared!.sharedfs
+        ? await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: SHARE_ATTACH_OP, payload: sharedfsAttachPayload(row) } as any, tx)
+        : await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: 'volume.mount', payload: { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) } } as any, tx);
+      const cmd = enq.id;
+      // The command, its id on the row and the COMMIT: one round trip.
+      await tx.send([enq.insert, tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id))], { commit: true });
       hostId = locked.hostId;
       return { row, cmd: cmd as string | null, replayed: false };
     }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
