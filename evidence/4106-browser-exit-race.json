@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-exit-race",
   "pr": 4106,
-  "commit": "9e682154f4a66369f83779b8be0f2d06c8d95b47",
+  "commit": "c50eebc811fac2e45150447035a55a7fa184e21a",
   "claim": "With flags.browser_exit_race a managed-proxy browser gets the faster of two residential exits: first navigation commit p50 1717 to 1165 ms headless, 2107 to 1152 ms headful on Dev.",
   "rollback": "Turn flags.browser_exit_race or limits.org_overrides[org].browserExitRace off: no race runs and grants read as before; a raced sandbox keeps its valid winner. Or revert this PR: the control plane then ignores residentialExitKey and grants the sandbox's own session.",
   "metrics": [
@@ -63,13 +63,53 @@
       "n": 39,
       "where": "dev",
       "source": "node ~/.cache/browser-boot-next/bench.mjs data/base.jsonl 10 hl,hf,hlp,hfp against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 10:58-11:08 UTC; light_timing.tls"
+    },
+    {
+      "name": "Kortix account config (managed US + saved profile + restricted CDP + headful): create answered, p50",
+      "unit": "ms",
+      "before": 5971,
+      "n": 27,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl"
+    },
+    {
+      "name": "Kortix account config: create answered, p90 (max 66355 ms; tail = guest disk wait, see PR body)",
+      "unit": "ms",
+      "before": 28705,
+      "n": 27,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl"
+    },
+    {
+      "name": "headless managed-US browser: create request to first load event, p50 (p90 12475 ms)",
+      "unit": "ms",
+      "before": 5932,
+      "n": 28,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl"
+    },
+    {
+      "name": "headful managed-US browser: create request to first load event, p50 (p90 11856 ms)",
+      "unit": "ms",
+      "before": 6148,
+      "n": 25,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl"
+    },
+    {
+      "name": "Kortix account config: the create's exit check through the profile's exit, p90 (traced)",
+      "unit": "ms",
+      "before": 16453,
+      "n": 11,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl; python3 tsteps.py data/trace-1240.jsonl"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/residentialExitRace.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/bbnexitrace_1796470122 mise exec bun@1.4.2 -- bun test src/residentialExitRace.int.test.ts src/residentialSession.profile.int.test.ts (6 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/bbn4106_1796473503 mise exec bun@1.4.2 -- scripts/test-files.sh over 21 residential, browser and sandbox-create integration files, 1 at a time: 0 failed; residentialExitRace.int.test.ts 4 pass, residentialSession.profile.int.test.ts 2 pass",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With residentialGrants.ts's grant key and race wait put back to main's: 2 of 4 fail; the grant carried session e0d47eba instead of the winner's ee62bec3, and answered after 6 ms instead of waiting for the race's deadline."
@@ -98,12 +138,19 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/checks_browsers_exit_race.py::browsers.exit_race",
+      "id": "verify/giga/checks_browsers_exit_race.py::browsers.exit_race_switch",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check browsers.exit_race on this PR head's bench lane (needs the target's operator credential and a residential provider, else Skip); the merge waits for it to pass",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.exit_race_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261205T122631-1c0592",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On gh/main the check's first step, PATCH /internal/admin/org-overrides/:orgId {set: {browserExitRace: true}}, is refused with 400 (config.ts patchOrgOverride: the field is not patchable), and no sandbox would record residentialExitKey."
+      "without_change": "With apps/api/src/config.ts put back to gh/main's, the same run: FAIL, PATCH org-overrides {set: {browserExitRace: true}} -> 400: field \"browserExitRace\" is not patchable (run 20261205T122643-20be18)."
+    },
+    {
+      "id": "verify/giga/test_browsers_exit_race.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_exit_race: 5 tests OK (passes on the contract, restores the org's value, fails where the field is not patchable or a non-boolean is stored)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -117,6 +164,10 @@
   ],
   "not_measured": [
     {
+      "what": "dynamic test browsers.exit_race (heavy: real browsers, a residential provider) on the load lane",
+      "why": "It needs browser hosts and a residential provider, which a local API has not, and Dev runs main. It runs on this PR's lane pass; until then only the light browsers.exit_race_switch has run."
+    },
+    {
       "what": "the race on a deployed build through the org override",
       "why": "Dev deploys main only, so the flag can be switched on there only after merge; the A/B emulated the race with two browsers per round instead."
     },
@@ -127,6 +178,10 @@
     {
       "what": "pre-prod gate run on this head",
       "why": "The gate runs on the bench lane once this PR's turn comes; the flag is off there, so it measures the flag-off path."
+    },
+    {
+      "what": "the Kortix account config with the flag on",
+      "why": "A profile browser keeps its profile's exit and is never raced. Its 4-63 s tail is the guest waiting on its disk: create time follows guest io pressure (45 % at 9 s, 94 % at 55 s, 82-98 % in 5 creates that failed 502 on the profile load; bench5/snap.sh 13:07-13:20 UTC)."
     }
   ]
 }
