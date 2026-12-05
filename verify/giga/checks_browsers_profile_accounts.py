@@ -14,9 +14,10 @@ null clears it. No operator credential and no grant: Skip.
 `browsers.profile_exclusive` starts real browsers, with the same grant: an exclusive create from a profile
 holds it (the profile reads exclusive_browser_id), and a second create from it, exclusive or not, is 409
 profile_in_use naming the holder. Once the holder is deleted the profile is free; its GET keeps answering
-with usage.final turning true within FINAL_WAIT_S; and GET /v1/billing/events?include=browser names the
-browser on its sandbox's charges when the feed has one (a charge settles some minutes after it is metered,
-so a feed without one is noted, not failed).
+with usage.final turning true within FINAL_WAIT_S; the profile's usage (GET /v1/browsers/profiles/{id}/usage)
+counts that browser and at least its egress bytes; and GET /v1/billing/events?include=browser names the
+browser and its profile on its sandbox's charges when the feed has one (a charge settles some minutes after
+it is metered, so a feed without one is noted, not failed).
 """
 import concurrent.futures as cf
 import os
@@ -169,7 +170,7 @@ def _granted(ctx, tag):
 
 @check("browsers.profile_exclusive", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_profile_exclusive(ctx):
-    """exclusive: one browser holds a profile, a second create is 409 naming it, the delete frees it; usage.final turns true; include=browser names it."""
+    """exclusive: one browser holds a profile, a second create is 409 naming it, the delete frees it; usage.final turns true; the profile's usage counts it; include=browser names it."""
     with browsers_on(ctx), failure_metric(ctx):
         _exclusive(ctx)
 
@@ -216,12 +217,23 @@ def _exclusive(ctx):
             raise Fail(f"usage.final still false {FINAL_WAIT_S} s after the delete")
         ctx.metric("usage_final_after_delete_s", round(final_s))
 
+        # The profile's network use counts its deleted browser, and at least that browser's bytes.
+        code, pu, _ = ctx.req("GET", f"/v1/browsers/profiles/{pid}/usage")
+        if code != 200 or not isinstance(pu, dict) or pu.get("profile_id") != pid:
+            raise Fail(f"GET /v1/browsers/profiles/{pid}/usage -> {code}: {str(pu)[:160]}")
+        if not isinstance(pu.get("browsers"), int) or pu["browsers"] < 1:
+            raise Fail(f"the profile's usage counts {pu.get('browsers')!r} browsers, wanted at least its deleted holder")
+        for k in ("egress_bytes", "residential_bytes"):
+            if not isinstance(pu.get(k), int) or pu[k] < int(usage.get(k) or 0):
+                raise Fail(f"the profile's usage {k}={pu.get(k)!r} is less than its one browser's {usage.get(k)!r}")
+        ctx.metric("profile_usage_browsers", pu["browsers"])
+
         code, feed, _ = ctx.req("GET", "/v1/billing/events?include=browser&limit=500")
         if code != 200 or not isinstance(feed, dict) or not isinstance(feed.get("events"), list):
             raise Fail(f"GET /v1/billing/events?include=browser -> {code}: {str(feed)[:160]}")
         named = [e for e in feed["events"] if e.get("sandbox_id") == sid]
-        if any(e.get("browser") != {"id": bid, "metadata": {"giga_run": tag}} for e in named):
-            raise Fail(f"a charge of the browser's sandbox names {named[0].get('browser')!r}, wanted {bid} with its tags")
+        if any(e.get("browser") != {"id": bid, "metadata": {"giga_run": tag}, "profile_id": pid} for e in named):
+            raise Fail(f"a charge of the browser's sandbox names {named[0].get('browser')!r}, wanted {bid} with its tags and profile {pid}")
         if not named:
             ctx.note("no settled charge of the browser's sandbox in the first page of the feed yet")
         ctx.metric("browser_charges_named", len(named))

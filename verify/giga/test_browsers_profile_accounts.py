@@ -144,9 +144,9 @@ class ExternalIdCheck(unittest.TestCase):
 class FakeBrowsersApi:
     """Profiles, browsers with an exclusive hold, usage.final and the billing feed, in memory."""
 
-    def __init__(self, *, holds=True):
+    def __init__(self, *, holds=True, profile_usage=True):
         self.holds, self.n, self.holder, self.deleted = holds, 0, {}, set()
-        self.browsers = {}
+        self.browsers, self.profile_usage = {}, profile_usage
 
     def handle(self, method, path, body, headers):
         u = urllib.parse.urlparse(path)
@@ -157,6 +157,12 @@ class FakeBrowsersApi:
         if u.path == "/v1/browsers/profiles" and method == "POST":
             self.n += 1
             return 201, {"id": f"bpf_{self.n}"}
+        if u.path.startswith("/v1/browsers/profiles/") and u.path.endswith("/usage"):
+            pid = u.path.split("/")[-2]
+            if not self.profile_usage:
+                return 404, {"error": "not found"}
+            mine = [b for b in self.browsers.values() if b["profile_id"] == pid]
+            return 200, {"profile_id": pid, "estimate": True, "browsers": len(mine), "egress_bytes": 2048 * len(mine), "residential_bytes": 0}
         if u.path.startswith("/v1/browsers/profiles/"):
             pid = u.path.rsplit("/", 1)[-1]
             return 200, ({"id": pid, "deleted": True} if method == "DELETE" else {"id": pid, "exclusive_browser_id": self.holder.get(pid)})
@@ -166,12 +172,12 @@ class FakeBrowsersApi:
                 return 409, {"error": "held", "code": "profile_in_use", "browser_id": self.holder[pid]}
             self.n += 1
             bid, sid = f"brw_{self.n}", f"sbx_{self.n}"
-            self.browsers[bid] = {"sid": sid, "metadata": body.get("metadata") or {}}
+            self.browsers[bid] = {"sid": sid, "metadata": body.get("metadata") or {}, "profile_id": pid}
             if self.holds and body.get("exclusive"):
                 self.holder[pid] = bid
             return 201, {"id": bid, "sandbox_id": sid, "status": "running", "cdp_url": "wss://x"}
         if u.path == "/v1/billing/events":
-            return 200, {"events": [{"id": "be_1", "sandbox_id": b["sid"], "browser": {"id": bid, "metadata": b["metadata"]}}
+            return 200, {"events": [{"id": "be_1", "sandbox_id": b["sid"], "browser": {"id": bid, "metadata": b["metadata"], "profile_id": b["profile_id"]}}
                                     for bid, b in self.browsers.items()], "next_cursor": None}
         if u.path.startswith("/v1/browsers/brw_"):
             bid = u.path.rsplit("/", 1)[-1]
@@ -179,7 +185,7 @@ class FakeBrowsersApi:
                 self.deleted.add(bid)
                 self.holder = {k: v for k, v in self.holder.items() if v != bid}
                 return 200, {"id": bid, "status": "deleted"}
-            return 200, {"id": bid, "usage": {"final": bid in self.deleted}}
+            return 200, {"id": bid, "usage": {"final": bid in self.deleted, "egress_bytes": 2048, "residential_bytes": 0}}
         return 404, {"error": "not faked"}
 
 
@@ -206,6 +212,12 @@ class ExclusiveCheck(unittest.TestCase):
         c._exclusive(ctx)
         self.assertEqual(ctx.metrics["browser_charges_named"], 1)
         self.assertIn("usage_final_after_delete_s", ctx.metrics)
+        self.assertEqual(ctx.metrics["profile_usage_browsers"], 1)
+
+    def test_fails_without_the_profile_usage(self):
+        with self.assertRaises(Fail) as e:
+            c._exclusive(BrowserCtx(FakeBrowsersApi(profile_usage=False)))
+        self.assertIn("/usage -> 404", str(e.exception))
 
     def test_fails_without_the_hold(self):
         with self.assertRaises(Fail) as e:
