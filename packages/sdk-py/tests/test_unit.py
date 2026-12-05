@@ -2788,7 +2788,7 @@ def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
 
 
 # ── exec_reply_cut: the command ran, so it is never sent again ─────────────
-# The API answers 502 exec_reply_cut when the command ran and its reply was cut
+# The API answers 500 exec_reply_cut when the command ran and its reply was cut
 # on the way back. Sending the call again runs the command again, so
 # ``command_ran: True`` wins over any other retry signal (_retry.should_retry).
 
@@ -2803,7 +2803,7 @@ def test_exec_reply_cut_is_raised_after_one_request():
 
     def handler(req):
         calls.append(req)
-        return httpx.Response(502, json=_REPLY_CUT)
+        return httpx.Response(500, json=_REPLY_CUT)
     with pytest.raises(ServerError) as ei:
         Sandbox(make_client(handler), "sbx_1").sh("echo run >> /tmp/runs")
     assert len(calls) == 1
@@ -2813,8 +2813,8 @@ def test_exec_reply_cut_is_raised_after_one_request():
 
 @pytest.mark.parametrize("status,body,headers", [
     (503, {"code": "exec_reply_cut", "command_ran": True}, {}),
-    (502, _REPLY_CUT, {"should-retry": "true"}),
-    (502, {**_REPLY_CUT, "retryable": True}, {}),
+    (500, _REPLY_CUT, {"should-retry": "true"}),
+    (500, {**_REPLY_CUT, "retryable": True}, {}),
 ])
 def test_command_ran_is_not_retried_where_status_or_header_alone_would_be(status, body, headers):
     calls = []
@@ -2832,6 +2832,28 @@ def test_command_ran_is_not_retried_where_status_or_header_alone_would_be(status
     calls.clear()
     with pytest.raises(PlatinumError):
         run(go())
+    assert len(calls) == 1
+
+
+def test_a_500_on_post_exec_is_never_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json={"error": "internal error", "code": "internal"})
+    with pytest.raises(ServerError):
+        Sandbox(make_client(handler), "sbx_1").exec("true")
+    assert len(calls) == 1
+
+
+def test_command_ran_true_on_an_idempotent_502_is_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(502, json=_REPLY_CUT)
+    with pytest.raises(ServerError):
+        make_client(handler).request("GET", "/v1/sandboxes/sbx_1")
     assert len(calls) == 1
 
 

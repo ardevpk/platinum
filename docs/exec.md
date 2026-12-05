@@ -208,7 +208,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 | `413` | `output_too_large` | `stdout` and `stderr` passed 16 MiB. The command has run. `max_bytes` holds the limit. |
 | `413` | `code_too_large` | The code sent to a `context` is over 64 KiB. |
 | `429` | `rate_limited` | Over 50 calls per second. Retry after `Retry-After`. |
-| `502` | `exec_reply_cut` | The command ran, but its reply was cut on the way back, so its output and exit code are lost. `command_ran` is `true`. It was not run again, and sending the call again runs it again. |
+| `500` | `exec_reply_cut` | The command ran, but its reply was cut on the way back, so its output and exit code are lost. `command_ran` is `true`. It was not run again, and sending the call again runs it again. |
 | `504` | `exec_timeout` | The sandbox did not answer in time. The command can still be running, so check before you send it again. |
 
 An `exec` call with [long commands](#run-a-command-for-up-to-290-s) has already sent `200`. It reports these errors in the body, with the same `code`.

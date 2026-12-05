@@ -1703,8 +1703,13 @@ export function isExecReplyCut(err: unknown): boolean {
   return rpcReplyStarted(err) && !isRpcReplyTooLarge(err) && !EXEC_RETRY_NEVER.test(execErrorText(err));
 }
 
-/** HTTP status of exec_reply_cut. */
-export const EXEC_REPLY_CUT_STATUS = 502;
+/**
+ * HTTP status of exec_reply_cut. 500, not 502: Cloudflare in front of the API
+ * replaces a 502's body with its own text/plain "error code: 502" (and a 504's
+ * with nothing), which would hide `command_ran: true` from every caller; a
+ * 500's body passes through. Not 503, which tells clients to retry.
+ */
+export const EXEC_REPLY_CUT_STATUS = 500;
 
 /** One line of an exec transport error, for the journal. */
 const execLogText = (e: any): string => String(e?.message ?? e).replace(/\s+/g, ' ').trim().slice(0, 160);
@@ -13310,7 +13315,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
  * its body. A streamed call has sent its 200 before this exists, so it writes
  * the body alone (streamedExecOutcome).
  */
-type ExecOutcome = { status: 200 | 404 | 409 | 413 | 502 | 504; body: Record<string, unknown> };
+type ExecOutcome = { status: 200 | 404 | 409 | 413 | 500 | 502 | 504; body: Record<string, unknown> };
 
 /** The sandbox and command one /exec runs, once the route's guards have passed. */
 type ExecRun = {

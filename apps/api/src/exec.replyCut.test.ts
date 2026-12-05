@@ -9,7 +9,7 @@
 // caller got 200 from a SECOND run. Reproduced for an org with no setting: an
 // 8 MiB reply cut mid-body gave enqueued=1 and the second run's 200.
 //
-// Now: a cut after the host answered is 502 exec_reply_cut, command_ran: true,
+// Now: a cut after the host answered is 500 exec_reply_cut, command_ran: true,
 // retryable: false, and nothing is sent again. A failure before the host
 // answered (a reset before any response byte, a host 502 from its dial) is
 // re-sent through the queue exactly as before.
@@ -151,13 +151,13 @@ const exec = (timeout_ms = 30_000, org = ORG) => app.request(`/v1/sandboxes/${SB
 
 function expectReplyCut(status: number, body: any) {
   expect({ status, code: body.code, command_ran: body.command_ran, retryable: body.retryable })
-    .toEqual({ status: 502, code: 'exec_reply_cut', command_ran: true, retryable: false });
+    .toEqual({ status: 500, code: 'exec_reply_cut', command_ran: true, retryable: false });
   expect(body.error).toContain('not run again');
   expect(body.result).toBeUndefined();
 }
 
 describe('POST /exec, an org with no setting', () => {
-  test('a small reply cut mid-body after the 200: one run, 502 exec_reply_cut, nothing re-queued', async () => {
+  test('a small reply cut mid-body after the 200: one run, 500 exec_reply_cut, nothing re-queued', async () => {
     const f = reply(200 * 1024);
     mode = { kind: 'cut', frame: f, send: 64 * 1024, chunked: false };
     const res = await exec();
@@ -167,7 +167,7 @@ describe('POST /exec, an org with no setting', () => {
     expect({ hostRuns, enqueued }).toEqual({ hostRuns: 1, enqueued: 0 });   // before: enqueued 1, 200 "second run"
   });
 
-  test('an 8 MiB reply, chunked as the host sends it, cut after 2 MiB: one run, 502 exec_reply_cut', async () => {
+  test('an 8 MiB reply, chunked as the host sends it, cut after 2 MiB: one run, 500 exec_reply_cut', async () => {
     mode = { kind: 'cut', frame: reply(8 * MiB), send: 2 * MiB, chunked: true };
     const res = await exec();
     const body: any = await res.json();
@@ -228,7 +228,7 @@ describe('the other routes on the same transport', () => {
       body: JSON.stringify({ code: 'open("/tmp/runs","a").write("1")', lang: 'python' }),
     });
     console.log(`[exec-reply-cut] run-code cut -> status=${res.status} hostRuns=${hostRuns}`);
-    expect(res.status).toBe(502);
+    expect(res.status).toBe(502);   // run-code's own "exec failed"
     expect(hostRuns).toBe(1);   // before: 2, the retry ran the cell again
   });
 

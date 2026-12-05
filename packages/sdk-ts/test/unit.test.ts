@@ -1409,7 +1409,7 @@ test('browsers: create sends max_duration_minutes and on_expire, and limits() re
   expect(l.prices).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
 });
 
-// The API answers 502 exec_reply_cut when the command ran and its reply was cut
+// The API answers 500 exec_reply_cut when the command ran and its reply was cut
 // on the way back (sandboxes.ts isExecReplyCut). Sending the call again runs
 // the command again, so the SDK never does: `command_ran: true` wins over any
 // other retry signal (retry.ts shouldRetry).
@@ -1419,8 +1419,8 @@ describe('exec_reply_cut: the command ran, so it is never sent again', () => {
     code: 'exec_reply_cut', retryable: false, command_ran: true,
   };
 
-  test('POST /exec 502 exec_reply_cut: one request, thrown with code and command_ran', async () => {
-    const { dn, calls } = client(() => json(502, cut));
+  test('POST /exec 500 exec_reply_cut: one request, thrown with code and command_ran', async () => {
+    const { dn, calls } = client(() => json(500, cut));
     let err: unknown;
     try { await new Sandbox(dn, 'sbx_1').sh('echo run >> /tmp/runs'); } catch (e) { err = e; }
     expect(calls.length).toBe(1);
@@ -1432,13 +1432,20 @@ describe('exec_reply_cut: the command ran, so it is never sent again', () => {
   test('command_ran: true is not retried even where the status or a header alone would be', async () => {
     for (const [label, res] of [
       ['503 without retryable', () => json(503, { code: 'exec_reply_cut', command_ran: true })],
-      ['Should-Retry: true', () => json(502, cut, { 'should-retry': 'true' })],
-      ['retryable: true', () => json(502, { ...cut, retryable: true })],
+      ['Should-Retry: true', () => json(500, cut, { 'should-retry': 'true' })],
+      ['retryable: true', () => json(500, { ...cut, retryable: true })],
+      ['GET (idempotent) 502', () => json(502, cut)],
     ] as Array<[string, () => Response]>) {
       const { dn, calls } = client(res);
       await expect(new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'echo run >> /tmp/runs'])).rejects.toBeInstanceOf(PlatinumError);
       expect([label, calls.length]).toEqual([label, 1]);
     }
+  });
+
+  test('a 500 on POST /exec is never retried, with or without command_ran', async () => {
+    const { dn, calls } = client(() => json(500, { error: 'internal error', code: 'internal' }));
+    await expect(new Sandbox(dn, 'sbx_1').exec('true')).rejects.toBeInstanceOf(ServerError);
+    expect(calls.length).toBe(1);
   });
 
   test('command_ran: false (refused before running) keeps the retry it had', async () => {
