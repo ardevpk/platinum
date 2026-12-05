@@ -2835,6 +2835,29 @@ def test_command_ran_is_not_retried_where_status_or_header_alone_would_be(status
     assert len(calls) == 1
 
 
+_TRANSPORT_LOST = {
+    "error": "exec lost its connection to the sandbox after the command was sent",
+    "code": "exec_transport", "retryable": False, "command_ran": None,
+}
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (500, _TRANSPORT_LOST, {}),
+    (503, {"code": "exec_transport", "command_ran": None}, {}),
+    (500, _TRANSPORT_LOST, {"should-retry": "true"}),
+])
+def test_exec_transport_command_ran_null_is_sent_once(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+    assert ei.value.code == "exec_transport"
+
+
 def test_a_500_on_post_exec_is_never_retried():
     calls = []
 

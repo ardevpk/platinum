@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 const root = await mkdtemp(join(tmpdir(), 'pt-vsock-session-'));
 const previousVmDataRoot = process.env.PT_VM_DATA_ROOT;
 process.env.PT_VM_DATA_ROOT = root;
-const { _openSessionForTests, readFileStream, writeFileStream, VSOCK_SESSION_BUFFER_BYTES, execInvm, rpcReplyStarted } = await import('./invmAgent');
+const { _openSessionForTests, readFileStream, writeFileStream, VSOCK_SESSION_BUFFER_BYTES, execInvm, rpcReplyStarted, rpcRequestDelivered } = await import('./invmAgent');
 const servers: Server[] = [];
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
@@ -425,7 +425,7 @@ test('writeFileStream refuses a mis-sized source, a guest error and an abort, ca
   expect(stalledCancelled).toBe(true);
 });
 
-test('exec on the same-box path: an error after the guest\'s first reply byte is marked begun (exec never re-sends it); a close before any byte is not', async () => {
+test('exec on the same-box path: an error after the guest\'s first reply byte is marked begun; a close after the request, before any byte, is marked delivered (exec re-sends neither)', async () => {
   // The guest writes an exec reply only once the command has exited (invm-agent
   // doExec), so any byte of it means the command ran.
   const guest = (cutAfter: number | null) => (socket: Socket) => {
@@ -446,5 +446,5 @@ test('exec on the same-box path: an error after the guest\'s first reply byte is
   await listen('sbx_exec_closed_before_bytes', guest(null));
   const early = await execInvm('sbx_exec_closed_before_bytes', ['true'], 2_000).then(() => null, (e: unknown) => e);
   expect(early).toBeTruthy();
-  expect(rpcReplyStarted(early)).toBe(false);
+  expect([rpcReplyStarted(early), rpcRequestDelivered(early)]).toEqual([false, true]);
 });

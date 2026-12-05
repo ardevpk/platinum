@@ -60,32 +60,48 @@ export class RpcReplyTooLarge extends Error {
 const HOST_OVERSIZED_REPLY = /\boversized framed reply (\d+)/;
 
 /**
- * Set on an error thrown while reading a guest RPC reply that had already begun
- * to arrive: the proxy path after the host's 2xx status line, the same-box path
- * after the guest's first reply byte. The guest answers an `exec` only once the
- * command has exited (invm-agent doExec, then the frame), and the host agent
- * writes its status line only once it holds that whole frame (vsockrpc.go:
- * http.Error before it, w.Write(reply) after it). So past this point the
- * command ran, and the failure (a reset, a short body) is in carrying its
- * answer back. The error is otherwise untouched (same object, name, message and
- * code), so every caller that reads those reads what it always did; exec reads
- * the mark (rpcReplyStarted) and never sends the command again.
+ * How far a failed guest RPC got, set on the error it threw. The guest answers
+ * an `exec` only once the command has exited (invm-agent doExec, then the
+ * frame). The host agent's /v1/vsock-rpc handler (vsockrpc.go) dials the
+ * guest, writes the request, reads the reply's 4-byte header, then its body,
+ * and refuses each step with its own 502 text ("vsock dial:", "vsock write:",
+ * "vsock read header:", "vsock read body:"); it writes a 2xx only once it holds
+ * the whole frame.
  *
- * Not set for the proxy path's own deadline (an abort), the reply cap
- * (RpcReplyTooLarge) or the body budget's refusal (BodyBudgetExhausted): each
- * keeps its own answer. The same-box session's deadline ("idle timeout") may
- * carry it; exec's classifier reads a timeout first, as it always has.
+ * - rpcReplyStarted: the reply had begun. The proxy path after the host's 2xx
+ *   or its "vsock read body:" 502 (it had read the header), the same-box path
+ *   after the guest's first byte. The command ran.
+ * - rpcRequestDelivered: the request reached the guest and no reply byte came
+ *   back. The host's "vsock read header:" 502 (its write had succeeded), or the
+ *   same-box path once its send completed. The command may have run.
+ *
+ * Unmarked: the dial and the write, where nothing ran. The error is otherwise
+ * untouched (same object, name, message and code), so every caller that reads
+ * those reads what it always did; exec reads the marks and never sends a marked
+ * command again. Not set for the proxy path's own deadline (an abort), the reply
+ * cap (RpcReplyTooLarge) or the body budget's refusal (BodyBudgetExhausted). The
+ * same-box session's deadline ("idle timeout") may carry one; exec's classifier
+ * reads a timeout first, as it always has.
  */
 const REPLY_STARTED = Symbol('rpcReplyStarted');
-export function rpcReplyStarted(e: unknown): boolean {
-  return !!e && typeof e === 'object' && (e as Record<symbol, unknown>)[REPLY_STARTED] === true;
-}
-function markReplyStarted(e: unknown): unknown {
+const REQUEST_DELIVERED = Symbol('rpcRequestDelivered');
+const hasMark = (e: unknown, mark: symbol): boolean =>
+  !!e && typeof e === 'object' && (e as Record<symbol, unknown>)[mark] === true;
+export function rpcReplyStarted(e: unknown): boolean { return hasMark(e, REPLY_STARTED); }
+export function rpcRequestDelivered(e: unknown): boolean { return hasMark(e, REQUEST_DELIVERED); }
+function markRpcError(e: unknown, mark: symbol): unknown {
   if (e instanceof RpcReplyTooLarge || e instanceof BodyBudgetExhausted) return e;
-  if (!e || typeof e !== 'object') return Object.defineProperty(new Error(String(e)), REPLY_STARTED, { value: true });
-  try { Object.defineProperty(e, REPLY_STARTED, { value: true }); } catch { /* a frozen error stays unmarked */ }
+  if (!e || typeof e !== 'object') return Object.defineProperty(new Error(String(e)), mark, { value: true });
+  try { Object.defineProperty(e, mark, { value: true }); } catch { /* a frozen error stays unmarked */ }
   return e;
 }
+const markReplyStarted = (e: unknown) => markRpcError(e, REPLY_STARTED);
+const markRequestDelivered = (e: unknown) => markRpcError(e, REQUEST_DELIVERED);
+
+/** vsockrpc.go's 502 after its write to the guest succeeded, before any reply byte. */
+const HOST_READ_HEADER_FAILED = /^vsock read header: /;
+/** vsockrpc.go's 502 after it read the reply's header: the guest had begun answering. */
+const HOST_READ_BODY_FAILED = /^vsock read body: /;
 
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
@@ -2040,7 +2056,11 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
         const text = await r.text().catch(() => '');
         const over = r.status === 502 ? HOST_OVERSIZED_REPLY.exec(text) : null;
         if (over) throw new RpcReplyTooLarge(`vsock-rpc proxy ${r.status}: ${text}`, Number(over[1]));
-        throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+        const failed = new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+        // The host says how far it got (rpcRequestDelivered / rpcReplyStarted).
+        if (r.status === 502 && HOST_READ_BODY_FAILED.test(text)) throw markReplyStarted(failed);
+        if (r.status === 502 && HOST_READ_HEADER_FAILED.test(text)) throw markRequestDelivered(failed);
+        throw failed;
       }
       // A 2xx: the host holds the guest's whole reply (rpcReplyStarted).
       try { return await readRpcReply<T>(r, { signal: ctl.signal }); }
@@ -2215,13 +2235,17 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
 async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
   if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs);
   const sess = await openSession(sandboxId, timeoutMs);
+  let sent = false;
   try {
     await sess.send(jsonHeader(body));
+    sent = true;
     // Same budget as the proxy path (readRpcReply), its wait bounded by this RPC's deadline.
     return await sess.readJSON<T>(undefined, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)));
   } catch (e) {
-    // Any byte from the guest is its reply to this request (rpcReplyStarted).
-    throw sess.buffered().peak > 0 ? markReplyStarted(e) : e;
+    // Any byte from the guest is its reply to this request (rpcReplyStarted);
+    // a sent request with none back may have run (rpcRequestDelivered).
+    if (sess.buffered().peak > 0) throw markReplyStarted(e);
+    throw sent ? markRequestDelivered(e) : e;
   } finally {
     sess.close();
   }

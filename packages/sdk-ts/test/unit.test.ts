@@ -1442,6 +1442,21 @@ describe('exec_reply_cut: the command ran, so it is never sent again', () => {
     }
   });
 
+  test('exec_transport (command_ran: null, may have run) is sent once, even where the status or a header alone would retry', async () => {
+    const lost = { error: 'exec lost its connection to the sandbox after the command was sent', code: 'exec_transport', retryable: false, command_ran: null };
+    for (const [label, res] of [
+      ['500 as the API sends it', () => json(500, lost)],
+      ['503 without retryable', () => json(503, { code: 'exec_transport', command_ran: null })],
+      ['Should-Retry: true', () => json(500, lost, { 'should-retry': 'true' })],
+    ] as Array<[string, () => Response]>) {
+      const { dn, calls } = client(res);
+      let err: unknown;
+      try { await new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'echo run >> /tmp/runs']); } catch (e) { err = e; }
+      expect([label, calls.length]).toEqual([label, 1]);
+      expect([label, (err as PlatinumError).code]).toEqual([label, 'exec_transport']);
+    }
+  });
+
   test('a 500 on POST /exec is never retried, with or without command_ran', async () => {
     const { dn, calls } = client(() => json(500, { error: 'internal error', code: 'internal' }));
     await expect(new Sandbox(dn, 'sbx_1').exec('true')).rejects.toBeInstanceOf(ServerError);

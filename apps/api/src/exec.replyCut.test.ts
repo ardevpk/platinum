@@ -10,9 +10,12 @@
 // 8 MiB reply cut mid-body gave enqueued=1 and the second run's 200.
 //
 // Now: a cut after the host answered is 500 exec_reply_cut, command_ran: true,
-// retryable: false, and nothing is sent again. A failure before the host
-// answered (a reset before any response byte, a host 502 from its dial) is
-// re-sent through the queue exactly as before.
+// retryable: false, and nothing is sent again. The same holds for the host's own
+// 502s once its write to the guest had succeeded: "vsock read header:" (no reply
+// byte yet: 500 exec_transport, command_ran: null) and "vsock read body:" (the
+// guest had begun answering: exec_reply_cut). A failure before that (a reset
+// before any response byte, the host's "vsock dial:" / "vsock write:") is re-sent
+// through the queue exactly as before.
 //
 // Drives the REAL /exec and /run-code handlers and the REAL guest RPC client
 // (execInvm -> rpcJSONViaProxy -> readRpcReply) against a stand-in host agent
@@ -26,6 +29,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { hostA_CERT, hostA_KEY } from './orgSecrets/testCerts';
 
 const MiB = 1024 * 1024;
@@ -80,11 +84,11 @@ mock.module('./api/_helpers', () => ({
   waitForCommand: async () => ({ result: { ok: true, stdout: 'second run\n', exit_code: 0 }, errorMessage: null }),
 }));
 
-const { sandboxesRoute, isRetryableExecFailure, isExecReplyCut } = await import('./api/sandboxes');
+const { sandboxesRoute, isRetryableExecFailure, isExecReplyCut, isExecOutcomeUnknown } = await import('./api/sandboxes');
 const { apiOnError } = await import('./apiOnError');
 const { ensureErrorCode } = await import('./apiError');
 const { K, __setConfigValueForTest } = await import('./config');
-const { rpcReplyStarted } = await import('./invmAgent');
+const { rpcReplyStarted, rpcRequestDelivered } = await import('./invmAgent');
 __setConfigValueForTest(K.ORG_OVERRIDES, { [LONG_ORG]: { execLongStream: true } });
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -201,6 +205,43 @@ describe('POST /exec, an org with no setting', () => {
     expect(enqueued).toBe(1);
   });
 
+  test('host 502 "vsock read header: … connection reset" (request written, no reply byte): 500 exec_transport, command_ran null, not re-queued', async () => {
+    mode = { kind: 'host-502', text: 'vsock read header: read unix @->/var/platinum/data/vms/x/vsock.sock: read: connection reset by peer\n' };
+    const res = await exec();
+    const body: any = await res.json();
+    console.log(`[exec-reply-cut] host read-header reset -> status=${res.status} code=${body.code} enqueued=${enqueued}`);
+    expect({ status: res.status, code: body.code, command_ran: body.command_ran, retryable: body.retryable })
+      .toEqual({ status: 500, code: 'exec_transport', command_ran: null, retryable: false });
+    expect('command_ran' in body).toBe(true);
+    expect({ hostRuns, enqueued }).toEqual({ hostRuns: 1, enqueued: 0 });   // before: enqueued 1, 200 "second run"
+  });
+
+  test('host 502 "vsock read header: EOF" is exec_transport too (was a 504 "timed out")', async () => {
+    mode = { kind: 'host-502', text: 'vsock read header: EOF\n' };
+    const res = await exec();
+    const body: any = await res.json();
+    expect([res.status, body.code, body.command_ran, enqueued]).toEqual([500, 'exec_transport', null, 0]);
+  });
+
+  test('host 502 "vsock read body: … connection reset" (the guest had begun answering): 500 exec_reply_cut, not re-queued', async () => {
+    mode = { kind: 'host-502', text: 'vsock read body: read unix @->/var/platinum/data/vms/x/vsock.sock: read: connection reset by peer\n' };
+    const res = await exec();
+    expectReplyCut(res.status, await res.json());
+    expect(enqueued).toBe(0);
+  });
+
+  test('host 502 "vsock write: … connection reset" (nothing delivered) is still re-sent through the queue', async () => {
+    mode = { kind: 'host-502', text: 'vsock write: write unix @->/var/platinum/data/vms/x/vsock.sock: write: connection reset by peer\n' };
+    const res = await exec();
+    expect([res.status, ((await res.json()) as any).result.stdout, enqueued]).toEqual([200, 'second run\n', 1]);
+  });
+
+  test('host 502 "vsock read header: … i/o timeout" keeps its 504 exec_timeout', async () => {
+    mode = { kind: 'host-502', text: 'vsock read header: read unix @->/var/platinum/data/vms/x/vsock.sock: i/o timeout\n' };
+    const res = await exec();
+    expect([res.status, ((await res.json()) as any).code, enqueued]).toEqual([504, 'exec_timeout', 0]);
+  });
+
   test('a whole reply is the 200 it always was', async () => {
     mode = { kind: 'whole', frame: frame({ ok: true, stdout: 'once\n', exit_code: 0 }) };
     const res = await exec();
@@ -219,6 +260,13 @@ describe('the other routes on the same transport', () => {
     expect({ code: body.code, command_ran: body.command_ran, retryable: body.retryable })
       .toEqual({ code: 'exec_reply_cut', command_ran: true, retryable: false });
     expect({ hostRuns, enqueued }).toEqual({ hostRuns: 1, enqueued: 0 });
+  });
+
+  test('a streamed exec whose host read the header in vain answers exec_transport with command_ran null in its body', async () => {
+    mode = { kind: 'host-502', text: 'vsock read header: read unix @->x: read: connection reset by peer\n' };
+    const res = await exec(150_000, LONG_ORG);
+    const body = JSON.parse(await res.text());
+    expect([res.status, body.code, body.command_ran, body.retryable, enqueued]).toEqual([200, 'exec_transport', null, false, 0]);
   });
 
   test('POST /run-code cut after the 200 is not sent a second time by execInvmRetry', async () => {
@@ -244,6 +292,28 @@ describe('the other routes on the same transport', () => {
 });
 
 describe('the classification', () => {
+  test("the host's phases, in vsockrpc.go's own order: dial, write, then the two read refusals this file relies on", () => {
+    const go = readFileSync(join(import.meta.dir, '..', '..', '..', 'hosts/host-agent/cmd/host-agent/vsockrpc.go'), 'utf8');
+    const handler = go.slice(go.indexOf('mux.HandleFunc("/v1/vsock-rpc/"'), go.indexOf('mux.HandleFunc("/v1/vsock-rpc-stream/"'));
+    const at = (needle: string) => { const i = handler.indexOf(needle); expect([needle, i >= 0]).toEqual([needle, true]); return i; };
+    const order = [
+      at('"vsock dial: %v"'), at('conn.Write(body)'), at('"vsock write: %v"'),
+      at('io.ReadFull(conn, hdr)'), at('"vsock read header: %v"'),
+      at('io.ReadFull(conn, reply[4:])'), at('"vsock read body: %v"'), handler.lastIndexOf('w.Write(reply)'),   // the 200, after the whole frame
+    ];
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+  test('a host read-header 502 is delivered-not-answered; a dial or write 502 is neither', async () => {
+    const { execInvm } = await import('./invmAgent');
+    const failOf = async (text: string) => { mode = { kind: 'host-502', text }; return execInvm(SBX.id, ['true'], 5000).then(() => null, (x) => x); };
+    const header = await failOf('vsock read header: EOF\n');
+    expect([rpcRequestDelivered(header), rpcReplyStarted(header), isExecOutcomeUnknown(header), isRetryableExecFailure(header)])
+      .toEqual([true, false, true, false]);
+    for (const t of ['vsock dial: connect: connection refused\n', 'vsock write: write: connection reset by peer\n']) {
+      const e = await failOf(t);
+      expect([t, rpcRequestDelivered(e), rpcReplyStarted(e), isRetryableExecFailure(e)]).toEqual([t, false, false, true]);
+    }
+  });
   test('a reset after the reply began is not retryable; the same error before it still is', () => {
     const before = Object.assign(new Error('The socket connection was closed unexpectedly.'), { code: 'ECONNRESET' });
     expect([rpcReplyStarted(before), isRetryableExecFailure(before), isExecReplyCut(before)]).toEqual([false, true, false]);

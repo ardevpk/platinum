@@ -45,7 +45,7 @@ import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, rpcReplyStarted, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
+import { execInvm, rpcReplyStarted, rpcRequestDelivered, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -1682,10 +1682,11 @@ const execErrorText = (err: unknown): string => {
 export function isRetryableExecFailure(err: unknown): boolean {
   // The guest ran the command and answered; the answer was too big to carry.
   if (isRpcReplyTooLarge(err)) return false;
-  // The reply had begun to arrive, so the command ran (isExecReplyCut). A reset
-  // there reads ECONNRESET exactly like a dial that never landed, and sending
-  // it again ran the command twice.
-  if (rpcReplyStarted(err)) return false;
+  // The reply had begun to arrive, so the command ran (isExecReplyCut), or the
+  // request had reached the guest and no reply came back, so it may have run
+  // (isExecOutcomeUnknown). A reset there reads ECONNRESET exactly like a dial
+  // that never landed, and sending it again ran the command twice.
+  if (rpcReplyStarted(err) || rpcRequestDelivered(err)) return false;
   const text = execErrorText(err);
   if (EXEC_RETRY_NEVER.test(text)) return false;
   return EXEC_RETRY_TRANSPORT.test(text);
@@ -1704,15 +1705,37 @@ export function isExecReplyCut(err: unknown): boolean {
 }
 
 /**
- * HTTP status of exec_reply_cut. 500, not 502: Cloudflare in front of the API
+ * The request reached the guest and the connection was lost before any reply
+ * byte came back: the host agent's "vsock read header:" 502 (its write to the
+ * guest had succeeded), or, on the same-box path, a completed send. The command
+ * may have run, or may still be running. Answered exec_transport with
+ * command_ran: null, never sent again. A timeout keeps exec_timeout. The dial
+ * and the write are unmarked and still go to the queue.
+ */
+export function isExecOutcomeUnknown(err: unknown): boolean {
+  return rpcRequestDelivered(err) && !rpcReplyStarted(err) && !isRpcReplyTooLarge(err)
+    && !EXEC_RETRY_NEVER.test(execErrorText(err));
+}
+
+/**
+ * HTTP status of exec_reply_cut and exec_transport. 500, not 502: Cloudflare in front of the API
  * replaces a 502's body with its own text/plain "error code: 502" (and a 504's
  * with nothing), which would hide `command_ran: true` from every caller; a
  * 500's body passes through. Not 503, which tells clients to retry.
  */
 export const EXEC_REPLY_CUT_STATUS = 500;
+export const EXEC_TRANSPORT_STATUS = 500;
 
 /** One line of an exec transport error, for the journal. */
 const execLogText = (e: any): string => String(e?.message ?? e).replace(/\s+/g, ' ').trim().slice(0, 160);
+
+/**
+ * exec_transport: the command was sent and no answer came back, so whether it
+ * ran is unknown (command_ran: null). Never sent again: it may still be running.
+ */
+function execTransport(error: string): { error: string; code: 'exec_transport'; retryable: false; command_ran: null } {
+  return { error, code: 'exec_transport', retryable: false, command_ran: null };
+}
 
 /** The body of a cut reply: the command ran, so asking again runs it again. */
 function execReplyCut(): { error: string; code: 'exec_reply_cut'; retryable: false; command_ran: true } {
@@ -13388,6 +13411,16 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
         console.warn(`[exec] ${id}: reply cut after the host answered (${execLogText(e)}); exec_reply_cut, not re-sent`);
         return { status: EXEC_REPLY_CUT_STATUS, body: { ...execReplyCut(), ...clampEcho(clamped, timeoutMs) } };
       }
+      // The request reached the guest and no reply came back (isExecOutcomeUnknown):
+      // the host's "vsock read header: … connection reset" read as a lost dial too.
+      if (isExecOutcomeUnknown(e)) {
+        console.warn(`[exec] ${id}: lost after the command reached the sandbox, before any reply (${execLogText(e)}); exec_transport, not re-sent`);
+        return { status: EXEC_TRANSPORT_STATUS, body: {
+          ...execTransport('exec lost its connection to the sandbox after the command was sent and before it answered; '
+            + 'the command may have run or may still be running, so it was not sent again'),
+          ...clampEcho(clamped, timeoutMs),
+        } };
+      }
       // Fall through to the queued path ONLY on a real vsock failure (CH
       // crash, agent restart) — i.e. one where the request provably never
       // reached the guest. A TIMEOUT is the opposite: the command WAS
@@ -13410,10 +13443,9 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
       // is not sent again.
       const lostAfterMs = streamed ? Date.now() - dispatchedAt : 0;
       if (streamed && lostAfterMs > streamed.requeueWithinMs) {
-        return { status: 502, body: {
-          error: `exec lost its connection to the sandbox ${Math.round(lostAfterMs / 1000)}s after the command was sent; `
-            + 'the command may still be running in the sandbox, so it was not sent again',
-          code: 'exec_transport',
+        return { status: EXEC_TRANSPORT_STATUS, body: {
+          ...execTransport(`exec lost its connection to the sandbox ${Math.round(lostAfterMs / 1000)}s after the command was sent; `
+            + 'the command may still be running in the sandbox, so it was not sent again'),
           ...clampEcho(clamped, timeoutMs),
         } };
       }
