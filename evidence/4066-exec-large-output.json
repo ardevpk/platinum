@@ -2,9 +2,19 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "exec-large-output",
  "pr": 4066,
- "commit": "3a1b10ce3f359535bb0fbceeb322a2ee1bada9db",
- "claim": "An org with execOutputMaxMiB (17 to 192) gets /exec output past 16 MiB, up to 192 MiB, on short and streamed calls; every other org keeps the 16 MiB 413.",
+ "commit": "9a3ed9ce29d8d814d10c558d5f9590df45052915",
+ "claim": "An org with execOutputMaxMiB (17 to 256) gets /exec output past 16 MiB, up to 256 MiB, on short and streamed calls; every other org keeps the 16 MiB 413.",
  "metrics": [
+  {
+   "name": "stdout bytes one /exec returns: base64 < a 128 MiB base64-text file, execOutputMaxMiB 256",
+   "unit": "bytes",
+   "before": 0,
+   "after": 241748892,
+   "n_before": 1,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && bun test src/api/exec-largeOutput.test.ts -t 'largest read' (real /exec handler and client over TLS to a stand-in host agent; a generated 244,888,525-byte frame, sha256 of the answer checked): at dab5f20ea (192 MiB ceiling) 413 output_too_large; at 9a3ed9ce29d8 200, 241,748,892 bytes of stdout"
+  },
   {
    "name": "stdout bytes one /exec returns for a 64 MiB reply, org with execOutputMaxMiB 192",
    "unit": "bytes",
@@ -16,34 +26,34 @@
    "source": "cd apps/api && bun test src/api/exec-largeOutput.test.ts -t 'gets a 64 MiB reply' (the real /exec handler and invmAgent client over TLS to a stand-in host agent that honours x-pt-max-reply-bytes): at 5d36e0d36ef2 (the merge without the wiring) 413 output_too_large, max_bytes 16777216, no stdout; at bb5378a31265 200 with 67108864 bytes of stdout"
   },
   {
-   "name": "peak RSS added to the control plane by one 171 MiB exec reply, parse plus c.json vs spliced views",
+   "name": "control-plane peak RSS added by one 233.5 MiB exec reply: parse plus c.json vs spliced views",
    "unit": "MiB",
    "before": 707,
-   "after": 314,
+   "after": 312,
    "n_before": 1,
-   "n_after": 6,
+   "n_after": 3,
    "where": "local",
-   "source": "cd apps/api && bun test src/api/exec-largeOutput.test.ts -t '171 MiB' (bun 1.4.2, VmHWM after clear_refs, the reply read by a client and sha256-checked): at 3a1b10ce3f35 and its parents +207..+314 MiB (worst shown, n=6); parse plus c.json of the same frame in a process holding only it peaked at 707 MiB RSS"
+   "source": "cd apps/api && bun test src/api/exec-largeOutput.test.ts -t 'largest read' (bun 1.4.2, VmHWM after clear_refs, answer read by a client and sha256-checked): at 9a3ed9ce29d8 +273, +291, +312 MiB (worst shown) in 1117..1273 ms end to end (bun 1.3.14: +409 MiB, 1618 ms); before: parse plus c.json of a 171 MiB frame in a process holding only it peaked at 707 MiB RSS"
   },
   {
-   "name": "invm-agent bytes allocated to answer one 175.2 MiB exec reply (base64 of 128 MiB)",
+   "name": "invm-agent bytes allocated to answer one exec reply: 175.2 MiB uncapped vs 233.5 MiB capped",
    "unit": "MiB",
    "before": 1251,
-   "after": 175,
+   "after": 233,
    "n_before": 1,
    "n_after": 1,
    "where": "local",
-   "source": "cd hosts/invm-agent && go test ./cmd/invm-agent/ -run TestExecCappedLargeReplyHoldsAboutItsSize -v: runtime TotalAlloc around one exec through handle(), uncapped (the exec every org gets) 1251 MiB with heap peak +948 MiB, with max_output_bytes 192 MiB 175 MiB with heap peak +175 MiB"
+   "source": "cd hosts/invm-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/invm-agent/ -run TestExecCappedLargeReplyHoldsAboutItsSize -v: runtime TotalAlloc around one exec through handle(); uncapped (every org) a 175.2 MiB reply allocated 1251 MiB, heap peak +948 MiB (measured at 1babeb4d9); with max_output_bytes 256 MiB the 244,888,525-byte reply of head -c 134217728 /dev/zero | base64 -w0 | base64 allocated 233 MiB, heap peak +233 MiB"
   }
  ],
  "tests": [
   {
-   "id": "apps/api/src/api/exec-largeOutput.test.ts (23 tests)",
+   "id": "apps/api/src/api/exec-largeOutput.test.ts (27 tests)",
    "kind": "integration",
-   "command": "cd apps/api && bun test src/api/exec-largeOutput.test.ts: 23 pass (bun 1.4.2)",
+   "command": "cd apps/api && bun test src/api/exec-largeOutput.test.ts: 27 pass (bun 1.4.2 and 1.3.14)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "at the merge without the wiring: 12 of 13 then-present tests fail (413 instead of 200, 16 MiB instead of the org cap, 200 instead of the before-run 503); at 14ba57bbf (before the review fixes) the share, reserve, slow-reader (short and streamed) and drain tests fail 5 of 5; at 83af30597 the three invalid-reply cases and the streamed one fail (200 instead of 502)"
+   "without_change": "each fix fails at its parent: largest-read and cap+1 at dab5f20ea (413 at 192 MiB); invalid UTF-8 at 58ba85990 (200); org-count, small-commands and share-wait at 9f7c5fb95 (the per-org-line case passes there, held by execReplyBudget.test.ts); slow readers and drain at 14ba57bbf; invalid replies at 83af30597"
   },
   {
    "id": "apps/api/src/orgExecOutputMax.test.ts (3 tests)",
@@ -51,39 +61,47 @@
    "command": "cd apps/api && bun test src/orgExecOutputMax.test.ts: 3 pass",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with main's config.ts the resolver does not exist and the file fails to load (0 pass, 1 fail)"
+   "without_change": "with main's config.ts the resolver does not exist (the file fails to load); at dab5f20ea the 256 MiB bounds fail (2 of 3)"
   },
   {
-   "id": "apps/api/src/execReplyBudget.test.ts (4 tests)",
+   "id": "apps/api/src/execReplyBudget.test.ts (6 tests)",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/execReplyBudget.test.ts: 4 pass",
+   "command": "cd apps/api && bun test src/execReplyBudget.test.ts: 6 pass",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "at 14ba57bbf (no per-org share, no reservation): 0 of 4 pass"
+   "without_change": "at 9f7c5fb95 (cap charged up front, one global line): the per-org line, nothing-charged-up-front and 2-in-flight cases fail; at dab5f20ea the share-grows-to-cap case fails"
   },
   {
-   "id": "apps/api/src/api/execLargeReply.test.ts (8 tests)",
+   "id": "apps/api/src/orgExecOutputMax.share.test.ts (2 tests)",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/api/execLargeReply.test.ts: 8 pass",
+   "command": "cd apps/api && bun test src/orgExecOutputMax.share.test.ts: 2 pass",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "without ExecReplyScanner the module has no such export (0 pass); without largeReplyBody (14ba57bbf) its 3 cases fail"
+   "without_change": "at 58ba85990 (no bound) both fail; at dab5f20ea (bound at half the budget) both fail against the budget bound"
+  },
+  {
+   "id": "apps/api/src/api/execLargeReply.test.ts (10 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/execLargeReply.test.ts: 10 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "at 58ba85990: the escaped-name answers, the UTF-8 refusals and the bursty-reader cases fail (3 of 10); without largeReplyBody (14ba57bbf) its 3 cases fail; without ExecReplyScanner the file does not load"
   },
   {
    "id": "hosts/invm-agent/cmd/invm-agent/execcap_test.go, execcap_encode_test.go",
    "kind": "unit",
-   "command": "cd hosts/invm-agent && go test ./...: ok (TestExecCapped* 3, TestWriteExecReply* 2 among them)",
+   "command": "cd hosts/invm-agent && GOTOOLCHAIN=go1.26.10 go test ./...: ok",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with main's main.go and no execcap.go: TestExecCappedOverTheCapAnswersSmall got an 18874423 B reply instead of a small output_too_large one, TestExecCappedLargeReplyHoldsAboutItsSize allocated 1187 MiB for a 175 MiB reply; the encoder test does not compile (undefined: execCapture)"
+   "without_change": "at be63fb59a under go1.26.10 (the toolchain CI runs) TestWriteExecReplyIsJSONMarshalBytes and TestExecCappedUnderTheCapIsTheUncappedReply fail (raw U+FFFD); at dab5f20ea TestExecCappedLargeReplyHoldsAboutItsSize gets a 102-byte output_too_large reply (192 MiB ceiling); with main's main.go and no execcap.go the over-cap reply is 18874423 B"
   },
   {
-   "id": "hosts/host-agent/cmd/host-agent/vsockrpc_largereply_test.go (6 tests)",
+   "id": "hosts/host-agent/cmd/host-agent/vsockrpc_largereply_test.go (7 tests)",
    "kind": "unit",
-   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'VsockRPC|RelayWriteFile|ReadWriteFileFrame|PTYRelay|RequestedReplyCap|RelayFramedReply|LargeReplyBudget': ok, 20 pass",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent/ -run '^(TestRequestedReplyCap|TestRelayFramedReply.*|TestLargeReplyBudgetRefusesBeforeRunAndWaitsAfter)$': ok",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with the relay as on main (16 MiB, no cap, no budget): 4 of 5 fail (502 for a 64 MiB frame under a 192 MiB cap, no cap in the refusal text, no 503 before the run); the no-header case passes either way by design; with the frame read by io.ReadFull again, TestRelayFramedReplyCutsAGuestThatTricklesALargeFrame still holds the relay after 3 s"
+   "without_change": "with the relay as on main: 4 of 5 then-present fail; at dab5f20ea TestRelayFramedReplyPassesTheLargestReadMeasured gets 502 (192 MiB ceiling); with io.ReadFull instead of readAtRate the trickle test still holds the relay after 3 s"
   },
   {
    "id": "verify/giga/checks_exec_large_output.py::exec.large_output_per_org",
@@ -97,9 +115,9 @@
  "eval": [
   {
    "kind": "ci",
-   "commit": "3a1b10ce3f359535bb0fbceeb322a2ee1bada9db",
+   "commit": "9a3ed9ce29d8d814d10c558d5f9590df45052915",
    "result": "pass",
-   "detail": "bun 1.4.2: exec.timeoutcap 28, exec.longstream 17, exec-stream 29, streamHolds 7, execLongStream 8, exec-comingUp 6, exec-no-requeue 3, exec-retry 8, exec-budgetRefusal 1, exec-outputTooLarge 4, audit-coverage 7, requestMeter.shutdown 2, exec-largeOutput 23, execLargeReply 8, execReplyBudget 4, orgExecOutputMax 3, responseStream 11, commandWakeCoverage 5: all pass; tsc --noEmit clean (bun 1.3.14); invm-agent go test ./... ok; host-agent vsock-rpc tests ok",
+   "detail": "19 exec-related files, one process per file, bun 1.4.2 and 1.3.14: all pass (exec-largeOutput 27, execLargeReply 10, execReplyBudget 6, orgExecOutputMax 3 + 2, exec-stream 29, exec.longstream 17, exec.timeoutcap 28, ...); tsc --noEmit clean (bun 1.3.14); invm-agent go test ./... and the host-agent vsock-rpc and large-reply tests ok under GOTOOLCHAIN=go1.26.10",
    "source": "the commands in tests[], on the PTXP box"
   }
  ],
