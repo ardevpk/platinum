@@ -65,6 +65,10 @@ def should_retry(err: BaseException, method: str) -> bool:
         return isinstance(err.__cause__, (httpx.ConnectError, httpx.ConnectTimeout)) or idempotent
     if not err.status:
         return False
+    # The server says the command ran (exec_reply_cut): sending it again runs it
+    # again, whatever else the answer carries.
+    if _field(err.body, "command_ran") is True:
+        return False
     hint = getattr(err, "_retry_hints", (None, None))[0]
     told = hint if hint is not None else _field(err.body, "retryable")
     if told is True or told is False:

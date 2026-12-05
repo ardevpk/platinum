@@ -23,7 +23,7 @@ import {
   RESTART_RETRY_BUDGET_MS,
   RESTART_RETRY_DELAY_MS,
 } from "./hostAgentRestartRetry";
-import { acquireBodyBudget, BODY_BUDGET_WAIT_MS } from "./bodyBudget";
+import { acquireBodyBudget, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from "./bodyBudget";
 
 const GUEST_PORT = 18047;
 // A local vsock session must not let Node's flowing-mode `data` listener turn
@@ -58,6 +58,34 @@ export class RpcReplyTooLarge extends Error {
 
 /** The host agent's refusal of a guest frame over its cap, as vsockrpc.go's http.Error writes it. */
 const HOST_OVERSIZED_REPLY = /\boversized framed reply (\d+)/;
+
+/**
+ * Set on an error thrown while reading a guest RPC reply that had already begun
+ * to arrive: the proxy path after the host's 2xx status line, the same-box path
+ * after the guest's first reply byte. The guest answers an `exec` only once the
+ * command has exited (invm-agent doExec, then the frame), and the host agent
+ * writes its status line only once it holds that whole frame (vsockrpc.go:
+ * http.Error before it, w.Write(reply) after it). So past this point the
+ * command ran, and the failure (a reset, a short body) is in carrying its
+ * answer back. The error is otherwise untouched (same object, name, message and
+ * code), so every caller that reads those reads what it always did; exec reads
+ * the mark (rpcReplyStarted) and never sends the command again.
+ *
+ * Not set for the proxy path's own deadline (an abort), the reply cap
+ * (RpcReplyTooLarge) or the body budget's refusal (BodyBudgetExhausted): each
+ * keeps its own answer. The same-box session's deadline ("idle timeout") may
+ * carry it; exec's classifier reads a timeout first, as it always has.
+ */
+const REPLY_STARTED = Symbol('rpcReplyStarted');
+export function rpcReplyStarted(e: unknown): boolean {
+  return !!e && typeof e === 'object' && (e as Record<symbol, unknown>)[REPLY_STARTED] === true;
+}
+function markReplyStarted(e: unknown): unknown {
+  if (e instanceof RpcReplyTooLarge || e instanceof BodyBudgetExhausted) return e;
+  if (!e || typeof e !== 'object') return Object.defineProperty(new Error(String(e)), REPLY_STARTED, { value: true });
+  try { Object.defineProperty(e, REPLY_STARTED, { value: true }); } catch { /* a frozen error stays unmarked */ }
+  return e;
+}
 
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
@@ -2014,7 +2042,9 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
         if (over) throw new RpcReplyTooLarge(`vsock-rpc proxy ${r.status}: ${text}`, Number(over[1]));
         throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
       }
-      return await readRpcReply<T>(r, { signal: ctl.signal });
+      // A 2xx: the host holds the guest's whole reply (rpcReplyStarted).
+      try { return await readRpcReply<T>(r, { signal: ctl.signal }); }
+      catch (e) { throw ctl.signal.aborted ? e : markReplyStarted(e); }
     } finally {
       clearTimeout(timer);
     }
@@ -2189,6 +2219,9 @@ async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Prom
     await sess.send(jsonHeader(body));
     // Same budget as the proxy path (readRpcReply), its wait bounded by this RPC's deadline.
     return await sess.readJSON<T>(undefined, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)));
+  } catch (e) {
+    // Any byte from the guest is its reply to this request (rpcReplyStarted).
+    throw sess.buffered().peak > 0 ? markReplyStarted(e) : e;
   } finally {
     sess.close();
   }

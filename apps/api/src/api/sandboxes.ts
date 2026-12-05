@@ -45,7 +45,7 @@ import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
+import { execInvm, rpcReplyStarted, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -1673,14 +1673,51 @@ function sanitiseGuestPath(p: string | undefined, fallback = '/'): string {
 const EXEC_RETRY_NEVER = /timeout|timed out|deadline|abort/i;
 const EXEC_RETRY_TRANSPORT = /ECONNREFUSED|ECONNRESET|EPIPE|ENOENT|connection refused|connection reset|socket hang up|unreachable|not ready/i;
 
+const execErrorText = (err: unknown): string => {
+  const e = err as any;
+  return `${e?.name ?? ''} ${e?.code ?? ''} ${e?.message ?? (typeof err === 'string' ? err : '')}`;
+};
+
 /** Exported for tests: the classification is pure, the transport is not. */
 export function isRetryableExecFailure(err: unknown): boolean {
   // The guest ran the command and answered; the answer was too big to carry.
   if (isRpcReplyTooLarge(err)) return false;
-  const e = err as any;
-  const text = `${e?.name ?? ''} ${e?.code ?? ''} ${e?.message ?? (typeof err === 'string' ? err : '')}`;
+  // The reply had begun to arrive, so the command ran (isExecReplyCut). A reset
+  // there reads ECONNRESET exactly like a dial that never landed, and sending
+  // it again ran the command twice.
+  if (rpcReplyStarted(err)) return false;
+  const text = execErrorText(err);
   if (EXEC_RETRY_NEVER.test(text)) return false;
   return EXEC_RETRY_TRANSPORT.test(text);
+}
+
+/**
+ * The command ran and its reply was cut on the way back: the host agent had
+ * answered 2xx (it writes its status line only once it holds the guest's whole
+ * reply, and the guest replies only once the command has exited), or, on the
+ * same-box path, the guest had sent a byte, and then the connection reset or
+ * the body came up short. Answered exec_reply_cut, never sent again. A timeout
+ * or abort keeps its own answer (exec_timeout), as before.
+ */
+export function isExecReplyCut(err: unknown): boolean {
+  return rpcReplyStarted(err) && !isRpcReplyTooLarge(err) && !EXEC_RETRY_NEVER.test(execErrorText(err));
+}
+
+/** HTTP status of exec_reply_cut. */
+export const EXEC_REPLY_CUT_STATUS = 502;
+
+/** One line of an exec transport error, for the journal. */
+const execLogText = (e: any): string => String(e?.message ?? e).replace(/\s+/g, ' ').trim().slice(0, 160);
+
+/** The body of a cut reply: the command ran, so asking again runs it again. */
+function execReplyCut(): { error: string; code: 'exec_reply_cut'; retryable: false; command_ran: true } {
+  return {
+    error: 'the command ran in the sandbox, but its reply was cut off on the way back, so its output and exit code are lost. '
+      + 'It was not run again; sending the call again runs the command again.',
+    code: 'exec_reply_cut',
+    retryable: false,
+    command_ran: true,
+  };
 }
 
 // Wrap execInvm with one retry, but ONLY for the never-delivered case above.
@@ -13338,6 +13375,14 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
       // the 504 below (it did not time out) and never the queue (it would
       // run the command a second time).
       if (isRpcReplyTooLarge(e)) return { status: 413, body: { ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) } };
+      // The command ran and its reply was cut after the host began answering
+      // (isExecReplyCut). It read as a lost dial (ECONNRESET) and went to the
+      // queue below, which ran the command a second time and answered 200 from
+      // that second run.
+      if (isExecReplyCut(e)) {
+        console.warn(`[exec] ${id}: reply cut after the host answered (${execLogText(e)}); exec_reply_cut, not re-sent`);
+        return { status: EXEC_REPLY_CUT_STATUS, body: { ...execReplyCut(), ...clampEcho(clamped, timeoutMs) } };
+      }
       // Fall through to the queued path ONLY on a real vsock failure (CH
       // crash, agent restart) — i.e. one where the request provably never
       // reached the guest. A TIMEOUT is the opposite: the command WAS
@@ -13390,6 +13435,7 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
       const fresh = await sandboxRunningRowById(auth, id);
       if (!fresh || fresh.deletedAt) return { status: 404, body: { error: 'sandbox not found', code: 'sandbox_not_found' } };
       if (fresh.state !== 'running') return { status: 409, body: { error: 'sandbox not running', code: 'sandbox_not_running', state: fresh.state } };
+      console.warn(`[exec] ${id}: direct call failed before the host answered (${execLogText(e)}); re-sent through the host command queue`);
     }
   }
 
