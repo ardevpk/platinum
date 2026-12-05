@@ -46,7 +46,10 @@ test('the dashboard and the live page share one viewer: no second socket loop, n
   // the address bar go on it. No control link stands in (it refuses every one of them), and no owner's CDP URL:
   // an API that refuses the drive mode is the view's error, in words (DRIVE_REFUSED).
   assert.match(parts, /\/live-url`, \{ mode: 'drive', ttl_seconds: 900 \}/);
-  assert.match(parts, /mint: \(\) => mintDrive\(api, browser\.id\)/);
+  assert.match(parts, /mint: \(\) => mintDrive\(api, browser\.id, \{ screen: !!opts\.screen && !!browser\.headful \}\)/);
+  // A headful browser's full-size view also mints a view link, for its display stream's pixels only (a drive
+  // link has none: apps/api live.ts screenFor); its CDP URL is never used.
+  assert.match(parts, /\/live-url`, \{ mode: 'view', ttl_seconds: 900 \}, \{ quiet: true \}\)\)\.screen_url \?\? null/);
   assert.match(parts, /if \(e\?\.status === 400\) throw new Error\(`\$\{DRIVE_REFUSED\}: \$\{errText\(e\)\}`\)/);
   for (const src of [tab, view, parts]) {
     assert.doesNotMatch(src, /mode: 'control'/);

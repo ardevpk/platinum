@@ -15,9 +15,10 @@
 // screencast resolution and the address bar's rules are there too, tested without React.
 //
 // A headful browser's screen is its display stream instead (screen-view.tsx: noVNC, the whole window at
-// the display's pace), once it connects: the drive link's screen_url. It carries pixels only here: the
-// person's mouse and keys go over the drive link's CDP socket (ScreenInput), as the canvas's do, so the
-// link's scope, its key filter and a handoff's input hold judge them alike. The CDP socket stops
+// the display's pace), once it connects: the screen_url of a view link minted beside the drive link (a
+// drive link has none, browser-parts.tsx mintDrive). It carries pixels only: the person's mouse and keys
+// go over the drive link's CDP socket (ScreenInput), as the canvas's do, so the drive scope, its key
+// filter and a handoff's input hold judge them alike. The CDP socket stops
 // screencasting while the stream is shown, and keeps the tabs, the address bar and the activity. A
 // browser whose stream does not connect (headless, or started before display streaming) keeps the
 // screencast, and so does a tab the live view does not show (its placeholder covers the stage).
@@ -141,7 +142,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
         }
       }
     },
-  });
+  }, { screen: true });
 
   liveRef.current = live;
   const busyAct = pending[id];

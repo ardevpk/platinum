@@ -1531,57 +1531,16 @@ test('a browser whose display does not answer RFB (an older template) closes the
   expect(b.s.closed).toEqual([1011, 'display stream: the browser\'s display does not speak RFB 3.8']);
 });
 
-test('a drive stream\'s keys and mouse wait for the handoff\'s input_at as its CDP link\'s do, in order; moves keep the newest; the rest of RFB is not held', async () => {
+test('a stream opened for a drive link carries pixels only: its keys and pointer never reach the guest, even during a handoff', async () => {
+  // liveUpgrade never opens one (a drive link has no display stream); were one opened, it is a control stream.
   const { ws, s } = await openScreen('drive');
-  // No handoff: straight on.
-  cdpMessage(ws, key(0x61));
-  expect(s.toGuest).toEqual([key(0x61)]);
-  cdpMessage(ws, key(0x61, false));
-  s.toGuest.length = 0;
-  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 150).toISOString() }));
   const fbur = B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56);
-  cdpMessage(ws, cat(key(0x62), ptr(0, 10, 10), ptr(0, 20, 20), ptr(1, 20, 20), fbur, key(0x62, false)));
-  // Only the update request goes now.
+  cdpMessage(ws, cat(key(0x61), ptr(1, 10, 10), key(0x61, false), ptr(0, 10, 10), fbur));
   expect(s.toGuest).toEqual([fbur]);
-  await Bun.sleep(200);
-  expect(s.toGuest.slice(1)).toEqual([cat(key(0x62), ptr(0, 20, 20), ptr(1, 20, 20), key(0x62, false))]);
-  // Past input_at, input goes straight on.
-  cdpMessage(ws, ptr(0, 30, 30));
-  expect(s.toGuest.at(-1)).toEqual(ptr(0, 30, 30));
-});
-
-test('a drive stream\'s held input for a handoff that ends first never goes: only its key releases and a pointer with no button down', async () => {
-  const { ws, s } = await openScreen('drive');
-  // Pressed before the handoff: Shift and the left button.
-  cdpMessage(ws, cat(key(0xffe1), ptr(1, 5, 5)));
-  s.toGuest.length = 0;
-  const h = handoff({ id: 'hnd_GONE', input_at: new Date(Date.now() + 60_000).toISOString() });
-  _test.started(h);
-  cdpMessage(ws, cat(key(0x70), ptr(1, 40, 40), key(0xffe1, false), key(0x70, false)));
-  expect(s.toGuest).toEqual([]);
-  _test.ended({ ...h, status: 'done' });
-  expect(s.toGuest).toEqual([cat(key(0xffe1, false), key(0x70, false), ptr(0, 40, 40))]);
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() - 1).toISOString() }));
+  cdpMessage(ws, cat(key(0xffe3), key(0x74), ptr(4, 50, 50)));
+  expect(s.toGuest).toEqual([fbur]);
   expect(s.closed).toBeUndefined();
-  // Another handoff took the browser while input waited for the first: at release, the same.
-  s.toGuest.length = 0;
-  _test.gates.set('sbx_A', handoff({ id: 'hnd_ONE', input_at: new Date(Date.now() + 80).toISOString() }));
-  cdpMessage(ws, key(0x71));
-  _test.gates.set('sbx_A', handoff({ id: 'hnd_TWO', input_at: new Date(Date.now() - 1).toISOString() }));
-  await Bun.sleep(120);
-  expect(s.toGuest).toEqual([]);
-});
-
-test('too much held on a drive stream closes it; view and control streams hold nothing (they send no input)', async () => {
-  const { ws, s } = await openScreen('drive');
-  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 60_000).toISOString() }));
-  for (let i = 0; i < 520; i++) cdpMessage(ws, cat(key(0x61), key(0x61, false)));
-  expect(s.toGuest).toEqual([]);
-  expect(s.closed).toEqual([1008, 'display stream: a handoff is taking control of this browser, and too much input waits for it']);
-  for (const mode of ['view', 'control'] as const) {
-    const v = await openScreen(mode, { k: `lvl_${mode}` });
-    cdpMessage(v.ws, cat(key(0x61), B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56)));
-    expect(v.s.toGuest).toEqual([B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56)]);
-  }
 });
 
 test('the display stream\'s path opens for a live link only: a preview token there is refused, in any spelling', () => {

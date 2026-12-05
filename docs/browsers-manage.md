@@ -243,7 +243,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 | --- | --- |
 | `url` | The page to show or embed. |
 | `cdp_url` | The same link as a CDP WebSocket URL, for a viewer of your own. |
-| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, and while display streaming is off for your organization. |
+| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, for a `drive` link, and while display streaming is off for your organization. |
 | `expires_at` | After this, the link opens no new connection. A connection already open stays open. |
 | `id` | The link's id, to revoke it. |
 
@@ -309,7 +309,7 @@ rfb.scaleViewport = true;
 The control plane reads every message of the stream, both ways:
 
 - The stream carries the screen only for a `view` link and a `control` link. Keys and pointer events sent on it never reach the browser. A `control` link sends input over its `cdp_url`, under the rules above.
-- A `drive` link's stream also carries keys and the mouse, to the whole window: its tabs, its address bar and its menus, under the browser's managed policy. So it can open any address that policy allows, private ones included, which its `cdp_url` refuses. Zoom keys (Ctrl with the wheel or `+ - = 0`), Ctrl+Shift+Q, Ctrl+Shift+W and Alt+F4 are dropped. One stream of a browser takes input at a time. During a handoff's first moments its input waits as the link's CDP input does.
+- A `drive` link has no stream: its `screen_url` is `null`, and its token is refused on the stream's path. A `drive` link can send a tab to a private address, and the link then shows that tab nothing. The display shows whatever tab is in front, so it would show that tab. To watch a headful browser that a person drives, mint a `view` link beside the `drive` link and draw its `screen_url`. The dashboard does that.
 - The clipboard never crosses, either way. The screen size never changes.
 - A message outside the protocol's allowed set closes the stream.
 - A browser takes three streams at a time. A fourth gets a 429.

@@ -413,27 +413,23 @@ cannot do. The PR changed as follows.
   instead of Xvfb, with the same fingerprint (verified on Dev), and its RFB socket is a 0600 Unix
   socket in the guest that only the CDP proxy's bridge reaches. Turning the flag off is the
   rollback for the feature; reverting the template is a template rebuild.
-- **A drive stream's input waits for a handoff as its CDP link's does.** The RFB session marks
-  each key and pointer message it lets through (`rfbScope.ts isInput`). While a handoff on the
-  browser has not opened its input, the relay holds them in order (`liveRelay.ts
-  holdScreenInput`), beside `holdInput`, on the same timer and ack check (`watchAcks`), and sends
-  them on when the input opens. Mouse moves with the same buttons keep only the newest. If the
-  handoff ends first, or another takes its place, RFB has no error to answer with: only the key
-  releases and a pointer with no button down go on, so nothing stays pressed in the display.
-  More than 1024 held messages close the stream.
+- **Decided: a drive link has no display stream** (coordinator, 2026-12-05). A drive link can send a
+  tab to a private address (a public page redirects there), and its CDP view then shows that tab
+  nothing (`liveScope.ts driveTarget`). Its stream's keys reached the address bar, which opens any
+  address the managed policy allows, and its pixels showed whatever tab is in front, so both went
+  past the drive scope. Now `live.ts screenFor`: a drive link's `screen_url` is null, its token is
+  refused on the stream's path (`live-screen-drive`), and `Platinum.getLiveInfo` says `screen:
+  false`. The relay opens every stream as view or control (pixels only), so a stream opened for a
+  drive link by any other way still sends no key or pointer event. `rfbScope.ts`'s drive mode is
+  unused. A view or control link keeps its stream: it cannot move a tab, and its CDP view shows
+  any page (`liveTarget`), as the display does.
+- **The dashboard pairs a view link for the pixels.** Its full-size view (`BrowserView.tsx`) mints
+  a view link beside its drive link for a headful browser (`browser-parts.tsx mintDrive`) and
+  draws that link's stream; the person's input stays on the drive link's CDP socket, where the
+  drive scope, the key filter and a handoff's input hold judge it. It does not draw the stream on
+  a tab the drive link hides or on the New Tab. The person is an org member, who can mint any link.
 - **A drive link's CDP keys are a control link's.** Through CDP, Chromium runs a key the page
   does not handle as a browser shortcut (Ctrl+Shift+Q quits, Ctrl+= zooms). A drive link opens
   and closes tabs through `Target.*`, so its `Input.dispatchKeyEvent` and
   `Input.dispatchMouseEvent` get the control filter too (`controlKeyAllowed`,
   `controlMouseAllowed`). #4016's drive e2e passes with it.
-- **The dashboard's own-tab view (`BrowserView.tsx`) shows the display stream** of its drive
-  link, pixels only: noVNC is view only, and the person's input goes over the drive link's CDP
-  socket (`ScreenInput`), so the drive scope, the key filter and the handoff hold judge it. The
-  stream is not shown on a tab the drive link hides or on the New Tab, and the frame takes the
-  display's 16:9 while it is shown.
-- **Open: a drive stream reaches past the drive scope.** Its keys reach the address bar, which
-  opens any address the managed policy allows, private ones included, and its pixels show a tab
-  that the drive link's CDP view hides (a private address a public page redirected to). The CDP
-  drive scope refuses both. Closing it means a drive stream carries pixels only (input over CDP,
-  as the dashboard already does) and, for the pixels, no stream on a drive link (the dashboard
-  pairs a view link).

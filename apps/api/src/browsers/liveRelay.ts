@@ -127,10 +127,10 @@ import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxP
 import { BROWSER_PORT, SCREEN_PATH, kindOfTemplate } from './image';
 import { browsers } from './schema';
 import { sandboxes, templates } from '../db/schema';
-import { RfbSession, bytesOf, concatBytes, isInput, type RfbMode } from './rfbScope';
+import { RfbSession, bytesOf, concatBytes } from './rfbScope';
 import {
   asRecord, DB_TIME, endHandoff, expireHandoffs, HANDOFF_CLOCK_MARGIN_MS, HANDOFF_FENCE_AFTER_MS, HANDOFF_POLL_MS, handoffInputAt, handoffKey,
-  isLiveToken, keysIn, onHandoffChange, pollHandoffs, readLiveToken, revocationKey, rowsOf,
+  isLiveToken, keysIn, onHandoffChange, pollHandoffs, readLiveToken, revocationKey, rowsOf, screenFor,
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
@@ -218,13 +218,7 @@ type LiveState = {
   lastMove: boolean;
 };
 /** A display stream's connection: its link and the session that filters it (rfbScope.ts). */
-/** A display stream: its link, its RFB session, and, for a drive link, the input it let through
- *  while a handoff was taking control (holdScreenInput), the handoff it waits for and the timer
- *  that sends it on. */
-type ScreenState = {
-  link: LiveClaims; rfb: RfbSession; greeted: boolean; timer?: ReturnType<typeof setTimeout>;
-  input: Uint8Array[]; inputFor?: string; inputTimer?: ReturnType<typeof setTimeout>;
-};
+type ScreenState = { link: LiveClaims; rfb: RfbSession; greeted: boolean; timer?: ReturnType<typeof setTimeout> };
 /** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
  *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
  *  the relay's own (negative, from the same counter) and mapped back to the agent's on answer. */
@@ -342,13 +336,10 @@ function started(r: HandoffRecord) {
   // A record read again unchanged; one whose input_at is now set (live.ts startHandoff) is told again.
   if (prev?.id === r.id && handoffInputAt(prev) === handoffInputAt(r)) return;
   for (const ws of sockets) {
-    if (ws.data.sbxId !== r.sandbox_id) continue;
-    // Held input waits for this handoff's input_at (and acks after its written_at), which just moved.
-    const screen = tagOf(ws)?.screen;
-    if (screen?.inputTimer) { clearTimeout(screen.inputTimer); screen.inputTimer = undefined; armScreenInput(ws, screen); }
     const live = tagOf(ws)?.live;
-    if (!live) continue;
+    if (ws.data.sbxId !== r.sandbox_id || !live) continue;
     send(ws, { method: 'Platinum.handoffStarted', params: handoffInfo(r) });
+    // Held input waits for this handoff's input_at (and acks after its written_at), which just moved.
     if (live.inputTimer) { clearTimeout(live.inputTimer); live.inputTimer = undefined; armInput(ws, live); }
   }
 }
@@ -360,13 +351,12 @@ function ended(r: HandoffRecord) {
   for (const ws of [...sockets]) {
     const link = linkOf(ws);
     if (ws.data.sbxId !== r.sandbox_id || !link) continue;
-    const { live, screen } = tagOf(ws) ?? {};
+    const live = tagOf(ws)?.live;
     if (live) {
       if (live.input.length && live.inputFor === r.id) refuseInput(ws, live, `the handoff it waited for (${r.id}) ended before it took control`);
       send(ws, { method: 'Platinum.handoffEnded', params: { id: r.id, status: r.status, note: r.note } });
     }
-    // A display stream carries RFB only: it hears of the end on its CDP link's page.
-    if (screen?.input.length && screen.inputFor === r.id) refuseScreenInput(ws, screen);
+    // (A display stream carries RFB only: it hears of the end on its CDP link's page.)
     // The handoff's own link controlled the browser for the handoff only.
     if (link.h === r.id) closeWs(ws, 1000, `handoff ${r.status}`);
   }
@@ -656,9 +646,10 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     if (!row) return refused('no-browser');
     // A headless browser has no display to stream: its view is the CDP screencast. A headful one
     // streams it behind flags.browser_display_stream (per org: browserDisplayStream).
+    // A drive link has none either (live.ts screenFor).
     const headful = kindOfTemplate(row.template) === 'headful';
-    const display = headful && browserDisplayStreamEnabled(link.o);
-    if (screen && !display) return refused(headful ? 'screen-off' : 'no-display');
+    const display = headful && browserDisplayStreamEnabled(link.o) && screenFor(link.m);
+    if (screen && !display) return refused(!headful ? 'no-display' : !screenFor(link.m) ? 'screen-drive' : 'screen-off');
     const rev = await db.execute(sql`SELECT 1 FROM token_revocations WHERE token = ${revocationKey(link.b, link.k)} LIMIT 1`) as any[];
     if (rev.length) return refused('revoked');
     if (link.h) {
@@ -691,7 +682,9 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
 export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, opts: { screen?: boolean; display?: boolean } = {}): Promise<void> {
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
   if (link && opts.screen) {
-    const screen: ScreenState = { link, rfb: new RfbSession(link.m as RfbMode), greeted: false, input: [] };
+    // Pixels only, whatever the link (rfbScope.ts): a drive link never gets here (liveUpgrade), and if one
+    // did, its stream would still send no key or pointer event.
+    const screen: ScreenState = { link, rfb: new RfbSession(link.m === 'view' ? 'view' : 'control'), greeted: false };
     d.cdp = { screen, own: { next: -1, pending: new Set(), remap: new Map() } };
     d.wrapClient = (ws) => {
       track(ws);
@@ -914,80 +907,12 @@ function screenClient(ws: Ws, screen: ScreenState) {
   };
 }
 
-/** A display stream's client message: through the session; what it lets through goes on, but a
- *  drive stream's input while a handoff takes control waits (holdScreenInput). */
+/** A display stream's client message: through the session; what it lets through goes on. */
 function screenMessage(ws: Ws, screen: ScreenState, message: string | Buffer | ArrayBuffer | Uint8Array) {
   if (typeof message === 'string') { closeWs(ws, 1003, 'display stream: RFB is binary'); return; }
   const v = screen.rfb.fromClient(bytesOf(message));
-  const now = v.toServer.filter((b) => !(isInput(b) && holdScreenInput(ws, screen, b)));
-  if (now.length && ws.readyState < 2) forwardSandboxProxyMessage(ws, concatBytes(now));
+  if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));
   if (v.close) closeWs(ws, v.close.code, v.close.reason);
-}
-
-// ── a drive stream's input during a handoff ───────────────────────────────
-// A drive link's display stream sends keys and the mouse (rfbScope.ts), and they wait exactly as
-// the same link's CDP input does (holdInput): while a handoff on the browser has not opened its
-// input, everything such a stream sends is held, in order, and goes on once the input opens
-// (watchAcks, or localOpenAt); if the handoff ends, or another takes its place, first, it never
-// goes. RFB has no answer to refuse a message with, so a refusal sends on only what lets go of
-// keys and buttons this stream pressed before the handoff (key releases, and the pointer with no
-// button down), and nothing stays held down in the display. Mouse moves with the same buttons
-// keep only the newest. Too much held closes the stream (the display server lets go of its keys).
-
-/** A drive stream's input message: held (true) while a handoff on its browser has not opened its
- *  input, and every message after the first held one until they all go on. */
-function holdScreenInput(ws: Ws, screen: ScreenState, b: Uint8Array): boolean {
-  if (!screen.input.length) {
-    const gate = activeGate(screen.link.s);
-    if (!gate || inputOpen(gate)) return false;
-    screen.inputFor = gate.id;
-  }
-  const last = screen.input[screen.input.length - 1];
-  if (b[0] === RFB_POINTER && last?.[0] === RFB_POINTER && last[1] === b[1]) { screen.input[screen.input.length - 1] = b; return true; }
-  if (screen.input.length >= INPUT_HELD_MAX) {
-    closeWs(ws, 1008, 'display stream: a handoff is taking control of this browser, and too much input waits for it');
-    return true;
-  }
-  screen.input.push(b);
-  armScreenInput(ws, screen);
-  return true;
-}
-const RFB_KEY = 4;
-const RFB_POINTER = 5;
-
-/** Held stream input goes on once the database allows it (watchAcks), or at localOpenAt. */
-function armScreenInput(ws: Ws, screen: ScreenState) {
-  if (screen.inputTimer) return;
-  const gate = activeGate(screen.link.s);
-  const mine = gate && gate.id === screen.inputFor && !inputOpen(gate) ? gate : undefined;
-  const wait = mine ? Math.max(0, localOpenAt(mine) - Date.now()) : 0;
-  screen.inputTimer = setTimeout(() => { screen.inputTimer = undefined; releaseScreenInput(ws, screen); }, wait);
-  screen.inputTimer.unref?.();
-  if (mine) watchAcks(screen.link.s, mine.id);
-}
-
-/** Once the input opens, the held stream input goes on, in order (as releaseInput). */
-function releaseScreenInput(ws: Ws, screen: ScreenState) {
-  if (ws.readyState >= 2) { screen.input.length = 0; screen.inputFor = undefined; return; }
-  const gate = activeGate(screen.link.s);
-  if (!gate || gate.id !== screen.inputFor) { refuseScreenInput(ws, screen); return; }
-  if (!inputOpen(gate)) { armScreenInput(ws, screen); return; }
-  const held = screen.input.splice(0);
-  screen.inputFor = undefined;
-  forwardSandboxProxyMessage(ws, concatBytes(held));
-}
-
-/** Held stream input that will not go: only its key releases, and the pointer, at its last held
- *  place, with no button down. */
-function refuseScreenInput(ws: Ws, screen: ScreenState) {
-  clearTimeout(screen.inputTimer);
-  screen.inputTimer = undefined;
-  const held = screen.input.splice(0);
-  screen.inputFor = undefined;
-  const up = held.filter((b) => b[0] === RFB_KEY && b[1] === 0);
-  const ptr = held.findLast((b) => b[0] === RFB_POINTER);
-  if (ptr) { const m = ptr.slice(); m[1] = 0; up.push(m); }
-  if (up.length && ws.readyState < 2) forwardSandboxProxyMessage(ws, concatBytes(up));
 }
 
 /** The relay's own discovery is on (or failed, which closes the link): the held messages go. */
@@ -1211,10 +1136,7 @@ function armInput(ws: Ws, live: LiveState) {
   if (mine) watchAcks(live.link.s, mine.id);
 }
 
-const waitsFor = (id: string) => [...sockets].some((ws) => {
-  const t = tagOf(ws);
-  return [t?.live, t?.screen].some((h) => !!h && h.inputFor === id && h.input.length > 0);
-});
+const waitsFor = (id: string) => [...sockets].some((ws) => { const l = tagOf(ws)?.live; return !!l && l.inputFor === id && l.input.length > 0; });
 let ackCheckWarnedAt = 0;
 
 /**
@@ -1242,9 +1164,8 @@ function watchAcks(sbx: string, id: string) {
         if (v?.gone && cur?.id === id) {
           // The row is another handoff's now, or this one ended: what waited for it never goes.
           for (const ws of [...sockets]) {
-            const { live, screen } = tagOf(ws) ?? {};
+            const live = tagOf(ws)?.live;
             if (live && live.inputFor === id && live.input.length) refuseInput(ws, live, `the handoff it waited for (${id}) ended before it took control`);
-            if (screen && screen.inputFor === id && screen.input.length) refuseScreenInput(ws, screen);
           }
           return;
         }
@@ -1255,12 +1176,7 @@ function watchAcks(sbx: string, id: string) {
           if (v.allow) {
             opened.add(id);
             for (const ws of [...sockets]) {
-              const { live, screen } = tagOf(ws) ?? {};
-              if (screen && screen.inputFor === id && screen.input.length) {
-                clearTimeout(screen.inputTimer);
-                screen.inputTimer = undefined;
-                releaseScreenInput(ws, screen);
-              }
+              const live = tagOf(ws)?.live;
               if (!live || live.inputFor !== id || !live.input.length) continue;
               clearTimeout(live.inputTimer);
               live.inputTimer = undefined;

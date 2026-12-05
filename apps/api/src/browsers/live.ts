@@ -114,8 +114,8 @@ export const revocationKey = (browserId: string, linkId: string) => `live:${brow
 // ── links ───────────────────────────────────────────────────────────────────
 
 /** `screen_url`: a headful browser's display stream for the same link (rfbScope.ts); null for a
- *  headless browser, whose view is the CDP screencast, and while flags.browser_display_stream is
- *  off for the org. */
+ *  headless browser, whose view is the CDP screencast, for a drive link (screenFor), and while
+ *  flags.browser_display_stream is off for the org. */
 export type LiveUrl = { id: string; mode: LiveMode; url: string; cdp_url: string; screen_url: string | null; expires_at: string };
 
 /** The page that shows a link (apps/web app/live): the CDP URL rides in the fragment, which no
@@ -131,6 +131,15 @@ export async function getBrowserRow(auth: AuthCtx, id: string): Promise<BrowserR
 }
 
 /** Whether a browser's sandbox runs a headful template, whose display a live link can stream. */
+/**
+ * Whether a link of this mode gets the display stream. A drive link does not: it can send a tab to a
+ * private address (a public page redirects there), and its CDP view then shows that tab nothing
+ * (liveScope.ts driveTarget); the display shows whatever tab is in front, so it would show it. A view
+ * or control link cannot move a tab, and its CDP view shows any page (liveTarget), as the display does.
+ * The dashboard pairs a view link with its drive link for the screen. Decided 2026-12-05 (#4018).
+ */
+export const screenFor = (mode: LiveMode) => mode !== 'drive';
+
 export async function isHeadful(sandboxId: string): Promise<boolean> {
   const [r] = await db.select({ name: templates.name }).from(sandboxes)
     .leftJoin(templates, eq(templates.id, sandboxes.templateId)).where(eq(sandboxes.id, sandboxId)).limit(1);
@@ -167,8 +176,9 @@ export async function createLiveUrl(
   const x = handoff ? handoff.expiresAt : Math.floor(Date.now() / 1000) + ttlS;
   host.searchParams.set('t', mintLiveToken({ s: row.sandboxId!, b: row.id, o: row.orgId, m: mode, k: linkId, g, x, ...(handoff ? { h: handoff.id } : {}) }));
   const cdp = host.toString();
-  // Behind flags.browser_display_stream (per org: browserDisplayStream).
-  const screen = browserDisplayStreamEnabled(row.orgId) && await isHeadful(row.sandboxId!) ? screenUrlOf(cdp) : null;
+  // Behind flags.browser_display_stream (per org: browserDisplayStream). A drive link has none: its scope keeps
+  // its tabs off private addresses (liveScope.ts driveTarget), and the display would show them (screenFor).
+  const screen = screenFor(mode) && browserDisplayStreamEnabled(row.orgId) && await isHeadful(row.sandboxId!) ? screenUrlOf(cdp) : null;
   return { id: linkId, mode, url: livePageUrl(cdp), cdp_url: cdp, screen_url: screen, expires_at: new Date(x * 1000).toISOString() };
 }
 

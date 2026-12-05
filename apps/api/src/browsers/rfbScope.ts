@@ -26,16 +26,17 @@
 //               and a key on another make a shortcut neither stream sent (review of #4018 on Xvnc
 //               1.12). A control link's input goes over its CDP link instead (Input.dispatch*,
 //               liveScope.ts), which Chromium delivers to the page and nowhere else.
-//   drive       the whole browser UI, under the managed policy, except what changes the
+//   drive       (unused) the whole browser UI, under the managed policy, except what changes the
 //               fingerprint or ends the browser: no wheel and no + - = 0 while Ctrl is held (zoom
 //               moves devicePixelRatio and is kept per site in the profile), no Ctrl+Shift+Q or
 //               Ctrl+Shift+W (quit, close the window), no Alt+F4. Best effort: the app menu's Zoom
 //               and Exit stay clickable; a zoom is cleared at the next Chromium start (image.ts
 //               ZOOM_RESET). One stream of a browser owns its
 //               input at a time; the guest decides which (guest/screen.cjs), since it sees them all.
-//               While a handoff takes control, a drive stream's input waits as its CDP link's does
-//               (liveRelay.ts holdScreenInput, beside holdInput): each message it lets through is
-//               marked (isInput).
+//               No link opens a stream in this mode: a drive link has no display stream (live.ts
+//               screenFor, decided in #4018 on 2026-12-05: its scope keeps tabs off private
+//               addresses, and the display would show them), and the relay opens every stream
+//               as view or control. These are the rules a stream with input would need.
 //   never       ClientCutText (the clipboard never enters), SetDesktopSize (the screen, and so the
 //               fingerprint, stays as it is). Any other client message type closes the stream.
 //
@@ -90,12 +91,6 @@ const ZOOM_KEYS = new Set<number>([0x2b, 0x3d, 0x2d, 0x5f, 0x30, 0x29, 0xffab, 0
 const QUIT_KEYS = new Set<number>([0x71, 0x51, 0x77, 0x57]);
 /** Mask bits 3-6: the wheel. */
 const WHEEL = 0x78;
-
-/** The KeyEvent and PointerEvent messages a session let through (drive only), as it put them in
- *  toServer: a handoff's hold (liveRelay.ts) tells them from the rest by this. */
-const INPUT = new WeakSet<Uint8Array>();
-export const isInput = (b: Uint8Array) => INPUT.has(b);
-const input = (b: Uint8Array) => { INPUT.add(b); return b; };
 
 /** Whether a drive stream's key press goes on, with the modifiers its stream holds. */
 export function driveKeyAllowed(keysym: number, held: { ctrl: boolean; shift: boolean; alt: boolean }): 'ok' | 'zoom' | 'quit' {
@@ -368,13 +363,13 @@ export class RfbSession {
     if (!down) {
       // The release of a press that never went on goes nowhere either.
       if (!this.keysDown.delete(keysym)) { this.dropped.key++; return 'go'; }
-      out.toServer.push(input(b.slice()));
+      out.toServer.push(b.slice());
       return 'go';
     }
     const v = driveKeyAllowed(keysym, { ctrl: this.holds(CTRL), shift: this.holds(SHIFT), alt: this.holds(ALT) });
     if (v !== 'ok') { this.dropped[v]++; this.dropped.key++; return 'go'; }
     this.keysDown.add(keysym);
-    out.toServer.push(input(b.slice()));
+    out.toServer.push(b.slice());
     return 'go';
   }
 
@@ -385,10 +380,10 @@ export class RfbSession {
       const m = b.slice();
       m[1] = b[1]! & ~WHEEL;
       this.dropped.zoom++;
-      out.toServer.push(input(m));
+      out.toServer.push(m);
       return 'go';
     }
-    out.toServer.push(input(b.slice()));
+    out.toServer.push(b.slice());
     return 'go';
   }
 

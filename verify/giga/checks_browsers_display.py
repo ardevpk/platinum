@@ -8,7 +8,7 @@ The check makes one headful browser and drives the stream over the public URLs, 
 the handshake (RFB 3.8, security None) and a first framebuffer update on a view link; neither a
 view nor a control link's key on the stream reaches the page (the stream carries pixels only; a
 control link's input goes over its CDP link, which browsers.live_links checks); a fourth stream
-is refused; the browser's own CDP URL is refused on the stream's path.
+is refused; the browser's own CDP URL and a drive link are refused on the stream's path.
 
 The stream is behind flags.browser_display_stream (off by default). Off on the target: its operator
 credential turns it on for the check and puts it back after; without one, the check Skips.
@@ -245,6 +245,19 @@ def browsers_live_display(ctx):
             ctx.metric("display_control_key_reached_page", seen == "key:w")
             if seen == "key:w":
                 raise Fail("a control link's key on the display stream reached the page")
+
+            # A drive link has no stream: it can send a tab to a private address its own view hides.
+            code, drv, _ = ctx.req("POST", f"/v1/browsers/{bid}/live-url", {"mode": "drive", "ttl_seconds": 600})
+            if code != 200 or not isinstance(drv, dict):
+                raise Fail(f"live-url drive -> {code}: {str(drv)[:160]}")
+            ctx.metric("display_drive_screen_url", drv.get("screen_url") is not None)
+            if drv.get("screen_url") is not None:
+                raise Fail("a drive link carries a screen_url")
+            refused_drive = _Ws(_screen_of(drv.get("cdp_url") or ""))
+            streams.append(refused_drive)
+            ctx.metric("display_drive_token", refused_drive.status[:40])
+            if " 101 " in refused_drive.status + " ":
+                raise Fail("a drive link's token opened the display stream")
 
             # Three streams per browser: a fourth is refused.
             third, _, _ = _rfb(view["screen_url"])

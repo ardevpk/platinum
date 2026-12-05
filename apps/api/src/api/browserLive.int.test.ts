@@ -213,6 +213,16 @@ dbTest('the display stream: a headful browser\'s link opens it on /.pt/screen; a
     expect(new URL((ok as { req: Request }).req.url).pathname).toBe('/.pt/screen');
     // Its CDP link says the browser streams (Platinum.getLiveInfo `screen`).
     expect(await upgrade(r.body.cdp_url)).toMatchObject({ screen: false, display: true });
+    // A drive link has no stream (live.ts screenFor): no screen_url, its token refused on the path, and its
+    // CDP link says so.
+    const drive = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'drive' });
+    expect(drive.status).toBe(200);
+    expect(drive.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(drive.body.cdp_url)))).toBe('live-screen-drive');
+    expect(await upgrade(drive.body.cdp_url)).toMatchObject({ screen: false, display: false, link: { m: 'drive' } });
+    // A view link has it.
+    const view = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'view' });
+    expect(verdict(await upgrade(view.body.screen_url))).toBe('through');
     // Another spelling of the path with a live token: refused, never sent on as a CDP path.
     for (const p of ['/.pt/screen/', '/.PT/screen', '/x/.pt/screen']) {
       const u = new URL(r.body.screen_url); u.pathname = p;
