@@ -17,7 +17,8 @@ import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
-import { MetadataBody, metadataFilter } from '../browsers/metadata';
+import { MetadataBody, metadataFilter, reservedMetadataKeys, reservedMetadataRefusal } from '../browsers/metadata';
+import { internalAuth } from '../internalRequest';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -115,6 +116,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    // `pt.compat.` metadata is the SDK compatibility layer's alone (browsers/metadata.ts), checked
+    // before the regional hop, so no region takes one from outside.
+    const reserved = reservedMetadataKeys(parsed.data.metadata);
+    if (reserved.length && !internalAuth(c.req.raw)) return c.json(reservedMetadataRefusal(reserved), 400);
     // A browser's row lives in its sandbox's region (db/ownership.ts), so a create that names a
     // region this control plane does not serve goes there whole, with the caller's own
     // credential, before anything is made here. The in-process sandbox create cannot forward it:

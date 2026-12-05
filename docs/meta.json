@@ -51,6 +51,7 @@
     "billing",
     "referrals",
     "---Migrate---",
+    "sdk/browserbase-steel",
     "sdk/daytona",
     "sdk/e2b",
     "migrate-from-e2b",
