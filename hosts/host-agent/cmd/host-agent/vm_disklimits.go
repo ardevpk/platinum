@@ -27,28 +27,100 @@ package main
 // Compatibility: a control plane that predates this sends no field (host
 // flags, as today); a host that predates it ignores the field (host flags).
 //
-// The override lives in memory for the life of the VM. A volume hot-plugged
-// after a host-agent restart gets the host flags until the sandbox's next
-// boot or resume re-sends its limits; the VM's root disk keeps the limiter CH
-// was started or restored with.
+// The override is kept in memory and in the sandbox's jail dir
+// (disk-limits.json, written once the dir exists), so a host agent that
+// restarted still gives a hot-plugged volume, and a baseline re-run, the
+// org's numbers, and the vold child (another process) reads them from there.
+// Every lifecycle command rewrites or removes it before it runs.
 
 import (
 	"bytes"
 	"encoding/json"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // diskLimitOverride is one sandbox's disk numbers. A zero field keeps the
 // host's value for that field.
 type diskLimitOverride struct {
-	MBps uint64
-	IOPS uint64
+	MBps uint64 `json:"mbps"`
+	IOPS uint64 `json:"iops"`
 }
 
-// sandboxDiskLimits: sandbox id -> diskLimitOverride.
+// diskLimitEntry is one sandbox's override in memory; persisted once it is
+// in the jail dir.
+type diskLimitEntry struct {
+	o         diskLimitOverride
+	persisted atomic.Bool
+}
+
+// sandboxDiskLimits: sandbox id -> *diskLimitEntry.
 var sandboxDiskLimits sync.Map
+
+// diskLimitsFile is where a sandbox's override is kept beside its VM.
+func diskLimitsFile(id string) string { return filepath.Join(jailDirFor(id), "disk-limits.json") }
+
+// persist writes the override into the jail dir once the dir exists (a create
+// records it before the dir is made). Best effort: the memory copy holds.
+func (e *diskLimitEntry) persist(id string) {
+	if fi, err := os.Stat(jailDirFor(id)); err != nil || !fi.IsDir() {
+		return
+	}
+	b, _ := json.Marshal(e.o)
+	tmp := diskLimitsFile(id) + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		log.Printf("[host-agent] %s: keep disk limits: %v", id, err)
+		return
+	}
+	if err := os.Rename(tmp, diskLimitsFile(id)); err != nil {
+		_ = os.Remove(tmp)
+		log.Printf("[host-agent] %s: keep disk limits: %v", id, err)
+		return
+	}
+	e.persisted.Store(true)
+}
+
+// readDiskLimitsFile is the override kept in the jail dir, if any.
+func readDiskLimitsFile(id string) (diskLimitOverride, bool) {
+	b, err := os.ReadFile(diskLimitsFile(id))
+	if err != nil {
+		return diskLimitOverride{}, false
+	}
+	return parseDiskLimits(b)
+}
+
+// sandboxDiskOverride is the sandbox's override: memory first, else the jail
+// dir (a host agent that restarted). A memory copy not yet on disk is written.
+func sandboxDiskOverride(id string) (diskLimitOverride, bool) {
+	if v, ok := sandboxDiskLimits.Load(id); ok {
+		e := v.(*diskLimitEntry)
+		if !e.persisted.Load() {
+			e.persist(id)
+		}
+		return e.o, true
+	}
+	o, ok := readDiskLimitsFile(id)
+	if !ok {
+		return diskLimitOverride{}, false
+	}
+	e := &diskLimitEntry{o: o}
+	e.persisted.Store(true)
+	sandboxDiskLimits.LoadOrStore(id, e)
+	return o, true
+}
+
+// dropSandboxDiskLimits removes a sandbox's override from memory and disk.
+func dropSandboxDiskLimits(id string) {
+	sandboxDiskLimits.Delete(id)
+	if err := os.Remove(diskLimitsFile(id)); err != nil && !os.IsNotExist(err) {
+		log.Printf("[host-agent] %s: drop disk limits: %v", id, err)
+	}
+}
 
 // parseDiskLimits reads a payload's diskLimits. ok is false when it is
 // absent, null, malformed, or carries no usable field.
@@ -90,23 +162,24 @@ func noteSandboxDiskLimits(op, fallbackID string, payload json.RawMessage) {
 	}
 	o, ok := parseDiskLimits(p.DiskLimits)
 	if !ok {
-		sandboxDiskLimits.Delete(id)
+		dropSandboxDiskLimits(id)
 		return
 	}
-	sandboxDiskLimits.Store(id, o)
+	e := &diskLimitEntry{o: o}
+	e.persist(id)
+	sandboxDiskLimits.Store(id, e)
 	log.Printf("[host-agent] %s %s: org disk limits %d MB/s %d IOPS in place of the host's (0 = the host's value)", id, op, o.MBps, o.IOPS)
 }
 
 // forgetSandboxDiskLimits drops a sandbox's override when it leaves the host.
-func forgetSandboxDiskLimits(id string) { sandboxDiskLimits.Delete(id) }
+func forgetSandboxDiskLimits(id string) { dropSandboxDiskLimits(id) }
 
 // vmRateLimitsFor is this host's limits for one sandbox: the host flags, with
 // the sandbox's own disk numbers in place of the disk fields it sets. The NIC
 // field is always the host's.
 func vmRateLimitsFor(sandboxID string) vmRateLimits {
 	l := vmRateLimitsFromEnv()
-	if v, ok := sandboxDiskLimits.Load(sandboxID); ok {
-		o := v.(diskLimitOverride)
+	if o, ok := sandboxDiskOverride(sandboxID); ok {
 		if o.MBps > 0 {
 			l.DiskMBps = o.MBps
 		}
@@ -116,3 +189,31 @@ func vmRateLimitsFor(sandboxID string) vmRateLimits {
 	}
 	return l
 }
+
+// voldGuestDiskBps is one sandbox's guest disk rate for vold's backpressure
+// (vold.Config.GuestDiskBpsFor): the org's own MB/s kept in the jail dir, or
+// 0 (vold then uses the host's). vold runs as a child process, so it reads
+// the file, not the host agent's memory; an answer is reused for 10 s.
+func voldGuestDiskBps(sandboxID string) int64 {
+	now := time.Now()
+	if v, ok := voldDiskBpsCache.Load(sandboxID); ok {
+		if c := v.(voldDiskBpsAt); now.Sub(c.at) < voldDiskBpsTTL {
+			return c.bps
+		}
+	}
+	var bps int64
+	if o, ok := readDiskLimitsFile(sandboxID); ok && o.MBps > 0 {
+		bps = int64(o.MBps) * 1_000_000
+	}
+	voldDiskBpsCache.Store(sandboxID, voldDiskBpsAt{bps: bps, at: now})
+	return bps
+}
+
+const voldDiskBpsTTL = 10 * time.Second
+
+type voldDiskBpsAt struct {
+	bps int64
+	at  time.Time
+}
+
+var voldDiskBpsCache sync.Map

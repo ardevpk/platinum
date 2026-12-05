@@ -406,7 +406,7 @@ func TestPtGuardInstall(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
-	for name, src := range map[string]string{"guard": ptGuardScript, "install": guestBaselineScript()} {
+	for name, src := range map[string]string{"guard": ptGuardScript, "install": guestBaselineScript("")} {
 		if out, err := exec.Command("sh", "-n", "-c", src).CombinedOutput(); err != nil {
 			t.Errorf("%s: sh -n: %v %s", name, err, out)
 		}

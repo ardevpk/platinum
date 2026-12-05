@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -207,5 +209,156 @@ func TestEveryGuestDiskPathUsesTheSandboxsLimits(t *testing.T) {
 		if strings.Contains(srcOf(t, f), "sandboxDiskLimits") {
 			t.Errorf("%s reads the per-sandbox disk override", f)
 		}
+	}
+}
+
+// useTempDataRoot points the jail dirs at a test directory.
+func useTempDataRoot(t *testing.T) string {
+	t.Helper()
+	old := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = old })
+	return dataRoot
+}
+
+// restartAgent drops every in-memory override, as a host-agent restart does.
+func restartAgent() {
+	sandboxDiskLimits.Range(func(k, _ any) bool { sandboxDiskLimits.Delete(k); return true })
+	voldDiskBpsCache.Range(func(k, _ any) bool { voldDiskBpsCache.Delete(k); return true })
+}
+
+// The override is kept in the jail dir: after a host-agent restart a
+// hot-plugged volume and the vold child still get the org's numbers; a
+// lifecycle command without them, and delete_dir, remove it.
+func TestOrgDiskLimitsSurviveAHostAgentRestart(t *testing.T) {
+	setProdRateEnv(t)
+	root := useTempDataRoot(t)
+	// A create records it before its jail dir exists; the first use after writes it.
+	noteFor(t, "sandbox.create", "sbx_p", `{"sandboxId":"sbx_p","diskLimits":{"mbps":2000,"iops":50000}}`)
+	if err := os.MkdirAll(filepath.Join(root, "vms", "sbx_p"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if vmRateLimitsFor("sbx_p").DiskMBps != 2000 {
+		t.Fatal("override not applied before the restart")
+	}
+	restartAgent()
+	if got := vmRateLimitsFor("sbx_p"); got.DiskMBps != 2000 || got.DiskIOPS != 50000 || got.NetMbps != 500 {
+		t.Fatalf("after a host-agent restart got %+v, want the org's 2000 MB/s 50000 IOPS (NIC 500)", got)
+	}
+	d := vold.Device{NodePath: "/var/x/vol/vm_1", CHID: "vol1", Serial: "pv1"}
+	raw, _ := json.Marshal(volDiskConfig(d, 2, vmRateLimitsFor("sbx_p"))["rate_limiter_config"])
+	if want := `{"bandwidth":{"one_time_burst":0,"refill_time":1000,"size":2000000000},"ops":{"one_time_burst":0,"refill_time":1000,"size":50000}}`; string(raw) != want {
+		t.Errorf("hot-plug after a restart: %s, want %s", raw, want)
+	}
+	restartAgent()
+	if got := voldGuestDiskBps("sbx_p"); got != 2_000_000_000 {
+		t.Errorf("vold child (no agent memory) read %d B/s, want 2000000000", got)
+	}
+	if got := voldGuestDiskBps("sbx_none"); got != 0 {
+		t.Errorf("vold for a sandbox without an override = %d, want 0 (the host's)", got)
+	}
+
+	noteSandboxDiskLimits("sandbox.start", "sbx_p", json.RawMessage(`{"sandboxId":"sbx_p"}`))
+	restartAgent()
+	if got := vmRateLimitsFor("sbx_p"); got != vmRateLimitsFromEnv() {
+		t.Errorf("a start without limits left them on disk: %+v", got)
+	}
+
+	noteFor(t, "sandbox.start", "sbx_p", `{"sandboxId":"sbx_p","diskLimits":{"mbps":900}}`)
+	forgetSandboxDiskLimits("sbx_p")
+	restartAgent()
+	if _, err := os.Stat(diskLimitsFile("sbx_p")); !os.IsNotExist(err) {
+		t.Errorf("forget left %s (err %v)", diskLimitsFile("sbx_p"), err)
+	}
+	h := funcBody(t, srcOf(t, "main.go"), "func handle(")
+	if !strings.Contains(h, `c.Op == "sandbox.delete_dir"`) || !strings.Contains(funcBody(t, srcOf(t, "main.go"), "func reapStaleVM("), "forgetSandboxDiskLimits(sandboxID)") {
+		t.Error("delete_dir and the stale reap must forget the sandbox's disk limits")
+	}
+}
+
+// runWriteback runs the baseline script for id on a fake root whose guest
+// holds have (restored with the host's values, or an image's own), and
+// returns the four writeback values it ends with.
+func runWriteback(t *testing.T, id string, have guestWriteback) [4]string {
+	t.Helper()
+	r := t.TempDir()
+	vm := filepath.Join(r, "proc", "sys", "vm")
+	if err := os.MkdirAll(vm, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"dirty_bytes", "dirty_background_bytes", "dirty_expire_centisecs", "dirty_writeback_centisecs"}
+	for i, v := range []int64{have.HardBytes, have.BgBytes, have.ExpireCs, have.WakeupCs} {
+		if err := os.WriteFile(filepath.Join(vm, keys[i]), []byte(fmt.Sprintf("%d\n", v)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(r, "proc", "cmdline"), []byte("console=ttyS0 sysctl.vm.dirty_bytes=1\n"), 0o644)
+	cmd := exec.Command("sh", "-c", guestBaselineScript(id))
+	cmd.Env = append(os.Environ(), "PT_BASELINE_ROOT="+r)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("baseline script: %v\n%s", err, out)
+	}
+	var got [4]string
+	for i, k := range keys {
+		b, _ := os.ReadFile(filepath.Join(vm, k))
+		got[i] = strings.TrimSpace(string(b))
+	}
+	return got
+}
+
+func wbVals(w guestWriteback) [4]string {
+	return [4]string{fmt.Sprint(w.HardBytes), fmt.Sprint(w.BgBytes), fmt.Sprint(w.ExpireCs), fmt.Sprint(w.WakeupCs)}
+}
+
+// What the guest is tuned to follows the sandbox's own disk rate, not the
+// host's: the cold-boot cmdline, pt-guard's disk rate (re-written and the
+// guard restarted when it differs), and the writeback limits a restored or
+// resumed guest is brought to (raised from the host's values for a faster
+// org, lowered for a slower one, an image's own tighter value kept).
+func TestGuestTuningFollowsTheSandboxsDiskLimits(t *testing.T) {
+	setProdRateEnv(t)
+	useTempDataRoot(t)
+	noteFor(t, "sandbox.start", "sbx_fast", `{"sandboxId":"sbx_fast","diskLimits":{"mbps":2000}}`)
+	noteFor(t, "sandbox.start", "sbx_slow", `{"sandboxId":"sbx_slow","diskLimits":{"mbps":20}}`)
+	host := guestWritebackFor(vmRateLimitsFromEnv())
+	fast := guestWritebackFor(vmRateLimitsFor("sbx_fast"))
+	slow := guestWritebackFor(vmRateLimitsFor("sbx_slow"))
+	if fast.HardBytes <= host.HardBytes || slow.HardBytes >= host.HardBytes {
+		t.Fatalf("writeback sizes do not follow the rate: host %+v fast %+v slow %+v", host, fast, slow)
+	}
+
+	if a := guestSysctlArgs(vmRateLimitsFor("sbx_fast")); !strings.Contains(a, fmt.Sprintf(" sysctl.vm.dirty_bytes=%d ", fast.HardBytes)) {
+		t.Errorf("cold-boot cmdline for the fast org: %q, want dirty_bytes=%d", a, fast.HardBytes)
+	}
+	if !strings.Contains(funcBody(t, srcOf(t, "main.go"), "func startVMAt("), "guestKernelCmdline(netCmdline, rateLimits)") {
+		t.Error("startVMAt's kernel cmdline is not sized to the sandbox's limits")
+	}
+
+	for id, bps := range map[string]int64{"sbx_fast": 2_000_000_000, "sbx_slow": 20_000_000, "sbx_plain": 200_000_000} {
+		s := guestBaselineScript(id)
+		if !strings.Contains(s, fmt.Sprintf("want=PT_GUARD_DISK_BPS=%d ", bps)) || !strings.Contains(s, `[ "$hc" != "$want" ]`) {
+			t.Errorf("%s: pt-guard is not set to %d B/s, or not re-set when its conf differs", id, bps)
+		}
+	}
+	if !strings.Contains(funcBody(t, srcOf(t, "guest_baseline.go"), "func applyGuestBaseline("), "guestBaselineScript(sandboxID)") {
+		t.Error("the restore/resume baseline does not use the sandbox's limits")
+	}
+
+	if got := runWriteback(t, "sbx_fast", host); got != wbVals(fast) {
+		t.Errorf("fast org restored at the host's values ended at %v, want %v", got, wbVals(fast))
+	}
+	if got := runWriteback(t, "sbx_slow", host); got != wbVals(slow) {
+		t.Errorf("slow org restored at the host's values ended at %v, want %v", got, wbVals(slow))
+	}
+	if got := runWriteback(t, "sbx_plain", host); got != wbVals(host) {
+		t.Errorf("no override: %v, want the host's %v unchanged", got, wbVals(host))
+	}
+	tight := host
+	tight.HardBytes = 100 << 20
+	if got := runWriteback(t, "sbx_fast", tight); got[0] != fmt.Sprint(100<<20) {
+		t.Errorf("an image's own tighter dirty_bytes was raised: %v", got)
+	}
+	if host.scriptFrom(host) != host.script() {
+		t.Error("without an override the writeback script is not today's")
 	}
 }

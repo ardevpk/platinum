@@ -126,18 +126,19 @@ func guestGuardInstall(lim vmRateLimits) string {
 	}
 	return guestScratchCaches + guestZram + fmt.Sprintf(`if [ -z "$R" ] && [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
 %s  if grep -qs ' /run/pt tmpfs ' /proc/mounts; then
-    v=%s gp=
+    v=%s gp= want=PT_GUARD_DISK_BPS=%d hc=
     read -r have 2>/dev/null < /run/pt/guard.version || have=
     read -r gp 2>/dev/null < /run/pt/guard.pid || gp=
+    read -r hc 2>/dev/null < /run/pt/guard.conf || hc=
     gc=
     [ -n "$gp" ] && read -r gc 2>/dev/null < /proc/$gp/comm
-    if [ "$have" != "$v" ] || [ "$gc" != pt-guard ]; then
+    if [ "$have" != "$v" ] || [ "$gc" != pt-guard ] || [ "$hc" != "$want" ]; then
       cat > /run/pt/pt-guard.new <<'PTGUARD'
 %s
 PTGUARD
       chmod 755 /run/pt/pt-guard.new && mv -f /run/pt/pt-guard.new /run/pt/pt-guard
       s=$(command -v sleep) && cp -L "$s" /run/pt/sleep 2>/dev/null
-      echo "PT_GUARD_DISK_BPS=%d" > /run/pt/guard.conf
+      echo "$want" > /run/pt/guard.conf
       [ "$gc" = pt-guard ] && kill "$gp" 2>/dev/null
       setsid /run/pt/pt-guard </dev/null >/dev/null 2>&1 &
       echo "$v" > /run/pt/guard.version
@@ -146,5 +147,5 @@ PTGUARD
     fi
   fi
 fi
-`, guestRunTmpfs, ptGuardVersion(), strings.TrimRight(ptGuardScript, "\n"), bps)
+`, guestRunTmpfs, ptGuardVersion(), bps, strings.TrimRight(ptGuardScript, "\n"))
 }

@@ -374,7 +374,10 @@ func runVoldChild() {
 		DataDir: volDataDir(),
 		// Backpressure's usable floor is a quarter of the guest disk's rate
 		// when that is more than 64 MiB/s (vold backpressure.go bpUsable).
-		GuestDiskBps:     int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
+		GuestDiskBps: int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
+		// A sandbox whose org has its own disk limits (vm_disklimits.go): this
+		// is the vold child, so it reads them from the jail dir.
+		GuestDiskBpsFor:  voldGuestDiskBps,
 		L1Dir:            filepath.Join(dataRoot, "vol-blocks"),
 		L1MaxBytes:       l1Fixed,
 		L1MaxFn:          l1Derive,
