@@ -325,8 +325,8 @@ test('a cold boot of a live browser\'s disk (the regular supervisor) scrubs its 
   expect(line).toBe("  [ -f /var/lib/platinum-browser/profile/.pt-live-image ] && [ -f $R/live-profile.js ] && "
     + "HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups -- sh -c 'node $0/live-profile.js scrub $1 && rm -f $2' $R "
     + '/var/lib/platinum-browser/profile /var/lib/platinum-browser/profile/.pt-live-image');
-  // It sits in the Chromium loop, before Chromium starts.
-  const loop = BROWSER_SUPERVISOR.slice(BROWSER_SUPERVISOR.indexOf('while :; do\n  for d in /proc'));
+  // It sits in the Chromium loop, before Chromium starts (the loop opens with the shared kill function, `kc`, since the kill loops read names with the shell).
+  const loop = BROWSER_SUPERVISOR.slice(BROWSER_SUPERVISOR.indexOf('while :; do\n  kc\n'));
   expect(loop.indexOf(line)).toBeGreaterThan(0);
   expect(loop.indexOf(line)).toBeLessThan(loop.indexOf('/usr/bin/chromium'));
   // Run as the test user, on a profile of its own.
