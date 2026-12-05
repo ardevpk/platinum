@@ -33,7 +33,7 @@ import {
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
-  SUM_ENV, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
+  SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -368,6 +368,12 @@ async function releaseExitHold(sandboxId: string): Promise<void> {
   if ((r?.exit_code ?? 1) !== 0) throw new Error('the CDP proxy\'s exit hold could not be released');
 }
 
+/** A hold that was never confirmed goes away with no trace (image.ts exitDropCmd): not a release. */
+async function dropExitHold(sandboxId: string): Promise<void> {
+  const r = await execInvm(sandboxId, exitDropCmd(), 15_000);
+  if ((r?.exit_code ?? 1) !== 0) throw new Error('the CDP proxy\'s exit hold could not be removed');
+}
+
 /** `fn` until it resolves, at most `tries` times, waiting `gapMs`, then twice that, between tries. */
 async function retried<T>(fn: () => Promise<T>, tries = 3, gapMs = 500): Promise<T> {
   for (let i = 1; ; i++) {
@@ -417,25 +423,23 @@ export async function drainBrowserFinishes(timeoutMs: number): Promise<number> {
  * browser and deletes its sandbox, as a failed create does. Never throws.
  */
 function finishAfterAnswer(
-  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow: ((geo: Geo) => Fingerprint | null) | undefined, t0: number,
+  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, t0: number,
 ): Promise<Error | null> {
-  const p = checkThenRelease(auth, id, sandboxId, proxy, fingerprinted, follow, t0);
+  const p = checkThenRelease(auth, id, sandboxId, proxy, opts, t0);
   finishing.add(p);
   void p.finally(() => finishing.delete(p));
   return p;
 }
 
 async function checkThenRelease(
-  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow: ((geo: Geo) => Fingerprint | null) | undefined, t0: number,
+  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, t0: number,
 ): Promise<Error | null> {
   // 1. The check, capped below the clients' hold. Its failure refuses them and fails the browser.
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const capS = Math.round(EARLY_CHECK.capMs / 100) / 10;
     await Promise.race([
-      exitStep(id, sandboxId, proxy, fingerprinted, follow, false),
+      exitStep(id, sandboxId, proxy, opts, false),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new BrowserError(502, 'proxy_exit_unreachable',
           `proxy: the residential exit was not checked within ${capS} s. Create the browser again for a new exit`)), EARLY_CHECK.capMs);
@@ -643,13 +647,24 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
 // that named no place, on a proxy whose country was not known before the check, is drawn again
 // for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
-async function setUpProxy(
-  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null, launch = true,
-): Promise<void> {
-  try { await exitStep(id, sandboxId, proxy, fingerprinted, follow, launch); }
+async function setUpProxy(auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, launch: boolean): Promise<void> {
+  try { await exitStep(id, sandboxId, proxy, opts, launch); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
 }
+
+/**
+ * How a create's exit is checked, built once per create (initialize) and passed whole to every
+ * path that checks it, before the answer and after it. Whatever a later change adds to the check
+ * (a rotation, a profile's sticky session, the host's lookup) is a field here, so no path can be
+ * given one and not the other. Only `launch` differs between paths: whether Chromium already
+ * runs with the proxy's switches.
+ */
+type ExitOptions = {
+  /** The fingerprint owns the timezone and languages (proxy.ts applyProxy opts.geo false). */
+  readonly fingerprinted: boolean;
+  /** A fingerprint with no place, drawn again for the exit's (proxy.ts applyProxy opts.follow). */
+  readonly follow: ((geo: Geo) => Fingerprint | null) | undefined;
+};
 
 /**
  * The one exit step of every create: before the answer (setUpProxy, restored or cold) and after it
@@ -658,11 +673,8 @@ async function setUpProxy(
  * checked, moved or looked up belongs here, so both paths get it; applyProxy is called nowhere else
  * in this file (exitStep.guard.test.ts).
  */
-async function exitStep(
-  id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow: ((geo: Geo) => Fingerprint | null) | undefined, launch: boolean,
-): Promise<void> {
-  const applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch });
+async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, launch: boolean): Promise<void> {
+  const applied = await applyProxy(sandboxId, proxy, { geo: !opts.fingerprinted, follow: opts.follow, launch });
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
@@ -689,10 +701,9 @@ async function initialize(
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
-  // browsers.answer_at_restore taken for this create, and what finishAfterAnswer needs then.
+  // browsers.answer_at_restore taken for this create, and how its exit is checked (built once below).
   let answerEarly = false;
-  let fpOn = false;
-  let followFn: ((geo: Geo) => Fingerprint | null) | undefined;
+  let exitOpts: ExitOptions | null = null;
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
     // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
@@ -721,7 +732,7 @@ async function initialize(
         ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
         : null
       : undefined;
-    fpOn = fp !== null; followFn = follow;
+    exitOpts = { fingerprinted: fp !== null, follow };
     const restricted = input.cdp_access === 'restricted';
     // A managed proxy with the fingerprint on and the place known (no follow): the identity is
     // settled before the browser starts, and all a proxy changes for Chromium is two constant
@@ -790,22 +801,23 @@ async function initialize(
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy && !answerEarly) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      if (proxy && !answerEarly) await setUpProxy(auth, id, sid, proxy, exitOpts, false);
     } else {
-      // A hold asked for and not confirmed (the proxy did not listen in time) is let go: this create
-      // checks its exit before it answers. Best effort now; retried once the guest answers below.
+      // A hold asked for and not confirmed (the proxy did not listen in time) is dropped, not released:
+      // this create checks its exit before it answers, and nothing in its guest may read as a check that
+      // passed (reapStrandedStarts). Best effort now; retried first thing once the box runs below,
+      // before anything probes Chromium through the proxy the hold would block.
       let holdLeft = false;
-      if (answerEarly) { answerEarly = false; holdLeft = await releaseExitHold(sid).then(() => false, () => true); }
+      if (answerEarly) { answerEarly = false; holdLeft = await dropExitHold(sid).then(() => false, () => true); }
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
+        if (holdLeft) { await retried(() => dropExitHold(sid)); holdLeft = false; }
         if (!exposed && !restricted) {
           const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        if (proxy) await setUpProxy(auth, id, sid, proxy, exitOpts!, !quickProxy);
       });
-      // Chromium answered through the exec channel, so the release can land now.
-      if (holdLeft) await retried(() => releaseExitHold(sid));
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
@@ -836,7 +848,7 @@ async function initialize(
   }
   // Started before anything below can fail: whatever happens to this answer, the browser's exit
   // check finishes, and either releases its clients or refuses them and cleans up.
-  const finishing = answerEarly && proxy ? finishAfterAnswer(auth, id, sandboxId!, proxy, fpOn, followFn, t0) : null;
+  const finishing = answerEarly && proxy && exitOpts ? finishAfterAnswer(auth, id, sandboxId!, proxy, exitOpts, t0) : null;
   if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
@@ -1091,37 +1103,69 @@ const ownerOf = (orgId: string): AuthCtx => ({ orgId, apiKeyId: null, role: 'org
 /**
  * Browsers still `starting` STARTING_STALE_MS after their create began, so no create is still on
  * them: the control plane that made them died (a deploy, a crash) before it marked them ready or
- * failed, and their sandbox kept running and billing. An early-answered create (answer_at_restore)
- * whose guest says its hold was released passed its exit check and served clients: it is marked
- * ready. Every other one (held, refused, never held, or a guest that does not answer) is failed and
- * its sandbox deleted, as a failed create is.
+ * failed, and their sandbox kept running and billing. Runs whatever browsers.answer_at_restore says:
+ * a create without it can be left the same way. The guest decides, and nothing is destroyed on a
+ * guess:
+ *   - released (exit-released: an early answer's check passed and clients were let through):
+ *     marked ready;
+ *   - held, but the row records the exit its check found (exit_ip): the check passed and only the
+ *     release was lost, so the release is retried, and the browser marked ready once it lands;
+ *   - held with no recorded exit, refused, or never held: never handed out ready (its ready_at is
+ *     NULL in the very UPDATE that fails it), failed and its sandbox deleted, as a failed create is;
+ *   - a running sandbox whose guest does not answer, or a sandbox that is not running: left for the
+ *     next pass.
+ * A browser that became ready or failed after the read is left as it is (each write is guarded).
  */
-export async function reapStrandedStarts(now = new Date()): Promise<{ ready: string[]; failed: string[] }> {
+/** Marks a browser failed only if it was never made ready (and is not failed or deleted), in one
+ *  UPDATE; the row when it did, null when the browser changed since it was read. The proof the
+ *  stranded-start reaper's delete rests on (destruction.ts never-handed-out). */
+async function failNeverReady(id: string, why: string): Promise<Row | null> {
+  const at = new Date();
+  const [row] = await db.update(browsers).set({ failedAt: at, lastError: why, updatedAt: at })
+    .where(and(eq(browsers.id, id), isNull(browsers.readyAt), isNull(browsers.failedAt), isNull(browsers.deletedAt))).returning();
+  return row ?? null;
+}
+
+export async function reapStrandedStarts(now = new Date()): Promise<{ ready: string[]; failed: string[]; skipped: string[] }> {
   const cutoff = new Date(now.getTime() - STARTING_STALE_MS);
-  const rows = await db.select({ id: browsers.id, orgId: browsers.orgId, sandboxId: browsers.sandboxId, lastError: browsers.lastError,
-    state: sandboxes.state, sbxDeleted: sandboxes.deletedAt }).from(browsers)
+  const rows = await db.select({ row: browsers, state: sandboxes.state, sbxDeleted: sandboxes.deletedAt }).from(browsers)
     .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
     .where(and(isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.readyAt), lt(browsers.createdAt, cutoff)))
     .limit(STRANDED_BATCH);
-  const out = { ready: [] as string[], failed: [] as string[] };
-  for (const r of rows) {
-    const live = r.sandboxId && r.state === 'running' && !r.sbxDeleted;
-    if (live && await exitState(r.sandboxId!) === 'released') {
-      const at = new Date();
-      const marked = await db.update(browsers).set({ readyAt: at, updatedAt: at })
-        .where(and(eq(browsers.id, r.id), isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.readyAt))).returning({ id: browsers.id });
-      if (marked.length) out.ready.push(r.id);
-      continue;
+  const out = { ready: [] as string[], failed: [] as string[], skipped: [] as string[] };
+  const stillStarting = (id: string) => and(eq(browsers.id, id), isNull(browsers.readyAt), isNull(browsers.failedAt), isNull(browsers.deletedAt));
+  const markReady = async (id: string) => {
+    const at = new Date();
+    const marked = await db.update(browsers).set({ readyAt: at, updatedAt: at }).where(stillStarting(id)).returning({ id: browsers.id });
+    if (marked.length) out.ready.push(id);
+  };
+  for (const { row: b, state, sbxDeleted } of rows) {
+    const gone = !b.sandboxId || !state || !!sbxDeleted || state === 'deleted';
+    if (!gone) {
+      if (state !== 'running') { out.skipped.push(b.id); continue; }
+      const seen = await exitState(b.sandboxId!);
+      if (seen === null) { out.skipped.push(b.id); continue; }
+      if (seen === 'released') { await markReady(b.id); continue; }
+      if (seen === 'held' && (b.proxy as { exit_ip?: unknown } | null)?.exit_ip) {
+        const released = await retried(() => releaseExitHold(b.sandboxId!)).then(() => true, () => false);
+        if (released) await markReady(b.id); else out.skipped.push(b.id);
+        continue;
+      }
     }
-    await failAndClean(ownerOf(r.orgId), r.id, r.lastError ?? INTERRUPTED)
-      .catch((e) => console.warn('[browsers] stranded start cleanup', r.id, (e as Error).message));
+    // Held with no recorded exit, refused, never held, or its sandbox already gone.
+    const failed = await failNeverReady(b.id, b.lastError ?? INTERRUPTED);
+    if (!failed) continue;
+    // DESTROY(browser-stranded-start): only a browser failNeverReady found never ready, in the same UPDATE.
+    await deleteSandboxes(ownerOf(b.orgId), failed).catch((e) => console.warn('[browsers] stranded start cleanup', b.id, (e as Error).message));
     void auditRaw({
-      orgId: r.orgId, action: 'browser.create', resourceType: 'browser', resourceId: r.id, actorType: 'system', status: 'error',
-      metadata: { stranded_start: true, sandbox_id: r.sandboxId },
+      orgId: b.orgId, action: 'browser.create', resourceType: 'browser', resourceId: b.id, actorType: 'system', status: 'error',
+      metadata: { stranded_start: true, sandbox_id: b.sandboxId },
     });
-    out.failed.push(r.id);
+    out.failed.push(b.id);
   }
-  if (out.ready.length || out.failed.length) console.log(`[browsers] stranded starts: ${out.ready.length} marked ready, ${out.failed.length} failed and cleaned`);
+  if (out.ready.length || out.failed.length || out.skipped.length) {
+    console.log(`[browsers] stranded starts: ${out.ready.length} marked ready, ${out.failed.length} failed and cleaned, ${out.skipped.length} left for the next pass`);
+  }
   return out;
 }
 

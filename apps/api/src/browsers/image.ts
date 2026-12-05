@@ -796,6 +796,10 @@ export function proxyListeningCmd(waitS: number, exitHold = false): string[] {
 export const exitReleaseCmd = (): string[] => ['sh', '-c',
   `[ ! -e ${EXIT_HOLD_FILE} ] || mv -f ${EXIT_HOLD_FILE} ${EXIT_RELEASED_FILE}`];
 
+/** A hold whose create did not answer early after all (its proxy did not listen in time): removed
+ *  with no trace, so the guest never reads as released (that means a check passed). Idempotent. */
+export const exitDropCmd = (): string[] => ['sh', '-c', `rm -f ${EXIT_HOLD_FILE}`];
+
 /** Prints the exit hold's state in the guest: refused, held, released, or none (never held). */
 export const exitStateCmd = (): string[] => ['sh', '-c',
   `if [ -e ${EXIT_REFUSED_FILE} ]; then echo refused; elif [ -e ${EXIT_HOLD_FILE} ]; then echo held; elif [ -e ${EXIT_RELEASED_FILE} ]; then echo released; else echo none; fi`];

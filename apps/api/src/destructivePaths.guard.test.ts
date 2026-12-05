@@ -50,6 +50,9 @@ const DESTRUCTIVE: [string, RegExp][] = [
 // own auth (c.get('auth')): the owner asking. Any other caller (a sweep, a reaper) acts with nobody
 // asking at that moment, so it is a site like any other.
 DESTRUCTIVE.push(['browser delete (in-process)', /(?<!function )\bdeleteBrowser\((?!c\.get\('auth'\))/]);
+// A browser's sandbox deleted by its service acting for nobody (a reaper, a sweep): the same in-process
+// DELETE /v1/sandboxes/:id, reached through the service's own helpers with a system caller (ownerOf).
+DESTRUCTIVE.push(['browser sandbox delete as the system', /\b(?:failAndClean|deleteSandboxes)\(ownerOf\(/]);
 
 // A JSON response body naming a state is a report, not a write. Excluding it is
 // what keeps `return c.json({ ...sbx, state: 'deleted' })` in the Daytona compat
@@ -192,6 +195,7 @@ test('DESTROY_SITES matches the source exactly — file and line count', () => {
 const PROOFS: Partial<Record<string, { token: string; what: string }>> = {
   'restorable-checked': { token: 'RESTORABLE', what: 'filter on RESTORABLE' },
   'never-held-data': { token: 'neverHeldData(', what: 'call neverHeldData()' },
+  'never-handed-out': { token: 'failNeverReady(', what: 'fail the browser through failNeverReady() (its UPDATE requires ready_at IS NULL)' },
 };
 
 test('a safe label is backed by the proof at that site, not merely in that file', () => {

@@ -48,6 +48,9 @@ type ExitFiles = { hold: boolean; released: boolean; refused: string | null };
 const guestFiles = new Map<string, ExitFiles>();
 const filesOf = (sid: string): ExitFiles => { let f = guestFiles.get(sid); if (!f) { f = { hold: false, released: false, refused: null }; guestFiles.set(sid, f); } return f; };
 let releaseFailures = 0;
+// Guests whose exit-state query does not answer, and a hook run when one is asked (a race to stage).
+const silentGuests = new Set<string>();
+let onExitState: ((sid: string) => Promise<void>) | null = null;
 // The template builds the browsers module started, with the templates route each
 // went to: each lands a `building` row of its name, as the real route does.
 const builds: { route: string; body: any; id: string }[] = [];
@@ -114,6 +117,12 @@ mock.module('../invmAgent', () => ({
     // The exit hold after an early answer (image.ts exitReleaseCmd, exitRefuseCmd, exitStateCmd).
     if (cmd[0] === 'sh' && /exit-(hold|released|refused)/.test(cmd[2] ?? '') && !cmd[2]?.includes('/proc/net/tcp')) {
       const f = filesOf(sandboxId);
+      if (cmd[2].startsWith('rm -f ')) {
+        guestCalls.push({ op: 'drop', sandboxId, argv: cmd });
+        if (releaseFailures > 0) { releaseFailures--; return { ok: true, exit_code: 1, stdout: '' }; }
+        f.hold = false;
+        return { ok: true, exit_code: 0, stdout: '' };
+      }
       if (cmd[2].startsWith('[ ! -e')) {
         guestCalls.push({ op: 'release', sandboxId, argv: cmd });
         if (releaseFailures > 0) { releaseFailures--; return { ok: true, exit_code: 1, stdout: '' }; }
@@ -122,6 +131,8 @@ mock.module('../invmAgent', () => ({
       }
       if (cmd[2].includes('exit-refused.new')) { guestCalls.push({ op: 'refuse', sandboxId, argv: cmd }); f.refused = cmd[4]; return { ok: true, exit_code: 0, stdout: '' }; }
       guestCalls.push({ op: 'exit-state', sandboxId, argv: cmd });
+      if (silentGuests.has(sandboxId)) throw new Error('guest did not answer');
+      if (onExitState) await onExitState(sandboxId);
       return { ok: true, exit_code: 0, stdout: `${f.refused ? 'refused' : f.hold ? 'held' : f.released ? 'released' : 'none'}\n` };
     }
     // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
@@ -143,6 +154,8 @@ mock.module('../invmAgent', () => ({
       return { ok: true, exit_code: listening ? 0 : 1, stdout: '' };
     }
     probes++;
+    // The CDP probe goes through the guest's CDP proxy, which holds every client while the hold is in.
+    if (guestFiles.get(sandboxId)?.hold) return { ok: true, exit_code: 1, stdout: '' };
     return cdpUp
       ? { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }
       : { ok: true, exit_code: 1, stdout: '' };
@@ -351,6 +364,8 @@ dbTest('a restored browser with a managed proxy is handed out without waiting fo
 // The exit hold in a guest after the answer (image.ts exitReleaseCmd, exitRefuseCmd).
 const holdReleased = (sid: string) => guestFiles.get(sid)?.released === true && guestFiles.get(sid)?.hold === false;
 const holdRefused = (sid: string) => guestFiles.get(sid)?.refused ?? null;
+// Dropped (a hold never confirmed): gone, and never recorded as a release.
+const holdDropped = (sid: string) => guestFiles.get(sid)?.hold === false && guestFiles.get(sid)?.released === false;
 const eventually = async (f: () => boolean | Promise<boolean>, ms = 5000) => { for (const end = Date.now() + ms; Date.now() < end;) { if (await f()) return true; await Bun.sleep(20); } return f(); };
 
 dbTest('browsers.answer_at_restore: a restored managed create answers before its exit check, its CDP held until the check releases it; a dead exit refuses the held clients and fails the browser', async () => {
@@ -429,7 +444,7 @@ dbTest('browsers.answer_at_restore: a restored managed create answers before its
     listening = false; cdpUp = true; guestCalls.length = 0;
     const slow = await call(orgA, 'POST', '/v1/browsers', { name: 'early-slow', proxy: { type: 'managed', country: 'de' } });
     expect([slow.status, slow.body.status, slow.body.proxy.exit_ip]).toEqual([201, 'running', '198.51.100.22']);
-    expect(holdReleased(slow.body.sandbox_id)).toBe(true);
+    expect(holdDropped(slow.body.sandbox_id)).toBe(true);
     await call(orgA, 'DELETE', `/v1/browsers/${slow.body.id}`);
 
     // Off: the create waits for its check and holds nothing.
@@ -515,13 +530,23 @@ dbTest('answer_at_restore: once the check passed, a release exec that fails is r
   } finally { await earlyOff(); }
 }, 30_000);
 
-dbTest('answer_at_restore: a proxy that does not listen in time, and a release that fails once, still give the browser flag-off gives', async () => {
+dbTest('answer_at_restore: a proxy that does not listen in time: the hold is dropped (never recorded as released) before anything probes through it, even when the first drop fails', async () => {
   await earlyOn();
   try {
     listening = false; cdpUp = true; releaseFailures = 1;
     const r = await managedDe('hard-fallback');
     expect([r.status, r.body.status, r.body.proxy.exit_ip]).toEqual([201, 'running', '198.51.100.31']);
-    expect(holdReleased(r.body.sandbox_id)).toBe(true);
+    const sid = r.body.sandbox_id;
+    expect(holdDropped(sid)).toBe(true);
+    // Two drops (the first failed), and no release.
+    const ops = guestCalls.filter((g) => g.sandboxId === sid).map((g) => g.op);
+    expect(ops.filter((o) => o === 'drop').length).toBe(2);
+    expect(ops).not.toContain('release');
+    // Had its control plane died before the ready mark, the reaper would not take it for a passed check.
+    await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '6 minutes' WHERE id = ${r.body.id}`;
+    const out = await reapStrandedStarts();
+    expect(out.ready).not.toContain(r.body.id);
+    expect(out.failed).toContain(r.body.id);
   } finally { await earlyOff(); }
 }, 30_000);
 
@@ -588,7 +613,7 @@ dbTest('answer_at_restore: a late failure is audited as a failed browser.create'
   } finally { open(); await earlyOff(); }
 }, 30_000);
 
-dbTest('stranded starts: a released one is marked running, a held or never-held one is failed and its sandbox deleted, a fresh one is left', async () => {
+dbTest('stranded starts: released or checked-but-held is made ready, unchecked held or never held is failed and deleted, a silent guest and a fresh start are left, a race is lost safely', async () => {
   await earlyOn();
   let open = () => {};
   try {
@@ -596,29 +621,56 @@ dbTest('stranded starts: a released one is marked running, a held or never-held 
     const released = await managedDe('hard-strand-released');
     expect(await eventually(() => holdReleased(released.body.sandbox_id))).toBe(true);
     await eventually(async () => !!(await failedRow(released.body.id))?.ready_at);
-    // Held: the control plane died during the check.
+    // Checked (its exit recorded), but every release failed: still held.
+    releaseFailures = 3;
+    const checked = await managedDe('hard-strand-checked');
+    expect(await eventually(() => guestCalls.filter((g) => g.sandboxId === checked.body.sandbox_id && g.op === 'release').length === 3, 8000)).toBe(true);
+    expect(filesOf(checked.body.sandbox_id).hold).toBe(true);
+    // Held: the control plane died during the check (no exit recorded).
     probeGate = new Promise((r) => { open = r; });
     const held = await managedDe('hard-strand-held');
+    const silent = await managedDe('hard-strand-silent');
+    const raced = await managedDe('hard-strand-raced');
     const fresh = await managedDe('hard-strand-fresh');
     // Never held (a create without the flag that died before its ready mark).
     await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
     probeGate = null;
     const plain = await managedDe('hard-strand-plain');
     expect(plain.body.status).toBe('running');
-    const old = new Date(Date.now() - 6 * 60_000).toISOString();
-    for (const b of [released, held, plain]) await pg`UPDATE browsers SET ready_at = NULL, created_at = ${old}::timestamptz WHERE id = ${b.body.id}`;
+    const strand = [released, checked, held, silent, raced, plain];
+    for (const b of strand) await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '6 minutes' WHERE id = ${b.body.id}`;
+    expect((await pg`SELECT proxy->>'exit_ip' AS ip FROM browsers WHERE id = ${checked.body.id}`)[0].ip).toBe('198.51.100.31');
+    expect((await pg`SELECT proxy->>'exit_ip' AS ip FROM browsers WHERE id = ${held.body.id}`)[0].ip).toBeNull();
+    silentGuests.add(silent.body.sandbox_id);
+    // The raced one becomes ready while the reaper reads its guest.
+    onExitState = async (sid) => { if (sid === raced.body.sandbox_id) await pg`UPDATE browsers SET ready_at = now() WHERE id = ${raced.body.id}`; };
+    await flushAudit();
     const out = await reapStrandedStarts();
-    expect(out.ready).toEqual([released.body.id]);
+    expect(out.ready.sort()).toEqual([released.body.id, checked.body.id].sort());
     expect(out.failed.sort()).toEqual([held.body.id, plain.body.id].sort());
-    expect(out.failed).not.toContain(fresh.body.id);
-    expect((await failedRow(released.body.id)).ready_at).not.toBeNull();
+    expect(out.skipped).toEqual([silent.body.id]);
+    expect(holdReleased(checked.body.sandbox_id)).toBe(true);
+    for (const b of [released, checked, raced]) {
+      expect((await failedRow(b.body.id)).ready_at).not.toBeNull();
+      expect((await failedRow(b.body.id)).failed_at).toBeNull();
+      expect((await pg`SELECT state FROM sandboxes WHERE id = ${b.body.sandbox_id}`)[0].state).toBe('running');
+    }
     for (const b of [held, plain]) {
       expect((await failedRow(b.body.id)).failed_at).not.toBeNull();
       expect((await pg`SELECT state FROM sandboxes WHERE id = ${b.body.sandbox_id}`)[0].state).toBe('deleted');
     }
-    expect((await failedRow(fresh.body.id)).failed_at).toBeNull();
-  } finally { open(); await earlyOff(); }
-}, 30_000);
+    for (const b of [silent, fresh]) {
+      expect((await failedRow(b.body.id)).failed_at).toBeNull();
+      expect((await pg`SELECT state FROM sandboxes WHERE id = ${b.body.sandbox_id}`)[0].state).toBe('running');
+    }
+    // Audited only what it failed.
+    await flushAudit();
+    const ids = strand.map((b) => b.body.id);
+    const audited = (await pg`SELECT resource_id FROM audit_events WHERE org_id = ${orgA} AND action = 'browser.create'
+      AND status = 'error' AND metadata->>'stranded_start' = 'true' AND resource_id = ANY(${ids})`).map((x: any) => x.resource_id).sort();
+    expect(audited).toEqual([held.body.id, plain.body.id].sort());
+  } finally { open(); silentGuests.clear(); onExitState = null; await earlyOff(); }
+}, 40_000);
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);

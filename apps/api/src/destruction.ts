@@ -148,6 +148,13 @@ type Safety =
   | 'never-customer-data'
   /** Not a sandbox at all — some other table's soft delete. */
   | 'not-a-sandbox'
+  /**
+   * A browser's sandbox whose browser was never made ready: the browser is failed through
+   * browsers/service.ts failNeverReady(), one UPDATE that requires its row's ready_at to be NULL
+   * (exitStep.guard.test.ts holds it to that), and the sandbox is deleted only when it returned the row. No client was ever handed the browser ready, so it
+   * holds nothing a caller made in it.
+   */
+  | 'never-handed-out'
   /** Destroys restorable rows TODAY. Tracked, not excused. */
   | 'UNSAFE';
 
@@ -225,6 +232,14 @@ export const DESTROY_SITES = {
   'scratch-disk-row-deleted': {
     file: 'scratchDisk.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'marks sandbox_scratch_disks rows of sandboxes already deleted as deleted (billing bookkeeping); touches no sandbox row, and a scratch disk is never saved or backed up (ptxp-v2: rebuildable data).',
+  },
+  'browser-stranded-start': {
+    file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
+    why: 'reapStrandedStarts (region leader, every 5 min) deletes the sandbox of a browser still starting 5 min after its create '
+       + 'began, left by a control plane that died mid-create. Only when its guest answers held (with no exit its check recorded), '
+       + 'refused or never-held, or its sandbox is already gone; a guest that says released, or held with a recorded exit, is '
+       + 'marked ready instead, and a silent guest or a sandbox not running is left for the next pass. The fail mark is one guarded '
+       + 'UPDATE (ready_at, failed_at and deleted_at all NULL) returning the row, and only a returned row is cleaned up and audited.',
   },
   'browser-orphan-row-deleted': {
     file: 'browsers/service.ts', sites: 1, safety: 'not-a-sandbox',
