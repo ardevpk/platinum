@@ -89,7 +89,15 @@
       "command": "The check's APT_PROXY_PROBE and assertions run under unshare -rm with this branch's run-job.sh bind-mounted at /opt/ci (no fleet here): PASS, proxy named for archive and security.ubuntu.com, apt.llvm.org DIRECT, DIRECT in 14 ms once stopped",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the first commit's run-job.sh (d113a039e): FAIL, apt.llvm.org was sent through the proxy. With origin/main's run-job.sh the check skips: no ci_apt_proxy in the image."
+      "without_change": "With the first commit's run-job.sh (d113a039e): FAIL, apt.llvm.org was sent through the proxy. origin/main's run-job.sh has no ci_apt_proxy, so the probe answers absent: lane 6a00c44f9 reported SKIP; the check now fails on it (see test_runners_apt_proxy_detect.py)."
+    },
+    {
+      "id": "verify/giga/test_runners_apt_proxy_detect.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_runners_apt_proxy_detect (4 tests, OK)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With checks_runners.py from d1beeed97 (the check took the newest ready runner template): 2 FAIL (a newer image from an older recipe was used; no from-spec build when the recipe's image is missing) and 1 ERROR (Skip raised for an image without ci_apt_proxy)."
     }
   ],
   "eval": [
@@ -115,7 +123,7 @@
     },
     {
       "what": "runners.apt_proxy_detect on the lane against a live runner VM",
-      "why": "No fleet on this box and the rig runner template predates the apt proxy; the lane runs it on this head, and it skips there until a runner image with ci_apt_proxy is built."
+      "why": "Not yet run on the lane at this commit. Lane 6a00c44f9 skipped it: the check took the lane's newest runner template, built from main's recipe. It now runs on the recipe's own image (built from runner_image_2404.json if missing) and fails, never skips, without ci_apt_proxy."
     },
     {
       "what": "prod effect per job",

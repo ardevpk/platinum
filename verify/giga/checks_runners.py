@@ -302,14 +302,17 @@ def _templates(ctx, query=""):
     return [t for t in rows if isinstance(t, dict)]
 
 
-def _runner_template(ctx):
-    """The newest ready 24.04 runner template this target has, built here from the recipe if none."""
-    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
+def _runner_template(ctx, exact=False):
+    """The newest ready 24.04 runner template this target has, built here from the recipe if none.
+    exact: only the recipe's own image (runner_image_2404.json's name), for a check of what this
+    tree's recipe adds that an older image lacks."""
+    with open(RUNNER_SPEC) as f:
+        spec = json.load(f)
+    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))
+                    and (not exact or t.get("name") == spec["name"])),
                    key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
     if built:
         return built[-1]["name"]
-    with open(RUNNER_SPEC) as f:
-        spec = json.load(f)
     spec.pop("global", None)   # an org template: a tenant key cannot make a global one
     name = spec["name"]
     if not RUNNER_TEMPLATE.match(name):
@@ -439,13 +442,15 @@ def runners_apt_proxy_detect(ctx):
     the host's apt proxy through Acquire::http::Proxy-Auto-Detect: the detect script names the proxy
     for the stock Ubuntu archives only while it answers its health page with 200, sends every other
     host DIRECT, and with the proxy gone answers DIRECT within about a second, so apt never fails on
-    it. A stand-in proxy on the VM's loopback plays the host's. Skips on a runner image that predates
-    the apt proxy (its run-job.sh has no ci_apt_proxy). Never registers with GitHub."""
-    name = _runner_template(ctx)
+    it. A stand-in proxy on the VM's loopback plays the host's. Runs on the image this tree's recipe
+    builds (runner_image_2404.json's name), built here when the target lacks it: a newer-dated image
+    from an older recipe has no ci_apt_proxy, and checking that one would prove nothing. Never
+    registers with GitHub."""
+    name = _runner_template(ctx, exact=True)
     sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
     out, _, _ = ctx.exec(sid, APT_PROXY_PROBE, timeout_ms=60000)
     if out.strip() == "absent":
-        raise Skip(f"{name}: run-job.sh has no ci_apt_proxy (the image predates the apt proxy)")
+        raise Fail(f"{name}: run-job.sh has no ci_apt_proxy, though it is the recipe's own image")
     want = f"http://127.0.0.1:{APT_PROXY_PORT}/"
     got = dict(re.findall(r"^(conf|dump|up_archive|up_security|up_other)=(.*)$", out, re.M))
     if "Proxy-Auto-Detect \"/opt/ci/bin/apt-proxy-detect\"" not in got.get("conf", "") or got.get("dump") != "1":
