@@ -100,7 +100,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, restoreFastNetEnabled, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -6567,6 +6567,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, ...createEnvPayload(body.envVars),
               runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
+              // An org with restoreFastNet: the host skips the shell MAC stamp for
+              // a native agent (host-agent restoreCloneOpts). Sent only when on,
+              // so every other restore's payload is what it was.
+              ...(restoreFastNetEnabled(auth.orgId) ? { fastNet: true } : {}),
               // The cold-only fields of the create below, so a restore the host
               // reports broken falls back to a cold boot of this same sandbox
               // with exactly this payload (restoreColdFallback.ts). The shared

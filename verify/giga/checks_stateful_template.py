@@ -120,9 +120,10 @@ DENSIFY_SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane 
 
 
 def _densify_on(ctx):
-    """With the operator key (meta.admin_key_file), turn templateDensify on for this run's org so the
-    capture below is densified on its host (host-agent densify.go); returns the undo. Without the key the
-    check still runs, on a sparse capture."""
+    """With the operator key (meta.admin_key_file), turn templateDensify and restoreFastNet on for this
+    run's org, so the capture below is densified on its host (host-agent densify.go) and its restores skip
+    the shell MAC stamp (restoreCloneOpts); returns the undo. Without the key the check still runs, on a
+    sparse capture with the stamp."""
     p = ctx.t.meta.get("admin_key_file")
     admin = open(os.path.expanduser(p)).read().strip() if p and os.path.exists(os.path.expanduser(p)) else None
     if not admin:
@@ -141,10 +142,16 @@ def _densify_on(ctx):
             raise Fail(f"PATCH org-overrides {body} -> {c}: {str(b)[:200]}")
         return b
 
-    old = (patch({"set": {"templateDensify": True}}).get("old") or {}).get("templateDensify")
+    fields = ("templateDensify", "restoreFastNet")
+    old = patch({"set": {f: True for f in fields}}).get("old") or {}
     ctx.metric("template_densify", True)
+    ctx.metric("restore_fast_net", True)
     request_pause(ctx, DENSIFY_SETTLE_S)
-    return lambda: patch({"set": {"templateDensify": old}} if isinstance(old, bool) else {"unset": ["templateDensify"]})
+
+    def undo():
+        back = {f: old[f] for f in fields if isinstance(old.get(f), bool)}
+        patch({**({"set": back} if back else {}), "unset": [f for f in fields if f not in back]})
+    return undo
 
 
 def _stateful_burst_restore(ctx):

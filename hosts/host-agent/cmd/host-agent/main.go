@@ -5562,9 +5562,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// Same create-time policy as sandbox.create; restoreClone applies it
 			// while the TAP is still off the bridge.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The org has restoreFastNet (CP restoreFastNetEnabled): skip the shell
+			// MAC stamp for a native agent. Absent = false = the stamp, as before.
+			FastNet bool `json:"fastNet,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
