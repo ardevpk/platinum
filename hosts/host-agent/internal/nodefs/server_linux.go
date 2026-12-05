@@ -24,15 +24,18 @@ import (
 )
 
 // MaxWrite is the largest WRITE payload (and READ reply) a session
-// negotiates. It bounds a frame (nodefswire.MaxPayload) and the messages
-// on the session's internal seqpacket pair to go-fuse, whose send buffer
-// must hold one whole. The guest relay sizes its buffers from the same
-// number.
+// negotiates with a relay that does not offer nodefswire.FeatureBigIO. It
+// bounds the messages on the session's internal seqpacket pair to go-fuse,
+// whose send buffer must hold one whole. Such a relay sizes its buffers from
+// the same number.
 const MaxWrite = 128 << 10
 
-// bufSize holds any FUSE message either way: a WRITE request or READ reply
-// (headers plus MaxWrite) with room to spare.
+// bufSize holds any FUSE message either way of a MaxWrite session: a WRITE
+// request or READ reply (headers plus MaxWrite) with room to spare.
 const bufSize = MaxWrite + 64<<10
+
+// bigBufSize holds any FUSE message of a big-I/O session (BigIO payloads).
+const bigBufSize = nodefswire.BigIO + 64<<10
 
 // Options says what one guest channel serves.
 type Options struct {
@@ -192,6 +195,9 @@ type Session struct {
 	groupKey string
 	opts     Options
 	subdir   string // cleaned Subdir, "" for the whole root
+	// maxIO is the session's max_write and largest READ: MaxWrite, or
+	// nodefswire.BigIO for a relay that offers it. Set before INIT.
+	maxIO int
 
 	id       uint64
 	token    nodefswire.Token
@@ -338,6 +344,11 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 		reject(conn, nodefswire.RejectUnauthorized, err.Error())
 		return nil, err
 	}
+	// The transfer size is fixed for the session's life (INIT is answered
+	// once); a resume keeps it.
+	if hello.Features&nodefswire.FeatureBigIO != 0 && s.ch.bigOK {
+		s.maxIO = nodefswire.BigIO
+	}
 	s.setFeatures(hello.Features)
 	if err := s.attach(conn, 0, false); err != nil {
 		s.end(nodefswire.RejectClosed, "")
@@ -425,8 +436,8 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		unix.Close(rootFd)
 		return nil, fmt.Errorf("nodefs: socketpair: %w", err)
 	}
-	growSocketBuffers(pair[0])
-	growSocketBuffers(pair[1])
+	bigOK := growSocketBuffers(pair[0])
+	bigOK = growSocketBuffers(pair[1]) && bigOK
 
 	s := &Session{
 		hub:      h,
@@ -446,7 +457,9 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 	}
 	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
+	s.maxIO = MaxWrite
 	s.ch.init(s, pair[0], pair[1])
+	s.ch.bigOK = bigOK
 	rand.Read(s.token[:])
 
 	h.mu.Lock()
@@ -587,7 +600,7 @@ func (s *Session) getattrByPath(ctx context.Context) bool {
 
 func (s *Session) mountOptions() *fuse.MountOptions {
 	return &fuse.MountOptions{
-		MaxWrite:      MaxWrite,
+		MaxWrite:      s.maxIO,
 		MaxBackground: 64,
 		Name:          "nodefs",
 		FsName:        "nodefs",
@@ -632,8 +645,16 @@ func (s *Session) mountOptions() *fuse.MountOptions {
 		// which a socket does not have. Writeback caching would let a
 		// guest pick O_APPEND offsets from its own cached size.
 		DisabledCapabilities: fuse.CAP_PASSTHROUGH | fuse.CAP_WRITEBACK_CACHE | fuse.CAP_AUTO_INVAL_DATA | fuse.CAP_EXPLICIT_INVAL_DATA,
-		Logger:               s.opts.Logger,
-		Debug:                s.opts.Debug,
+		// ASYNC_DIO: an asynchronous direct I/O (io_submit, io_uring)
+		// goes out as a background request and returns, so a guest
+		// with 16 reads queued has 16 in flight here, not one. Without
+		// it the guest kernel waits for each reply before io_submit
+		// returns, and any queue depth runs as depth 1. The kernel still
+		// sends a write that extends the file synchronously, and each
+		// request is a pread/pwrite on the host fd, as before.
+		ExtraCapabilities: fuse.CAP_ASYNC_DIO,
+		Logger:            s.opts.Logger,
+		Debug:             s.opts.Debug,
 	}
 }
 
@@ -915,8 +936,10 @@ func cleanSubdir(sub string) (string, error) {
 
 // growSocketBuffers makes room for many messages in flight. A unix
 // seqpacket message must also fit the send buffer whole. Root may exceed
-// wmem_max with the FORCE variants; failure only costs throughput.
-func growSocketBuffers(fd int) {
+// wmem_max with the FORCE variants; failure only costs throughput. It says
+// whether the send buffer holds a few big-I/O messages (bigBufSize): only
+// then may the session negotiate nodefswire.BigIO.
+func growSocketBuffers(fd int) bool {
 	const want = 4 << 20
 	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, want) != nil {
 		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, want)
@@ -924,4 +947,7 @@ func growSocketBuffers(fd int) {
 	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, want) != nil {
 		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, want)
 	}
+	// Linux reports twice what was set (the bookkeeping overhead).
+	got, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
+	return err == nil && got >= 4*bigBufSize
 }
