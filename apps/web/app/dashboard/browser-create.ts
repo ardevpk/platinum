@@ -2,8 +2,8 @@
 // Pure: no React and no fetch, so test/browser-create.test.ts pins every option.
 //
 // The contract is the API's, on main: apps/api/src/api/browsers.ts CreateBody and
-// FingerprintBody, apps/api/src/browsers/proxy.ts ProxyInput, the PLATFORMS and
-// SUPPORTED_COUNTRIES of apps/api/src/browsers/fingerprint.ts, and the ISO codes of
+// FingerprintBody, apps/api/src/browsers/proxy.ts ProxyInput, the PLATFORMS,
+// SUPPORTED_COUNTRIES and VIEWPORT_LIMITS of apps/api/src/browsers/fingerprint.ts, and the ISO codes of
 // apps/api/src/isoCountry.ts that a proxy country is checked against (copied below; the test reads
 // those files and fails when the copies drift). A field the user left at its default is left out,
 // so the body is the smallest one that asks for what the form shows, and the defaults stay the API's.
@@ -48,6 +48,12 @@ export const PROXY_COUNTRIES = [
   'UZ', 'VA', 'VC', 'VE', 'VG', 'VI', 'VN', 'VU', 'WF', 'WS', 'YE', 'YT', 'ZA', 'ZM', 'ZW',
 ] as const;
 
+/** apps/api/src/browsers/fingerprint.ts VIEWPORT_LIMITS: the CSS-pixel viewport a headless browser
+ *  may be given. A headful browser's window fills its display, so it takes none. */
+export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;
+/** apps/api/src/browsers/extensions.ts EXTENSIONS_PER_BROWSER: the most extensions one browser loads. */
+export const MAX_EXTENSIONS = 5;
+
 /** CreateBody idle_timeout_minutes: 0 (never pause, the default) to 43200 (30 days). */
 export const IDLE_MAX = 43200;
 export const IDLE_PRESETS = ['5', '15', '60'] as const;
@@ -62,15 +68,19 @@ export const METADATA_MAX_KEYS = 50;
 export const METADATA_KEY_MAX = 64;
 export const METADATA_VALUE_MAX = 512;
 export const METADATA_MAX_BYTES = 16 * 1024;
+/** apps/api/src/browsers/credentials.ts: logins one browser may have, and what names one. */
+export const CREDENTIALS_MAX = 20;
+const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 /**
  * Every field of POST /v1/browsers' CreateBody on this commit (apps/api/src/api/browsers.ts; the test
  * fails when the two differ). Web and API ship from the same commit, so a control for a field an open
- * PR adds (solve_captchas, #3996; persist, #3994) shows only once that field is here.
+ * PR adds (persist, #3994) shows only once that field is here.
  */
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
-  'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events',
+  'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
+  'record', 'viewport', 'extensions', 'credentials',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 
@@ -91,6 +101,9 @@ export type CreateForm = {
   /** Save the browser back into profileId at every stop (persist). Needs the API's persist field. */
   persist: boolean;
   display: Display;
+  /** A headless browser's viewport in CSS pixels; both '' for the fingerprint's own window. */
+  viewportWidth: string;
+  viewportHeight: string;
   network: Network;
   /** The managed proxy's exit country, one of PROXY_COUNTRIES; '' lets the provider choose. */
   managedCountry: string;
@@ -101,7 +114,7 @@ export type CreateForm = {
   /** Your own proxy's country, for the timezone and languages; '' follows an exit-IP lookup. */
   proxyCountry: string;
   identity: Identity;
-  /** One of SUPPORTED_COUNTRIES, or '' for the proxy's country, else US. */
+  /** One of SUPPORTED_COUNTRIES, or '' for the proxy's country, else US in the browser's region's timezone. */
   fpCountry: string;
   fpTimezone: string;
   fpLocale: string;
@@ -123,8 +136,14 @@ export type CreateForm = {
   consoleEvents: boolean;
   metadata: MetaRow[];
   webBotAuth: boolean;
+  /** Extensions from the organization's store (bex_…) to load, at most MAX_EXTENSIONS. */
+  extensions: string[];
   /** The browser clicks Cloudflare Turnstile checkboxes itself (solve_captchas). */
   solveCaptchas: boolean;
+  /** Record the session as H.264 MP4 (CreateBody record). */
+  record: boolean;
+  /** Saved logins the browser may sign in with (credentials), as typed: names, comma or space separated. */
+  credentials: string;
 };
 
 export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
@@ -132,6 +151,8 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   profileId: '',
   persist: false,
   display: 'headless',
+  viewportWidth: '',
+  viewportHeight: '',
   network: 'direct',
   managedCountry: '',
   proxyServer: '',
@@ -153,7 +174,10 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   consoleEvents: false,
   metadata: Object.freeze([]) as unknown as MetaRow[],
   webBotAuth: false,
+  extensions: [],
   solveCaptchas: false,
+  record: false,
+  credentials: '',
 });
 
 export type FingerprintBody = false | { country?: string; timezone?: string; locale?: string; platform?: Platform };
@@ -171,13 +195,17 @@ export type CreateBody = {
   fingerprint?: FingerprintBody;
   proxy?: ProxyBody;
   headful?: boolean;
+  viewport?: { width: number; height: number };
   max_duration_minutes?: number;
   on_expire?: OnExpire;
+  credentials?: string[];
   cdp_access?: 'restricted';
   console_events?: boolean;
   metadata?: Record<string, string>;
   web_bot_auth?: boolean;
+  extensions?: string[];
   solve_captchas?: boolean;
+  record?: boolean;
 };
 
 /** A body, or the first problem: a sentence for the user, the form field it is about and, for a
@@ -235,6 +263,17 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (f.persist) body.persist = true;
 
   if (f.display === 'headful') body.headful = true;
+  // A viewport is a headless browser's (the API answers 400 to one with headful), and needs both sides.
+  if (f.display === 'headless') {
+    const L = VIEWPORT_LIMITS;
+    const width = f.viewportWidth.trim(), height = f.viewportHeight.trim();
+    const px = (v: string, min: number, max: number) => /^\d+$/.test(v) && Number(v) >= min && Number(v) <= max;
+    if (width || height) {
+      if (!px(width, L.minWidth, L.maxWidth)) return fail('viewportWidth', `Viewport width: whole pixels from ${L.minWidth} to ${L.maxWidth}.`);
+      if (!px(height, L.minHeight, L.maxHeight)) return fail('viewportHeight', `Viewport height: whole pixels from ${L.minHeight} to ${L.maxHeight}.`);
+      body.viewport = { width: Number(width), height: Number(height) };
+    }
+  }
 
   if (f.network === 'managed') {
     const country = f.managedCountry.trim();
@@ -328,11 +367,26 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (tagCount) body.metadata = tags;
 
   if (f.webBotAuth) body.web_bot_auth = true;
+  if (f.record) body.record = true;
 
+  const extensions = [...new Set((f.extensions ?? []).map((x) => x.trim()).filter(Boolean))];
+  if (extensions.length > MAX_EXTENSIONS) return fail('extensions', `Extensions: at most ${MAX_EXTENSIONS} per browser.`);
+  if (extensions.length) body.extensions = extensions;
   // The API refuses both pairs (a signed agent does not solve; the solver needs the fingerprint's session).
   if (f.solveCaptchas && f.webBotAuth) return fail('solveCaptchas', 'Solve CAPTCHAs: not with request signing, which tells sites the browser is an agent.');
   if (f.solveCaptchas && body.fingerprint === false) return fail('solveCaptchas', 'Solve CAPTCHAs: needs the identity on.');
   if (f.solveCaptchas) body.solve_captchas = true;
+
+  // Saved logins (apps/api/src/api/browsers.ts credentials): the API refuses them on a headful browser
+  // and behind your own proxy, and makes the browser's CDP restricted.
+  const logins = Array.from(new Set((f.credentials ?? '').split(/[\s,]+/).filter(Boolean)));
+  if (logins.length) {
+    if (logins.length > CREDENTIALS_MAX) return fail('credentials', `Saved logins: at most ${CREDENTIALS_MAX}.`);
+    if (logins.some((n) => n.length > 128 || !CREDENTIAL_REF.test(n))) return fail('credentials', 'Saved logins: names of letters, digits, _ and -.');
+    if (body.headful) return fail('credentials', 'Saved logins: not on a headful browser yet (the display could show what is typed).');
+    if (body.proxy && body.proxy.type === 'custom') return fail('credentials', 'Saved logins: not behind your own proxy; use no proxy or the managed one.');
+    body.credentials = logins;
+  }
 
   return { body };
 }

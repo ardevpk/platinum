@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -118,7 +118,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('../api/browsers');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, cfgJson, loadConfig, setConfig } = await import('../config');
 
 let org = '';
 const call = async (method: string, path: string, body?: unknown) => {
@@ -246,7 +246,7 @@ dbTest('restricted: a proof that gets the cookies, or a write that fails, fails 
     reset();
     if (fail === 'proof') proofExits = [3]; else writeFails = true;
     const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
-    expect(r.status).toBe(502);
+    expect(r.status).toBe(500);
     expect(r.body.code).toBe('browser_cdp_restrict_failed');
     const [row] = await pg`SELECT b.failed_at, b.last_error, s.state FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
                            WHERE b.org_id = ${org} ORDER BY b.created_at DESC LIMIT 1`;
@@ -274,7 +274,7 @@ dbTest('restricted: a policy still not in force after the restart fails the crea
   via = 'restore';
   proofExits = [4];
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('browser_cdp_restrict_failed');
   expect(steps.filter((s) => s.op === 'restart')).toHaveLength(1);
   expect(steps.filter((s) => s.op === 'proof')).toHaveLength(2);
@@ -493,4 +493,28 @@ dbTest('restricted: the operator\'s sweep leaves a guest an upgrade holds to tha
   expect(r.failed.filter((f) => f.startsWith(id))).toEqual([]);
   expect(r.proxies_upgrading).toBeGreaterThanOrEqual(1);
   expect(await exposed(id)).toEqual([]);
+});
+
+// Camouflage wave 3 (browsers.camo_wave3, image.ts CAMO_ENV): off by default, so a create's env and
+// its drawn machine are what they were; the org's camoWave3 grant puts PT_BROWSER_CAMO=3 in the env
+// (every start and resume of the box keeps it) and draws the wave-3 machine.
+dbTest('camouflage wave 3: off by default; an org grant puts it in the create\'s env with the wave-3 draw', async () => {
+  const fpOf = (env: Record<string, string>) => JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString('utf8'));
+  reset();
+  expect((await call('POST', '/v1/browsers', {})).status).toBe(201);
+  expect(creates[0].envVars[CAMO_ENV]).toBeUndefined();
+  expect('jsHeapSizeLimit' in fpOf(creates[0].envVars)).toBe(false);
+  const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  await setConfig(K.ORG_OVERRIDES, { ...before, [org]: { camoWave3: true } }, 'restrictedCdp.int.test');
+  await loadConfig();
+  try {
+    reset();
+    expect((await call('POST', '/v1/browsers', {})).status).toBe(201);
+    expect(creates[0].envVars[CAMO_ENV]).toBe('3');
+    const fp = fpOf(creates[0].envVars);
+    expect([fp.hardwareConcurrency, typeof fp.jsHeapSizeLimit, typeof fp.webgl.params]).toEqual([4, 'number', 'object']);
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, before, 'restrictedCdp.int.test');
+    await loadConfig();
+  }
 });
