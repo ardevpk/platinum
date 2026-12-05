@@ -163,7 +163,7 @@ curl -s -X PATCH https://api.example.com/internal/admin/org-overrides/org_123 \
 Live images only take effect when every condition here holds:
 
 - **Every ready host is Intel with RDRAND.** On other CPUs, the browser process's random state would be the same in every copy of the image, so any other CPU, AMD included, is refused. The browser's own guest checks its CPU again.
-- **The create is in a class.** It is headless, with the default fingerprint's user agent and languages (Linux, US English), and either the managed proxy or no proxy. It has no saved profile, restricted CDP, Web Bot Auth or console events. Every other create starts from the regular image, as before.
+- **The create is in a class.** It is headless, with the default fingerprint's user agent and languages (Linux, US English), and either the managed proxy or no proxy. It has no saved profile, restricted CDP, Web Bot Auth, console events or extensions. Every other create starts from the regular image, as before.
 - **A host holds a young enough image.** The image is no older than `browsers.live_image_max_age_hours`, and a host has captured it. The home region bakes a new image an hour before the current one ages out, and deletes old ones once no browser uses them.
 
 At each restore, Chromium's renderers and network service start again, so pages and TLS draw their own random values. The browser's timezone, screen, window and first tab are set before a client connects. Every new window gets the fingerprint's size.
