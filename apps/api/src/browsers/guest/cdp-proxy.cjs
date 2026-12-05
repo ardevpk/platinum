@@ -34,13 +34,26 @@
 //    ran their first document without the script. So a client's createTarget with a URL waits
 //    while the session pauses document requests at the browser (Fetch, request stage), and the
 //    page's request goes on once the page is prepared (a page's own frames go at once); the pause
-//    ends then, or after PREPARE_WAIT_MS twice over. The page keeps its one history entry. Only
-//    then: every other first document is held by the target's own hold (a client's navigation,
-//    window.open, a target=_blank link, a new browser context), and a pause always on would send
-//    every page's every document request through this process, a loaded guest's slowest part.
-//    Not held: a page created with a URL through a browser with console_events, relayed byte for
-//    byte (part 4); a document with no request of its own (a data: URL, one a service worker
-//    answers).
+//    ends then, or after PREPARE_WAIT_MS twice over. The page keeps its one history entry.
+//
+//    A tab opened apart from its opener (window.open with noopener, a target=_blank link) has no
+//    renderer until its navigation runs, and the hold keeps that from running: waiting for its
+//    answers held each such tab the whole PREPARE_WAIT_MS. It is let go in the same batch, as
+//    before (what is sent reaches its renderer before its first document: 0 of 400 such first
+//    documents without the script on loaded cores, 0 of 40 with the script 300 ms late).
+//
+//    A new tab's first request (a page made with a URL, a tab apart) leaves before the override
+//    reaches it, with Chromium's own build's client hints: Linux, and no "Google Chrome" brand,
+//    under a Windows user agent. So such a tab's document requests are paused too (a tab apart's
+//    from its attach, before it is let go), and its first one goes on with the fingerprint's hints
+//    (admit, hinted): a tab apart's at once, as it has nothing to wait for.
+//
+//    Every other first document is held by the target's own hold (a client's navigation,
+//    window.open with its opener, a new browser context), and a pause always on would send every
+//    page's every document request through this process, a loaded guest's slowest part. A wait
+//    that runs out (PREPARE_WAIT_MS) is logged ("warn:"). Not held: a page created with a URL
+//    through a browser with console_events, relayed byte for byte (part 4); a document with no
+//    request of its own (a data: URL, one a service worker answers).
 //
 //    A client upgrade waits (up to INJECTOR_WAIT_MS) for the session to be attached, so no target a
 //    client opens can start before it. Should the session be down, clients still get through
@@ -227,9 +240,40 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function prepared(id) {
   const t = preparation(id);
   if (t.done) return Promise.resolve();
-  return Promise.race([t.p, sleep(PREPARE_WAIT_MS)])
+  return Promise.race([t.p, sleep(PREPARE_WAIT_MS)]).then(() => {
+    if (!t.done) log(`warn: target ${id} was not prepared in ${PREPARE_WAIT_MS} ms; its document goes on`);
     // One the session never saw (it was down, or the target is gone) is not kept.
-    .then(() => { if (!t.seen && injector.targets.get(id) === t) injector.targets.delete(id); });
+    if (!t.seen && injector.targets.get(id) === t) injector.targets.delete(id);
+  });
+}
+/** A request's client hints as the fingerprint's (part 2), the rest of it as it came; null when
+ *  it carries none to change. Chromium sends its own build's on a new tab's first request, which
+ *  leaves before the session's override reaches the tab: Linux, and no "Google Chrome" brand. */
+const sfString = (v) => `"${String(v).replace(/[\\"]/g, '\\$&')}"`;
+const sfBool = (v) => (v ? '?1' : '?0');
+const sfBrands = (l) => l.map((b) => `${sfString(b.brand)};v=${sfString(b.version)}`).join(', ');
+const HINTS = {
+  'sec-ch-ua': (m) => sfBrands(m.brands),
+  'sec-ch-ua-mobile': (m) => sfBool(m.mobile),
+  'sec-ch-ua-platform': (m) => sfString(m.platform),
+  'sec-ch-ua-platform-version': (m) => sfString(m.platformVersion),
+  'sec-ch-ua-arch': (m) => sfString(m.architecture),
+  'sec-ch-ua-bitness': (m) => sfString(m.bitness),
+  'sec-ch-ua-model': (m) => sfString(m.model),
+  'sec-ch-ua-full-version': (m) => sfString(m.fullVersion),
+  'sec-ch-ua-full-version-list': (m) => sfBrands(m.fullVersionList),
+  'sec-ch-ua-wow64': (m) => sfBool(m.wow64),
+  'sec-ch-ua-form-factors': (m) => m.formFactors.map(sfString).join(', '),
+};
+function hinted(headers, m) {
+  let changed = false;
+  const out = Object.entries(headers || {}).map(([name, value]) => {
+    const h = m && HINTS[name.toLowerCase()];
+    const v = h ? h(m) : value;
+    if (v !== value) changed = true;
+    return { name, value: v };
+  });
+  return changed ? out : null;
 }
 /** A page a client is creating with a URL: the session pauses every document request at the
  *  browser (admit) until `end` is called, or after PREPARE_WAIT_MS twice over. `on` settles once
@@ -268,7 +312,14 @@ function startInjector() {
     pending.set(i, resolve);
     ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
   });
+  // Whatever ends this session starts the next one, once (`error` and `close` can both fire), with
+  // nothing of it kept: a document pause it had on ended with it.
+  let over = false, meta = null;
   const retry = (ms = 1000) => {
+    if (over) return;
+    over = true;
+    for (const r of pending.values()) r(null);
+    pending.clear();
     Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null });
     injector.targets.clear(); resetReady(); setTimeout(startInjector, ms);
   };
@@ -277,18 +328,35 @@ function startInjector() {
     const v = await browserVersion();
     if (!v) return retry(CHROMIUM_POLL_MS);
     const f = matchVersion(fp, v.product);
+    meta = f.uaMetadata;
     const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
-    ws.onerror = () => {};
-    ws.onclose = () => { for (const r of pending.values()) r(null); pending.clear(); log('the injector session closed; opening it again'); retry(); };
+    // A handshake that fails (refused, or Chromium refusing the id of the one it replaced) fires only
+    // `error` in Node 22, no `close`: ignored, the session never came back and clients waited
+    // INJECTOR_WAIT_MS for a browser without its fingerprint.
+    ws.onerror = () => retry(CHROMIUM_POLL_MS);
+    ws.onclose = () => { log('the injector session closed; opening it again'); retry(); };
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
       if (msg.method === 'Fetch.requestPaused') admit(ws, msg.params);
       else if (msg.method === 'Target.attachedToTarget') {
-        const t = preparation(msg.params.targetInfo.targetId);
+        const p = msg.params, id = p.targetInfo.targetId, t = preparation(id);
         t.seen = true;
-        prepare(ws, f, msg.params).then(t.end);
-      } else if (msg.method === 'Target.detachedFromTarget' && msg.params.targetId) injector.targets.delete(msg.params.targetId);
+        t.type = p.targetInfo.type;
+        // A tab opened apart from its opener (window.open with noopener, a target=_blank link): it
+        // has no renderer until its navigation runs, and the hold keeps that from running, so
+        // nothing for its renderer is answered while it is held (2 s, PREPARE_WAIT_MS, each). It
+        // goes at once (what is sent reaches its renderer before its first document), and its
+        // first request is paused for its client hints.
+        const apart = p.waitingForDebugger && t.type === 'page' && p.targetInfo.openerId && p.targetInfo.canAccessOpener === false;
+        const h = apart && holdDocuments();
+        if (h) firsts.set(id, h.end);
+        (h ? h.on : Promise.resolve()).then(() => prepare(ws, f, p, apart)).then(t.end);
+      } else if (msg.method === 'Target.detachedFromTarget' && msg.params.targetId) {
+        injector.targets.delete(msg.params.targetId);
+        const end = firsts.get(msg.params.targetId);
+        if (end) { firsts.delete(msg.params.targetId); end(); }
+      }
     };
     ws.onopen = async () => {
       injector.ws = ws;
@@ -302,12 +370,14 @@ function startInjector() {
     };
   })().catch((e) => { log('injector:', e.message); retry(); });
 
+  // The tabs opened apart from their openers whose first request is still to come: its pause's end.
+  const firsts = new Map();
   // With and without the console guard (only for a browser created with console_events).
   const scripts = [false, true].map((guard) => ({ page: scriptFor(fp, false, guard), worker: scriptFor(fp, true, guard) }));
 
   /** Everything for one target, sent in one go (a session runs its commands in order), the
    *  release last. A command a target type does not have answers an error, which is ignored. */
-  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }) {
+  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }, apart) {
     const q = (method, params) => send(ws, method, params, s);
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
     const all = [], { page: pageScript, worker: workerScript } = scripts[consoleEvents() ? 1 : 0];
@@ -335,21 +405,32 @@ function startInjector() {
     }
     // Chromium lets a held target go as soon as it reads the release, with a command for its
     // renderer still on its way: so the release goes once everything before it is answered (or
-    // after PREPARE_WAIT_MS: a target is never held for good).
-    const done = Promise.race([Promise.all(all).catch(() => {}), sleep(PREPARE_WAIT_MS)]);
-    return waitingForDebugger ? done.then(() => q('Runtime.runIfWaitingForDebugger')) : done;
+    // after PREPARE_WAIT_MS: a target is never held for good). A tab apart goes at once (above).
+    if (waitingForDebugger && apart) all.push(q('Runtime.runIfWaitingForDebugger'));
+    let answered = false;
+    const done = Promise.race([Promise.all(all).catch(() => {}).then(() => { answered = true; }), sleep(PREPARE_WAIT_MS)]).then(() => {
+      // A tab apart has no renderer to answer until its first answer comes: no news then.
+      if (!answered && !apart) log(`warn: ${t.type} ${t.targetId} not prepared in ${PREPARE_WAIT_MS} ms; let go without all its answers`);
+    });
+    return waitingForDebugger && !apart ? done.then(() => q('Runtime.runIfWaitingForDebugger')) : done;
   }
 
   /** A document request paused at the browser (holdDocuments): it goes on once its page is
-   *  prepared, or after PREPARE_WAIT_MS. A frame the session has not attached is a page whose
-   *  attach is on its way (Chromium tells the session of a page made with a URL after its request
-   *  starts) or a page's own frame, which goes at once. */
-  async function admit(ws, { requestId, frameId }) {
+   *  prepared, or after PREPARE_WAIT_MS, with the fingerprint's client hints. A frame the session
+   *  has not attached is a page whose attach is on its way (Chromium tells the session of a page
+   *  made with a URL after its request starts) or a page's own frame, which goes at once, as it
+   *  came. A tab apart from its opener goes at once: it is prepared only once this has gone. */
+  async function admit(ws, { requestId, frameId, request }) {
     injector.admitting++;
-    const known = injector.targets.has(frameId)
-      || (await send(ws, 'Target.getTargetInfo', { targetId: frameId }))?.targetInfo?.type === 'page';
-    if (known) await prepared(frameId);
-    send(ws, 'Fetch.continueRequest', { requestId });
+    const first = firsts.get(frameId);
+    if (first) firsts.delete(frameId);
+    const t = injector.targets.get(frameId);
+    const page = first ? true : t && t.seen ? t.type === 'page'
+      : (await send(ws, 'Target.getTargetInfo', { targetId: frameId }))?.targetInfo?.type === 'page';
+    if (page && !first) await prepared(frameId);
+    const headers = page && hinted(request && request.headers, meta);
+    send(ws, 'Fetch.continueRequest', headers ? { requestId, headers } : { requestId });
+    if (first) first();
     if (injector.ws !== ws) return;
     injector.admitting--;
     unpause();
@@ -618,7 +699,8 @@ function hide(c, u, first) {
     const s = m && sessions.get(m.sessionId), q = (m && m.params) || {};
     if (m && m.method === 'Target.createTarget' && typeof q.url === 'string' && !/^(about:blank)?$/.test(q.url)) {
       const h = holdDocuments();
-      if (h) { creating.set(m.id, { sessionId: m.sessionId, end: h.end }); gate(h.on); }
+      // Never held for good: a session that does not answer lets the command go as it would.
+      if (h) { creating.set(m.id, { sessionId: m.sessionId, end: h.end }); gate(Promise.race([h.on, sleep(PREPARE_WAIT_MS)])); }
     }
     if (s) {
       if (m.method === 'Runtime.enable') return enable(m.sessionId, s, m.id).catch(close);
