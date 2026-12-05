@@ -677,6 +677,45 @@ function scrub(v) {
   }
 }
 
+/** Action speed (flags.browser_action_speed, PT_BROWSER_ACTION_SPEED): whether a Chromium message
+ *  is a data-only answer, `{"id":<n>,"result":{"data":"<base64>"}[,"sessionId":"<id>"]}`: what a
+ *  screenshot, a PDF page or a screencast still comes back as, megabytes of base64 that event()
+ *  would parse and write out again unchanged. Nothing in such an answer is a target, a context or a
+ *  remote object (the things event() cuts or tracks): its only value is one base64 string, which
+ *  has no quote in it, and nothing follows it but the session id. Any other message (an event, an
+ *  answer with another key, anything off by one byte) is read as before, and so is an answer this
+ *  filter waits for (historyAnswer: the relay checks that first), and an answer on a session in
+ *  `hidden` (a private target's, which privateMessage drops whatever it holds). */
+function answerPassesAsIs(payload, hidden) {
+  const head = '{"id":';
+  if (payload.length < 32) return false;
+  for (let k = 0; k < head.length; k++) if (payload[k] !== head.charCodeAt(k)) return false;
+  let i = head.length;
+  while (i < payload.length && i < 24 && payload[i] >= 0x30 && payload[i] <= 0x39) i++;
+  if (i === head.length) return false;
+  const mid = ',"result":{"data":"';
+  for (let k = 0; k < mid.length; k++) if (payload[i + k] !== mid.charCodeAt(k)) return false;
+  const from = i + mid.length;
+  const q = payload.indexOf(0x22, from);
+  if (q < 0) return false;
+  // One plain string up to that quote: no escape in it (a backslash could hide the quote's end).
+  const bs = payload.indexOf(0x5c, from);
+  if (bs >= 0 && bs < q) return false;
+  // What may follow the string: '}}', or '},"sessionId":"<1-64>"}' (81 bytes at most).
+  if (payload.length - q > 82) return false;
+  const t = /^\}\}$|^\},"sessionId":"([A-Za-z0-9]{1,64})"\}$/.exec(payload.subarray(q + 1).toString('latin1'));
+  return !!t && !(t[1] !== undefined && hidden && hidden.has(t[1]));
+}
+
+/** The relay's fast path (fastAnswers): a Chromium message goes to the client unread only while this
+ *  connection waits to read no answer (a history step's, its own commands', an isolated world's, a
+ *  remote object's) and the message is a data-only answer on no hidden session (answerPassesAsIs).
+ *  Every message it passes is one event() hands back unchanged with the same state
+ *  (cdp-filter-action-speed.test.ts holds it to that with the state filled in). */
+function passesUnread(payload, st) {
+  return !st.asked.size && !st.own.size && !st.objectAsks.size && !st.isolatedAsks.size && answerPassesAsIs(payload, st.hiddenSessions);
+}
+
 /** A Chromium message about a private context (header): null to drop it, a cut answer's text,
  *  or undefined for a message this has nothing to do with. An attach Chromium made for this
  *  connection to a private target is released and detached through st.outbox. */
@@ -1151,7 +1190,10 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
   // Every Chromium message is read as JSON and judged on the parsed object (event, historyAnswer),
   // text or binary frame alike: no decision rests on a search of the frame's bytes, so no JSON
   // escape changes one. A message that comes back as it went on goes as Chromium framed it.
+  // With action speed (answerPassesAsIs), an answer this connection does not wait to read goes on
+  // unread: event() hands every answer back as it came, so reading it only cost the time.
   const fromServer = reader(false, (kind, payload, single) => {
+    if (opts.fastAnswers && passesUnread(payload, st)) return toClient(single ? [single] : frame(kind, payload, false));
     const text = payload.toString('utf8');
     if (st.asked.size) historyAnswer(text, st);
     const out = event(text, st.sessions, st);
@@ -1204,7 +1246,7 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 }
 
 module.exports = {
-  relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
+  relay, command, event, answerPassesAsIs, passesUnread, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
   privateContext, METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT, PRIVATE_DIR,
   selfSignedCert, GENERATION, GENERATION_METHOD,
   CONTEXT_PARAMS, CONTEXT_EVENTS, OBJECT_EVENTS, OBJECT_ANSWERS, objectIdsOf,

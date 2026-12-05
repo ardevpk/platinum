@@ -351,6 +351,39 @@ dbTest('browsers that read like a person\'s: PT_BROWSER_HUMAN only for an org gr
   }
 });
 
+dbTest('browser action speed: PT_BROWSER_ACTION_SPEED only for an org granted it (override, else flags.browser_action_speed), in the sum', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  const speedOf = async (name: string, body: Record<string, unknown> = {}) => {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', { name, ...body });
+    expect(r.status).toBe(201);
+    const env = calls[0].body.envVars;
+    const { PT_BROWSER_SUM: _sum, ...rest } = env;
+    expect(withEnvSum(rest).PT_BROWSER_SUM).toBe(env.PT_BROWSER_SUM);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    return env.PT_BROWSER_ACTION_SPEED;
+  };
+  try {
+    // Default: off.
+    expect(await speedOf('speed-default')).toBeUndefined();
+    // The org's grant, a restricted browser's too (its filter reads the same env through the proxy).
+    await overrides({ [orgA]: { browserActionSpeed: true } }); await loadConfig();
+    expect(await speedOf('speed-granted')).toBe('1');
+    expect(await speedOf('speed-granted-restricted', { cdp_access: 'restricted' })).toBe('1');
+    // The global flag, and an org switched off under it.
+    await setConfig(K.BROWSER_ACTION_SPEED, true, 'browsers.int.test');
+    await overrides({ [orgA]: { browserActionSpeed: false } }); await loadConfig();
+    expect(await speedOf('speed-refused')).toBeUndefined();
+    await overrides({}); await loadConfig();
+    expect(await speedOf('speed-flag')).toBe('1');
+  } finally {
+    await setConfig(K.BROWSER_ACTION_SPEED, false, 'browsers.int.test');
+    await overrides({}); await loadConfig();
+  }
+});
+
 dbTest('another org cannot read, pause, mint for or delete a browser', async () => {
   await setFlag(true);
   bootState = 'running';
