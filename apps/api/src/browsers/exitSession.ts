@@ -157,9 +157,32 @@ export async function rotateResidentialSession(
      WHERE id = ${sandboxId} AND deleted_at IS NULL
     RETURNING (metadata ->> ${RESIDENTIAL_SESSION_KEY}::text)::bigint AS n`) as unknown as Array<{ n: string | number }>;
   if (!rows.length) throw new Error('the sandbox is gone');
+  await pushMove(sandboxId, push, sleep);
+  return Number(rows[0]!.n);
+}
+
+/**
+ * Moves a running sandbox back to session `n` it was on before (browsers/captcha.ts
+ * rotateCaptchaExit: no new exit kept the browser's identity, so it returns to the one it had;
+ * the provider keeps a key's exit for days, so the same number is the same exit). As a rotation:
+ * the number on the row, then the push. Throws as rotateResidentialSession does.
+ */
+export async function setResidentialSession(
+  sandboxId: string, n: number, push: typeof movePush = movePush, sleep: (ms: number) => Promise<void> = sleepMs,
+): Promise<void> {
+  if (!Number.isSafeInteger(n) || n < 0 || n > MAX_RESIDENTIAL_SESSION) throw new Error('not a session number');
+  const rows = await db.execute(sql`
+    UPDATE sandboxes SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(${RESIDENTIAL_SESSION_KEY}::text, ${n}::bigint)
+     WHERE id = ${sandboxId} AND deleted_at IS NULL RETURNING id`) as unknown as Array<{ id: string }>;
+  if (!rows.length) throw new Error('the sandbox is gone');
+  await pushMove(sandboxId, push, sleep);
+}
+
+/** The push of a move, tried again while the exit-move gate sheds it. */
+async function pushMove(sandboxId: string, push: typeof movePush, sleep: (ms: number) => Promise<void>): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     const out = { shed: false };
-    if (await push(sandboxId, PUSH_WAIT_MS, out)) return Number(rows[0]!.n);
+    if (await push(sandboxId, PUSH_WAIT_MS, out)) return;
     if (!out.shed) throw new Error('the host did not take the new exit in time');
     if (attempt >= PUSH_SHED_TRIES) throw new Error('the sandbox\'s policy could not be pushed (busy)');
     await sleep(jitteredWait(attempt));

@@ -3,6 +3,8 @@
 // it), a fake Turnstile-shaped widget and a mock control plane that stands in for the solver. The
 // "agent" (the client) only opens the page and reads what the page itself shows: it never calls a
 // CAPTCHA method, never clicks, never enables Runtime on the agent's session.
+// The exit rung too: a challenge page whose site rejects the clearance until the browser is on
+// another exit (the mock control plane's move), and a widget that comes back on every page.
 // Needs Chromium (PT_TEST_CHROME, or playwright's in its cache); skipped without one. No network.
 
 import { afterAll, describe, expect, test } from 'bun:test';
@@ -40,21 +42,37 @@ const site = Bun.serve({
       return html(widget('0x4AAAAAAAselfpass0000000', `setTimeout(() => { const i = document.createElement('input'); i.name = 'cf-turnstile-response'; i.value = 'SELF-PASSED-TOKEN-0123456789'; document.getElementById('f').appendChild(i); }, 500);`));
     }
     if (u.pathname === '/none') return html('<h1>no widget here</h1>');
+    if (u.pathname === '/cf') {
+      // A challenge page that takes the clearance only from an exit it does not reject: the mock
+      // control plane's move is the browser's new exit.
+      const ok = /(^|;\s*)cf_clearance=GOOD/.test(req.headers.get('cookie') ?? '') && cp.moved;
+      return ok ? html('<h1>welcome behind the challenge</h1>')
+        : new Response(`<!doctype html><title>Just a moment...</title><body><form id="challenge-form"></form></body>`, { status: 403, headers: { 'content-type': 'text/html' } });
+    }
     return html(widget('0x4AAAAAAAmock00000000000'));
   },
 });
 
 // ── the control plane, as the agent sees it ──
-const cp = { solves: [] as any[], events: [] as any[], auth: new Set<string>(), mode: 'ok' as 'ok' | 'down' };
+const cp = { solves: [] as any[], events: [] as any[], exits: [] as any[], moved: false, auth: new Set<string>(), mode: 'ok' as 'ok' | 'down' };
 const plane = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   async fetch(req) {
     const u = new URL(req.url);
     cp.auth.add(req.headers.get('authorization') ?? '');
     if (u.pathname === '/v1/browser-captcha/solves' && req.method === 'POST') {
-      cp.solves.push(await req.json());
+      const body = await req.json() as any;
+      cp.solves.push(body);
       if (cp.mode === 'down') return Response.json({ id: null, status: 'failed', type: 'turnstile', code: 'solver_unavailable', error: 'the solver is unavailable' });
-      return Response.json({ id: 'cap_MOCK', status: 'solved', type: 'turnstile', solution: { token: 'MOCK-SOLVED-TOKEN-0123456789' }, price_usd: 0.0012 });
+      if (body.challenge.type === 'cloudflare_challenge') {
+        return Response.json({ id: `cap_MOCK${cp.solves.length}`, status: 'solved', type: 'cloudflare_challenge', solution: { cookies: [{ name: 'cf_clearance', value: 'GOOD' }] }, price_usd: 0.0012 });
+      }
+      return Response.json({ id: `cap_MOCK${cp.solves.length}`, status: 'solved', type: 'turnstile', solution: { token: 'MOCK-SOLVED-TOKEN-0123456789' }, price_usd: 0.0012 });
+    }
+    if (u.pathname === '/v1/browser-captcha/exit') {
+      cp.exits.push(await req.json());
+      cp.moved = true;
+      return Response.json({ moved: true, exit_ip: '203.0.113.4', tries: 1, ms: 900 });
     }
     if (u.pathname === '/v1/browser-captcha/events') { cp.events.push(await req.json()); return Response.json({ ok: true }); }
     return new Response('no', { status: 404 });
@@ -83,7 +101,7 @@ async function launch(agentMode: 'auto' | 'off') {
   if (agentMode === 'auto') {
     const cfg = join(profile, 'captcha.json');
     // wait: the pass the identity may earn by itself, shortened for the test.
-    writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', port, wait: { turnstile: 1500 } }));
+    writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'auto', port, wait: { turnstile: 1500, cloudflare_challenge: 500 } }));
     procs.push(Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'ignore', stderr: 'inherit' }));
   }
   let ws = '';
@@ -114,7 +132,7 @@ const run = !!chrome;
 const suite = run ? describe : describe.skip;
 suite('captcha auto mode in a real Chromium, with zero client calls', () => {
   test('a widget that needs a solve: detected, solved by the control plane, the token in the page and the site\'s callback run', async () => {
-    Object.assign(cp, { solves: [], events: [], mode: 'ok' });
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
     const c = await launch('auto');
     const tok = await visit(c, '/', 'window.__tok || null', 25_000);
     expect(tok.value).toBe('MOCK-SOLVED-TOKEN-0123456789');
@@ -134,7 +152,7 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
   }, 60_000);
 
   test('a widget that passes by itself during the wait: no solve is asked (free), one "waited" event', async () => {
-    Object.assign(cp, { solves: [], events: [], mode: 'ok' });
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
     const c = await launch('auto');
     const r = await visit(c, '/self-pass', `document.querySelector('[name=cf-turnstile-response]')?.value || null`, 15_000);
     expect(r.value).toBe('SELF-PASSED-TOKEN-0123456789');
@@ -145,7 +163,7 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
   }, 60_000);
 
   test('the solver is down: the page is left exactly as it was and the failure is not thrown at the client', async () => {
-    Object.assign(cp, { solves: [], events: [], mode: 'down' });
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'down' });
     const c = await launch('auto');
     const r = await visit(c, '/', 'window.__tok || null', 9_000);
     expect(r.value).toBeNull();
@@ -154,7 +172,7 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
   }, 60_000);
 
   test('a page with no widget costs the control plane nothing: no calls at all', async () => {
-    Object.assign(cp, { solves: [], events: [], mode: 'ok' });
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
     const c = await launch('auto');
     const r = await visit(c, '/none', `document.querySelector('h1')?.textContent || null`, 10_000);
     expect(r.value).toBe('no widget here');
@@ -163,4 +181,35 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
     expect(cp.events).toHaveLength(0);
     c.close();
   }, 60_000);
+
+  test('a site that rejects the clearance: the exit moves once, the page loads again from it and passes; still zero client calls', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto');
+    const r = await visit(c, '/cf', `document.querySelector('h1')?.textContent || null`, 40_000);
+    expect(r.value).toBe('welcome behind the challenge');
+    // One solve, its clearance rejected from the first exit, one move, then the clearance held.
+    expect(cp.solves.map((x) => x.challenge.type)).toEqual(['cloudflare_challenge']);
+    expect(cp.exits).toEqual([{ type: 'cloudflare_challenge', url: `http://127.0.0.1:${site.port}/cf` }]);
+    expect(cp.events.some((e) => e.event === 'captcha.failed' && e.code === 'clearance_rejected')).toBe(true);
+    c.close();
+  }, 60_000);
+
+  test('a widget on every page of one site: solved each time, the exit moved once at the third hard one, and no more', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto');
+    const { targetId } = await c.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+    // The client only navigates, four times, in one tab, and reads the page.
+    for (let i = 1; i <= 4; i++) {
+      await c.send('Page.navigate', { url: `http://127.0.0.1:${site.port}/?page=${i}` }, sessionId);
+      let tok = null;
+      for (const t0 = Date.now(); !tok && Date.now() - t0 < 20_000; await Bun.sleep(150)) {
+        tok = (await c.send('Runtime.evaluate', { expression: 'window.__tok || null', returnByValue: true }, sessionId))?.result?.value ?? null;
+      }
+      expect(tok).toBe('MOCK-SOLVED-TOKEN-0123456789');
+      expect(cp.solves).toHaveLength(i);
+      expect(cp.exits).toHaveLength(i >= 3 ? 1 : 0);
+    }
+    c.close();
+  }, 120_000);
 });

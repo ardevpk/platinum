@@ -510,6 +510,20 @@ export type Follow = (geo: Geo, lookup: ExitLookup | null) => Fingerprint | null
  * opts.rotate: a managed proxy's next exit (managedExit), for an exit outside the country;
  * opts.sticky: the browser is a saved profile's.
  */
+/**
+ * A running managed browser's exit, looked at from its guest after a move made once the browser
+ * runs (browsers/captcha.ts rotateCaptchaExit): the lookup through it (GEO_LOOKUP_URL) and every
+ * DNS-over-HTTPS resolver side by side, each cut off in the guest after `tryS`. Chromium keeps
+ * running as it is: nothing is written and nothing restarts. `doh` is whether any resolver
+ * answered, which Chromium needs to resolve a name through this exit.
+ */
+export async function lookAtRunningExit(sandboxId: string, tryS = 6): Promise<{ lookup: Lookup | null; doh: boolean }> {
+  const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url, tryS), tryS * 1000 + TRY_EXEC_SLACK_MS)
+    .then(answerOf).catch(() => ({ ok: false }));
+  const [lookup, ...doh] = await Promise.all([run(GEO_LOOKUP_URL), ...DOH_PROBE_URLS.map(run)]);
+  return { lookup: lookupOf(lookup), doh: doh.some(answered) };
+}
+
 /** How proxy_exit_unreachable ends. A browser from a saved profile shares the profile's exit
  *  (residentialProxy.ts residentialSessionId): creating it again from that profile gets the same
  *  exit until the provider replaces it, so it is told that instead (service.ts setUpProxy). */

@@ -28,8 +28,12 @@
 //   (a) the browser's identity alone: many widgets pass without asking anything;
 //   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it;
 //   (c) the control plane's solver; IP-bound types through the browser's own exit (captcha.ts);
-//   (d) the same CAPTCHA back on the same site after a solve: no more solves there for
-//       REPEAT_HOLD_MS, and the failure says so (rotate the exit: a new browser or profile).
+//   (d) another exit, once per site, when the site is rejecting this one: MOVE_AFTER hard
+//       challenges (no wait passed them) on one site within HARD_WINDOW_MS, or a clearance it
+//       rejected. The control plane moves a managed browser to an exit in the same country and
+//       timezone (captcha.ts moveCaptchaExit). A token CAPTCHA open now is still solved (nothing
+//       on the page is lost); a challenge page is loaded again from the new exit. Rejected again
+//       after that (or no exit to move to), the site is left alone for REPEAT_HOLD_MS.
 // Anything that fails leaves the page as it was: the agent never blocks a client and never
 // clicks; a solver that is down or out of balance is reported, and the page stays untouched.
 'use strict';
@@ -301,10 +305,15 @@ async function stillOpen(c, sessionId, cap) {
 }
 
 const DEFAULT_WAIT = { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 1500, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 };
+/** Types whose solve is a cookie bound to the exit: a page that comes back after one rejected it. */
+const CLEARANCE = new Set(['cloudflare_challenge', 'aws_waf']);
+/** Hard challenges (no wait passed them) on one site within HARD_WINDOW_MS before the exit moves. */
+const MOVE_AFTER = 3;
+const HARD_WINDOW_MS = 10 * 60_000;
 /** Types a solve can do nothing for without the site's own action (reCAPTCHA v3 has no widget:
  *  its token is asked for by the site's script with an action only the site knows). */
 const AUTO_SKIP = new Set(['recaptcha_v3']);
-/** After a solve, how long the page gets to take the token before it counts as a repeat. */
+/** After a clearance is set and the page loaded again, how long before a challenge still there counts as rejected. */
 const SETTLE_MS = 8000;
 const REPEAT_HOLD_MS = 10 * 60_000;
 const SCAN_EVERY_MS = 2000;
@@ -317,13 +326,14 @@ const SCAN_SLOW_EVERY_MS = 15_000;
  * the guest, the harness's in tests). `once`: one pass over the pages, the result returned.
  */
 class Agent {
-  constructor({ url, solve, report, log, wait, WS, auto = true, onlyType, action }) {
-    Object.assign(this, { url, solve, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
+  constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action }) {
+    Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
     this.wait = { ...DEFAULT_WAIT, ...(wait || {}) };
-    this.targets = new Map(); // sessionId → { targetId, type, url, navAt, timer }
+    this.targets = new Map(); // sessionId → { targetId, type, url, navAt, nav, done, timer }
     this.busy = new Set(); // keys of CAPTCHAs being worked on
-    this.done = new Map(); // key → { at, site }
-    this.held = new Map(); // site → until (the repeat rule)
+    this.hard = new Map(); // site → [times a hard challenge reached the solver rung]
+    this.moved = new Set(); // sites the exit moved for (rung d, once per site)
+    this.held = new Map(); // site → until: left alone
     this.stopped = false;
   }
 
@@ -342,7 +352,8 @@ class Agent {
     if (m.method === 'Target.attachedToTarget') {
       const t = p.targetInfo || {};
       if (t.type !== 'page' && t.type !== 'iframe') return;
-      const s = { targetId: t.targetId, type: t.type, url: t.url, navAt: Date.now(), timer: 0 };
+      // `done`: the CAPTCHAs worked on in this document; a navigation (a reload included) starts afresh.
+      const s = { targetId: t.targetId, type: t.type, url: t.url, navAt: Date.now(), nav: 0, done: new Set(), timer: 0 };
       this.targets.set(p.sessionId, s);
       const q = (method, params) => this.c.send(method, params, p.sessionId).catch(() => null);
       // Page events on this session only (a client's sessions do not see them), and this target's
@@ -354,7 +365,7 @@ class Agent {
     if (m.method === 'Target.detachedFromTarget') { const s = this.targets.get(p.sessionId); if (s) clearTimeout(s.timer); this.targets.delete(p.sessionId); return; }
     const s = this.targets.get(m.sessionId);
     if (!s) return;
-    if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) { s.url = p.frame.url; s.navAt = Date.now(); this.schedule(m.sessionId, 300); }
+    if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) { s.url = p.frame.url; s.navAt = Date.now(); s.nav++; s.done = new Set(); this.schedule(m.sessionId, 300); }
     else if (m.method === 'Page.loadEventFired' || m.method === 'Page.frameStoppedLoading') this.schedule(m.sessionId, 200);
   }
 
@@ -377,13 +388,14 @@ class Agent {
   /** One look at a target: each open CAPTCHA found is worked on (once at a time). */
   async pass(sessionId, opts = {}) {
     const caps = await scanTarget(this.c, sessionId);
+    const t = this.targets.get(sessionId);
     const results = [];
     for (const cap of caps) {
       if (cap.solved) continue;
       if (this.onlyType && cap.type !== this.onlyType) continue;
       const key = `${sessionId}|${cap.frameId}|${cap.type}|${cap.sitekey || cap.captcha_id || cap.gt || ''}`;
       if (this.busy.has(key)) continue;
-      if (!opts.manual && (AUTO_SKIP.has(cap.type) || this.done.has(key))) continue;
+      if (!opts.manual && (AUTO_SKIP.has(cap.type) || (t && t.done.has(key)))) continue;
       if (opts.manual && cap.type === 'recaptcha_v3' && !opts.action && this.onlyType !== 'recaptcha_v3') continue;
       this.busy.add(key);
       try { results.push(await this.work(sessionId, cap, key, opts)); }
@@ -392,9 +404,45 @@ class Agent {
     return results;
   }
 
+  /** Marks a CAPTCHA worked on in the document it was found in (not in the one a reload made). */
+  markDone(sessionId, key, nav) {
+    const t = this.targets.get(sessionId);
+    if (t && t.nav === nav) t.done.add(key);
+  }
+
+  /** Hard challenges on a site within HARD_WINDOW_MS, this one included. */
+  countHard(site) {
+    const now = Date.now();
+    const list = (this.hard.get(site) || []).filter((at) => now - at < HARD_WINDOW_MS);
+    list.push(now);
+    this.hard.set(site, list);
+    return list.length;
+  }
+
+  /** Rung (d): another exit for this site, once. True when the browser moved. */
+  async tryMove(cap, view) {
+    const site = siteOf(cap.url);
+    if (!this.auto || !this.moveExit || this.moved.has(site)) return false;
+    this.moved.add(site);
+    const ans = await this.moveExit({ type: cap.type, url: cap.url }).catch((e) => ({ moved: false, code: 'exit_move_failed', error: e.message }));
+    this.hard.delete(site);
+    this.log('captcha exit move:', ans && ans.moved ? 'moved' : `kept (${ans && ans.code})`);
+    if (ans && ans.moved) this.report({ event: 'captcha.exit_moved', ...view, tries: ans.tries, ms: ans.ms });
+    return !!(ans && ans.moved);
+  }
+
+  /** The site rejects this exit and none other is coming: leave it alone for a while. */
+  hold(cap, view, t0, extra) {
+    this.held.set(siteOf(cap.url), Date.now() + REPEAT_HOLD_MS);
+    const r = { ...view, outcome: 'failed', code: 'captcha_repeats', ms: Date.now() - t0, ...extra };
+    this.report({ event: 'captcha.failed', ...r, reason: 'the site keeps rejecting this exit: it is left alone for 10 minutes' });
+    return r;
+  }
+
   /** The ladder for one CAPTCHA. Returns { type, outcome, rung, ms, ... }. */
   async work(sessionId, cap, key, opts) {
     const t0 = Date.now(), site = siteOf(cap.url);
+    const nav = (this.targets.get(sessionId) || {}).nav;
     const view = { type: cap.type, url: cap.url, sitekey: cap.sitekey, ...(cap.version ? { version: cap.version } : {}) };
     this.report({ event: 'captcha.detected', ...view });
     // (b) the pass the identity may earn by itself, given its time.
@@ -402,40 +450,54 @@ class Agent {
     for (const end = t0 + waitMs; Date.now() < end;) {
       await sleep(Math.min(1000, Math.max(0, end - Date.now())));
       if (!await stillOpen(this.c, sessionId, cap)) {
-        this.done.set(key, { at: Date.now(), site });
+        this.markDone(sessionId, key, nav);
+        this.hard.delete(site);
         const r = { ...view, outcome: 'passed', rung: 'wait', ms: Date.now() - t0 };
         this.report({ event: 'captcha.solved', method: 'waited', ...r });
         return r;
       }
     }
-    // (d) solved here before and back again: leave the site alone for a while.
+    // Left alone after it kept rejecting the browser.
     const until = this.held.get(site);
-    if (until && until > Date.now()) {
+    if (!opts.manual && until && until > Date.now()) {
+      this.markDone(sessionId, key, nav);
       const r = { ...view, outcome: 'failed', code: 'captcha_repeats', ms: Date.now() - t0 };
-      this.report({ event: 'captcha.failed', ...r, reason: 'the site asks again after each solve: rotate the exit (a new browser or profile)' });
+      this.report({ event: 'captcha.failed', ...r, reason: 'the site keeps rejecting this exit: it is left alone for 10 minutes' });
       return r;
+    }
+    // (d) a hard challenge again and again on this site: another exit first. A challenge page is
+    // loaded again from it (the ladder starts over there); a widget is still solved below.
+    if (!opts.manual && this.countHard(site) >= MOVE_AFTER && await this.tryMove(cap, view) && CLEARANCE.has(cap.type)) {
+      this.markDone(sessionId, key, nav);
+      await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+      return { ...view, outcome: 'failed', code: 'captcha_repeats', rung: 'exit', exit_moved: true, ms: Date.now() - t0 };
     }
     // (c) the solver.
     const { frameId, solved, visible, callback, ...challenge } = cap;
     if (opts.action && cap.type === 'recaptcha_v3') challenge.action = opts.action;
     const ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
     if (!ans || !ans.solution) {
-      this.done.set(key, { at: Date.now(), site });
+      this.markDone(sessionId, key, nav);
       const r = { ...view, outcome: 'failed', code: (ans && ans.code) || 'solver_failed', error: ans && ans.error, ms: Date.now() - t0 };
       this.report({ event: 'captcha.failed', ...r, solve_id: ans && ans.id });
       return r;
     }
     let did = null;
     try { did = await inject(this.c, sessionId, cap, ans.solution); } catch (e) { did = { error: e.message }; }
-    this.done.set(key, { at: Date.now(), site });
-    // A clearance that does not hold (the page comes back) marks the site for the repeat rule.
-    if (cap.type === 'cloudflare_challenge' || cap.type === 'aws_waf') {
+    this.markDone(sessionId, key, nav);
+    // A clearance the site does not take (the challenge is back after the reload): the site
+    // rejects the exit. Another exit and the page again from it; else the site is left alone.
+    if (CLEARANCE.has(cap.type)) {
       await sleep(SETTLE_MS);
       if (await stillOpen(this.c, sessionId, cap)) {
-        const prior = [...this.done.values()].filter((d) => d.site === site).length;
-        if (prior >= 2) this.held.set(site, Date.now() + REPEAT_HOLD_MS);
         const r = { ...view, outcome: 'failed', code: 'clearance_rejected', ms: Date.now() - t0, solve_id: ans.id, injected: did };
         this.report({ event: 'captcha.failed', ...r });
+        if (opts.manual) return r;
+        if (await this.tryMove(cap, view)) {
+          await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+          return { ...r, exit_moved: true };
+        }
+        this.hold(cap, view, t0, { solve_id: ans.id });
         return r;
       }
     }
@@ -485,8 +547,14 @@ function controlPlane(cfg, log) {
       if (r.status === 200 && r.body.status === 'solved') return { id: r.body.id, solution: r.body.solution };
       return { id: r.body && r.body.id, error: (r.body && r.body.error) || `answered ${r.status}`, code: (r.body && r.body.code) || 'solver_failed' };
     },
+    /** Asks for another exit (rung d). The control plane answers within ~35 s. */
+    async moveExit(at) {
+      const r = await call('POST', '/v1/browser-captcha/exit', at, 60_000);
+      return r.status === 200 ? r.body : { moved: false, code: (r.body && r.body.code) || 'exit_move_failed', error: (r.body && r.body.error) || `answered ${r.status}` };
+    },
     report(ev) {
       // Only what the control plane does not see itself: the free passes and what the agent found.
+      // The exit move's own event comes from the control plane.
       if (ev.event !== 'captcha.detected' && !(ev.event === 'captcha.solved' && ev.method === 'waited') && ev.code !== 'captcha_repeats' && ev.code !== 'clearance_rejected') return;
       call('POST', '/v1/browser-captcha/events', ev, 10_000).catch((e) => log('captcha event not sent:', e.message));
     },
@@ -519,8 +587,8 @@ async function main(argv) {
     return;
   }
   const opts = once && argv[2] ? JSON.parse(argv[2]) : {};
-  const agent = new Agent({ url: await browserWsUrl(port), solve: (ch) => cp.solve(ch, once), report: (e) => cp.report(e), log, wait: cfg.wait,
-    auto: !once, onlyType: opts.type, action: opts.action });
+  const agent = new Agent({ url: await browserWsUrl(port), solve: (ch) => cp.solve(ch, once), moveExit: once ? null : (at) => cp.moveExit(at),
+    report: (e) => cp.report(e), log, wait: cfg.wait, auto: !once, onlyType: opts.type, action: opts.action });
   await agent.start();
   if (once) {
     const out = await agent.once().catch((e) => [{ outcome: 'failed', code: 'agent_error', error: e.message }]);
@@ -534,5 +602,5 @@ async function main(argv) {
   process.exit(0);
 }
 
-module.exports = { DETECT, Agent, controlPlane, connect, scanTarget, inject, inMainWorld, siteOf, DEFAULT_WAIT, injectRecaptcha, injectTurnstile };
+module.exports = { DETECT, Agent, controlPlane, connect, scanTarget, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

@@ -44,15 +44,26 @@ The browser's own agent watches every page. For each CAPTCHA it finds, it climbs
 1. **The browser's identity alone.** Many widgets pass without being asked anything. The fingerprint is on by default, and a [managed proxy](browsers-identity.md) gives the browser a residential address.
 2. **A short wait for that pass.** Per type (Turnstile 6 s, Cloudflare's challenge page 10 s, reCAPTCHA v2 1.5 s, AWS WAF 3 s, GeeTest 1.5 s). Nothing is solved before it ends. A pass here costs nothing.
 3. **The solver.** The agent sends what it found to the control plane, which asks the solver, keeps the caps and bills. The solver's key never enters the browser. The token goes into the page's response field and the callback the site registered runs.
-4. **Rotate the exit.** If the same CAPTCHA comes back on the same site after a solve, solving there is held off for 10 minutes and a `captcha_repeats` failure is reported. The site is rejecting the address, so a solve cannot help: start a new browser or profile on another exit.
+4. **Another exit.** A site that keeps challenging the browser is rejecting its address, and more solves there only cost. After three hard challenges (ones the wait did not pass) on one site within 10 minutes, or one Cloudflare or AWS WAF clearance the site rejected, a browser on a [managed proxy](browsers-identity.md) moves to another residential exit, once per site. The new exit must be in the country the browser presents, in a timezone with the same UTC offset, and reach the browser's DNS resolvers; up to six exits are tried (a few seconds), and if none qualifies the browser keeps the one it had. A challenge page is then loaded again from the new exit; a widget already on the page is still solved. If the site rejects the new exit too, it is left alone for 10 minutes (`captcha_repeats`).
 
-Your client sees none of it. A reCAPTCHA v3 score has no widget to find and needs the site's action name, so `auto` leaves it to `manual`.
+Your client sees none of it. A reCAPTCHA v3 score has no widget to find and needs the site's action name, so `auto` leaves it to `manual`. In our runs the browser's identity alone scored 0.9, so asking is rarely needed.
 
 The agent reads the page through the browser's DevTools port from a separate session and an isolated world. It never enables `Runtime` on a client's session, never clicks and never changes a page that has no CAPTCHA. A page without a CAPTCHA costs no network request: the agent calls the control plane only when it finds a widget.
 
 ### What it measured
 
-On Dev, through the managed proxy, with pages that always show a CAPTCHA (a demo of each type). "Free" is a pass in the wait rung with no solver. "Solved" is a solver success; "Site accepted" is the site's own check where the page has one.
+Without a solver, on Dev through the managed US proxy:
+
+| CAPTCHA | Passed with no solver | Sample |
+| --- | --- | --- |
+| reCAPTCHA v2 on a form | 0 of 36: the image challenge every time | 12 browser configurations (headless or headful, fresh or saved profile), 3 visits each |
+| Cloudflare's challenge page on a site that uses it | 0 of 36 | the same 12 configurations, 3 visits each |
+| reCAPTCHA v3 | scored 0.9 every time | 4 configurations (Linux or Windows, headless or headful), each identity version |
+| Turnstile, no click and one click | 4 of 4 and 4 of 4 with the newest identity hardening; 2 of 4 and 1 of 4 before it | the same 4 configurations, one visit each |
+
+So reCAPTCHA v2 and a real site's challenge page need the solver, while Turnstile and reCAPTCHA v3 mostly pass on the browser's identity. That is why the wait comes before the solver.
+
+With `auto`, on Dev, through the managed proxy, with pages that always show a CAPTCHA (a demo of each type). "Free" is a pass in the wait rung with no solver. "Solved" is a solver success; "Site accepted" is the site's own check where the page has one.
 
 | Type | Runs | Passed free | Solved | Median solve time | Site accepted |
 | --- | --- | --- | --- | --- | --- |
@@ -62,7 +73,7 @@ On Dev, through the managed proxy, with pages that always show a CAPTCHA (a demo
 | GeeTest v4 | 16 | 0 | 16 of 16 | 3 s | not checked (no verifying page) |
 | Cloudflare challenge page | 32 | 13 | 0 of 14 asked | 10 to 13 s to pass free | n/a |
 
-On Cloudflare's challenge page, a headless browser with the fingerprint off passed free 0 of 8 times, with the fingerprint on 5 of 8, and a headful browser 8 of 16 either way. The solver did not solve that page in our runs (it refuses a browser that does not present Windows Chrome), so treat solving it as best effort and prefer a headful browser or the fingerprint. Widgets that always ask (demo keys) never pass free. Real sites often do, which is why the wait comes first.
+On the demo challenge page, a headless browser with the fingerprint off passed free 0 of 8 times, with the fingerprint on 5 of 8, and a headful browser 8 of 16 either way. A real site's challenge page passed 0 of 36 times (above), so the demo is the easy case. The solver did not solve that page in our runs (it refuses a browser that does not present Windows Chrome), so treat solving it as best effort, prefer a headful browser or the fingerprint, and let `auto` move the exit when the page keeps coming back. Widgets that always ask (demo keys) never pass free. Real sites often do, which is why the wait comes first.
 
 ## Ask on request: `manual`
 
@@ -94,6 +105,8 @@ Most tokens (reCAPTCHA, Turnstile widgets, GeeTest) are not bound to an address,
 
 Cloudflare's challenge page and AWS WAF issue a clearance cookie that holds only from the address and User-Agent it was earned with. Those go through the browser's own exit: the solver leaves from the same residential address the browser uses, and the cookie then works in the browser. The trade-off is that the solver learns the exit address and a short-lived proxy login for it. With a managed proxy this is a session login for that browser's exit only. With a proxy of your own it is refused unless you set `share_proxy: true`, because it gives the solver your proxy's address and credentials. Without a proxy these two types are not solved (`needs_exit_proxy`).
 
+An exit move changes the browser's address in the middle of its session. Cookies and storage stay, and the country and timezone offset stay, so to a site it looks like a network change. A site that ties a sign-in to one address may ask to sign in again. A browser from a saved profile keeps the new exit for the profile's next browser too, so it does not start on the rejected one. Only `auto` moves an exit, only for a managed proxy, at most three times per browser. If your site binds sessions to an address, use `manual`.
+
 ## Events and what you can read
 
 Webhook events (subscribe like any other):
@@ -103,9 +116,10 @@ Webhook events (subscribe like any other):
 | `browser.captcha_detected` | A browser found a CAPTCHA. |
 | `browser.captcha_solved` | It passed. `method` is `waited` (free) or `solver` (billed). Carries `browser_id`, `type`, `host`, `price_usd`. |
 | `browser.captcha_failed` | It did not pass. Carries `code`: `captcha_unsolvable`, `captcha_repeats`, `solver_unavailable`, `solver_out_of_balance`, `needs_exit_proxy`, `captcha_unsupported`. Free. |
-| `browser.captcha_limit_reached` | A cap refused a solve. Carries `scope` (`browser` or `org`) and `limit`. |
+| `browser.captcha_limit_reached` | A cap refused a solve or an exit move. Carries `scope` (`browser` or `org`) and `limit` (`solves`, `spend` or `exit_moves`). |
+| `browser.captcha_exit_moved` | The browser moved to another exit (`moved: true`, the new `exit_ip`) or kept its own (`moved: false`, `code`: `no_matching_exit`, `exit_not_movable`). Free. |
 
-`GET /v1/browsers/{id}` shows `captcha` (the mode and the caps in force). `GET /v1/browsers/{id}/captcha` lists the solves and their prices and totals them.
+`GET /v1/browsers/{id}` shows `captcha` (the mode and the caps in force) and the current `proxy.exit_ip`. `GET /v1/browsers/{id}/captcha` lists the solves and their prices and totals them, with the number of exit moves.
 
 ## What it costs
 
@@ -136,7 +150,7 @@ Five of the ten pages that showed one only load reCAPTCHA v3, which is invisible
 
 ## Limits
 
-A solve is asked only after both caps allow it, counting solves still in progress at their price. The per-browser caps are yours (`max_solves`, `max_spend_usd`) up to a platform default of 100 solves and $0.50 per browser. Each organization has a per-day cap of 10,000 solves and $20. When one is reached the page is left alone, `browser.captcha_limit_reached` fires and the browser carries on.
+A solve is asked only after both caps allow it, counting solves still in progress at their price. The per-browser caps are yours (`max_solves`, `max_spend_usd`) up to a platform default of 100 solves and $0.50 per browser. Each organization has a per-day cap of 10,000 solves and $20. A browser moves its exit at most three times. When one is reached the page is left alone, `browser.captcha_limit_reached` fires and the browser carries on.
 
 If the solver is down or out of balance, the page is left untouched, a `browser.captcha_failed` event says why and your code is not blocked. Nothing is charged.
 
@@ -148,6 +162,7 @@ If the solver is down or out of balance, the page is left untouched, a `browser.
 | One-off tasks (book, buy, fill a form) | `auto` with a cap | Set `max_solves` to a handful. A solve costs a fraction of a cent and a stuck task costs a person. |
 | High-volume crawling | `manual` with a budget | Most pages have no CAPTCHA. Solve only where your code sees the block, and keep the org's daily budget in your own code. Fewer than 1% of pages should ever call it. |
 | [Sealed profiles](browsers-profiles.md#seal-a-profile) | `auto` | The sealed login is never exposed to the client, so the client could not solve a CAPTCHA that appears in it. The browser's own agent can. |
+| Sites that tie a sign-in to one address (banking, some admin consoles) | `manual` | `auto` may move the browser to another exit when the site keeps challenging it; `manual` never moves it. |
 | Sites whose terms forbid it | `off` | Do not solve where it is not allowed. |
 
-Rotate the exit (a new browser or profile on another exit) when a CAPTCHA comes straight back: more solves from one blocked address do not help.
+With `auto` on a managed proxy, the exit moves by itself when a site keeps rejecting it. With `manual`, or a proxy of your own, start a new browser on another exit when a CAPTCHA comes straight back: more solves from one blocked address do not help.

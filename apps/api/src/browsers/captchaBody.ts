@@ -15,6 +15,8 @@ export type CaptchaSettings = {
   share_proxy?: boolean;
   /** A POST .../captcha/solve is running until then (epoch ms): the agent's manual pass may solve. */
   manual_until?: number;
+  /** Exit moves the auto ladder asked for (captcha.ts moveCaptchaExit), kept or not. */
+  exit_moves?: number;
 };
 
 /** The create's `captcha`. */
