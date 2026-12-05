@@ -383,10 +383,10 @@ export async function egressForBlock(b: AutoBrowser, url: string, signal: BlockS
   if (!browserAutoEnabled(b.orgId)) return { action: 'none', code: 'auto_mode_not_enabled' };
   if (!b.sandboxId) return { action: 'none', code: 'browser_not_ready' };
   for (let attempt = 0; attempt < 3; attempt++) {
-    const read = await readSettled(b.id);
-    if (read === 'busy') break;
+    // The state with no change in flight, and the row as it is for the compare-and-set.
+    const prev = await readSettled(b.id);
+    if (prev === 'busy') break;
     const raw = await readState(b.id);
-    const prev = read;
     if (!prev || !raw) return { action: 'none', code: 'auto_off' };
     if (prev.egress !== 'fixed' && prev.egress !== observed) {
       return { action: 'reload', egress: prev.egress, direct: directOf(prev), changed: false, reset: false };
