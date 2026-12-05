@@ -120,6 +120,9 @@ mock.module('../invmAgent', () => ({
   },
   writeFile: async (sandboxId: string, path: string, body: Uint8Array) => { guestFs.set(`${sandboxId}:${path}`, Buffer.from(body)); },
   deletePath: async (sandboxId: string, path: string) => { guestFs.delete(`${sandboxId}:${path}`); return { ok: true }; },
+  // The planted process (the sealed-load test): the gate's touch is what matters, so the guest takes
+  // it at once instead of the real RPC waiting out its timeout against a host that is not there.
+  procStart: async (sandboxId: string) => { log.push(`proc_start ${sandboxId}`); return { ok: true, handle: 'proc_test', pid: 4242 }; },
 }));
 
 const { browsersRoute, browsersGate } = await import('./browsers');

@@ -80,7 +80,7 @@ const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
-  'record', 'viewport', 'extensions', 'credentials',
+  'record', 'viewport', 'extensions', 'credentials', 'persist',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 
