@@ -2,7 +2,9 @@
 
 `browsers.start_url_contract` (light) makes no browser: a start_url that is not http(s) is a 400,
 a restricted browser's start_url on a loopback or private address is a 400 naming the public web,
-and a save-profile with a malformed guard (require_origins, min_cookies) is a 400.
+a well-formed start_url is taken by the body (a create refused for another field names that field),
+a save-profile with a malformed guard (require_origins, min_cookies) is a 400, and one with a
+well-formed guard gets past the body to the profile's lookup (404 for an unknown one).
 
 `browsers.start_url_guarded_save` (heavy) creates a browser with start_url and asserts that its
 start tab holds that page when the create answers. It sets a cookie for the page's origin, saves
@@ -30,11 +32,21 @@ def browsers_start_url_contract(ctx):
             code, b, _ = ctx.req("POST", "/v1/browsers", body, retry_503=False)
             if code != 400 or want not in str((b or {}).get("error", "")):
                 raise Fail(f"create {body} -> {code}: {str(b)[:200]} (want 400 naming {want!r})")
+        # Taken by the body: refused for the other field, before anything is made.
+        code, b, _ = ctx.req("POST", "/v1/browsers", {"start_url": "https://example.com/login", "idle_timeout_minutes": -1}, retry_503=False)
+        if code != 400 or "start_url" in str((b or {}).get("error", "")) or "idle_timeout_minutes" not in str((b or {}).get("error", "")):
+            raise Fail(f"create with a well-formed start_url and a bad idle_timeout_minutes -> {code}: {str(b)[:200]} "
+                       "(want 400 naming idle_timeout_minutes only)")
         for guard in ({"require_origins": ["https://example.com/path"]}, {"require_origins": []}, {"min_cookies": 0}):
             code, b, _ = ctx.req("POST", "/v1/browsers/brw_00000000000000000000000000/save-profile",
                                  {"profile_id": "bpf_00000000000000000000000000", **guard}, retry_503=False)
             if code != 400:
                 raise Fail(f"save-profile with guard {guard} -> {code}: {str(b)[:200]} (want 400)")
+        guard = {"require_origins": ["https://example.com"], "min_cookies": 2}
+        code, b, _ = ctx.req("POST", "/v1/browsers/brw_00000000000000000000000000/save-profile",
+                             {"profile_id": "bpf_00000000000000000000000000", **guard}, retry_503=False)
+        if code != 404:
+            raise Fail(f"save-profile with a well-formed guard for an unknown profile -> {code}: {str(b)[:200]} (want 404: the guard is taken)")
 
 
 def _page_urls(cdp):
