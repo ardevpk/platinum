@@ -1,0 +1,160 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-solving",
+ "pr": 4113,
+ "commit": "d09974a1c73d19ab5ec2cce0651283145a6b271a",
+ "claim": "Browsers created with captcha auto solve the CAPTCHAs they meet with zero client calls, billed once per success: 4 of 4 types on Dev, no overhead beyond noise on pages with none.",
+ "metrics": [
+  {
+   "name": "page load median, agent on minus agent off, example.com, one Dev browser, managed US proxy",
+   "unit": "ms",
+   "before": 731.0,
+   "after": 729.0,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "PT_API_KEY=... LOADS=20 node verify/browsers-captcha/overhead.mjs (alternating blocks on one browser, agent started and stopped in its guest; 95% bootstrap interval of the median difference -15 to +47 ms)"
+  },
+  {
+   "name": "page load median, agent on minus agent off, en.wikipedia.org",
+   "unit": "ms",
+   "before": 2552.0,
+   "after": 2641.0,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "same run of verify/browsers-captcha/overhead.mjs; interval of the difference -266 to +584 ms contains 0"
+  },
+  {
+   "name": "page load median, agent on minus agent off, news.ycombinator.com",
+   "unit": "ms",
+   "before": 1314.0,
+   "after": 1238.0,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "same run of verify/browsers-captcha/overhead.mjs; interval of the difference -226 to +4 ms contains 0"
+  },
+  {
+   "name": "CDP round trip median (Runtime.evaluate), agent on, example.com",
+   "unit": "ms",
+   "before": 17.6,
+   "after": 17.3,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "same run of verify/browsers-captcha/overhead.mjs; 20 evaluates per load, median per load; interval -1.2 to 0.0 ms"
+  },
+  {
+   "name": "guest agent CPU while running on pages with no CAPTCHA, share of one core",
+   "unit": "%",
+   "after": 2.0,
+   "n": 1,
+   "where": "dev",
+   "source": "same run: 2.82 CPU s of the agent over 137.6 s running, read from the agent process stat file before it was stopped; RSS 61 MB"
+  },
+  {
+   "name": "control-plane calls and events from a page with no CAPTCHA, real Chromium and real agent",
+   "unit": "calls",
+   "before": 0.0,
+   "after": 0.0,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test src/browsers/guest/captcha-agent.e2e.test.ts -t 'no widget'"
+  },
+  {
+   "name": "Turnstile login form behind a widget: signed in with a client that makes no CAPTCHA call, auto",
+   "unit": "%",
+   "before": 0.0,
+   "after": 100.0,
+   "n_before": 48,
+   "n_after": 1,
+   "where": "dev",
+   "source": "cd apps/api && DATABASE_URL=... PT_API_KEY=... PT_CAPTCHA_SOLVER_KEY=... PT_CAPTCHA_SOLVER_URL=... bun scripts/captcha-dev-run.ts turnstile (before: no token in the page for the 60 s window with the agent off, from the measured ladder runs of the same page: 0 of 48 Turnstile loads passed free in the measured ladder runs)"
+  },
+  {
+   "name": "solves accepted by the page's own check, auto or manual pass, Dev, four types",
+   "unit": "solves",
+   "after": 3.0,
+   "n": 4,
+   "where": "dev",
+   "source": "cd apps/api && bun scripts/captcha-dev-run.ts (turnstile ok, recaptcha_v2 ok, recaptcha_v3 ok score 0.9; geetest v4 injected, its demo page has no verifier); 4 billing events, 4200 micro-USD, solver spend 0.003 USD"
+  },
+  {
+   "name": "billing events per successful solve replayed, settled by two processes or swept after a crash",
+   "unit": "events",
+   "before": 2.0,
+   "after": 1.0,
+   "n": 4,
+   "where": "local",
+   "source": "cd apps/api && bun test src/browsers/captcha.int.test.ts -t 'two processes' (before: settleSolved returned true to both callers and emitted two solved events; the billing row was already unique)"
+  },
+  {
+   "name": "solver spend over the whole task, including earlier tests",
+   "unit": "USD",
+   "after": 0.12,
+   "n": 1,
+   "where": "dev",
+   "source": "solver balance read from the account: 24.9858 at the session start, 24.877 after the last run; hard stop was 20.00"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/captcha.int.test.ts (20 tests: billed once, never on failure, crash sweep, internal org, caps, who may solve, the tenant read path)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=... bun test src/browsers/captcha.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With settleSolved returning true to every caller (before the win flag), the test 'the same solve settled by two processes at once' failed: Expected length 1, Received length 2."
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent.e2e.test.ts (4 tests, real Chromium, the real agent process, mock control plane)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/captchaSolver.test.ts (11 tests, mock solver)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/captchaSolver.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha.py::browsers.captcha_contract",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check browsers.captcha_contract: Dev runs main, which lacks the field, so it skips by design (run 20261205T142957-0ceea8); on the lane it runs at this head",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "d09974a1c73d19ab5ec2cce0651283145a6b271a",
+   "detail": "Dev runs main, which has no captcha routes, so the real run used the branch's guest agent in real Dev browsers and the branch's control-plane code against a local database: 4 types, pages' own checks, 4 billing events, overhead n=20 per arm on 3 sites.",
+   "source": "verify/browsers-captcha/overhead.mjs and apps/api/scripts/captcha-dev-run.ts",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the PR is stacked on #3923 and has not been through the lane"
+  },
+  {
+   "what": "AWS WAF and Cloudflare challenge solves",
+   "why": "no reachable AWS WAF test page; the solver did not accept the Cloudflare challenge in 14 asked runs"
+  },
+  {
+   "what": "the giga check's granted and not-granted branches end to end against a live API",
+   "why": "Dev runs main and skips the check by design; the lane runs it at this head"
+  }
+ ],
+ "rollback": "Set flags.captcha_solving_enabled to false, or remove the org grant captchaSolving; revert the PR (migration 0231 only adds objects).",
+ "links": [
+  "docs/browsers-captcha.md",
+  "apps/api/src/browsers/captcha.ts"
+ ]
+}

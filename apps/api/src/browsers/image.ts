@@ -306,6 +306,28 @@ const LIVE_PROFILE_JS = guestFile('live-profile.cjs');
  *  global template's entrypoint is capped at 65536 characters (templateSpecSteps.ts
  *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL); with this file in it (61344 as base64) it would be over. */
 export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
+/** CAPTCHA solving (browsers/captcha.ts): the agent and its config, written by the create of a
+ *  browser with `captcha`, root's, beside the launch settings; not in the template. The config
+ *  holds the per-browser token and is 0600 in a directory only root lists: the supervisor runs
+ *  the agent as root (its loop below), so the browser user never reads the token. */
+export const CAPTCHA_AGENT_FILE = `${LAUNCH_DIR}/captcha-agent.cjs`;
+export const CAPTCHA_AGENT_JS = guestFile('captcha-agent.cjs');
+export const CAPTCHA_CONFIG = `${LAUNCH_DIR}/captcha.json`;
+/** What the agent logs once it runs (guest/captcha-agent.cjs main). */
+export const CAPTCHA_AGENT_READY = /\[pt-captcha\] (watching for CAPTCHAs|manual mode)/;
+/**
+ * Puts the agent the create wrote beside its file in place (root's, 0644), then proves the
+ * supervisor runs it from the log. Exit 3: not moved; 4: not running within `waitS` seconds.
+ */
+export function captchaAgentInstallCmd(waitS: number): string[] {
+  const tmp = `${CAPTCHA_AGENT_FILE}.new`;
+  return ['sh', '-c', `chown root:root ${tmp} ${CAPTCHA_CONFIG} && chmod 644 ${tmp} && chmod 600 ${CAPTCHA_CONFIG} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
+i=0; until grep -aqE '\\[pt-captcha\\] (watching for CAPTCHAs|manual mode)' ${APP_LOG}; do
+  i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
+done`];
+}
+/** One manual pass of the agent (POST /v1/browsers/:id/captcha/solve): its JSON line on stdout. */
+export const captchaOnceCmd = (opts: string): string[] => ['node', CAPTCHA_AGENT_FILE, CAPTCHA_CONFIG, '--once', opts];
 /** Not in the template either: the create of a browser with solve_captchas writes it here, root's,
  *  and the CDP proxy loads it from here (guest/captcha-solver.cjs). */
 export const CAPTCHA_SOLVER_FILE = `${LAUNCH_DIR}/captcha-solver.cjs`;
@@ -1144,6 +1166,10 @@ chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &
 (while :; do
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
+  sleep 1
+done) &
+(while :; do
+  [ -f $L/captcha.json ] && [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
   sleep 1
 done) &
 ${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}(while :; do

@@ -58,6 +58,9 @@ export const WEBHOOK_EVENTS = [
   // Auto top-up stopped charging the saved card (decline, authentication, or the
   // daily limit). Sent once per pause, deduped in billing_notifications.
   'billing.auto_topup_paused',
+  // A browser's CAPTCHA agent (browsers/captcha.ts): one found on a page, passed (by waiting, free;
+  // or by a solve, billed), not passed (free), or a solve/spend cap reached.
+  'browser.captcha_detected', 'browser.captcha_solved', 'browser.captcha_failed', 'browser.captcha_limit_reached',
   // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
   // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
   'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',

@@ -28,6 +28,7 @@ import { MetadataBody, metadataFilter, reservedMetadataKeys, reservedMetadataRef
 import { START_URL_MAX_LENGTH } from '../browsers/startUrl';
 import { deleteRecording, getRecording, listRecordings } from '../browsers/recordings';
 import { internalAuth } from '../internalRequest';
+import { CaptchaBody, ManualSolveBody, captchaSettingsFrom } from '../browsers/captchaBody';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -74,6 +75,9 @@ const CreateFields = z.object({
   solve_captchas: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // CAPTCHA solving (browsers/captcha.ts): "auto" (the browser solves what it meets), "manual"
+  // (POST /:id/captcha/solve), "off". Granted per org (limits.org_overrides[org].captchaSolving).
+  captcha: CaptchaBody.optional(),
   // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
   record: z.boolean().optional(),
   // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
@@ -166,7 +170,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, extensions: extensionIds, credentials, exclusive, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, extensions: extensionIds, credentials, exclusive, captcha, ...input } = parsed.data;
       if (exclusive !== undefined && !accountsOn(auth)) return accountsOff(c, 'exclusive');
       if (exclusive && !profile_id) return c.json({ error: 'exclusive: holds a profile, so it needs a profile_id', code: 'bad_request' }, 400);
       // Saved logins ship off: an org without the grant may not name any.
@@ -213,7 +217,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // The request's own signal: a create without an Idempotency-Key whose client disconnects
       // before it answers is stopped and leaves nothing behind (browsers/service.ts abandon).
       let out: Awaited<ReturnType<typeof createBrowser>>;
-      try { out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds, sealed, claim }, idemKey, c.req.raw.signal)); }
+      try { out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds, sealed, claim, captcha: captchaSettingsFrom(captcha) }, idemKey, c.req.raw.signal)); }
       catch (e) { await release(); throw e; }
       // A create with the same Idempotency-Key won the insert: this one made nothing, so holds nothing.
       if (claimed && out.body?.id !== claimed) await release();
@@ -321,6 +325,27 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const res = await answer(c, () => deleteRecording(c.get('auth'), id, c.req.param('rid')));
     await audit(c, 'browser.recording_delete', { ...on(id, res.status < 400), metadata: { recording_id: c.req.param('rid') } });
+    return res;
+  })
+
+  // CAPTCHA solving (browsers/captcha.ts), loaded on use: what the browser solved and spent, and
+  // one manual pass of its agent over the open pages.
+  .get('/:id/captcha', (c) => answer(c, async () => {
+    const [{ captchaRow }, { captchaReport }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
+    const row = await captchaRow(c.get('auth'), c.req.param('id'));
+    return captchaReport(row, Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200));
+  }))
+  .post('/:id/captcha/solve', async (c) => {
+    const id = c.req.param('id');
+    const parsed = ManualSolveBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return bad(c, parsed.error);
+    const res = await held(c, () => answer(c, async () => {
+      const [{ captchaRow }, { CaptchaError, manualSolve }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
+      const row = await captchaRow(c.get('auth'), id);
+      try { return await manualSolve(row, parsed.data); }
+      catch (e) { if (e instanceof CaptchaError) throw new BrowserError(e.status, e.code, e.message); throw e; }
+    }));
+    await audit(c, 'browser.captcha_solve', on(id, res.status < 400));
     return res;
   })
 

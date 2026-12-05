@@ -1555,6 +1555,13 @@
       "when": 1796476786719,
       "tag": "0231_browser_profile_accounts",
       "breakpoints": true
+    },
+    {
+      "idx": 232,
+      "version": "7",
+      "when": 1796478727937,
+      "tag": "0232_browser_captcha_solving",
+      "breakpoints": true
     }
   ]
 }

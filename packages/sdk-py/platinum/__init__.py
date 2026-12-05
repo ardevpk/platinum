@@ -1454,6 +1454,7 @@ class _Browsers:
                viewport: Optional[Dict[str, int]] = None,
                console_events: Optional[bool] = None,
                solve_captchas: Optional[bool] = None,
+               captcha: Optional[Dict[str, Any]] = None,
                extensions: Optional[List[str]] = None,
                credentials: Optional[List[str]] = None,
                exclusive: Optional[bool] = None,
@@ -1507,6 +1508,12 @@ class _Browsers:
         extension's ``restricted_blockers`` say why.
 
 
+        ``captcha`` (``{"solve": "auto" | "manual" | "off", "max_solves": n, "max_spend_usd": x,
+        "share_proxy": bool}``) solves CAPTCHAs, granted per organization. ``"auto"`` (recommended):
+        the browser solves what it meets and puts the token in the page, so your code needs no
+        CAPTCHA call. ``"manual"``: only when ``captcha_solve`` asks. Each success is billed;
+        failures are free. See docs/browsers-captcha.md.
+
         ``credentials`` (names or ``bcr_`` ids, ``browsers.credentials``) are the logins the browser
         may sign in with (``browsers.login``). They need restricted CDP: left out, ``cdp_access`` is
         ``"restricted"``.
@@ -1526,7 +1533,7 @@ class _Browsers:
                            "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record,
                            "viewport": viewport,
                            "console_events": console_events,
-                           "solve_captchas": solve_captchas,
+                           "solve_captchas": solve_captchas, "captcha": captcha,
                            "extensions": extensions, "credentials": credentials, "exclusive": exclusive,
                            "start_url": start_url}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
@@ -1579,6 +1586,18 @@ class _Browsers:
         return cast("dict[str, Any]", self._c.request(
             "GET", "/v1/browsers/events",
             query={"limit": limit, "cursor": cursor, "since": since.isoformat() if hasattr(since, "isoformat") else since}))
+
+    def captcha_solve(self, browser_id: str, type: Optional[str] = None, action: Optional[str] = None) -> dict[str, Any]:
+        """Solve the CAPTCHAs open in the browser's pages now (``type`` picks one kind; ``action`` is
+        for reCAPTCHA v3, whose token comes back). Billed per success. Returns ``{"captchas": [...]}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/captcha/solve",
+            json=_compact({"type": type, "action": action}), timeout=150.0))
+
+    def captcha(self, browser_id: str, limit: Optional[int] = None) -> dict[str, Any]:
+        """What the browser solved, passed and spent: ``{settings, totals, solves}``, newest first."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/captcha", query={"limit": limit}))
 
     def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
                 rotate: Optional[bool] = None) -> dict[str, Any]:

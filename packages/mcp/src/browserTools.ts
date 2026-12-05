@@ -641,6 +641,12 @@ export function registerBrowserTools(
         solve_captchas: z.boolean().optional().describe('The browser clicks Cloudflare Turnstile and challenge checkboxes itself while '
           + 'you work. Use it only when the user asked you to get past CAPTCHAs: sites\' terms may forbid automated solving. '
           + 'Not with web_bot_auth. Fixed at create; default off.'),
+        captcha: z.object({
+          solve: z.enum(['auto', 'manual', 'off']).describe('auto (recommended): the browser solves the CAPTCHAs it meets by itself, billed per success, and you make no CAPTCHA call. manual: only browser_captcha_solve_billed asks.'),
+          max_solves: z.number().int().min(1).max(100000).optional().describe('At most this many solves in the browser\'s life.'),
+          max_spend_usd: z.number().min(0.001).max(10000).optional().describe('At most this much spent on solves in the browser\'s life.'),
+        }).optional().describe('Solve CAPTCHAs with a paid solver (each success is billed; failures are free). Granted per organization. '
+          + 'Use it only when the user asked you to get past CAPTCHAs: sites\' terms may forbid automated solving. Fixed at create.'),
       } : {}),
       credentials: z.array(z.string().min(1).max(128)).min(1).max(20).optional().describe('Names of the org\'s saved logins '
         + '(browser_credential_list) this browser may sign in with through browser_login. The browser is then created with restricted CDP.'),
@@ -650,7 +656,7 @@ export function registerBrowserTools(
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas, credentials, start_url }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas, captcha, credentials, start_url }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
@@ -658,6 +664,7 @@ export function registerBrowserTools(
         name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, credentials, ...(country ? { fingerprint: { country } } : {}),
         ...(can('solve') && solve_captchas !== undefined ? { solve_captchas } : {}),
         ...(start_url ? { start_url } : {}),
+        ...(can('solve') && captcha !== undefined ? { captcha } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
@@ -1133,6 +1140,31 @@ export function registerBrowserTools(
       });
     } catch (e) {
       return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  // The paid solver (docs/browsers-captcha.md): the control plane solves, the page gets the token.
+  if (can('solve')) server.registerTool('browser_captcha_solve_billed', {
+    title: 'Solve CAPTCHAs with the paid solver',
+    description: 'For a browser created with captcha {solve: "manual"} (or "auto", where it is rarely needed): solve the CAPTCHAs open in its pages now '
+      + '(reCAPTCHA v2/v3, Turnstile, Cloudflare challenge, AWS WAF, GeeTest) and put the token in the page. Each success is billed; a failure is free. '
+      + 'Use it only when the user asked you to get past CAPTCHAs on this site. reCAPTCHA v3 needs the site\'s action name. ' + capWake,
+    inputSchema: {
+      browser_id: browserId,
+      type: z.enum(['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest']).optional().describe('Only this kind.'),
+      action: z.string().min(1).max(200).optional().describe('reCAPTCHA v3: the action the site asks its token for.'),
+    },
+    outputSchema: { browser_id: z.string(), captchas: z.array(z.object({ type: z.string(), outcome: z.string(), code: z.string().optional(), ms: z.number().optional() }).passthrough()) },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ browser_id, type, action }) => {
+    try {
+      const r = await client.browsers.captcha.solve(browser_id, { type, action });
+      const lines = r.captchas.length
+        ? r.captchas.map((c) => `${c.type}: ${c.outcome}${c.code ? ` (${c.code})` : ''}`)
+        : ['no CAPTCHA was open on the browser\'s pages'];
+      return out([], lines, { browser_id, captchas: r.captchas });
+    } catch (e) {
+      return fail(e, browser_id);
     }
   });
 

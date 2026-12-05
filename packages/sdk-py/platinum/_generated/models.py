@@ -256,13 +256,76 @@ class BrowserExtension(BaseModel):
     created_at: str
 
 
+class Solve(Enum):
+    """
+    auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.
+    """
+    auto = 'auto'
+    manual = 'manual'
+    off = 'off'
+
+
+class BrowserCaptcha(BaseModel):
+    """
+    CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser.
+    """
+    solve: Solve = Field(..., description='auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.')
+    max_solves: int | None = Field(None, description="The most solves this browser may ask for in its life (the create's, or the platform default when lower).")
+    max_spend_usd: float | None = Field(None, description='The most this browser may spend on solves, USD.')
+    share_proxy: bool | None = Field(None, description="Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs.")
+
+
 class Type(Enum):
+    recaptcha_v2 = 'recaptcha_v2'
+    recaptcha_v3 = 'recaptcha_v3'
+    turnstile = 'turnstile'
+    cloudflare_challenge = 'cloudflare_challenge'
+    aws_waf = 'aws_waf'
+    geetest = 'geetest'
+
+
+class Mode(Enum):
+    auto = 'auto'
+    manual = 'manual'
+
+
+class Status2(Enum):
+    pending = 'pending'
+    passed = 'passed'
+    solved = 'solved'
+    failed = 'failed'
+
+
+class Method(Enum):
+    waited = 'waited'
+    solver = 'solver'
+
+
+class BrowserCaptchaSolve(BaseModel):
+    """
+    One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).
+    """
+    id: str = Field(..., description='cap_<ulid>')
+    type: Type
+    host: str | None = Field(None, description="The page's host (never its path).")
+    mode: Mode | None = None
+    status: Status2
+    method: Method | None = None
+    code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ...')
+    via_exit: bool | None = Field(None, description="Solved through the browser's own exit (IP-bound types).")
+    price_usd: float = Field(..., description='What this solve cost; 0 unless solved.')
+    latency_ms: int | None = None
+    created_at: str
+    settled_at: str | None = None
+
+
+class Type1(Enum):
     custom = 'custom'
     managed = 'managed'
 
 
 class BrowserProxyView(BaseModel):
-    type: Type
+    type: Type1
     server: str | None = Field(..., description='scheme://host:port of a custom proxy, never with credentials; null for a managed one.')
     authenticated: bool = Field(..., description='Whether a username was given.')
     exit_ip: str | None = Field(..., description='The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer.')
@@ -271,7 +334,7 @@ class BrowserProxyView(BaseModel):
     locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
 
 
-class Type1(Enum):
+class Type2(Enum):
     """
     Optional: a body with `server` is a custom proxy.
     """
@@ -285,14 +348,14 @@ class BrowserProxy1(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    type: Type1 | None = Field(None, description='Optional: a body with `server` is a custom proxy.')
+    type: Type2 | None = Field(None, description='Optional: a body with `server` is a custom proxy.')
     server: constr(max_length=1024) = Field(..., description='http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.')
     username: constr(max_length=255) | None = None
     password: constr(max_length=255) | None = Field(None, description='Sealed at rest; never returned, logged or echoed in an error.')
     country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.')
 
 
-class Type2(Enum):
+class Type3(Enum):
     managed = 'managed'
 
 
@@ -303,7 +366,7 @@ class BrowserProxy2(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    type: Type2
+    type: Type3
     country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country, e.g. US. Omitted: any.')
 
 
@@ -1114,7 +1177,7 @@ class State(Enum):
     deleted = 'deleted'
 
 
-class Type3(Enum):
+class Type4(Enum):
     persistent = 'persistent'
     ephemeral = 'ephemeral'
 
@@ -1158,7 +1221,7 @@ class Kind(Enum):
     volume = 'volume'
 
 
-class Type4(Enum):
+class Type5(Enum):
     """
     How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
     """
@@ -1305,7 +1368,7 @@ class LegacyVolume(BaseModel):
     created_at: str | None
 
 
-class Type5(Enum):
+class Type6(Enum):
     file = 'file'
     dir = 'dir'
     symlink = 'symlink'
@@ -1313,13 +1376,13 @@ class Type5(Enum):
 
 
 class VolumeDiffSide(BaseModel):
-    type: Type5
+    type: Type6
     size: int
     mode: int = Field(..., description='Permission bits (mode & 07777).')
     mtime: int = Field(..., description='Unix milliseconds.')
 
 
-class Status2(Enum):
+class Status3(Enum):
     added = 'added'
     modified = 'modified'
     deleted = 'deleted'
@@ -1327,17 +1390,17 @@ class Status2(Enum):
 
 
 class VolumeDiffChange(BaseModel):
-    status: Status2
+    status: Status3
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
-    type: Type5
+    type: Type6
     before: VolumeDiffSide | None
     after: VolumeDiffSide | None
 
 
 class FileEntry(BaseModel):
     path: str = Field(..., description='Absolute path within the volume.')
-    type: Type5
+    type: Type6
     size: int
     mtime: int = Field(..., description='Unix milliseconds.')
 
@@ -1620,7 +1683,7 @@ class Folder(BaseModel):
     mountable: bool | None
 
 
-class Type8(Enum):
+class Type9(Enum):
     """
     null: nothing at the path (a sub_path mount of it starts empty).
     """
@@ -1644,7 +1707,7 @@ class VolumeFolderUsage(BaseModel):
     """
     path: str
     commit_id: str
-    type: Type8 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
+    type: Type9 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
     bytes: int = Field(..., description='A lower bound when complete is false.')
     files: int
     dirs: int
@@ -1658,7 +1721,7 @@ class State4(Enum):
     ready = 'ready'
 
 
-class Status3(Enum):
+class Status4(Enum):
     ready = 'ready'
 
 
@@ -1669,7 +1732,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State4
-    status: Status3
+    status: Status4
 
 
 class State5(Enum):
@@ -1678,7 +1741,7 @@ class State5(Enum):
     failed = 'failed'
 
 
-class Status4(Enum):
+class Status5(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -1691,11 +1754,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State5
-    status: Status4
+    status: Status5
     retry_after_ms: conint(ge=1)
 
 
-class Status5(Enum):
+class Status6(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -1704,7 +1767,7 @@ class Status5(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status5
+    status: Status6
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -1762,7 +1825,7 @@ class OnEcho(Enum):
     redact = 'redact'
 
 
-class Mode(Enum):
+class Mode1(Enum):
     """
     header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.
     """
@@ -1778,7 +1841,7 @@ class Secret(BaseModel):
     allow: list[str] = Field(..., description='EXACT destination hostnames. Wildcards (*.example.com) are rejected.', max_length=32)
     headers: list[str] = Field(..., description='Request header names the proxy may write the value into. Framing headers are rejected.', max_length=16)
     on_echo: OnEcho
-    mode: Mode | None = Field(None, description='header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.')
+    mode: Mode1 | None = Field(None, description='header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.')
     created_at: str
     created_by: str | None = None
     last_used_at: str | None = None
@@ -1806,7 +1869,7 @@ class SecretAttach(RootModel[str | SecretAttach1]):
     root: str | SecretAttach1
 
 
-class Mode1(Enum):
+class Mode2(Enum):
     header = 'header'
     placeholder = 'placeholder'
 
@@ -1834,7 +1897,7 @@ class AttachedSecret(BaseModel):
     env_name: str = Field(..., description='Always equal to `alias`.')
     hosts: list[str] = Field(..., description='EXACT hostnames this credential may be spent against.')
     header: str | None = Field(None, description='Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null.')
-    mode: Mode1 | None = None
+    mode: Mode2 | None = None
     env: str | None = Field(None, description='Placeholder mode only: the env var holding the placeholder. Never the placeholder itself.')
     headers: list[str] | None = Field(None, description='Placeholder mode only: the headers the placeholder may be swapped in.')
     on_echo: OnEcho1 | None = None
@@ -1929,6 +1992,7 @@ class Browser(BaseModel):
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
     web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
+    captcha: BrowserCaptcha | None = None
     solve_captchas: bool = Field(..., description='Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.')
     credential_ids: list[str] | None = Field(None, description="The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.")
     last_error: str | None
@@ -2025,7 +2089,7 @@ class Volume(BaseModel):
     id: str = Field(..., description='vol_<ulid>')
     name: str
     kind: Kind
-    type: Type4 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
+    type: Type5 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
     temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
     head_commit_id: str | None
     size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
@@ -2083,7 +2147,7 @@ class SandboxState(BaseModel):
     templateId: str | None = None
     hostId: str | None = None
     state: State
-    type: Type3 | None = None
+    type: Type4 | None = None
     region: str | None = None
     datacenter: str | None = None
     agent_ready: bool | None = None

@@ -612,6 +612,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/captcha": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdCaptcha"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/downloads": {
         parameters: {
             query?: never;
@@ -1326,6 +1342,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersSigningkeysIdRotate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/captcha/solve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCaptchaSolve"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2180,6 +2212,7 @@ export interface components {
             web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
+            captcha?: components["schemas"]["BrowserCaptcha"];
             /** @description Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes. */
             solve_captchas: boolean;
             /** @description The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value. */
@@ -2268,6 +2301,44 @@ export interface components {
             /** @description SHA-256 of the upload, hex. */
             sha256: string;
             created_at: string;
+        };
+        /** @description CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser. */
+        BrowserCaptcha: {
+            /**
+             * @description auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.
+             * @enum {string}
+             */
+            solve: "auto" | "manual" | "off";
+            /** @description The most solves this browser may ask for in its life (the create's, or the platform default when lower). */
+            max_solves?: number;
+            /** @description The most this browser may spend on solves, USD. */
+            max_spend_usd?: number;
+            /** @description Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs. */
+            share_proxy?: boolean;
+        };
+        /** @description One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free). */
+        BrowserCaptchaSolve: {
+            /** @description cap_<ulid> */
+            id: string;
+            /** @enum {string} */
+            type: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest";
+            /** @description The page's host (never its path). */
+            host?: string | null;
+            /** @enum {string} */
+            mode?: "auto" | "manual";
+            /** @enum {string} */
+            status: "pending" | "passed" | "solved" | "failed";
+            /** @enum {string} */
+            method?: "waited" | "solver";
+            /** @description Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ... */
+            code?: string | null;
+            /** @description Solved through the browser's own exit (IP-bound types). */
+            via_exit?: boolean;
+            /** @description What this solve cost; 0 unless solved. */
+            price_usd: number;
+            latency_ms?: number | null;
+            created_at: string;
+            settled_at?: string | null;
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -5994,6 +6065,20 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description CAPTCHA solving (docs/browsers-captcha.md). "auto" (recommended): the browser waits for a widget to pass by itself, then solves it and puts the token in the page, so the client never sees a CAPTCHA. "manual": only when POST /v1/browsers/{id}/captcha/solve asks. Each successful solve is billed (billing event browser.captcha_solve); failures are free. 403 captcha_solving_not_enabled unless the organization has been granted it; 400 with web_bot_auth. */
+                    captcha?: {
+                        /** @enum {string} */
+                        solve: "auto" | "manual" | "off";
+                        /** @description At most this many solves in the browser's life (the platform default caps it too). */
+                        max_solves?: number;
+                        /** @description At most this much spent on solves in the browser's life. */
+                        max_spend_usd?: number;
+                        /**
+                         * @description With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. A managed proxy is used without this.
+                         * @default false
+                         */
+                        share_proxy?: boolean;
+                    };
                     /**
                      * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
                      * @default false
@@ -6574,6 +6659,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdCaptcha: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        settings: components["schemas"]["BrowserCaptcha"];
+                        totals: {
+                            solved: number;
+                            passed: number;
+                            failed: number;
+                            pending: number;
+                            /** @description What the solved ones cost, USD. */
+                            spend_usd: number;
+                        };
+                        /** @description Newest first (?limit=, at most 200). */
+                        solves: components["schemas"]["BrowserCaptchaSolve"][];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -8903,6 +9029,57 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdCaptchaSolve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    type?: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest";
+                    /** @description reCAPTCHA v3: the action the site asks its token for. The token is returned, for the site's own call. */
+                    action?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description One entry per CAPTCHA the pass found open: outcome solved (billed) or failed (free, with its code). */
+                        captchas: {
+                            type?: string;
+                            url?: string;
+                            /** @enum {string} */
+                            outcome?: "solved" | "passed" | "failed";
+                            code?: string;
+                            ms?: number;
+                            solve_id?: string;
+                            /** @description reCAPTCHA v3 only: the token, for the site's own call. */
+                            token?: string;
+                        }[];
+                    };
                 };
             };
             /** @description Unauthorized */

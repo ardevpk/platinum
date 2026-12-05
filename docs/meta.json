@@ -38,6 +38,7 @@
     "browsers-identity",
     "browsers-extensions",
     "browsers-agent-browser",
+    "browsers-captcha",
     "---Runners---",
     "runners",
     "---Inference---",

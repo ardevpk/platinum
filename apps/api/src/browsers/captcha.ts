@@ -1,0 +1,622 @@
+// CAPTCHA solving for Platinum Browsers (docs/browsers-captcha.md).
+//
+// A browser created with `captcha: { solve: "auto" }` runs the CAPTCHA agent in its guest
+// (guest/captcha-agent.cjs), which finds CAPTCHAs on every page and climbs a ladder: the
+// browser's identity alone, a wait for the widget to pass by itself, then a solve asked of the
+// control plane, then (the same CAPTCHA back after a solve) the site left alone with the advice to
+// rotate the exit. `solve: "manual"` installs the same agent idle: each
+// POST /v1/browsers/:id/captcha/solve runs one pass over the open pages. The client never has to
+// know a CAPTCHA was there.
+//
+// The solver's key never enters the guest. The agent presents a per-browser token (its sha256 on
+// the browser row, the token itself a root-owned 0600 file in the guest, out of the browser
+// user's reach) to the guest routes below, and the control plane asks the solver
+// (captchaSolver.ts), keeps the caps and bills.
+//
+// Off by default: an org needs limits.org_overrides[org].captchaSolving = true (and
+// flags.captcha_solving_enabled, on by default, is the kill switch).
+//
+// Billing (BILLING-MODEL §8): one billing event per SUCCESSFUL solve, through recordCharge, the
+// path every meter uses: event_type browser.captcha_solve, size_class the CAPTCHA type,
+// quantity 1, unit price pricing.captcha_solve_micros[type] × (1 + pricing.captcha_markup_pct/100)
+// stamped when the solve was asked. Its key is captcha:<browser_id>:<solve id>, so a replayed
+// settle inserts nothing. The solve's row is written 'pending' BEFORE the solver is asked, so a
+// solve the solver charged for is found again by the sweep after a crash and billed once; a
+// failure or a timeout is free. debitScope decides the debit: an internal org (Kortix) gets the
+// event at list price and no debit, as for all of its usage.
+//
+// Caps, checked before the solver is asked, counting pending and solved solves at their price:
+// per browser (its life: captcha.max_solves / max_spend_usd, else the browsers.captcha_max_* defaults)
+// and per org (per UTC day: orgCaptchaCaps). A cap reached is an event (browser.captcha_limit_reached)
+// and a refusal the agent takes as "leave the page alone".
+
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { db } from '../db/client';
+import { sandboxes } from '../db/schema';
+import { browsers, browserCaptchaSolves } from './schema';
+import {
+  billingSinks, browsersEnabled, captchaSolvingEnabled, cfgJson, cfgNumber, configLoaded, K, orgCaptchaCaps,
+} from '../config';
+import { execInvm, writeFile } from '../invmAgent';
+import { publicApiUrl } from '../publicUrl';
+import type { CaptchaMode, CaptchaSettings, ManualSolveBody } from './captchaBody';
+import {
+  CAPTCHA_TYPES, IP_BOUND_TYPES, NEEDS_PROXY, SolverError, createTask, priceKey, solverBalance, solverConfigured, taskResult,
+  type CaptchaType, type Challenge, type Solution, type SolverCode,
+} from './captchaSolver';
+import type { ProxyView, Upstream } from './proxy';
+import { CAPTCHA_AGENT_FILE, CAPTCHA_AGENT_JS, CAPTCHA_CONFIG, captchaAgentInstallCmd, captchaOnceCmd } from './image';
+
+// ── settings ────────────────────────────────────────────────────────────────
+
+export { CaptchaBody, captchaSettingsFrom, ManualSolveBody, type CaptchaMode, type CaptchaRequest, type CaptchaSettings } from './captchaBody';
+
+/** What reads show: the mode and the caps in force for this browser. */
+export function captchaView(s: CaptchaSettings | null | undefined) {
+  if (!s) return { solve: 'off' as const };
+  const lim = browserCaps(s);
+  return { solve: s.solve, max_solves: lim.solves, max_spend_usd: lim.spendMicros / 1e6, share_proxy: !!s.share_proxy };
+}
+
+const browserCaps = (s: CaptchaSettings) => ({
+  solves: Math.min(s.max_solves ?? Infinity, cfgNumber(K.CAPTCHA_MAX_SOLVES_PER_BROWSER)),
+  spendMicros: Math.min(s.max_spend_micros ?? Infinity, cfgNumber(K.CAPTCHA_MAX_SPEND_PER_BROWSER)),
+});
+
+export class CaptchaError extends Error {
+  constructor(public status: number, public code: string, message: string) { super(message); }
+}
+
+/** Refuses a create that asks for solving where it may not have it. */
+export function checkCaptchaCreate(orgId: string, s: CaptchaSettings | null, opts: { webBotAuth: boolean }): void {
+  if (!s) return;
+  if (!captchaSolvingEnabled(orgId)) {
+    throw new CaptchaError(403, 'captcha_solving_not_enabled', 'CAPTCHA solving is not enabled for this organization');
+  }
+  if (!solverConfigured()) throw new CaptchaError(503, 'captcha_solving_unavailable', 'CAPTCHA solving is not set up on this installation');
+  // A browser that signs its requests tells every site it is an agent: solving a CAPTCHA the site
+  // put there for agents would contradict what it says.
+  if (opts.webBotAuth) throw new CaptchaError(400, 'bad_request', 'captcha: not with web_bot_auth, which tells sites the browser is an agent');
+}
+
+// ── the per-browser token ───────────────────────────────────────────────────
+
+const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
+export function mintCaptchaToken(browserId: string): { token: string; hash: string } {
+  const token = `ptc_${browserId}_${randomBytes(32).toString('base64url')}`;
+  return { token, hash: hashToken(token) };
+}
+const TOKEN = /^ptc_(brw_[0-9A-HJKMNP-TV-Z]{26})_[A-Za-z0-9_-]{43}$/;
+
+type TokenBrowser = {
+  id: string; orgId: string; sandboxId: string | null; captcha: CaptchaSettings; proxy: ProxyView | null;
+  proxyEnc: { v: 2; n: string; c: string } | null;
+};
+
+async function browserForToken(token: string): Promise<TokenBrowser | null> {
+  const m = TOKEN.exec(token);
+  if (!m) return null;
+  const [row] = await db.select({
+    orgId: browsers.orgId, sandboxId: browsers.sandboxId, hash: browsers.captchaTokenHash, captcha: browsers.captcha,
+    proxy: browsers.proxy, proxyEnc: browsers.proxyEnc,
+  }).from(browsers).where(and(eq(browsers.id, m[1]), isNull(browsers.deletedAt))).limit(1);
+  if (!row?.hash || !row.captcha) return null;
+  const a = Buffer.from(row.hash, 'hex'), b = Buffer.from(hashToken(token), 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  if (!browsersEnabled(row.orgId, false)) return null;
+  return { id: m[1], orgId: row.orgId, sandboxId: row.sandboxId, captcha: row.captcha, proxy: row.proxy ?? null, proxyEnc: row.proxyEnc ?? null };
+}
+
+// ── what the agent sends ────────────────────────────────────────────────────
+
+const S = (n: number) => z.string().max(n);
+export const ChallengeBody = z.object({
+  type: z.enum(CAPTCHA_TYPES),
+  url: S(4096).refine((u) => /^https?:\/\/[^\s]+$/.test(u), 'url must be an http(s) URL'),
+  sitekey: S(200).optional(), invisible: z.boolean().optional(), enterprise: z.boolean().optional(), s: S(4096).optional(),
+  action: S(200).optional(), cdata: S(2048).optional(), user_agent: S(1024).optional(),
+  aws_key: S(4096).optional(), aws_iv: S(1024).optional(), aws_context: S(16384).optional(), aws_challenge_js: S(2048).optional(),
+  version: z.union([z.literal(3), z.literal(4)]).optional(), gt: S(200).optional(), challenge: S(200).optional(), captcha_id: S(200).optional(),
+}).superRefine((c, ctx) => {
+  const need = (ok: boolean, what: string) => { if (!ok) ctx.addIssue({ code: 'custom', message: `${c.type} needs ${what}` }); };
+  if (c.type === 'recaptcha_v2' || c.type === 'recaptcha_v3' || c.type === 'turnstile') need(!!c.sitekey, 'a sitekey');
+  if (c.type === 'geetest') need(!!c.captcha_id || (!!c.gt && !!c.challenge), 'captcha_id (v4) or gt and challenge (v3)');
+});
+
+const hostOf = (u: string) => { try { return new URL(u).hostname.slice(0, 253); } catch { return null; } };
+
+// ── price ───────────────────────────────────────────────────────────────────
+
+/** What one success costs the org and what the solver charges for it, µ$. Null: not priced, not solved. */
+export function captchaPrice(ch: Pick<Challenge, 'type' | 'enterprise'>): { price: number; provider: number } | null {
+  let table: Record<string, unknown> = {};
+  try { table = cfgJson<Record<string, unknown>>(K.CAPTCHA_PRICES) ?? {}; } catch { /* the default below */ }
+  const v = table[priceKey(ch)] ?? table[ch.type];
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return null;
+  const provider = Math.round(v);
+  const markup = Math.max(0, cfgNumber(K.CAPTCHA_MARKUP_PCT) || 0);
+  return { provider, price: Math.round(provider * (1 + markup / 100)) };
+}
+
+// Loaded on first use: these pull in the billing path and the webhook emitter, which a route test
+// that loads the browser service has no reason to stub.
+const lazy = {
+  secrets: () => import('../secrets'),
+  meter: () => import('../meterCharge'),
+  ship: () => import('../billingSettlementShip'),
+  hooks: () => import('../webhookEmitter'),
+  proxy: () => import('./proxy'),
+};
+
+// ── the browser's own exit ──────────────────────────────────────────────────
+
+/** A proxy URL for the solver from an upstream (scheme://user:pass@host:port). */
+export function upstreamUrl(u: Upstream): string {
+  const auth = u.username !== undefined ? `${encodeURIComponent(u.username)}:${encodeURIComponent(u.password ?? '')}@` : '';
+  return `${u.scheme === 'socks5' ? 'socks5' : u.scheme}://${auth}${u.host.includes(':') ? `[${u.host}]` : u.host}:${u.port}`;
+}
+
+let exitLookup = async (b: TokenBrowser): Promise<string | null> => {
+  if (b.proxy?.type === 'custom' && b.proxyEnc) {
+    if (!b.captcha.share_proxy) return null;
+    const { openUpstream } = await lazy.proxy();
+    return upstreamUrl(openUpstream(b.proxyEnc, b.orgId, b.id));
+  }
+  if (b.proxy?.type === 'managed' && b.sandboxId) {
+    // The very grant the host holds for this sandbox: the same provider and sticky session, so
+    // the solver leaves from the browser's own exit address.
+    const [s] = await db.select({ hostId: sandboxes.hostId }).from(sandboxes).where(eq(sandboxes.id, b.sandboxId)).limit(1);
+    if (!s?.hostId) return null;
+    const { residentialGrants } = await import('../residentialGrants');
+    const g = await residentialGrants(s.hostId, [b.sandboxId]);
+    return g[0]?.url ?? null;
+  }
+  return null;
+};
+/** Test-only. */
+export function __setExitLookupForTests(f: typeof exitLookup): void { exitLookup = f; }
+
+// ── events ──────────────────────────────────────────────────────────────────
+
+export type CaptchaEvent = 'browser.captcha_detected' | 'browser.captcha_solved' | 'browser.captcha_failed' | 'browser.captcha_limit_reached';
+type EventSink = (orgId: string, event: CaptchaEvent, payload: Record<string, unknown>) => void;
+const webhook: EventSink = (orgId, event, payload) => {
+  lazy.hooks().then((m) => m.fireWebhook(orgId, event, payload)).catch(() => {});
+};
+let sink: EventSink = webhook;
+/** Test-only: where the events go. */
+export function __setCaptchaEventSinkForTests(f: EventSink | null): void { sink = f ?? webhook; }
+function emit(b: { orgId: string; id: string; sandboxId: string | null }, event: CaptchaEvent, data: Record<string, unknown>): void {
+  try { sink(b.orgId, event, { browser_id: b.id, sandbox_id: b.sandboxId, ...data }); } catch { /* never the caller's failure */ }
+}
+
+// ── the solver's health ─────────────────────────────────────────────────────
+
+const health = { lastBalance: null as number | null, checkedAt: 0, lastFailure: null as SolverCode | null, failures: 0, solves: 0 };
+/** The CAPTCHA block of /metrics. */
+export function captchaMetricsLines(): string[] {
+  if (!solverConfigured()) return [];
+  const low = health.lastBalance !== null && health.lastBalance < cfgNumber(K.CAPTCHA_LOW_BALANCE_USD) ? 1 : 0;
+  return [
+    '# HELP platinum_captcha_solver_balance_usd The CAPTCHA solver account balance at the last check (every 10 min); -1 = never read.',
+    '# TYPE platinum_captcha_solver_balance_usd gauge',
+    `platinum_captcha_solver_balance_usd ${health.lastBalance ?? -1}`,
+    '# HELP platinum_captcha_solver_low_balance 1 while the balance is below browsers.captcha_low_balance_usd.',
+    '# TYPE platinum_captcha_solver_low_balance gauge',
+    `platinum_captcha_solver_low_balance ${low}`,
+    '# HELP platinum_captcha_solver_unavailable_total Solves refused because the solver was down or out of balance, since start.',
+    '# TYPE platinum_captcha_solver_unavailable_total counter',
+    `platinum_captcha_solver_unavailable_total ${health.failures}`,
+    '# HELP platinum_captcha_solves_total Solves settled as solved by this process, since start.',
+    '# TYPE platinum_captcha_solves_total counter',
+    `platinum_captcha_solves_total ${health.solves}`,
+  ];
+}
+
+/** Reads the balance and alerts below the threshold. Never throws. */
+export async function checkSolverBalance(): Promise<number | null> {
+  if (!solverConfigured()) return null;
+  try {
+    const b = await solverBalance();
+    health.lastBalance = b; health.checkedAt = Date.now();
+    if (b < cfgNumber(K.CAPTCHA_LOW_BALANCE_USD)) console.error(`[captcha] ALERT the solver balance is low: $${b.toFixed(2)} (alert below $${cfgNumber(K.CAPTCHA_LOW_BALANCE_USD)})`);
+    return b;
+  } catch (e) {
+    console.warn(`[captcha] balance check failed: ${e instanceof SolverError ? e.code : 'error'}`);
+    return null;
+  }
+}
+
+function solverDown(code: SolverCode): boolean {
+  if (code !== 'solver_unavailable' && code !== 'solver_out_of_balance') return false;
+  health.failures++; health.lastFailure = code;
+  console.error(`[captcha] ALERT the solver refused a solve: ${code}`);
+  return true;
+}
+
+// ── a solve ─────────────────────────────────────────────────────────────────
+
+type SolveRow = typeof browserCaptchaSolves.$inferSelect;
+const solutionAad = (orgId: string, id: string) => Buffer.from(`browser-captcha:${orgId}:${id}`);
+
+export type SolveOutcome =
+  | { id: string; status: 'solved'; type: CaptchaType; solution: Solution; price_usd: number }
+  | { id: string; status: 'pending'; type: CaptchaType }
+  | { id: string | null; status: 'failed'; type: CaptchaType; code: string; error: string };
+
+/** How long one call holds the agent's request open before it answers `pending`. */
+let HOLD_MS = 25_000;
+/** Test-only: how long a call holds the agent open. */
+export function __setCaptchaHoldForTests(ms: number | null): void { HOLD_MS = ms ?? 25_000; }
+const POLL_FIRST_MS = 1000;
+const POLL_MS = 2000;
+/** The solver keeps a result for 5 minutes: a pending row older than this has none to fetch. */
+const PENDING_MAX_MS = 6 * 60_000;
+
+let sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Test-only. */
+export function __setCaptchaSleepForTests(f: ((ms: number) => Promise<void>) | null): void {
+  sleep = f ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)));
+}
+
+/** The caps, then the pending row, in one transaction under the org's lock. */
+async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price: { price: number; provider: number }, viaExit: boolean):
+  Promise<{ id: string } | { scope: 'browser' | 'org'; what: 'solves' | 'spend'; limit: number }> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`browser-captcha:${b.orgId}`}, 0))`);
+    const bl = browserCaps(b.captcha);
+    const [mine] = await tx.execute(sql`
+      SELECT count(*)::int AS n, COALESCE(sum(price_micros), 0)::float8 AS spend FROM browser_captcha_solves
+       WHERE browser_id = ${b.id} AND status IN ('pending', 'solved')`) as unknown as Array<{ n: number; spend: number }>;
+    if (mine.n + 1 > bl.solves) return { scope: 'browser' as const, what: 'solves' as const, limit: bl.solves };
+    if (mine.spend + price.price > bl.spendMicros) return { scope: 'browser' as const, what: 'spend' as const, limit: bl.spendMicros };
+    const ol = orgCaptchaCaps(b.orgId);
+    const [org] = await tx.execute(sql`
+      SELECT count(*)::int AS n, COALESCE(sum(price_micros), 0)::float8 AS spend FROM browser_captcha_solves
+       WHERE org_id = ${b.orgId} AND status IN ('pending', 'solved')
+         AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`) as unknown as Array<{ n: number; spend: number }>;
+    if (org.n + 1 > ol.solvesPerDay) return { scope: 'org' as const, what: 'solves' as const, limit: ol.solvesPerDay };
+    if (org.spend + price.price > ol.spendMicrosPerDay) return { scope: 'org' as const, what: 'spend' as const, limit: ol.spendMicrosPerDay };
+    const id = `cap_${ulid()}`;
+    await tx.insert(browserCaptchaSolves).values({
+      id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ch.type, host: hostOf(ch.url), mode, status: 'pending',
+      viaExit, priceMicros: price.price, providerMicros: price.provider,
+    });
+    return { id };
+  });
+}
+
+/** A row as failed (free). Only a pending row moves. */
+async function fail(row: { id: string; orgId: string; browserId: string; sandboxId: string | null; type: string; host: string | null }, code: string, error: string): Promise<boolean> {
+  const moved = await db.update(browserCaptchaSolves).set({ status: 'failed', errorCode: code, updatedAt: new Date(), settledAt: new Date() })
+    .where(and(eq(browserCaptchaSolves.id, row.id), eq(browserCaptchaSolves.status, 'pending'))).returning({ id: browserCaptchaSolves.id });
+  if (moved.length) emit({ orgId: row.orgId, id: row.browserId, sandboxId: row.sandboxId }, 'browser.captcha_failed', { solve_id: row.id, type: row.type, host: row.host, code, error });
+  return moved.length > 0;
+}
+
+/**
+ * A pending row as solved, and its charge, in one transaction: the update moves only a pending row,
+ * and the billing event's id is the solve's (bill_captcha:<browser>:<solve>), so a second settle of
+ * the same solve (two processes, a replay, the sweep after a crash) bills nothing more.
+ */
+export async function settleSolved(id: string, solution: Solution, now: Date = new Date()): Promise<boolean> {
+  const [row] = await db.select().from(browserCaptchaSolves).where(eq(browserCaptchaSolves.id, id)).limit(1);
+  if (!row || row.status !== 'pending') return false;
+  const sinks = configLoaded() ? billingSinks() : { metering: true, accumulators: false };
+  const [{ debitScope, recordCharge }, { shipKeys }, { encryptWithAad }] = await Promise.all([lazy.meter(), lazy.ship(), lazy.secrets()]);
+  const enforced = sinks.metering ? await debitScope([row.orgId], 'captcha-billing') : () => false;
+  let won = false;
+  const keys = await db.transaction(async (tx) => {
+    const moved = await tx.update(browserCaptchaSolves).set({
+      status: 'solved', solutionEnc: encryptWithAad(JSON.stringify(solution), solutionAad(row.orgId, row.id)),
+      latencyMs: now.getTime() - row.createdAt.getTime(), updatedAt: now, settledAt: now,
+    }).where(and(eq(browserCaptchaSolves.id, id), eq(browserCaptchaSolves.status, 'pending'))).returning({ id: browserCaptchaSolves.id });
+    won = moved.length > 0;
+    if (!moved.length || !sinks.metering) return [] as string[];
+    return recordCharge(tx, {
+      key: `captcha:${row.browserId}:${row.id}`, meter: 'captcha', kind: 'captcha',
+      orgId: row.orgId, userId: null, sandboxId: row.sandboxId, eventType: 'browser.captcha_solve', sizeClass: row.type,
+      quantity: 1, unitPriceMicros: row.priceMicros, ts: now,
+      metadata: { browser_id: row.browserId, solve_id: row.id, type: row.type, host: row.host },
+    }, { enforced: enforced(row.orgId), accumulators: sinks.accumulators });
+  });
+  if (!won) return false;
+  if (keys.length) await shipKeys(keys).catch((e) => console.warn(`[captcha] ship ${id} deferred to the shipper: ${(e as Error).message}`));
+  health.solves++;
+  emit({ orgId: row.orgId, id: row.browserId, sandboxId: row.sandboxId }, 'browser.captcha_solved',
+    { solve_id: row.id, type: row.type, host: row.host, mode: row.mode, method: 'solver', price_usd: row.priceMicros / 1e6, via_exit: row.viaExit });
+  return true;
+}
+
+/** Asks the solver about a row's task until it ends or `untilMs`. */
+async function follow(row: SolveRow, untilMs: number): Promise<SolveOutcome> {
+  const type = row.type as CaptchaType;
+  for (let i = 0; Date.now() < untilMs; i++) {
+    await sleep(i < 3 ? POLL_FIRST_MS : POLL_MS);
+    let st;
+    try { st = await taskResult(type, row.taskId!); }
+    catch (e) {
+      // The solver did not answer this ask: the next one, or the sweep, asks again.
+      if (e instanceof SolverError) continue;
+      throw e;
+    }
+    if (st.status === 'ready') {
+      await settleSolved(row.id, st.solution);
+      return outcomeOf(row.id);
+    }
+    if (st.status === 'failed') {
+      await fail(row, st.code, st.error);
+      return { id: row.id, status: 'failed', type, code: st.code, error: st.error };
+    }
+  }
+  return { id: row.id, status: 'pending', type };
+}
+
+/** A row as the agent reads it. */
+async function outcomeOf(id: string): Promise<SolveOutcome> {
+  const [r] = await db.select().from(browserCaptchaSolves).where(eq(browserCaptchaSolves.id, id)).limit(1);
+  if (!r) return { id, status: 'failed', type: 'turnstile', code: 'not_found', error: 'no such solve' };
+  const type = r.type as CaptchaType;
+  if (r.status === 'solved') {
+    if (!r.solutionEnc) return { id, status: 'failed', type, code: 'solution_expired', error: 'the solution was already taken and has expired' };
+    const { decryptWithAad } = await lazy.secrets();
+    return { id, status: 'solved', type, solution: JSON.parse(decryptWithAad(r.solutionEnc, solutionAad(r.orgId, r.id))), price_usd: r.priceMicros / 1e6 };
+  }
+  if (r.status === 'failed') return { id, status: 'failed', type, code: r.errorCode ?? 'solver_failed', error: 'the solve failed' };
+  return { id, status: 'pending', type };
+}
+
+/**
+ * One solve for a browser's agent: refused (free) when the org may not, the type is not priced,
+ * an IP-bound type has no exit to go through, or a cap is reached; otherwise asked of the solver
+ * and followed for up to HOLD_MS. A pending answer is asked again by id (pollSolve).
+ */
+export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode): Promise<SolveOutcome> {
+  const refuse = (code: string, error: string): SolveOutcome => {
+    emit(b, 'browser.captcha_failed', { solve_id: null, type: ch.type, host: hostOf(ch.url), code, error });
+    return { id: null, status: 'failed', type: ch.type, code, error };
+  };
+  if (!captchaSolvingEnabled(b.orgId) || !solverConfigured()) return refuse('solver_unavailable', 'CAPTCHA solving is not enabled for this organization');
+  const price = captchaPrice(ch);
+  if (!price) return refuse('captcha_unsupported', `${ch.type} is not solved on this installation`);
+  let proxy: string | null = null;
+  if (IP_BOUND_TYPES.has(ch.type)) {
+    try { proxy = await exitLookup(b); } catch { proxy = null; }
+    if (!proxy && NEEDS_PROXY.has(ch.type)) {
+      return refuse('needs_exit_proxy', `${ch.type} is bound to the browser's IP: it is solved only for a browser with a managed proxy (or a custom one with captcha.share_proxy)`);
+    }
+  }
+  const r = await reserve(b, ch, mode, price, !!proxy);
+  if (!('id' in r)) {
+    const error = `the ${r.scope}'s CAPTCHA ${r.what === 'solves' ? 'solve' : 'spend'} limit (${r.what === 'spend' ? `$${(r.limit / 1e6).toFixed(4)}` : r.limit}${r.scope === 'org' ? ' per day' : ''}) is reached`;
+    emit(b, 'browser.captcha_limit_reached', { type: ch.type, host: hostOf(ch.url), scope: r.scope, limit: r.what, value: r.what === 'spend' ? r.limit / 1e6 : r.limit });
+    return { id: null, status: 'failed', type: ch.type, code: 'captcha_limit_reached', error };
+  }
+  const base = { id: r.id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ch.type, host: hostOf(ch.url) };
+  let task: Awaited<ReturnType<typeof createTask>>;
+  try { task = await createTask(ch, proxy); }
+  catch (e) {
+    const code = e instanceof SolverError ? e.code : 'solver_unavailable';
+    const error = e instanceof SolverError ? e.message : 'the solver is unavailable';
+    solverDown(code);
+    await fail(base, code, error);
+    return { id: r.id, status: 'failed', type: ch.type, code, error };
+  }
+  await db.update(browserCaptchaSolves).set({ taskId: task.taskId || null, updatedAt: new Date() }).where(eq(browserCaptchaSolves.id, r.id));
+  if (task.solution) { await settleSolved(r.id, task.solution); return outcomeOf(r.id); }
+  const [row] = await db.select().from(browserCaptchaSolves).where(eq(browserCaptchaSolves.id, r.id)).limit(1);
+  return follow(row, Date.now() + HOLD_MS);
+}
+
+/** The agent asks again about a pending solve. */
+export async function pollSolve(b: TokenBrowser, id: string): Promise<SolveOutcome | null> {
+  const [row] = await db.select().from(browserCaptchaSolves)
+    .where(and(eq(browserCaptchaSolves.id, id), eq(browserCaptchaSolves.browserId, b.id))).limit(1);
+  if (!row) return null;
+  if (row.status !== 'pending' || !row.taskId) return outcomeOf(id);
+  return follow(row, Date.now() + HOLD_MS);
+}
+
+/**
+ * Pending solves nobody follows any more (a control plane that stopped mid-solve, an agent that
+ * went away): asked of the solver again, settled (and billed once) or failed (free). A row whose
+ * task the solver can no longer have is failed; a row that never got its task id, after 2 minutes.
+ * Solutions are dropped 10 minutes after they settle. Safe in every process at once: each move
+ * is conditional on the row still being pending.
+ */
+export async function sweepCaptchaSolves(now = Date.now()): Promise<{ settled: number; failed: number }> {
+  const out = { settled: 0, failed: 0 };
+  const rows = await db.select().from(browserCaptchaSolves)
+    .where(and(eq(browserCaptchaSolves.status, 'pending'), sql`${browserCaptchaSolves.updatedAt} < ${new Date(now - 30_000).toISOString()}::timestamptz`))
+    .orderBy(browserCaptchaSolves.updatedAt).limit(100);
+  for (const row of rows) {
+    const age = now - row.createdAt.getTime();
+    if (!row.taskId) {
+      if (age > 120_000 && await fail(row, 'interrupted', 'the solve was interrupted before the solver took it')) out.failed++;
+      continue;
+    }
+    if (age > PENDING_MAX_MS) { if (await fail(row, 'solver_timeout', 'the solver took too long')) out.failed++; continue; }
+    try {
+      const st = await taskResult(row.type as CaptchaType, row.taskId);
+      if (st.status === 'ready') { if (await settleSolved(row.id, st.solution)) out.settled++; }
+      else if (st.status === 'failed') { if (await fail(row, st.code, st.error)) out.failed++; }
+      else await db.update(browserCaptchaSolves).set({ updatedAt: new Date() }).where(and(eq(browserCaptchaSolves.id, row.id), eq(browserCaptchaSolves.status, 'pending')));
+    } catch { /* the solver did not answer: the next pass asks again */ }
+  }
+  await db.execute(sql`UPDATE browser_captcha_solves SET solution_enc = NULL
+    WHERE solution_enc IS NOT NULL AND settled_at < ${new Date(now - 10 * 60_000).toISOString()}::timestamptz`);
+  return out;
+}
+
+let loops: ReturnType<typeof setInterval>[] = [];
+/** The sweep every 30 s and the balance check every 10 min, in each control-plane process. */
+export function startCaptchaLoops(): void {
+  if (loops.length || !solverConfigured()) return;
+  loops = [
+    setInterval(() => { sweepCaptchaSolves().catch((e) => console.warn(`[captcha] sweep: ${(e as Error).message}`)); }, 30_000),
+    setInterval(() => { void checkSolverBalance(); }, 10 * 60_000),
+  ];
+  for (const t of loops) (t as { unref?: () => void }).unref?.();
+  void checkSolverBalance();
+}
+
+// ── the agent's own reports ─────────────────────────────────────────────────
+
+export const AgentEventBody = z.object({
+  event: z.enum(['captcha.detected', 'captcha.solved', 'captcha.failed']),
+  type: z.enum(CAPTCHA_TYPES),
+  url: S(4096),
+  method: z.enum(['waited']).optional(),
+  ms: z.number().int().min(0).max(3_600_000).optional(),
+  code: z.enum(['captcha_repeats', 'clearance_rejected']).optional(),
+  solve_id: S(64).optional(),
+  reason: S(300).optional(),
+});
+
+const reportWindows = new Map<string, { start: number; n: number }>();
+const REPORTS_PER_MINUTE = 120;
+function allowReport(id: string, now = Date.now()): boolean {
+  const w = reportWindows.get(id);
+  if (!w || now - w.start >= 60_000) {
+    if (reportWindows.size > 10_000) for (const [k, v] of reportWindows) if (now - v.start >= 60_000) reportWindows.delete(k);
+    reportWindows.set(id, { start: now, n: 1 });
+    return true;
+  }
+  return ++w.n <= REPORTS_PER_MINUTE;
+}
+
+/** A free pass (the wait rung) is kept as a row of its own, for the encounter counts; the rest are events only. */
+async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>): Promise<void> {
+  const host = hostOf(ev.url);
+  if (ev.event === 'captcha.detected') { emit(b, 'browser.captcha_detected', { type: ev.type, host, mode: b.captcha.solve }); return; }
+  if (ev.event === 'captcha.solved' && ev.method === 'waited') {
+    const id = `cap_${ulid()}`;
+    await db.insert(browserCaptchaSolves).values({ id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ev.type, host,
+      mode: b.captcha.solve, status: 'passed', latencyMs: ev.ms ?? null, settledAt: new Date() });
+    emit(b, 'browser.captcha_solved', { solve_id: id, type: ev.type, host, mode: b.captcha.solve, method: 'waited', price_usd: 0 });
+    return;
+  }
+  if (ev.event === 'captcha.failed' && ev.code) {
+    emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+  }
+}
+
+// ── routes ──────────────────────────────────────────────────────────────────
+
+export const GUEST_PREFIX = '/v1/browser-captcha';
+
+const solveOut = (o: SolveOutcome) => o.status === 'solved'
+  ? { id: o.id, status: o.status, type: o.type, solution: o.solution, price_usd: o.price_usd }
+  : o.status === 'pending' ? { id: o.id, status: o.status, type: o.type }
+  : { id: o.id, status: o.status, type: o.type, code: o.code, error: o.error };
+
+/** The agent's routes: public, mounted before the /v1/* API-key middleware; the per-browser token is the auth. */
+export const captchaGuestRoute = new Hono()
+  .use(`${GUEST_PREFIX}/*`, async (c, next) => {
+    const auth = c.req.header('authorization') ?? '';
+    const b = auth.startsWith('Bearer ') ? await browserForToken(auth.slice(7).trim()) : null;
+    if (!b) return c.json({ error: 'invalid token', code: 'unauthorized' }, 401);
+    c.set('captchaBrowser' as never, b as never);
+    await next();
+  })
+  .post(`${GUEST_PREFIX}/solves`, async (c) => {
+    const b = c.get('captchaBrowser' as never) as TokenBrowser;
+    const body = await c.req.json().catch(() => null) as { challenge?: unknown; manual?: unknown } | null;
+    const p = ChallengeBody.safeParse(body?.challenge);
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad challenge', code: 'bad_request' }, 400);
+    const manual = body?.manual === true;
+    // auto solves only for an auto browser; a manual pass only while its POST .../captcha/solve runs.
+    if (manual ? !((b.captcha.manual_until ?? 0) > Date.now()) : b.captcha.solve !== 'auto') {
+      return c.json({ error: 'this browser solves CAPTCHAs only when asked', code: 'captcha_not_requested' }, 409);
+    }
+    return c.json(solveOut(await askSolve(b, p.data as Challenge, manual ? 'manual' : 'auto')));
+  })
+  .get(`${GUEST_PREFIX}/solves/:id`, async (c) => {
+    const b = c.get('captchaBrowser' as never) as TokenBrowser;
+    const o = await pollSolve(b, c.req.param('id'));
+    return o ? c.json(solveOut(o)) : c.json({ error: 'no such solve', code: 'not_found' }, 404);
+  })
+  .post(`${GUEST_PREFIX}/events`, async (c) => {
+    const b = c.get('captchaBrowser' as never) as TokenBrowser;
+    const p = AgentEventBody.safeParse(await c.req.json().catch(() => null));
+    if (!p.success) return c.json({ error: p.error.issues[0]?.message ?? 'bad event', code: 'bad_request' }, 400);
+    if (!allowReport(b.id)) { c.header('Retry-After', '60'); return c.json({ error: 'too many events for this browser', code: 'rate_limited' }, 429); }
+    await agentReport(b, p.data);
+    return c.json({ ok: true });
+  });
+
+// ── the guest side of a create, and a manual pass ───────────────────────────
+
+/** How long the create waits for the agent to say it runs. */
+const AGENT_READY_WAIT_S = 20;
+
+/**
+ * Puts the agent and its config into the guest, root's (the config 0600: the token stays out of
+ * the browser user's reach), and proves the supervisor runs it (image.ts captchaAgentInstallCmd).
+ * The agent goes first, so the supervisor's loop never starts the config without it.
+ */
+export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings): Promise<void> {
+  let wait: Record<string, unknown> = {};
+  try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
+  const config = JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s.solve, wait });
+  let ok = false;
+  try {
+    await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);
+    await writeFile(sandboxId, CAPTCHA_CONFIG, Buffer.from(config), 0o600, 30_000);
+    const r = await execInvm(sandboxId, captchaAgentInstallCmd(AGENT_READY_WAIT_S), AGENT_READY_WAIT_S * 1000 + 15_000);
+    ok = (r?.exit_code ?? 1) === 0;
+  } catch { /* reported below */ }
+  if (!ok) throw new CaptchaError(502, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+}
+
+/** POST /v1/browsers/:id/captcha/solve body. */
+/** How long one manual pass may take (a slow solve is ~60 s). */
+const MANUAL_PASS_MS = 120_000;
+
+/** One pass of the browser's agent over its open pages, now: each open CAPTCHA solved. */
+export async function manualSolve(row: { id: string; orgId: string; sandboxId: string | null; captcha: CaptchaSettings | null },
+  body: z.infer<typeof ManualSolveBody>): Promise<{ captchas: unknown[] }> {
+  if (!row.captcha) throw new CaptchaError(409, 'captcha_off', 'this browser was created without captcha; create it with captcha: {solve: "manual"} or "auto"');
+  if (!captchaSolvingEnabled(row.orgId)) throw new CaptchaError(403, 'captcha_solving_not_enabled', 'CAPTCHA solving is not enabled for this organization');
+  if (!row.sandboxId) throw new CaptchaError(409, 'browser_not_ready', 'the browser is not running');
+  const until = Date.now() + MANUAL_PASS_MS;
+  await db.update(browsers).set({ captcha: sql`${browsers.captcha} || ${JSON.stringify({ manual_until: until })}::jsonb` })
+    .where(eq(browsers.id, row.id));
+  try {
+    const r = await execInvm(row.sandboxId, captchaOnceCmd(JSON.stringify(body)), MANUAL_PASS_MS + 10_000);
+    const line = String(r?.stdout ?? '').trim().split('\n').pop() ?? '';
+    let parsed: { captchas?: unknown[] } | null = null;
+    try { parsed = JSON.parse(line); } catch { parsed = null; }
+    if (!parsed || !Array.isArray(parsed.captchas)) throw new CaptchaError(502, 'browser_captcha_failed', 'the browser\'s CAPTCHA agent did not answer');
+    return { captchas: parsed.captchas };
+  } finally {
+    await db.update(browsers).set({ captcha: sql`${browsers.captcha} - 'manual_until'` }).where(eq(browsers.id, row.id)).catch(() => {});
+  }
+}
+
+/** GET /v1/browsers/:id/captcha: the settings, the totals and the latest solves. */
+export async function captchaReport(row: { id: string; captcha: CaptchaSettings | null }, limit = 50) {
+  const totals = await db.execute(sql`
+    SELECT status, count(*)::int AS n, COALESCE(sum(price_micros) FILTER (WHERE status = 'solved'), 0)::float8 AS spend
+      FROM browser_captcha_solves WHERE browser_id = ${row.id} GROUP BY status`) as unknown as Array<{ status: string; n: number; spend: number }>;
+  const by = Object.fromEntries(Array.from(totals).map((t) => [t.status, t]));
+  const solves = await db.select().from(browserCaptchaSolves).where(eq(browserCaptchaSolves.browserId, row.id))
+    .orderBy(desc(browserCaptchaSolves.createdAt)).limit(Math.max(1, Math.min(200, limit)));
+  return {
+    settings: captchaView(row.captcha),
+    totals: {
+      solved: by.solved?.n ?? 0, passed: by.passed?.n ?? 0, failed: by.failed?.n ?? 0, pending: by.pending?.n ?? 0,
+      spend_usd: (by.solved?.spend ?? 0) / 1e6,
+    },
+    solves: solves.map((s) => ({
+      id: s.id, type: s.type, host: s.host, mode: s.mode, status: s.status, method: s.status === 'passed' ? 'waited' : 'solver',
+      code: s.errorCode, via_exit: s.viaExit,
+      charge_id: s.status === 'solved' ? `bill_captcha:${s.browserId}:${s.id}` : null, price_usd: s.status === 'solved' ? s.priceMicros / 1e6 : 0,
+      latency_ms: s.latencyMs, created_at: s.createdAt.toISOString(), settled_at: s.settledAt?.toISOString() ?? null,
+    })),
+  };
+}
