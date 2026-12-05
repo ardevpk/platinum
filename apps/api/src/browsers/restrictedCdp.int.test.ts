@@ -294,3 +294,25 @@ dbTest('camouflage wave 3: off by default; an org grant puts it in the create\'s
     await loadConfig();
   }
 });
+
+// Camouflage wave 4 (browsers.camo_wave4): off by default; the org's camoWave4 grant puts
+// PT_BROWSER_CAMO=4 in the env with wave 3's draw (wave 4 includes wave 3, whatever camoWave3 says);
+// camoWave4 false with camoWave3 true is wave 3.
+dbTest('camouflage wave 4: an org grant puts PT_BROWSER_CAMO=4 in the create\'s env with the wave-3 draw; false leaves wave 3 to its own grant', async () => {
+  const fpOf = (env: Record<string, string>) => JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString('utf8'));
+  const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  try {
+    for (const [grant, want] of [[{ camoWave4: true }, '4'], [{ camoWave4: true, camoWave3: false }, '4'], [{ camoWave4: false, camoWave3: true }, '3'], [{ camoWave4: false }, undefined]] as const) {
+      await setConfig(K.ORG_OVERRIDES, { ...before, [org]: grant }, 'restrictedCdp.int.test');
+      await loadConfig();
+      reset();
+      expect((await call('POST', '/v1/browsers', {})).status).toBe(201);
+      expect([grant, creates[0].envVars[CAMO_ENV]]).toEqual([grant, want]);
+      const fp = fpOf(creates[0].envVars);
+      expect([grant, typeof fp.jsHeapSizeLimit]).toEqual([grant, want ? 'number' : 'undefined']);
+    }
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, before, 'restrictedCdp.int.test');
+    await loadConfig();
+  }
+});

@@ -33,7 +33,7 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAnswerAtRestoreOn, browserCamoWave3, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, cfgBool, cfgNumber, K } from '../config';
+import { browserAnswerAtRestoreOn, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -1161,13 +1161,15 @@ async function initializeSteps(
     }
     // Camouflage wave 3 (browsers.camo_wave3, per org): the draw, Chromium's switches and the init
     // script of a browser created with it on (image.ts CAMO_ENV); off, all three as they always were.
-    const camo = browserCamoWave3(auth.orgId);
+    // Wave 4 (browsers.camo_wave4) is wave 3's draw and switches, and more of the proxy's and the
+    // init script's: the env names the wave.
+    const camo = browserCamoWave(auth.orgId);
     // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like).
     const human = browserHumanLikeEnabled(auth.orgId);
     // Headful: the screen is the virtual display's and the window is maximized in its work area
     // (drawFingerprint); headless with a viewport: the page's viewport the create asked for.
     const draw = (fin: FingerprintInput): Fingerprint => {
-      const drawn = drawFingerprint(machine?.seed ?? id, kind, fin, camo);
+      const drawn = drawFingerprint(machine?.seed ?? id, kind, fin, camo >= 3);
       return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : drawn;
     };
     const fp = machine ? draw(fpIn) : null;
@@ -1258,7 +1260,7 @@ async function initializeSteps(
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
-      ...(camo ? { [CAMO_ENV]: '3' } : {}),
+      ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
       // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
@@ -1273,7 +1275,7 @@ async function initializeSteps(
       kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo || human || agentCompat,
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {

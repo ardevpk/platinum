@@ -687,6 +687,30 @@ function startKeeper() {
 
 /** The targets whose Runtime.enable the proxy answers. */
 const HIDDEN = /^(page|iframe|worker|shared_worker|service_worker)$/;
+/**
+ * Camouflage wave 4 (PT_BROWSER_CAMO=4, browsers.camo_wave4): a client library's own names out of
+ * the code it has a page run, where a page reads them in a stack. Playwright evaluates through a
+ * class it names UtilityScript, so an error made under a page.evaluate (a getter the page hooked,
+ * a native that throws) has a frame "at UtilityScript.evaluate"; Puppeteer gives every script it
+ * runs a //# sourceURL=pptr:... (older ones __puppeteer_evaluation_script__, and Playwright's
+ * __playwright_evaluation_script__). rebrowser's bot detector names the library from either
+ * (sourceUrlLeak, and its native-tampering check's automationFrameIn). So the class gets a name
+ * of this proxy's (random per proxy: no constant for a page to look for) and those script URLs
+ * go: such a frame then reads "<anonymous>", as one a DevTools console evaluates does. Only in
+ * the code a client sends to run (Runtime.evaluate, callFunctionOn, compileScript and
+ * Page.addScriptToEvaluateOnNewDocument); every name is changed the same way in every message,
+ * so the code runs as sent. Off (wave 3, none): every message as it came.
+ */
+const CLIENT_NAMES = /UtilityScript|pptr:|__puppeteer_evaluation_script__|__playwright_evaluation_script__/;
+const RUNS_CODE = /"method"\s*:\s*"(?:Runtime\.(?:evaluate|callFunctionOn|compileScript)|Page\.addScriptToEvaluateOnNewDocument)"/;
+const CLASS_NAME = 'U' + require('crypto').randomBytes(5).toString('hex');
+const camoWave4 = () => process.env.PT_BROWSER_CAMO === '4';
+/** The message with the client's names out (CLIENT_NAMES), or null when it has none. */
+function clientNames(text) {
+  if (!CLIENT_NAMES.test(text) || !RUNS_CODE.test(text)) return null;
+  return text.replace(/\bUtilityScript\b/g, CLASS_NAME)
+    .replace(/\/\/[#@] sourceURL=(?:pptr:[^"\\\s]*|__puppeteer_evaluation_script__|__playwright_evaluation_script__)/g, '');
+}
 /** The world a frame's document is read through while the client has named none of its own. */
 const WORLD = '__pt_world__';
 /** Ids of the proxy's own commands on a client's connection: far above any client's count, and
@@ -969,6 +993,7 @@ function hide(c, u, first) {
       if (m.method === 'Page.addScriptToEvaluateOnNewDocument' && q.worldName) s.worlds.add(q.worldName);
       if (m.method === 'Page.createIsolatedWorld') worlds.set(m.id, { sessionId: m.sessionId, frameId: q.frameId, name: q.worldName || '' });
     }
+    if (op === 1 && camoWave4()) { const renamed = clientNames(text); if (renamed !== null) p = Buffer.from(renamed); }
     write(u, c, frameHead(op, p.length, true), p);
   }, MAX_MESSAGE);
 
