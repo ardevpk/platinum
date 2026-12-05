@@ -271,6 +271,9 @@ const pageRead = async (c: Awaited<ReturnType<typeof cdp>>, s: string, url: stri
 };
 /** Playwright's utility world in a tab: an isolated world with universal access, which the filter lets through. */
 const utilityWorld = async (c: Awaited<ReturnType<typeof cdp>>, s: string) => {
+  // With Runtime on, as Playwright has it: the filter lets a client name only the execution contexts
+  // it was told of (#3923), so the world's reads reach Chromium and the policy is what is measured.
+  await c.call('Runtime.enable', {}, s);
   const tree = await c.call('Page.getFrameTree', {}, s);
   const w = await c.call('Page.createIsolatedWorld', { frameId: tree.result.frameTree.frame.id, worldName: 'pt-utility', grantUniveralAccess: true }, s);
   return w.result.executionContextId as number;

@@ -613,7 +613,6 @@ function startInjector() {
     ws.onopen = async () => {
       if (over) return;
       injector.ws = ws;
-      injector.call = (method, params) => send(ws, method, params);
       // Before the fingerprint's attach, so no client is let through before either is in place.
       if (DL) {
         try { fs.mkdirSync(DL, { recursive: true }); } catch (e) { log('downloads:', e.message); }
@@ -630,6 +629,10 @@ function startInjector() {
         if (!r) { ws.close(); return; }
       }
       clearTimeout(guard);
+      // Documents are held for a page only while this session prepares pages (a fingerprint): a
+      // session open for downloads alone, or a live image's before its release, prepares none, and
+      // a held document would only wait out PREPARE_WAIT_MS (part 2, holdDocuments).
+      if (f) injector.call = (method, params) => send(ws, method, params);
       // The targets there already (the start page) are prepared before any client is let in.
       await Promise.race([Promise.all([...injector.targets.values()].map((t) => t.p)), sleep(INJECTOR_WAIT_MS)]);
       if (over) return;
@@ -641,7 +644,8 @@ function startInjector() {
       }
       if (LIVE && !f) {
         fp = loadFp();
-        if (fp) { f = matchVersion(fp, v.product); meta = f.uaMetadata; scripts = scriptsFor(fp); } else log('live image released with no fingerprint');
+        if (fp) { f = matchVersion(fp, v.product); meta = f.uaMetadata; scripts = scriptsFor(fp); injector.call = (method, params) => send(ws, method, params); }
+        else log('live image released with no fingerprint');
       }
       if (LIVE && !liveDone) {
         const mode = liveMode();
