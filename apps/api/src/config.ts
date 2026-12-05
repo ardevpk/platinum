@@ -197,6 +197,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: the idle timeout a create gets when it names none (browserIdleTimeoutDefault).
   'browserIdleTimeoutMinutes',
+  // Browsers: one org's CAPTCHA solves and their spend per UTC day (browsers/captcha.ts orgCaptchaCaps).
+  'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -214,7 +216,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+// captchaSolving grants CAPTCHA solving to one org's browsers (captchaSolvingEnabled): off
+// for every org that has not been granted it.
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'captchaSolving']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -262,6 +266,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Browsers: CAPTCHA solving for one org (captchaSolvingEnabled) and its daily caps (orgCaptchaCaps).
+  'captchaSolving', 'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
 ]);
 
 /**
@@ -333,6 +339,28 @@ function validateVolFileOrgRate(v: unknown): string | null {
     if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 10_000) {
       return `vol_file_org_rate[${JSON.stringify(orgId)}] must be a number of requests per second in [0, 10000], got ${j(rate)}`;
     }
+  }
+  return null;
+}
+
+/** pricing.captcha_solve_micros: {"<type>": whole µ$ per solve, 0..1e9}. */
+function validateCaptchaPrices(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT of type → µ$ per solve, got ${j(v)}`;
+  for (const [k, price] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^[a-z0-9_]{1,40}$/.test(k)) return `captcha_solve_micros: ${JSON.stringify(k)} is not a CAPTCHA type`;
+    if (typeof price !== 'number' || !Number.isSafeInteger(price) || price < 0 || price > 1e9) {
+      return `captcha_solve_micros[${JSON.stringify(k)}] must be a whole number of µ$ in [0, 1e9], got ${j(price)}`;
+    }
+  }
+  return null;
+}
+
+/** browsers.captcha_wait_ms: {"<type>": ms in [0, 60000]}, the ladder's wait before a solve. */
+function validateCaptchaWaits(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT of type → ms, got ${j(v)}`;
+  for (const [k, ms] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^[a-z0-9_]{1,40}$/.test(k)) return `captcha_wait_ms: ${JSON.stringify(k)} is not a CAPTCHA type`;
+    if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0 || ms > 60_000) return `captcha_wait_ms[${JSON.stringify(k)}] must be whole ms in [0, 60000], got ${j(ms)}`;
   }
   return null;
 }
@@ -1053,6 +1081,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
+  'flags.captcha_solving_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Browsers: CAPTCHA solving (browsers/captcha.ts) for the orgs granted it with limits.org_overrides[org].captchaSolving = true; no org has it otherwise. Off: a create that asks for captcha answers 403 captcha_solving_not_enabled, POST /v1/browsers/:id/captcha/solve answers the same, and every agent already running is refused its solves (captcha.failed, solver_unavailable), leaving its pages alone. Needs PT_CAPTCHA_SOLVER_KEY and PT_CAPTCHA_SOLVER_URL.' },
+  'browsers.captcha_max_solves_per_browser': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves (pending and solved) one browser may ask for in its life, unless its create sets a lower captcha.max_solves. Over it: no solve, captcha.limit_reached (scope browser), the page left alone.' },
+  'browsers.captcha_max_spend_micros_per_browser': { type: 'number', default: 500000, min: 0, max: 1e10, category: 'limits', description: 'Browsers: the most µ$ of CAPTCHA solves (pending and solved, at the price asked) one browser may run up, unless its create sets a lower captcha.max_spend_usd. 500000 = $0.50.' },
+  'browsers.captcha_org_max_solves_per_day': { type: 'number', default: 10000, min: 0, max: 1e7, category: 'limits', description: 'Browsers: the most CAPTCHA solves (pending and solved) one org may ask for per UTC day, across its browsers. limits.org_overrides[org].captchaMaxSolvesPerDay sets one org\'s.' },
+  'browsers.captcha_org_max_spend_micros_per_day': { type: 'number', default: 20000000, min: 0, max: 1e12, category: 'limits', description: 'Browsers: the most µ$ of CAPTCHA solves one org may run up per UTC day (20000000 = $20). limits.org_overrides[org].captchaMaxSpendMicrosPerDay sets one org\'s.' },
+  'browsers.captcha_wait_ms': { type: 'json', default: { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 1500, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 }, validate: validateCaptchaWaits, category: 'limits', description: 'Browsers: how long the guest\'s CAPTCHA agent waits, by type, for a widget to pass by itself before it asks for a (billed) solve: the ladder\'s wait rung (docs/browsers-captcha.md). Read at each create.' },
+  'browsers.captcha_low_balance_usd': { type: 'number', default: 10, min: 0, max: 1e6, category: 'limits', description: 'Browsers: below this solver balance (USD) the CAPTCHA balance check logs an alert and the metric platinum_captcha_solver_low_balance reads 1. Checked every 10 minutes while solving is configured.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1393,6 +1428,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // from the next settlement and never reprices what was already settled.
   'pricing.egress_gib_micros': { type: 'number', default: 40000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a sandbox sends to the internet (40000 = $0.04/GiB). Counted on the host: guest traffic to public addresses plus the egress proxy for domain-policy sandboxes. Not counted: preview/edge traffic, sandbox-to-sandbox, volumes and object storage, downloads. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'pricing.residential_proxy_gib_micros': { type: 'number', default: 8000000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB moved through the residential proxy (8000000 = $8/GiB), both directions, counted on the host at the provider socket (TLS and CONNECT overhead included, the unit the provider bills). Charged on top of pricing.egress_gib_micros. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
+  'pricing.captcha_solve_micros': { type: 'json', default: { recaptcha_v2: 800, recaptcha_v2_enterprise: 1000, recaptcha_v3: 1000, recaptcha_v3_enterprise: 3000, turnstile: 1200, cloudflare_challenge: 1200, aws_waf: 2000, geetest: 1200 }, validate: validateCaptchaPrices, category: 'billing', description: 'Browsers: µ$ per SUCCESSFUL CAPTCHA solve, by type (browsers/captcha.ts; the default is the solver\'s own list price, 1:1). A failed or timed-out solve is free. A type missing here is not solved (captcha_unsupported). The org is charged price x (1 + pricing.captcha_markup_pct / 100), stamped on the billing event (browser.captcha_solve, size_class = the type) when the solve settles.' },
+  'pricing.captcha_markup_pct': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'Browsers: the markup on pricing.captcha_solve_micros, in percent (0 = the solver\'s price passed through 1:1). Applies to solves asked from then on.' },
   'residential.keep_gb': { type: 'number', default: 2, min: 0, max: 1000, category: 'limits', description: 'GB of residential proxy traffic the provider sub-user of this deployment (IPROYAL_PROXY_USERNAME) keeps: every 5 minutes the leader moves the shortfall from the provider account pool, which the provider\'s own auto top-up refills (residentialRefill.ts). An empty sub-user fails every residential connection closed. 0 = never move traffic.' },
   'residential.monthly_cap_gb': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'The residential spend ceiling, every provider together: GB (10^9 bytes) of residential proxy traffic this deployment may move in the current UTC month, as the hosts metered it at the provider socket (residentialBudget.ts; each control-plane database counts its own sandboxes). At the cap every residential grant is refused (residential_proxy_budget_exhausted): hosts fail each residential sandbox\'s web connections closed within 5 minutes, never through the datacenter address, a new residential request answers 503, and it pages. It also stops the IPRoyal refill once the IPRoyal account has bought this many GB this month (its orders, every environment together), so that sub-user drains; an empty sub-user refuses its sessions rather than failing them over (residential.failover_past_cap). Raising it lifts the refusal within a minute. 0 = no cap.' },
   'residential.failover_past_cap': { type: 'boolean', default: false, category: 'limits', description: 'Off (the default): a residential provider that is out of traffic (the IPRoyal sub-user empty because its refill reached residential.monthly_cap_gb or its pool is empty) refuses its sessions (residential_provider_exhausted), and none moves to another provider, which could be pay as you go with no cap. On: such a provider is skipped like a down one and its sessions move to the next provider, each with a new exit IP. residential.monthly_cap_gb still applies to all providers together.' },
@@ -1563,6 +1600,15 @@ export const K = {
   APPS_ENABLED:     'flags.apps_enabled',
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
+  CAPTCHA_SOLVING_ENABLED: 'flags.captcha_solving_enabled',
+  CAPTCHA_PRICES: 'pricing.captcha_solve_micros',
+  CAPTCHA_MARKUP_PCT: 'pricing.captcha_markup_pct',
+  CAPTCHA_MAX_SOLVES_PER_BROWSER: 'browsers.captcha_max_solves_per_browser',
+  CAPTCHA_MAX_SPEND_PER_BROWSER: 'browsers.captcha_max_spend_micros_per_browser',
+  CAPTCHA_ORG_MAX_SOLVES_PER_DAY: 'browsers.captcha_org_max_solves_per_day',
+  CAPTCHA_ORG_MAX_SPEND_PER_DAY: 'browsers.captcha_org_max_spend_micros_per_day',
+  CAPTCHA_WAIT_MS: 'browsers.captcha_wait_ms',
+  CAPTCHA_LOW_BALANCE_USD: 'browsers.captcha_low_balance_usd',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
@@ -2404,6 +2450,30 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * Browsers: CAPTCHA solving for one org (browsers/captcha.ts). Off unless the org's override
+ * says captchaSolving: true, and never while flags.captcha_solving_enabled is off. Admin
+ * credentials are not an exception: solving spends money per page and is granted per org.
+ */
+export function captchaSolvingEnabled(orgId: string): boolean {
+  if (!cfgBool(K.CAPTCHA_SOLVING_ENABLED)) return false;
+  try {
+    const map = cfgJson<Record<string, { captchaSolving?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.captchaSolving === true;
+  } catch { return false; }
+}
+
+/** One org's own daily CAPTCHA caps (limits.org_overrides[org].captchaMaxSolvesPerDay, …), else the defaults. */
+export function orgCaptchaCaps(orgId: string): { solvesPerDay: number; spendMicrosPerDay: number } {
+  let o: Record<string, unknown> | undefined;
+  try { o = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]; } catch { o = undefined; }
+  const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
+  return {
+    solvesPerDay: num(o?.captchaMaxSolvesPerDay, cfgNumber(K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY)),
+    spendMicrosPerDay: num(o?.captchaMaxSpendMicrosPerDay, cfgNumber(K.CAPTCHA_ORG_MAX_SPEND_PER_DAY)),
+  };
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */

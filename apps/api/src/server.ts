@@ -88,6 +88,7 @@ import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, liveUpgrade, retireLiveRelay, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
+import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
@@ -1862,6 +1863,10 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // call a browser's in-guest signer makes with its own per-browser token, checked
 // in the handler (browsers/webBotAuth.ts).
 app.route('/', webBotAuthRoute);
+// CAPTCHA solving — the routes a browser's in-guest agent calls with its own per-browser token
+// (browsers/captcha.ts GUEST_PREFIX), checked by the route's own middleware: PUBLIC, before the
+// /v1/* authMiddleware, like the Web Bot Auth sign call.
+app.route('/', captchaGuestRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
@@ -3155,6 +3160,8 @@ app.get('/metrics', async (c) => {
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
     ...volLines,
+    // The CAPTCHA solver's balance and refusals (browsers/captcha.ts).
+    ...captchaMetricsLines(),
     ...conflictCopyMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
@@ -3677,6 +3684,9 @@ startResidentialRefill(() => globalLeader.isLeader());
 // Every node: probes each residential provider once a minute while two or more
 // are configured, so this node's grants skip one that fails. See residentialHealth.ts.
 startResidentialHealthProbe();
+// Every node: settles the CAPTCHA solves nobody follows any more (billed once, or failed free),
+// and reads the solver's balance every 10 minutes (an alert below the threshold). See browsers/captcha.ts.
+startCaptchaLoops();
 // Promotion credit with a lifetime (billing_promotions.credit_ttl_seconds): take
 // back what is left unspent once it expires. Global tables, so the global leader.
 startPromotionExpiry(() => globalLeader.isLeader());

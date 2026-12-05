@@ -58,6 +58,9 @@ export const WEBHOOK_EVENTS = [
   // Auto top-up stopped charging the saved card (decline, authentication, or the
   // daily limit). Sent once per pause, deduped in billing_notifications.
   'billing.auto_topup_paused',
+  // A browser's CAPTCHA agent (browsers/captcha.ts): one found on a page, passed (by waiting, free;
+  // or by a solve, billed), not passed (free), or a solve/spend cap reached.
+  'browser.captcha_detected', 'browser.captcha_solved', 'browser.captcha_failed', 'browser.captcha_limit_reached',
 ] as const;
 type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 

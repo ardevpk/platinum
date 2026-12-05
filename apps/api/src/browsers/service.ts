@@ -38,6 +38,7 @@ import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInput
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
+import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -97,6 +98,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     // The org's own key it signs with; null = the platform's key (or not signing).
     web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    // CAPTCHA solving (captcha.ts): off, or the mode and the caps in force.
+    captcha: captchaView(b.captcha),
     metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
     // How long its create took: from the request (the row is made first) to taking CDP connections.
@@ -469,6 +472,8 @@ type CreateInput = {
   web_bot_auth?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
+  /** CAPTCHA solving (captcha.ts), checked by the route; null or absent = off. */
+  captcha?: CaptchaSettings | null;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -495,17 +500,21 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
+  try { checkCaptchaCreate(auth.orgId, input.captcha ?? null, { webBotAuth: !!input.web_bot_auth }); }
+  catch (e) { if (e instanceof CaptchaError) throw new BrowserError(e.status, e.code, e.message); throw e; }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  // A proxy, request signing and restricted CDP all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
+  // A proxy, request signing, restricted CDP and CAPTCHA solving all need the current recipe's guest.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.captcha);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
+  const cap = input.captcha ? mintCaptchaToken(id) : null;
   const inserted = await db.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     metadata: input.metadata ?? null,
+    ...(cap ? { captcha: input.captcha!, captchaTokenHash: cap.hash } : {}),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -516,7 +525,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
   }
-  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, cap?.token ?? null) };
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
@@ -555,7 +564,7 @@ const START_ENV_KEY = 'PT_BROWSER_START';
 
 async function initialize(
   auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
-  proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
+  proxy: ResolvedProxy | null = null, wbaToken: string | null = null, captchaToken: string | null = null,
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
@@ -671,6 +680,14 @@ async function initialize(
     if (wbaToken) {
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
+    }
+    // The CAPTCHA agent goes in once the page's identity and proxy are settled, and is proven to run.
+    if (captchaToken && input.captcha) {
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha); }
+      catch (e) {
+        await failAndClean(auth, id, (e as Error).message);
+        throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
+      }
     }
     // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
@@ -822,6 +839,14 @@ export async function listBrowsers(auth: AuthCtx, limit: number, offset: number,
 }
 
 const touch = (id: string) => db.update(browsers).set({ updatedAt: new Date() }).where(eq(browsers.id, id));
+
+/** What the CAPTCHA routes need of a browser (captcha.ts): its org, sandbox and settings. A deleted one is not found. */
+export async function captchaRow(auth: AuthCtx, id: string) {
+  const [r] = await db.select({ id: browsers.id, orgId: browsers.orgId, sandboxId: browsers.sandboxId, captcha: browsers.captcha })
+    .from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.deletedAt))).limit(1);
+  if (!r) throw notFound();
+  return r;
+}
 
 export async function pauseBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
   const { row, sbx } = await load(auth, id);

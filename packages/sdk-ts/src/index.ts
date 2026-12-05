@@ -1015,6 +1015,8 @@ export interface Browser {
   web_bot_auth: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
+  /** CAPTCHA solving: `{ solve: 'off' }`, or the mode and the caps in force. */
+  captcha?: BrowserCaptcha;
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   /** The browser's proxy, or null. Never carries its username or password. */
@@ -1159,6 +1161,55 @@ export interface BrowserWithCdp extends Browser {
   console_events?: boolean;
 }
 
+/** A browser's CAPTCHA solving, as reads show it. */
+export interface BrowserCaptcha {
+  solve: 'auto' | 'manual' | 'off';
+  max_solves?: number;
+  max_spend_usd?: number;
+  share_proxy?: boolean;
+}
+
+/** `captcha` on create. */
+export interface BrowserCaptchaOptions {
+  /** `'auto'` (recommended): the browser solves the CAPTCHAs it meets by itself and puts the token in the page.
+   *  `'manual'`: only when `browsers.captcha.solve(id)` asks. Each success is billed; failures are free. */
+  solve: 'auto' | 'manual' | 'off';
+  /** At most this many solves in the browser's life. */
+  max_solves?: number;
+  /** At most this much spent on solves in the browser's life, USD. */
+  max_spend_usd?: number;
+  /** With a custom proxy: let IP-bound CAPTCHAs be solved through it (the solver gets its address and credentials). */
+  share_proxy?: boolean;
+}
+
+/** One CAPTCHA a browser met. */
+export interface BrowserCaptchaSolve {
+  id: string;
+  type: 'recaptcha_v2' | 'recaptcha_v3' | 'turnstile' | 'cloudflare_challenge' | 'aws_waf' | 'geetest';
+  host: string | null;
+  mode?: 'auto' | 'manual';
+  status: 'pending' | 'passed' | 'solved' | 'failed';
+  method?: 'waited' | 'solver';
+  code?: string | null;
+  via_exit?: boolean;
+  price_usd: number;
+  latency_ms?: number | null;
+  created_at: string;
+  settled_at?: string | null;
+}
+
+/** GET /v1/browsers/:id/captcha. */
+export interface BrowserCaptchaReport {
+  settings: BrowserCaptcha;
+  totals: { solved: number; passed: number; failed: number; pending: number; spend_usd: number };
+  solves: BrowserCaptchaSolve[];
+}
+
+/** POST /v1/browsers/:id/captcha/solve. */
+export interface BrowserCaptchaPass {
+  captchas: Array<{ type: string; url?: string; outcome: 'solved' | 'passed' | 'failed'; code?: string; ms?: number; solve_id?: string; token?: string }>;
+}
+
 export interface BrowserCreateOptions {
   name?: string;
   /** String tags returned on reads, such as your own user's id: `list({ metadata })` finds the
@@ -1191,6 +1242,8 @@ export interface BrowserCreateOptions {
    *  signed agents recognise it. `true`: under the platform's key. `{ key_id }`: under one of your
    *  organization's own keys (`browsers.signingKeys`). Off by default. */
   web_bot_auth?: boolean | { key_id: string };
+  /** Solve CAPTCHAs (granted per organization). `{ solve: 'auto' }` and the client never sees one. */
+  captcha?: BrowserCaptchaOptions;
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
@@ -1755,6 +1808,7 @@ export class Platinum {
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
       if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
+      if (opts?.captcha !== undefined) body.captcha = opts.captcha;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
@@ -1821,6 +1875,20 @@ export class Platinum {
       if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
       if (opts?.rotate !== undefined) body.rotate = opts.rotate;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
+    },
+    /** CAPTCHA solving for a browser created with `captcha`. */
+    captcha: {
+      /** POST /v1/browsers/:id/captcha/solve — solve what is open in the browser's pages now
+       *  (`type` to pick one kind; `action` for reCAPTCHA v3, whose token is returned). Billed per success. */
+      solve: async (id: string, opts?: { type?: BrowserCaptchaSolve['type']; action?: string }): Promise<BrowserCaptchaPass> => {
+        const body: Record<string, unknown> = {};
+        if (opts?.type !== undefined) body.type = opts.type;
+        if (opts?.action !== undefined) body.action = opts.action;
+        return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/captcha/solve`, body, { timeoutMs: Math.max(150_000, this.timeoutMs) });
+      },
+      /** GET /v1/browsers/:id/captcha — what it solved, passed and spent, newest first. */
+      get: async (id: string, opts?: { limit?: number }): Promise<BrowserCaptchaReport> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/captcha`, undefined, { query: { limit: opts?.limit } }),
     },
     /** POST /v1/browsers/:id/save-profile — overwrite the profile with this
      *  running browser's cookies and localStorage. Answers with counts, not values. */

@@ -209,6 +209,7 @@ export const COMPONENTS: Record<string, JSON> = {
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
+      captcha: ref('BrowserCaptcha'),
       last_error: { type: ['string', 'null'] },
       proxy: {
         oneOf: [ref('BrowserProxyView'), { type: 'null' }],
@@ -224,6 +225,36 @@ export const COMPONENTS: Record<string, JSON> = {
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
     },
     required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata'],
+  },
+  BrowserCaptcha: {
+    type: 'object',
+    description: 'CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser.',
+    properties: {
+      solve: { type: 'string', enum: ['auto', 'manual', 'off'], description: 'auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.' },
+      max_solves: { type: 'integer', description: 'The most solves this browser may ask for in its life (the create\'s, or the platform default when lower).' },
+      max_spend_usd: { type: 'number', description: 'The most this browser may spend on solves, USD.' },
+      share_proxy: { type: 'boolean', description: 'Whether a custom proxy\'s address and credentials may go to the solver for IP-bound CAPTCHAs.' },
+    },
+    required: ['solve'],
+  },
+  BrowserCaptchaSolve: {
+    type: 'object',
+    description: 'One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).',
+    properties: {
+      id: { type: 'string', description: 'cap_<ulid>' },
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] },
+      host: { type: ['string', 'null'], description: 'The page\'s host (never its path).' },
+      mode: { type: 'string', enum: ['auto', 'manual'] },
+      status: { type: 'string', enum: ['pending', 'passed', 'solved', 'failed'] },
+      method: { type: 'string', enum: ['waited', 'solver'] },
+      code: { type: ['string', 'null'], description: 'Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ...' },
+      via_exit: { type: 'boolean', description: 'Solved through the browser\'s own exit (IP-bound types).' },
+      price_usd: { type: 'number', description: 'What this solve cost; 0 unless solved.' },
+      latency_ms: { type: ['integer', 'null'] },
+      created_at: { type: 'string' },
+      settled_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'type', 'status', 'price_usd', 'created_at'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -1698,6 +1729,19 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
+      captcha: {
+        type: 'object', additionalProperties: false,
+        description: 'CAPTCHA solving (docs/browsers-captcha.md). "auto" (recommended): the browser waits for a widget to pass by itself, then solves it and puts the token in the page, so the client never sees a CAPTCHA. '
+          + '"manual": only when POST /v1/browsers/{id}/captcha/solve asks. Each successful solve is billed (billing event browser.captcha_solve); failures are free. '
+          + '403 captcha_solving_not_enabled unless the organization has been granted it; 400 with web_bot_auth.',
+        properties: {
+          solve: { type: 'string', enum: ['auto', 'manual', 'off'] },
+          max_solves: { type: 'integer', minimum: 1, maximum: 100000, description: 'At most this many solves in the browser\'s life (the platform default caps it too).' },
+          max_spend_usd: { type: 'number', minimum: 0.001, maximum: 10000, description: 'At most this much spent on solves in the browser\'s life.' },
+          share_proxy: { type: 'boolean', default: false, description: 'With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy\'s address and credentials for the solve. A managed proxy is used without this.' },
+        },
+        required: ['solve'],
+      },
     },
   },
   'POST /v1/browsers/profiles': {
@@ -1744,6 +1788,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
       note: { type: 'string', maxLength: 500 },
       handoff_id: { type: 'string', pattern: '^hnd_[0-9A-HJKMNP-TV-Z]{26}$', description: 'End only this handoff: 409 no_active_handoff when another one, or none, is active.' },
+    },
+  },
+  'POST /v1/browsers/{id}/captcha/solve': {
+    type: 'object', additionalProperties: false,
+    description: 'One pass over the browser\'s open pages now: each open CAPTCHA (of `type`, when given) is solved and its token put in the page. Needs a browser created with captcha "manual" or "auto".',
+    properties: {
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] },
+      action: { type: 'string', maxLength: 200, description: 'reCAPTCHA v3: the action the site asks its token for. The token is returned, for the site\'s own call.' },
     },
   },
   'POST /v1/browsers/{id}/cdp-url': {
@@ -2195,6 +2247,44 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
+  'POST /v1/browsers/{id}/captcha/solve': {
+    '200': {
+      type: 'object',
+      properties: {
+        captchas: {
+          type: 'array',
+          description: 'One entry per CAPTCHA the pass found open: outcome solved (billed) or failed (free, with its code).',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string' }, url: { type: 'string' }, outcome: { type: 'string', enum: ['solved', 'passed', 'failed'] },
+              code: { type: 'string' }, ms: { type: 'integer' }, solve_id: { type: 'string' },
+              token: { type: 'string', description: 'reCAPTCHA v3 only: the token, for the site\'s own call.' },
+            },
+          },
+        },
+      },
+      required: ['captchas'],
+    },
+  },
+  'GET /v1/browsers/{id}/captcha': {
+    '200': {
+      type: 'object',
+      properties: {
+        settings: ref('BrowserCaptcha'),
+        totals: {
+          type: 'object',
+          properties: {
+            solved: { type: 'integer' }, passed: { type: 'integer' }, failed: { type: 'integer' }, pending: { type: 'integer' },
+            spend_usd: { type: 'number', description: 'What the solved ones cost, USD.' },
+          },
+          required: ['solved', 'passed', 'failed', 'pending', 'spend_usd'],
+        },
+        solves: { type: 'array', items: ref('BrowserCaptchaSolve'), description: 'Newest first (?limit=, at most 200).' },
+      },
+      required: ['settings', 'totals', 'solves'],
+    },
+  },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
   'POST /v1/browsers/{id}/live-url': { '200': ref('BrowserLiveUrl') },

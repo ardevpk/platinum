@@ -7,11 +7,12 @@
 //
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
-import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, boolean, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { primaryKey } from 'drizzle-orm/pg-core';
 import { bauthOrganization } from '../auth/schema';
 import type { ProxyView } from './proxy';
+import type { CaptchaSettings } from './captchaBody';
 
 export const browsers = pgTable('browsers', {
   id: text('id').primaryKey(),                                   // brw_<ulid>
@@ -51,6 +52,11 @@ export const browsers = pgTable('browsers', {
   proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // CAPTCHA solving (browsers/captcha.ts): the create's `captcha` ({ solve, max_solves,
+  // max_spend_micros }), null = off. The guest's agent presents a per-browser token whose sha256
+  // hex is kept here (the token itself only ever reaches the guest, as a root-owned 0600 file).
+  captcha: jsonb('captcha').$type<CaptchaSettings>(),
+  captchaTokenHash: text('captcha_token_hash'),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -124,4 +130,43 @@ export const browserSigningKeys = pgTable('browser_signing_keys', {
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.kid] }),
   directory: index('browser_signing_keys_directory_idx').on(t.directoryId),
+}));
+
+// One CAPTCHA solve asked of the solver (browsers/captcha.ts), per browser. The row is written
+// BEFORE the solver is asked (status 'pending'), so a solve the solver charged us for is found
+// again after a crash and billed once (the sweep), and the caps count what is still pending.
+// 'solved' rows carry the charge (billing_events id bill_captcha:<id>); 'failed' rows are free.
+// Regional, with its browser. `solution_enc` holds the answer sealed (secrets.ts AES-256-GCM, AAD
+// naming the org and the solve) until the guest has taken it, then null.
+export const browserCaptchaSolves = pgTable('browser_captcha_solves', {
+  id: text('id').primaryKey(),                                   // cap_<ulid>
+  orgId: text('org_id').notNull(),
+  browserId: text('browser_id').notNull(),
+  sandboxId: text('sandbox_id'),
+  // recaptcha_v2 | recaptcha_v3 | turnstile | cloudflare_challenge | aws_waf | geetest
+  type: text('type').notNull(),
+  // The page's host (never its path or query): what the event and the list show.
+  host: text('host'),
+  // auto (the browser's own agent) | manual (POST /v1/browsers/:id/captcha/solve)
+  mode: text('mode').notNull(),
+  // pending | solved | failed
+  status: text('status').notNull(),
+  errorCode: text('error_code'),
+  // The solver's own task id, once it took the task: the sweep asks it again by this.
+  taskId: text('task_id'),
+  // The solve went through the browser's own exit (IP-bound types, captcha.ts).
+  viaExit: boolean('via_exit').notNull().default(false),
+  // What a success costs the org (µ$, the price table times the markup) and what the solver
+  // charges us for it (µ$, the price table): equal while the markup is 0.
+  priceMicros: bigint('price_micros', { mode: 'number' }).notNull().default(0),
+  providerMicros: bigint('provider_micros', { mode: 'number' }).notNull().default(0),
+  solutionEnc: jsonb('solution_enc').$type<{ v: 2; n: string; c: string }>(),
+  latencyMs: integer('latency_ms'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  settledAt: timestamp('settled_at', { withTimezone: true }),
+}, (t) => ({
+  browserCreated: index('browser_captcha_solves_browser_created_idx').on(t.browserId, t.createdAt),
+  orgCreated: index('browser_captcha_solves_org_created_idx').on(t.orgId, t.createdAt),
+  pending: index('browser_captcha_solves_pending_idx').on(t.updatedAt).where(sql`${t.status} = 'pending'`),
 }));

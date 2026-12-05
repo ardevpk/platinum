@@ -18,6 +18,7 @@ import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
 import { MetadataBody, metadataFilter } from '../browsers/metadata';
+import { CaptchaBody, ManualSolveBody, captchaSettingsFrom } from '../browsers/captchaBody';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -56,6 +57,9 @@ const CreateFields = z.object({
   web_bot_auth: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // CAPTCHA solving (browsers/captcha.ts): "auto" (the browser solves what it meets), "manual"
+  // (POST /:id/captcha/solve), "off". Granted per org (limits.org_overrides[org].captchaSolving).
+  captcha: CaptchaBody.optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
@@ -126,13 +130,14 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, captcha, ...input } = parsed.data;
       // An org key is checked before anything is made: another org's or a retired one is refused here.
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare,
+        captcha: captchaSettingsFrom(captcha) }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {
@@ -218,6 +223,27 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const v = await getBrowser(c.get('auth'), c.req.param('id'));
     return { ...v, handoff: await handoffField(v) };
   }))
+
+  // CAPTCHA solving (browsers/captcha.ts), loaded on use: what the browser solved and spent, and
+  // one manual pass of its agent over the open pages.
+  .get('/:id/captcha', (c) => answer(c, async () => {
+    const [{ captchaRow }, { captchaReport }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
+    const row = await captchaRow(c.get('auth'), c.req.param('id'));
+    return captchaReport(row, Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200));
+  }))
+  .post('/:id/captcha/solve', async (c) => {
+    const id = c.req.param('id');
+    const parsed = ManualSolveBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return bad(c, parsed.error);
+    const res = await held(c, () => answer(c, async () => {
+      const [{ captchaRow }, { CaptchaError, manualSolve }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
+      const row = await captchaRow(c.get('auth'), id);
+      try { return await manualSolve(row, parsed.data); }
+      catch (e) { if (e instanceof CaptchaError) throw new BrowserError(e.status, e.code, e.message); throw e; }
+    }));
+    await audit(c, 'browser.captcha_solve', on(id, res.status < 400));
+    return res;
+  })
 
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');
