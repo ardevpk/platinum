@@ -184,6 +184,19 @@ test('Chromium gets the message as checked: a duplicate key or an escape cannot 
   expect(refusal(cmd({ id: 1, method: '__proto__' })).error.code).toBe(-32601);
 });
 
+test('params nested too deeply to serialize are refused with -32600, never thrown (adversarial review of #4063)', () => {
+  const deep = (n: number) => '['.repeat(n) + ']'.repeat(n);
+  for (const method of ['Runtime.evaluate', 'Runtime.releaseObject']) {
+    // JSON.parse takes the depth; JSON.stringify of the same object throws a RangeError.
+    const text = `{"id":7,"method":"${method}","sessionId":"S","params":{"expression":"1","deep":${deep(200_000)}}}`;
+    let v: Verdict | undefined;
+    expect(() => { v = filter.command(text, web); }).not.toThrow();
+    expect([method, v?.forward, refusal(v!)?.id, refusal(v!)?.error.code, refusal(v!)?.sessionId]).toEqual([method, undefined, 7, -32600, 'S']);
+  }
+  // An ordinary message of the same method still goes through.
+  expect(cmd({ id: 8, method: 'Runtime.evaluate', params: { expression: '1' } }).forward).toBeDefined();
+});
+
 test('a session on one of Chromium\'s own pages takes no command but its release', () => {
   const sessions: Sessions = new Map();
   const attach = (sessionId: string, type: string, url: string) =>

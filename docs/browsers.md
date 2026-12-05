@@ -334,7 +334,7 @@ A restricted browser refuses:
 - The `Cookie`, `Set-Cookie` and `Authorization` headers, and request bodies, in network events.
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
 - The browser's own files, file uploads by path, and `file://` pages. A page can still take [files you uploaded](browsers-files.md#upload-a-file-to-a-page).
-- `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL.
+- `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL. Chromium cannot open a connection to the browser's own loopback or address at all, so a public name that resolves to `127.0.0.1`, or a redirect to it, loads nothing.
 - A browser context with a proxy or network access of its own. Playwright's `browser.newContext({ proxy })` and Puppeteer's `createBrowserContext({ proxyServer })` fail. Without a proxy they work. Local network access permissions are not granted.
 - Turning certificate checks off, such as `Security.setIgnoreCertificateErrors`, and getting past a certificate warning page. A proxy or network between the browser and a site cannot read its HTTPS traffic or the cookies sent with it.
 - An intercepted `https` request sent on as `http`. Playwright's `route.continue({ url })` works within one scheme.

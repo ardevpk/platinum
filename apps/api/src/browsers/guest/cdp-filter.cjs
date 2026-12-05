@@ -3,20 +3,25 @@
 // the guest (image.ts CDP_FILTER_FILE), root's, and the proxy loads it from there. A client can
 // drive every page; it cannot read the browser's cookie jar or the guest's files through CDP.
 //
-// Two layers, and which one enforces what:
+// Three layers, and which one enforces what:
 //   - Chromium's managed policy (image.ts restrictedPolicy) is the enforcing layer for where a
 //     page can be: no file://, none of Chromium's own pages, nothing on its DevTools port on any
 //     host, whoever sends the page there (a client, the page's own script, a redirect, a history
 //     step). This filter does not answer a client until it has proven that policy in force on the
 //     Chromium it fronts (policyProven: a hidden tab of its own sent to the DevTools port and to
 //     file:// must come back blocked); unproven, every client gets a 503.
+//   - The guest's network rules (image.ts restrictedNetScript) are the enforcing layer for what
+//     Chromium can connect to on the guest itself: its loopback and its own address, whatever
+//     name, redirect or script takes a page there, but for three loopback ports. The same proof
+//     needs them in force too (a loopback server of its own, which the hidden tab must not reach),
+//     so a guest that lost them (a cold boot from an older template) serves no client.
 //   - This filter is the enforcing layer for which methods a client may call and what Chromium's
 //     events carry (the allowlist, the parameter checks, the event scrubbing below). For where a
 //     page is, it is defence in depth with known gaps: it learns of a page's own navigation, a
 //     redirect or a script's history.back() only after the fact (from the client's session events
 //     or from its discovery session), so a command can land on the new page before it hears; and
 //     it checks destinations by name and address, so a public name that resolves to the guest's
-//     loopback passes it (as page script can reach the guest's local ports anyway).
+//     loopback passes it (the network rules refuse that connection).
 //
 // Commands (client to Chromium) go through an allowlist of exact method names. Anything else is
 // answered by the proxy with a CDP error and never reaches Chromium, so a method Chromium adds
@@ -153,7 +158,11 @@
  *  guest at a higher one (a newer control plane's, during a rolling deploy) is left as it is.
  *  A restricted client may ask for it (Platinum.restrictedGeneration, answered here), which is how
  *  a proof knows the filter it reached is this one. restrictedCdp.test.ts pins what it stands for. */
-const GENERATION = 3;
+const GENERATION = 4;
+/** The loopback port of the policy proof's TLS server (untrustedSite): Chromium connects to it from
+ *  the browser user's network rules, which let this port and two others through. PT_PROOF_PORT=0 in
+ *  a test that runs several guests in one namespace. */
+const PROOF_PORT = process.env.PT_PROOF_PORT === undefined ? 18121 : Number(process.env.PT_PROOF_PORT);
 const GENERATION_METHOD = 'Platinum.restrictedGeneration';
 
 /** Exact methods a client may send, by domain. */
@@ -585,11 +594,18 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   if (typeof p.targetId === 'string' && st.hidden.has(p.targetId)) return { reply: answer(id, m.sessionId, -32602, 'No target with given id found') };
   if (privateContext(p.browserContextId)) return { reply: answer(id, m.sessionId, -32602, 'Failed to find browser context for id ' + p.browserContextId) };
   const check = policy.checks.get(m.method);
-  if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
-  if (CONTEXT_PARAMS.has(m.method) && !contextsOk(m.method, p, m, st, sessions)) {
+  // A message nested deeper than the stack goes no further: the parameter walks below recurse (#4115).
+  let ok = true, contextsFine = true, objectsFine = true;
+  try {
+    ok = !check || check(p, m, st);
+    contextsFine = !CONTEXT_PARAMS.has(m.method) || contextsOk(m.method, p, m, st, sessions);
+    objectsFine = objectsOk(p, m, st);
+  } catch (e) { if (e instanceof RangeError) return { reply: answer(id, m.sessionId, -32600, 'the message is nested too deeply') }; throw e; }
+  if (!ok) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
+  if (!contextsFine) {
     return { reply: answer(id, m.sessionId, -32602, `${m.method} names an execution context this connection was not told of: ${policy.refused}`) };
   }
-  if (!objectsOk(p, m, st)) {
+  if (!objectsFine) {
     return { reply: answer(id, m.sessionId, -32602, `${m.method} names a remote object of an execution context this connection was not handed one of: ${policy.refused}`) };
   }
   if (m.method === 'Page.createIsolatedWorld') remember(st.isolatedAsks, key(m.sessionId, id), true);
@@ -610,7 +626,10 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), HISTORY);
   else if (m.method === 'Target.createBrowserContext') remember(st.asked, key(m.sessionId, id), CONTEXT);
   else if (SETTLES.has(m.method)) st.paused.delete(key(m.sessionId, p.requestId));
-  return { forward: JSON.stringify(m) };
+  // Deeply nested params make JSON.stringify throw a RangeError (stack depth): refused, never thrown.
+  let out;
+  try { out = JSON.stringify(m); } catch { return { reply: answer(id, m.sessionId, -32600, 'the message is nested too deeply') }; }
+  return { forward: out };
 }
 
 /** One Chromium answer to a command whose answer this connection waits to read (st.asked): a
@@ -935,13 +954,26 @@ function selfSignedCert() {
   const pem = `-----BEGIN CERTIFICATE-----\n${cert.toString('base64').replace(/.{64}/g, '$&\n')}\n-----END CERTIFICATE-----\n`;
   return { cert: pem, key: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
 }
+/** A plain TCP server on 127.0.0.1, on a port the kernel picks (never one of the three the guest's
+ *  network rules let Chromium reach): its URL, how many connections reached it, and close. */
+function loopbackListener() {
+  return new Promise((resolve, reject) => {
+    let hits = 0;
+    const s = require('net').createServer((c) => { hits++; c.destroy(); });
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${s.address().port}/`, hits: () => hits, close: () => s.close() }));
+  });
+}
 /** A TLS server on 127.0.0.1 with a certificate no one signed (selfSignedCert): its URL, and close. */
 function untrustedSite() {
   return new Promise((resolve, reject) => {
     const s = require('https').createServer(selfSignedCert(), (q, r) => r.end('untrusted'));
     s.on('tlsClientError', () => {});
-    s.on('error', reject);
-    s.listen(0, '127.0.0.1', () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() }));
+    // A port of its own that the guest's network rules let Chromium reach (image.ts restrictedNetScript);
+    // another is taken only when it is in use, as a test that runs several guests in one namespace does.
+    const up = () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() });
+    s.once('error', (e) => { if (e && e.code === 'EADDRINUSE' && PROOF_PORT) { s.removeAllListeners('error'); s.on('error', reject); s.listen(0, '127.0.0.1', up); } else reject(e); });
+    s.listen(PROOF_PORT, '127.0.0.1', up);
   });
 }
 /** On a certificate warning page: whether it offers a way past it ("true"/"false"), as its own
@@ -953,19 +985,24 @@ const OVERRIDABLE = "typeof loadTimeData === 'object' && loadTimeData.valueExist
  * Chromium's own pages and its DevTools port, and every certificate warning page closed; this
  * filter is defence in depth beside it. So no client gets through until this Chromium is seen to
  * enforce it: over a connection of the proxy's own, a hidden tab is sent to the DevTools port and
- * to file://, and both must come back blocked by policy; then to a TLS server of the proof's own
+ * to file://, and both must come back blocked by policy; then to a loopback server of the proof's
+ * own on a port the guest's network rules do not let through (image.ts restrictedNetScript), which
+ * no connection may reach and whose navigation must fail; then to a TLS server of the proof's own
  * with a self-signed certificate, whose warning page must offer no way past it
- * (SSLErrorOverrideAllowed). The tab is closed after. True when proven.
+ * (SSLErrorOverrideAllowed). The tab is closed after. True when proven. `opts.net` false leaves out
+ * the network step, for a test guest that has no rules (a test's own wrapper of this file passes it;
+ * the proxy never does).
  */
-function provePolicy(port, path) {
+function provePolicy(port, path, opts = {}) {
   return new Promise((resolve) => {
-    let ws = null, done = false, id = 0, targetId = null, site = null;
+    let ws = null, done = false, id = 0, targetId = null, site = null, local = null;
     const pend = new Map();
     const finish = (ok) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       if (site) site.close();
+      if (local) local.close();
       try { if (targetId && ws.readyState === 1) ws.send(JSON.stringify({ id: ++id, method: 'Target.closeTarget', params: { targetId } })); } catch { /* closing */ }
       setTimeout(() => { try { ws.close(); } catch { /* closing */ } }, 100);
       resolve(ok);
@@ -998,6 +1035,12 @@ function provePolicy(port, path) {
           const r = await call('Page.navigate', { url }, s);
           if (!r.result || r.result.errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') return finish(false);
         }
+        if (opts.net !== false) {
+          // The network rules: refused, the connection never reaches the server (net::ERR_CONNECTION_REFUSED).
+          local = await loopbackListener();
+          const r = await call('Page.navigate', { url: local.url }, s);
+          if (local.hits() || !r.result || !r.result.errorText) return finish(false);
+        }
         site = await untrustedSite();
         const r = await call('Page.navigate', { url: site.url }, s);
         if (!r.result || r.result.errorText !== 'net::ERR_CERT_AUTHORITY_INVALID') return finish(false);
@@ -1017,12 +1060,12 @@ function provePolicy(port, path) {
 /** Proofs by Chromium instance (its browser target path). A failed one is forgotten, so the next
  *  client asks again; a restarted Chromium has a new path and is proven afresh. */
 const proofs = new Map();
-function policyProven(port) {
+function policyProven(port, opts = {}) {
   return browserPathOf(port).then((path) => {
     if (!path) return false;
     let p = proofs.get(path);
     if (!p) {
-      p = provePolicy(port, path);
+      p = provePolicy(port, path, opts);
       proofs.set(path, p);
       p.then((ok) => { if (!ok) proofs.delete(path); });
     }
@@ -1250,4 +1293,5 @@ module.exports = {
   privateContext, METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT, PRIVATE_DIR,
   selfSignedCert, GENERATION, GENERATION_METHOD,
   CONTEXT_PARAMS, CONTEXT_EVENTS, OBJECT_EVENTS, OBJECT_ANSWERS, objectIdsOf,
+  PROOF_PORT,
 };
