@@ -30,20 +30,29 @@
 //
 // The agent is not limited by default: a Page.navigate, Target.createTarget with a URL, history
 // step or reload sent through any other connection (the agent's CDP URL, an unlimited link) leaves
-// a ticket here, and the next top-level request it starts (its URL for a navigate or a new tab; the
-// tab's own URL for a reload; the tab's next document for a history step, until the tab's URL
-// changes, within TICKET_MS) goes, with every hop of its redirects. Navigations a page starts are
-// judged whoever caused them, the agent's clicks and scripts included, while a limited link is
-// connected: Chromium does not say which connection's input or script it was. A connection relayed byte for byte (a browser created
-// with console_events, cdp-proxy.cjs part 4) leaves no tickets: its navigations are judged too.
+// a ticket here for one URL in one tab (a new tab's for its URL): a navigate's or a new tab's URL,
+// the tab's own URL for a reload, the entry's URL for a history step (read from Chromium, which
+// that step's request waits for). A tab's ticket replaces the one before it, a history step's is
+// gone once the tab's URL changes, and none outlives TICKET_MS. The request that matches it goes,
+// with every hop of its redirects, and its document is the one commit there that is the agent's:
+// it is not judged when it commits, and every other commit of that tab is. Navigations a page
+// starts are judged whoever caused them, the agent's clicks and scripts included, while a limited
+// link is connected: Chromium does not say which connection's input or script it was. A connection
+// relayed byte for byte (a browser created with console_events, cdp-proxy.cjs part 4) leaves no
+// tickets: its navigations are judged too.
 //
 // A document with no network request of its own (a page restored from the back/forward cache, a
-// service worker's answer) cannot be paused: it is judged when it commits, from discovery, and a
-// tab it took off the rules is sent back to the last URL they allowed there (or closed), and the
-// connection is told. Meanwhile the control plane shows the person nothing of it and refuses its
-// input: a limited link shows and drives only tabs on its allowed origins (liveScope.ts policyFor).
+// service worker's answer, a page a speculation rule prefetched or prerendered) cannot be paused:
+// it is judged when it commits, from discovery, and a tab it took off the rules is sent back to
+// the last URL they allowed there (or closed), and the connection is told. Chromium gives no
+// DevTools pause or switch for a speculative load (Chromium 159: no Fetch session, the browser's or
+// the page's, sees its request; Page.setPrerenderingAllowed does not stop a cross-site one), so the
+// prefetch request itself, without cookies, reaches the other origin as the allowed page's other
+// requests do. Meanwhile the control plane shows the person nothing of it and refuses its input: a
+// limited link shows and drives only tabs on its allowed origins (liveScope.ts policyFor).
 // Subresources (fetch, XHR, images) of an allowed page go where that page sends them: the allowed
-// site is trusted to be the site, as frames inside it are.
+// site is trusted to be the site, as frames inside it are. A service worker's own update check is
+// the worker's request, not a page, and goes too.
 //
 // Rules are canonical strings, as the control plane writes them (live.ts originRules):
 //   https://www.example.com         that origin only (scheme, host, port)
@@ -138,8 +147,17 @@ function createGuard({ browserPath, port, log = () => {} }) {
   const pages = new Map();
   let tickets = [];
   const exempt = new Set();
-  /** Tabs whose last top-level request a ticket let go: the agent's navigation, which a commit there may follow. */
-  const agentAt = new Set();
+  /** Per tab, the URL a ticket's request loaded (its last redirect hop): the agent's navigation there,
+   *  whose document is not judged when it commits. Its first commit there ends it, as does any other
+   *  document taking the tab to another origin, or a request of the tab's that no ticket let go. */
+  const agentTo = new Map();
+  /** A ticket: the tab's (`target`; null for a new tab) next request for `url` goes. A history step's
+   *  learns its URL from Chromium (`ready`) and is gone when the tab's URL changes (`step`). */
+  const add = (t) => {
+    tickets = tickets.filter((k) => t.target === null || k.target !== t.target).concat(t);
+    if (tickets.length > KEEP) tickets = tickets.slice(-KEEP);
+  };
+  const within = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(r, ms))]);
   const remember = (set, v) => { if (set.size >= KEEP) set.delete(set.values().next().value); set.add(v); };
 
   function start() {
@@ -183,9 +201,9 @@ function createGuard({ browserPath, port, log = () => {} }) {
           pages.set(t.targetId, pg);
           if (was && msg.method === 'Target.targetInfoChanged') {
             committed(s, t.targetId, was.url, pg);
-            if (t.url !== was.url) tickets = tickets.filter((k) => k.target !== t.targetId || k.url !== null);
+            if (t.url !== was.url) tickets = tickets.filter((k) => k.target !== t.targetId || !k.step);
           }
-        } else if (msg.method === 'Target.targetDestroyed') { pages.delete(p.targetId); agentAt.delete(p.targetId); }
+        } else if (msg.method === 'Target.targetDestroyed') { pages.delete(p.targetId); agentTo.delete(p.targetId); }
       };
       if (!(await opened)) return false;
       const ok = await s.call('Target.setDiscoverTargets', { discover: true })
@@ -209,7 +227,7 @@ function createGuard({ browserPath, port, log = () => {} }) {
     if (exempt.has(requestId) || (from && exempt.has(from))) { remember(exempt, requestId); return true; }
     const now = Date.now(), want = norm(url);
     tickets = tickets.filter((t) => t.until > now);
-    const i = tickets.findIndex((t) => (t.target === null || t.target === frameId) && (t.url === null || t.url === want));
+    const i = want ? tickets.findIndex((t) => (t.target === null || t.target === frameId) && t.url === want) : -1;
     if (i < 0) return false;
     tickets.splice(i, 1);
     remember(exempt, requestId);
@@ -222,14 +240,17 @@ function createGuard({ browserPath, port, log = () => {} }) {
     let verdict = 'go';
     try {
       if (links.size && resourceType === 'Document' && await top(s, frameId)) {
-        if (ticketed(requestId, redirectedRequestId, frameId, url)) agentAt.add(frameId);
+        // A history step's ticket is still reading its entry's URL: its request waits for it.
+        const reading = tickets.filter((t) => t.ready && t.target === frameId).map((t) => t.ready);
+        if (reading.length) await within(Promise.all(reading), START_MS);
+        if (ticketed(requestId, redirectedRequestId, frameId, url)) { if (norm(url)) agentTo.set(frameId, norm(url)); }
         else {
           const refusing = [...links].filter((l) => !allows(l.rules, url));
           if (refusing.length) {
             verdict = 'refused';
             const ev = { method: 'Platinum.navigationBlocked', params: { url: bare(url), targetId: frameId, redirect: !!redirectedRequestId } };
             for (const l of refusing) l.emit(ev);
-          } else agentAt.delete(frameId);
+          } else agentTo.delete(frameId);
         }
       }
     } catch (e) {
@@ -244,22 +265,26 @@ function createGuard({ browserPath, port, log = () => {} }) {
   }
 
   /**
-   * A tab's document moved to another origin. One that needed a request was judged when it was
-   * paused; one that needed none (a page restored from the back/forward cache, a service worker's
-   * answer) is judged here, after the fact: off the rules, and not the agent's (its request was
-   * ticketed, or a ticket waits for this tab), it is sent back to the last URL the rules allowed
-   * there, and the connections it was refused for are told. A tab with no such URL, or sent back
-   * three times in TICKET_MS, is closed. The control plane showed it nothing meanwhile (liveScope.ts).
+   * A tab's document moved to another origin. It is judged here, after the fact, unless it is the
+   * agent's: the document its ticketed request loaded (agentTo), or one with no request a ticket of
+   * this tab names (the agent's step to a cached page, a service worker's answer to its navigation).
+   * This is the only check of a document that needed no request (a page restored from the
+   * back/forward cache, a service worker's answer, a prefetched or prerendered page); one whose
+   * request was refused never commits. Off the rules, it is sent back to the last URL the rules
+   * allowed there, and the connections it was refused for are told. A tab with no such URL, or sent
+   * back three times in TICKET_MS, is closed. The control plane showed it nothing meanwhile (liveScope.ts).
    */
   function committed(s, id, was, pg) {
     const origin = (u) => { try { return new URL(u).origin; } catch { return u; } };
-    if (!links.size || pg.url === was || origin(pg.url) === origin(was) || agentAt.has(id)) return;
+    const moved = origin(pg.url) !== origin(was), mine = agentTo.has(id) && agentTo.get(id) === norm(pg.url);
+    if (mine || (moved && agentTo.has(id))) agentTo.delete(id);
+    if (!links.size || pg.url === was || !moved || mine) return;
     const refusing = [...links].filter((l) => !shows(l.rules, pg.url));
     if (!refusing.length) return;
     const now = Date.now();
     tickets = tickets.filter((t) => t.until > now);
-    const i = tickets.findIndex((t) => t.target === id && (t.url === null || t.url === norm(pg.url)));
-    if (i >= 0) { tickets.splice(i, 1); agentAt.add(id); return; }
+    const i = tickets.findIndex((t) => t.target === id && t.url !== null && t.url === norm(pg.url));
+    if (i >= 0) { tickets.splice(i, 1); return; }
     const ev = { method: 'Platinum.navigationBlocked', params: { url: bare(pg.url), targetId: id, redirect: false, committed: true } };
     for (const l of refusing) l.emit(ev);
     pg.reverts = pg.reverts.filter((t) => t > now - TICKET_MS).concat(now);
@@ -279,7 +304,7 @@ function createGuard({ browserPath, port, log = () => {} }) {
     const s = sess;
     sess = null;
     pages.clear();
-    agentAt.clear();
+    agentTo.clear();
     s.call('Fetch.disable').then(() => s.end('no limited connection left'));
   }
 
@@ -311,6 +336,16 @@ function createGuard({ browserPath, port, log = () => {} }) {
     };
   }
 
+  /** The URL of a tab's history entry, read on the guard's own session: where a history step goes. */
+  async function entryUrl(s, targetId, entryId) {
+    const a = await s.call('Target.attachToTarget', { targetId, flatten: true });
+    if (!a || !a.sessionId) return null;
+    const h = await s.call('Page.getNavigationHistory', {}, a.sessionId);
+    s.call('Target.detachFromTarget', { sessionId: a.sessionId });
+    const e = h && Array.isArray(h.entries) ? h.entries.find((x) => x.id === entryId) : null;
+    return e ? norm(e.url) : null;
+  }
+
   /**
    * One client message on any connection the proxy relays, before it goes on. A guarded one's
    * Page.navigate or Target.createTarget to a URL its rules do not allow is answered here (reply)
@@ -333,16 +368,18 @@ function createGuard({ browserPath, port, log = () => {} }) {
     const s = typeof m.sessionId === 'string' && sessions ? sessions.get(m.sessionId) : undefined;
     const target = s && typeof s.target === 'string' ? s.target : null;
     const until = Date.now() + TICKET_MS;
-    if (m.method === 'Target.createTarget') { if (typeof p.url === 'string' && norm(p.url)) tickets.push({ target: null, url: norm(p.url), until }); }
+    if (m.method === 'Target.createTarget') { if (typeof p.url === 'string' && norm(p.url)) add({ target: null, url: norm(p.url), until }); }
     else if (p.frameId !== undefined && p.frameId !== target) return false;
-    else if (m.method === 'Page.navigate') { if (target && norm(p.url)) tickets.push({ target, url: norm(p.url), until }); }
+    else if (m.method === 'Page.navigate') { if (target && norm(p.url)) add({ target, url: norm(p.url), until }); }
     // A reload asks again for the page the tab is on: its ticket is for that URL only.
-    else if (m.method === 'Page.reload') { const at = target && pages.get(target); if (target) tickets.push({ target, url: at && norm(at.url) || null, until }); }
-    // A history step's entry is not known here: its ticket is for the tab's next document only, and is
-    // gone once the tab's URL changes without a request (a step within one document), so it never
-    // lets a later navigation of that tab go.
-    else if (target) tickets.push({ target, url: null, until });
-    if (tickets.length > KEEP) tickets = tickets.slice(-KEEP);
+    else if (m.method === 'Page.reload') { const at = target && pages.get(target); if (at && norm(at.url)) add({ target, url: norm(at.url), until }); }
+    // A history step: its ticket is for its entry's URL, which Chromium is asked for. A step within one
+    // document makes no request; its ticket is gone with the tab's next URL change.
+    else if (target) {
+      const t = { target, url: null, until, step: true };
+      if (sess && links.size) t.ready = entryUrl(sess, target, p.entryId).then((u) => { t.url = u; t.ready = null; });
+      add(t);
+    }
     return false;
   }
 

@@ -752,10 +752,13 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     if (!row) return refused('no-browser');
     // A headless browser has no display to stream: its view is the CDP screencast. A headful one
     // streams it behind flags.browser_display_stream (per org: browserDisplayStream).
-    // A drive link has none either (live.ts screenFor).
+    // A drive link or a link limited to origins has none either (live.ts screenFor).
     const headful = kindOfTemplate(row.template) === 'headful';
-    const display = headful && browserDisplayStreamEnabled(link.o) && screenFor(link.m);
-    if (screen && !display) return refused(!headful ? 'no-display' : !screenFor(link.m) ? 'screen-drive' : 'screen-off');
+    const limited = !!link.a?.length;
+    const display = headful && browserDisplayStreamEnabled(link.o) && screenFor(link.m, limited);
+    if (screen && !display) {
+      return refused(!headful ? 'no-display' : link.m === 'drive' ? 'screen-drive' : limited ? 'screen-limited' : 'screen-off');
+    }
     const rev = await db.execute(sql`SELECT 1 FROM token_revocations WHERE token = ${revocationKey(link.b, link.k)} LIMIT 1`) as any[];
     if (rev.length) return refused('revoked');
     if (link.h) {

@@ -249,7 +249,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 | --- | --- |
 | `url` | The page to show or embed. |
 | `cdp_url` | The same link as a CDP WebSocket URL, for a viewer of your own. |
-| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, for a `drive` link, and while display streaming is off for your organization. |
+| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, for a `drive` link or a [limited link](#limit-a-link-to-origins), and while display streaming is off for your organization. |
 | `expires_at` | After this, the link opens no new connection. A connection already open stays open. |
 | `id` | The link's id, to revoke it. |
 
@@ -284,12 +284,13 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 - A sign-in that sends the person to another site needs that site listed too, for example `https://accounts.google.com` for single sign-on with Google. Listing more origins widens what the person can open.
 - The answer also carries `allowed_origins`, `allow_subdomains` and `origin_rules`. `origin_rules` is what the browser enforces.
 
-What is stopped: a link click, a form post, every hop of a redirect, a script or `meta` refresh that changes the page, `window.open` and `target="_blank"` with or without an opener, a history step, and an address typed into the live page. The tab stays where it was, and the live page says the address was blocked. A new tab that a page opened only to go elsewhere is closed.
+What is stopped: a link click, a form post, every hop of a redirect, a script or `meta` refresh that changes the page, `window.open` and `target="_blank"` with or without an opener, a history step, and an address typed into the live page. The tab stays where it was, and the live page says the address was blocked. A new tab that a page opened only to go elsewhere is closed. A page that opens with no request to hold, such as one the allowed page had the browser prefetch or prerender, or a service worker's answer, is sent back as it opens, and the live page shows nothing of it.
 
 What is not limited:
 
-- Frames inside an allowed page, such as a captcha or a sign-in widget, and the requests an allowed page makes.
-- The agent's own page opens. A `Page.navigate`, a new tab with a URL, a reload or a history step sent on the agent's CDP connection goes anywhere, as Playwright's `goto` and `newPage` do. The limited link shows a tab that is off its origins no frames and sends it no input.
+- Frames inside an allowed page, such as a captcha or a sign-in widget, and the requests an allowed page makes, including a prefetch of another site's page. A prefetch carries no cookies.
+- A service worker that another origin installed earlier still checks that origin for its own update. That is a request, not a page.
+- The agent's own page opens. A `Page.navigate`, a new tab with a URL, a reload or a history step sent on the agent's CDP connection goes anywhere, as Playwright's `goto` and `newPage` do. The limited link shows a tab that is off its origins no frames and sends it no input. It has no display stream either: its `screen_url` is `null`, because the display would show every tab and the address bar.
 
 While a limited link is connected, a navigation that a page starts, such as a link click, a form or a script, is held to the link's origins whoever caused it, the agent's clicks included. The browser cannot tell which connection's input started it. Navigate the agent with `goto`, or close the link first.
 
@@ -354,8 +355,8 @@ rfb.scaleViewport = true;
 
 The control plane reads every message of the stream, both ways:
 
-- The stream carries the screen only for a `view` link and a `control` link. Keys and pointer events sent on it never reach the browser. A `control` link sends input over its `cdp_url`, under the rules above.
-- A `drive` link has no stream: its `screen_url` is `null`, and its token is refused on the stream's path. A `drive` link can send a tab to a private address, and the link then shows that tab nothing. The display shows whatever tab is in front, so it would show that tab. To watch a headful browser that a person drives, mint a `view` link beside the `drive` link and draw its `screen_url`. The dashboard does that.
+- The stream carries the screen only for a `view` link and an unlimited `control` link. Keys and pointer events sent on it never reach the browser. A `control` link sends input over its `cdp_url`, under the rules above.
+- A `drive` link and a [limited link](#limit-a-link-to-origins) have no stream: the `screen_url` is `null`, and the token is refused on the stream's path. A `drive` link can send a tab to a private address, and the link then shows that tab nothing. The display shows whatever tab is in front, so it would show that tab. To watch a headful browser that a person drives, mint a `view` link beside the `drive` link and draw its `screen_url`. The dashboard does that.
 - A display stream shows the whole screen. Anyone with a `view` link sees every window. That includes a tab on a private address that a `drive` link's CDP view hides. Mint a `view` link only for people who may see everything the browser shows.
 - The clipboard never crosses, either way. The screen size never changes.
 - A message outside the protocol's allowed set closes the stream.

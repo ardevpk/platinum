@@ -235,6 +235,13 @@ dbTest('the display stream: a headful browser\'s link opens it on /.pt/screen; a
     expect(drive.body.screen_url).toBeNull();
     expect(verdict(await upgrade(screenOf(drive.body.cdp_url)))).toBe('live-screen-drive');
     expect(await upgrade(drive.body.cdp_url)).toMatchObject({ screen: false, display: false, link: { m: 'drive' } });
+    // Nor does a control link limited to origins: the display shows every tab and the address bar, its
+    // CDP view only the tabs on its origins. Its CDP link says it has none, so its page uses the screencast.
+    const limited = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control', allowed_origins: ['https://www.linkedin.com'] });
+    expect(limited.status).toBe(200);
+    expect(limited.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(limited.body.cdp_url)))).toBe('live-screen-limited');
+    expect(await upgrade(limited.body.cdp_url)).toMatchObject({ screen: false, display: false, link: { m: 'control' } });
     // A view link has it.
     const view = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'view' });
     expect(verdict(await upgrade(view.body.screen_url))).toBe('through');

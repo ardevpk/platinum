@@ -69,7 +69,9 @@ const site: { port: number | undefined; stop: (force?: boolean) => unknown } = B
       '/chromelink': big(`<a href="chrome://version">go</a>`),
       '/sw-link': big(`<a href="${at(OTHER, '/sw-nav')}">go</a>`),
       '/back': big(`<button onclick="history.back()">go</button>`),
-      '/prerender': `<title>prerender</title><script type=speculationrules>{"prerender":[{"source":"list","urls":["${at(OTHER, '/prerendered')}"]}]}</script>`,
+      // Speculation rules: the page asks Chromium to prefetch (or prerender) another origin's page, then links to it.
+      '/pf': `<title>pf</title><script type=speculationrules>{"prefetch":[{"source":"list","urls":["${at(OTHER, `/prefetched${u.search}`)}"]}]}</script>${big(`<a href="${at(OTHER, `/prefetched${u.search}`)}">go</a>`)}`,
+      '/prerender': `<title>prerender</title><script type=speculationrules>{"prerender":[{"source":"list","urls":["${at(OTHER, `/prerendered${u.search}`)}"]}]}</script>${big(`<a href="${at(OTHER, `/prerendered${u.search}`)}">go</a>`)}`,
     };
     // The other site: a service worker that answers its navigations itself, with no request of theirs.
     if (host === OTHER && u.pathname === '/sw.js') {
@@ -136,8 +138,9 @@ async function startGuest(env: Record<string, string>) {
   const profile = mkdtempSync(join(tmpdir(), 'pt-origins-e2e-'));
   dirs.push(profile);
   const mapped = `--host-resolver-rules=MAP ${GOOD} 127.0.0.1, MAP ${SSO} 127.0.0.1, MAP ${OTHER} 127.0.0.1`;
-  // The other site may install a service worker over plain http (the adversarial pass).
-  const secure = `--unsafely-treat-insecure-origin-as-secure=http://${OTHER}:${site.port}`;
+  // The other site may install a service worker over plain http (the adversarial pass); the allowed
+  // one is secure as on the web, where Chromium prefetches the pages its speculation rules name.
+  const secure = `--unsafely-treat-insecure-origin-as-secure=http://${OTHER}:${site.port},http://${GOOD}:${site.port}`;
   const flags = [...CHROMIUM_FLAGS, mapped, secure].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS} about:blank`], { stdout: 'ignore', stderr: 'ignore' }));
@@ -404,6 +407,82 @@ test.skipIf(!chrome)('the agent\'s history step or reload lets only its own navi
   drive.close(); agent.close();
 });
 
+test.skipIf(!chrome)('an agent history step that keeps the URL leaves nothing for the person\'s click; its step to another origin still goes (review R1)', async () => {
+  const agent = await cdp('agent');
+  const drive = await cdp('drive', { origins: GOOD_ONLY() });
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: at(GOOD, '/link') });
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/link'), 15000)).toBe(true);
+  const a = await attach(agent, targetId);
+  const s = await attach(drive, targetId);
+  const href = async () => (await agent.call('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.href' }, a)).result?.result?.value;
+  expect(await until(async () => (await href()) === at(GOOD, '/link'), 15000)).toBe(true);
+  // The same URL pushed: the step back between the two entries changes no URL, and makes no request.
+  await agent.call('Runtime.evaluate', { expression: "history.pushState({k: 1}, '', location.href)" }, a);
+  let hist: any;
+  expect(await until(async () => (hist = (await agent.call('Page.getNavigationHistory', {}, a)).result)?.currentIndex >= 1)).toBe(true);
+  const back = hist.entries[hist.currentIndex - 1];
+  expect(back.url).toBe(at(GOOD, '/link'));
+  expect((await agent.call('Page.navigateToHistoryEntry', { entryId: back.id }, a)).error).toBeUndefined();
+  await Bun.sleep(300);
+  // The person's click right after it, well within a ticket's life.
+  const n = otherHits().length;
+  await click(drive, s);
+  expect(await until(() => blockedUrls(drive).includes(at(OTHER, '/clicked')))).toBe(true);
+  expect(otherHits().length).toBe(n);
+  expect(await urlOf(agent, targetId)).toBe(at(GOOD, '/link'));
+  // The agent is not limited: its step back to an entry on another origin goes, and stays.
+  expect((await agent.call('Page.navigate', { url: at(OTHER, '/plain') }, a)).result?.errorText).toBeUndefined();
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(OTHER, '/plain'), 15000)).toBe(true);
+  expect((await agent.call('Page.navigate', { url: at(GOOD, '/link') }, a)).result?.errorText).toBeUndefined();
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/link'), 15000)).toBe(true);
+  hist = (await agent.call('Page.getNavigationHistory', {}, a)).result;
+  expect(hist.entries[hist.currentIndex - 1].url).toBe(at(OTHER, '/plain'));
+  drive.events.length = 0;
+  expect((await agent.call('Page.navigateToHistoryEntry', { entryId: hist.entries[hist.currentIndex - 1].id }, a)).error).toBeUndefined();
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(OTHER, '/plain'), 15000)).toBe(true);
+  await Bun.sleep(1000);
+  expect(await urlOf(agent, targetId)).toBe(at(OTHER, '/plain'));
+  expect(blockedUrls(drive)).toEqual([]);
+  await agent.call('Target.closeTarget', { targetId });
+  drive.close(); agent.close();
+}, 60_000);
+
+test.skipIf(!chrome)('a page another origin\'s prefetch or prerender serves is sent back when the person opens it, whoever navigated the tab before (review R3, R4)', async () => {
+  const agent = await cdp('agent');
+  const drive = await cdp('drive', { origins: GOOD_ONLY() });
+  let k = 0;
+  for (const [path, dest] of [['/pf', '/prefetched'], ['/prerender', '/prerendered']] as const) {
+    // R3: the person's link opens the page. R4: the agent navigates the tab there while the link is
+    // connected (the usual hand-off), so the person's click is the tab's next navigation after the agent's.
+    for (const by of ['person', 'agent'] as const) {
+      const page = at(GOOD, `${path}?k=${++k}`);
+      drive.events.length = 0;
+      const n = otherHits().length;
+      let targetId: string;
+      if (by === 'person') targetId = (await drive.call('Target.createTarget', { url: page })).result.targetId;
+      else {
+        targetId = (await agent.call('Target.createTarget', { url: 'about:blank' })).result.targetId;
+        expect((await agent.call('Page.navigate', { url: page }, await attach(agent, targetId))).result?.errorText).toBeUndefined();
+      }
+      expect(await until(async () => (await urlOf(agent, targetId)) === page, 15000)).toBe(true);
+      // Chromium fetches the other origin's page ahead, without cookies: no pause of the guest's sees that request.
+      expect(await until(() => otherHits().slice(n).includes(`${OTHER}${dest}`), 8000)).toBe(true);
+      await Bun.sleep(500);
+      await click(drive, await attach(drive, targetId));
+      // The click commits the fetched page with no request of its own: the guest sends the tab back, and says so
+      // (the event names the URL without its query).
+      const told = () => drive.events.find((e) => e.method === 'Platinum.navigationBlocked' && e.params.url === at(OTHER, dest));
+      expect([`${by} ${path}`, await until(() => !!told(), 8000)]).toEqual([`${by} ${path}`, true]);
+      expect(told()!.params.committed).toBe(true);
+      expect(await until(async () => (await urlOf(agent, targetId)) === page, 8000)).toBe(true);
+      await Bun.sleep(800);
+      expect(await urlOf(agent, targetId)).toBe(page);
+      await agent.call('Target.closeTarget', { targetId });
+    }
+  }
+  drive.close(); agent.close();
+}, 120_000);
+
 /** Live-view latency with and without the limit, same browser, same page: the link's open (until it
  *  answers its first command), input round trips, the first screencast frame, and a navigation. */
 test.skipIf(!chrome)('live-view latency with the limit stays within that of an unlimited link', async () => {
@@ -522,7 +601,7 @@ test.skipIf(!chrome)('adversarial: about:blank + document.write, data:, blob:, j
   drive.close(); agent.close();
 }, 60_000);
 
-test.skipIf(!chrome)('adversarial: a service worker of another origin, history entries, the back/forward cache, a drop, a prerender', async () => {
+test.skipIf(!chrome)('adversarial: a service worker of another origin, history entries, the back/forward cache, a drop', async () => {
   const agent = await cdp('agent');
   // Before the link: the agent installs the other origin's service worker, then works on the allowed page.
   const { result: { targetId: inst } } = await agent.call('Target.createTarget', { url: at(OTHER, '/sw-install') });
@@ -571,12 +650,5 @@ test.skipIf(!chrome)('adversarial: a service worker of another origin, history e
   bypass['service worker of another origin'] = swTold()!.params.committed
     ? 'answered by the worker (installed earlier by the agent) with no request to pause; the guest saw the commit and sent the tab back; the relay showed it nothing meanwhile. The worker\'s own update check (GET /sw.js) did reach the other origin'
     : 'the navigation request was paused and refused by the guest before the worker answered; tab stayed';
-  // A prerender the allowed page asks for: its request is a page's, refused.
-  drive.events.length = 0;
-  const n = otherHits().length;
-  await drive.call('Target.createTarget', { url: at(GOOD, '/prerender') });
-  await Bun.sleep(1500);
-  expect(otherHits().slice(n).filter((h) => !h.endsWith('/sw.js'))).toEqual([]);
-  bypass['speculation-rules prerender'] = `no request reached the other origin (${blockedUrls(drive).includes(at(OTHER, '/prerendered')) ? 'refused by the guest' : 'Chromium did not prerender it'})`;
   drive.close(); agent.close();
 }, 60_000);
