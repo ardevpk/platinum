@@ -375,6 +375,24 @@ function scrub(v) {
   }
 }
 
+/** Action speed (flags.browser_action_speed, PT_BROWSER_ACTION_SPEED): whether a Chromium message
+ *  is an answer, which event() always hands back as it came. Chromium writes an answer as
+ *  {"id":<n>,"result"|"error":...[,"sessionId":...]} and an event as {"method":...}: the id
+ *  is the first key of every answer and of no event, so these bytes tell an answer apart without
+ *  parsing the rest (a screenshot or an accessibility tree is megabytes). A message with "method"
+ *  anywhere in it, anything else, an answer this filter waits for (historyAnswer), and every event
+ *  are read as before. */
+function answerPassesAsIs(payload) {
+  if (payload.length < 8 || payload[0] !== 0x7b || payload[1] !== 0x22 || payload[2] !== 0x69 || payload[3] !== 0x64
+    || payload[4] !== 0x22 || payload[5] !== 0x3a) return false;
+  // {"id": then at least one digit, then digits up to a comma.
+  let i = 6;
+  while (i < payload.length && i < 24 && payload[i] >= 0x30 && payload[i] <= 0x39) i++;
+  // And nothing named "method" anywhere in it, so no event could pass unread whatever its keys'
+  // order (a native search: about a millisecond for a megabyte, against tens for JSON.parse).
+  return i > 6 && payload[i] === 0x2c && payload.indexOf('"method"') < 0;
+}
+
 /** One Chromium message: the same text, a scrubbed text, or null to drop it. A session's attach
  *  and detach are recorded in `sessions` on the way (Chromium announces every session of a flat
  *  connection, before the answer that names it), and so is a target's move to another URL when
@@ -691,7 +709,10 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
   // Every Chromium message is read as JSON and judged on the parsed object (event, historyAnswer),
   // text or binary frame alike: no decision rests on a search of the frame's bytes, so no JSON
   // escape changes one. A message that comes back as it went on goes as Chromium framed it.
+  // With action speed (answerPassesAsIs), an answer this connection does not wait to read goes on
+  // unread: event() hands every answer back as it came, so reading it only cost the time.
   const fromServer = reader(false, (kind, payload, single) => {
+    if (opts.fastAnswers && !st.asked.size && answerPassesAsIs(payload)) return toClient(single ? [single] : frame(kind, payload, false));
     const text = payload.toString('utf8');
     if (st.asked.size) historyAnswer(text, st);
     const out = event(text, st.sessions, st);
@@ -743,6 +764,6 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 }
 
 module.exports = {
-  relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
+  relay, command, event, answerPassesAsIs, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
   METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
 };

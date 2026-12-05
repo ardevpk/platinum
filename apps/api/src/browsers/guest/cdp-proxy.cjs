@@ -88,6 +88,16 @@
 //    fought. A page counts until Chromium destroys it: a crashed tab is still a tab. Clients and
 //    connections play no part, and the keeper never closes a page.
 //
+// 6. Action speed, for a browser created with it (flags.browser_action_speed, its org's
+//    browserActionSpeed: image.ts ACTION_SPEED_ENV in the env). A client's Page.captureScreenshot
+//    that asks for PNG (or names no format) and does not name optimizeForSpeed gets it: Chromium
+//    then encodes the PNG with its fast zlib setting. The pixels are the same, the file is larger,
+//    and the capture takes about half as long (Dev, 2026-12-05: a 1280x720 Wikipedia viewport,
+//    336 -> 164 ms in the guest; a full page, 1499 -> 886 ms). A client that names either keeps
+//    what it asked for. Nothing a page can see changes. A console_events browser (relayed byte
+//    for byte) is left as it is. A restricted browser's filter passes Chromium's answers on
+//    without reading them (cdp-filter.cjs answerPassesAsIs): it reads every event as before.
+//
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
 // Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
@@ -325,6 +335,15 @@ const FIRST_ID = 2e9, LAST_ID = 2 ** 31 - 1;
  *  MAX_CLIENT_MESSAGE); from Chromium, what the edge relays to a client (128 MiB), so a message the
  *  edge would refuse is not held in full first. PT_PROXY_MAX_MESSAGE_DOWN: tests set it lower. */
 const MAX_MESSAGE = 256 * 1024 * 1024;
+/** Part 6: read once, at the proxy's start (a restored guest starts it with the create's env). */
+const ACTION_SPEED = process.env.PT_BROWSER_ACTION_SPEED === '1';
+/** Part 6: a PNG capture that names no optimizeForSpeed gets it; null when nothing is to change. */
+function fastShot(m) {
+  if (!m || m.method !== 'Page.captureScreenshot') return null;
+  const q = m.params && typeof m.params === 'object' ? m.params : {};
+  if (q.optimizeForSpeed !== undefined || (q.format !== undefined && q.format !== 'png')) return null;
+  return { ...m, params: { ...q, optimizeForSpeed: true } };
+}
 const MAX_MESSAGE_DOWN = Number(process.env.PT_PROXY_MAX_MESSAGE_DOWN) || 128 * 1024 * 1024;
 const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
 /** What Playwright's setContent logs, from its utility world, right after document.open(), and
@@ -495,9 +514,11 @@ function hide(c, u, first) {
     const text = p.toString();
     let m = null;
     if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)
-      || text.includes('--playwright--set--content--')) {
+      || text.includes('--playwright--set--content--') || (ACTION_SPEED && text.includes('"Page.captureScreenshot"'))) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
     }
+    const shot = ACTION_SPEED && fastShot(m);
+    if (shot) { const b = Buffer.from(JSON.stringify(shot)); return write(u, c, frameHead(op, b.length, true), b); }
     const s = m && sessions.get(m.sessionId), q = (m && m.params) || {};
     if (s) {
       if (m.method === 'Runtime.enable') return enable(m.sessionId, s, m.id).catch(close);
@@ -630,13 +651,13 @@ srv.on('upgrade', async (q, c, head) => {
     u.setNoDelay(true); c.setNoDelay(true);
     u.write(req + '\r\n');
     if (events) {
-      if (f) return f.relay(c, u, head, log);
+      if (f) return f.relay(c, u, head, log, { fastAnswers: ACTION_SPEED });
       if (head && head.length) u.write(head);
       return void (u.pipe(c), c.pipe(u));
     }
     if (!f) return hide(c, u, head);
     const [a, b] = require('stream').duplexPair();
-    f.relay(c, a, head, log);
+    f.relay(c, a, head, log, { fastAnswers: ACTION_SPEED });
     hide(b, u);
   });
 });

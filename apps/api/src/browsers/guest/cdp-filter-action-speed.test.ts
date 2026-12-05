@@ -1,0 +1,148 @@
+// The restricted-CDP filter's part of browser action speed (cdp-filter.cjs answerPassesAsIs, the
+// relay's fastAnswers, which the CDP proxy turns on with PT_BROWSER_ACTION_SPEED): an answer of
+// Chromium's goes to the client without being parsed, byte for byte, as event() would have handed
+// it back anyway; every event, and an answer the filter waits to read, are read as before, so a
+// cookie is still cut. Over real sockets: a fake Chromium on one side, a raw client on the other.
+
+import { afterEach, expect, test } from 'bun:test';
+import { createServer, connect, type Socket } from 'node:net';
+
+type Target = { targetId?: string; type?: string; url?: string };
+type Watch = (port: number, onReady: () => void, onLost: (why: string) => void) => { targets: Map<string, Target>; close(): void };
+const filter = require('./cdp-filter.cjs') as {
+  relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void, opts?: { watch?: Watch; prove?: () => Promise<boolean>; fastAnswers?: boolean }): void;
+  answerPassesAsIs(payload: Buffer): boolean;
+  event(text: string, sessions: Map<string, Target>): string | null;
+};
+const SECRET = 'sid=s3cr3t-session-value';
+
+function wsFrame(op: number, payload: Buffer | string, o: { mask?: boolean; fin?: boolean; rsv?: number } = {}): Buffer {
+  const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  const n = p.length;
+  const len = n < 126 ? Buffer.from([n]) : n < 65536 ? Buffer.from([126, n >> 8, n & 255]) : (() => { const b = Buffer.alloc(9); b[0] = 127; b.writeBigUInt64BE(BigInt(n), 1); return b; })();
+  const b0 = Buffer.from([(o.fin === false ? 0 : 0x80) | (o.rsv ?? 0) | op]);
+  if (!o.mask) return Buffer.concat([b0, len, p]);
+  len[0] |= 0x80;
+  const key = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+  const body = Buffer.from(p.map((x, i) => x ^ key[i & 3]));
+  return Buffer.concat([b0, len, key, body]);
+}
+/** Frames read off a buffer (unmasked as needed). */
+function readFrames(buf: Buffer): { op: number; fin: boolean; masked: boolean; payload: Buffer }[] {
+  const out = [];
+  let i = 0;
+  while (i + 2 <= buf.length) {
+    const b0 = buf[i], b1 = buf[i + 1];
+    let n = b1 & 127, off = i + 2;
+    if (n === 126) { n = buf.readUInt16BE(off); off += 2; } else if (n === 127) { n = Number(buf.readBigUInt64BE(off)); off += 8; }
+    const masked = !!(b1 & 0x80);
+    const key = masked ? buf.subarray(off, off + 4) : null;
+    if (masked) off += 4;
+    if (off + n > buf.length) break;
+    const payload = Buffer.from(buf.subarray(off, off + n));
+    if (key) for (let j = 0; j < payload.length; j++) payload[j] ^= key[j & 3];
+    out.push({ op: b0 & 15, fin: !!(b0 & 0x80), masked, payload });
+    i = off + n;
+  }
+  return out;
+}
+
+const open: Socket[] = [];
+afterEach(() => { for (const s of open.splice(0)) s.destroy(); });
+/** Two connected sockets. */
+async function pair(): Promise<[Socket, Socket]> {
+  const srv = createServer();
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const accepted = new Promise<Socket>((r) => srv.once('connection', r));
+  const a = connect(port, '127.0.0.1');
+  const b = await accepted;
+  srv.close();
+  await new Promise((r) => a.once('connect', r));
+  open.push(a, b);
+  return [a, b];
+}
+/** Collects what a socket receives. */
+const sink = (s: Socket) => { const got: Buffer[] = []; s.on('data', (d) => got.push(Buffer.from(d))); return { all: () => Buffer.concat(got), closed: new Promise((r) => s.once('close', r)) }; };
+const until = async (f: () => boolean, ms = 3000) => { for (const end = Date.now() + ms; !f() && Date.now() < end;) await Bun.sleep(5); return f(); };
+const ANSWER = 'HTTP/1.1 101 WebSocket Protocol Handshake\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n';
+
+
+/** A stand-in for the connection's discovery session (watchTargets): ready at once unless told
+ *  otherwise, its target map open to the test, and a way to end it. */
+function fakeWatch(readyNow = true) {
+  const w = { targets: new Map<string, Target>(), ready: () => {}, lose: (_why: string) => {}, closed: false };
+  const watch: Watch = (_port, onReady, onLost) => {
+    w.ready = onReady; w.lose = onLost;
+    if (readyNow) queueMicrotask(onReady);
+    return { targets: w.targets, close: () => { w.closed = true; } };
+  };
+  return { w, watch };
+}
+
+async function rig(fastAnswers: boolean) {
+  const [client, proxyClient] = await pair();
+  const [proxyUp, chromium] = await pair();
+  filter.relay(proxyClient, proxyUp, Buffer.alloc(0), () => {}, { watch: fakeWatch().watch, prove: async () => true, fastAnswers });
+  const atClient = sink(client), atChromium = sink(chromium);
+  chromium.write(ANSWER);
+  await until(() => atClient.all().length >= ANSWER.length);
+  return { client, chromium, atClient, atChromium, framesAtClient: () => readFrames(atClient.all().subarray(ANSWER.length)), framesAtChromium: () => readFrames(atChromium.all()) };
+}
+
+test('answerPassesAsIs: Chromium\'s answers, and nothing else', () => {
+  // A string value naming "method" is written escaped (\"method\"), never as the key's bytes.
+  const yes = ['{"id":1,"result":{}}', '{"id":2000000001,"error":{"code":-32000,"message":"x"}}', '{"id":7,"result":{"data":"AAAA"},"sessionId":"S"}',
+    '{"id":3,"result":{"note":"a \\"method\\" in a string"}}'];
+  for (const s of yes) expect(filter.answerPassesAsIs(Buffer.from(s))).toBe(true);
+  const no = [
+    '{"method":"Network.requestWillBeSent","params":{}}', // an event
+    '{"id":3,"result":{"x":1},"method":"Network.requestWillBeSentExtraInfo","params":{}}', // "method" anywhere: read as before
+    ' {"id":1,"result":{}}', '{"id" :1,"result":{}}', '{"id":"1","result":{}}', '{"id":,"result":{}}', '{"ids":1,"result":{}}',
+    '{"id":1}', '{"id":1', '[{"id":1,"result":{}}]', '',
+  ];
+  for (const s of no) expect([s, filter.answerPassesAsIs(Buffer.from(s))]).toEqual([s, false]);
+  // Every one it lets through is one event() hands back unchanged.
+  for (const s of yes) expect(filter.event(s, new Map())).toBe(s);
+});
+
+test('relay with fastAnswers: a large answer passes byte for byte, and a cookie event is still cut', async () => {
+  const r = await rig(true);
+  const big = Buffer.from(JSON.stringify({ id: 5, result: { data: 'A'.repeat(6 * 1024 * 1024) }, sessionId: 'S' }));
+  const bigFrame = wsFrame(1, big);
+  for (let i = 0; i < bigFrame.length; i += 65536) r.chromium.write(bigFrame.subarray(i, i + 65536));
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Network.requestWillBeSentExtraInfo', params: { requestId: '1', headers: { Cookie: SECRET } } })));
+  // An answer that names a method somewhere (as no Chromium answer does) is read as before.
+  r.chromium.write(wsFrame(1, JSON.stringify({ id: 6, result: {}, method: 'Network.responseReceivedExtraInfo', params: { requestId: '2', headers: { 'Set-Cookie': SECRET } } })));
+  await until(() => r.framesAtClient().length >= 3, 10_000);
+  const got = r.framesAtClient();
+  expect(r.atClient.all().subarray(ANSWER.length, ANSWER.length + bigFrame.length).equals(bigFrame)).toBe(true);
+  expect(JSON.parse(got[1].payload.toString())).toEqual({ method: 'Network.requestWillBeSentExtraInfo', params: { requestId: '1', headers: {} } });
+  expect(got[2].payload.toString()).not.toContain(SECRET);
+});
+
+test('relay with fastAnswers: the answer to a Page.getNavigationHistory the filter asked for is still read', async () => {
+  const r = await rig(true);
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'W', targetInfo: { targetId: 'W', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } })));
+  await until(() => r.framesAtClient().length >= 1);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 1, method: 'Page.getNavigationHistory', sessionId: 'W' }), { mask: true }));
+  await until(() => r.framesAtChromium().length >= 1);
+  r.chromium.write(wsFrame(1, JSON.stringify({ id: 1, result: { currentIndex: 0, entries: [{ id: 11, url: 'https://a.example/' }, { id: 12, url: 'https://b.example/' }] }, sessionId: 'W' })));
+  await until(() => r.framesAtClient().length >= 2);
+  // The entries it read are the ones the session may step to: 12 passes, 99 is refused.
+  r.client.write(wsFrame(1, JSON.stringify({ id: 2, method: 'Page.navigateToHistoryEntry', params: { entryId: 12 }, sessionId: 'W' }), { mask: true }));
+  r.client.write(wsFrame(1, JSON.stringify({ id: 3, method: 'Page.navigateToHistoryEntry', params: { entryId: 99 }, sessionId: 'W' }), { mask: true }));
+  await until(() => r.framesAtChromium().length >= 2 && r.framesAtClient().length >= 3);
+  await Bun.sleep(50);
+  expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([1, 2]);
+  expect(JSON.parse(r.framesAtClient()[2].payload.toString())).toMatchObject({ id: 3, error: {} });
+});
+
+test('relay without fastAnswers (the default) still passes a large answer byte for byte', async () => {
+  const r = await rig(false);
+  const big = Buffer.from(JSON.stringify({ id: 5, result: { data: 'B'.repeat(1024 * 1024) } }));
+  const bigFrame = wsFrame(1, big);
+  r.chromium.write(bigFrame);
+  await until(() => r.framesAtClient().length >= 1, 10_000);
+  expect(r.atClient.all().subarray(ANSWER.length, ANSWER.length + bigFrame.length).equals(bigFrame)).toBe(true);
+});

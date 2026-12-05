@@ -110,6 +110,10 @@ export const CDP_ACCESS_ENV = 'PT_BROWSER_CDP_ACCESS';
  *  pages can tell a client is attached (guest/cdp-proxy.cjs part 4). A PT_BROWSER_ name, so a
  *  guest restored from the template's image exports it before the proxy starts (CAPTURE_HOLD). */
 export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
+/** Browser action speed (config.ts browserActionSpeedEnabled): '1' in a create's env turns on the CDP
+ *  proxy's part 6 (guest/cdp-proxy.cjs), read once at its start, which a restored guest makes with
+ *  the create's env. */
+export const ACTION_SPEED_ENV = 'PT_BROWSER_ACTION_SPEED';
 /** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
  *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
  *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
