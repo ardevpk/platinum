@@ -35,7 +35,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `locale` | the country's first language | BCP 47 locale, such as `de-DE`. |
 | `platform` | `linux` | `linux` (the browser's real OS), `windows` or `mac`. |
 
-The fingerprint is drawn from the [saved profile](browsers-profiles.md) when you pass `profile_id`, and from the browser otherwise. So every browser you start from one profile is the same machine. A [headful](browsers.md#choose-headless-or-headful) browser presents its 1920x1080 screen; the rest of the fingerprint applies.
+The fingerprint is drawn from the [saved profile](browsers-profiles.md) when you pass `profile_id`, and from the browser otherwise. So every browser you start from one profile is the same machine. A [headful](browsers.md#choose-headless-or-headful) browser presents its 1920x1080 screen; the rest of the fingerprint applies. A page your client opens with its URL in one step (CDP's `Target.createTarget` with a `url`) whose first document has no request of its own, a `data:` URL or one a service worker answers, can run that document before the fingerprint is in place.
 
 Pass `"fingerprint": false` if your client applies a fingerprint of its own.
 
