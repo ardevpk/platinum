@@ -579,33 +579,56 @@ func (v *Volume) dropLocked(n *Node) {
 // flushIdle uploads every write-back with no open handle and no write for
 // `idle` (and any not written for 5x that, open or not), then drops the
 // clean ones. force: everything dirty now (unmount).
-func (v *Volume) flushIdle(force bool) (failed int) {
+func (v *Volume) flushIdle(force bool) int {
 	v.dmu.Lock()
 	ns := make([]*Node, 0, len(v.dirty))
 	for n := range v.dirty {
 		ns = append(ns, n)
 	}
 	v.dmu.Unlock()
-	for _, n := range ns {
-		n.wmu.Lock()
-		wb := n.wb
-		switch {
-		case wb == nil:
-			v.dmu.Lock()
-			delete(v.dirty, n)
-			v.dmu.Unlock()
-		case wb.dirty && (force || (time.Now().After(wb.retryAt) &&
-			((wb.refs == 0 && time.Since(wb.last) >= v.idle) || time.Since(wb.last) >= 5*v.idle))):
-			if err := v.flushLocked(n); err != nil {
-				failed++
+	// as many uploads at once as the API allows requests in flight
+	var nfail atomic.Int64
+	var wg sync.WaitGroup
+	work := make(chan *Node)
+	for i := 0; i < cap(v.api.sem); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := range work {
+				if !v.flushIfIdle(n, force) {
+					nfail.Add(1)
+				}
 			}
-		}
-		if wb != nil && !wb.dirty && wb.refs == 0 {
-			v.dropLocked(n)
-		}
-		n.wmu.Unlock()
+		}()
 	}
-	return failed
+	for _, n := range ns {
+		work <- n
+	}
+	close(work)
+	wg.Wait()
+	return int(nfail.Load())
+}
+
+// flushIfIdle is flushIdle for one node; false when its upload failed.
+func (v *Volume) flushIfIdle(n *Node, force bool) bool {
+	n.wmu.Lock()
+	defer n.wmu.Unlock()
+	wb := n.wb
+	ok := true
+	switch {
+	case wb == nil:
+		v.dmu.Lock()
+		delete(v.dirty, n)
+		v.dmu.Unlock()
+		return true
+	case wb.dirty && (force || (time.Now().After(wb.retryAt) &&
+		((wb.refs == 0 && time.Since(wb.last) >= v.idle) || time.Since(wb.last) >= 5*v.idle))):
+		ok = v.flushLocked(n) == nil
+	}
+	if !wb.dirty && wb.refs == 0 {
+		v.dropLocked(n)
+	}
+	return ok
 }
 
 // Flusher runs flushIdle until ctx ends.
