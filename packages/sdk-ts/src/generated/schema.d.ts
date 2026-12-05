@@ -2170,6 +2170,12 @@ export interface components {
             /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization. */
             screen_url: string | null;
             expires_at: string;
+            /** @description Only on a link limited to origins: the origins as you named them, each written as its origin. */
+            allowed_origins?: string[];
+            /** @description Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+            allow_subdomains?: boolean;
+            /** @description Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it). */
+            origin_rules?: string[];
         };
         /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
         BrowserHandoff: {
@@ -9303,6 +9309,13 @@ export interface operations {
                      * @default 3600
                      */
                     ttl_seconds?: number;
+                    /** @description control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins (e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link's own address bar that would leave them is stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser's guest, not by the page. Frames inside an allowed page are not limited. The agent's own CDP connection is not limited. Omitted: no limit. */
+                    allowed_origins?: string[];
+                    /**
+                     * @description With allowed_origins: allow each origin's site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.
+                     * @default false
+                     */
+                    allow_subdomains?: boolean;
                 };
             };
         };

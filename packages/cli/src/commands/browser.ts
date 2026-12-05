@@ -276,6 +276,8 @@ const liveUrl = defineCommand({
     mode: { type: 'string', description: 'view (default), control, or drive (also opens, closes and moves tabs)' },
     ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
+    'allowed-origins': { type: 'string', description: 'control or drive: comma-separated http(s) origins the browser\'s pages stay on while the link is connected' },
+    'allow-subdomains': { type: 'boolean', description: 'With --allowed-origins: also each origin\'s site and every host under it' },
     screen: { type: 'boolean', description: 'Print the display stream\'s URL (RFB in a WebSocket; headful browsers) instead of the page' },
   },
   run: handler(async (ctx, args) => {
@@ -283,6 +285,9 @@ const liveUrl = defineCommand({
     const mode = oneOf('mode', args.mode, ['view', 'control', 'drive']);
     if (mode) body.mode = mode;
     if (args.ttl) body.ttl_seconds = Number(args.ttl);
+    const origins = args['allowed-origins'];
+    if (origins !== undefined) body.allowed_origins = String(origins).split(',').map((o) => o.trim()).filter(Boolean);
+    if (args['allow-subdomains']) body.allow_subdomains = true;
     printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp, !!args.screen);
   }),
 });
