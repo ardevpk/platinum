@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  CHECKS, checkVerdict, parseBotd, parseBrowserscan, parseCfChallenge, parseCreepjs, parseDabi, parseFpdemo,
+  CHECKS, checkVerdict, creepjsFingerprint, parseBotd, parseBrowserscan, parseCfChallenge, parseCreepjs, parseDabi, parseFpdemo,
   parseIphey, parsePixelscan, parseSannysoft, parseTurnstile, score, type Attempt, type Capture,
 } from './checks.ts';
 import { Api, readKey, scrub } from './api.ts';
@@ -41,11 +41,31 @@ describe('sannysoft', () => {
 });
 
 describe('creepjs', () => {
-  test('0% headless and 0% stealth pass; like-headless is reported, not gating', () => {
-    const r = parseCreepjs(fx('creepjs-pass'));
+  // What creepjsFingerprint reads off window.Fingerprint once the page is done: the saved page texts
+  // predate it, so the tests hand it in.
+  const clean = { lies: 0, extension: null };
+  test('0% headless, 0% stealth and no lie pass; like-headless is reported, not gating', () => {
+    const r = parseCreepjs({ ...fx('creepjs-pass'), extra: clean });
     expect(r.verdict).toBe('PASS');
     expect(r.metrics).toEqual({ headless: 0, stealth: 0, lies: 0, like_headless: 38 });
     expect(r.signals).toEqual(['like-headless 38%']);
+  });
+  test('lies and a named extension fail with both percentages at 0 (Dev, 2026-12-04: 204 lies, "puppeteer-extra")', () => {
+    // The page prints no lie count any more; it read PASS while CreepJS counted 204.
+    const text = '38% like headless: a\n0% headless: b\n0% stealth: c\nResistance0003dc15\nprivacy: unknown\nextension: puppeteer-extra\n621.20ms';
+    expect(parseCreepjs({ text, extra: { lies: 204, extension: 'puppeteer-extra' } })).toEqual({
+      verdict: 'FAIL', signals: ['like-headless 38%', 'lies 204', 'extension puppeteer-extra'], metrics: { headless: 0, stealth: 0, lies: 204, like_headless: 38 },
+    });
+    // The extension alone, read off the text where the global names none.
+    expect(parseCreepjs({ text, extra: clean }).signals).toEqual(['like-headless 38%', 'extension puppeteer-extra']);
+  });
+  test('0% and 0% with the lie count not yet set is no verdict; an unknown extension is none', () => {
+    expect(parseCreepjs(fx('creepjs-pass')).verdict).toBeNull();
+    expect(parseCreepjs({ ...fx('creepjs-pass'), extra: null }).verdict).toBeNull();
+    expect(fx('creepjs-pass').text).toContain('extension: unknown');
+  });
+  test('the check reads window.Fingerprint, in either client\'s world', () => {
+    expect(CHECKS.find((c) => c.id === 'creepjs')!.extract).toBe(creepjsFingerprint);
   });
   test('any headless % fails', () => {
     const r = parseCreepjs(fx('creepjs-fail'));

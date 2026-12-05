@@ -1,0 +1,106 @@
+"""Browsers: what a page reads of a browser is what it reads of Chrome (camouflage wave 3).
+
+On Dev (2026-12-04) every browser gave itself away to a page's own script:
+  - CreepJS counted 204 lies and named the browser "puppeteer-extra": Function.prototype.toString's
+    error had lost the native frame "at Function.toString (<anonymous>)" (guest/stealth.cjs).
+  - Five Chromium switches were page-visible: a popup and unmuted audio with no gesture, a 0 px
+    scrollbar, no history rate limit, unpartitioned third-party storage; and WebMCPTesting put
+    ModelContext and WebMCPEvent on every page (image.ts CHROMIUM_FLAGS).
+  - WebGL reported SwiftShader's limits under a real GPU's name, and the cores were 4 to 16 on a
+    2-vCPU guest.
+The check creates a browser as a customer does (the default Linux fingerprint), opens a page whose
+own script reads each of these with no gesture, then evaluates once as Playwright does (userGesture),
+and asserts the Chrome answer for each. The browser is deleted.
+"""
+import os
+import urllib.parse
+
+from checks_browsers import _Cdp, _resolves, browsers_on, failure_metric
+from core import Fail, Skip, check
+
+# The page's own script: no gesture, no client domain. Results in window.__pt (a promise: audio).
+PAGE = "data:text/html," + urllib.parse.quote("""<title>giga-camo</title><body><script>
+window.__pt = (async () => {
+  const r = {};
+  const line = (f) => { try { f(); return 'no error'; } catch (e) { return e.stack.split('\\n')[1].trim(); } };
+  r.toStringFrame = line(() => Object.create(Math.max).toString());
+  r.proxyFrame = line(() => Object.create(new Proxy(Math.max, {})).toString());
+  // CreepJS's "failed object toString error" over the APIs it probes first: none may lie.
+  const fns = [Function.prototype.toString, Math.max, Date.prototype.getTime, HTMLCanvasElement.prototype.toDataURL,
+    WebGLRenderingContext.prototype.getParameter, ...['platform', 'deviceMemory', 'hardwareConcurrency', 'userAgent']
+      .map((k) => Object.getOwnPropertyDescriptor(Navigator.prototype, k).get)];
+  r.lies = fns.filter((f) => !/^at Function\\.toString /.test(line(() => Object.create(f).toString()))).length;
+  const d = document.createElement('div'); d.style.cssText = 'width:100px;height:100px;overflow:scroll'; document.body.append(d);
+  r.scrollbar = d.offsetWidth - d.clientWidth; d.remove();
+  r.popup = window.open('about:blank', '', 'width=10,height=10') ? 'opened' : 'blocked';
+  r.audio = await new Audio('data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=').play().then(() => 'played', (e) => e.name);
+  r.webmcp = Object.getOwnPropertyNames(window).filter((k) => /ModelContext|WebMCP/.test(k));
+  const gl = document.createElement('canvas').getContext('webgl');
+  r.maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  r.mediumpBits = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.MEDIUM_FLOAT).precision;
+  r.renderer = gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL);
+  r.cores = navigator.hardwareConcurrency;
+  return r;
+})();
+</script>""")
+# The guest of a template from before this change still carries the switches.
+_OLD_GUEST = "grep -c -- --disable-popup-blocking /run/pt-browser/chromium.flags 2>/dev/null; true"
+
+
+@check("browsers.camouflage_page", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_camouflage_page(ctx):
+    """A page's own script reads Chrome's answers: native toString frames, no lie, a blocked popup and
+    autoplay, a 15 px scrollbar, no WebMCP globals, a real GPU's WebGL limits and precision, 4 cores;
+    an evaluate with userGesture (Playwright's) still opens a popup."""
+    with browsers_on(ctx), failure_metric(ctx):
+        ctx.reserve()
+        code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-camo-{os.urandom(4).hex()}"}, timeout=240, retry_503=False)
+        if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
+            raise Skip("the browser template is not built on this target")
+        sid = made.get("sandbox_id") if isinstance(made, dict) else None
+        if sid:
+            ctx.adopt(sid)
+        try:
+            if code != 201 or not isinstance(made, dict) or made.get("status") != "running" or not sid:
+                raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:160]}")
+            if ctx.exec(sid, _OLD_GUEST)[0].strip() not in ("", "0"):
+                raise Skip("the browser runs a template from before the automation switches were dropped (the current one is building)")
+            url = made.get("cdp_url") or ""
+            if not url.startswith(("wss://", "ws://")):
+                raise Fail(f"create returned cdp_url={url[:24]!r}")
+            if not _resolves(url):
+                raise Skip("the browser's preview host does not resolve from this runner")
+            cdp = _Cdp(url)
+            tid = (cdp.call("Target.createTarget", {"url": PAGE}) or {}).get("targetId")
+            ses = tid and (cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}) or {}).get("sessionId")
+            if not ses:
+                raise Fail("could not open and attach a tab")
+            r = None
+            for _ in range(20):
+                ans = cdp.call("Runtime.evaluate", {"expression": "window.__pt", "awaitPromise": True, "returnByValue": True},
+                               session=ses, timeout=20) or {}
+                r = (ans.get("result") or {}).get("value")
+                if isinstance(r, dict):
+                    break
+            if not isinstance(r, dict):
+                raise Fail("the page's probe gave no answer")
+            ctx.metric("toString_lies", r.get("lies"))
+            want = {"toStringFrame": "at Function.toString (<anonymous>)", "proxyFrame": "at Object.toString (<anonymous>)", "lies": 0,
+                    "scrollbar": 15, "popup": "blocked", "audio": "NotAllowedError", "webmcp": [], "maxTexture": 16384, "mediumpBits": 23,
+                    "cores": 4}
+            bad = {k: r.get(k) for k, v in want.items() if r.get(k) != v}
+            if bad:
+                raise Fail(f"the page read {bad}, want {({k: want[k] for k in bad})}")
+            if "SwiftShader" in str(r.get("renderer")):
+                raise Fail(f"WebGL names its renderer {r.get('renderer')!r}")
+            # Playwright's and Puppeteer's evaluate carries a gesture: its window.open opens.
+            ans = cdp.call("Runtime.evaluate", {"expression": "window.open('about:blank', 'giga-popup') ? 'opened' : 'blocked'",
+                                                "returnByValue": True, "userGesture": True}, session=ses) or {}
+            if (ans.get("result") or {}).get("value") != "opened":
+                raise Fail(f"window.open from an evaluate with userGesture -> {str(ans)[:120]}, want opened")
+            cdp.close()
+        finally:
+            if isinstance(made, dict) and made.get("id"):
+                code, b, _ = ctx.req("DELETE", f"/v1/browsers/{made['id']}", timeout=120)
+                if code not in (200, 404):
+                    raise Fail(f"delete -> {code}: {str(b)[:160]}")

@@ -22,10 +22,87 @@ function ptStealth(fp, inWorker, workerHost) {
   // native ones they wrap. A property is read only when it is the object's own (hasOwn), so none
   // the page puts on Object.prototype is read either.
   const { apply } = Reflect, { getPrototypeOf, getOwnPropertyDescriptor: gopd, defineProperty, hasOwn } = Object;
+  // Once per realm. The CDP proxy can inject this twice into one service worker (it reaches the
+  // worker as the browser's target and as the page's), and a second copy would wrap the first: its
+  // toString called the first one's, whose error it then could not put right (creepjs counted 7
+  // lies in its service worker). The first copy answers this proxy's mark (scriptFor: random per
+  // proxy, never in a page's reach), so a second one stops before it changes anything.
+  const MARK = typeof fp.mark === 'string' && fp.mark ? fp.mark : null;
+  if (MARK) { try { if (apply(Function.prototype.toString, MARK, []) === MARK) return; } catch { /* the native one: the first copy */ } }
   const wget = WeakMap.prototype.get, endsWith = String.prototype.endsWith, slice = Array.prototype.slice;
-  const capture = Error.captureStackTrace, str = String;
+  const capture = Error.captureStackTrace, str = String, E = g.Error, TE = g.TypeError;
   /** Throw e (a wrong receiver's TypeError) with the stack of the call into f, as a native accessor's. */
   const rethrow = (e, f) => { try { capture(e, f); } catch { /* not an object */ } throw e; };
+  /** A TypeError Chromium's own bindings threw (a wrong receiver, a missing or unconvertible
+   *  argument): those come from no frame of their own, so the call into f is where it starts. */
+  const bindingError = (e) => e !== null && typeof e === 'object' && getPrototypeOf(e) === TE.prototype;
+
+  // ── an error as the native function's own ──────────────────────────────────
+  // Every error carries the frames V8 recorded where it was made, which a page reads (its stack,
+  // or the call sites Error.prepareStackTrace is handed). A native function such as
+  // Function.prototype.toString has a frame of its own ("at Function.toString (<anonymous>)"),
+  // first, right above the page's; one of Chromium's accessors has none. So an error from the
+  // native toString called inside ours has that frame and ours under it, and is put right: the
+  // native's frame, then the page's (as many as Error.stackTraceLimit lets V8 record), formatted
+  // the way V8 does it, now. With ours dropped by captureStackTrace alone, the native frame went
+  // too: creepjs read that on every function it probed, 204 "lies", and named it puppeteer-extra.
+  // What is read here is taken now, before any script of the page's: the error stack accessor
+  // every error shares, and how a call site prints.
+  const STACK = (() => { const d = gopd(new E(), 'stack'); return d && d.get && d.set ? d : null; })();
+  /** Run f with the realm's Error.<k> set to v (V8 reads both off it), then put back exactly what
+   *  the page had there: its descriptor, or nothing. A page that froze it keeps it; f does not run. */
+  function withError(k, v, f) {
+    const d = gopd(E, k);
+    if (d && !d.configurable) throw E;
+    defineProperty(E, k, { __proto__: null, value: v, writable: true, enumerable: d ? d.enumerable : false, configurable: true });
+    try { return f(); } finally { if (d) defineProperty(E, k, { __proto__: null, ...d }); else delete E[k]; }
+  }
+  const grab = (_, sites) => sites;
+  /** The call sites V8 recorded for o, as a formatter is handed them; no page code runs. */
+  const sitesOf = (o) => withError('prepareStackTrace', grab, () => apply(STACK.get, o, []));
+  const SITE = (() => { try { const o = {}; capture(o); const s = sitesOf(o)[0]; return { text: s.toString, line: s.getLineNumber }; } catch { return null; } })();
+  /** Error.prototype.toString as V8 heads a stack with it (ErrorUtils::ToString). */
+  const heading = (e) => {
+    const n = e.name, m = e.message;
+    const name = n === undefined ? 'Error' : str(n), msg = m === undefined ? '' : str(m);
+    return !name ? msg : !msg ? name : `${name}: ${msg}`;
+  };
+  /** e, thrown by a native function that `ours` called, with the stack it has when the page calls
+   *  that native function itself. */
+  function asNative(e, ours) {
+    if (!STACK || !SITE || e === null || typeof e !== 'object') return e;
+    const d = gopd(e, 'stack');
+    if (!d || d.get !== STACK.get) return e;
+    // The limit as V8 reads it: a number, cut to an integer (no Math call: the page may have replaced it).
+    const ld = gopd(E, 'stackTraceLimit'), v = ld && ld.value;
+    const n = typeof v !== 'number' || !(v > 0) ? 0 : v >= 2147483647 ? 2147483647 : v - (v % 1);
+    // One frame or none: what V8 recorded already is the native call's (ours is past the limit).
+    if (!(n > 1)) return e;
+    try {
+      const top = sitesOf(e);
+      // The first frame must be the native function's own: no line, as for every builtin.
+      if (!top || !top.length || apply(SITE.line, top[0], []) !== null) { capture(e, ours); return e; }
+      const below = {};
+      const rest = withError('stackTraceLimit', n - 1, () => { capture(below, ours); return sitesOf(below); });
+      const sites = [top[0]];
+      for (let i = 0; i < rest.length; i++) defineProperty(sites, i + 1, { value: rest[i], writable: true, enumerable: true, configurable: true });
+      // The formatter V8 would call (a Get, as V8 makes it), with the error and its call sites.
+      const p = E.prepareStackTrace;
+      let value;
+      if (typeof p === 'function') {
+        try { value = apply(p, E, [e, sites]); } catch { capture(e, ours); return e; }
+      } else {
+        let h; try { h = heading(e); } catch { h = '<error>'; }
+        value = h;
+        for (let i = 0; i < sites.length; i++) value += `\n    at ${apply(SITE.text, sites[i], [])}`;
+      }
+      apply(STACK.set, e, [value]);
+    } catch {
+      // Anything in the way (a formatter the page froze): the stack of the call into ours, as before.
+      try { capture(e, ours); } catch { /* */ }
+    }
+    return e;
+  }
   // Function.prototype.toString answers for each function replaced here with the native
   // function's own text. It is a plain method, not a Proxy: a Proxy is what a prototype-cycle test
   // finds (setPrototypeOf through it does not see the cycle, so the lookup recurses until a
@@ -43,11 +120,15 @@ function ptStealth(fp, inWorker, workerHost) {
   const native = new WeakMap();
   const fnToString = Function.prototype.toString;
   const toString = { toString() {
+    if (MARK !== null && this === MARK) return MARK;
+    // WeakMap#get takes any key (a non-object one is simply not there), so it never throws.
+    const t = apply(wget, native, [this]);
+    if (t !== undefined) return t;
+    let text;
+    // A receiver that is no function: the native's own TypeError, with the native's own stack.
+    try { text = apply(fnToString, this, []); } catch (e) { throw asNative(e, toString); }
+    if (apply(endsWith, text, ['[native code] }'])) return text;
     try {
-      const t = apply(wget, native, [this]);
-      if (t !== undefined) return t;
-      const text = apply(fnToString, this, []);
-      if (apply(endsWith, text, ['[native code] }'])) return text;
       const p = getPrototypeOf(this);
       const d = p && gopd(p, 'toString');
       const theirs = d && d.value;
@@ -71,13 +152,15 @@ function ptStealth(fp, inWorker, workerHost) {
     native.set(nf, apply(fnToString, orig, []));
     defineProperty(proto, prop, { ...d, get: nf });
   };
-  /** Replace a method on proto, keeping its name, length and toString. */
+  /** Replace a method on proto, keeping its name, length and toString. A TypeError of Chromium's
+   *  bindings (a wrong receiver, a missing argument) gets the stack of the call into it, as the
+   *  native method's has: none of ours. */
   const method = (proto, prop, make) => {
     const d = proto && gopd(proto, prop);
     if (!d || typeof d.value !== 'function') return;
     const orig = d.value;
     const impl = make(orig);
-    const fn = { [prop](...a) { return apply(impl, this, a); } }[prop];
+    const fn = { [prop](...a) { try { return apply(impl, this, a); } catch (e) { if (bindingError(e)) rethrow(e, fn); throw e; } } }[prop];
     defineProperty(fn, 'length', { value: orig.length });
     native.set(fn, apply(fnToString, orig, []));
     defineProperty(proto, prop, { ...d, value: fn });
@@ -102,18 +185,94 @@ function ptStealth(fp, inWorker, workerHost) {
   // only for those (scriptFor): a Linux fingerprint's is Chromium's own everywhere.
   if (fp.platform) getter(nav && nav.prototype, 'platform', (orig) => function () { apply(orig, this, []); return fp.platform; });
 
-  // WebGL: only the two unmasked strings (WEBGL_debug_renderer_info). The guest renders with
-  // SwiftShader, whose name every detector knows; its limits and pixels are left as they are.
+  // WebGL: the two unmasked strings (WEBGL_debug_renderer_info), and what Chrome's WebGL reports on
+  // that GPU where the guest's renderer (SwiftShader, on the CPU) reports its own: the limits a
+  // getParameter answers, every shader precision, the extensions (webglProfile.ts says which, and
+  // where each figure is from). Its pixels and its speed are left as they are.
   if (fp.webgl) {
-    const UNMASKED_VENDOR = 0x9245, UNMASKED_RENDERER = 0x9246;
+    const W = fp.webgl, params = W.params || {}, hidden = { __proto__: null }, lower = String.prototype.toLowerCase;
+    for (const x of W.hide || []) hidden[apply(lower, x, [])] = true;
+    const I32 = g.Int32Array, F32 = g.Float32Array, wset = WeakMap.prototype.set;
+    const UNMASKED_VENDOR = 0x9245, UNMASKED_RENDERER = 0x9246, STENCIL_BITS = 0x0d57, FRAMEBUFFER_BINDING = 0x8ca6, VIEWPORT_DIMS = 0x0d3a;
+    // getShaderPrecisionFormat's answers, by the object it returned: [rangeMin, rangeMax, precision].
+    const precision = new WeakMap();
     for (const C of [g.WebGLRenderingContext, g.WebGL2RenderingContext]) {
-      method(C && C.prototype, 'getParameter', (orig) => function (p) {
-        const v = apply(orig, this, [p]);
-        if (p === UNMASKED_VENDOR && typeof v === 'string') return fp.webgl.vendor;
-        if (p === UNMASKED_RENDERER && typeof v === 'string') return fp.webgl.renderer;
-        return v;
+      const P = C && C.prototype;
+      const lost = P && gopd(P, 'isContextLost'), isLost = lost && lost.value;
+      method(P, 'getParameter', (orig) => function (...a) {
+        // Chromium's own first: a wrong receiver, no argument or a lost context answer as they do.
+        const v = apply(orig, this, a);
+        const p = a[0];
+        if (typeof p !== 'number' || v === null) return v;
+        if (p === UNMASKED_VENDOR && typeof v === 'string') return W.vendor;
+        if (p === UNMASKED_RENDERER && typeof v === 'string') return W.renderer;
+        if (!hasOwn(params, p)) return v;
+        // The default framebuffer's stencil only: a page's own framebuffer has what it attached.
+        if (p === STENCIL_BITS && apply(orig, this, [FRAMEBUFFER_BINDING]) !== null) return v;
+        const x = params[p];
+        if (typeof x === 'number') return x;
+        // A fresh typed array each call, as Chromium's: Int32Array for the viewport, else Float32Array.
+        const out = new (p === VIEWPORT_DIMS ? I32 : F32)(2);
+        out[0] = x[0]; out[1] = x[1];
+        return out;
       });
+      if (W.hide && W.hide.length) {
+        // A hidden extension is neither listed nor turned on (turning one on would add its formats
+        // to COMPRESSED_TEXTURE_FORMATS). Names compare as getExtension compares them, ignoring case.
+        method(P, 'getSupportedExtensions', (orig) => function (...a) {
+          const list = apply(orig, this, a);
+          if (!list) return list;
+          let j = 0;
+          for (let i = 0; i < list.length; i++) if (!hidden[apply(lower, list[i], [])]) list[j++] = list[i];
+          list.length = j;
+          return list;
+        });
+        method(P, 'getExtension', (orig) => function (...a) {
+          if (a.length && typeof a[0] === 'string' && hidden[apply(lower, a[0], [])]) { apply(isLost, this, []); return null; }
+          return apply(orig, this, a);
+        });
+      }
+      if (W.ieee) {
+        method(P, 'getShaderPrecisionFormat', (orig) => function (...a) {
+          const f = apply(orig, this, a);
+          // Float types are 0x8DF0 to 0x8DF2, int types 0x8DF3 to 0x8DF5; anything else gave null.
+          if (f && typeof a[1] === 'number') apply(wset, precision, [f, a[1] >= 0x8df3 ? [31, 30, 0] : [127, 127, 23]]);
+          return f;
+        });
+      }
     }
+    const SPF = W.ieee && g.WebGLShaderPrecisionFormat && g.WebGLShaderPrecisionFormat.prototype;
+    const fields = ['rangeMin', 'rangeMax', 'precision'];
+    for (let i = 0; i < 3; i++) {
+      getter(SPF, fields[i], (orig) => function () { const v = apply(orig, this, []); const o = apply(wget, precision, [this]); return o ? o[i] : v; });
+    }
+  }
+
+  // performance.memory and console.memory (one MemoryInfo prototype, a page's only): the heap limit
+  // of the machine the fingerprint is (fingerprint.ts heapLimitFor), not the guest's 2 GiB one. A
+  // process not locked to a site (a top-level about:blank or data: page) is given its figures in
+  // Blink's buckets (memory_info.cc QuantizeMemorySize), so this is too when Chromium's own is.
+  if (!inWorker && fp.jsHeapSizeLimit && g.performance) {
+    let MI = null;
+    try { const m = g.performance.memory; MI = m && getPrototypeOf(m); } catch { /* none */ }
+    const quantize = buckets();
+    getter(MI, 'jsHeapSizeLimit', (orig) => function () {
+      const v = apply(orig, this, []);
+      return quantize(v) === v ? quantize(fp.jsHeapSizeLimit) : fp.jsHeapSizeLimit;
+    });
+  }
+  /** Blink's QuantizeMemorySize: 100 buckets from 10 MB to 4 GB, 3 significant digits, in float. */
+  function buckets() {
+    const fr = Math.fround, list = [];
+    let size = fr(10000000), pow10 = 100000000, step = 100000;
+    const scale = fr(Math.exp(Math.log(fr(4000000000) / size) / 100));
+    for (let i = 0; i < 100; i++) {
+      const cur = Math.floor(size);
+      list[i] = cur - (cur % step);
+      size = fr(size * scale);
+      if (size >= pow10) { pow10 *= 10; step *= 10; }
+    }
+    return (x) => { for (let i = 0; i < 100; i++) if (x <= list[i]) return list[i]; return list[99]; };
   }
 
   // navigator.connection: headless Chromium has no network quality estimate (rtt 0). A CDP
@@ -160,23 +319,27 @@ function ptStealth(fp, inWorker, workerHost) {
       return '';
     };
     let busy = false;
+    // Errors with the stack of the call into the function (Blink's have no frame of their own), or
+    // none at all for the one a dismissed share sheet gives later.
+    const at = (err, f) => { try { capture(err, f); } catch { /* */ } return err; };
     const fns = {
       share(...a) {
         const data = a[0];
-        if (!isNav(this)) return P.reject(new TE(fail('Illegal invocation')));
-        if (!allowed()) return P.reject(new DE(fail('Permission denied'), 'NotAllowedError'));
-        if (busy) return P.reject(new DE(fail('An earlier share has not yet completed.'), 'InvalidStateError'));
+        const no = (err) => P.reject(at(err, fns.share));
+        if (!isNav(this)) return no(new TE(fail('Illegal invocation')));
+        if (!allowed()) return no(new DE(fail('Permission denied'), 'NotAllowedError'));
+        if (busy) return no(new DE(fail('An earlier share has not yet completed.'), 'InvalidStateError'));
         const w = why(data);
-        if (w) return P.reject(new TE(fail(w)));
-        if (!apply(active, apply(activation, nav, []), [])) return P.reject(new DE(fail('Must be handling a user gesture to perform a share request.'), 'NotAllowedError'));
+        if (w) return no(new TE(fail(w)));
+        if (!apply(active, apply(activation, nav, []), [])) return no(new DE(fail('Must be handling a user gesture to perform a share request.'), 'NotAllowedError'));
         busy = true;
-        return new P((_, reject) => later(() => { busy = false; reject(new DE('Share canceled', 'AbortError')); }, 1500 + rnd() * 2500));
+        return new P((_, reject) => later(function dismissed() { busy = false; reject(at(new DE('Share canceled', 'AbortError'), dismissed)); }, 1500 + rnd() * 2500));
       },
       canShare(...a) {
         const data = a[0];
-        if (!isNav(this)) throw new TE('Illegal invocation');
+        if (!isNav(this)) throw at(new TE('Illegal invocation'), fns.canShare);
         const w = why(data);
-        if (w === NOT_DATA) throw new TE(fail(w, 'canShare'));
+        if (w === NOT_DATA) throw at(new TE(fail(w, 'canShare')), fns.canShare);
         return !w;
       },
     };
@@ -262,8 +425,10 @@ function ptStealth(fp, inWorker, workerHost) {
 /** The init script for one kind of global (what cdp-proxy.cjs injects): the fingerprint's
  *  values only, as JSON. The platform only when it is not the guest's own (Linux). consoleGuard
  *  only for a browser created with console_events (cdp-proxy.cjs part 4). */
+/** This proxy's mark (ptStealth's once-per-realm check): random, so no page can know it. */
+const MARK = require('crypto').randomBytes(16).toString('hex');
 const scriptFor = (f, inWorker, consoleGuard) => `(${ptStealth.toString()})(${JSON.stringify({
-  deviceMemory: f?.deviceMemory, webgl: f?.webgl, voices: f?.voices, network: f?.network,
-  platform: f && f.platform !== 'linux' ? f.navigatorPlatform : undefined, consoleGuard,
+  deviceMemory: f?.deviceMemory, jsHeapSizeLimit: f?.jsHeapSizeLimit, webgl: f?.webgl, voices: f?.voices, network: f?.network,
+  platform: f && f.platform !== 'linux' ? f.navigatorPlatform : undefined, consoleGuard, mark: MARK,
 })}, ${inWorker});`;
 if (typeof module !== 'undefined') module.exports = { ptStealth, scriptFor };

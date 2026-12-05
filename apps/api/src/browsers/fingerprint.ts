@@ -18,6 +18,7 @@
 //     console use (guest/cdp-proxy.cjs part 4), unless the browser was created with console_events.
 
 import { createHash } from 'node:crypto';
+import { type WebglProfile, webglProfileFor } from './webglProfile';
 
 /** Bump on any change to the tables or the draw: fingerprints drawn before it change. */
 export const FINGERPRINT_VERSION = 1;
@@ -66,7 +67,11 @@ export type Fingerprint = {
   window: { width: number; height: number };
   hardwareConcurrency: number;
   deviceMemory: number;
-  webgl: { vendor: string; renderer: string };
+  /** performance.memory.jsHeapSizeLimit: V8's heap limit on a machine of deviceMemory's size
+   *  (heapLimitFor). The guest's own (987 MiB on 2 GiB) says a 2 GiB machine. */
+  jsHeapSizeLimit: number;
+  /** The unmasked WebGL strings, and what Chrome's WebGL reports on that GPU (webglProfile.ts). */
+  webgl: { vendor: string; renderer: string } & Partial<WebglProfile>;
   /** navigator.connection: the network's RTT (ms) and downlink (Mbit/s), the effective type of
    *  that RTT, and what a page reads of them on each site (`sites`, siteFigures). */
   network: { rtt: number; downlink: number; effectiveType: string; sites: [number, number][] };
@@ -158,20 +163,53 @@ function voicesFor(platform: Platform, locale: string): Fingerprint['voices'] {
     .map((v) => v.name === lead?.name ? { ...v, default: true } : v);
 }
 
-const CORES: readonly (readonly [number, number])[] = [[4, 25], [8, 40], [12, 15], [16, 20]];
+// Cores: what a page measures. The guest has 2 vCPUs, and a page that times the same work in 1 to 8
+// workers sees them: 2, 4 and 8 workers finish 1.6 to 2.0 times the work of one (Dev, 2026-12-04),
+// where 8 or more cores finish 4 times as much and more. 4 is a 2-core, 4-thread laptop's (whose
+// second threads add a quarter), the CPU every drawn Windows and Linux GPU below ships with
+// (Intel HD and UHD 620: Core i3/i5 of 7th and 8th generation; GTX 1650: desktop Core i3-9100F;
+// Radeon Vega 3: Ryzen 3 3200U; Renoir: Ryzen 3 4300U). Every Apple M1 to M3 has 8, whatever the
+// timing says. Same label as before, so a draw of 4 stays 4.
+const CORES: Record<Platform, readonly (readonly [number, number])[]> = { windows: [[4, 1]], linux: [[4, 1]], mac: [[8, 1]] };
 const MEMORY: readonly (readonly [number, number])[] = [[8, 85], [4, 15]];
+/** The memory an 8 or 4 GB machine reports in MiB (less what its firmware and integrated GPU keep):
+ *  Chrome rounds it to deviceMemory (the nearer power of two), V8 sizes its heap from it. */
+const PHYSICAL_MIB: Record<number, [number, number]> = { 8: [7700, 8050], 4: [3750, 3990] };
 
-// Unmasked WebGL vendor and renderer as Chrome reports them on each platform's usual GPUs.
+/**
+ * performance.memory.jsHeapSizeLimit on a 64-bit desktop Chrome with this much memory: V8's
+ * Heap::MaxReserved() as Chrome 155 configures it (v8 heap.cc, ResourceConstraints::ConfigureDefaults
+ * from the physical memory; the scavenger's three semispaces). The old generation is half the
+ * memory, from 256 MiB to 4 GiB; a semispace is a 32nd of a quarter of it, from 2 to 32 MiB,
+ * rounded up to a page (256 KiB) and then to a power of two. Checked against Chrome 155 itself:
+ * 33288936 kB of memory gave 4395630592 (a dev box), and the guest's 1034944512 (Dev) is what this
+ * gives for its 1878 MiB.
+ */
+export function heapLimitFor(physicalBytes: number): number {
+  const KiB = 1024, MiB = 1024 * KiB, GiB = 1024 * MiB, page = 256 * KiB;
+  const up = (x: number, to: number) => Math.ceil(x / to) * to;
+  const old = up(Math.min(Math.max(Math.floor(physicalBytes / 2), 256 * MiB), 4 * GiB), page);
+  const semi0 = up(Math.min(Math.max(Math.floor(Math.floor(physicalBytes / 4) / 32), 2 * MiB), 32 * MiB), page);
+  const semi = 2 ** Math.ceil(Math.log2(semi0));
+  return 3 * semi + old;
+}
+
+// Unmasked WebGL vendor and renderer as Chrome reports them on each platform's usual GPUs. Chosen to
+// agree with the cores above (a 2-core, 4-thread CPU ships with each) and, on Linux, with WebGPU:
+// Chrome 155 on Linux gives an adapter only on Intel Gen12+ and NVIDIA (gpu/config
+// software_rendering_list.json, entry 186), and the guest has none, so the Linux GPUs are Gen9 Intel
+// and AMD, where Chrome's navigator.gpu.requestAdapter() resolves null too. Same weights as before,
+// so a profile that drew a row draws the row in its place.
 const GPUS: Record<Platform, readonly (readonly [{ vendor: string; renderer: string }, number])[]> = {
   windows: [
     [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 30],
-    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
-    [{ vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F99) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 20],
-    [{ vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) HD Graphics 620 (0x00005916) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
+    [{ vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 20],
+    [{ vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon(TM) Vega 3 Graphics (0x000015DD) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
   ],
   linux: [
     [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)' }, 40],
-    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) Xe Graphics (TGL GT2), OpenGL 4.6)' }, 30],
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) HD Graphics 620 (KBL GT2), OpenGL 4.6)' }, 30],
     [{ vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon Graphics (radeonsi, renoir, LLVM 15.0.7, DRM 3.54, 6.5.0-35-generic), OpenGL 4.6)' }, 30],
   ],
   mac: [
@@ -478,6 +516,9 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
   const screen = pick('screen', SCREENS[platform]);
   const workArea = WORK_AREA[platform];
   const rtt = pick('rtt', RTTS), downlink = pick('downlink', DOWNLINKS);
+  const deviceMemory = pick('memory', MEMORY), gpu = pick('gpu', GPUS[platform]);
+  const [lo, hi] = PHYSICAL_MIB[deviceMemory];
+  const physicalMiB = pick('physmem', Array.from({ length: (hi - lo) / 10 + 1 }, (_, i) => [lo + 10 * i, 1] as const));
   return {
     v: FINGERPRINT_VERSION,
     platform,
@@ -497,9 +538,10 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
       width: Math.min(screen.width, MAX_WINDOW.width),
       height: Math.min(screen.height - workArea.top - workArea.bottom, MAX_WINDOW.height),
     },
-    hardwareConcurrency: pick('cores', CORES),
-    deviceMemory: pick('memory', MEMORY),
-    webgl: pick('gpu', GPUS[platform]),
+    hardwareConcurrency: pick('cores', CORES[platform]),
+    deviceMemory,
+    jsHeapSizeLimit: heapLimitFor(physicalMiB * 1024 * 1024),
+    webgl: { ...gpu, ...webglProfileFor(gpu.renderer) },
     network: { rtt, downlink, effectiveType: effectiveTypeOf(rtt), sites: siteFigures(rtt, downlink, pick('netsalt', NET_SALTS)) },
     voices: voicesFor(platform, languages[0]),
   };

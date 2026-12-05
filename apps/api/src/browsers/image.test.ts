@@ -346,7 +346,7 @@ test('the headful supervisor reaches the guest unchanged and starts its display 
 });
 
 test('headful Chromium draws a maximized X11 window with WebGL, and keeps every other headless flag', () => {
-  const dropped = ['--headless=new', '--ozone-platform=headless', '--hide-scrollbars'];
+  const dropped = ['--headless=new', '--ozone-platform=headless'];
   for (const f of [...dropped, '--window-size=1920,1080', '--disable-software-rasterizer']) expect(HEADFUL_FLAGS).not.toContain(f);
   for (const f of ['--ozone-platform=x11', '--start-maximized', '--enable-unsafe-swiftshader']) expect(HEADFUL_FLAGS).toContain(f);
   expect(HEADFUL_FLAGS.filter((f) => !CHROMIUM_FLAGS.includes(f)).sort()).toEqual(['--ozone-platform=x11', '--start-maximized']);
