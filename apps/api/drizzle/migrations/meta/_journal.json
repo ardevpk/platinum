@@ -1482,8 +1482,15 @@
     {
       "idx": 221,
       "version": "7",
-      "when": 1796424983715,
-      "tag": "0221_browser_restricted_cdp_version",
+      "when": 1796383627141,
+      "tag": "0221_sandbox_expires_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 232,
+      "version": "7",
+      "when": 1796476787718,
+      "tag": "0232_browser_restricted_cdp_version",
       "breakpoints": true
     }
   ]

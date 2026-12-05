@@ -10,7 +10,7 @@
 -- it was recorded, which counts as stale), catalog-only ADD COLUMNs; restricted_upgrade_failures
 -- has a constant default, also catalog-only on Postgres 11 and later.
 --
--- Numbered 0221 behind 0220: renumber if another migration lands first.
+-- Numbered 0232 behind 0231 (#3923, which merges first): renumber if another migration lands first.
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "restricted_cdp_version" integer;--> statement-breakpoint
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "restricted_upgrade_failures" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "restricted_upgrade_failed_at" timestamp with time zone;
