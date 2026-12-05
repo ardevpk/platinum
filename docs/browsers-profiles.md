@@ -44,6 +44,32 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorizatio
 
 Saving needs a `running` browser. It replaces what the profile held. The answer shows the cookie count and the origins, never the values.
 
+## Start a browser from a profile
+
+Start a signed-in browser by passing `profile_id` to `create`. The state is loaded before `create` returns, so the first page you open is signed in.
+
+1. In **Browsers**, click **New browser**.
+2. Under **Profile**, pick the profile.
+3. Click **Create**.
+
+```ts
+// POST /v1/browsers with "profile_id" in the body (see the curl tab).
+```
+```python
+signed_in = client.browsers.create(profile_id=profile["id"])
+```
+```bash
+pt api POST /v1/browsers -d '{"profile_id": "bpf_01..."}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
+```
+
+The state is loaded once, at start. Later changes that sites make stay in that browser only. Save the profile again to keep them.
+
+Every browser started from one profile presents the same [fingerprint](browsers-identity.md), so sites see the same machine each time.
+
 ## Guard a save
 
 Guard a save so a signed-out browser cannot replace a good profile. Name the sites the profile signs in to in `require_origins`. When the browser holds no cookie for one of them, the save is refused with `profile_save_refused` and the profile keeps what it had.
@@ -79,32 +105,6 @@ Many sites keep a preference cookie after you sign out. Set `min_cookies` to the
 A refusal answers 409 with `missing_origins`, the origins that fell short, and `cookie_count`, the cookies the browser held. It never shows a cookie's name or value. Sign in again in the browser, then save.
 
 The Python SDK's [browser-use adapter](frameworks/browser-use.md) guards the save it makes on exit with `save_require_origins` and `save_min_cookies`.
-
-## Start a browser from a profile
-
-Start a signed-in browser by passing `profile_id` to `create`. The state is loaded before `create` returns, so the first page you open is signed in.
-
-1. In **Browsers**, click **New browser**.
-2. Under **Profile**, pick the profile.
-3. Click **Create**.
-
-```ts
-// POST /v1/browsers with "profile_id" in the body (see the curl tab).
-```
-```python
-signed_in = client.browsers.create(profile_id=profile["id"])
-```
-```bash
-pt api POST /v1/browsers -d '{"profile_id": "bpf_01..."}'
-```
-```curl
-curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
-```
-
-The state is loaded once, at start. Later changes that sites make stay in that browser only. Save the profile again to keep them.
-
-Every browser started from one profile presents the same [fingerprint](browsers-identity.md), so sites see the same machine each time.
 
 ## Upload or download a profile
 

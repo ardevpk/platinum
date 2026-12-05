@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-- `browser_create` takes `start_url`: the browser comes back already on that page (the navigation committed), so no
-  `browser_navigate` is needed first.
 - Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
   `console_events: true` to turn them on.
+- `browser_create` takes `start_url`: the browser comes back already on that page (the navigation committed), so no
+  `browser_navigate` is needed first.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
   hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
 - `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with

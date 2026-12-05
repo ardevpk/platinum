@@ -306,8 +306,8 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Maximum run time | 1 to 10080 minutes in one go, or none |
 | Idle timeout | 0 (never) to 43200 minutes |
 | Name | 1 to 64 characters |
-| Saved profile state | 4 MiB of JSON |
 | `start_url` | 4096 characters, committed within 30 seconds |
+| Saved profile state | 4 MiB of JSON |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Signing keys per organization | 20, retired keys included |
@@ -321,11 +321,11 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `bad_request` | 400 | Fix the field the message names. |
 | `idempotency_key_invalid` | 400 | Use a key of 8 to 255 characters. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
-| `start_url_failed` | 422 | The start tab could not open `start_url`. The message names Chromium's reason. No browser is left behind. |
 | `browser_init_failed` | 502 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |
+| `start_url_failed` | 422 | The start tab could not open `start_url`. The message names Chromium's reason. No browser is left behind. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 
