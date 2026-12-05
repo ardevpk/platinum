@@ -70,7 +70,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, loadConfig, setConfig, patchOrgOverride } = await import('../config');
 const { flushAudit } = await import('../audit');
 const { LOGIN_PACE, LOGIN_REFUSALS_MAX } = await import('../browsers/credentials');
 
@@ -108,10 +108,15 @@ async function auditRows(orgId: string) {
 
 let orgA = '';
 let orgB = '';
+let orgOff = '';
 beforeAll(async () => {
   if (!DB_READY) return;
   orgA = await makeOrg(pg);
   orgB = await makeOrg(pg);
+  orgOff = await makeOrg(pg);
+  // Saved logins ship off: these two orgs are granted, orgOff is not.
+  for (const org of [orgA, orgB]) await patchOrgOverride(org, { set: { credentials: true } }, 'browserCredentials.int.test');
+  await loadConfig();
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
   headfulTemplateId = await makeTemplate(pg);
@@ -120,7 +125,8 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!DB_READY) return;
   await setFlag(false);
-  for (const org of [orgA, orgB]) {
+  for (const org of [orgA, orgB]) await patchOrgOverride(org, { unset: ['credentials'] }, 'browserCredentials.int.test').catch(() => {});
+  for (const org of [orgA, orgB, orgOff]) {
     await pg`DELETE FROM browsers WHERE org_id = ${org}`;
     await pg`DELETE FROM browser_credentials WHERE org_id = ${org}`;
     await pg`DELETE FROM audit_events WHERE org_id = ${org}`;
@@ -136,6 +142,28 @@ dbTest('off: the credential routes are a 404 before any handler runs', async () 
   await setFlag(false);
   const r = await call(orgA, 'GET', '/v1/browsers/credentials');
   expect(r.status).toBe(404);
+});
+
+dbTest('saved logins ship off: an org without the grant gets credentials_not_enabled on every route and on a create', async () => {
+  await setFlag(true);
+  calls.length = 0;
+  for (const [method, path, body] of [
+    ['GET', '/v1/browsers/credentials', undefined], ['GET', '/v1/browsers/credentials/shop', undefined],
+    ['POST', '/v1/browsers/credentials', { name: 'shop', origins: ['https://shop.example.com'], username: USERNAME, password: PASSWORD }],
+    ['PATCH', '/v1/browsers/credentials/shop', { password: PASSWORD }], ['DELETE', '/v1/browsers/credentials/shop', undefined],
+    ['POST', '/v1/browsers/brw_x/credentials', { credentials: ['shop'] }], ['DELETE', '/v1/browsers/brw_x/credentials/shop', undefined],
+    ['POST', '/v1/browsers/brw_x/login', { credential: 'shop' }],
+  ] as const) {
+    const r = await call(orgOff, method, path, body);
+    expect({ method, path, status: r.status, code: r.body.code }).toEqual({ method, path, status: 404, code: 'credentials_not_enabled' });
+  }
+  const create = await call(orgOff, 'POST', '/v1/browsers', { credentials: ['shop'] });
+  expect([create.status, create.body.code]).toEqual([403, 'credentials_not_enabled']);
+  expect(calls.filter((c) => c.method === 'POST' && c.path === '/')).toEqual([]);
+  // Browsers without credentials are not touched by the grant.
+  expect((await call(orgOff, 'POST', '/v1/browsers', {})).status).toBe(201);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM browser_credentials WHERE org_id = ${orgOff}` as any[];
+  expect(n).toBe(0);
 });
 
 dbTest('create, read, update, delete: write-only fields, sealed at rest, never in a response, an error or an audit row', async () => {

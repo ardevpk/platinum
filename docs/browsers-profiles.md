@@ -149,7 +149,7 @@ Sealing stops downloads through the API only. Code that drives a browser started
 
 ## Sign in with a saved login
 
-A saved login lets a browser sign in to a site by itself. You store a username, a password and, optionally, a TOTP secret once. Your agent asks the browser to sign in and never sees any of them.
+A saved login lets a browser sign in to a site by itself. Saved logins are enabled per organization: until then every route answers 404 `credentials_not_enabled`. You store a username, a password and, optionally, a TOTP secret once. Your agent asks the browser to sign in and never sees any of them.
 
 A login names the exact https origins it may be typed on. `https://example.com` does not cover `https://www.example.com`, `http://example.com` or `https://example.com:8443`. The username, the password and the TOTP secret are write-only. No read returns them, and they are stored encrypted.
 
@@ -265,6 +265,7 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `credentials_not_with_recording` | 400, 409 | Logins are not offered on a browser that records. |
 | `insufficient_scope` | 403 | Managing logins needs `secrets:read` or `secrets:write`. Changing `origins` or `login_url` also needs `secrets:use`. Attaching and signing in need `browsers:write`. |
 | `origin_not_allowed` | 400 | The login `url` is not https on one of the login's origins. |
+| `credentials_not_enabled` | 403, 404 | Saved logins are not enabled for your organization. |
 | `credential_not_found` | 404 | No such saved login in your organization. |
 | `credential_exists` | 409 | A saved login with that name already exists. |
 | `credential_not_attached` | 409 | Attach the login to the browser first. |

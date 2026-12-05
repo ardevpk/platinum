@@ -20,6 +20,7 @@ import {
 } from '../browsers/credentials';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { hasSecretsUse } from './secrets';
+import { credentialsEnabled } from '../config';
 
 const Totp = z.union([
   z.string().min(1).max(2048),
@@ -78,7 +79,14 @@ const onBrowser = (id: string, ok: boolean, metadata?: Record<string, unknown>) 
   ({ resourceType: 'browser', resourceId: id, status: ok ? 'ok' as const : 'error' as const, ...(metadata ? { metadata } : {}) });
 const body = async (res: Response): Promise<any> => (res.status < 400 ? await res.clone().json().catch(() => null) : null);
 
+/** Saved logins ship off: an org without the grant (config.ts credentialsEnabled) gets a 404 that
+ *  says so, before any handler or query runs. */
+export const NOT_ENABLED = { error: 'saved logins are not enabled for this organization', code: 'credentials_not_enabled' } as const;
+export const credentialsOn = (auth: AuthCtx) => credentialsEnabled(auth.orgId, auth.role === 'admin');
+const gate = (c: any, next: () => Promise<void>) => (credentialsOn(c.get('auth')) ? next() : c.json(NOT_ENABLED, 404));
+
 export const browserCredentialsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .use('*', gate)
   .post('/', async (c) => {
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) {
@@ -132,6 +140,9 @@ export const browserCredentialsRoute = new Hono<{ Variables: { auth: AuthCtx } }
 
 /** The per-browser calls, mounted on browsersRoute at /:id (api/browsers.ts). */
 export const browserCredentialUseRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .use('/:id/credentials', gate)
+  .use('/:id/credentials/*', gate)
+  .use('/:id/login', gate)
   .post('/:id/credentials', async (c) => {
     const id = c.req.param('id');
     const parsed = AttachBody.safeParse(await c.req.json().catch(() => ({})));

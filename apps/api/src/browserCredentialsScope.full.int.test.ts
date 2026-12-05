@@ -52,8 +52,9 @@ beforeAll(async () => {
   tokens.secrets = await mintKey(['secrets:*'], 's');
   tokens.secretsWrite = await mintKey(['secrets:write'], 'w');
   srv = (await import('./server')).default as any;
-  const { K, loadConfig, setConfig } = await import('./config');
+  const { K, loadConfig, setConfig, patchOrgOverride } = await import('./config');
   await setConfig(K.BROWSERS_ENABLED, true, 'browserCredentialsScope.full.int.test');
+  await patchOrgOverride(ORG, { set: { credentials: true } }, 'browserCredentialsScope.full.int.test');
   await loadConfig();
 });
 
@@ -61,8 +62,9 @@ afterAll(async () => {
   if (!pg) return;
   try { srv?.stop?.(true); } catch {}
   try {
-    const { K, loadConfig, setConfig } = await import('./config');
+    const { K, loadConfig, setConfig, patchOrgOverride } = await import('./config');
     await setConfig(K.BROWSERS_ENABLED, false, 'browserCredentialsScope.full.int.test').catch(() => {});
+    await patchOrgOverride(ORG, { unset: ['credentials'] }, 'browserCredentialsScope.full.int.test').catch(() => {});
     await loadConfig().catch(() => {});
     await pg`DELETE FROM api_keys WHERE id = ANY(${keyIds}::text[])`;
     await pg`DELETE FROM browser_credentials WHERE org_id = ${ORG}`;

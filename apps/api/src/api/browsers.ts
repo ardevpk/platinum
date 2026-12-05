@@ -6,7 +6,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
-import { CredentialRefs, browserCredentialUseRoute, browserCredentialsRoute } from './browserCredentials';
+import { CredentialRefs, NOT_ENABLED, browserCredentialUseRoute, browserCredentialsRoute, credentialsOn } from './browserCredentials';
 import { credentialIdsFor } from '../browsers/credentials';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
@@ -134,6 +134,8 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
       const { profile_id, web_bot_auth, credentials, ...input } = parsed.data;
+      // Saved logins ship off: an org without the grant may not name any.
+      if (credentials && !credentialsOn(auth)) throw new BrowserError(403, NOT_ENABLED.code, NOT_ENABLED.error);
       // Credentials sign in where no CDP client can see (browsers/credentialGuest.ts), which only a
       // restricted browser's filter guarantees. Checked, like a key, before anything is made.
       if (credentials && input.cdp_access === 'full') {

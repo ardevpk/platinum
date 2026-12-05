@@ -1,5 +1,8 @@
 """Browser credentials (saved logins): write-only, restricted-only, and typed where no CDP client sees.
 
+Saved logins ship off: an org without limits.org_overrides[org].credentials gets 404
+credentials_not_enabled, and both checks skip there (an operator key is always granted).
+
 The light check makes no browser. It saves a login with made-up values, asserts that neither the
 create's answer nor a read by name carries the username, the password or the TOTP secret, that an
 http origin and a wildcard are refused by the API, and that a browser create with the login and
@@ -41,6 +44,8 @@ def _login(ctx, f, origins=(SITE,)):
     code, made, _ = ctx.req("POST", "/v1/browsers/credentials", {
         "name": f["name"], "origins": list(origins), "username": f["username"], "password": f["password"], "totp_secret": f["totp_secret"],
     }, retry_503=False)
+    if code == 404 and isinstance(made, dict) and made.get("code") == "credentials_not_enabled":
+        raise Skip("saved logins are not enabled for this target's organization (limits.org_overrides[org].credentials)")
     if code != 201 or not isinstance(made, dict):
         raise Fail(f"credential create -> {code}: {str(made)[:160]}")
     try:
