@@ -216,6 +216,38 @@ dbTest('a fingerprint follows the caller\'s country, false sends none of it, and
   for (const b of [de, none]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
 });
 
+dbTest('browsers that read like a person\'s: PT_BROWSER_HUMAN only for an org granted them (override, else flags.browser_human_like), in the sum', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const overrides = (v: unknown) => setConfig(K.ORG_OVERRIDES, v, 'browsers.int.test');
+  const humanOf = async (name: string) => {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', { name });
+    expect(r.status).toBe(201);
+    const env = calls[0].body.envVars;
+    const { PT_BROWSER_SUM: _sum, ...rest } = env;
+    expect(withEnvSum(rest).PT_BROWSER_SUM).toBe(env.PT_BROWSER_SUM);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    return env.PT_BROWSER_HUMAN;
+  };
+  try {
+    // Default: off.
+    expect(await humanOf('human-default')).toBeUndefined();
+    // The org's grant.
+    await overrides({ [orgA]: { browserHumanLike: true } }); await loadConfig();
+    expect(await humanOf('human-granted')).toBe('1');
+    // The global flag, and an org switched off under it.
+    await setConfig(K.BROWSER_HUMAN_LIKE, true, 'browsers.int.test');
+    await overrides({ [orgA]: { browserHumanLike: false } }); await loadConfig();
+    expect(await humanOf('human-refused')).toBeUndefined();
+    await overrides({}); await loadConfig();
+    expect(await humanOf('human-flag')).toBe('1');
+  } finally {
+    await setConfig(K.BROWSER_HUMAN_LIKE, false, 'browsers.int.test');
+    await overrides({}); await loadConfig();
+  }
+});
+
 dbTest('another org cannot read, pause, mint for or delete a browser', async () => {
   await setFlag(true);
   bootState = 'running';

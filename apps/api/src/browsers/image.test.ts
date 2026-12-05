@@ -14,7 +14,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
   RESTRICTED_POLICY_FILE, SCREEN_BRIDGE, SCREEN_POLICY_FILE, SCREEN_SOCKET, cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
-  restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, WM_READY, ZOOM_RESET,
+  restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, HUMAN_ENV, WM_READY, ZOOM_RESET,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
 
@@ -339,7 +339,7 @@ test('the headful supervisor reaches the guest unchanged and starts its display 
   expect(wm).toBeGreaterThan(xvfb);
   expect(chromium).toBeGreaterThan(wm);
   // Each Chromium start waits (bounded) for the window manager to own the display.
-  expect(HEADFUL_EXPANDED).toContain(`until [ -S /tmp/.X11-unix/X1 ] && [ -f ${WM_READY} ] || [ $n -ge 100 ]; do sleep 0.1;`);
+  expect(HEADFUL_EXPANDED).toContain("xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]");
   // The rest is the headless supervisor's: the same watch, proxy, log cap and restart loop.
   const watchOf = (sup: string) => sup.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/watch\.sh/)?.[1];
   expect(watchOf(HEADFUL_EXPANDED)).toBe(watchOf(BROWSER_SUPERVISOR)!);
@@ -443,7 +443,7 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(hProxy).toBeGreaterThan(hExported);
   // Its warm-up Chromium waits for the display and draws on it, never on the customer's profile.
   const hWarm = HEADFUL_EXPANDED.slice(hHold, hReady);
-  expect(hWarm).toContain(`until [ -S /tmp/.X11-unix/X1 ] && [ -f ${WM_READY} ] || [ $n -ge 600 ]`);
+  expect(hWarm).toContain('xprop -root _NET_SUPPORTING_WM_CHECK');
   expect(hWarm).toContain('DISPLAY=:1 ');
   expect(hWarm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile about:blank &');
   // A warm-up that died (no display) ends the wait at once.
@@ -639,7 +639,7 @@ test('the display\'s policy blocks all the restricted policy does and more, allo
 
 test('a zoom never outlives its Chromium: before each headful start the profile loses its zoom levels, as the browser user', () => {
   const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups --';
-  const reset = `${asBrowser} node ${ZOOM_RESET} $z\n`;
+  const reset = `  ${asBrowser} node ${ZOOM_RESET} /var/lib/platinum-browser/profile/Default/Preferences\n`;
   const at = HEADFUL_SUPERVISOR.indexOf(reset);
   const start = HEADFUL_SUPERVISOR.indexOf(`/usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL}`);
   expect(at).toBeGreaterThan(0);
@@ -667,45 +667,68 @@ test('a zoom never outlives its Chromium: before each headful start the profile 
   expect(readFileSync(f, 'utf8')).toBe('{"partition":');
 });
 
-test('a headful Chromium start runs node for the zoom reset only on a profile that names a zoom level', () => {
-  // The restored browser's first start has an empty profile: no node there (0.1-0.3 s on its boot path).
-  const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups -- ';
-  const line = HEADFUL_SUPERVISOR.split('\n').find((l) => l.includes(`node ${ZOOM_RESET}`))!;
-  expect(line).toStartWith('  z=/var/lib/platinum-browser/profile/Default/Preferences; [ -f $z ] && ');
-  expect(line).toContain(`${asBrowser}grep -qs zoom_level $z && ${asBrowser}node ${ZOOM_RESET} $z`);
-  const d = mkdtempSync(join(tmpdir(), 'pt-unzoom-guard-'));
+/** The headful supervisor's lines from `if [ -n "$PT_BROWSER_HUMAN" ]; then` to its `fi`. */
+function humanBlock(): string[] {
+  const l = HEADFUL_SUPERVISOR.split('\n');
+  const a = l.indexOf(`  if [ -n "$${HUMAN_ENV}" ]; then`);
+  expect(a).toBeGreaterThan(0);
+  return l.slice(a, l.indexOf('  fi', a) + 1);
+}
+const AS_BROWSER_ = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups -- ';
+
+test('a headful Chromium start: with PT_BROWSER_HUMAN no fork on the display wait and node only for a zoomed profile; without it, the lines as before', () => {
+  expect(HUMAN_ENV).toBe('PT_BROWSER_HUMAN');
+  const block = humanBlock();
+  const at = HEADFUL_SUPERVISOR.indexOf(block.join('\n'));
+  // Right before the headful Chromium start, inside the restart loop.
+  expect(HEADFUL_SUPERVISOR.slice(at + block.join('\n').length)).toStartWith('\n  DISPLAY=:1 TZ="${PT_BROWSER_TZ:-UTC}" env $e ');
+  expect(BROWSER_SUPERVISOR).not.toContain(HUMAN_ENV);
+  expect(block[3]).toBe('  else');
+  // Without it: exactly the zoom reset and display wait of the supervisor before this flag.
+  expect(block.slice(4, 6)).toEqual([
+    `  ${AS_BROWSER_}node ${ZOOM_RESET} /var/lib/platinum-browser/profile/Default/Preferences`,
+    "  n=0; until [ -S /tmp/.X11-unix/X1 ] && DISPLAY=:1 xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done",
+  ]);
+  // With it: the reset only for a profile that names a zoom level, and the wait on shell tests only.
+  expect(block[1]).toBe(`  z=/var/lib/platinum-browser/profile/Default/Preferences; [ -f $z ] && ${AS_BROWSER_}grep -qs zoom_level $z && ${AS_BROWSER_}node ${ZOOM_RESET} $z`);
+  expect(block[2]).toBe(`  n=0; until [ -S /tmp/.X11-unix/X1 ] && [ -f ${WM_READY} ] || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`);
+  expect(block[2].replaceAll('||', '').replaceAll('&&', '')).not.toMatch(/xprop|\||\$\((?!\()|`/);
+  // The builder's warm-up still waits for the window manager itself (no create's env there yet).
+  expect(HEADFUL_EXPANDED).toContain("until [ -S /tmp/.X11-unix/X1 ] && DISPLAY=:1 xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 600 ]");
+
+  // Run, with a stand-in node and xprop, a display socket and the mark.
+  const d = mkdtempSync(join(tmpdir(), 'pt-human-start-'));
   const bin = join(d, 'bin');
-  Bun.spawnSync(['mkdir', '-p', bin, join(d, 'p', 'Default')]);
-  writeFileSync(join(bin, 'node'), `#!/bin/sh\necho "$@" >>${join(d, 'ran')}\n`, { mode: 0o755 });
-  const run = () => {
+  Bun.spawnSync(['mkdir', '-p', bin, join(d, 'p', 'Default'), join(d, 'x')]);
+  writeFileSync(join(bin, 'node'), `#!/bin/sh\necho "node $*" >>${join(d, 'ran')}\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'xprop'), `#!/bin/sh\necho xprop >>${join(d, 'ran')}; echo '_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x200001'\n`, { mode: 0o755 });
+  const sock = Bun.listen({ unix: join(d, 'x', 'X1'), socket: { data() {} } });
+  writeFileSync(join(d, 'wm-ready'), '');
+  const script = block.join('\n').replaceAll(AS_BROWSER_, '').replaceAll('/var/lib/platinum-browser/profile', join(d, 'p'))
+    .replaceAll('/tmp/.X11-unix', join(d, 'x')).replaceAll(WM_READY, join(d, 'wm-ready'));
+  const run = (human: boolean) => {
     rmSync(join(d, 'ran'), { force: true });
-    const r = Bun.spawnSync(['sh', '-c', line.replaceAll(asBrowser, '').replace('/var/lib/platinum-browser/profile', join(d, 'p'))],
-      { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    const r = Bun.spawnSync(['sh', '-c', script], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...(human ? { PT_BROWSER_HUMAN: '1' } : {}) } });
     expect(r.stderr.toString()).toBe('');
-    return existsSync(join(d, 'ran')) ? readFileSync(join(d, 'ran'), 'utf8').trim() : null;
+    expect(r.exitCode).toBe(0);
+    return existsSync(join(d, 'ran')) ? readFileSync(join(d, 'ran'), 'utf8').trim().split('\n') : [];
   };
   const prefs = join(d, 'p', 'Default', 'Preferences');
-  // No profile yet (every create's first start): nothing runs.
-  expect(run()).toBeNull();
-  // A profile with no zoom: nothing runs either.
+  // A create's first start (no profile yet): with the flag nothing runs at all; without it node and xprop, as before.
+  expect(run(true)).toEqual([]);
+  expect(run(false)).toEqual([`node ${ZOOM_RESET} ${prefs}`, 'xprop']);
+  // A profile with no zoom: nothing either; a zoomed site or a default zoom: the reset runs on the file.
   writeFileSync(prefs, JSON.stringify({ partition: { other: 1 }, profile: { name: 'p' } }));
-  expect(run()).toBeNull();
-  // A zoomed site, or a default zoom: the reset runs on the file.
+  expect(run(true)).toEqual([]);
   writeFileSync(prefs, JSON.stringify({ partition: { per_host_zoom_levels: { x: { 'example.com': { zoom_level: 0.5 } } } } }));
-  expect(run()).toBe(`${ZOOM_RESET} ${prefs}`);
+  expect(run(true)).toEqual([`node ${ZOOM_RESET} ${prefs}`]);
   writeFileSync(prefs, JSON.stringify({ partition: { default_zoom_level: { x: 1.2 } } }));
-  expect(run()).toBe(`${ZOOM_RESET} ${prefs}`);
+  expect(run(true)).toEqual([`node ${ZOOM_RESET} ${prefs}`]);
+  sock.stop(true);
   rmSync(d, { recursive: true, force: true });
 });
 
-test('a headful Chromium start waits for the display with shell tests only, on the mark the window manager loop keeps', async () => {
-  // The wait before every Chromium start (and the warm-up's, 60 s): no xprop, no pipe, no process.
-  const waits = HEADFUL_EXPANDED.split('\n').filter((l) => l.startsWith('  n=0; until [ -S /tmp/.X11-unix/X1 ]'));
-  expect(waits.length).toBe(2);
-  for (const w of waits) {
-    expect(w).toContain(`[ -f ${WM_READY} ]`);
-    expect(w.replaceAll('||', '').replaceAll('&&', '')).not.toMatch(/xprop|\||\$\((?!\()|`/);
-  }
+test('the window manager loop marks the display while openbox owns it, and unmarks it when openbox exits', async () => {
   expect(WM_READY).toBe('/run/pt-browser/wm-ready');
   // The window manager loop, run with a stand-in openbox (owns the display 0.3 s after it starts,
   // exits after 1.2 s) and xprop: the mark is there while openbox owns the display, gone once it
