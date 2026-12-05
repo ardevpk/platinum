@@ -88,7 +88,17 @@ function openReader(source: ReadableStream<Uint8Array>) {
  * must not throw; errors are logged and counted, never propagated into the stream.
  * The caller gives up `source`: it is locked here and cancelled on cancel.
  */
-export function releaseOnSettle(source: ReadableStream<Uint8Array>, release: (failed: boolean) => void): ReadableStream<Uint8Array> {
+export function releaseOnSettle(
+  source: ReadableStream<Uint8Array>, release: (failed: boolean) => void,
+  /**
+   * views: enqueue views of at most `views` bytes into the source's chunks
+   * instead of owned copies. Only for a source whose buffers are held until
+   * the stream settles anyway (exec's large reply, api/sandboxes.ts): there a
+   * copy pins nothing less and only adds its own size in garbage (a 171 MiB
+   * reply peaked at +363 MiB of RSS with copies, +212 MiB with views).
+   */
+  opts: { views?: number } = {},
+): ReadableStream<Uint8Array> {
   const opened = openReader(source);
   if ('error' in opened) {
     // A locked or otherwise unusable source: nothing will ever settle it, so
@@ -115,7 +125,9 @@ export function releaseOnSettle(source: ReadableStream<Uint8Array>, release: (fa
           }
           if (value && value.byteLength > 0) { pending = value; pendingOffset = 0; }
         }
-        const out = ownedSlice(pending, pendingOffset);
+        const out = opts.views
+          ? pending.subarray(pendingOffset, Math.min(pending.byteLength, pendingOffset + opts.views))
+          : ownedSlice(pending, pendingOffset);
         pendingOffset += out.byteLength;
         if (pendingOffset >= pending.byteLength) { pending = null; pendingOffset = 0; }
         controller.enqueue(out);

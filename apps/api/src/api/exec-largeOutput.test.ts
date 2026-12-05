@@ -1,0 +1,327 @@
+// POST /exec for an org with its own execOutputMaxMiB (config.ts
+// orgExecOutputMaxBytes): output past the 16 MiB every other org is held to.
+// A benchmark client reads a file with one exec, `base64 < file`, so a 64 MB
+// file is ~85 MiB of stdout, and every read of 16 MB or more was a 413.
+//
+// Drives the REAL handler, the REAL invmAgent client (fetch, TLS, framing) and
+// a stand-in host agent that answers as vsockrpc.go does: by default a new one
+// (holds a frame to x-pt-max-reply-bytes, or 16 MiB without it, and names the
+// cap it refused at), or an old one (16 MiB, the header ignored). The DB is
+// stubbed; mock.module is process-global, so this file runs alone (CI: one
+// process per file).
+import { afterAll, beforeAll, beforeEach, expect, mock, test } from 'bun:test';
+import { createServer } from 'node:net';
+import { createServer as createHttpsServer, type Server } from 'node:https';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Hono } from 'hono';
+import { hostA_CERT, hostA_KEY } from '../orgSecrets/testCerts';
+
+const MiB = 1024 * 1024;
+
+// Before any import that reads them.
+const tmp = createServer();
+await new Promise<void>((r) => tmp.listen(0, '127.0.0.1', () => r()));
+const port = (tmp.address() as { port: number }).port;
+await new Promise<void>((r) => tmp.close(() => r()));
+const caDir = mkdtempSync(join(tmpdir(), 'pt-exec-large-'));
+writeFileSync(join(caDir, 'host.crt'), hostA_CERT);
+process.env.PT_VSOCK_PROXY_PORT = String(port);
+process.env.PT_VSOCK_PROXY_URL = `https://127.0.0.1:${port}`;
+process.env.PT_VSOCK_PROXY_CA = join(caDir, 'host.crt');
+process.env.PT_EXEC_LARGE_REPLY_BUDGET_BYTES = String(300 * MiB);
+
+let selectQueue: any[][] = [];
+const selectChain: any = {
+  from() { return this; }, where() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
+  orderBy() { return this; }, offset() { return this; },
+  limit() { return Promise.resolve(selectQueue.shift() ?? []); },
+  then(resolve: any, reject: any) { return Promise.resolve(selectQueue.shift() ?? []).then(resolve, reject); },
+};
+mock.module('../db/client', () => ({
+  db: {
+    select: () => selectChain,
+    // The host lookup of the vsock dial (and the activity bumps, which ignore it).
+    execute: async () => [{ public_ip: '127.0.0.1', internal_ip: null, region: null, host_alive: true }],
+    insert: () => ({ values: async () => undefined, onConflictDoNothing: () => ({}) }),
+    update: () => ({ set: () => ({ where: async () => undefined }) }),
+    transaction: async (cb: any) => cb({}),
+  },
+  sql: {}, url: '',
+}));
+let enqueued = 0;
+const actualPolicy = await import('../hostCommandPolicy');
+mock.module('../hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand: async () => { enqueued++; return 'cmd_stub'; } }));
+const actualHelpers = await import('./_helpers');
+mock.module('./_helpers', () => ({ ...actualHelpers, waitForCommand: async () => ({ result: { ok: true }, errorMessage: null }) }));
+
+const { sandboxesRoute } = await import('./sandboxes');
+const { apiOnError } = await import('../apiOnError');
+const { __setConfigValueForTest } = await import('../config');
+const replyBudget = await import('../execReplyBudget');
+
+const ORG = 'org_big';
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: 'key_x', userId: 'usr_x' }); await next(); });
+app.onError(apiOnError);
+app.route('/', sandboxesRoute);
+const SBX = {
+  id: 'sbx_big', orgId: ORG, templateId: 'tpl_1', hostId: 'host_1', state: 'running', deletedAt: null,
+  internalIp: '10.0.0.2', vsockCid: 4242, envVars: {}, metadata: {}, language: 'python',
+};
+
+// ── the stand-in host agent ─────────────────────────────────────────────────
+type Seen = { cap: string | undefined; frame: Record<string, unknown> };
+const seen: Seen[] = [];
+/** The guest's reply JSON for the next call. */
+let guestReply: () => Uint8Array = () => json({ ok: true, stdout: '', exit_code: 0 });
+/** How the host answers: 'new' (vsockrpc.go with this change), 'old' (before it), or a custom answer. */
+let hostMode: 'new' | 'old' | ((res: ServerResponse) => void) = 'new';
+let beforeAnswer: () => Promise<void> = async () => {};
+
+function json(v: unknown): Uint8Array { return new TextEncoder().encode(JSON.stringify(v)); }
+/** {"ok":true,"stdout":"<n bytes of a..z>","exit_code":0}, built without a JS string of n. */
+function stdoutReply(n: number, extra = ''): Uint8Array {
+  const pre = new TextEncoder().encode('{"ok":true,"stdout":"');
+  const post = new TextEncoder().encode(`"${extra},"exit_code":0}`);
+  const out = new Uint8Array(pre.length + n + post.length);
+  out.set(pre, 0);
+  for (let i = 0; i < n; i++) out[pre.length + i] = 97 + (i % 26);
+  out.set(post, pre.length + n);
+  return out;
+}
+
+async function writeSliced(res: ServerResponse, b: Uint8Array) {
+  for (let i = 0; i < b.length; i += MiB) {
+    if (!res.write(b.subarray(i, Math.min(b.length, i + MiB)))) await new Promise((r) => res.once('drain', r));
+  }
+}
+
+let server: Server;
+beforeAll(async () => {
+  server = createHttpsServer({ cert: hostA_CERT, key: hostA_KEY }, (req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      const raw = Buffer.concat(chunks);
+      seen.push({ cap: req.headers['x-pt-max-reply-bytes'] as string | undefined, frame: JSON.parse(raw.subarray(4).toString('utf8')) });
+      await beforeAnswer();
+      if (typeof hostMode === 'function') return hostMode(res);
+      const body = guestReply();
+      const asked = Number(req.headers['x-pt-max-reply-bytes']);
+      const named = hostMode === 'new' && Number.isSafeInteger(asked) && asked > 16 * MiB;
+      const cap = named ? Math.min(asked, 192 * MiB) : 16 * MiB;
+      if (body.length > cap) {
+        res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
+        return res.end(`oversized framed reply ${body.length}${named ? ` > ${cap}` : ''}\n`);
+      }
+      const head = new Uint8Array(4);
+      new DataView(head.buffer).setUint32(0, body.length, false);
+      res.writeHead(200, { 'content-type': 'application/octet-stream' }); // chunked, as the host's large writes are
+      res.write(head);
+      await writeSliced(res, body);
+      res.end();
+    });
+  });
+  await new Promise<void>((r) => server.listen(port, '127.0.0.1', () => r()));
+});
+afterAll(async () => {
+  await new Promise<void>((r) => server.close(() => r()));
+  rmSync(caDir, { recursive: true, force: true });
+});
+beforeEach(() => {
+  seen.length = 0; enqueued = 0; hostMode = 'new'; beforeAnswer = async () => {};
+  replyBudget.__resetExecReplyBudgetForTest();
+  __setConfigValueForTest('limits.org_overrides', {});
+});
+
+const setOrgMiB = (v: number | undefined) =>
+  __setConfigValueForTest('limits.org_overrides', v === undefined ? {} : { [ORG]: { execOutputMaxMiB: v } });
+
+const exec = async (cmd: string, timeout_ms = 30000) => {
+  selectQueue = Array.from({ length: 8 }, () => [SBX]);
+  const res = await app.request('/sbx_big/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', cmd], timeout_ms }) });
+  return { res, body: await res.json() as any };
+};
+
+// The 413 every org has always had, word for word.
+const USUAL_413 = {
+  error: 'the command ran, but its output (stdout and stderr together) is larger than the 16 MiB one call can return, '
+    + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
+    + '(`cmd > /tmp/out.log 2>&1`) and download it with GET /v1/sandboxes/:id/files, or start it as a managed '
+    + 'process (POST /v1/sandboxes/:id/processes) and page through its logs.',
+  code: 'output_too_large',
+  max_bytes: 16 * MiB,
+};
+
+test('an org without the setting: 16 MiB, the same request on the wire and the same 413 body', async () => {
+  guestReply = () => stdoutReply(17 * MiB);
+  const { res, body } = await exec('base64 < /tmp/f');
+  expect(res.status).toBe(413);
+  expect(body).toEqual(USUAL_413);
+  expect(seen).toHaveLength(1);
+  expect(seen[0].cap).toBeUndefined();
+  expect(Object.keys(seen[0].frame)).toEqual(['op', 'cmd', 'timeout_ms']);
+  expect(enqueued).toBe(0);
+
+  guestReply = () => json({ ok: true, stdout: 'hi\n', exit_code: 0 });
+  const small = await exec('echo hi');
+  expect(small.res.status).toBe(200);
+  expect(small.body).toEqual({ result: { ok: true, stdout: 'hi\n', exit_code: 0 } });
+});
+
+test('an org with execOutputMaxMiB 192 gets a 64 MiB reply whole; the cap went to the host and the guest', async () => {
+  setOrgMiB(192);
+  guestReply = () => stdoutReply(64 * MiB);
+  const { res, body } = await exec('base64 < /tmp/f');
+  expect(res.status).toBe(200);
+  expect(res.headers.get('content-type')).toBe('application/json');
+  expect(body.result.ok).toBe(true);
+  expect(body.result.exit_code).toBe(0);
+  expect(body.result.stdout.length).toBe(64 * MiB);
+  expect(body.result.stdout.slice(0, 26)).toBe('abcdefghijklmnopqrstuvwxyz');
+  expect(Object.keys(body)).toEqual(['result']);
+  expect(seen[0].cap).toBe(String(192 * MiB));
+  expect(seen[0].frame.max_output_bytes).toBe(192 * MiB);
+  // The reply's budget lease is gone once the response has been read.
+  expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
+});
+
+test('a large reply that failed answers as the small path does: result, then error, then the clamp echo', async () => {
+  setOrgMiB(64);
+  // stderr carries the escapes a scan of the reply must step over.
+  const raw = stdoutReply(20 * MiB, ',"stderr":"quote \\" and \\\\\\" <tag> \\u2028 \\"ok\\":true"');
+  // ok:false, an error and timed_out, as a timed-out exec answers.
+  const text = new TextDecoder().decode(raw).replace('{"ok":true', '{"ok":false').replace('"exit_code":0}', '"exit_code":-1,"error":"timeout","timed_out":true}');
+  guestReply = () => new TextEncoder().encode(text);
+  const { res, body } = await exec('cat big; sleep 100', 30000);
+  expect(res.status).toBe(200);
+  expect(Object.keys(body)).toEqual(['result', 'error']);
+  expect(body).toEqual({ result: JSON.parse(text), error: 'timeout' });
+});
+
+test('over the org\'s own cap: 413 with that cap as max_bytes', async () => {
+  setOrgMiB(20);
+  guestReply = () => stdoutReply(25_000_000);
+  const { res, body } = await exec('base64 < /tmp/f');
+  expect(res.status).toBe(413);
+  expect(body.code).toBe('output_too_large');
+  expect(body.max_bytes).toBe(20 * MiB);
+  expect(body.error).toContain('larger than the 20 MiB one call can return');
+  expect(enqueued).toBe(0);
+});
+
+test('a guest that holds the output to the cap answers small, and that is the same 413', async () => {
+  setOrgMiB(192);
+  guestReply = () => json({ ok: false, exit_code: 0, error: 'output_too_large', output_too_large: true, output_bytes: 250_000_000 });
+  const { res, body } = await exec('base64 < /tmp/huge');
+  expect(res.status).toBe(413);
+  expect(body.max_bytes).toBe(192 * MiB);
+  expect(body.error).toContain('192 MiB');
+});
+
+test('mixed versions: a host that predates the header holds the reply to 16 MiB and the org gets the usual 413', async () => {
+  setOrgMiB(192);
+  hostMode = 'old';
+  guestReply = () => stdoutReply(64 * MiB); // a new guest sends it; the old host refuses it
+  const { res, body } = await exec('base64 < /tmp/f');
+  expect(res.status).toBe(413);
+  expect(body).toEqual(USUAL_413);
+  expect(enqueued).toBe(0);
+  // An old guest ignores max_output_bytes: a new host still passes what fits the cap.
+  hostMode = 'new';
+  guestReply = () => stdoutReply(30 * MiB);
+  expect((await exec('base64 < /tmp/f')).res.status).toBe(200);
+});
+
+test('no room in the budget: 503 before the command runs, naming the budget; it runs again once there is room', async () => {
+  setOrgMiB(192);
+  const held = await replyBudget.acquireExecReply(200 * MiB);
+  guestReply = () => json({ ok: true, stdout: 'ran\n', exit_code: 0 });
+  const { res, body } = await exec('echo ran');
+  expect(res.status).toBe(503);
+  expect(res.headers.get('retry-after')).toBe('1');
+  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: true, command_ran: false, budget_where: 'control_plane', budget_bytes: 300 * MiB });
+  expect(body.error).toContain('300 MiB');
+  expect(body.error).toContain('not run');
+  expect(seen).toHaveLength(0); // the host was never asked
+  expect(enqueued).toBe(0);
+  held();
+  const again = await exec('echo ran');
+  expect(again.res.status).toBe(200);
+  expect(again.body.result.stdout).toBe('ran\n');
+});
+
+test("the host's budget refuses before the guest runs: the same 503, from the host", async () => {
+  setOrgMiB(192);
+  hostMode = (res) => {
+    res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('vsock-rpc: large reply budget full: 460000000 of 536870912 bytes held or waiting, this call may need 201326592; not run\n');
+  };
+  const { res, body } = await exec('echo x');
+  expect(res.status).toBe(503);
+  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: true, command_ran: false, budget_where: 'host' });
+  expect(enqueued).toBe(0);
+});
+
+test('a large reply waits for room after the command; past the deadline it is a 503 that says the command ran', async () => {
+  setOrgMiB(40);
+  const a = await replyBudget.acquireExecReply(200 * MiB); // 200 + a 40 MiB cap fits: the command runs
+  let b: (() => void) | undefined;
+  // Meanwhile another reply takes 80 MiB: this 30 MiB one no longer fits, and waits.
+  beforeAnswer = async () => { b = await replyBudget.acquireExecReply(80 * MiB); setTimeout(() => a(), 100); };
+  guestReply = () => stdoutReply(30 * MiB);
+  const waited = await exec('base64 < /tmp/f');
+  expect(waited.res.status).toBe(200);
+  expect(waited.body.result.stdout.length).toBe(30 * MiB);
+  expect(replyBudget.execReplyBudgetStats().waited).toBe(1);
+  b!();
+
+  const c = await replyBudget.acquireExecReply(200 * MiB);
+  let d: (() => void) | undefined;
+  beforeAnswer = async () => { d = await replyBudget.acquireExecReply(80 * MiB); };
+  const t0 = Date.now();
+  const late = await exec('base64 < /tmp/f', 1000); // RPC deadline: 1 s + 2 s
+  expect(late.res.status).toBe(503);
+  expect(late.body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: false, command_ran: true });
+  expect(late.body.error).toContain('the command ran');
+  expect(Date.now() - t0).toBeLessThan(6000);
+  expect(enqueued).toBe(0);
+  c(); d!();
+  expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
+});
+
+// Peak memory of one 171 MiB reply through the real path (fetch from the host,
+// the budgeted frame, the spliced answer read out by a client), Linux only: the
+// high-water mark is reset with /proc/self/clear_refs. Measured: +215 MiB.
+// Out of owned 64 KiB copies (releaseOnSettle's default) it was +363 MiB; in a
+// process holding only the frame, parsing and re-serializing it (the small
+// path's c.json) peaked at 707 MiB of RSS against 204 MiB spliced.
+const canMeasure = (() => { try { writeFileSync('/proc/self/clear_refs', '5'); return true; } catch { return false; } })();
+test.skipIf(!canMeasure)('a 171 MiB reply costs this process about its own size, not ~4x', async () => {
+  const { readFileSync } = await import('node:fs');
+  const kib = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(readFileSync('/proc/self/status', 'utf8'))![1]) * 1024;
+  setOrgMiB(192);
+  const frame = stdoutReply(171 * MiB);
+  guestReply = () => frame;
+  const want = new Bun.CryptoHasher('sha256');
+  want.update('{"result":'); want.update(frame); want.update('}');
+  const wantSha = want.digest('hex');
+  Bun.gc(true);
+  const base = kib('VmRSS');
+  writeFileSync('/proc/self/clear_refs', '5');
+  selectQueue = Array.from({ length: 8 }, () => [SBX]);
+  const res = await app.request('/sbx_big/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', 'base64 < /tmp/f'], timeout_ms: 60000 }) });
+  expect(res.status).toBe(200);
+  const got = new Bun.CryptoHasher('sha256');
+  let n = 0;
+  for await (const c of res.body as any) { got.update(c); n += c.length; }
+  const peak = kib('VmHWM') - base;
+  console.log(`[exec-large] reply ${frame.length} B (${(frame.length / MiB).toFixed(1)} MiB): peak RSS +${(peak / MiB).toFixed(0)} MiB over ${(base / MiB).toFixed(0)} MiB`);
+  expect(n).toBe(frame.length + 11);
+  expect(got.digest('hex')).toBe(wantSha);
+  expect(peak).toBeLessThan(frame.length * 1.6);
+  expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
+});

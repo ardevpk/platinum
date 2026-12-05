@@ -202,6 +202,9 @@ const TIER_NUMERIC_FIELDS = new Set([
   'spawnBurst', 'spawnIpBurst',
   // One org's write bucket (orgMutLimits): its burst. The rate is in TIER_RATE_FIELDS.
   'mutBurst',
+  // One org's /exec output cap in MiB (orgExecOutputMaxBytes). Typed here only;
+  // the resolver reads the org's own entry, never a tier.
+  'execOutputMaxMiB',
 ]);
 
 // Rates: any non-negative finite number (0.5 creates/s tightens an abusive org).
@@ -289,6 +292,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'mutRatePerS', 'mutBurst',
   // Long commands over one /exec for one org: flags.exec_long_stream, execLongStreamEnabled().
   'execLongStream',
+  // One org's /exec may return more than 16 MiB: orgExecOutputMaxBytes().
+  'execOutputMaxMiB',
 ]);
 
 /**
@@ -3215,6 +3220,29 @@ export function orgSpawnLimits(
   } catch { return def; }
 }
 
+/** /exec's output cap for every org without its own (invmAgent.ts MAX_RPC_REPLY_BYTES). */
+export const EXEC_OUTPUT_DEFAULT_MIB = 16;
+/** The smallest and largest execOutputMaxMiB. 192 MiB holds a 128 MiB file as base64 (~175 MiB). */
+export const EXEC_OUTPUT_MIN_MIB = 17;
+export const EXEC_OUTPUT_MAX_MIB = 192;
+
+/**
+ * The most one /exec of this org may return, in bytes: stdout and stderr
+ * together, as the guest's JSON reply. The org's own execOutputMaxMiB from
+ * limits.org_overrides, clamped to 17..192 MiB. Unset, at most 16, or not a
+ * number: 16 MiB, the platform cap, and /exec runs exactly as before. Only the
+ * org's own entry counts, never its tier. Never throws.
+ */
+export function orgExecOutputMaxBytes(orgId: string | null | undefined): number {
+  const dflt = EXEC_OUTPUT_DEFAULT_MIB * 1024 * 1024;
+  if (!orgId) return dflt;
+  try {
+    const v = (resolveOrgEntry(orgId) as Record<string, unknown> | undefined)?.execOutputMaxMiB;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= EXEC_OUTPUT_DEFAULT_MIB) return dflt;
+    return Math.min(Math.max(Math.floor(v), EXEC_OUTPUT_MIN_MIB), EXEC_OUTPUT_MAX_MIB) * 1024 * 1024;
+  } catch { return dflt; }
+}
+
 // For the admin GET — every key with its effective value, default, and source.
 // Internal keys are absent: they are owned by code, not operators. billing.mode
 // is derived from the rows it projects, so its source is 'derived' and it has
@@ -3324,6 +3352,15 @@ export async function patchOrgOverride(
     if (v === undefined) continue;
     if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > max || (integer && !Number.isInteger(v))) {
       throw new Error(`set.${field} must be ${integer ? 'an integer' : 'a number'} above 0 and at most ${max} (unset it to inherit the tier or platform value), got ${JSON.stringify(v)}`);
+    }
+  }
+  // orgExecOutputMaxBytes reads anything at or under 16 as "unset" and clamps
+  // past the ceiling, so an operator would see one number stored and get
+  // another. Refused here; unset the field for the default.
+  if (set.execOutputMaxMiB !== undefined) {
+    const v = set.execOutputMaxMiB;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < EXEC_OUTPUT_MIN_MIB || v > EXEC_OUTPUT_MAX_MIB) {
+      throw new Error(`set.execOutputMaxMiB must be an integer from ${EXEC_OUTPUT_MIN_MIB} to ${EXEC_OUTPUT_MAX_MIB} (unset it for the default ${EXEC_OUTPUT_DEFAULT_MIB} MiB), got ${JSON.stringify(v)}`);
     }
   }
   if (typeof set.volMaxGiB === 'number' && (set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB

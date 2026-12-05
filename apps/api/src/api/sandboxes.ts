@@ -45,7 +45,7 @@ import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
+import { execInvm, execInvmLargeReply, isRawExecReply, type RawExecReply, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -101,7 +101,9 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes } from '../config';
+import { ExecReplyBudgetExhausted, fitsBeforeRun, refusedBeforeRun } from '../execReplyBudget';
+import { execAnswerParts, partsStream } from './execLargeReply';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -1204,15 +1206,50 @@ function clampEcho(clamped: boolean, timeoutMs: number) {
  * answered plain-text "error code: 502" and a bodiless 504, nothing an SDK
  * could surface. Not retryable: asking again runs the command again.
  */
-function execOutputTooLarge(): { error: string; code: 'output_too_large'; max_bytes: number } {
+function execOutputTooLarge(maxBytes?: number): { error: string; code: 'output_too_large'; max_bytes: number } {
+  // An org's own cap (execOutputMaxMiB) when its call was refused by one; every other call, 16 MiB as always.
+  const max = Number.isSafeInteger(maxBytes) && maxBytes! > 0 ? maxBytes! : MAX_RPC_REPLY_BYTES;
   return {
-    error: `the command ran, but its output (stdout and stderr together) is larger than the ${MAX_RPC_REPLY_BYTES / (1024 * 1024)} MiB one call can return, `
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${max / (1024 * 1024)} MiB one call can return, `
       + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
       + '(`cmd > /tmp/out.log 2>&1`) and download it with GET /v1/sandboxes/:id/files, or start it as a managed '
       + 'process (POST /v1/sandboxes/:id/processes) and page through its logs.',
     code: 'output_too_large',
-    max_bytes: MAX_RPC_REPLY_BYTES,
+    max_bytes: max,
   };
+}
+
+/**
+ * /exec refused by a large-reply budget (execReplyBudget.ts here, the host
+ * agent's on its host): 503 with Retry-After. `command_ran` false means it was
+ * refused before running and sending it again is safe.
+ */
+function execReplyBudgetAnswer(c: any, e: ExecReplyBudgetExhausted, extra: Record<string, unknown>) {
+  c.header('retry-after', String(e.retryAfterS));
+  return c.json({
+    error: e.message, code: e.code, retryable: !e.ran, command_ran: e.ran, budget_where: e.where,
+    ...(e.budgetBytes !== null ? { budget_bytes: e.budgetBytes } : {}),
+    retry_after_s: e.retryAfterS, ...extra,
+  }, 503);
+}
+
+/**
+ * /exec's 200 for a reply over 16 MiB: the guest's JSON spliced into the answer
+ * and streamed out (execLargeReply.ts), never parsed. The reply's budget lease is
+ * held until the client has it all, or goes away. A reply that is not a flat
+ * JSON object is parsed whole and answered as the small path does.
+ */
+function largeExecResponse(c: any, raw: RawExecReply, extra: Record<string, unknown>): Response {
+  const parts = execAnswerParts(raw.json, extra);
+  if (!parts) {
+    try {
+      const result = JSON.parse(new TextDecoder().decode(raw.json));
+      return c.json({ result, error: result?.ok ? undefined : result?.error, ...extra });
+    } finally { raw.release(); }
+  }
+  const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+  const body = releaseOnSettle(partsStream(parts), (failed) => { try { raw.release(); } finally { restoreIdle(failed); } }, { views: 1024 * 1024 });
+  return c.body(body, 200, { 'content-type': 'application/json' });
 }
 
 // ── managed processes: request bodies ───────────────────────────────────────
