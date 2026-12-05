@@ -416,6 +416,56 @@ func (c *Client) noteOp(dir uint64) {
 	}
 }
 
+// noteRead counts a read this mount had to send to metad for an entry of
+// dir (an open's close-to-open check, a lookup) like a namespace op
+// (noteOp): a subtree read busily by this mount earns a lease as one
+// written busily does. Under its own lease the mount answers the opens and
+// lookups of a loaded dir from its cache (no round trip each). Reads never
+// recall anyone (metad/lease.go): a lease held by another mount answers
+// the request EBUSY (30 s backoff), and a lease of ours is recalled by
+// another mount's write or open as any lease is, after which the subtree
+// is hot here (no new request for 30 s).
+func (c *Client) noteRead(dir uint64) {
+	if dir != 0 {
+		c.noteOp(dir)
+	}
+}
+
+// readLoadMin: reads of a dir (noteRead, within autoLeaseWin) before an open
+// or lookup in it loads the whole dir under our covering lease, so a single
+// open of one name in a large dir does not read its full listing.
+const readLoadMin = 4
+
+// readLoad: dir is inside a subtree we hold a usable lease on but has not
+// been loaded; if this mount is reading it busily, load it now (one listing
+// with attrs, as a readdir under the lease does) so the reads that follow
+// are answered locally. Reports whether dir is loaded.
+func (c *Client) readLoad(dir uint64) bool {
+	if dir == 0 {
+		return false
+	}
+	l := c.leaseFor(dir)
+	if l == nil || !l.usableNow() {
+		return false
+	}
+	l.mu.Lock()
+	done := l.loaded[dir]
+	l.mu.Unlock()
+	if done {
+		return true
+	}
+	d := c.dl
+	d.lmu.RLock()
+	oc := d.counts[dir]
+	busy := oc != nil && oc.n >= readLoadMin && time.Since(oc.since) <= autoLeaseWin
+	d.lmu.RUnlock()
+	if !busy {
+		return false
+	}
+	c.stats.readLoads.Add(1)
+	return c.loadDir(l, dir) == 0
+}
+
 // requestLease asks for a lease on dir asynchronously.
 func (c *Client) requestLease(dir uint64, why string) {
 	if c.cfg.NoLeases || dir == 0 || dir == wire2.RootIno {
