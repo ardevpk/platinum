@@ -8,8 +8,7 @@
 // holds no credential for the CDP port, so the scope cannot be dropped by connecting another way.
 //
 // The token: `lv1.<payload>.<signature>`, payload {s: sandbox, b: browser, o: org, m: mode,
-// k: link id, g: the CDP port's generation, x: expiry, h?: handoff, a?: origin rules (a link
-// limited to origins: liveOrigins.ts)}, signed with a key derived
+// k: link id, g: the CDP port's generation, x: expiry, h?: handoff}, signed with a key derived
 // from the preview secret for this use only. The edge's verifier wants two parts, so a live
 // token never opens the port as a preview token, on any process of any version. Changing the
 // mode (or any claim) breaks the signature. A link dies at its expiry (for new connections,
@@ -51,7 +50,6 @@ import { captchaHoldClearCmd, captchaHoldCmd, kindOfTemplate, SCREEN_PATH } from
 import { holdRecorder, releaseRecorder } from './recordingCollect';
 import { HANDOFF_HOLD_MARGIN_MS } from './recordingGuest';
 import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
-import { originGuard, type OriginLimit } from './liveOrigins';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
 export const LIVE_TTL_MIN_S = 60;
@@ -77,9 +75,7 @@ export const HANDOFF_SETTLE_MS = HANDOFF_FENCE_AFTER_MS + HANDOFF_CLOCK_MARGIN_M
 
 // ── the token ───────────────────────────────────────────────────────────────
 
-export type LiveClaims = { s: string; b: string; o: string; m: LiveMode; k: string; g: number; x: number; h?: string; a?: string[] };
-/** A token past this is refused (and never minted: a link's origin rules ride in it). */
-export const LIVE_TOKEN_MAX = 4096;
+export type LiveClaims = { s: string; b: string; o: string; m: LiveMode; k: string; g: number; x: number; h?: string };
 const PREFIX = 'lv1';
 
 const b64u = (b: Buffer) => b.toString('base64url');
@@ -101,7 +97,7 @@ export function mintLiveToken(c: LiveClaims): string {
 /** The claims of a token this control plane signed and that has not expired; null otherwise. */
 export function readLiveToken(token: string, nowSec = Math.floor(Date.now() / 1000)): LiveClaims | null {
   const k = key();
-  if (!k || token.length > LIVE_TOKEN_MAX) return null;
+  if (!k || token.length > 2048) return null;
   const parts = token.split('.');
   if (parts.length !== 3 || parts[0] !== PREFIX || !/^[A-Za-z0-9_-]+$/.test(parts[1]!) || !/^[A-Za-z0-9_-]+$/.test(parts[2]!)) return null;
   const want = Buffer.from(sign(k, parts[1]!)), got = Buffer.from(parts[2]!);
@@ -112,8 +108,6 @@ export function readLiveToken(token: string, nowSec = Math.floor(Date.now() / 10
   if (!c || !str(c.s) || !str(c.b) || !str(c.o) || !str(c.k) || !(LIVE_MODES as readonly unknown[]).includes(c.m)) return null;
   if (!Number.isInteger(c.g) || !Number.isInteger(c.x) || c.x < nowSec) return null;
   if (c.h !== undefined && !str(c.h)) return null;
-  // A limited link's rules: every one a rule the guest enforces, or the token is not one.
-  if (c.a !== undefined && !originGuard.parseRules(c.a)) return null;
   return c as LiveClaims;
 }
 
@@ -176,16 +170,14 @@ function generationOf(previewUrl: string): { host: URL; g: number } {
  * URL's host and generation, never its token.
  */
 export async function createLiveUrl(
-  auth: AuthCtx, id: string, mode: LiveMode, ttlS: number, handoff?: { id: string; expiresAt: number }, limit?: OriginLimit,
+  auth: AuthCtx, id: string, mode: LiveMode, ttlS: number, handoff?: { id: string; expiresAt: number },
 ): Promise<LiveUrl> {
   const row = await getBrowserRow(auth, id);
   const minted = await cdpUrl(auth, id, LIVE_TTL_MIN_S, false);
   const { host, g } = generationOf(minted.cdp_url);
   const linkId = `lvl_${ulid()}`;
   const x = handoff ? handoff.expiresAt : Math.floor(Date.now() / 1000) + ttlS;
-  const token = mintLiveToken({ s: row.sandboxId!, b: row.id, o: row.orgId, m: mode, k: linkId, g, x, ...(handoff ? { h: handoff.id } : {}), ...(limit ? { a: limit.origin_rules } : {}) });
-  if (token.length > LIVE_TOKEN_MAX) throw new BrowserError(400, 'bad_request', 'allowed_origins: too long for one link; name fewer or shorter origins');
-  host.searchParams.set('t', token);
+  host.searchParams.set('t', mintLiveToken({ s: row.sandboxId!, b: row.id, o: row.orgId, m: mode, k: linkId, g, x, ...(handoff ? { h: handoff.id } : {}) }));
   const cdp = host.toString();
   // Behind flags.browser_display_stream (per org: browserDisplayStream). A drive link has none: its scope keeps
   // its tabs off private addresses (liveScope.ts driveTarget), and the display would show them (screenFor).
