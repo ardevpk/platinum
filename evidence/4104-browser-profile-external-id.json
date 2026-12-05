@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-profile-external-id",
   "pr": 4104,
-  "commit": "464bda68ec5f9057976a8335acb503b9d96d548e",
-  "claim": "A saved profile carries the caller's own account id: 5 of 5 racing creates of one account now answer its profile id, up from 1 of 5 on Dev, behind the browserAccounts grant.",
+  "commit": "42344e6c88f1a93e3f8d94b659f2804da96d2951",
+  "claim": "Browser profile accounts: 5 of 5 racing creates of one account answer its profile id (Dev: 1 of 5), one browser per profile with a 409 naming the holder, usage.final, include=browser.",
   "metrics": [
     {
       "name": "racing creates of one account's profile that answer the profile's id",
@@ -14,6 +14,15 @@
       "where_before": "dev",
       "where_after": "local",
       "source": "Before: 5 concurrent POST /v1/browsers/profiles {name} of one name on api-dev.platinum.dev (main df4edce6d): [201 with id] + 4 x [409 name_taken, no id]; {external_id} answered 400 Unrecognized key (scratch race.ts). After: giga browsers.profile_external_id against bun src/server.ts at this commit on Postgres 18, both migration lanes: 5 concurrent creates of one external_id answered one id, 1 created (metric racing_creates_answered_one_id=5/5, run 20261205T110936-4586b4)."
+    },
+    {
+      "name": "second creates from a profile its exclusive browser holds that are refused naming the holder",
+      "unit": "creates",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/browsers.profileAccounts.int.test.ts (bun 1.4.2, Postgres 18, both migration lanes). After (42344e6c8): an exclusive and a plain create from the held profile both answered 409 profile_in_use with browser_id = the holder, no browser made. Before (source reverted to gh/main df4edce6d): the exclusive create answered 400 Unrecognized key, and the off test shows two creates from one profile both 201."
     },
     {
       "name": "giga browsers.profile_external_id passing against a local API",
@@ -53,29 +62,37 @@
     {
       "id": "apps/api/src/api/browsers.profileExternalId.int.test.ts (5 tests: off by default, idempotent create, 5 racing creates converge, lookup and org isolation, PATCH 409 external_id_taken and clear)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pa_extid_1796468422 mise exec bun@1.4.2 -- bun test src/api/browsers.profileExternalId.int.test.ts: 5 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pa_extid_1796468422 at 464bda68e, and again at 42344e6c8 on pa_accts_1796470023 mise exec bun@1.4.2 -- bun test src/api/browsers.profileExternalId.int.test.ts: 5 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With profiles.ts, browserProfiles.ts, config.ts, schema.ts and service.ts reverted to gh/main df4edce6d: 0 pass, 5 fail; the off test received a 400 where 403 browser_accounts_not_enabled was expected, the create test 400 where 201 was expected."
     },
     {
+      "id": "apps/api/src/api/browsers.profileAccounts.int.test.ts (6 tests: off by default, exclusive hold and 409 naming the holder, two exclusive creates at once, holder gone or failed create frees it, usage.final, billing events include=browser)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pa_accts_1796470023 mise exec bun@1.4.2 -- bun test src/api/browsers.profileAccounts.int.test.ts: 6 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the 9 changed source files reverted to gh/main df4edce6d and profileLease.ts removed: 0 pass, 6 fail; the exclusive create answered 400 where 201 was expected, usage carried no final, include=browser was not refused."
+    },
+    {
       "id": "verify/giga/test_browsers_profile_accounts.py",
       "kind": "unit",
-      "command": "python3 unittest discover verify/giga -p test_browsers_profile_accounts.py: 5 tests OK",
+      "command": "python3 unittest discover verify/giga -p test_browsers_profile_accounts.py: 7 tests OK (both checks pass on the contract, fail without it)",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "packages/sdk-ts/test/browser-profile-external-id.test.ts and packages/sdk-py/tests/test_browser_profile_external_id.py",
       "kind": "unit",
-      "command": "sdk-ts: bun test 251 pass, 2 skip, 0 fail; sdk-py: python -m pytest 272 passed, 7 skipped; mypy --strict platinum/__init__.py platinum/aio.py no issues",
+      "command": "at 42344e6c8: sdk-ts bun test 252 pass, 2 skip, 0 fail; sdk-py python -m pytest 273 passed, 7 skipped; mypy --strict platinum/__init__.py platinum/aio.py no issues",
       "result": "pass",
       "fails_without_change": false
     },
     {
-      "id": "apps/api browser integration files (browserSigningKeys, browsers, browsers.regions, browsers.tenancy, limits, live.crossproc, orphans, restrictedCdp, templates)",
+      "id": "apps/api integration files: 9 browser files, both new files, billingEventsTypeIndex, volumeBillingEvents, residentialProxy, usageReaderConsistency",
       "kind": "integration",
-      "command": "cd apps/api && git ls-files 'src/api/browsers*.int.test.ts' 'src/browsers/*.int.test.ts' 'src/api/browserSigningKeys.int.test.ts' | scripts/test-files.sh $L 1: 9 file(s), 0 failed",
+      "command": "cd apps/api && cat files.txt | scripts/test-files.sh $L 1 at 42344e6c8: 15 file(s) in 65s, 1 at a time: 0 failed",
       "result": "pass",
       "fails_without_change": false
     }
@@ -91,14 +108,21 @@
   ],
   "not_measured": [
     {
-      "what": "dynamic test browsers.profile_external_id on the load lane and a live-dev eval of this commit",
-      "why": "The lane runs it on this PR's head (it needs the lane's operator credential to grant browserAccounts); Dev runs main, so a live-dev eval of this commit waits for the merge."
+      "what": "dynamic tests browsers.profile_external_id and browsers.profile_exclusive on the load lane, and a live-dev eval of this commit",
+      "why": "The lane runs both on this PR's head (they grant browserAccounts with the lane's operator credential; the exclusive check needs browser hosts, which a local API has not); Dev runs main, so a live-dev eval waits for the merge."
+    },
+    {
+      "what": "usage.final on Dev for this commit",
+      "why": "Dev runs main. The int test drives every input of the rule (delete age, finalized_at, meter quiet); the 2-minute bound is the Dev measurement on main recorded in metrics."
     }
   ],
-  "rollback": "Unset the grant: PATCH /internal/admin/org-overrides/$ORG {\"unset\": [\"browserAccounts\"]}, then revert the PR. Migration 0221 (one nullable column) and the hand-lane unique index are expand-only and may stay.",
+  "rollback": "Unset the grant: PATCH /internal/admin/org-overrides/$ORG {\"unset\": [\"browserAccounts\"]}, then revert the PR. Migration 0221 (two nullable columns) and the hand-lane indexes are expand-only and may stay.",
   "links": [
     "docs/browsers-profiles.md",
+    "docs/billing.md",
+    "apps/api/src/browsers/profileLease.ts",
     "verify/giga/checks_browsers_profile_accounts.py",
-    "apps/api/src/api/browsers.profileExternalId.int.test.ts"
+    "apps/api/src/api/browsers.profileExternalId.int.test.ts",
+    "apps/api/src/api/browsers.profileAccounts.int.test.ts"
   ]
 }
