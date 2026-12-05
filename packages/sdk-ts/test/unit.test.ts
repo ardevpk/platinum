@@ -1408,3 +1408,75 @@ test('browsers: create sends max_duration_minutes and on_expire, and limits() re
   expect(l).toMatchObject({ running: 2, max_running: 4, available: 2 });
   expect(l.prices).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
 });
+
+// The API answers 500 exec_reply_cut when the command ran and its reply was cut
+// on the way back (sandboxes.ts isExecReplyCut). Sending the call again runs
+// the command again, so the SDK never does: `command_ran: true` wins over any
+// other retry signal (retry.ts shouldRetry).
+describe('exec_reply_cut: the command ran, so it is never sent again', () => {
+  const cut = {
+    error: 'the command ran in the sandbox, but its reply was cut off on the way back',
+    code: 'exec_reply_cut', retryable: false, command_ran: true,
+  };
+
+  test('POST /exec 500 exec_reply_cut: one request, thrown with code and command_ran', async () => {
+    const { dn, calls } = client(() => json(500, cut));
+    let err: unknown;
+    try { await new Sandbox(dn, 'sbx_1').sh('echo run >> /tmp/runs'); } catch (e) { err = e; }
+    expect(calls.length).toBe(1);
+    expect(err).toBeInstanceOf(ServerError);
+    expect((err as PlatinumError).code).toBe('exec_reply_cut');
+    expect(((err as PlatinumError).body as any).command_ran).toBe(true);
+  });
+
+  test('command_ran: true is not retried even where the status or a header alone would be', async () => {
+    for (const [label, res] of [
+      ['503 without retryable', () => json(503, { code: 'exec_reply_cut', command_ran: true })],
+      ['Should-Retry: true', () => json(500, cut, { 'should-retry': 'true' })],
+      ['retryable: true', () => json(500, { ...cut, retryable: true })],
+      ['GET (idempotent) 502', () => json(502, cut)],
+    ] as Array<[string, () => Response]>) {
+      const { dn, calls } = client(res);
+      await expect(new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'echo run >> /tmp/runs'])).rejects.toBeInstanceOf(PlatinumError);
+      expect([label, calls.length]).toEqual([label, 1]);
+    }
+  });
+
+  test('exec_transport (command_ran: null, may have run) is sent once, even where the status or a header alone would retry', async () => {
+    const lost = { error: 'exec lost its connection to the sandbox after the command was sent', code: 'exec_transport', retryable: false, command_ran: null };
+    for (const [label, res] of [
+      ['500 as the API sends it', () => json(500, lost)],
+      ['503 without retryable', () => json(503, { code: 'exec_transport', command_ran: null })],
+      ['Should-Retry: true', () => json(500, lost, { 'should-retry': 'true' })],
+    ] as Array<[string, () => Response]>) {
+      const { dn, calls } = client(res);
+      let err: unknown;
+      try { await new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'echo run >> /tmp/runs']); } catch (e) { err = e; }
+      expect([label, calls.length]).toEqual([label, 1]);
+      expect([label, (err as PlatinumError).code]).toEqual([label, 'exec_transport']);
+    }
+  });
+
+  test('a 500 on POST /exec is never retried, with or without command_ran', async () => {
+    const { dn, calls } = client(() => json(500, { error: 'internal error', code: 'internal' }));
+    await expect(new Sandbox(dn, 'sbx_1').exec('true')).rejects.toBeInstanceOf(ServerError);
+    expect(calls.length).toBe(1);
+  });
+
+  test('command_ran: false (refused before running) keeps the retry it had', async () => {
+    let n = 0;
+    const { dn, calls } = client(() => (++n === 1
+      ? json(503, { code: 'exec_output_budget_exhausted', retryable: true, command_ran: false }, { 'retry-after': '0' })
+      : json(200, { result: { ok: true, stdout: 'once\n', exit_code: 0 } })));
+    expect((await new Sandbox(dn, 'sbx_1').exec('true')).stdout).toBe('once\n');
+    expect(calls.length).toBe(2);
+  });
+
+  test('a streamed exec_reply_cut (body under the 200) is thrown with its body, one request', async () => {
+    const { dn, calls } = client(() => json(200, cut, { 'x-pt-exec-streamed': '1' }));
+    let err: unknown;
+    try { await new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'sleep 100'], { timeoutMs: 150_000 }); } catch (e) { err = e; }
+    expect(calls.length).toBe(1);
+    expect(((err as PlatinumError).body as any).code).toBe('exec_reply_cut');
+  });
+});

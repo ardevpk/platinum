@@ -23,7 +23,7 @@ import {
   RESTART_RETRY_BUDGET_MS,
   RESTART_RETRY_DELAY_MS,
 } from "./hostAgentRestartRetry";
-import { acquireBodyBudget, BODY_BUDGET_WAIT_MS } from "./bodyBudget";
+import { acquireBodyBudget, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from "./bodyBudget";
 import { execOutputBusy, ExecOutputBusy, takeLargeStream } from "./execReplyBudget";
 import { EXEC_REPLY_MIN_BYTES_PER_S, EXEC_REPLY_RATE_WINDOW_MS } from "./execReplyLimits";
 import { ExecReplyCut, ExecReplyInvalid, ExecReplyScanner, type ExecReplyHead } from "./api/execLargeReply";
@@ -213,6 +213,52 @@ async function frameStream(
   }, { highWaterMark: 0 });
   return { kind: 'streamed-exec-reply', bytes: n, body, head };
 }
+
+/**
+ * How far a failed guest RPC got, set on the error it threw. The guest answers
+ * an `exec` only once the command has exited (invm-agent doExec, then the
+ * frame). The host agent's /v1/vsock-rpc handler (vsockrpc.go) dials the
+ * guest, writes the request, reads the reply's 4-byte header, then its body,
+ * and refuses each step with its own 502 text ("vsock dial:", "vsock write:",
+ * "vsock read header:", "vsock read body:"); it writes a 2xx only once it holds
+ * the whole frame.
+ *
+ * - rpcReplyStarted: the reply had begun. The proxy path after the host's 2xx
+ *   or its "vsock read body:" 502 (it had read the header), the same-box path
+ *   after the guest's first byte. The command ran.
+ * - rpcRequestDelivered: the request reached the guest and no reply byte came
+ *   back. The host's "vsock read header:" 502 (its write had succeeded), or the
+ *   same-box path once its send completed. The command may have run.
+ *
+ * Unmarked: the dial and the write, where nothing ran. The error is otherwise
+ * untouched (same object, name, message and code), so every caller that reads
+ * those reads what it always did; exec reads the marks and never sends a marked
+ * command again. Not set for the proxy path's own deadline (an abort), the reply
+ * cap (RpcReplyTooLarge) or the body budget's refusal (BodyBudgetExhausted). The
+ * same-box session's deadline ("idle timeout") may carry one; exec's classifier
+ * reads a timeout first, as it always has.
+ */
+const REPLY_STARTED = Symbol('rpcReplyStarted');
+const REQUEST_DELIVERED = Symbol('rpcRequestDelivered');
+const hasMark = (e: unknown, mark: symbol): boolean =>
+  !!e && typeof e === 'object' && (e as Record<symbol, unknown>)[mark] === true;
+export function rpcReplyStarted(e: unknown): boolean { return hasMark(e, REPLY_STARTED); }
+export function rpcRequestDelivered(e: unknown): boolean { return hasMark(e, REQUEST_DELIVERED); }
+function markRpcError(e: unknown, mark: symbol): unknown {
+  // Typed large-reply outcomes keep their own code (exec_output_busy / exec_reply_invalid / exec_reply_cut).
+  if (e instanceof RpcReplyTooLarge || e instanceof BodyBudgetExhausted || e instanceof ExecOutputBusy
+    || e instanceof ExecReplyInvalid || e instanceof ExecReplyCut) return e;
+  if (!e || typeof e !== 'object') return Object.defineProperty(new Error(String(e)), mark, { value: true });
+  try { Object.defineProperty(e, mark, { value: true }); } catch { /* a frozen error stays unmarked */ }
+  return e;
+}
+const markReplyStarted = (e: unknown) => markRpcError(e, REPLY_STARTED);
+const markRequestDelivered = (e: unknown) => markRpcError(e, REQUEST_DELIVERED);
+
+/** vsockrpc.go's 502 after its write to the guest succeeded, before any reply byte. */
+const HOST_READ_HEADER_FAILED = /^vsock read header: /;
+/** vsockrpc.go's 502 after it read the reply's header: the guest had begun answering. */
+const HOST_READ_BODY_FAILED = /^vsock read body: /;
 
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
@@ -2325,7 +2371,11 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
         // The host had no slot for the reply when it started, and said so before any 200.
         const busy = large && r.status === 503 ? HOST_LARGE_STREAMS_BUSY.exec(text) : null;
         if (busy) throw execOutputBusy('host', Number(busy[2]));
-        throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+        const failed = new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+        // The host says how far it got (rpcRequestDelivered / rpcReplyStarted).
+        if (r.status === 502 && HOST_READ_BODY_FAILED.test(text)) throw markReplyStarted(failed);
+        if (r.status === 502 && HOST_READ_HEADER_FAILED.test(text)) throw markRequestDelivered(failed);
+        throw failed;
       }
       if (large) {
         // The host answered: the command ran. Whatever goes wrong from here is
@@ -2336,7 +2386,9 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
           throw new ExecReplyCut(`the command ran, but its reply was cut off (${(e as Error)?.message ?? e})`);
         }
       }
-      return await readRpcReply<T>(r, { signal: ctl.signal });
+      // A 2xx: the host holds the guest's whole reply (rpcReplyStarted).
+      try { return await readRpcReply<T>(r, { signal: ctl.signal }); }
+      catch (e) { throw ctl.signal.aborted ? e : markReplyStarted(e); }
     } finally {
       clearTimeout(timer);
     }
@@ -2507,9 +2559,11 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
 async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
   if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs, large);
   const sess = await openSession(sandboxId, timeoutMs);
+  let sent = false;
   let handedOff = false;
   try {
     await sess.send(jsonHeader(body));
+    sent = true;
     if (large) {
       const out = await sess.readFrameLarge<T>(large.maxBytes, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)),
         { org: large.org });
@@ -2519,6 +2573,11 @@ async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large
     }
     // Same budget as the proxy path (readRpcReply), its wait bounded by this RPC's deadline.
     return await sess.readJSON<T>(undefined, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)));
+  } catch (e) {
+    // Any byte from the guest is its reply to this request (rpcReplyStarted);
+    // a sent request with none back may have run (rpcRequestDelivered).
+    if (sess.buffered().peak > 0) throw markReplyStarted(e);
+    throw sent ? markRequestDelivered(e) : e;
   } finally {
     if (!handedOff) sess.close();
   }
