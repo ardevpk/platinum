@@ -30,7 +30,7 @@ type API struct {
 	// bulk paces the block reads of large files: each moves 4 MiB, so they
 	// may start 4x as often as other calls (20/s would cap a read at 80 MiB/s).
 	bulk *time.Ticker
-	ua     string
+	ua   string
 }
 
 func NewAPI(base, key, volume string, concurrency int, ratePerSec float64) *API {

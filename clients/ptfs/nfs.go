@@ -359,7 +359,7 @@ func (h inodeHandles) FromHandle(b []byte) (billy.Filesystem, []string, error) {
 }
 
 func (h inodeHandles) InvalidateHandle(billy.Filesystem, []byte) error { return nil }
-func (h inodeHandles) HandleLimit() int                                  { return math.MaxInt32 }
+func (h inodeHandles) HandleLimit() int                                { return math.MaxInt32 }
 
 // serveNFS listens on a free loopback port and serves v until ctx ends.
 func serveNFS(ctx context.Context, v *Volume) (*net.TCPAddr, error) {

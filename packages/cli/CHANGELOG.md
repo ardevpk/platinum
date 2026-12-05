@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS
+  client, no kernel extension), and `pt vol unmount DIR` unmounts it once pending writes are saved. A shared volume
+  mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
+  mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
+  the release's SHA256SUMS.
+
 ## 0.9.0
 
 The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.2 lacked everything below.

@@ -44,7 +44,7 @@ pt sandbox get <id> -o yaml     # YAML
 |---|---|
 | `pt sandbox create/list/get/exec/wait/expose/stop/start/rm` | sandboxes (create auto-waits for `running`) |
 | `pt sandbox events <id>` | what happened to a sandbox: failed starts, retries, disk pressure |
-| `pt vol …` | volumes: named, versioned filesystems you mount into sandboxes |
+| `pt vol …` | volumes: named, versioned filesystems you mount into sandboxes or onto your machine (`pt vol mount`) |
 | `pt browser create/list/get/pause/resume/cdp-url/rm` | headless Chromium over CDP (the CDP URL is a credential) |
 | `pt secret …` | org secrets the egress proxy spends on a sandbox's behalf |
 | `pt template list/get/rm` | VM templates |
