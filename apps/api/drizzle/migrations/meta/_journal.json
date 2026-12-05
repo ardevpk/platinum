@@ -1559,7 +1559,7 @@
     {
       "idx": 232,
       "version": "7",
-      "when": 1796476787718,
+      "when": 1796490100100,
       "tag": "0232_browser_restricted_cdp_version",
       "breakpoints": true
     }
