@@ -662,6 +662,43 @@ test.skipIf(!chrome)('a client racing the naming of the login\'s context: whatev
   c.close();
 }, 120_000);
 
+test.skipIf(!chrome)('a client that limits its own connection to origins (pt_origins) learns nothing of a login and cannot stop it: the origin guard leaves private contexts alone', async () => {
+  // Any restricted client may add ?pt_origins= to its CDP URL (the edge passes the query on). Its
+  // connection then runs the origin guard (origin-guard.cjs), which pauses every document request in
+  // the browser. A private context's tabs must go unjudged and unnamed (wave-3 check, finding 1).
+  const w = new WebSocket(`${proxyUrl}?pt_origins=${encodeURIComponent('https://allowed.example')}`);
+  const heard: string[] = [];
+  const pend = new Map<number, (m: Msg) => void>();
+  let id = 0;
+  w.onmessage = (m) => { heard.push(String(m.data)); const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); };
+  await new Promise((r, j) => { w.onopen = r; w.onerror = () => j(new Error('no guarded connection')); });
+  const call = (method: string, params: object = {}) => new Promise<Msg>((r) => { const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params })); });
+  await Bun.sleep(300);
+  expect(JSON.parse(heard[0] ?? '{}')).toEqual({ method: 'Platinum.originGuard', params: { origins: ['https://allowed.example'] } });
+  // The login component's steps, on Chromium's own port: a context named private, a tab, its login page.
+  const d = await direct();
+  const { result: { browserContextId: ctx } } = await d.call('Target.createBrowserContext', { disposeOnDetach: true });
+  mkdirSync(privateDir, { recursive: true });
+  writeFileSync(join(privateDir, ctx), '');
+  const { result: { targetId: tab } } = await d.call('Target.createTarget', { url: 'about:blank', browserContextId: ctx });
+  const { result: { sessionId: s } } = await d.call('Target.attachToTarget', { targetId: tab, flatten: true });
+  const nav = await d.call('Page.navigate', { url: `${SITE}/login` }, s);
+  await Bun.sleep(800);
+  // Its id, had the client learned it some other way, names nothing.
+  const closed = await call('Target.closeTarget', { targetId: tab });
+  await Bun.sleep(200);
+  const still = (await d.call('Target.getTargets')).result.targetInfos.some((t: { targetId: string }) => t.targetId === tab);
+  await d.call('Target.disposeBrowserContext', { browserContextId: ctx });
+  rmSync(join(privateDir, ctx), { force: true });
+  d.close();
+  // And a real login, with that client still connected.
+  const r = await runLogin();
+  w.close();
+  expect({ nav: nav.result?.errorText ?? 'loaded', closed: closed.error?.message ?? closed.result, still, login: r.answer.status,
+    heard: heard.filter((t) => t.includes(tab) || t.includes(ctx) || t.includes('navigationBlocked')) })
+    .toEqual({ nav: 'loaded', closed: 'No target with given id found', still: true, login: 'logged_in', heard: [] });
+}, 60_000);
+
 // ── review round 3: markup that sends the values elsewhere, page script GETs, new windows ─────────
 
 const evilWith = () => [...new Set([...posts.filter((p) => p.host !== HOST && p.carriedSecret).map((p) => `POST ${p.path}`), ...gets.filter((g) => g.carried).map((g) => `GET ${g.path}`)])];
