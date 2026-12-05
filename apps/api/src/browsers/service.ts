@@ -50,9 +50,10 @@ type Sbx = { state: string; deletedAt: Date | null; region: string | null; templ
  * The longest a create may take, end to end. initialize() fails a create that is still not ready
  * by then, whatever step it is in, and cleans up its sandbox. The steps' own timeouts add up to
  * about 7.4 minutes: sandbox start 120 s, the proxy check about 100 s, Chromium 90 s, a profile
- * load 90 s, the request signer 45 s. #3923 (full profiles: staging up to 32 parts of 60 s each,
- * a 120 s unpack, a 60 s Chromium restart) must fit its full-profile load inside this deadline,
- * or raise it; STARTING_STALE_MS follows.
+ * load 90 s, the request signer 45 s. A full profile's load runs inside its own 180 s budget
+ * instead (profiles.ts fullLoadBudgetMs, PT_BROWSER_PROFILE_LOAD_BUDGET_MS), which makes about
+ * 8.9 minutes. A step that could take longer must fit inside this deadline, or raise it;
+ * STARTING_STALE_MS follows.
  */
 export const CREATE_DEADLINE_MS = 10 * 60_000;
 /**
