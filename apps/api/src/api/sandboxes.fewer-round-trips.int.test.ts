@@ -16,7 +16,7 @@ import * as gateCache from '../creditGateCache';
 import { CREDIT_GATE_CACHE_MS } from '../creditGateCache';
 import * as residency from '../templateResidency';
 import { invalidateOrgSuspension } from '../orgSuspension';
-import { lookupTemplate } from '../templateLookup';
+import { lookupTemplate, lookupTemplateAhead } from '../templateLookup';
 import { notifyCommand } from '../sandboxEvents';
 import { flushAudit } from '../audit';
 import { sandboxesRoute } from './sandboxes';
@@ -198,26 +198,25 @@ dbTest('the credit gate: without the setting a zero balance refuses at once; wit
   } finally { await balance(1_000_000_000_000); }
 });
 
-dbTest('template refresh-ahead: past half its TTL a hit refreshes in the background; never served past the TTL', async () => {
+dbTest('template refresh-ahead (the route passes the setting): past half its TTL a hit refreshes in the background; never served past the TTL', async () => {
   const auth = { role: 'org', orgId: org, apiKeyId: null } as any;
   const realNow = Date.now.bind(Date);
   for (const on of [false, true]) {
-    await setting(on);
     const id = `tpl_frt_ra_${process.pid}_${on}`, name = `frt-ra-${process.pid}-${on}`;
     await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, org_id, created_at)
              VALUES (${id}, ${name}, 'v1', '/x/vmlinux', '/x/old.ext4', 1, 512, 2, 'ready', ${org}, now())`;
     const t0 = realNow();
     const clock = spyOn(Date, 'now').mockImplementation(() => t0);
     try {
-      expect((await lookupTemplate(name, auth)).rootfsPath).toBe('/x/old.ext4');
+      expect((await (on ? lookupTemplateAhead(name, auth, true) : lookupTemplate(name, auth))).rootfsPath).toBe('/x/old.ext4');
       await pg`UPDATE templates SET rootfs_path = '/x/new.ext4' WHERE id = ${id}`;
       clock.mockImplementation(() => t0 + 3_000);
-      expect((await lookupTemplate(name, auth)).rootfsPath).toBe('/x/old.ext4'); // a hit returns its row
+      expect((await (on ? lookupTemplateAhead(name, auth, true) : lookupTemplate(name, auth))).rootfsPath).toBe('/x/old.ext4'); // a hit returns its row
       await Bun.sleep(150);                                                       // the background read, if any
       clock.mockImplementation(() => t0 + 3_001);
-      expect((await lookupTemplate(name, auth)).rootfsPath).toBe(on ? '/x/new.ext4' : '/x/old.ext4');
+      expect((await (on ? lookupTemplateAhead(name, auth, true) : lookupTemplate(name, auth))).rootfsPath).toBe(on ? '/x/new.ext4' : '/x/old.ext4');
       clock.mockImplementation(() => t0 + 5_001);                                  // off: expired, read in line
-      if (!on) expect((await lookupTemplate(name, auth)).rootfsPath).toBe('/x/new.ext4');
+      if (!on) expect((await (on ? lookupTemplateAhead(name, auth, true) : lookupTemplate(name, auth))).rootfsPath).toBe('/x/new.ext4');
     } finally { clock.mockRestore(); await pg`DELETE FROM templates WHERE id = ${id}`; }
   }
 });

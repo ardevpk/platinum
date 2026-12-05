@@ -5,10 +5,9 @@ import { lookupFreshTemplate, lookupTemplate } from './templateLookup';
 import { readCreateSecretOpening } from './sandboxCreateSecretOpening';
 import type { AuthCtx } from './auth';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
-import { creditGateCached } from './creditGateCache';
 import { isDefaultTemplateRequest } from './defaultTemplate';
 import { scopeAllows } from './scopes';
-import { cfgBool, cfgNumber, K, orgVolumesEnabled, spawnFewerRoundTripsEnabled, volLimits } from './config';
+import { cfgBool, cfgNumber, K, orgVolumesEnabled, volLimits } from './config';
 import { rateAllow } from './rateLimit';
 import { db } from './db/client';
 import { sandboxIdempotencyKeys } from './db/schema';
@@ -109,8 +108,7 @@ async function smallBody(req: Request): Promise<any | undefined> {
 
 export function createCreateOpeningStore(
   read = lookupTemplate,
-  // An org with spawnFewerRoundTrips asks through the admit cache (billingGate.ts).
-  credit: (orgId: string) => Promise<GateBlockReason | null> = orgId => spawnFewerRoundTripsEnabled(orgId) ? creditGateCached(orgId) : creditGateBlockReason(orgId),
+  credit: (orgId: string) => Promise<GateBlockReason | null> = orgId => creditGateBlockReason(orgId),
   now: () => number = () => performance.now(),
   wall: () => number = () => Date.now(),
   admit: (orgId: string) => boolean = admitOpening,

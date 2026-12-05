@@ -4,7 +4,6 @@ import { db } from './db/client';
 import { templates } from './db/schema';
 import type { AuthCtx } from './auth';
 import { isCrossOrgActor } from './api/_helpers';
-import { spawnFewerRoundTripsEnabled } from './config';
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
 // ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
@@ -61,11 +60,16 @@ export async function lookupGlobalReadyTemplate(name: string) {
 export async function lookupTemplate(key: string, auth: AuthCtx) {
   return lookupTemplateRow(key, auth, false);
 }
+/** lookupTemplate for a create of an org with spawnFewerRoundTrips (the route passes the setting it read): see REFRESH-AHEAD. */
+export async function lookupTemplateAhead(key: string, auth: AuthCtx, refreshAhead: boolean) {
+  return lookupTemplateRow(key, auth, false, false, refreshAhead && !isCrossOrgActor(auth));
+}
 export async function lookupFreshTemplate(key: string, auth: AuthCtx) {
   return lookupTemplateRow(key, auth, true);
 }
 
-// REFRESH-AHEAD (org setting spawnFewerRoundTrips; off by default). A create
+// REFRESH-AHEAD (lookupTemplateAhead: a create of an org with spawnFewerRoundTrips,
+// the setting read once by the route; off by default). A create
 // that misses this cache pays a ~20 ms round trip on prod before anything else
 // can start (prod 2026-12-05 [create-timing]: p_template 19-50 ms on about half
 // of one org's steady creates, the other half hit). For an org with the setting,
@@ -75,10 +79,8 @@ export async function lookupFreshTemplate(key: string, auth: AuthCtx) {
 // and a read that fails leaves the entry to expire as before. Under steady
 // traffic the entry is then always younger than the TTL and the miss is gone.
 const refreshing = new Set<string>();
-/** Test seam: whether lookupTemplate refreshes this caller's entries ahead of their expiry. */
-export const templateRefreshAhead = { enabled: (auth: AuthCtx) => !isCrossOrgActor(auth) && spawnFewerRoundTripsEnabled(auth.orgId) };
 
-async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean, refresh = false) {
+async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean, refresh = false, refreshAhead = false) {
   const asked = performance.now();
   // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
   // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
@@ -92,7 +94,7 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean,
   const cacheKey = `${scopeKey}:${k.toLowerCase()}`;
   const hit = tplCache.get(cacheKey);
   if (!freshCaps && !refresh && hit && hit.expires > Date.now()) {
-    if (hit.expires - Date.now() <= TPL_CACHE_TTL_MS / 2 && !refreshing.has(cacheKey) && templateRefreshAhead.enabled(auth)) {
+    if (refreshAhead && hit.expires - Date.now() <= TPL_CACHE_TTL_MS / 2 && !refreshing.has(cacheKey)) {
       refreshing.add(cacheKey);
       lookupTemplateRow(key, auth, false, true).catch(() => {}).finally(() => refreshing.delete(cacheKey));
     }

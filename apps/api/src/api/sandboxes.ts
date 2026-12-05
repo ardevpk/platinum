@@ -109,7 +109,7 @@ import { scopeAllows, workerAccessAllowed, workerScopeRefusal } from '../scopes'
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
-import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate } from '../templateLookup';
+import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate, lookupTemplateAhead } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
@@ -4583,6 +4583,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // here. A cached answer (fewerRoundTrips) was sent before this request, and
     // says when (creditGateCachedAt), so the 2 s bound holds end to end.
     let creditGateAsked = createOpening?.creditAsked ?? Date.now();
+    // The template lookups below, with refresh-ahead for such an org (templateLookup.ts).
+    const lookupTpl = (key: string) => fewerRoundTrips ? lookupTemplateAhead(key, auth, true) : lookupTemplate(key, auth);
     const creditGateEarly = auth.role !== 'admin'
       ? (createOpening ? createOpening.credit()
         : fewerRoundTrips ? creditGateCachedAt(auth.orgId).then((a) => { creditGateAsked = a.askedAt; return a.reason; })
@@ -4703,7 +4705,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const mountedOpening = freshNamedCaps ? await createOpening?.mounts?.(mountSpecs) : undefined;
     const tplEarly = tplEarlyKey ? (freshNamedCaps ? (mountedOpening ? createOpening!.template() : lookupFreshTemplate(tplEarlyKey, auth))
       : createOpening && createOpening.key === tplEarlyKey
-        ? createOpening.template() : lookupTemplate(tplEarlyKey, auth)) : null;
+        ? createOpening.template() : lookupTpl(tplEarlyKey)) : null;
     tplEarly?.catch(() => {}); // a replay or a refusal before p_template never reads it
     // For an explicit template id, BOTH read-only mount prerequisites can go
     // with the first template/key wave. Moving volume resolution alone leaves
@@ -4985,8 +4987,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
       platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
-      const registered = await lookupTemplate(defaultTemplateName(), auth)
-        ?? (named !== defaultTemplateName() ? await lookupTemplate(named, auth) : null);
+      const registered = await lookupTpl(defaultTemplateName())
+        ?? (named !== defaultTemplateName() ? await lookupTpl(named) : null);
       // A registered default that is still building answers as before (409
       // not ready); only a missing or dead one falls back to the image.
       if (registered && (registered.state === 'ready' || registered.state === 'building')) raw.template = registered.id;
@@ -5082,7 +5084,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
     let tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
-      : createOpening && raw.template === createOpening.key ? createOpening.template() : lookupTemplate(raw.template, auth));
+      : createOpening && raw.template === createOpening.key ? createOpening.template()
+        : fewerRoundTrips ? lookupTemplateAhead(raw.template, auth, true) : lookupTemplate(raw.template, auth));
     if (!tpl) {
       // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
       // sandbox row — so it was invisible to every dashboard and alert we have.
