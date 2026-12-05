@@ -129,6 +129,10 @@
     {
       "what": "pre-prod gate run",
       "why": "Not run before merge; nothing of this PR may run on the bench before it merges."
+    },
+    {
+      "what": "a drive link's display stream held to #4016's drive scope",
+      "why": "Open decision: a drive stream's keys reach the address bar (any address the policy allows, private ones too) and its pixels show tabs the drive CDP view hides. Off by default behind flags.browser_display_stream until decided."
     }
   ],
   "eval": [
