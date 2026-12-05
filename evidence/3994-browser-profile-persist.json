@@ -119,7 +119,7 @@
     {
       "id": "apps/api/src/api/browsers.persist.int.test.ts (23 tests: lease, every stop path, failures, load-profile, refusals, sealed load mark, extension rule)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=<private database on 55433, every migration through 0232> bun test --timeout 120000 src/api/browsers.persist.int.test.ts: 23 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=<private database on 55433, every migration through 0233> bun test --timeout 120000 src/api/browsers.persist.int.test.ts: 23 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Each fix removed alone fails its test: no save on pause (3), idle claim re-checking idleness, no reconciler exclusion, unconditional lease (3), no mark on a sealed load, no single flight, no extension rule (the sealed load and the stop's save went through with an extension that reads every cookie)."
@@ -178,7 +178,7 @@
       "source": "pinned bun 1.4.2; bun test per file; scripts/test-files.sh over every non-int unit file"
     }
   ],
-  "rollback": "Revert this PR on main and promote the revert. Migrations 0231 and 0232 are expand-only and stay: an older build never reads the new columns, and a leftover persist_browser_id is ignored by it.",
+  "rollback": "Revert this PR on main and promote the revert. Migrations 0232 and 0233 are expand-only and stay: an older build never reads the new columns, and a leftover persist_browser_id is ignored by it.",
   "not_measured": [
     {
       "what": "giga browsers.profile_persist (heavy) on the lane",
@@ -200,7 +200,7 @@
     "apps/api/src/browsers/persistSql.ts",
     "apps/api/src/browsers/profiles.ts",
     "apps/api/src/browsers/profileGuest.ts",
-    "apps/api/drizzle/migrations/0231_browser_profile_persist.sql",
+    "apps/api/drizzle/migrations/0232_browser_profile_persist.sql",
     "apps/api/src/api/browsers.persist.int.test.ts",
     "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
     "verify/giga/checks_browsers_persist.py"
