@@ -10,7 +10,7 @@ import { IMAGES } from '../labels';
 import { bundle, BUNDLE_DST, readBundle, tar, unpackCmd } from './bundle';
 import { BUILDX_SHIM, recipe, RUN_JOB, WAIT_WARM_IMAGES } from './recipe';
 
-/** The most a runner template's spec may serialise to (104 KB with run-job.sh's woken start waits, about 1 KB). */
+/** The most a runner template's spec may serialise to (104 KB with the baked action archives' script, 2.5 KB, and run-job.sh's woken start waits, about 1 KB). */
 const SPEC_BUDGET = 104 * 1024;
 
 type Step = { op: string; dst?: string; cmd?: string; content_b64?: string; mode?: string };

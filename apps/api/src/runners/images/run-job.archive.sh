@@ -145,7 +145,7 @@ ci_archive_probe() {
   line="$line; probe $(awk -v a="$t0" -v b="$(date +%s.%N 2>/dev/null || date +%s)" 'BEGIN { printf "%.1f", b - a }')s"
   echo "archive steer: $line"
   printf '%s\n' "$line" > "$base/done.tmp" && chmod 0644 "$base/done.tmp" && mv -f "$base/done.tmp" "$base/done"
-  # Wakes the hook (read-write: never blocks).
+  # Wakes the hook.
   { [ -p "$base/done.fifo" ] && printf 'done\n' 3<>"$base/done.fifo" >&3; } 2>/dev/null || true
   return 0
 }
@@ -162,8 +162,7 @@ ci_archive_hook() {
   cat > "$base/job-started.sh" <<HOOK || return 1
 #!/bin/bash
 # Package archive steering: up to ${wait}s for the probe, so its table
-# is in place before the first step; woken through done.fifo (opened
-# before the second look, so no wake is missed). Never fails the job.
+# is in place before the first step; woken through done.fifo. Never fails the job.
 if [ ! -e '$base/done' ]; then
   if [ -p '$base/done.fifo' ] && exec 3<>'$base/done.fifo'; then
     [ -e '$base/done' ] || read -r -t $wait -u 3 _ || true

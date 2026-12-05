@@ -32,9 +32,7 @@
 set -euo pipefail
 ROOT="${RUN_JOB_ROOT:-}"
 
-# Start trace (runners/trace.ts): one line per phase, its name and the
-# guest's wall clock, in /run/ci-trace; the controller reads it after this
-# exits. A builtin and an append, so nothing is forked. Never fatal.
+# Start trace (runners/trace.ts): a phase and the guest's clock per line. Never fatal.
 CI_TRACE="$ROOT/run/ci-trace"
 ci_trace() { { printf '%s %s\n' "$1" "${EPOCHREALTIME:-}" >> "$CI_TRACE"; } 2>/dev/null || true; }
 { : > "$CI_TRACE"; } 2>/dev/null || true
@@ -85,7 +83,7 @@ cd "$ROOT/home/runner/actions-runner"
 # Container jobs and docker actions reach the same address through the VM.
 # Once it answers, CI_CACHE_URL is its URL, for the caches sourced below.
 CI_CACHE_URL=
-ci_cache_connects() { # url seconds: false when nothing at host:port accepts a connect in time
+ci_cache_connects() { # url seconds: false when no connect in time
   local hp="${1#*://}" host port
   hp="${hp%%/*}"; host="${hp%:*}"; port="${hp##*:}"
   [ "$host" != "$hp" ] && [[ "$port" =~ ^[0-9]{1,5}$ ]] && [[ "$host" != \[* ]] || return 0 # left to curl
@@ -102,11 +100,7 @@ ci_runner_cache() {
     url="http://$gw:${CI_RUNNER_CACHE_PORT:-7470}/"
   fi
   url="${url%/}/"
-  # The runner waits for this: one short connect first, as a host firewall
-  # that drops the SYN makes each try below wait out its timeout. The cache
-  # is on the VM's own bridge (a SYN-ACK in well under a millisecond). Told
-  # there is one (CI_RUNNER_CACHE=1), a slow first connect on a busy host
-  # must not cost the job its cache: 2 s then.
+  # One short connect first (a firewall may drop the SYN); 2 s if CI_RUNNER_CACHE=1.
   local connect_s="${CI_RUNNER_CACHE_CONNECT_S:-0.3}"
   [ -n "${CI_RUNNER_CACHE_CONNECT_S:-}" ] || [ "${CI_RUNNER_CACHE:-}" != 1 ] || connect_s=2
   if ! ci_cache_connects "$url" "$connect_s"; then
@@ -116,11 +110,16 @@ ci_runner_cache() {
   # Only this exact answer (apps/runner-cache, HEALTHY): it says the cache
   # passes artifact calls on to GitHub. Anything else on the port, an older
   # cache that does not, must not become the job's results URL.
-  local body=
-  for _ in 1 2 3; do
-    body="$(curl -fsS --max-time 2 "${url}healthz" 2>/dev/null)" || body=
+  # The runner starts only after this answer, so a missing cache must cost
+  # little: nothing listening (curl 7, refused) is an answer at once, a port
+  # the host's firewall drops gives up after 1 s per try, and a cache that
+  # accepts but does not answer gets two tries, not three.
+  local body= rc
+  for _ in 1 2; do
+    rc=0
+    body="$(curl -fsS --connect-timeout 1 --max-time 2 "${url}healthz" 2>/dev/null)" || { rc=$?; body=; }
     if [ "$body" = "platinum-runner-cache ok" ]; then ok=1; break; fi
-    [ -n "$body" ] && break
+    [ -n "$body" ] || [ "$rc" = 7 ] && break
     sleep 0.3
   done
   if [ "$ok" != 1 ]; then
@@ -235,7 +234,7 @@ ci_loopback_rcvbuf() {
   [ -f "$ROOT/opt/ci/loopback-rcvbuf.py" ] || return 1
   python3 "$ROOT/opt/ci/loopback-rcvbuf.py" 262144
 }
-# In the background: only the job's steps need it; they wait for it below.
+# In the background: the job's steps wait for it below.
 ( ci_loopback_rcvbuf || echo "run-job: warn: loopback receive buffers left to autotuning" >&2 ) &
 RCVBUF_PID=$!
 ci_trace rcvbuf
@@ -337,9 +336,7 @@ READY_DIR="$ROOT/run/ci-docker"
 rm -rf "$READY_DIR"
 mkdir -p "$READY_DIR"
 chmod 0755 "$READY_DIR"
-# Woken, not polled: dockerd's output passes ci_dockerd_log, which writes to
-# $DOCKERD_FD once it logs that its API listens (or ends first); ready.fifo
-# wakes the hook. Fifos are opened read-write, so a write never blocks.
+# Woken: ci_dockerd_log writes $DOCKERD_FD once dockerd listens; ready.fifo wakes the hook.
 DOCKERD_FD=
 if mkfifo -m 0600 "$READY_DIR/.dockerd" 2>/dev/null; then exec {DOCKERD_FD}<>"$READY_DIR/.dockerd" || DOCKERD_FD=; fi
 mkfifo -m 0666 "$READY_DIR/ready.fifo" 2>/dev/null || true
@@ -351,7 +348,6 @@ ci_dockerd_log() {
   done
   [ -z "$DOCKERD_FD" ] || printf 'end\n' >&"$DOCKERD_FD"
 }
-# No socket, no daemon to ask.
 if ! { [ -e "$ROOT/var/run/docker.sock" ] && docker info >/dev/null 2>&1; }; then
   dockerd ${DOCKERD_ARGS[@]+"${DOCKERD_ARGS[@]}"} > >(exec >"$ROOT/var/log/dockerd.log" 2>&1; ci_dockerd_log) 2>&1 &
   DOCKERD_PID=$!
@@ -387,9 +383,7 @@ docker_hook() {
   prev="$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' .env | tail -n 1)"
   cat > "$hook" <<HOOK || return 1
 #!/bin/bash
-# dockerd starts alongside the runner: up to 60 s for it before the first step,
-# woken through ready.fifo (opened before the second look, so no wake is
-# missed); without the fifo, looked for every 0.1 s. Never fails the job.
+# Up to 60 s for dockerd before the first step, woken through ready.fifo.
 if [ ! -e '$READY_DIR/ready' ]; then
   if [ -p '$READY_DIR/ready.fifo' ] && exec 3<>'$READY_DIR/ready.fifo'; then
     [ -e '$READY_DIR/ready' ] || read -r -t 60 -u 3 _ || true
@@ -414,7 +408,7 @@ fi
 if [ -z "$ROOT" ]; then chown runner:runner .env; fi
 chmod 0600 .env
 ci_trace env
-# Without a daemon started here no hook holds the first step.
+# No daemon started here: no hook.
 [ -n "$DOCKERD_PID" ] || wait "$RCVBUF_PID" 2>/dev/null || true
 
 # In the background, where bash would ignore SIGINT and SIGQUIT for it (and
@@ -422,8 +416,7 @@ ci_trace env
 # environment the runner reads its arguments from (ACTIONS_RUNNER_INPUT_*),
 # not in argv, which any process (a job's steps among them) can read from
 # /proc/<pid>/cmdline.
-# The runner's output passes through ci_trace_runner, which marks it
-# listening and taking its job as it says so.
+# ci_trace_runner marks the runner listening and taking its job.
 ci_trace_runner() {
   local l
   while IFS= read -r l || [ -n "$l" ]; do
@@ -442,7 +435,7 @@ ci_trace runner_exec
 
 # A daemon that never answers means no job here: the runner is stopped
 # before it can finish one, so the job waits for another VM. Up to 60 s,
-# woken by ci_dockerd_log; the 1 s look is only a backstop.
+# woken by ci_dockerd_log.
 ci_dockerd_wait() {
   local end=$((SECONDS + 60)) said
   [ -n "$DOCKERD_PID" ] || return 0 # answering already
