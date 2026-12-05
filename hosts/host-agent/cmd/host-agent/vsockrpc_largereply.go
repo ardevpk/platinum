@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -58,7 +59,40 @@ func newReplyBudget(limit int64) *replyBudget {
 	return &replyBudget{limit: limit, changed: make(chan struct{})}
 }
 
+// A large frame admitted to the budget must keep coming: a guest that sends
+// less than largeFrameMinBytesPerS once largeFrameRateWindow has passed, or
+// nothing for a whole window, is cut (502) and its budget released. Without
+// it, a guest that declares 192 MiB and trickles it pins that much of the host's
+// budget for the whole exec deadline (305 s). Variables so a test can shorten them.
+var (
+	largeFrameMinBytesPerS = int64(1 << 20)
+	largeFrameRateWindow   = 30 * time.Second
+)
+
+// readAtRate fills buf from conn at no less than the minimum rate (above).
+func readAtRate(conn net.Conn, buf []byte) error {
+	start := time.Now()
+	got := 0
+	for got < len(buf) {
+		_ = conn.SetReadDeadline(time.Now().Add(largeFrameRateWindow))
+		k, err := conn.Read(buf[got:])
+		got += k
+		if got == len(buf) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if el := time.Since(start); el >= largeFrameRateWindow && float64(got) < float64(largeFrameMinBytesPerS)*el.Seconds() {
+			return fmt.Errorf("the guest sent %d of %d bytes in %s, below the minimum %d B/s", got, len(buf), el.Round(time.Millisecond), largeFrameMinBytesPerS)
+		}
+	}
+	return nil
+}
+
 // largeReplyBudget: PT_VSOCK_RPC_LARGE_REPLY_BUDGET_BYTES, default 512 MiB.
+// It counts frame bytes; the frame is the one buffer this process holds per
+// reply (read whole, then written), so here that is close to its real cost.
 var largeReplyBudget = newReplyBudget(envPositiveInt64("PT_VSOCK_RPC_LARGE_REPLY_BUDGET_BYTES", 512*1024*1024))
 
 func envPositiveInt64(key string, dflt int64) int64 {
@@ -178,7 +212,13 @@ func relayFramedReply(ctx context.Context, w http.ResponseWriter, conn net.Conn,
 	}
 	reply := make([]byte, 4+int(n))
 	copy(reply, hdr)
-	if _, err := io.ReadFull(conn, reply[4:]); err != nil {
+	var err error
+	if n > defaultReplyBytes {
+		err = readAtRate(conn, reply[4:])
+	} else {
+		_, err = io.ReadFull(conn, reply[4:])
+	}
+	if err != nil {
 		http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway)
 		return
 	}

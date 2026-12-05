@@ -132,3 +132,44 @@ func TestLargeReplyBudgetRefusesBeforeRunAndWaitsAfter(t *testing.T) {
 		t.Fatalf("after the refusal the budget holds %d (+%d waiting), want 50 MiB", h, w)
 	}
 }
+
+// A guest that declares a large frame and trickles it is cut once the rate
+// window has passed, and the budget it was admitted to is released.
+func TestRelayFramedReplyCutsAGuestThatTricklesALargeFrame(t *testing.T) {
+	defer func(r int64, w time.Duration) { largeFrameMinBytesPerS, largeFrameRateWindow = r, w }(largeFrameMinBytesPerS, largeFrameRateWindow)
+	largeFrameMinBytesPerS, largeFrameRateWindow = 1<<20, 100*time.Millisecond
+	relaySide, guestSide := net.Pipe()
+	defer relaySide.Close()
+	go func() {
+		defer guestSide.Close()
+		hdr := make([]byte, 4)
+		binary.BigEndian.PutUint32(hdr, uint32(20*testMiB))
+		if _, err := guestSide.Write(hdr); err != nil {
+			return
+		}
+		for i := 0; i < 1000; i++ { // 1 KiB every 20 ms: ~50 KiB/s
+			if _, err := guestSide.Write(make([]byte, 1024)); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	budget := newReplyBudget(512 * testMiB)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		relayFramedReply(context.Background(), rec, relaySide, "sbx_x", maxLargeReplyBytes, true, budget)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a guest trickling a 20 MiB frame at ~50 KiB/s held the relay (and 20 MiB of the budget) past 3 s")
+	}
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "below the minimum") {
+		t.Fatalf("trickled frame: %d %q", rec.Code, rec.Body.String())
+	}
+	if held, waiting, _ := budget.usage(); held != 0 || waiting != 0 {
+		t.Fatalf("budget still holds %d (+%d waiting) after the cut", held, waiting)
+	}
+}
