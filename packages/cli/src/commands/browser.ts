@@ -164,7 +164,7 @@ const oneOf = (flag: string, v: unknown, allowed: string[]) => {
  *  --screen), so it pipes; it is a credential. A headless browser has no display stream. */
 function printLive(ctx: { output: string }, r: any, cdp: boolean, screen = false): void {
   if (ctx.output !== 'table') return render(r, ctx.output);
-  if (screen && !r.screen_url) throw new CliError('this browser is headless: it has no display stream (use --cdp for the screencast)');
+  if (screen && !r.screen_url) throw new CliError('this link has no display stream: the browser is headless, display streaming is off for your organization, or it is a drive link (mint a view link for the screen; --cdp for the screencast)');
   process.stdout.write(String(screen ? r.screen_url : cdp ? r.cdp_url : r.url) + '\n');
 }
 const liveUrl = defineCommand({
@@ -172,14 +172,14 @@ const liveUrl = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     id: ID,
-    mode: { type: 'string', description: 'view (default) or control' },
+    mode: { type: 'string', description: 'view (default), control, or drive (also opens, closes and moves tabs)' },
     ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
     screen: { type: 'boolean', description: 'Print the display stream\'s URL (RFB in a WebSocket; headful browsers) instead of the page' },
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
-    const mode = oneOf('mode', args.mode, ['view', 'control']);
+    const mode = oneOf('mode', args.mode, ['view', 'control', 'drive']);
     if (mode) body.mode = mode;
     if (args.ttl) body.ttl_seconds = Number(args.ttl);
     printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp, !!args.screen);

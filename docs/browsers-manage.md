@@ -216,8 +216,11 @@ A live link shows a browser's screen to someone who must not hold its CDP URL. E
 | --- | --- | --- |
 | `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
 | `control` | Also click, type, scroll, reload, and answer dialogs. | Run script, read cookies, storage or network traffic, or open a URL by itself. |
+| `drive` | Also open and close tabs, go to an address, step back or forward, and stop a load. | Run script in the browser's pages, read cookies, storage or network traffic, or open anything but the public web, `data:` or `about:blank`. |
 
-The control plane checks every command against the link's mode. A link holds no credential for the browser's CDP port. A `control` link acts from the browser's place on the network, so a click on a page's link reaches whatever the browser can reach. Mint control links only for people you would let use the browser.
+The control plane checks every command against the link's mode. A link holds no credential for the browser's CDP port. A `control` or `drive` link acts from the browser's place on the network, so a click on a page's link reaches whatever the browser can reach. A `drive` link also browses as the browser's profile, signed in. Mint `control` and `drive` links only for people you would let use the browser.
+
+A `drive` link judges an address by its name, as written. A public page can still send a tab to a private address. The link then shows that tab no frames and sends it no input. A public name that resolves to a private address is not caught. A `data:` page that a `drive` link opens runs its own script.
 
 ```ts
 const link = await client.browsers.liveUrl(browser.id, { mode: "view", ttlSeconds: 600 });
@@ -240,11 +243,11 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 | --- | --- |
 | `url` | The page to show or embed. |
 | `cdp_url` | The same link as a CDP WebSocket URL, for a viewer of your own. |
-| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser. |
+| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, for a `drive` link, and while display streaming is off for your organization. |
 | `expires_at` | After this, the link opens no new connection. A connection already open stays open. |
 | `id` | The link's id, to revoke it. |
 
-`mode` defaults to `view`. `ttl_seconds` is 60 to 86400, default 3600. Mint one link per viewer.
+`mode` defaults to `view`. The other modes are `control` and `drive`. `ttl_seconds` is 60 to 86400, default 3600. Mint one link per viewer.
 
 ### Embed the live page
 
@@ -265,7 +268,7 @@ On a headless browser the live view shows page content only: native pickers and 
 
 ### Build your own viewer
 
-Connect any CDP client to the link's `cdp_url`. Both modes accept target discovery and screencast commands, such as `Page.startScreencast` and `Page.captureScreenshot`. A `control` link also accepts `Input` commands, `Page.reload` and `Page.handleJavaScriptDialog`. Any other command answers a CDP error, and the connection stays open.
+Connect any CDP client to the link's `cdp_url`. Both modes accept target discovery and screencast commands, such as `Page.startScreencast` and `Page.captureScreenshot`. A `control` link also accepts `Input` commands, `Page.reload` and `Page.handleJavaScriptDialog`. A `drive` link also accepts `Target.createTarget`, `Target.closeTarget`, `Page.navigate`, `Page.navigateToHistoryEntry` and `Page.stopLoading`. Any other command answers a CDP error, and the connection stays open.
 
 A key the page does not handle would reach Chromium's own shortcuts, so a `control` link's keys are checked one event at a time:
 
@@ -275,7 +278,7 @@ A key the page does not handle would reach Chromium's own shortcuts, so a `contr
 
 ### Stream a headful browser's display
 
-A headful browser's `screen_url` streams its whole display: the window, its tabs and its address bar. The live page uses it by itself, and falls back to screencast frames when it cannot connect. On a development region, a key took 31 ms to reach the screen, against 110 ms over screencast frames, at about 32 frames a second against 13.
+A headful browser's `screen_url` streams its whole display: the window, its tabs and its address bar. It is in early access: it is `null` until display streaming is on for your organization. When it goes off, open streams close. The live page uses it by itself, and falls back to screencast frames when it cannot connect. On a development region, a key took 31 ms to reach the screen, against 110 ms over screencast frames, at about 32 frames a second against 13.
 
 The stream is RFB (the VNC protocol, version 3.8) inside a WebSocket with the subprotocol `binary`. Use noVNC or any RFB 3.8 client.
 
@@ -305,9 +308,12 @@ rfb.scaleViewport = true;
 
 The control plane reads every message of the stream, both ways:
 
-- The stream carries the screen only. Keys and pointer events sent on it never reach the browser, for a `view` link and a `control` link alike. A `control` link sends input over its `cdp_url`, under the rules above.
+- The stream carries the screen only for a `view` link and a `control` link. Keys and pointer events sent on it never reach the browser. A `control` link sends input over its `cdp_url`, under the rules above.
+- A `drive` link has no stream: its `screen_url` is `null`, and its token is refused on the stream's path. A `drive` link can send a tab to a private address, and the link then shows that tab nothing. The display shows whatever tab is in front, so it would show that tab. To watch a headful browser that a person drives, mint a `view` link beside the `drive` link and draw its `screen_url`. The dashboard does that.
+- A display stream shows the whole screen. Anyone with a `view` link sees every window. That includes a tab on a private address that a `drive` link's CDP view hides. Mint a `view` link only for people who may see everything the browser shows.
 - The clipboard never crosses, either way. The screen size never changes.
 - A message outside the protocol's allowed set closes the stream.
+- A viewer that sends more than 2,000 messages or 256 KiB in a second closes the stream. So does one WebSocket message over 64 KiB. noVNC sends tens of messages a second.
 - A browser takes three streams at a time. A fourth gets a 429.
 
 The stream closes when its link is revoked or its handoff ends, as a CDP link does. The browser's CDP URL never opens it. On a browser started before the display stream shipped, it closes within 10 seconds.
@@ -368,7 +374,9 @@ While the handoff is active, connections made with the browser's CDP URL (the ag
 
 In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
 
-Live links are not held: every `control` link can act during a handoff. So give an agent the CDP URL, never a control link.
+Live links are not held: every `control` or `drive` link can act during a handoff. So give an agent the CDP URL, never a control link.
+
+A handoff's first moments are the exception. Each control-plane process reads a new handoff within about a second. Until every process has read it, the input of a `control` or `drive` link waits, then goes on in order. The wait is usually about a second. It ends at the handoff's `input_at` at most, 8.5 seconds after the start. If the person's control-plane process cannot reach the database, it waits up to 13.5 seconds. The screencast is not held.
 
 A handoff ends when the person presses a button, when you complete it, or when its timeout passes. `timeout_seconds` is 30 to 3600, default 600. The handoff's link stops working when it ends.
 
@@ -391,6 +399,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 The browser's `handoff` field holds the active handoff, or the last one to end. Its `status` is `active`, `done`, `failed` or `timeout`. Poll it to learn when the agent may go on.
+
+To complete only the handoff you started, send its id as `handoff_id`. If another handoff is active by then, it stays active, and the call answers 409 `no_active_handoff`.
 
 ## Keep CDP URLs safe
 

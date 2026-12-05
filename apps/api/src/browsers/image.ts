@@ -438,7 +438,10 @@ const UNZOOM = `  z=${PROFILE_DIR}/Default/Preferences; [ -f $z ] && ${AS_BROWSE
  * listens for RFB on a Unix socket only (SCREEN_SOCKET, 0600, the browser user's) and on no TCP
  * port, asks no password (the socket is the boundary; only the control plane's filtered relay
  * reaches the bridge), and never sends or takes the clipboard, never resizes the screen for a
- * viewer, and treats every viewer as shared, so one never disconnects another. It never blacklists
+ * viewer, takes no key or pointer event from any viewer (a stream is pixels only: a person's input
+ * goes over a live link's CDP socket, where its scope applies; a token sent straight to a host's
+ * edge reaches the bridge without the control plane, and its input must not reach Chromium's own
+ * UI either), and treats every viewer as shared, so one never disconnects another. It never blacklists
  * its one peer: every viewer comes through the guest bridge, so Xvnc's default (a peer whose
  * connections close before the handshake, five times, is refused for a doubling while) shut out
  * every viewer after a few closed drawers (review of #4018: 12 aborted viewers, then none could
@@ -459,7 +462,7 @@ rm -rf $X /tmp/.X1-lock $S; mkdir -m 1777 $X && mkdir -m 700 $S && chown -h kern
 m='<margins><top>${HEADFUL_WORK_AREA.top}</top></margins>' o=$R/openbox.xml
 sed "s#</openbox_config>#$m&#" ${OPENBOX_RC} >$o; grep -q margins $o || echo "<openbox_config>$m</openbox_config>" >$o
 (while :; do
-  ${AS_BROWSER} Xtigervnc ${X_DISPLAY} -geometry ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height} -depth ${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp -rfbport -1 -rfbunixpath ${SCREEN_SOCKET} -rfbunixmode 0600 -SecurityTypes None -SendCutText 0 -AcceptCutText 0 -SendPrimary 0 -SetPrimary 0 -AcceptSetDesktopSize 0 -AlwaysShared -BlacklistTimeout 0 -desktop browser
+  ${AS_BROWSER} Xtigervnc ${X_DISPLAY} -geometry ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height} -depth ${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp -rfbport -1 -rfbunixpath ${SCREEN_SOCKET} -rfbunixmode 0600 -SecurityTypes None -SendCutText 0 -AcceptCutText 0 -SendPrimary 0 -SetPrimary 0 -AcceptSetDesktopSize 0 -AcceptKeyEvents 0 -AcceptPointerEvents 0 -AlwaysShared -BlacklistTimeout 0 -desktop browser
   echo "[pt-browser] the display server exited ($?); starting it again"
   rm -f $X/X1 /tmp/.X1-lock ${SCREEN_SOCKET}
   sleep 0.5

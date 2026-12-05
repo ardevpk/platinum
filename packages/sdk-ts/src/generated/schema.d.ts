@@ -1811,10 +1811,10 @@ export interface components {
             token: string;
         };
         /**
-         * @description view: watch. control: watch and send mouse, keys and text.
+         * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
          * @enum {string}
          */
-        BrowserLiveMode: "view" | "control";
+        BrowserLiveMode: "view" | "control" | "drive";
         /** @enum {string} */
         BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
         /**
@@ -1831,7 +1831,7 @@ export interface components {
             url: string;
             /** @description wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error. */
             cdp_url: string;
-            /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast. */
+            /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization. */
             screen_url: string | null;
             expires_at: string;
         };
@@ -3253,12 +3253,14 @@ export interface components {
             max_duration_minutes_max: number;
             prices: components["schemas"]["BrowserPrices"];
         };
-        /** @description What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration. */
+        /** @description What a browser bills at now, in US dollars, read from the live pricing configuration. */
         BrowserPrices: {
             /** @description Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress. */
             residential_gib_usd: number;
             /** @description Per GiB the browser sends to the internet. */
             egress_gib_usd: number;
+            /** @description One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk. */
+            running_hour_usd: number;
         };
         /** @description The sandbox every browser runs in. */
         BrowserSize: {
@@ -7448,6 +7450,8 @@ export interface operations {
                      */
                     result?: "done" | "failed";
                     note?: string;
+                    /** @description End only this handoff: 409 no_active_handoff when another one, or none, is active. */
+                    handoff_id?: string;
                 };
             };
         };
@@ -7485,11 +7489,11 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description view: watch. control: watch and send mouse, keys and text.
+                     * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
                      * @default view
                      * @enum {string}
                      */
-                    mode?: "view" | "control";
+                    mode?: "view" | "control" | "drive";
                     /**
                      * @description How long the link opens new connections. An open one stays until closed, revoked or rotated.
                      * @default 3600

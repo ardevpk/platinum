@@ -402,3 +402,62 @@ cannot do. The PR changed as follows.
   Shift+Escape on Chrome for Testing 159.
 - `unzoom.cjs` writes the profile's new Preferences beside it and renames it over it, keeping
   its mode.
+
+## After #4016 merged (2026-12-05)
+
+- **The stream is off by default.** `flags.browser_display_stream` (default off), per org
+  `limits.org_overrides[org].browserDisplayStream` (true or false wins over the flag). Off, a
+  live link answers `screen_url: null`, the stream's path refuses every live link (verdict
+  `live-screen-off`), and every view keeps the CDP screencast, so the dashboard and the live page
+  look as before. The template change is not gated: every headful browser draws on Xtigervnc
+  instead of Xvfb, with the same fingerprint (verified on Dev), and its RFB socket is a 0600 Unix
+  socket in the guest that only the CDP proxy's bridge reaches. Turning the flag off is the
+  rollback for the feature; reverting the template is a template rebuild.
+- **Decided: a drive link has no display stream** (coordinator, 2026-12-05). A drive link can send a
+  tab to a private address (a public page redirects there), and its CDP view then shows that tab
+  nothing (`liveScope.ts driveTarget`). Its stream's keys reached the address bar, which opens any
+  address the managed policy allows, and its pixels showed whatever tab is in front, so both went
+  past the drive scope. Now `live.ts screenFor`: a drive link's `screen_url` is null, its token is
+  refused on the stream's path (`live-screen-drive`), and `Platinum.getLiveInfo` says `screen:
+  false`. The relay opens every stream as view or control (pixels only), so a stream opened for a
+  drive link by any other way still sends no key or pointer event. `rfbScope.ts`'s drive mode is
+  unused. A view or control link keeps its stream: it cannot move a tab, and its CDP view shows
+  any page (`liveTarget`), as the display does.
+- **The dashboard pairs a view link for the pixels.** Its full-size view (`BrowserView.tsx`) mints
+  a view link beside its drive link for a headful browser (`browser-parts.tsx mintDrive`) and
+  draws that link's stream; the person's input stays on the drive link's CDP socket, where the
+  drive scope, the key filter and a handoff's input hold judge it. It stops drawing the stream
+  while the tab it shows is one the drive link hides, or the New Tab. That is best effort: the
+  display shows whatever window is in front, and that can change before the view knows (the agent
+  switches tabs, a page opens a popup during a handoff, the shown tab closes). It is not a
+  boundary: the person is an org member, who can mint any link.
+- **A drive link's CDP keys are a control link's.** Through CDP, Chromium runs a key the page
+  does not handle as a browser shortcut (Ctrl+Shift+Q quits, Ctrl+= zooms). A drive link opens
+  and closes tabs through `Target.*`, so its `Input.dispatchKeyEvent` and
+  `Input.dispatchMouseEvent` get the control filter too (`controlKeyAllowed`,
+  `controlMouseAllowed`). #4016's drive e2e passes with it.
+
+## After the review of the merge delta (2026-12-05)
+
+- **A flood never holds the control plane's event loop.** The RFB filter parses every message
+  synchronously: one 8 MiB message of PointerEvents took 490 ms, and 1 MiB of Bells from the guest
+  574 ms. Now each direction has a budget a second (`RFB_LIMITS`): a viewer 2,000 messages and
+  256 KiB, the display 250,000 parser steps and 128 MiB. Over it, the stream closes (1008). The
+  relay refuses a viewer's WebSocket message over 64 KiB (1009). The display's side is parsed
+  4,000 steps per call (`RFB_SLICE_STEPS`, 1 to 7 ms) and goes on at the next turn of the event
+  loop, in order; over 8 MiB unparsed closes the stream. Measured locally with the review's
+  scripts: the 8 MiB viewer floods now close at once (0 ms; 433-561 ms before); one 64 KiB message
+  of PointerEvents costs 0.9 ms; 1 MiB of Bells, 676 ms in one call before, is now 63 calls of at
+  most 6.8 ms (median 1.3 ms) and closes at the budget after about 100 ms of parsing in all.
+  The display's budget is set from real traffic: Xvnc drawing 300 moving squares and a scrolled
+  3,000-line page took up to 117,168 steps and 5.7 MB in a second, and 65 ms of parsing.
+- **The display takes no input.** Xtigervnc runs with `-AcceptKeyEvents 0 -AcceptPointerEvents 0`.
+  A token sent straight to a host's edge (no `EDGE_PEER_GATE=enforce`) reaches the bridge without
+  the control plane; on a restricted browser its input would have reached Chromium's own UI outside
+  the CDP filter and the handoff hold. The bridge no longer reads RFB or keeps an input owner: it
+  passes bytes both ways.
+- **Switching the stream off closes open streams.** Every poll (`POLL_MS`), the relay closes the
+  streams of an org whose display streaming is off now (`closeStreamsOff`).
+- **The fingerprint's pointer is pinned.** On Xtigervnc, Chromium reads pointer and hover "none"
+  without `--blink-settings=primaryHoverType=2,...,availablePointerTypes=4`; `image.test.ts` now
+  fails if the headful flags lose it.

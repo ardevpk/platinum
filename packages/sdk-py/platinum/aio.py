@@ -705,8 +705,9 @@ class _AsyncBrowsers:
         """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
         for a viewer of your own, and for a headful browser ``screen_url``, its whole screen as
         RFB (VNC) in a WebSocket for noVNC or any RFB 3.8 client (``None`` when headless).
-        ``mode="view"`` (default) watches; ``"control"`` also sends mouse, keys and text. Neither
-        runs script, reads cookies or navigates to a new URL: the control plane enforces it.
+        ``mode="view"`` (default) watches; ``"control"`` also sends mouse, keys and text;
+        ``"drive"`` also opens, closes and moves tabs on the public web. None can run script in
+        the browser's existing pages or read cookies: the control plane enforces it.
         ``cdp_url(rotate=True)`` revokes every link."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",

@@ -351,6 +351,9 @@ test('headful Chromium draws a maximized X11 window with WebGL, and keeps every 
   const dropped = ['--headless=new', '--ozone-platform=headless', '--hide-scrollbars'];
   for (const f of [...dropped, '--window-size=1920,1080', '--disable-software-rasterizer']) expect(HEADFUL_FLAGS).not.toContain(f);
   for (const f of ['--ozone-platform=x11', '--start-maximized', '--enable-unsafe-swiftshader']) expect(HEADFUL_FLAGS).toContain(f);
+  // Xvfb's fingerprint on Xtigervnc depends on it: without it Chromium on Xvnc reads pointer and hover "none" (a bot
+  // signal; review of #4018), where a desktop reads a fine pointer that hovers.
+  expect(HEADFUL_FLAGS).toContain('--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4');
   expect(HEADFUL_FLAGS.filter((f) => !CHROMIUM_FLAGS.includes(f)).sort()).toEqual(['--ozone-platform=x11', '--start-maximized']);
   expect(CHROMIUM_FLAGS.filter((f) => !HEADFUL_FLAGS.includes(f)).sort()).toEqual([...dropped].sort());
   // The fingerprint's window size and headless-only screen switch stay out: the display and the
@@ -551,6 +554,9 @@ test('the headful display is TigerVNC\'s Xvnc: Xvfb\'s screen, RFB on a Unix soc
   // no resize by a viewer, and every viewer shared.
   for (const f of ['-rfbport -1', `-rfbunixpath ${SCREEN_SOCKET}`, '-rfbunixmode 0600', '-SecurityTypes None', '-SendCutText 0', '-AcceptCutText 0',
     '-SendPrimary 0', '-SetPrimary 0', '-AcceptSetDesktopSize 0', '-AlwaysShared', '-BlacklistTimeout 0']) expect(line).toContain(` ${f}`);
+  // No viewer's keys or pointer, whatever reaches the socket (review of #4018: Xvnc takes both by default, and a
+  // token sent straight to a host's edge reaches the bridge without the control plane's filter).
+  for (const f of ['-AcceptKeyEvents 0', '-AcceptPointerEvents 0']) expect(line).toContain(` ${f} `);
   expect(line).not.toMatch(/-interface|-localhost|-websocket|-httpd|-rfbauth|-PasswordFile/);
   // Its directory is made afresh by root and handed to the browser user; a stale socket goes.
   expect(display).toContain('rm -rf $X /tmp/.X1-lock $S; mkdir -m 1777 $X && mkdir -m 700 $S && chown -h kernel:kernel $S || exit 1');

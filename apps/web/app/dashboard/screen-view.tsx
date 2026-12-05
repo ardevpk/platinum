@@ -1,11 +1,11 @@
 'use client';
 // A headful browser's display, drawn by noVNC (screen.ts): the live view of the dashboard
-// (BrowsersTab.tsx) and of the embeddable page (app/live) for a headful browser. It shows the
+// (BrowserView.tsx) and of the embeddable page (app/live) for a headful browser. It shows the
 // whole window Chromium draws, at the display's own pace (31 ms key to pixel and about 32 frames a
-// second on Dev, against the screencast's 110 ms and 13). noVNC sends input only for a drive
-// link (`rfbInput`); a control link's stream carries pixels only, and ScreenInput below sends the
-// person's mouse and keys over the CDP link instead, where Chromium delivers them to the page. The
-// control plane decides what any input may do, so this component is never the boundary.
+// second on Dev, against the screencast's 110 ms and 13). It is view only: every stream carries
+// pixels only (the control plane drops a viewer's keys and pointer, and the display takes none),
+// and ScreenInput below sends the person's mouse and keys over the CDP link instead, where the
+// link's scope applies and Chromium delivers them to the page.
 //
 // The URL carries a live link's token: it lives in this component's props and noVNC's socket,
 // never in the DOM, storage or a log. `onState` reports the stream's state (screen.ts
@@ -31,10 +31,8 @@ function loadRfb(): Promise<RfbClass> {
   return loading;
 }
 
-export function ScreenView({ url, rfbInput = false, onState, className, style, boxRef }: {
+export function ScreenView({ url, onState, className, style, boxRef }: {
   url: string;
-  /** noVNC sends the person's mouse and keys over the stream: a drive link only. Off: view only. */
-  rfbInput?: boolean;
   onState?: (state: ScreenState, why?: string) => void;
   className?: string;
   style?: React.CSSProperties;
@@ -42,9 +40,6 @@ export function ScreenView({ url, rfbInput = false, onState, className, style, b
   boxRef?: React.MutableRefObject<HTMLDivElement | null>;
 }) {
   const box = useRef<HTMLDivElement | null>(null);
-  const rfbRef = useRef<Rfb | null>(null);
-  const controlRef = useRef(rfbInput);
-  controlRef.current = rfbInput;
   const onStateRef = useRef(onState);
   onStateRef.current = onState;
 
@@ -63,7 +58,7 @@ export function ScreenView({ url, rfbInput = false, onState, className, style, b
     loadRfb().then((RFB) => {
       if (gone) return;
       rfb = new RFB(el, url, { shared: RFB_SETTINGS.shared, wsProtocols: [...RFB_SETTINGS.wsProtocols] });
-      rfb.viewOnly = !controlRef.current;
+      rfb.viewOnly = true;
       rfb.scaleViewport = RFB_SETTINGS.scaleViewport;
       rfb.resizeSession = RFB_SETTINGS.resizeSession;
       rfb.qualityLevel = RFB_SETTINGS.qualityLevel;
@@ -73,24 +68,15 @@ export function ScreenView({ url, rfbInput = false, onState, className, style, b
       rfb.addEventListener('connect', () => { clearTimeout(timer); step('connect'); });
       rfb.addEventListener('disconnect', (e) => step('disconnect', (e as CustomEvent).detail?.clean ? 'disconnected' : 'the stream dropped'));
       rfb.addEventListener('securityfailure', (e) => step('securityfailure', String((e as CustomEvent).detail?.reason ?? 'refused')));
-      rfbRef.current = rfb;
     }, () => step('securityfailure', 'the display client did not load'));
     return () => {
       gone = true;
       clearTimeout(timer);
-      rfbRef.current = null;
       try { rfb?.disconnect(); } catch { /* already gone */ }
       // noVNC leaves its canvas behind on disconnect.
       el.replaceChildren();
     };
   }, [url]);
-
-  useEffect(() => {
-    const rfb = rfbRef.current;
-    if (!rfb) return;
-    rfb.viewOnly = !rfbInput;
-    if (rfbInput) rfb.focus();
-  }, [rfbInput]);
 
   return <div ref={(el) => { box.current = el; if (boxRef) boxRef.current = el; }} className={className} style={style} aria-label="the browser's screen" />;
 }

@@ -26,25 +26,39 @@
 //               and a key on another make a shortcut neither stream sent (review of #4018 on Xvnc
 //               1.12). A control link's input goes over its CDP link instead (Input.dispatch*,
 //               liveScope.ts), which Chromium delivers to the page and nowhere else.
-//   drive       the whole browser UI, under the managed policy, except what changes the
+//   drive       (unused) the whole browser UI, under the managed policy, except what changes the
 //               fingerprint or ends the browser: no wheel and no + - = 0 while Ctrl is held (zoom
 //               moves devicePixelRatio and is kept per site in the profile), no Ctrl+Shift+Q or
 //               Ctrl+Shift+W (quit, close the window), no Alt+F4. Best effort: the app menu's Zoom
 //               and Exit stay clickable; a zoom is cleared at the next Chromium start (image.ts
 //               ZOOM_RESET). One stream of a browser owns its
 //               input at a time; the guest decides which (guest/screen.cjs), since it sees them all.
-//               While a handoff holds input (#4016's holdInput), a drive stream's input waits with
-//               its CDP link's: the rule for whichever of the two merges second.
+//               No link opens a stream in this mode: a drive link has no display stream (live.ts
+//               screenFor, decided in #4018 on 2026-12-05: its scope keeps tabs off private
+//               addresses, and the display would show them), and the relay opens every stream
+//               as view or control. These are the rules a stream with input would need.
 //   never       ClientCutText (the clipboard never enters), SetDesktopSize (the screen, and so the
 //               fingerprint, stays as it is). Any other client message type closes the stream.
 //
 // From the server: ServerCutText is dropped in every mode (the guest's Xvnc runs with
 // -SendCutText 0 too: the page's clipboard never leaves). A message or encoding this parser does
 // not know closes the stream rather than pass bytes it cannot follow.
+//
+// Every message is parsed here, on the control plane's event loop: a flood of tiny messages would
+// hold it (one 8 MiB frame of PointerEvents took 490 ms, 1 MiB of Bells 574 ms; review of #4018).
+// So each direction has a budget a second (RFB_LIMITS), in bytes and in parser steps (a message, a
+// rectangle, a part of one), and a stream over it is closed. A viewer's side is small (noVNC sends
+// tens of messages a second; the relay also refuses a WebSocket message over 64 KiB), so one call
+// parses at most its budget, about 1 ms. The display's side is not: Xvnc drawing 300 moving
+// squares took 117,000 steps in a second (65 ms of parsing), so its budget is about twice that,
+// and one call parses at most RFB_SLICE_STEPS of it (1 to 7 ms measured) and says `more`: the relay goes
+// on at the next turn of the event loop. Unparsed display bytes over MAX_BACKLOG close the stream.
 
 export type RfbMode = 'view' | 'control' | 'drive';
 export type RfbClose = { code: number; reason: string };
-export type RfbOut = { toServer: Uint8Array[]; toClient: Uint8Array[]; close?: RfbClose };
+/** What goes on each way; why the stream ends, if it does; and `more`: display bytes are still to be
+ *  parsed, so call fromServer again (with no new bytes) at the next turn of the event loop. */
+export type RfbOut = { toServer: Uint8Array[]; toClient: Uint8Array[]; close?: RfbClose; more?: true };
 
 export const RFB_VERSION = 'RFB 003.008\n';
 const VERSION_BYTES = new TextEncoder().encode(RFB_VERSION);
@@ -75,6 +89,19 @@ const MAX_NAME = 1 << 16;
 const MAX_SCREENS = 64;
 /** Client bytes held while the server has not reached the step they answer (the handshake). */
 const MAX_HELD = 64 * 1024;
+
+/** A stream's budget a second, each direction: bytes, and parser steps (a message, a rectangle, a
+ *  part of one). Over it, the stream closes (1008). */
+export const RFB_LIMITS = { clientBytes: 256 << 10, clientSteps: 2000, serverBytes: 128 << 20, serverSteps: 250_000 } as const;
+/** The display's parser steps one fromServer call takes at most; the rest waits (`more`). */
+export const RFB_SLICE_STEPS = 4000;
+/** The display's bytes held unparsed at most. */
+const MAX_BACKLOG = 8 << 20;
+export type RfbLimits = Record<keyof typeof RFB_LIMITS, number>;
+const OVER: Record<keyof RfbLimits, string> = {
+  clientBytes: 'the viewer sent more than %d bytes in a second', clientSteps: 'the viewer sent more than %d messages in a second',
+  serverBytes: 'the display sent more than %d bytes in a second', serverSteps: 'the display sent more than %d parts in a second',
+};
 
 // Keysyms (X11 keysymdef.h).
 const K = {
@@ -184,8 +211,24 @@ export class RfbSession {
   private closed: RfbClose | undefined;
   /** What was dropped, by kind (tests and the close reason). */
   readonly dropped = { key: 0, pointer: 0, cut: 0, desktopSize: 0, serverCut: 0, zoom: 0, quit: 0 };
+  private readonly limits: RfbLimits;
+  private readonly now: () => number;
+  /** This second's spend (RFB_LIMITS), from `at`. */
+  private spent = { at: -Infinity, clientBytes: 0, clientSteps: 0, serverBytes: 0, serverSteps: 0 };
 
-  constructor(mode: RfbMode) { this.mode = mode; }
+  constructor(mode: RfbMode, opts: { limits?: Partial<RfbLimits>; now?: () => number } = {}) {
+    this.mode = mode;
+    this.limits = { ...RFB_LIMITS, ...opts.limits };
+    this.now = opts.now ?? Date.now;
+  }
+
+  /** Counts `n` against this second's budget; over it, the stream ends (false). */
+  private spend(out: RfbOut, k: keyof RfbLimits, n: number): boolean {
+    const t = this.now();
+    if (t - this.spent.at >= 1000) this.spent = { at: t, clientBytes: 0, clientSteps: 0, serverBytes: 0, serverSteps: 0 };
+    this.spent[k] += n;
+    return this.spent[k] <= this.limits[k] || this.end(out, 1008, `display stream: ${OVER[k].replace('%d', String(this.limits[k]))}`);
+  }
 
   get size() { return { ...this.fb }; }
   private holds(set: Set<number>) { for (const k of set) if (this.keysDown.has(k)) return true; return false; }
@@ -193,6 +236,7 @@ export class RfbSession {
   fromClient(chunk: Uint8Array): RfbOut {
     const out: RfbOut = { toServer: [], toClient: [] };
     if (this.closed) return { ...out, close: this.closed };
+    if (!this.spend(out, 'clientBytes', chunk.length)) return out;
     this.client.push(chunk);
     this.pumpClient(out);
     return out;
@@ -201,7 +245,9 @@ export class RfbSession {
   fromServer(chunk: Uint8Array): RfbOut {
     const out: RfbOut = { toServer: [], toClient: [] };
     if (this.closed) return { ...out, close: this.closed };
-    this.server.push(chunk);
+    if (!this.spend(out, 'serverBytes', chunk.length)) return out;
+    if (chunk.length) this.server.push(chunk);
+    if (this.server.length > MAX_BACKLOG) { this.end(out, 1008, 'display stream: the display sent faster than it could be read'); return out; }
     this.pumpServer(out);
     // A server step may let client bytes held for it go on.
     if (!out.close && this.client.length) this.pumpClient(out);
@@ -228,7 +274,7 @@ export class RfbSession {
       }
       if (!this.client.length) break;
       const r = this.clientStep(out);
-      if (r === 'wait') break;
+      if (r === 'wait' || !this.spend(out, 'clientSteps', 1)) break;
     }
     if (!this.closed) {
       this.held = this.client.length;
@@ -388,6 +434,7 @@ export class RfbSession {
   // ── server → client ─────────────────────────────────────────────────────────
 
   private pumpServer(out: RfbOut) {
+    let steps = 0;
     while (!this.closed) {
       if (this.skip) {
         const n = Math.min(this.skip, this.server.length);
@@ -399,7 +446,9 @@ export class RfbSession {
         continue;
       }
       if (!this.server.length) break;
-      if (this.serverStep(out) === 'wait') break;
+      if (steps === RFB_SLICE_STEPS) { out.more = true; break; }
+      if (this.serverStep(out) === 'wait' || !this.spend(out, 'serverSteps', 1)) break;
+      steps++;
     }
   }
 

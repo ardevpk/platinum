@@ -120,10 +120,11 @@ class SandboxKeyMinted(SandboxKey):
 
 class BrowserLiveMode(Enum):
     """
-    view: watch. control: watch and send mouse, keys and text.
+    view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
     """
     view = 'view'
     control = 'control'
+    drive = 'drive'
 
 
 class BrowserHandoffStatus(Enum):
@@ -149,7 +150,7 @@ class BrowserLiveUrl(BaseModel):
     mode: BrowserLiveMode
     url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
     cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
-    screen_url: str | None = Field(..., description="wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast.")
+    screen_url: str | None = Field(..., description="wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.")
     expires_at: str
 
 
@@ -1588,10 +1589,11 @@ class BrowserCostBreakdown(BaseModel):
 
 class BrowserPrices(BaseModel):
     """
-    What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration.
+    What a browser bills at now, in US dollars, read from the live pricing configuration.
     """
     residential_gib_usd: float = Field(..., description='Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.')
     egress_gib_usd: float = Field(..., description='Per GiB the browser sends to the internet.')
+    running_hour_usd: float = Field(..., description='One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk.')
 
 
 class BrowserSize(BaseModel):

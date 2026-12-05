@@ -8,9 +8,14 @@ The check makes one headful browser and drives the stream over the public URLs, 
 the handshake (RFB 3.8, security None) and a first framebuffer update on a view link; neither a
 view nor a control link's key on the stream reaches the page (the stream carries pixels only; a
 control link's input goes over its CDP link, which browsers.live_links checks); a fourth stream
-is refused; the browser's own CDP URL is refused on the stream's path.
+is refused; the browser's own CDP URL and a drive link are refused on the stream's path.
+
+The stream is behind flags.browser_display_stream (off by default). The check turns it on for its own
+org only (limits.org_overrides[org].browserDisplayStream, with the target's operator credential) and
+puts the override back after; without a credential and with the stream off for its org, it Skips.
 """
 import base64
+import contextlib
 import os
 import socket
 import ssl
@@ -18,7 +23,7 @@ import struct
 import time
 import urllib.parse
 
-from checks_browsers import _Cdp, _resolves, browsers_on, failure_metric
+from checks_browsers import FLAG_OPEN_S, _Cdp, _operator_key, _resolves, browsers_on, failure_metric
 from checks_browsers_humanoid import _create, _delete, _kick_headful
 from core import Fail, Skip, check
 
@@ -142,9 +147,60 @@ def _screen_of(url):
     return urllib.parse.urlunparse(u._replace(path="/.pt/screen"))
 
 
+DISPLAY_FLAG = "flags.browser_display_stream"
+GRANT = "browserDisplayStream"
+
+
+def _grant_display(ctx, key, org, body):
+    code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{urllib.parse.quote(org, safe='')}", body, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {code}: {str(b)[:160]}")
+    return b
+
+
+@contextlib.contextmanager
+def _display_on(ctx):
+    """The display stream on for the check's own org (a per-org override, never the global flag), and
+    the override put back after; with no operator credential nothing is changed (a link with no
+    screen_url then Skips the check)."""
+    key = _operator_key(ctx)
+    if not key:
+        yield False
+        return
+    org = (ctx.req("GET", "/v1/me")[1] or {}).get("orgId")
+    if not org:
+        raise Fail("GET /v1/me named no orgId")
+    old = (_grant_display(ctx, key, org, {"set": {GRANT: True}}).get("old") or {}).get(GRANT)
+    if old is not True:
+        ctx.note(f"{GRANT} granted to {org} for this check (was {old!r})")
+    try:
+        yield True
+    finally:
+        if old is not True:
+            back = {"set": {GRANT: old}} if isinstance(old, bool) else {"unset": [GRANT]}
+            _grant_display(ctx, key, org, back)
+
+
+def _view_link(ctx, bid, switched):
+    """A view link with its screen_url, waiting out the config refresh after the flag was switched on."""
+    end = time.monotonic() + FLAG_OPEN_S
+    while True:
+        code, view, _ = ctx.req("POST", f"/v1/browsers/{bid}/live-url", {"mode": "view", "ttl_seconds": 600})
+        if code != 200 or not isinstance(view, dict):
+            raise Fail(f"live-url view -> {code}: {str(view)[:160]}")
+        if view.get("screen_url"):
+            return view
+        if not switched:
+            raise Skip(f"{DISPLAY_FLAG} is off for this org and the target gives no operator credential to grant it")
+        if time.monotonic() > end:
+            raise Fail(f"{GRANT} is granted but live-url still answers screen_url null after {FLAG_OPEN_S} s")
+        time.sleep(3)
+
+
 @check("browsers.live_display", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_live_display(ctx):
-    with browsers_on(ctx), failure_metric(ctx):
+    with browsers_on(ctx), _display_on(ctx) as switched, failure_metric(ctx):
         _kick_headful(ctx)
         b, ms, waited = _create(ctx, {"name": f"giga-display-{os.urandom(3).hex()}", "headful": True}, "headful create")
         bid = b["id"]
@@ -163,9 +219,9 @@ def browsers_live_display(ctx):
             time.sleep(1)
 
             # A view link: the stream opens and draws; its key never reaches the page.
-            code, view, _ = ctx.req("POST", f"/v1/browsers/{bid}/live-url", {"mode": "view", "ttl_seconds": 600})
-            if code != 200 or not isinstance(view, dict) or view.get("screen_url") != _screen_of(view.get("cdp_url") or ""):
-                raise Fail(f"live-url view -> {code}: screen_url={str((view or {}).get('screen_url'))[:60]!r}")
+            view = _view_link(ctx, bid, switched)
+            if view.get("screen_url") != _screen_of(view.get("cdp_url") or ""):
+                raise Fail(f"live-url view: screen_url={str(view.get('screen_url'))[:60]!r} is not its cdp_url's display path")
             v, w, h = _rfb(view["screen_url"])
             streams.append(v)
             ctx.metric("display_size", f"{w}x{h}")
@@ -196,6 +252,19 @@ def browsers_live_display(ctx):
             ctx.metric("display_control_key_reached_page", seen == "key:w")
             if seen == "key:w":
                 raise Fail("a control link's key on the display stream reached the page")
+
+            # A drive link has no stream: it can send a tab to a private address its own view hides.
+            code, drv, _ = ctx.req("POST", f"/v1/browsers/{bid}/live-url", {"mode": "drive", "ttl_seconds": 600})
+            if code != 200 or not isinstance(drv, dict):
+                raise Fail(f"live-url drive -> {code}: {str(drv)[:160]}")
+            ctx.metric("display_drive_screen_url", drv.get("screen_url") is not None)
+            if drv.get("screen_url") is not None:
+                raise Fail("a drive link carries a screen_url")
+            refused_drive = _Ws(_screen_of(drv.get("cdp_url") or ""))
+            streams.append(refused_drive)
+            ctx.metric("display_drive_token", refused_drive.status[:40])
+            if " 101 " in refused_drive.status + " ":
+                raise Fail("a drive link's token opened the display stream")
 
             # Three streams per browser: a fourth is refused.
             third, _, _ = _rfb(view["screen_url"])
