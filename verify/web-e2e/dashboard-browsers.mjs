@@ -9,6 +9,12 @@
 // CDP URL) navigates, and the full-size view, also from its own URL when the branch has one. Since
 // #4016 the full-size view opens in a browser tab of its own (Launch & open, and the panel's "open in
 // a new tab"): the run follows it there, and every step after view.open runs in that tab.
+// A headful browser's view shows its display stream (#4018: RFB on /.pt/screen, drawn by noVNC)
+// when flags.browser_display_stream (or the org's browserDisplayStream override) is on: step
+// screen.live judges it (stream frames arrive, the display is drawn, the CDP screencast stops, a
+// change on the page reaches the display), and the steps after it judge the canvas that is shown,
+// the display's while it is live. With the stream off for the org (a view link's screen_url is
+// null), or on a control plane without it, screen.live is skipped and the view must open no stream.
 // Each step is judged from outside the UI too: through the browser's CDP URL (what the tabs
 // really are and what the page holds) and the API. Every step leaves a screenshot and a clip of
 // the run's video in the run dir, and results.json + summary.txt say what passed, what failed and
@@ -252,6 +258,10 @@ async function startWeb() {
 // ── what the page shows (selectors cover main's drawer + window and the full-size view of #4005) ──
 
 const VIEW_ROOT = '.brw-win, div.bv[role="dialog"]';
+/** The display stream's path on the browser's live host (apps/api/src/browsers/image.ts SCREEN_PATH, #4018). */
+const SCREEN_PATH = '/.pt/screen';
+/** The box noVNC draws the display in (apps/web/app/dashboard/screen-view.tsx ScreenView). */
+const SCREEN_BOX = '[aria-label="the browser\'s screen"]';
 const IS_API = (p) => /^\/(v1|api|internal)(\/|$)/.test(p);
 
 async function canvasStats(canvas) {
@@ -293,7 +303,11 @@ function view(page) {
   const root = page.locator(VIEW_ROOT).first();
   return {
     root,
-    canvas: root.locator('canvas').first(),
+    // The canvas that is shown: the screencast's, or, while a headful browser's display stream is
+    // live, noVNC's (the screencast canvas under it is then visibility: hidden).
+    canvas: root.locator('canvas').filter({ visible: true }).first(),
+    cast: root.locator('canvas.bv-canvas').first(),
+    screen: root.locator(`${SCREEN_BOX} canvas`).first(),
     address: root.getByRole('textbox', { name: /^Address/ }).first(),
     newTab: root.getByRole('button', { name: 'New tab', exact: true }).first(),
     back: root.getByRole('button', { name: 'Back', exact: true }).first(),
@@ -335,7 +349,7 @@ async function runVariant(browser, web, variant) {
   mkdirSync(dir, { recursive: true });
   const v = {
     variant, browserId: null, created: null, createBody: null, steps: [], cdpErrors: [], apiErrors: [], consoleErrors: [],
-    sockets: [], sent: {}, video: null, cleanup: null,
+    sockets: [], sent: {}, liveLinks: [], video: null, cleanup: null,
   };
   const ctx = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: 1, recordVideo: { dir, size: VIEWPORT } });
   const t0 = Date.now();
@@ -367,12 +381,22 @@ async function runVariant(browser, web, variant) {
     }
     const out = { ...r.headers() };
     for (const h of ['content-encoding', 'content-length', 'transfer-encoding', 'connection']) delete out[h];
-    return route.fulfill({ status: r.status(), headers: out, body: await r.body() });
+    const resBody = await r.body();
+    // The live links the dashboard mints: their mode and whether they came with a display stream, never their URLs.
+    if (req.method() === 'POST' && /^\/v1\/browsers\/[^/]+\/live-url$/.test(u.pathname)) {
+      let mode = '?', screen = 'absent';
+      try { mode = JSON.parse(req.postData() || '{}').mode || '?'; } catch {}
+      try { const j = JSON.parse(resBody.toString('utf8')); if (j && 'screen_url' in j) screen = j.screen_url ? 'set' : 'null'; } catch {}
+      v.liveLinks.push({ at: rel(), mode, status: r.status(), screen });
+    }
+    return route.fulfill({ status: r.status(), headers: out, body: resBody });
   });
 
   ctx.setDefaultTimeout(10_000);
   const page = await ctx.newPage();
+  const pageNo = new Map();
   const watchPage = (p) => {
+    pageNo.set(p, pageNo.size + 1);
     p.on('console', (m) => { if (m.type() === 'error') v.consoleErrors.push({ at: rel(), text: short(m.text(), 300) }); });
     p.on('pageerror', (e) => v.consoleErrors.push({ at: rel(), text: short('pageerror: ' + e.message, 300) }));
     p.on('response', async (r) => {
@@ -382,11 +406,19 @@ async function runVariant(browser, web, variant) {
       v.apiErrors.push({ at: rel(), method: r.request().method(), path: u.pathname, status: r.status(), body: short(body, 300) });
     });
     // The live view's socket: CDP errors it is answered (per method it sent) and the frames it gets.
-    // Its URL is a credential: only its host is kept.
+    // Its URL is a credential: only its host (and, for the display stream, its fixed path) is kept.
+    const pn = pageNo.get(p);
     p.on('websocket', (ws) => {
-      const sock = { n: v.sockets.length + 1, host: hostOnly(ws.url()), opened: rel(), firstFrame: null, frames: 0, closed: null };
+      let path = ''; try { path = new URL(ws.url()).pathname; } catch {}
+      const sock = { n: v.sockets.length + 1, page: pn, kind: path === SCREEN_PATH ? 'screen' : 'cdp', host: hostOnly(ws.url()), opened: rel(), firstFrame: null, frames: 0, rfbFrames: 0, rfbBytes: 0, closed: null };
       if (sock.host === new URL(web).host) return;   // the dev server's hot reload
       v.sockets.push(sock);
+      if (sock.kind === 'screen') {
+        // The display stream (#4018): binary RFB, counted and sized, never kept.
+        ws.on('framereceived', (f) => { if (typeof f.payload !== 'string') { sock.rfbFrames++; sock.rfbBytes += f.payload.length; sock.firstFrame ??= rel(); } });
+        ws.on('close', () => { sock.closed = rel(); });
+        return;
+      }
       const sent = new Map();
       ws.on('framesent', (f) => {
         const p = typeof f.payload === 'string' ? f.payload : '';
@@ -409,6 +441,9 @@ async function runVariant(browser, web, variant) {
   let vp = page;
   let V = view(page);
   const frames = () => v.sockets.reduce((n, s) => n + s.frames, 0);
+  /** Screencast frames the view's own page got (the dashboard behind it keeps its panel's screencast). */
+  const viewFrames = () => v.sockets.filter((s) => s.page === pageNo.get(vp) && s.kind === 'cdp').reduce((n, s) => n + s.frames, 0);
+  const screenSockets = () => v.sockets.filter((s) => s.kind === 'screen');
 
   // A step: its own screenshot, its slice of the video, and whatever the UI was told while it ran.
   const step = async (id, title, fn) => {
@@ -539,7 +574,7 @@ async function runVariant(browser, web, variant) {
     });
 
     if (!v.browserId) {
-      for (const id of ['panel.live', 'view.open', 'view.live', 'omnibox', 'newtab', 'history.back', 'history.forward', 'reload', 'control.take', 'control.input', 'control.release', 'follow', 'view.url']) {
+      for (const id of ['panel.live', 'view.open', 'view.live', 'omnibox', 'screen.live', 'newtab', 'history.back', 'history.forward', 'reload', 'control.take', 'control.input', 'control.release', 'follow', 'view.url']) {
         await step(id, id, skipRest('no browser was created'));
       }
       return v;
@@ -636,6 +671,57 @@ async function runVariant(browser, web, variant) {
       if (!ui) fail(`the tab went to ${omniHost} but the view does not show it: ${s.detail}`);
       const st = await canvasStats(V.canvas);
       s.detail += `; ${fmtCanvas(st)}`;
+    });
+
+    // 6b ── the display stream (#4018): a headful browser's view draws its whole display (RFB on
+    // SCREEN_PATH, noVNC) when flags.browser_display_stream is on for the org. Skipped when it is off,
+    // or the control plane has none; the view must then open no stream.
+    await step('screen.live', 'A headful browser\'s view shows its display stream when it is on for the org (skipped when off)', async (s) => {
+      const mints = () => v.liveLinks.map((l) => `${l.mode} ${l.status} screen_url ${l.screen}`).join(', ') || 'none';
+      if (!wantHeadful) {
+        if (screenSockets().length) fail(`a headless browser's view opened ${screenSockets().length} display stream socket(s)`);
+        s.detail = 'headless: no display stream; the view is the CDP screencast and opened no stream';
+        return 'skip';
+      }
+      if (!await V.open()) fail('the full-size view is not open');
+      // Whether the stream is on for this org, asked of the API: a view link's screen_url (null while it is off).
+      let link;
+      try { link = await api('POST', `/v1/browsers/${v.browserId}/live-url`, { mode: 'view', ttl_seconds: 60 }); }
+      catch (e) { fail(`a view link for the judge: ${e.message}`); }
+      if (link?.id) await api('DELETE', `/v1/browsers/${v.browserId}/live-url/${link.id}`).catch(() => {});
+      if (!link || !('screen_url' in link) || !link.screen_url) {
+        const why = !link || !('screen_url' in link) ? 'this control plane has no display stream (a live link carries no screen_url)'
+          : 'the display stream is off for this org (flags.browser_display_stream, limits.org_overrides[org].browserDisplayStream): a view link\'s screen_url is null';
+        if (screenSockets().length) fail(`${why}, yet the view opened ${screenSockets().length} stream socket(s)`);
+        s.detail = `${why}; the view keeps the CDP screencast and opened no stream; the dashboard's live links: ${mints()}`;
+        return 'skip';
+      }
+      if (!v.liveLinks.some((l) => l.mode === 'view' && l.screen === 'set')) fail(`the stream is on for this org, but the view minted no view link with a screen_url (its live links: ${mints()})`);
+      // Live: stream frames arrive, noVNC draws the display, and the screencast canvas under it is hidden.
+      const t = Date.now();
+      const live = await until(async () => screenSockets().some((x) => x.rfbFrames > 0 && x.closed == null)
+        && !(await V.cast.isVisible().catch(() => false)) && rendered(await canvasStats(V.screen)), 30_000, 300);
+      const took = ((Date.now() - t) / 1000).toFixed(1);
+      const rfb = screenSockets().reduce((a, x) => ({ frames: a.frames + x.rfbFrames, bytes: a.bytes + x.rfbBytes }), { frames: 0, bytes: 0 });
+      s.detail = `${live ? `live after ${took} s` : 'not live after 30 s'}; stream sockets ${screenSockets().length} (open ${screenSockets().filter((x) => x.closed == null).length}), RFB frames ${rfb.frames}, ${Math.round(rfb.bytes / 1024)} kB; display ${fmtCanvas(await canvasStats(V.screen))}; screencast canvas ${await V.cast.isVisible().catch(() => false) ? 'shown' : 'hidden'}; the dashboard's live links: ${mints()}`;
+      if (!live) fail(s.detail);
+      // Once the stream is live the view stops its CDP screencast (use-live.ts setScreenShown).
+      await sleep(1000);
+      const f0 = viewFrames();
+      await sleep(3000);
+      const cast = viewFrames() - f0;
+      s.detail += `; screencast frames on the view's CDP link in 3 s under the live stream: ${cast}`;
+      if (vp !== page && cast > 3) fail(`the view keeps screencasting under a live display stream: ${s.detail}`);
+      // A change on the shown page reaches the display: cover it in magenta over CDP and watch the drawn pixels.
+      const shown = await V.shown();
+      const tab = (await pagesNow()).find((p) => { try { const h = new URL(p.url).host.replace(/^www\./, ''); return !!h && shown.includes(h); } catch { return false; } });
+      if (!agent || !tab) fail(`could not judge the display's pixels: ${!agent ? `no CDP connection (${v.agentError})` : `no tab matches the shown "${shown}"`}; ${s.detail}`);
+      const before = await canvasStats(V.screen);
+      await agent.evaluate(tab.id, "(() => { const d = document.createElement('div'); d.id = '__pt_paint'; d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#e0218a'; document.documentElement.appendChild(d); return true; })()");
+      const moved = await until(async () => { const a = await canvasStats(V.screen); return Math.abs(a.mean - before.mean) >= 20 ? a : null; }, 8000, 250);
+      await agent.evaluate(tab.id, "(document.getElementById('__pt_paint')?.remove(), true)").catch(() => {});
+      s.detail += `; the shown page painted magenta over CDP: display mean ${before.mean} -> ${moved ? moved.mean : `${(await canvasStats(V.screen)).mean} (no change in 8 s)`}`;
+      if (!moved) fail(`a change on the page never reached the display: ${s.detail}`);
     });
 
     // 7 ── New tab
