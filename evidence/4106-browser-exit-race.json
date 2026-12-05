@@ -3,7 +3,7 @@
   "feature": "browser-exit-race",
   "pr": 4106,
   "commit": "c50eebc811fac2e45150447035a55a7fa184e21a",
-  "claim": "With flags.browser_exit_race a managed-proxy browser gets the faster of two residential exits: first navigation commit p50 1717 to 1165 ms headless, 2107 to 1152 ms headful on Dev.",
+  "claim": "With flags.browser_exit_race a managed-proxy browser's exit is the first healthy one from the asked country within a 4 s budget, or the create fails at once naming each try. Measured on Dev today: managed creates over BA/RS/MK/ME/AL/DE/US have p90 3.3-7.1 s and max 4.6-18.3 s on one exit. The after numbers are a bootstrap model of two independent exits (min of 2 draws), not a measurement: the flag cannot run on Dev before merge. First navigation commit p50 1717 to 1165 ms headless, 2107 to 1152 ms headful (emulated A/B).",
   "rollback": "Turn flags.browser_exit_race or limits.org_overrides[org].browserExitRace off: no race runs and grants read as before; a raced sandbox keeps its valid winner. Or revert this PR: the control plane then ignores residentialExitKey and grants the sandbox's own session.",
   "metrics": [
     {
@@ -103,6 +103,70 @@
       "n": 11,
       "where": "dev",
       "source": "node ~/.cache/browser-boot-next/bench2.mjs and bench3.mjs (guest tracer tracer2.sh) against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 12:08-12:42 UTC, after the Dev org pool raise; python3 analyze3.py data/phase-1210.jsonl,data/phase-1240.jsonl data/trace-1300.jsonl,data/trace-1240.jsonl; python3 tsteps.py data/trace-1240.jsonl"
+    },
+    {
+      "name": "managed BA create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 7135,
+      "n": 26,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 2991, max 11644"
+    },
+    {
+      "name": "managed RS create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 5985,
+      "n": 31,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 3204, max 8987"
+    },
+    {
+      "name": "managed ME create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 3948,
+      "n": 30,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 3263, max 5329"
+    },
+    {
+      "name": "managed AL create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 3656,
+      "n": 31,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 3181, max 7132"
+    },
+    {
+      "name": "managed MK create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 3257,
+      "n": 31,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 2252, max 4934"
+    },
+    {
+      "name": "managed DE create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 2879,
+      "n": 26,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 2042, max 4550"
+    },
+    {
+      "name": "managed US create (POST /v1/browsers answered), p90 and max, one exit as today",
+      "unit": "ms",
+      "before": 5419,
+      "n": 26,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p50 2744, max 18348"
+    },
+    {
+      "name": "no-proxy create p50 (zero overhead: flag off or no managed proxy runs no race)",
+      "unit": "ms",
+      "before": 1368,
+      "n": 26,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/tail4106.mjs (create-only, one at a time, every browser deleted) against https://api-dev.platinum.dev (main), 2026-12-05 14:00-15:00 UTC; python3 st.py data/t-base-[abc].jsonl; model: data/model-race.txt; p90 1500, max 3122. After: not measurable on Dev before merge; startExitRace returns null before any work for a create without a managed proxy (tests: exitRace.test.ts)"
     }
   ],
   "tests": [
@@ -182,6 +246,7 @@
     {
       "what": "the Kortix account config with the flag on",
       "why": "A profile browser keeps its profile's exit and is never raced. Its 4-63 s tail is the guest waiting on its disk: create time follows guest io pressure (45 % at 9 s, 94 % at 55 s, 82-98 % in 5 creates that failed 502 on the profile load; bench5/snap.sh 13:07-13:20 UTC)."
-    }
+    },
+    "The after side of the per-country create table is a model (min of two draws from the measured single-exit creates), not a measurement: Dev deploys main only. The lane's giga check browsers.exit_race_switch and the first prod roll with the flag on are the real measurements. A saved profile's browser is not raced and keeps its sticky exit."
   ]
 }
