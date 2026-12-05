@@ -644,6 +644,19 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
   return false;
 }
 
+/**
+ * The template.snapshot payload. `densify` is sent only when on (the template's
+ * org, or for a platform template the platform, has templateDensify:
+ * templateDensifyEnabled, host-agent densify.go), like restore_clone's fastNet,
+ * so every other capture's payload is byte-for-byte what it was.
+ */
+export function templateSnapshotPayload(builderId: string, templateName: string, ownerOrgId: string | null | undefined) {
+  return {
+    sandboxId: builderId, templateName,
+    ...(templateDensifyEnabled(ownerOrgId) ? { densify: true } : {}),
+  };
+}
+
 // Build a snapshot template by cold-booting a builder VM on a SPECIFIC host,
 // snapshotting it (lands at /var/platinum/data/snapshot-templates/<name>/ on that
 // host), killing the builder. Returns true on success.
@@ -914,9 +927,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     hostId: placement.hostId,
     sandboxId: builderId,
     op: "template.snapshot",
-    // densify: off unless the template's org (or, for a platform template, the
-    // platform) has it on: templateDensifyEnabled, host-agent densify.go.
-    payload: { sandboxId: builderId, templateName: cfg.snapshotName, densify: templateDensifyEnabled(cfg.ownerOrgId) },
+    payload: templateSnapshotPayload(builderId, cfg.snapshotName, cfg.ownerOrgId),
   });
   // Wide ceiling: an 8 GiB kortix template.snapshot clocks 70-90 s on prod
   // NVMe (memory dump dominates). The previous 30 s was guaranteed to time

@@ -39,5 +39,18 @@ test('the seed baker asks for densify only through the resolver', () => {
   const src = readFileSync(join(import.meta.dir, 'seedBaker.ts'), 'utf8');
   const at = src.indexOf('op: "template.snapshot"');
   expect(at).toBeGreaterThan(0);
-  expect(src.slice(at, at + 400)).toContain('densify: templateDensifyEnabled(cfg.ownerOrgId)');
+  expect(src.slice(at, at + 200)).toContain('payload: templateSnapshotPayload(builderId, cfg.snapshotName, cfg.ownerOrgId)');
+});
+
+// Review of #4066: the payload always carried densify:false. Off, it is now
+// byte-for-byte main's ({ sandboxId, templateName }); on, it adds densify:true.
+test('the template.snapshot payload is main\'s unless densify is on', async () => {
+  const { templateSnapshotPayload } = await import('./seedBaker');
+  __setConfigValueForTest('limits.org_overrides', { on: { templateDensify: true } });
+  __setConfigValueForTest('flags.template_densify', undefined);
+  const mainPayload = JSON.stringify({ sandboxId: 'sbx_b', templateName: 'stateful-tpl_x' });
+  expect(JSON.stringify(templateSnapshotPayload('sbx_b', 'stateful-tpl_x', 'org_other'))).toBe(mainPayload);
+  expect(JSON.stringify(templateSnapshotPayload('sbx_b', 'stateful-tpl_x', null))).toBe(mainPayload);
+  expect(templateSnapshotPayload('sbx_b', 'stateful-tpl_x', 'on')).toEqual({ sandboxId: 'sbx_b', templateName: 'stateful-tpl_x', densify: true });
+  __setConfigValueForTest('limits.org_overrides', {});
 });
