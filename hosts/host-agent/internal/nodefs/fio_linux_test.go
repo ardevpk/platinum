@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -46,8 +47,12 @@ func TestNodefsFio(t *testing.T) {
 		{"randread4k qd16", []string{"--rw=randread", "--bs=4k", "--size=256m", "--ioengine=libaio", "--iodepth=16", "--direct=1", "--runtime=8", "--time_based"}},
 		{"randwrite4k qd16", []string{"--rw=randwrite", "--bs=4k", "--size=256m", "--ioengine=libaio", "--iodepth=16", "--direct=1", "--runtime=8", "--time_based"}},
 	}
+	only := os.Getenv("NODEFS_BENCH_JOBS") // a substring of the job names to run
 	for _, where := range []struct{ name, dir string }{{"guest", g.mnt}, {"host", root}} {
 		for _, j := range jobs {
+			if only != "" && !strings.Contains(j.name, only) {
+				continue
+			}
 			args := append([]string{"--name=b", "--filename=" + filepath.Join(where.dir, "fio.dat"), "--output-format=json"}, j.args...)
 			if j.name == "seqread(cold)" {
 				exec.Command("sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches").Run()

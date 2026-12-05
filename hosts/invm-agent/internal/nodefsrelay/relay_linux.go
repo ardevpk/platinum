@@ -65,11 +65,6 @@ const bufSize = MaxWrite + 64<<10
 // (most are a few hundred bytes) hold no MiB each.
 const smallSize = 4 << 10
 
-// readaheadKB is the guest kernel's readahead window on the mount. FUSE's
-// INIT can only lower the default (128 KiB), which kept a sequential read at
-// one or two requests in flight.
-const readaheadKB = 4096
-
 // Options say where and how to mount.
 type Options struct {
 	// Target is the mount point. It must exist.
@@ -224,20 +219,7 @@ func Mount(opts Options) (*Relay, error) {
 		r.wg.Add(1)
 		go r.toServer()
 	}
-	go setReadahead(r.target, readaheadKB)
 	return r, nil
-}
-
-// setReadahead sets the readahead window of the FUSE mount at mp, best
-// effort. The stat waits for INIT to be answered (INIT would lower the
-// window again had we set it before).
-func setReadahead(mp string, kb int) {
-	var st unix.Stat_t
-	if unix.Stat(mp, &st) != nil {
-		return
-	}
-	p := fmt.Sprintf("/sys/class/bdi/%d:%d/read_ahead_kb", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)))
-	_ = os.WriteFile(p, []byte(fmt.Sprintf("%d\n", kb)), 0)
 }
 
 // connect dials and runs the handshake, opening a new session (before the
