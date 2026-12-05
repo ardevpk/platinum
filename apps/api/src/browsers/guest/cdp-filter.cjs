@@ -30,9 +30,12 @@
 //   - other channels: Target.exposeDevToolsProtocol (a page script gets an unfiltered session),
 //     Target.sendMessageToTarget and non-flat attach (messages tunnelled inside a string),
 //     openDevTools, setRemoteLocations, Tethering, Extensions, Tracing, HeapProfiler, Memory;
-//   - the guest's files: DOM.setFileInputFiles and drag data with file paths (the profile's
-//     cookie database is a file), and navigation to anything but the public web, data: and
-//     about:blank (file://, chrome://, devtools://, view-source:);
+//   - the guest's files: drag data with file paths (the profile's cookie database is a file),
+//     DOM.setFileInputFiles with any file but one the browser's owner put in through the API
+//     (UPLOAD_DIR/<name>: root's directory, which neither Chromium's user nor a client can
+//     write to, so nothing else can be named or linked there; browsers/files.ts), and
+//     navigation to anything but the public web, data: and about:blank (file://, chrome://,
+//     devtools://, view-source:);
 //   - the guest itself: navigation, a new tab or a rewritten intercepted request may not go to a
 //     loopback, private, link-local or guest address, a localhost name, or Chromium's DevTools
 //     port on any host. A page on that port's origin could open tabs on file:// through its
@@ -43,7 +46,8 @@
 //     and none of a session's page reads while its main frame is navigating;
 //   - drops of URL lists naming anything but web pages (a drop navigates the tab);
 //   - downloads anywhere but one directory: Browser.setDownloadBehavior's path is replaced with
-//     DOWNLOAD_DIR, so a download cannot land in the profile or anywhere a page loads from;
+//     DOWNLOAD_DIR (and its names are Chromium's GUIDs, which the CDP proxy renames), so a download
+//     cannot land in the profile or anywhere a page loads from;
 //   - the browser's own pages: a session on a target that is not a web page, frame or worker
 //     (chrome://newtab, the omnibox popup, an extension's worker, file://, the DevTools origin)
 //     takes no command but the release of a target paused at its start. Those pages run with
@@ -57,11 +61,61 @@
 // with both against Chromium 159), the dashboard's live view, and DOM, CSS, Accessibility,
 // DOMSnapshot, Input, Runtime and Emulation, which act inside the page only.
 //
+// Extensions (browsers/extensions.ts): a content script runs in an isolated world of the page,
+// with its extension's powers. A client never hears of such a world (its
+// Runtime.executionContextCreated, origin chrome-extension://, is dropped), and a command that
+// names an execution context (Runtime.evaluate's contextId or uniqueContextId, the
+// executionContextId of callFunctionOn, compileScript, runScript, globalLexicalScopeNames,
+// addBinding, DOM.resolveNode) must name one this connection was told of on that session: a page's
+// own world, a world it created (Page.createIsolatedWorld), a worker's. A context id it guessed is
+// refused, and so is one it was told of before the session's contexts were cleared or destroyed: a
+// new renderer (a cross-site navigation) numbers its contexts from 1 again, so an old page's id
+// named an extension's world on the next site (2026-12-04, with console_events). So a context id
+// is taken only while every document change of the session reaches this filter as
+// Runtime.executionContextsCleared: the client has Runtime on, and Page on a page or frame (the
+// proxy's hidden Runtime clears on the client's Page events). Without them, ids of worlds a client
+// made on one site named the extension's worlds on a next one with frames, both with and without
+// console_events (2026-12-04). A uniqueContextId is unique across renderers and needs neither.
+// What remains: a context id sent in the instant between a cross-site commit and its clear
+// reaching this filter (one round trip on the guest's loopback) can still land in the new
+// renderer; refusing every context id while a page navigates would break clients that evaluate
+// through a navigation.
+//   What a context's script makes reaches a client only from a context it was told of:
+// Runtime.consoleAPICalled, exceptionThrown, inspectRequested and bindingCalled from any other (a
+// content script's console.log or uncaught error, with console_events) are dropped, and a remote
+// object of an unknown context is taken out of Log.entryAdded and WebMCP.toolResponded. A remote
+// object id (V8's `<isolate>.<context>.<n>`, where a call on the object runs) that a command names
+// (objectId, promiseObjectId, prototypeObjectId, errorObjectId, callFunctionOn's arguments) must
+// be of an isolate and context this connection was handed an object of on that session, in an
+// answer to its own command or an event it was passed; anything else, a guessed or forged id or
+// one that is not V8's form, is refused. The isolate is random per renderer, so an id from an old
+// page never names a world of the next. With console_events and no such check, a content script's
+// console.log argument, its uncaught error, or a forged `<isolate>.<n>.1` ran
+// Runtime.callFunctionOn in the extension's world and read chrome.storage.local (review of #4055).
+// The extension's own pages are kept off by the policy (extensionsGuest.ts).
+//
 // Events (Chromium to client) of Network, Fetch and Audits lose every Cookie, Set-Cookie,
 // Authorization and Proxy-Authorization header, the cookie lists of the ExtraInfo events
 // (associatedCookies, blockedCookies, exemptedCookies), raw header text, a cookie issue's raw
 // Set-Cookie line, and request bodies (postData). Target.receivedMessageFromTarget is dropped.
 // Every other message passes as Chromium sent it.
+//
+// Certificate validation is never turned off: Security.setIgnoreCertificateErrors (Playwright's
+// ignoreHTTPSErrors), setOverrideCertificateErrors and handleCertificateError are refused. With
+// validation off, a network path the client chose (its own proxy) could serve the browser's https
+// pages and scripts, a login page's included, as the real origin.
+//
+// Private contexts (pt-private-contexts-v1). The browser's login component (browsers/
+// credentialGuest.ts) types a stored password in a tab of a browser context of its own, made on
+// Chromium's own DevTools port, and names that context in PRIVATE_DIR (a file per context id, only
+// root writes there) before it opens the tab. For a client, such a context and everything in it
+// does not exist: no Target event about one of its targets reaches it, an attach Chromium makes
+// for it (a browser-wide setAutoAttach) is released and detached on its behalf before it hears,
+// no message of that session reaches it, Target.getTargets and getBrowserContexts answer without
+// them, and a command naming one of their targets or the context is answered as Chromium answers
+// an unknown one. Fetch.enable on the browser target is refused: it would pause every request of
+// every context (the login's included) for this client to read, rewrite or answer. The login
+// component runs only beside a filter carrying this mark.
 //
 // What it cannot stop: Runtime.evaluate reads what the page's own script can (document.cookie
 // without httpOnly cookies, localStorage, a token in the page), and the client acts as the user
@@ -89,7 +143,7 @@ const ALLOWED = {
     + 'pushNodeByPathToFrontend pushNodesByBackendIdsToFrontend querySelector querySelectorAll getTopLayerElements getElementByRelation '
     + 'redo removeAttribute removeNode requestChildNodes requestNode resolveNode setAttributeValue setAttributesAsText '
     + 'setNodeStackTracesEnabled getNodeStackTraces getDetachedDomNodes setInspectedNode setNodeName setNodeValue setOuterHTML undo '
-    + 'getFrameOwner getContainerForNode getQueryingDescendantsForContainer getAnchorElement',
+    + 'getFrameOwner getContainerForNode getQueryingDescendantsForContainer getAnchorElement setFileInputFiles',
   DOMDebugger: 'getEventListeners',
   DOMSnapshot: 'disable enable getSnapshot captureSnapshot',
   Emulation: 'canEmulate clearDeviceMetricsOverride clearGeolocationOverride resetPageScaleFactor setFocusEmulationEnabled '
@@ -123,7 +177,7 @@ const ALLOWED = {
   Runtime: 'awaitPromise callFunctionOn compileScript disable discardConsoleEntries enable evaluate getIsolateId getHeapUsage getProperties '
     + 'globalLexicalScopeNames queryObjects releaseObject releaseObjectGroup runIfWaitingForDebugger runScript setAsyncCallStackDepth '
     + 'setCustomObjectFormatterEnabled setMaxCallStackSizeToCapture terminateExecution addBinding removeBinding getExceptionDetails',
-  Security: 'disable enable setIgnoreCertificateErrors handleCertificateError setOverrideCertificateErrors',
+  Security: 'disable enable',
   Storage: 'setCookies clearCookies',
   // attachToBrowserTarget opens a flat session on this same connection, which this filter reads
   // like any other (Playwright's newCDPSession asks for it).
@@ -140,6 +194,29 @@ const os = require('os'), http = require('http');
 const DEVTOOLS_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 /** Where every download of a restricted browser lands: beside the profile, never inside it. */
 const DOWNLOAD_DIR = process.env.PT_CDP_DOWNLOAD_DIR || '/var/lib/platinum-browser/downloads';
+/** Where the API puts the files a browser's owner uploads (browsers/files.ts UPLOAD_DIR). */
+const UPLOAD_DIR = process.env.PT_CDP_UPLOAD_DIR || '/var/lib/pt-browser-files/uploads';
+/** One file the API uploaded: exactly UPLOAD_DIR/<name>, the name as the API allows one (no
+ *  slash, no leading dot, no control character, at most 255 bytes), so no spelling reaches
+ *  another directory. */
+const uploadPath = (s) => typeof s === 'string' && s.startsWith(UPLOAD_DIR + '/')
+  && /^[^/.\x00-\x1f\x7f][^/\x00-\x1f\x7f]*$/.test(s.slice(UPLOAD_DIR.length + 1)) && Buffer.byteLength(s.slice(UPLOAD_DIR.length + 1)) <= 255;
+/** Where the login component names its private browser contexts (browsers/credentialGuest.ts). */
+const PRIVATE_DIR = '/var/lib/pt-browser-launch/private-contexts';
+const privateDir = () => process.env.PT_CDP_PRIVATE_DIR || PRIVATE_DIR;
+const fs = require('fs');
+/** Contexts known to be private: a context is named before anything is made in it, and never unnamed while it lives. */
+const privateSeen = new Set();
+/** A browser context the login component named private. Asked of the file system each time it is
+ *  not known yet (never cached as public: a context is named just after Chromium makes it). */
+function privateContext(id) {
+  if (typeof id !== 'string' || !/^[0-9A-Fa-f]{16,64}$/.test(id)) return false;
+  if (privateSeen.has(id)) return true;
+  let named = false;
+  try { named = fs.existsSync(`${privateDir()}/${id}`); } catch { /* not named */ }
+  if (named) { if (privateSeen.size >= 4096) privateSeen.clear(); privateSeen.add(id); }
+  return named;
+}
 
 const v4 = (h) => { const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h); return m ? m.slice(1).map(Number) : null; };
 /** An IPv6 literal as 8 numbers ("[::1]" or a bare "::1"), or null. */
@@ -209,9 +286,26 @@ const historyUrl = (s) => typeof s === 'string' && s !== '' && webUrl(s);
  *  main-frame navigation in flight), the current state of every target (from its own discovery
  *  session, watchTargets), the history entries each session was shown, the requests Fetch paused
  *  and the requests the Network domain reported, each with its URL. */
-const newState = (sessions = new Map()) => ({ sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map(), requests: new Map() });
+const newState = (sessions = new Map()) => ({
+  sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map(), requests: new Map(),
+  // Execution contexts a client may name (key(sessionId, id), and uniqueIds), the names of the
+  // extension worlds it may not, and the Page.createIsolatedWorld asks whose answer adds one.
+  contexts: new Map(), uniqueContexts: new Map(), extensionWorlds: new Set(), isolatedAsks: new Map(),
+  // The isolate and context of every remote object this connection was handed (key(sessionId,
+  // "<isolate>.<context>")), and its asks whose answer may hand it one (OBJECT_ANSWERS).
+  objects: new Map(), objectAsks: new Map(),
+  // key(sessionId, domain) for Runtime and Page while the client has them on (see the top).
+  domains: new Set(),
+  // Private contexts (header): their targets and the sessions Chromium attached this connection
+  // to on them, target queries whose answers are cut, the commands this filter sends Chromium on
+  // the client's behalf (outbox, drained by the relay) and the ids they went with (own).
+  hidden: new Set(), hiddenSessions: new Set(), outbox: [], own: new Set(),
+});
 const LIMIT = 16384;
-const remember = (map, key, value) => { if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
+/** Sets `key` as the newest entry of `map` (a key set again moves to the end), dropping the oldest
+ *  past LIMIT: the least recently used goes first. */
+const remember = (map, key, value) => { map.delete(key); if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
+const keep = (set, value) => { if (set.size >= LIMIT) set.delete(set.values().next().value); set.add(value); };
 const key = (sessionId, id) => `${typeof sessionId === 'string' ? sessionId : ''} ${id}`;
 
 /** The Fetch commands that let a paused request go, after which its URL is forgotten. */
@@ -255,6 +349,9 @@ const CHECKS = new Map([
   ['Page.navigate', (p) => webUrl(p.url)],
   ['Target.createTarget', (p) => webUrl(p.url)],
   ['Fetch.continueRequest', continueOk],
+  // A page's, a frame's or a worker's own requests only: on the browser target it pauses every
+  // request of every context, a private one's (the header) included.
+  ['Fetch.enable', (p, m, st) => typeof m.sessionId === 'string' && !!st.sessions.get(m.sessionId) && st.sessions.get(m.sessionId).type !== 'browser'],
   // Only an entry this session was shown by Page.getNavigationHistory (what Playwright's and
   // Puppeteer's goBack and goForward send first), on a page Page.navigate could go to.
   ['Page.navigateToHistoryEntry', (p, m, st) => historyUrl(st.history.get(typeof m.sessionId === 'string' ? m.sessionId : '')?.get(p.entryId))],
@@ -263,6 +360,8 @@ const CHECKS = new Map([
   ['Target.setAutoAttach', (p) => !p.autoAttach || p.flatten === true],
   // Drag data may name files by path, which the page could then read, or a file:// URL to drop.
   ['Input.dispatchDragEvent', dragOk],
+  // A file input takes only files the owner uploaded through the API (uploadPath).
+  ['DOM.setFileInputFiles', (p) => Array.isArray(p.files) && p.files.every(uploadPath)],
   // Bodies of the guest's files or the DevTools origin's pages never come back, even on a page
   // that moved to file:// before this connection heard of it: the resource's own URL decides,
   // and a request this session's Network events did not name is refused.
@@ -273,6 +372,82 @@ const CHECKS = new Map([
   ['Fetch.getResponseBody', (p, m, st) => webResource(pausedUrl(m, p, st))],
   ['Fetch.takeResponseBodyAsStream', (p, m, st) => webResource(pausedUrl(m, p, st))],
 ]);
+
+/** The parameters that name an execution context, by method. */
+const CONTEXT_PARAMS = new Map([
+  ['Runtime.evaluate', ['contextId', 'uniqueContextId']], ['Runtime.callFunctionOn', ['executionContextId', 'uniqueContextId']],
+  ['Runtime.compileScript', ['executionContextId']], ['Runtime.runScript', ['executionContextId']],
+  ['Runtime.globalLexicalScopeNames', ['executionContextId']], ['Runtime.addBinding', ['executionContextId']],
+  ['DOM.resolveNode', ['executionContextId']],
+]);
+/** A V8 remote object id, `<isolate>.<context>.<n>`: the isolate and context a call on it runs in,
+ *  as a key of `objects`, or null for anything else. */
+const OBJECT_ID = /^(-?\d{1,20})\.(\d{1,10})\.\d{1,10}$/;
+const objectWorld = (id) => { const w = typeof id === 'string' ? OBJECT_ID.exec(id) : null; return w ? { isolate: w[1], context: Number(w[2]) } : null; };
+const objectKey = (sessionId, w) => key(sessionId, `${w.isolate}.${w.context}`);
+/** The remote object ids a command names: each parameter named objectId or *ObjectId, and the
+ *  objectId of each entry of a list parameter (Runtime.callFunctionOn's arguments). Every
+ *  Runtime.RemoteObjectId parameter of an allowed method is one of these (extensions.e2e.test.ts
+ *  checks it against Chromium's own protocol). */
+function objectIdsOf(p) {
+  const out = [];
+  for (const k of Object.keys(p)) {
+    const v = p[k];
+    if (k === 'objectId' || k.endsWith('ObjectId')) out.push(v);
+    else if (Array.isArray(v)) for (const e of v) if (e && typeof e === 'object' && Object.hasOwn(e, 'objectId')) out.push(e.objectId);
+  }
+  return out;
+}
+/** Every remote object a command names is of an isolate and context this connection was handed
+ *  an object of, on its session (see the top). Each one named is used: it becomes the newest. */
+function objectsOk(p, m, st) {
+  const keys = objectIdsOf(p).map((id) => { const w = objectWorld(id); return w ? objectKey(m.sessionId, w) : null; });
+  if (!keys.every((k) => k !== null && st.objects.has(k))) return false;
+  for (const k of keys) remember(st.objects, k, true);
+  return true;
+}
+/** The commands whose answer may hand the client remote objects: each one ran in a context the
+ *  checks above let it name, or the page's own main world. */
+const OBJECT_ANSWERS = new Set(['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.awaitPromise', 'Runtime.getProperties',
+  'Runtime.queryObjects', 'Runtime.runScript', 'Runtime.compileScript', 'Runtime.getExceptionDetails', 'DOM.resolveNode',
+  'DOMDebugger.getEventListeners']);
+/** Calls `f` with every remote object id in `v` (a message's params or result), at most 8 deep. */
+function eachObjectId(v, f, depth = 0) {
+  if (!v || typeof v !== 'object' || depth > 8) return;
+  if (Array.isArray(v)) { for (const e of v) eachObjectId(e, f, depth + 1); return; }
+  for (const k of Object.keys(v)) {
+    if (k === 'objectId' && typeof v[k] === 'string') f(v[k]);
+    else eachObjectId(v[k], f, depth + 1);
+  }
+}
+/** The contexts a session was told of end (Runtime.executionContextsCleared, Runtime.disable, a detach). */
+function forgetContexts(st, sessionId) {
+  const prefix = key(sessionId, '');
+  for (const k of [...st.contexts.keys()]) if (k.startsWith(prefix)) st.contexts.delete(k);
+}
+/** The objects a session was handed in a context that ended (`context`), or in all of them
+ *  (executionContextsCleared, a detach): their ids name nothing any more. */
+function forgetObjects(st, sessionId, context) {
+  const prefix = key(sessionId, ''), suffix = context === undefined ? '' : `.${context}`;
+  for (const k of [...st.objects.keys()]) if (k.startsWith(prefix) && k.endsWith(suffix)) st.objects.delete(k);
+}
+const knownContext = (st, sessionId, id) => id !== undefined && st.contexts.has(key(sessionId, id));
+/** Whether every document change of this session reaches the filter as executionContextsCleared:
+ *  the client has Runtime on, and Page on unless the target is a worker (which keeps its one). */
+function watched(st, sessionId, sessions) {
+  const t = typeof sessionId === 'string' ? sessions.get(sessionId) : undefined;
+  return st.domains.has(key(sessionId, 'Runtime')) && ((!!t && /worker$/.test(String(t.type))) || st.domains.has(key(sessionId, 'Page')));
+}
+
+/** Every context a command names is one this connection was told of on its session (see the top);
+ *  an addBinding by world name never names an extension's world. */
+function contextsOk(method, p, m, st, sessions) {
+  for (const name of CONTEXT_PARAMS.get(method) || []) {
+    if (p[name] === undefined) continue;
+    if (name === 'uniqueContextId' ? !st.uniqueContexts.has(String(p[name])) : !knownContext(st, m.sessionId, p[name]) || !watched(st, m.sessionId, sessions)) return false;
+  }
+  return !(method === 'Runtime.addBinding' && typeof p.executionContextName === 'string' && st.extensionWorlds.has(p.executionContextName));
+}
 
 /** A target a client may act in: the browser, or a web page, frame or worker on the public web
  *  (or blank, inline data, a srcdoc frame, a blob of a public page). */
@@ -330,11 +505,31 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   }
   const p = m.params === undefined ? {} : m.params;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { reply: answer(id, m.sessionId, -32602, "'params' must be an object") };
+  // A private context's targets and the context itself do not exist for a client (header).
+  if (typeof p.targetId === 'string' && st.hidden.has(p.targetId)) return { reply: answer(id, m.sessionId, -32602, 'No target with given id found') };
+  if (privateContext(p.browserContextId)) return { reply: answer(id, m.sessionId, -32602, 'Failed to find browser context for id ' + p.browserContextId) };
   const check = policy.checks.get(m.method);
   if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
+  if (CONTEXT_PARAMS.has(m.method) && !contextsOk(m.method, p, m, st, sessions)) {
+    return { reply: answer(id, m.sessionId, -32602, `${m.method} names an execution context this connection was not told of: ${policy.refused}`) };
+  }
+  if (!objectsOk(p, m, st)) {
+    return { reply: answer(id, m.sessionId, -32602, `${m.method} names a remote object of an execution context this connection was not handed one of: ${policy.refused}`) };
+  }
+  if (m.method === 'Page.createIsolatedWorld') remember(st.isolatedAsks, key(m.sessionId, id), true);
+  else if (OBJECT_ANSWERS.has(m.method)) remember(st.objectAsks, key(m.sessionId, id), true);
+  const [domain, verb] = m.method.split('.');
+  if ((domain === 'Runtime' || domain === 'Page') && verb === 'enable') st.domains.add(key(m.sessionId, domain));
+  else if ((domain === 'Runtime' || domain === 'Page') && verb === 'disable') {
+    // Without it no executionContextsCleared may come: the contexts it was told of are forgotten.
+    st.domains.delete(key(m.sessionId, domain));
+    forgetContexts(st, m.sessionId);
+  }
   if (m.method === 'Browser.setDownloadBehavior') {
-    // Pinned: a client's path (Playwright sends one of its own machine's) is replaced.
-    if (p.behavior === 'allow' || p.behavior === 'allowAndName') p.downloadPath = DOWNLOAD_DIR; else delete p.downloadPath;
+    // Pinned: a client's path (Playwright sends one of its own machine's) is replaced, and files
+    // are named by Chromium's GUID, which the CDP proxy renames to the site's name, numbered when
+    // it is taken (cdp-proxy.cjs part 4): Chromium's own "allow" writes over a file of that name.
+    if (p.behavior === 'allow' || p.behavior === 'allowAndName') { p.behavior = 'allowAndName'; p.downloadPath = DOWNLOAD_DIR; } else delete p.downloadPath;
     m.params = p;
   } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), 1);
   else if (SETTLES.has(m.method)) st.paused.delete(key(m.sessionId, p.requestId));
@@ -351,13 +546,34 @@ function historyAnswer(text, st) {
   st.history.set(typeof m.sessionId === 'string' ? m.sessionId : '', new Map(entries.map((e) => [e && e.id, e && e.url])));
 }
 
+/** Events of what a context's script made, and where they say which context: passed only from a
+ *  context the client was told of, each remote object in them of that session's known contexts. */
+const CONTEXT_EVENTS = new Map([
+  ['Runtime.consoleAPICalled', (p) => p.executionContextId],
+  ['Runtime.exceptionThrown', (p) => (p.exceptionDetails ? p.exceptionDetails.executionContextId : undefined)],
+  ['Runtime.inspectRequested', (p) => (p.executionContextId !== undefined ? p.executionContextId : (objectWorld(p.object && p.object.objectId) || {}).context)],
+  ['Runtime.bindingCalled', (p) => p.executionContextId],
+]);
+/** Events that may carry a remote object beside other news: an object of an unknown context is taken out. */
+const OBJECT_EVENTS = new Set(['Log.entryAdded', 'WebMCP.toolResponded']);
+/** Removes, in place, every remote object (an object with an objectId) whose context `ok` refuses. */
+function dropObjects(v, ok, depth = 0) {
+  if (!v || typeof v !== 'object' || depth > 8) return;
+  const bad = (x) => x && typeof x === 'object' && !Array.isArray(x) && Object.hasOwn(x, 'objectId') && !ok(x.objectId);
+  if (Array.isArray(v)) { for (let i = v.length - 1; i >= 0; i--) if (bad(v[i])) v.splice(i, 1); else dropObjects(v[i], ok, depth + 1); return; }
+  for (const k of Object.keys(v)) if (bad(v[k])) delete v[k]; else dropObjects(v[k], ok, depth + 1);
+}
+
 const SCRUBBED = /^(?:Network|Fetch|Audits)\./;
 const HEADERS = new Set(['cookie', 'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']);
 const KEYS = new Set([...HEADERS, 'cookies', 'associatedcookies', 'blockedcookies', 'exemptedcookies', 'rawcookieline', 'cookieline',
   'headerstext', 'requestheaderstext', 'postdata', 'postdataentries']);
 /** Methods whose events this filter changes or records (event); the relay reads every message,
  *  these name the ones that matter. */
-const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument'];
+const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument', 'Runtime.executionContext', 'executionContextId',
+  'Runtime.consoleAPICalled', 'Runtime.exceptionThrown', 'Runtime.inspectRequested', 'Runtime.bindingCalled', 'Log.entryAdded', 'WebMCP.toolResponded', 'objectId'];
+/** An execution context of an extension: a content script's world, or an extension page. */
+const extensionContext = (c) => !!c && typeof c.origin === 'string' && /^chrome-extension:/i.test(c.origin);
 /** The main frame's navigation events, as the client's own session reports them. */
 const NAV_START = new Set(['Page.frameStartedNavigating', 'Page.frameRequestedNavigation']);
 const NAV_END = new Set(['Page.frameNavigated', 'Page.frameStoppedLoading', 'Page.navigatedWithinDocument']);
@@ -376,21 +592,79 @@ function scrub(v) {
 }
 
 /** Action speed (flags.browser_action_speed, PT_BROWSER_ACTION_SPEED): whether a Chromium message
- *  is an answer, which event() always hands back as it came. Chromium writes an answer as
- *  {"id":<n>,"result"|"error":...[,"sessionId":...]} and an event as {"method":...}: the id
- *  is the first key of every answer and of no event, so these bytes tell an answer apart without
- *  parsing the rest (a screenshot or an accessibility tree is megabytes). A message with "method"
- *  anywhere in it, anything else, an answer this filter waits for (historyAnswer), and every event
- *  are read as before. */
+ *  is a data-only answer, `{"id":<n>,"result":{"data":"<base64>"}[,"sessionId":"<id>"]}`: what a
+ *  screenshot, a PDF page or a screencast still comes back as, megabytes of base64 that event()
+ *  would parse and write out again unchanged. Nothing in such an answer is a target, a context or a
+ *  remote object (the things event() cuts or tracks): its only value is one base64 string, which
+ *  has no quote in it, and nothing follows it but the session id. Any other message (an event, an
+ *  answer with another key, anything off by one byte) is read as before, and so is an answer this
+ *  filter waits for (historyAnswer: the relay checks that first). */
 function answerPassesAsIs(payload) {
-  if (payload.length < 8 || payload[0] !== 0x7b || payload[1] !== 0x22 || payload[2] !== 0x69 || payload[3] !== 0x64
-    || payload[4] !== 0x22 || payload[5] !== 0x3a) return false;
-  // {"id": then at least one digit, then digits up to a comma.
-  let i = 6;
+  const head = '{"id":';
+  if (payload.length < 32) return false;
+  for (let k = 0; k < head.length; k++) if (payload[k] !== head.charCodeAt(k)) return false;
+  let i = head.length;
   while (i < payload.length && i < 24 && payload[i] >= 0x30 && payload[i] <= 0x39) i++;
-  // And nothing named "method" anywhere in it, so no event could pass unread whatever its keys'
-  // order (a native search: about a millisecond for a megabyte, against tens for JSON.parse).
-  return i > 6 && payload[i] === 0x2c && payload.indexOf('"method"') < 0;
+  if (i === head.length) return false;
+  const mid = ',"result":{"data":"';
+  for (let k = 0; k < mid.length; k++) if (payload[i + k] !== mid.charCodeAt(k)) return false;
+  const from = i + mid.length;
+  const q = payload.indexOf(0x22, from);
+  if (q < 0) return false;
+  // One plain string up to that quote: no escape in it (a backslash could hide the quote's end).
+  const bs = payload.indexOf(0x5c, from);
+  if (bs >= 0 && bs < q) return false;
+  return /^\}\}$|^\},"sessionId":"[A-Za-z0-9]{1,64}"\}$/.test(payload.subarray(q + 1).toString('latin1'));
+}
+
+/** A Chromium message about a private context (header): null to drop it, a cut answer's text,
+ *  or undefined for a message this has nothing to do with. An attach Chromium made for this
+ *  connection to a private target is released and detached through st.outbox. */
+function privateMessage(m, st) {
+  if (m.id !== undefined && st.own.delete(key(m.sessionId, m.id))) return null;
+  if (typeof m.sessionId === 'string' && st.hiddenSessions.has(m.sessionId)) return null;
+  const p = m.params && typeof m.params === 'object' ? m.params : null;
+  if (typeof m.method === 'string' && p && m.method.startsWith('Target.')) {
+    const t = p.targetInfo;
+    if (t && typeof t === 'object' && (privateContext(t.browserContextId) || st.hidden.has(t.targetId))) {
+      if (typeof t.targetId === 'string') keep(st.hidden, t.targetId);
+      if (m.method === 'Target.attachedToTarget' && typeof p.sessionId === 'string') {
+        st.hiddenSessions.add(p.sessionId);
+        if (p.waitingForDebugger) st.outbox.push({ method: 'Runtime.runIfWaitingForDebugger', params: {}, sessionId: p.sessionId });
+        st.outbox.push({ method: 'Target.detachFromTarget', params: { sessionId: p.sessionId }, sessionId: m.sessionId });
+      }
+      return null;
+    }
+    if ((m.method === 'Target.targetDestroyed' || m.method === 'Target.targetCrashed') && st.hidden.has(p.targetId)) return null;
+    if (m.method === 'Target.detachedFromTarget' && st.hiddenSessions.delete(p.sessionId)) return null;
+    return undefined;
+  }
+  // Answers are cut by their shape, never by which command this connection says it sent: a
+  // client that reuses one id for two commands cannot get an uncut list past it.
+  if (m.id === undefined || !m.result || typeof m.result !== 'object') return undefined;
+  const r = m.result;
+  const isPrivate = (t) => !!t && typeof t === 'object' && (privateContext(t.browserContextId) || st.hidden.has(t.targetId));
+  let cut = false;
+  if (Array.isArray(r.targetInfos)) {
+    const kept = r.targetInfos.filter((t) => {
+      const mine = isPrivate(t);
+      if (mine && typeof t.targetId === 'string') keep(st.hidden, t.targetId);
+      return !mine;
+    });
+    if (kept.length !== r.targetInfos.length) { r.targetInfos = kept; cut = true; }
+  }
+  if (Array.isArray(r.browserContextIds)) {
+    const kept = r.browserContextIds.filter((c) => !privateContext(c));
+    if (kept.length !== r.browserContextIds.length) { r.browserContextIds = kept; cut = true; }
+  }
+  if (r.targetInfo && isPrivate(r.targetInfo)) {
+    if (typeof r.targetInfo.targetId === 'string') keep(st.hidden, r.targetInfo.targetId);
+    return JSON.stringify({ id: m.id, error: { code: -32602, message: 'No target with given id found' }, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) });
+  }
+  if (typeof r.browserContextId === 'string' && privateContext(r.browserContextId)) {
+    return JSON.stringify({ id: m.id, error: { code: -32602, message: 'Failed to find browser context' }, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) });
+  }
+  return cut ? JSON.stringify(m) : undefined;
 }
 
 /** One Chromium message: the same text, a scrubbed text, or null to drop it. A session's attach
@@ -400,8 +674,51 @@ function answerPassesAsIs(payload) {
 function event(text, sessions, st = newState(sessions)) {
   let m;
   try { m = JSON.parse(text); } catch { return text; }
-  if (!m || typeof m !== 'object' || typeof m.method !== 'string') return text;
+  if (!m || typeof m !== 'object') return text;
+  const hidden = privateMessage(m, st);
+  if (hidden !== undefined) return hidden;
+  if (typeof m.method !== 'string') {
+    // The answer to a Page.createIsolatedWorld this connection asked for: a world it may name.
+    if (Number.isSafeInteger(m.id) && st.isolatedAsks.delete(key(m.sessionId, m.id)) && m.result && m.result.executionContextId !== undefined) {
+      remember(st.contexts, key(m.sessionId, m.result.executionContextId), true);
+    }
+    // The answer to a command of OBJECT_ANSWERS: the remote objects it hands over may be named back.
+    if (Number.isSafeInteger(m.id) && st.objectAsks.size && st.objectAsks.delete(key(m.sessionId, m.id)) && m.result) {
+      eachObjectId(m.result, (id) => { const w = objectWorld(id); if (w) remember(st.objects, objectKey(m.sessionId, w), true); });
+    }
+    return text;
+  }
   const p = m.params && typeof m.params === 'object' ? m.params : {};
+  if (m.method === 'Runtime.executionContextCreated' && p.context) {
+    const c = p.context;
+    if (extensionContext(c)) { if (typeof c.name === 'string' && c.name) st.extensionWorlds.add(c.name); return null; }
+    remember(st.contexts, key(m.sessionId, c.id), true);
+    if (typeof c.uniqueId === 'string') remember(st.uniqueContexts, c.uniqueId, true);
+    return text;
+  }
+  // The end of a context the client was never told of (an extension's world) is not news to it
+  // either; one it was told of is forgotten, and so is every one when they are cleared.
+  if (m.method === 'Runtime.executionContextDestroyed') {
+    if (!knownContext(st, m.sessionId, p.executionContextId)) return null;
+    st.contexts.delete(key(m.sessionId, p.executionContextId));
+    forgetObjects(st, m.sessionId, p.executionContextId);
+    return text;
+  }
+  if (m.method === 'Runtime.executionContextsCleared') { forgetContexts(st, m.sessionId); forgetObjects(st, m.sessionId); return text; }
+  if (CONTEXT_EVENTS.has(m.method)) {
+    if (!knownContext(st, m.sessionId, CONTEXT_EVENTS.get(m.method)(p))) return null;
+    const ids = [];
+    eachObjectId(p, (id) => ids.push(id));
+    const worlds = ids.map(objectWorld);
+    if (worlds.some((w) => !w || !knownContext(st, m.sessionId, w.context))) return null;
+    for (const w of worlds) remember(st.objects, objectKey(m.sessionId, w), true);
+    return text;
+  }
+  if (OBJECT_EVENTS.has(m.method)) {
+    let changed = false;
+    dropObjects(p, (id) => { const w = objectWorld(id); const ok = !!w && knownContext(st, m.sessionId, w.context); changed = changed || !ok; return ok; });
+    return changed ? JSON.stringify(m) : text;
+  }
   if (m.method === 'Target.attachedToTarget' && typeof p.sessionId === 'string') {
     const t = p.targetInfo || {};
     sessions.set(p.sessionId, { targetId: t.targetId, type: t.type, url: t.url });
@@ -413,7 +730,8 @@ function event(text, sessions, st = newState(sessions)) {
     return text;
   }
   if (m.method === 'Target.detachedFromTarget' && typeof p.sessionId === 'string') {
-    sessions.delete(p.sessionId); st.history.delete(p.sessionId);
+    sessions.delete(p.sessionId); st.history.delete(p.sessionId); forgetContexts(st, p.sessionId); forgetObjects(st, p.sessionId);
+    st.domains.delete(key(p.sessionId, 'Runtime')); st.domains.delete(key(p.sessionId, 'Page'));
     return text;
   }
   if (m.method === 'Target.receivedMessageFromTarget') return null;
@@ -563,6 +881,8 @@ function policyProven(port) {
 
 // ── the relay ───────────────────────────────────────────────────────────────
 
+/** The ids of the filter's own commands (sendOwn in relay). */
+const OWN_FIRST_ID = 1.9e9, OWN_LAST_ID = 2e9 - 1;
 /** A client message larger than this closes the connection (Chromium's own limit is lower). */
 const MAX_CLIENT_MESSAGE = 256 * 1024 * 1024;
 const TEXT = 1, BINARY = 2, CLOSE = 8;
@@ -674,6 +994,16 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
   };
 
   const st = newState();
+  // What this filter sends Chromium itself (a private target's release and detach): ids of its
+  // own range, below the CDP proxy's (cdp-proxy.cjs FIRST_ID), whose answers never reach the client.
+  let ownId = OWN_FIRST_ID;
+  const sendOwn = () => {
+    for (const c of st.outbox.splice(0)) {
+      ownId = ownId < OWN_LAST_ID ? ownId + 1 : OWN_FIRST_ID;
+      keep(st.own, key(c.sessionId, ownId));
+      send(upstream, client, frame(TEXT, Buffer.from(JSON.stringify({ id: ownId, method: c.method, params: c.params, ...(typeof c.sessionId === 'string' ? { sessionId: c.sessionId } : {}) })), true));
+    }
+  };
   // Until Chromium's handshake answer has gone to the client, an answer of ours waits behind it.
   let open = false;
   const early = [];
@@ -712,10 +1042,11 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
   // With action speed (answerPassesAsIs), an answer this connection does not wait to read goes on
   // unread: event() hands every answer back as it came, so reading it only cost the time.
   const fromServer = reader(false, (kind, payload, single) => {
-    if (opts.fastAnswers && !st.asked.size && answerPassesAsIs(payload)) return toClient(single ? [single] : frame(kind, payload, false));
+    if (opts.fastAnswers && !st.asked.size && !st.own.size && !st.objectAsks.size && !st.isolatedAsks.size && answerPassesAsIs(payload)) return toClient(single ? [single] : frame(kind, payload, false));
     const text = payload.toString('utf8');
     if (st.asked.size) historyAnswer(text, st);
     const out = event(text, st.sessions, st);
+    if (st.outbox.length) sendOwn();
     if (out === null) return;
     if (out !== text) return toClient(frame(TEXT, Buffer.from(out), false));
     toClient(single ? [single] : frame(kind, payload, false));
@@ -765,5 +1096,6 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 
 module.exports = {
   relay, command, event, answerPassesAsIs, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
-  METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
+  privateContext, METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT, PRIVATE_DIR,
+  CONTEXT_PARAMS, CONTEXT_EVENTS, OBJECT_EVENTS, OBJECT_ANSWERS, objectIdsOf,
 };

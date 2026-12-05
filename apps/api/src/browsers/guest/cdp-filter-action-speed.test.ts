@@ -90,16 +90,19 @@ async function rig(fastAnswers: boolean) {
   return { client, chromium, atClient, atChromium, framesAtClient: () => readFrames(atClient.all().subarray(ANSWER.length)), framesAtChromium: () => readFrames(atChromium.all()) };
 }
 
-test('answerPassesAsIs: Chromium\'s answers, and nothing else', () => {
-  // A string value naming "method" is written escaped (\"method\"), never as the key's bytes.
-  const yes = ['{"id":1,"result":{}}', '{"id":2000000001,"error":{"code":-32000,"message":"x"}}', '{"id":7,"result":{"data":"AAAA"},"sessionId":"S"}',
-    '{"id":3,"result":{"note":"a \\"method\\" in a string"}}'];
-  for (const s of yes) expect(filter.answerPassesAsIs(Buffer.from(s))).toBe(true);
+test('answerPassesAsIs: a data-only answer, and nothing else', () => {
+  const data = 'A'.repeat(40);
+  const yes = [`{"id":1,"result":{"data":"${data}"}}`, `{"id":2000000001,"result":{"data":"${data}"},"sessionId":"S1A"}`.replace('},"sessionId"', '},"sessionId"')];
+  for (const s of yes) expect([s, filter.answerPassesAsIs(Buffer.from(s))]).toEqual([s, true]);
   const no = [
     '{"method":"Network.requestWillBeSent","params":{}}', // an event
-    '{"id":3,"result":{"x":1},"method":"Network.requestWillBeSentExtraInfo","params":{}}', // "method" anywhere: read as before
-    ' {"id":1,"result":{}}', '{"id" :1,"result":{}}', '{"id":"1","result":{}}', '{"id":,"result":{}}', '{"ids":1,"result":{}}',
-    '{"id":1}', '{"id":1', '[{"id":1,"result":{}}]', '',
+    `{"id":3,"result":{"data":"${data}"},"method":"X.y"}`, // anything after the data but the session id
+    `{"id":3,"result":{"data":"${data}","eof":true}}`, // another key
+    `{"id":3,"result":{"data":"${data.slice(0, 10)}\\"${data.slice(10)}"}}`, // an escape in the string
+    `{"id":3,"result":{"targetInfos":[{"targetId":"T","browserContextId":"${data}"}]}}`, // a target list
+    `{"id":3,"result":{"result":{"objectId":"${data}"}}}`, // a remote object
+    `{"id":3,"result":{}}`, `{"id":"3","result":{"data":"${data}"}}`, `{"id":,"result":{"data":"${data}"}}`, ` {"id":3,"result":{"data":"${data}"}}`,
+    `{"id":3,"result":{"data":"${data}"}}x`, `{"id":3,"result":{"data":"${data}"},"sessionId":"a b"}`, '{"id":1,"result":{"data":"A"}}', '',
   ];
   for (const s of no) expect([s, filter.answerPassesAsIs(Buffer.from(s))]).toEqual([s, false]);
   // Every one it lets through is one event() hands back unchanged.
