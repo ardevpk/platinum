@@ -4038,9 +4038,17 @@ const server = Bun.serve(scopeServe({
         const { eq } = await import('drizzle-orm');
         const [row] = await db.select({
           orgId: sandboxes.orgId, state: sandboxes.state, runtime: sandboxes.runtime, deletedAt: sandboxes.deletedAt,
+          metadata: sandboxes.metadata,
         }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
         const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
         if (refused) return refused;
+        // A sealed browser's sandbox gets no shell (browsers/sealedSandbox.ts); only browsers' sandboxes
+        // are asked, once ownership is proven above, and an unsealed one is recorded as touched.
+        const { browserSandboxSealed } = await import('./browsers/sealedSandbox');
+        if (await browserSandboxSealed(sandboxId, row!.metadata, { touch: true })) {
+          const sealedRefused = terminalPreflight(sandboxId, { ...row!, sealed: true }, auth, req.headers.get('upgrade'));
+          if (sealedRefused) return sealedRefused;
+        }
       }
       // The per-sandbox cap on long-held calls (sandboxHolds.ts). No Hono
       // limiter sees this branch, and each open costs two sandbox reads, a TLS

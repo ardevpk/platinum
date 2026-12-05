@@ -160,7 +160,12 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (res.status < 400) {
       const b = await res.clone().json().catch(() => null);
       if (b?.format === 'full') { meta.format = 'full'; meta.version = b.archive?.version ?? null; }
-    } else if (format) meta.format = format;
+    } else {
+      if (format) meta.format = format;
+      // A refusal says why: a sealed browser's (profile_sealed) is an export someone tried.
+      const code = ((await res.clone().json().catch(() => null)) as any)?.code ?? null;
+      if (code) meta.code = code;
+    }
     await audit(c, 'browser.save_profile', { ...on(profile_id, res.status < 400), metadata: meta });
     return res;
   })

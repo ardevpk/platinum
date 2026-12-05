@@ -2,7 +2,8 @@
 
 One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
 URL, be refused without the token, time a heavy page's load and a screenshot from inside the
-guest, pause, fail to wake it without the token, resume, rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
+guest, pause (closing a CDP connection held open), fail to wake it without the token, resume (the
+URL from before the pause works again), rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
 asserts the off contract instead: the routes answer 404 exactly like a route that does not exist.
 
 A second creates a browser, kills its Chromium inside it and waits for it to come back
@@ -247,8 +248,21 @@ def _lifecycle(ctx):
         ctx.metric("cdp_checked", edge)
         _page_speed(ctx, sid)
 
-        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
-        _want(code, b, "paused", "pause")
+        # A pause closes every open CDP connection at once (docs/browsers-manage.md, Pause and resume a browser). It
+        # used to leave the socket open, every command timing out, for 65-120 s. The URL stays valid.
+        held = _Cdp(url) if edge else None
+        try:
+            if held and held.call("Browser.getVersion") is None:
+                raise Fail("a CDP connection opened for the pause did not answer before it")
+            code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+            _want(code, b, "paused", "pause")
+            if held:
+                held.call("Browser.getVersion", timeout=10)
+                if not held.closed:
+                    raise Fail("a CDP connection open before the pause is still open after it")
+        finally:
+            if held:
+                held.close()
         if edge:
             with contextlib.suppress(Fail):
                 _refused(_without_token(url))
@@ -259,9 +273,12 @@ def _lifecycle(ctx):
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=240)
         _want(code, b, "running", "resume")
         ctx.time("browser_resume", (clock() - t0) * 1000)
-        url = b.get("cdp_url") or ""
+        before_pause, url = url, b.get("cdp_url") or ""
         if not url:
             raise Fail("resume returned no cdp_url")
+        # The pause took nothing from the URL a client already held: it reaches the browser again.
+        if edge and "Chrome" not in _cdp_version(before_pause):
+            raise Fail("the CDP URL from before the pause does not reach the resumed browser")
 
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"rotate": True, "ttl_seconds": 300})
         fresh = isinstance(b, dict) and b.get("cdp_url") or ""
@@ -575,6 +592,63 @@ def _survive(ctx):
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+@check("browsers.resume_twice", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_resume_twice(ctx):
+    """A browser comes back from every pause, not only the first, with what it wrote kept.
+
+    A restored browser's pause keeps only its disk (the guest is torn down with / mounted), so each
+    resume is a cold boot of it. On Dev 2026-12-03 every one died on its SECOND resume, 15 of 15
+    (failed-start, "guest not ready post-resume (disk-only boot)"): the host wrote the boot env into
+    a disk whose journal still had to be replayed, and the kernel's replay at mount undid it. The
+    first cold boot's session writes nothing after boot, as an agent that only reads a page does: the
+    boot's own transaction is then still the journal's to replay, and any later write moves the
+    journal's start past it and hides the bug (the same sequence with one `echo > file` passed, 2 of 2).
+    So the disk write that proves a pause keeps data comes in the second session.
+
+    Only a disk-only pause leads to that cold boot. With flags.fork_stop_keeps_memory on (default
+    off), a browser's pause keeps its memory and the resume restores it (browsers.pause_keeps_tabs),
+    so a first or second pause that saved memory is a Skip: that run never booted the kept disk."""
+    with browsers_on(ctx), failure_metric(ctx):
+        bid, sid, _ = _create_running(ctx)
+        try:
+            for n in (1, 2, 3):
+                code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+                if code != 200 or (b or {}).get("status") != "paused":
+                    raise Fail(f"pause {n} -> {code}: {str(b)[:160]}")
+                if n <= 2:
+                    _, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+                    if (row or {}).get("memory_saved") is True:
+                        raise Skip(f"pause {n} kept the browser's memory (flags.fork_stop_keeps_memory is on), so "
+                                   f"resume {n} restores it instead of cold-booting the kept disk: the journal replay "
+                                   "this check is for is not reached")
+                t0 = clock()
+                code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=180)
+                ctx.time(f"browser_resume_{n}", (clock() - t0) * 1000)
+                if code != 200 or (b or {}).get("status") != "running":
+                    _, row, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+                    raise Fail(f"resume {n} -> {code} {str((b or {}).get('code') or b)[:100]}; "
+                               f"the browser reads {(row or {}).get('status')} {str((row or {}).get('last_error') or '')[:120]}")
+                code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300})
+                url = isinstance(c, dict) and c.get("cdp_url") or ""
+                if code != 200 or not url:
+                    raise Fail(f"cdp-url after resume {n} -> {code}: {str(c)[:160]}")
+                if _resolves(url) and "Chrome" not in _cdp_version(url):
+                    raise Fail(f"CDP does not answer after resume {n}")
+                if n == 2:
+                    # Written on a cold-booted disk and NOT synced: the pause must keep it.
+                    ctx.exec(sid, "echo kept > /var/tmp/giga-resume-mark")  # a failed write fails here, as itself
+                if n == 3:
+                    kept, _, _ = ctx.exec(sid, "cat /var/tmp/giga-resume-mark 2>&1", check_rc=False)
+                    if "kept" not in kept:
+                        raise Fail(f"after resume 3 the disk lost what was written before pause 3: {kept[:120]!r}")
+            ctx.metric("resumes", 3)
+        except Fail:
+            _record_browser_log(ctx, sid)
+            raise
+        finally:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
 
 
 # In the guest: open tabs once, stamp a JS global in each, then (with "check") report which of

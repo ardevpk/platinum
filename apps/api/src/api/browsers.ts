@@ -193,8 +193,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : undefined;
       // Its pinned machine (fingerprint.ts Machine) comes from the same read: the create's own
       // fingerprint.platform still wins over it for this browser.
-      const { pin, prepare } = profile_id ? await profileLoader(auth, profile_id) : { pin: null, prepare: undefined };
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds }, idemKey));
+      const { pin, sealed, prepare } = profile_id ? await profileLoader(auth, profile_id) : { pin: null, sealed: false, prepare: undefined };
+      // The request's own signal: a create without an Idempotency-Key whose client disconnects
+      // before it answers is stopped and leaves nothing behind (browsers/service.ts abandon).
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds, sealed }, idemKey, c.req.raw.signal));
       await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
     } catch (e) {

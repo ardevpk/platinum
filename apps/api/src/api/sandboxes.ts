@@ -26,7 +26,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { MAX_RESIDENTIAL_SESSION, residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
@@ -58,6 +58,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
+import { isBrowserSandbox } from '../browsers/cdpClose';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -161,7 +162,8 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
-import { drainBeforeRefusal } from '../drainBody';
+import { discardUnreadBody, drainBeforeRefusal } from '../drainBody';
+import { browserSandboxSealed, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
@@ -748,8 +750,11 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // another profile's exit IP. residentialProvider (and residentialProviderMovedAt)
 // is the residential provider a sandbox's grants come from, which keeps it
 // there: a caller's would pick the provider the operator chooses.
+// residentialSession is which exit of its residential session a sandbox has
+// (residentialGrants.ts residentialSessionOf), moved on by a managed browser
+// whose exit was outside its country: a caller's would pick the exit.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, ...rest } = m;
   return rest;
 }
 
@@ -759,15 +764,20 @@ const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
  * The reserved metadata an in-process service asked a create to carry
  * (compat/core/dispatch.ts internalRequest's `service`), or null. Read from the
  * request's env, which only that dispatcher fills: an HTTP request's env is the
- * Bun server. Only browser_id, and with it the browser's browser_profile_id,
+ * Bun server. Only browser_id, and with it the browser's browser_profile_id and
+ * residentialSession (the exit its profile last kept, browsers/exitSession.ts),
  * each in the shape the browsers service mints.
  */
-export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string } | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown } } | undefined)?.__serviceMetadata;
+export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string; residentialSession?: number } | null {
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile } = s;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
-  return typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_id: id, browser_profile_id: profile } : { browser_id: id };
+  return {
+    browser_id: id,
+    ...(typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_profile_id: profile } : {}),
+    ...(typeof session === 'number' && Number.isSafeInteger(session) && session > 0 && session <= MAX_RESIDENTIAL_SESSION ? { residentialSession: session } : {}),
+  };
 }
 
 /** A create from a global live browser template (browsers/liveImage.ts LIVE_TEMPLATE_PREFIX) that is
@@ -2227,6 +2237,8 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * evaluates and removes. `residentialProvider` (and `residentialProviderMovedAt`)
  * is the provider the source's residential grants come from (residentialGrants.ts);
  * a copy has its own session and gets its provider on its own first grant.
+ * `residentialSession` is which exit of the source's session it had; a copy's
+ * session starts at its own first exit.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2247,7 +2259,7 @@ const UNCARRIED_METADATA = new Set([
   LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
-  'residentialProvider', 'residentialProviderMovedAt',
+  'residentialProvider', 'residentialProviderMovedAt', 'residentialSession',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -4227,6 +4239,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const refusal = runtimeRefusal(path, sbx.runtime);
     if (refusal) return c.json(refusal.body, refusal.status);
     return next();
+  })
+
+  // A browser that holds a sealed profile's state (browsers/sealedSandbox.ts): every route that
+  // reads, writes or copies its sandbox's disk, or runs code in it, is refused for every key, an
+  // admin key included, and recorded. The in-process dispatcher mounts this router, so the compat
+  // planes meet it too. Same cached row as the gate above; a sandbox that is no browser's costs nothing.
+  .use('/:id/*', async (c, next) => {
+    const what = sealedRouteFor(c.req.method, gatePathOf(c));
+    if (!what) return next();
+    const { sbx, id } = await loadSbxCached(c);
+    if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next();
+    const refusal = sealedRefusal(what);
+    await discardUnreadBody(c.req.raw);
+    await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
+    return c.json(refusal.body, refusal.status);
   })
 
   .post('/', async (c) => {
@@ -12576,6 +12603,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // database egress).
     const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A sealed browser's sandbox (browsers/sealedSandbox.ts) publishes its own CDP port, privately,
+    // and nothing else (Chromium's own DevTools port would hand out its cookies). After the org-scoped read.
+    // The browser's own port, privately, is never asked about (the browsers service re-exposes it).
+    const sealed = sealedExposeRefusal(body);
+    if (sealed && await browserSandboxSealed(id, undefined, { touch: true })) {
+      await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: sealed.body.code, what: 'expose' } });
+      return c.json(sealed.body, sealed.status);
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
     // celld's internal listener on a cell is never published. The runtime is
     // read only for those two ports, so the narrow row every re-expose reads
@@ -12918,6 +12953,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const hostId: string | null = prev?.host_id ?? null;
       if (hostId) wakeHost(hostId);
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
+      // A browser's open CDP sockets close now (browsers/cdpClose.ts): judged
+      // again against the deleted route, which grants nothing. Its guest is
+      // going away, and they would hang with every command timing out.
+      if (isBrowserSandbox(sbx.metadata)) forgetRoute(id);
       // The audit row and the terminal flush below need nothing from each other: the row goes in
       // beside the flush, and the answer still waits for it (as /start does). One round trip fewer.
       const audited = terminalAudit ? terminalAudit() : audit(auth, 'sandbox.delete', id, c);

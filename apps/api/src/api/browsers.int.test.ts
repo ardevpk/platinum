@@ -31,6 +31,11 @@ let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 let lastSandbox = '';
 // A template the faked create answers 404 template_not_found for (it went between a lookup and the create).
 let goneTemplate: string | null = null;
+// A create that lands its sandbox without the port-3000 exposure, so the create's last step
+// (minting the CDP URL) fails after Chromium answered.
+let unexposed = false;
+// The sandbox route refuses a delete (a host that does not answer): a failed create's cleanup fails.
+let sandboxDeleteRefused = false;
 let templateId = '';
 // Templates a test made besides templateId, removed once their sandboxes are.
 const moreTemplates: string[] = [];
@@ -75,8 +80,8 @@ mock.module('../compat/core/dispatch', () => ({
       const metadata = { ...callerMeta, ...(service ?? {}) };
       if (duringCreate) { const f = duringCreate; duringCreate = null; await f(metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
-      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb,
-                 metadata = ${pg.json({ ...metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
+      await pg`UPDATE sandboxes SET exposed_ports = ${unexposed ? pg.json([]) : pg.json([3000])},
+                 metadata = ${pg.json(unexposed ? metadata : { ...metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${id}`;
       lastSandbox = id;
       // A create whose hold saw the box running exposes the port and says so.
@@ -85,6 +90,7 @@ mock.module('../compat/core/dispatch', () => ({
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
       if (deleteFailures > 0) { deleteFailures--; return { status: 500, body: { error: 'host unreachable', code: 'internal_error' } }; }
+      if (sandboxDeleteRefused) return { status: 500, body: { error: 'the host did not answer', code: 'internal_error' } };
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
     }
@@ -98,8 +104,13 @@ let loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
 let loadExit: number | undefined;   // overrides the load's exit code (3: Chromium never answered)
 // What the in-guest proxy check answers: the exit-IP lookup through the proxy.
 let proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
-// What a managed proxy's second check answers (proxy.ts EXIT_CHECK_URL): any probe of another URL than the lookup.
+// What a managed proxy's second check answers (proxy.ts EXIT_CHECK_URL): any probe of another URL than the lookups.
 let exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+// What the second lookup answers (proxy.ts GEO_FALLBACK_URL), asked when the first names no country.
+let fallbackAnswer = '{"ok":true,"status":200,"body":null}';
+// The lookup's answer for each exit of a sandbox's session: [k] once the sandbox was moved to its
+// k-th next exit (sandboxes.metadata.residentialSession, browsers/exitSession.ts). Null: proxyAnswer.
+let exitBySession: string[] | null = null;
 const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string; mode?: number }[] = [];
 // Whether the in-guest request signer says it intercepts (web_bot_auth creates wait for it).
 let wbaReady = true;
@@ -122,7 +133,10 @@ mock.module('../invmAgent', () => ({
       const url = /'([^']+)'$/.exec(cmd[2])?.[1];
       guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd, path: url });
       if (probeGate) await probeGate;
-      const answer = url === GEO_LOOKUP_URL ? proxyAnswer : exitCheckAnswer;
+      // The exit follows the session number on the sandbox's row, as the host's grant does.
+      const n = exitBySession ? Number((await pg`SELECT metadata->>'residentialSession' AS n FROM sandboxes WHERE id = ${sandboxId}`)[0]?.n ?? 0) : 0;
+      const answer = url === GEO_LOOKUP_URL ? (exitBySession ? exitBySession[Math.min(n, exitBySession.length - 1)] : proxyAnswer)
+        : url === GEO_FALLBACK_URL ? fallbackAnswer : exitCheckAnswer;
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
     }
     // The solver put in place and proven loaded by the CDP proxy (image.ts captchaSolverInstallCmd).
@@ -181,6 +195,15 @@ mock.module('../invmAgent', () => ({
   },
   deletePath: async (sandboxId: string, path: string) => { guestCalls.push({ op: 'delete', sandboxId, path }); return { ok: true }; },
 }));
+// A move to the next exit pushes the sandbox's policy to its host again (browsers/exitSession.ts):
+// the host's side is faked here, the session number on the row is real.
+const pushes: string[] = [];
+let pushOk = true;
+const realSecrets = await import('./secrets');
+mock.module('./secrets', () => ({
+  ...realSecrets,
+  pushEffectivePolicy: async (sandboxId: string) => { pushes.push(sandboxId); return pushOk; },
+}));
 mock.module('../api/templates', () => {
   const { Hono: H } = require('hono');
   const build = (route: string) => async (c: any) => {
@@ -196,7 +219,8 @@ mock.module('../api/templates', () => {
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { EARLY_CHECK, STRANDED, drainBrowserFinishes, reapStrandedStarts, resetStrandedLeft, retryStrandedCleanups } = await import('../browsers/service');
 const { flushAudit } = await import('../audit');
-const { GEO_LOOKUP_URL, EXIT_CHECK_URL } = await import('../browsers/proxy');
+const { GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL } = await import('../browsers/proxy');
+const { profileExitStateKey } = await import('../browsers/exitSession');
 const { K, loadConfig, setConfig } = await import('../config');
 
 function appAs(orgId: string, scopes?: string[], role = 'org') {
@@ -212,6 +236,14 @@ const call = async (orgId: string, method: string, path: string, body?: unknown,
     method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   return { status: res.status, headers: res.headers, body: await res.json() as any };
+};
+// A create whose client goes away: the request carries an AbortController's signal, as the
+// server's request signal is aborted when its client disconnects.
+const createLeft = async (orgId: string, body: unknown, signal: AbortSignal, headers: Record<string, string> = {}) => {
+  const res = await appAs(orgId).request('/v1/browsers', {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal,
+  });
+  return { status: res.status, body: await res.json() as any };
 };
 const setFlag = async (on: boolean) => { await setConfig(K.BROWSERS_ENABLED, on, 'browsers.int.test'); await loadConfig(); };
 
@@ -396,7 +428,7 @@ dbTest('a restored browser with a managed proxy is handed out without waiting fo
     switchesSeen = true;
     await call(orgA, 'DELETE', `/v1/browsers/${bare.body.id}`);
     // A dead exit still fails the restored create, and nothing is left behind.
-    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}'; fallbackAnswer = '{"ok":false,"error":"timeout"}';
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-dead', proxy: { type: 'managed', country: 'de' } });
     expect([dead.status, dead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
     // Its failed row would be another file's "the failed browser": this test removes its own.
@@ -406,6 +438,7 @@ dbTest('a restored browser with a managed proxy is handed out without waiting fo
     via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
     proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
     exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    fallbackAnswer = '{"ok":true,"status":200,"body":null}';
   }
 }, 20_000);
 
@@ -862,6 +895,79 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   expect(got.body.started_in_ms).toBeNull();
 }, 20_000);
 
+// A failed create leaves nothing behind (docs/browsers-manage.md): its sandbox is deleted, and no list
+// or total shows it, since its caller got an error and never its id. Browser Arena on Dev
+// (2026-12-04) found 6 `failed` rows under its own tag after creates that had answered errors.
+// A read by id still says failed and why.
+dbTest('a failed create is not listed or counted, leaves no sandbox, and still reads failed by id', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; calls.length = 0;
+  // A dead exit carries nothing through any probe: the lookup, the second lookup (proxy.ts
+  // GEO_FALLBACK_URL, which an answering exit would reach) and the exit check.
+  proxyAnswer = '{"ok":true,"status":0,"body":null}';
+  exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
+  fallbackAnswer = '{"ok":true,"status":0,"body":null}';
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit-tagged', metadata: { run: 'failed-create' }, proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBeGreaterThanOrEqual(400);
+    expect(r.body.code).toBe('proxy_exit_unreachable');
+    const [row] = await pg`SELECT id, sandbox_id, failed_at, deleted_at FROM browsers WHERE org_id = ${orgA} AND name = 'dead-exit-tagged'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(row.deleted_at).toBeTruthy();
+    const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+    expect(sbx.deleted_at).toBeTruthy();
+    const listed = await call(orgA, 'GET', '/v1/browsers?metadata[run]=failed-create');
+    expect([listed.status, listed.body.total, listed.body.rows.length]).toEqual([200, 0, 0]);
+    const all = await call(orgA, 'GET', '/v1/browsers?limit=200');
+    expect(all.body.rows.map((b: any) => b.id)).not.toContain(row.id);
+    const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
+    expect(got.body.status).toBe('failed');
+    expect(got.body.last_error).toContain('residential exit carries no connection');
+  } finally {
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    fallbackAnswer = '{"ok":true,"status":200,"body":null}';
+  }
+}, 30_000);
+
+// The create's last step fails after Chromium answered (here its CDP URL cannot be minted): it
+// answered an error and left the browser running, with an id its caller never got.
+dbTest('a create whose last step fails after Chromium answered cleans up like any failed create', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; calls.length = 0; unexposed = true;
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'mint-fails', metadata: { run: 'mint-fails' } });
+    expect(r.status).toBeGreaterThanOrEqual(400);
+    expect(r.body.code).toBeTruthy();
+    const [row] = await pg`SELECT id, sandbox_id, ready_at, failed_at, deleted_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = 'mint-fails'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(row.deleted_at).toBeTruthy();
+    expect(String(row.last_error)).toContain('could not be exposed');
+    const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+    expect(sbx.deleted_at).toBeTruthy();
+    expect((await call(orgA, 'GET', '/v1/browsers?metadata[run]=mint-fails')).body.total).toBe(0);
+  } finally { unexposed = false; }
+}, 30_000);
+
+// A cleanup the sandbox route refuses leaves the failed browser listed and undeleted, so its owner
+// sees it and DELETE retries the cleanup; once that succeeds it is gone.
+dbTest('a failed create whose cleanup is refused stays listed as failed until DELETE cleans it up', async () => {
+  await setFlag(true);
+  bootState = 'failed-start'; calls.length = 0; sandboxDeleteRefused = true;
+  let id = '';
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'cleanup-refused', metadata: { run: 'cleanup-refused' } });
+    expect(r.body.code).toBe('browser_init_failed');
+    const [row] = await pg`SELECT id, sandbox_id, failed_at, deleted_at FROM browsers WHERE org_id = ${orgA} AND name = 'cleanup-refused'`;
+    id = row.id;
+    expect([!!row.failed_at, row.deleted_at]).toEqual([true, null]);
+    const listed = await call(orgA, 'GET', '/v1/browsers?metadata[run]=cleanup-refused');
+    expect(listed.body.rows.map((b: any) => [b.id, b.status])).toEqual([[id, 'failed']]);
+  } finally { sandboxDeleteRefused = false; bootState = 'running'; }
+  expect((await call(orgA, 'DELETE', `/v1/browsers/${id}`)).status).toBe(200);
+  expect((await call(orgA, 'GET', '/v1/browsers?metadata[run]=cleanup-refused')).body.total).toBe(0);
+}, 30_000);
+
 dbTest('a browser deleted while it starts leaves no sandbox behind', async () => {
   await setFlag(true);
   bootState = 'running';
@@ -878,6 +984,81 @@ dbTest('a browser deleted while it starts leaves no sandbox behind', async () =>
   expect(sbx.deleted_at).not.toBeNull();
   expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
 }, 20_000);
+
+// A client that gives up on a create (Browser Arena's 90 s timeout, 2026-12-04) left the server to
+// finish it: 5 browsers ran on that nobody held. A create without an Idempotency-Key stops when
+// its request is aborted and deletes what it made.
+dbTest('a create its client abandons, with no Idempotency-Key, stops and leaves nothing behind', async () => {
+  await setFlag(true);
+  bootState = 'running'; via = 'cold-boot'; cdpUp = false; calls.length = 0;
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const pending = createLeft(orgA, { name: 'abandoned', metadata: { run: 'abandoned' } }, ac.signal);
+  let row: any;
+  for (let i = 0; i < 100 && !row; i++) {
+    [row] = await pg`SELECT id, sandbox_id FROM browsers WHERE org_id = ${orgA} AND name = 'abandoned' AND sandbox_id IS NOT NULL`;
+    if (!row) await Bun.sleep(50);
+  }
+  expect(row).toBeDefined();
+  ac.abort();
+  await Bun.sleep(1000);
+  cdpUp = true; // Chromium answers now: a create still going would hand the browser out
+  try {
+    const r = await pending;
+    expect([r.status, r.body.code]).toEqual([499, 'client_closed_request']);
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    const [b] = await pg`SELECT ready_at, deleted_at, last_error FROM browsers WHERE id = ${row.id}`;
+    expect(b.ready_at).toBeNull();
+    expect(b.deleted_at).toBeTruthy();
+    expect(String(b.last_error)).toContain('closed by its client');
+    const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+    expect(sbx.deleted_at).toBeTruthy();
+    expect((await call(orgA, 'GET', '/v1/browsers?metadata[run]=abandoned')).body.total).toBe(0);
+    expect((await call(orgA, 'GET', `/v1/browsers/${row.id}`)).body.status).toBe('deleted');
+  } finally { cdpUp = true; }
+}, 30_000);
+
+// Abandoned while its sandbox is still being made: the sweep at the abort finds none yet, and the
+// create removes the one it then gets.
+dbTest('a create abandoned while its sandbox is being made removes that sandbox once it exists', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; calls.length = 0;
+  const ac = new AbortController();
+  duringCreate = async () => { ac.abort(); await Bun.sleep(200); };
+  const r = await createLeft(orgA, { name: 'abandoned-early' }, ac.signal);
+  expect([r.status, r.body.code]).toEqual([499, 'client_closed_request']);
+  const [b] = await pg`SELECT id, deleted_at FROM browsers WHERE org_id = ${orgA} AND name = 'abandoned-early'`;
+  expect(b.deleted_at).toBeTruthy();
+  const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${lastSandbox}`;
+  expect(sbx.deleted_at).toBeTruthy();
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${lastSandbox}`)).toBe(true);
+}, 30_000);
+
+// A create with an Idempotency-Key is the caller saying it will come back: it keeps going when the
+// client leaves, and a retry with the key gets that browser.
+dbTest('a create with an Idempotency-Key keeps going when its client leaves, and the retry gets the browser', async () => {
+  await setFlag(true);
+  bootState = 'running'; via = 'cold-boot'; cdpUp = false; calls.length = 0;
+  const key = `abandon-keyed-${Date.now()}`;
+  const ac = new AbortController();
+  const pending = createLeft(orgA, { name: 'abandoned-keyed' }, ac.signal, { 'idempotency-key': key });
+  for (let i = 0; i < 100; i++) {
+    const [row] = await pg`SELECT id FROM browsers WHERE org_id = ${orgA} AND name = 'abandoned-keyed' AND sandbox_id IS NOT NULL`;
+    if (row) break;
+    await Bun.sleep(50);
+  }
+  ac.abort();
+  await Bun.sleep(500);
+  cdpUp = true;
+  const first = await pending;
+  expect(first.status).toBe(201);
+  const again = await appAs(orgA).request('/v1/browsers', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': key }, body: JSON.stringify({ name: 'abandoned-keyed' }),
+  });
+  const replay = await again.json() as any;
+  expect([again.status, replay.id, replay.status]).toEqual([200, first.body.id, 'running']);
+  await call(orgA, 'DELETE', `/v1/browsers/${first.body.id}`);
+}, 30_000);
 
 dbTest('deleting a deleted browser again still removes a sandbox left behind', async () => {
   await setFlag(true);
@@ -964,6 +1145,8 @@ dbTest('a browser whose Chromium stops answering reads unresponsive and refuses 
     const down = await call(orgA, 'GET', `/v1/browsers/${id}`);
     expect(down.body.status).toBe('unresponsive');
     expect(down.body.last_error).toContain('Chromium is not answering');
+    // A CDP proxy restart, or memory pressure that passes, keeps the tabs: they may be lost, not are.
+    expect(down.body.last_error).toContain('the tabs that were open may be lost');
 
     const mint = await call(orgA, 'POST', `/v1/browsers/${id}/cdp-url`, {});
     expect(mint.status).toBe(503);
@@ -1118,37 +1301,51 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
 
-dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit answers elsewhere', async () => {
+dbTest('a managed proxy whose lookup names no country is located by the second lookup through the same exit', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true;
-  // ipinfo.io gives no answer (down, or dropping the connection): the exit check through the same exit decides.
-  for (const lookup of ['{"ok":true,"status":0,"body":null}', '{"ok":false,"code":"proxy_unreachable","error":"cannot connect (ENOTFOUND)"}']) {
-    guestCalls.length = 0; calls.length = 0;
-    proxyAnswer = lookup;
-    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  fallbackAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.41","country":"United States","country_code":"US","timezone":"America/Denver"}}';
+  try {
+    // ipinfo.io gives no answer (down, or dropping the connection): the second lookup and the exit check run side by side.
+    for (const lookup of ['{"ok":true,"status":0,"body":null}', '{"ok":false,"code":"proxy_unreachable","error":"cannot connect (ENOTFOUND)"}']) {
+      guestCalls.length = 0; calls.length = 0;
+      proxyAnswer = lookup;
+      exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+      const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
+      expect(r.status).toBe(201);
+      expect(r.body.status).toBe('running');
+      expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.41', country: 'US', timezone: 'America/Denver', locale: 'en-US' });
+      const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
+      expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL]);
+      expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
+      // The proxy's switches were in the create's env; nothing is written and Chromium is not restarted.
+      expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
+      expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+      await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    }
+    // ipinfo.io refuses residential addresses: its 403 crossed the exit, so only the second lookup is asked.
+    guestCalls.length = 0;
+    proxyAnswer = '{"ok":true,"status":403,"body":null}';
+    exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
     const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
     expect(r.status).toBe(201);
-    expect(r.body.status).toBe('running');
-    expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US', timezone: 'America/New_York', locale: 'en-US' });
-    const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
-    expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
-    expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
-    // The proxy's switches were in the create's env; nothing is written and Chromium is not restarted.
-    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
-    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+    expect(r.body.proxy.exit_ip).toBe('198.51.100.41');
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL]);
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    // With no country asked for, a failed lookup only leaves the exit unlocated, as before.
+    guestCalls.length = 0;
+    proxyAnswer = '{"ok":true,"status":0,"body":null}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    const any = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed' } });
+    expect(any.status).toBe(201);
+    expect(any.body.proxy.exit_ip).toBeNull();
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
+    await call(orgA, 'DELETE', `/v1/browsers/${any.body.id}`);
+  } finally {
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    fallbackAnswer = '{"ok":true,"status":200,"body":null}';
   }
-  // ipinfo.io refuses residential addresses: its 403 crossed the exit, so nothing else is asked.
-  guestCalls.length = 0;
-  proxyAnswer = '{"ok":true,"status":403,"body":null}';
-  exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
-  const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
-  expect(r.status).toBe(201);
-  expect(r.body.proxy.exit_ip).toBeNull();
-  expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
-  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
-  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
-  exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 }, 30_000);
 
 dbTest('a managed proxy whose exit answers nothing fails the create with proxy_exit_unreachable and cleans up', async () => {
@@ -1157,11 +1354,15 @@ dbTest('a managed proxy whose exit answers nothing fails the create with proxy_e
   // The host takes the guest's connect and closes it: the residential exit carries nothing.
   proxyAnswer = '{"ok":true,"status":0,"body":null}';
   exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
+  fallbackAnswer = '{"ok":true,"status":0,"body":null}';
+  pushes.length = 0;
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit', proxy: { type: 'managed', country: 'us' } });
   expect(r.status).toBe(502);
   expect(r.body.code).toBe('proxy_exit_unreachable');
   expect(r.body.error).toContain('residential exit carries no connection');
-  expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
+  expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL]);
+  // A dead exit is not moved on from.
+  expect(pushes).toEqual([]);
   // Chromium was never restarted on it.
   expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
   const [row] = await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = 'dead-exit'`;
@@ -1174,6 +1375,110 @@ dbTest('a managed proxy whose exit answers nothing fails the create with proxy_e
   expect(got.body.status).toBe('failed');
   proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
   exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  fallbackAnswer = '{"ok":true,"status":200,"body":null}';
+}, 30_000);
+
+// ── the exit's country ─────────────────────────────────────────────────────
+
+// What ipinfo.io answered through the exit seen on Dev 2026-12-04: asked for US, placed in Lisbon.
+const LISBON = '{"ok":true,"status":200,"body":{"ip":"23.147.168.75","city":"Lisbon","country":"PT","timezone":"Europe/Lisbon"}}';
+const US_EXIT = '{"ok":true,"status":200,"body":{"ip":"198.51.100.60","country":"US","timezone":"America/Los_Angeles"}}';
+const sessionOfRow = async (sandboxId: string) =>
+  ((await pg`SELECT metadata->'residentialSession' AS n FROM sandboxes WHERE id = ${sandboxId}`)[0]?.n ?? null) as number | null;
+
+dbTest('a managed exit outside the country is moved on from before the browser is handed out, restored or cold', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    for (const how of ['cold-boot', 'restore'] as const) {
+      via = how; cdpUp = how === 'cold-boot'; listening = true; guestCalls.length = 0; calls.length = 0; pushes.length = 0;
+      exitBySession = [LISBON, US_EXIT];
+      const r = await call(orgA, 'POST', '/v1/browsers', { name: `moved-${how}`, proxy: { type: 'managed', country: 'US' } });
+      expect(r.status).toBe(201);
+      expect(r.body.status).toBe('running');
+      // The browser reads the exit it serves from, never the one it left.
+      expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.60', country: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' });
+      // One move: the row's session number, then the policy pushed to the host again.
+      expect(await sessionOfRow(r.body.sandbox_id)).toBe(1);
+      expect(pushes).toEqual([r.body.sandbox_id]);
+      expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+      // A browser without a profile starts at its own first exit: nothing on the service channel.
+      expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: r.body.id });
+      await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    }
+  } finally {
+    via = 'cold-boot'; cdpUp = true; listening = true; exitBySession = null;
+  }
+}, 30_000);
+
+dbTest('no exit in the country after three exits fails the create closed with proxy_exit_country_mismatch and cleans up', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0; pushes.length = 0;
+  exitBySession = [LISBON, LISBON, '{"ok":true,"status":200,"body":{"ip":"203.0.113.11","country":"DE"}}', US_EXIT];
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'no-us-exit', proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBe(502);
+    expect(r.body.code).toBe('proxy_exit_country_mismatch');
+    expect(r.body.error).toContain("no residential exit in US was found after 3 tries (the exits' countries: PT, PT, DE");
+    const [row] = await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = 'no-us-exit'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(String(row.last_error)).toContain('no residential exit in US was found');
+    // Two moves for three exits; the browser was never handed out, Chromium never restarted on any of them.
+    expect(pushes).toEqual([row.sandbox_id, row.sandbox_id]);
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
+    const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+    expect(sbx.deleted_at).toBeTruthy();
+    // A host that does not take the move fails it closed on the first exit.
+    guestCalls.length = 0; pushes.length = 0; pushOk = false;
+    exitBySession = [LISBON, US_EXIT];
+    const stuck = await call(orgA, 'POST', '/v1/browsers', { name: 'no-move', proxy: { type: 'managed', country: 'us' } });
+    expect([stuck.status, stuck.body.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+    expect(stuck.body.error).toContain('no other exit could be set up (the host did not take the new exit in time)');
+    expect(pushes).toHaveLength(1);
+  } finally {
+    exitBySession = null; pushOk = true;
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name IN ('no-us-exit', 'no-move')`;
+  }
+}, 30_000);
+
+dbTest('a profile keeps its exit only while it is in the country: the next browser starts on the exit the last one moved to', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-moves' });
+  const made: string[] = [];
+  try {
+    // The profile's first exit is in Lisbon: the browser moves to the next one, and the profile keeps it.
+    calls.length = 0; pushes.length = 0;
+    exitBySession = [LISBON, US_EXIT];
+    const first = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(first.status).toBe(201);
+    made.push(first.body.id);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: first.body.id, browser_profile_id: pid });
+    expect(await sessionOfRow(first.body.sandbox_id)).toBe(1);
+    expect(pushes).toHaveLength(1);
+    // The next browser from the profile is created on that exit, through the service channel, and stays on it.
+    calls.length = 0; pushes.length = 0;
+    const second = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(second.status).toBe(201);
+    made.push(second.body.id);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: second.body.id, browser_profile_id: pid, residentialSession: 1 });
+    expect(await sessionOfRow(second.body.sandbox_id)).toBe(1);
+    expect(second.body.proxy.exit_ip).toBe('198.51.100.60');
+    expect(pushes).toEqual([]);
+    // The profile in another country starts at that country's first exit.
+    calls.length = 0;
+    exitBySession = ['{"ok":true,"status":200,"body":{"ip":"203.0.113.12","country":"DE","timezone":"Europe/Berlin"}}'];
+    const de = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'DE' } });
+    expect(de.status).toBe(201);
+    made.push(de.body.id);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: de.body.id, browser_profile_id: pid });
+  } finally {
+    exitBySession = null;
+    for (const id of made) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+    await pg`DELETE FROM region_state WHERE key LIKE 'residential.exit.%' AND value->>'orgId' = ${orgA}`;
+  }
 }, 30_000);
 
 dbTest('after an upgrade changes the recipe, creates use the previous template and build the current one once', async () => {
@@ -1812,5 +2117,129 @@ dbTest('live images: a live template gone between the lookup and the create (404
     __setFleetForTest(null);
     via = 'cold-boot';
     await pg`DELETE FROM hosts WHERE id = ${host}`;
+  }
+}, 30_000);
+
+const profileRecord = async (profileId: string, country: string) =>
+  ((await pg`SELECT value->'n' AS n FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.n ?? null) as number | null;
+/** The profile's record as { n, u } (u: unplaced refusals in a row on n), or null. */
+const profileState = async (profileId: string, country: string) => {
+  const v = (await pg`SELECT value FROM region_state WHERE key = ${profileExitStateKey(orgA, profileId, country)}`)[0]?.value;
+  return v ? { n: v.n ?? null, u: v.u ?? 0 } : null;
+};
+const UNPLACED_LOOKUP = '{"ok":true,"status":429,"body":null}';
+
+dbTest('a profile whose exits were all elsewhere starts its next browser past every exit it tried', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-refused' });
+  const made: string[] = [];
+  try {
+    // Exits 0, 1 and 2 of the profile's session are in Portugal for days (the provider keeps each
+    // key's exit); exit 3 is in the US.
+    calls.length = 0; pushes.length = 0;
+    exitBySession = [LISBON, LISBON, LISBON, US_EXIT];
+    const refused = await call(orgA, 'POST', '/v1/browsers', { name: 'refused-profile', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect([refused.status, refused.body.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+    expect(refused.body.error).toContain("the profile's next browser starts on exits not tried here: create it again, or ask for another country");
+    expect(pushes).toHaveLength(2);
+    // Recorded past the last exit tried (2), though no exit was accepted.
+    expect(await profileRecord(pid, 'US')).toBe(3);
+    // The next browser from the profile starts there, and is served without a move.
+    calls.length = 0; pushes.length = 0;
+    const next = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(next.status).toBe(201);
+    made.push(next.body.id);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 3 });
+    expect(next.body.proxy.exit_ip).toBe('198.51.100.60');
+    expect(pushes).toEqual([]);
+    expect(await profileRecord(pid, 'US')).toBe(3);
+  } finally {
+    exitBySession = null;
+    for (const id of made) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'refused-profile'`;
+    await pg`DELETE FROM region_state WHERE key LIKE 'residential.exit.%' AND value->>'orgId' = ${orgA}`;
+  }
+}, 30_000);
+
+dbTest('an exit no lookup places fails the create with 503 proxy_exit_unverified and a Retry-After; the profile moves on only after two in a row', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-unplaced' });
+  const made: string[] = [];
+  try {
+    guestCalls.length = 0; pushes.length = 0;
+    // The profile's exit 0 is one ipinfo.io rate limits while get.geojs.io is down; exit 1 is in the US.
+    exitBySession = [UNPLACED_LOOKUP, US_EXIT];
+    fallbackAnswer = '{"ok":true,"status":503,"body":null}';
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'unplaced', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect([r.status, r.body.code]).toEqual([503, 'proxy_exit_unverified']);
+    expect(r.body.error).toContain('Create the browser again in a moment');
+    // A Retry-After, so a client that retries a 503 waits instead of creating again at once.
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThanOrEqual(30);
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL]);
+    expect(pushes).toEqual([]);
+    const [row] = await pg`SELECT sandbox_id, failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'unplaced'`;
+    expect(row.failed_at).toBeTruthy();
+    expect(await sessionOfRow(row.sandbox_id)).toBeNull();
+    // The profile keeps the exit after one such refusal, counted against it.
+    expect(await profileState(pid, 'US')).toEqual({ n: 0, u: 1 });
+    // A second in a row on the same exit moves the profile past it.
+    calls.length = 0;
+    const again = await call(orgA, 'POST', '/v1/browsers', { name: 'unplaced-2', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect([again.status, again.body.code]).toEqual([503, 'proxy_exit_unverified']);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: expect.any(String), browser_profile_id: pid });
+    expect(await profileState(pid, 'US')).toEqual({ n: 1, u: 0 });
+    // The next browser starts on exit 1, in the US, and is served without a move.
+    calls.length = 0; pushes.length = 0;
+    const next = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(next.status).toBe(201);
+    made.push(next.body.id);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 1 });
+    expect(pushes).toEqual([]);
+  } finally {
+    exitBySession = null;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    fallbackAnswer = '{"ok":true,"status":200,"body":null}';
+    for (const id of made) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name IN ('unplaced', 'unplaced-2')`;
+    await pg`DELETE FROM region_state WHERE key LIKE 'residential.exit.%' AND value->>'orgId' = ${orgA}`;
+  }
+}, 30_000);
+
+dbTest('a profile browser that moved before its exit went unplaced records the exit it reached', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-moved-unplaced' });
+  const made: string[] = [];
+  try {
+    // Exit 0 is in Portugal, exit 1 cannot be placed, exit 2 is in the US.
+    exitBySession = [LISBON, UNPLACED_LOOKUP, US_EXIT];
+    fallbackAnswer = '{"ok":true,"status":503,"body":null}';
+    pushes.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'moved-unplaced', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect([r.status, r.body.code]).toEqual([503, 'proxy_exit_unverified']);
+    expect(r.body.error).toContain('(the exits before it were in: PT)');
+    expect(pushes).toHaveLength(1);
+    // Not back to exit 0, which is known to be elsewhere: the exit it reached, counted once.
+    expect(await profileState(pid, 'US')).toEqual({ n: 1, u: 1 });
+    // Its next browser starts there; unplaced again, the profile moves on to exit 2.
+    const again = await call(orgA, 'POST', '/v1/browsers', { name: 'moved-unplaced-2', profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(again.body.code).toBe('proxy_exit_unverified');
+    expect(await profileState(pid, 'US')).toEqual({ n: 2, u: 0 });
+    calls.length = 0;
+    const next = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect(next.status).toBe(201);
+    made.push(next.body.id);
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: next.body.id, browser_profile_id: pid, residentialSession: 2 });
+  } finally {
+    exitBySession = null;
+    fallbackAnswer = '{"ok":true,"status":200,"body":null}';
+    for (const id of made) await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name IN ('moved-unplaced', 'moved-unplaced-2')`;
+    await pg`DELETE FROM region_state WHERE key LIKE 'residential.exit.%' AND value->>'orgId' = ${orgA}`;
   }
 }, 30_000);

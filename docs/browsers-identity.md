@@ -121,6 +121,18 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 In the dashboard's **New browser**, pick a country under **Location**, or **Any country**.
 
+With a `country`, the browser starts only on an exit that is in that country:
+
+- Before `create` returns, the browser looks up its exit's country through the proxy, at `ipinfo.io`, and at `get.geojs.io` when the first names none.
+- An exit in another country is dropped. The browser moves to a new exit and checks again, up to three exits. If none is in the country, the create fails with `proxy_exit_country_mismatch`.
+- An exit no lookup can place is asked once more. If it is still unplaced, the create fails with `proxy_exit_unverified`. Retry after the `Retry-After` seconds.
+- An exit that answers no request fails the create with `proxy_exit_unreachable`. Create the browser again to get a new exit.
+- Each new exit adds about a second. The whole check takes at most 40 seconds.
+
+Without a `country`, any exit is accepted.
+
+Browsers started from one [saved profile](browsers-profiles.md) share one exit in each country, so sites see the same machine arrive from the same address. They keep it while the provider does and while it is in the `country`. A browser that finds the profile's exit elsewhere moves to a new one, and the profile's next browsers start on that new exit. If it finds none in the country, the profile's next browser starts on exits it did not try. An exit the lookups cannot place is kept once, so a short lookup outage does not move the profile's address.
+
 The managed proxy is billed per GiB, like [the residential proxy for sandboxes](billing.md). It needs an organization that has bought credits. It carries ports 80 and 443. Hosts on its default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
 
 > **Tip:** Name the [region](regions.md) nearest your proxy's exit country with `region`, if your organization has one. Every page request travels from the browser to the exit and back, so a browser far from its exit pays the distance on each round trip. Measured on Dev: from eu-west, the first navigation took 1.9 s through a US exit and 0.55 s through a French one.
@@ -314,3 +326,5 @@ A failed create leaves no browser behind.
 | `browser_init_failed` | 500 | The CAPTCHA solver could not be set up in the browser. Create it again. |
 | `proxy_unreachable` | 502 | Your proxy could not be reached, or refused the connection. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. Create the browser again. |
+| `proxy_exit_country_mismatch` | 502 | The managed proxy found no exit in the requested `country` after three exits. Create the browser again, or ask for another country. |
+| `proxy_exit_unverified` | 503 | The lookups could not place the managed proxy's exit, asked twice. Retry after the `Retry-After` seconds. |

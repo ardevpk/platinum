@@ -175,6 +175,11 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `metadata` | none | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](browsers-manage.md#tag-browsers-and-profiles). |
 | `Idempotency-Key` header | none | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. |
 
+A create can take a while when the browser image is cold or your organization is busy. If your client disconnects before `create` answers:
+
+- Without an `Idempotency-Key`, the create stops and deletes the browser. No browser runs, or is billed, whose id you never got.
+- With an `Idempotency-Key`, the create keeps going. Send it again with the same key to get the browser. Use a key when your client's timeout is shorter than a create can take.
+
 ## Connect to a browser
 
 Connect to a browser by passing its CDP URL to Playwright's `connectOverCDP`. Any Chrome DevTools Protocol client works the same way.
@@ -306,7 +311,7 @@ A restricted browser takes only [extensions](browsers-extensions.md#restricted-c
 
 A browser short of memory closes its tabs one at a time, heaviest first, until it has room again. CDP reports each closed tab as crashed (`Target.targetCrashed`). The other tabs and the connections stay. While memory is short, its status can show `unresponsive`. In our tests it showed `running` again within 40 seconds.
 
-A browser whose Chromium exits or stops answering restarts it. Open tabs are lost. The profile on disk is kept. While it restarts, its status is `unresponsive`. Reconnect when it is `running` again.
+A browser whose Chromium exits or stops answering restarts it. Open tabs may be lost. The profile on disk is kept. While it restarts, its status is `unresponsive`. Reconnect when it is `running` again.
 
 ## Watch a browser in the dashboard
 

@@ -44,6 +44,8 @@ Each browser carries `started_in_ms`: how long its create took, from the request
 | `failed` | Could not start. See `last_error`. |
 | `deleted` | Deleted. |
 
+A create that fails leaves nothing behind. Its sandbox is deleted, and the browser is not in `list` or its `total`. `get` by id still reads it as `failed`, with `last_error`. If that cleanup itself fails, the `failed` browser stays in `list`. Delete it to finish the cleanup.
+
 A browser whose sandbox is deleted through the sandbox API shows as `deleted`.
 
 An organization that uses several [regions](regions.md) sees the browsers of all of them in one `list`, newest first. Calls by id reach a browser in any region through the same API address. If a region does not answer, `list` still returns, without that region's browsers, and names it in `regions.unavailable`.
@@ -121,6 +123,8 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bea
 ```
 
 You can also skip `resume`. Connecting with a valid CDP URL wakes a paused browser.
+
+A client that reconnects by itself when its connection closes wakes the browser again, so it undoes every pause, an idle one included. If the browser should stay paused, do not reconnect on close.
 
 The profile on disk survives a pause, and so do the browser's [downloads and uploads](browsers-files.md). Memory may not. Plan to lose open tabs, session cookies not yet written to disk, and live network connections. To keep a login reliably, [save it to a profile](browsers-profiles.md).
 

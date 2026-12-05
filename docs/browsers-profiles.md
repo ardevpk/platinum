@@ -252,7 +252,14 @@ curl -X PATCH "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: 
 
 Reads show a sealed profile with `exportable: false`. A download fails, and the audit log records each refusal.
 
-Sealing stops downloads through the API only. Code that drives a browser started from the profile can still read its cookies over CDP, unless the browser uses [restricted CDP](browsers.md#restricted-cdp).
+A browser that holds a sealed profile's state is marked for good. That is a browser started from the profile, one that saved into it, and one already running from it when it was sealed. A marked browser:
+
+- Saves only into sealed profiles. A `save-profile` into an exportable one fails with `409 profile_sealed`.
+- Runs in a sandbox that refuses every call that reads its disk or runs code in it, with `403 profile_sealed` for every key, an admin key included. That is exec, files, terminal, processes, environment, snapshots, fork, clone, backups, volumes, and any expose but the browser's own CDP port. Reads, pause, resume and delete still work.
+
+The audit log records each refusal. A browser started from a sealed profile is marked before its sandbox exists. A later mark does not undo what the sandbox API already did in that sandbox, such as a process it started or a port it exposed. A profile sealed in another region marks this region's browsers after replication, usually within seconds.
+
+Sealing stops downloads through the API: directly, through another profile, or through the browser's sandbox. Code that drives a browser started from the profile can still read its cookies over CDP, unless the browser uses [restricted CDP](browsers.md#restricted-cdp).
 
 ## Sign in with a saved login
 
@@ -360,13 +367,13 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `bad_request` | 400 | The uploaded state is not a valid `storageState`. |
 | `archive_invalid` | 400 | The archive is not a usable profile archive. The message says why. |
 | `forbidden` | 403 | Downloading the state needs `browsers:write`. |
-| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state, or read it through the sandbox of a browser that holds it. |
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
 | `browser_not_running` | 409 | `save-profile` needs a `running` browser. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
 | `profile_format_mismatch` | 409 | The call needs the other format. A state profile has no archive, and a full profile has no state. |
 | `profile_chromium_newer` | 409 | A newer Chromium wrote the full profile than the browser runs. It never loads into an older one. |
-| `profile_sealed` | 409 | A sealed profile cannot be made exportable again. |
+| `profile_sealed` | 409 | A sealed profile cannot be made exportable again, and a browser that holds a sealed profile's state cannot save into an exportable one. |
 | `payload_too_large` | 413 | The state is over 4 MiB, or a full profile's archive is over its limit. |
 | `profile_archive_busy` | 429 | Your organization already runs 2 archive uploads or full saves on this API node. Retry after `Retry-After` seconds. |
 | `browser_profile_load_failed` | 502 | The state could not be loaded into the new browser. No browser is left behind. |
