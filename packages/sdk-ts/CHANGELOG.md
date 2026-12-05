@@ -2,17 +2,19 @@
 
 ## Unreleased
 
+## 0.11.0
+
+The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.
+
 ### Added
+- `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
+  folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
+  commit (`409 path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
+  refused with a `ConflictError` (`removes_unsupported`) and the plan is cancelled.
 - Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
   `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
   carries `console_events`.
-
-## 0.11.0
-
-The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.10.1 lacked everything below.
-
-### Added
 - `browsers.profiles.create|list|get|update|delete|upload|download` (a Playwright `storageState`), `browsers.saveProfile(id,
   profileId)` and `browsers.create({ profile_id })`: saved cookies and localStorage that a new browser starts with.
   `BrowserStatus` gains `unresponsive`.
