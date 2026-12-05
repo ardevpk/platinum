@@ -3,6 +3,8 @@
 // host agent. Every read there is bounded: by the call's deadline until the
 // reply's first chunk is in, by the stall window and the floor after. A guest
 // that sends the length and stalls left the call pending and its slot held.
+// With no slot free when the length is in, the reply is refused at once and
+// the guest's connection closed.
 //
 // A stand-in guest listens on <PT_VM_DATA_ROOT>/<sandbox>/vsock.sock, answers
 // the CONNECT handshake, then one framed reply as the test scripts it.
@@ -133,4 +135,19 @@ test('direct path: a guest that stalls partway is cut after the stall window; th
   expect(Date.now() - t0).toBeLessThan(3000);
   expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0)).toBe(true);
   expect(await until(() => closedByCp >= 1)).toBe(true);
+}, 30000);
+
+test('direct path: with the org at its 8, a large reply is refused when its length is in (500 exec_output_busy) and the guest is hung up on', async () => {
+  const held = Array.from({ length: 8 }, () => replyBudget.takeLargeStream(ORG));
+  script = { frame: FRAME_64, stallAfter: null };
+  const t0 = Date.now();
+  const res = await request('base64 < /tmp/f', 2000);
+  const body = await res.json() as any;
+  expect(res.status).toBe(500);
+  expect(body).toMatchObject({ code: 'exec_output_busy', command_ran: true, retryable: false, limit_scope: 'org', limit: 8 });
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(enqueued).toBe(0);
+  expect(await until(() => closedByCp >= 1)).toBe(true);
+  expect(replyBudget.execReplyBudgetStats()).toMatchObject({ activeStreams: 8, refusedOrg: 1 });
+  for (const r of held) r();
 }, 30000);

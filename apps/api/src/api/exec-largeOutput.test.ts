@@ -34,24 +34,39 @@ writeFileSync(join(caDir, 'host.crt'), hostA_CERT);
 process.env.PT_VSOCK_PROXY_PORT = String(port);
 process.env.PT_VSOCK_PROXY_URL = `https://127.0.0.1:${port}`;
 process.env.PT_VSOCK_PROXY_CA = join(caDir, 'host.crt');
-// At most 20 large replies streaming at once (24 by default), and a client or
+// The default bounds (8 large replies per org, 24 per process), and a client or
 // a source cut after a 1 s window under its floor (30 s by default). Not
 // shorter: 30 streams beside this process's own TLS host starve one now and
 // then for a few hundred ms.
-process.env.PT_EXEC_LARGE_STREAMS_MAX = '20';
+delete process.env.PT_EXEC_LARGE_STREAMS_MAX;
+delete process.env.PT_EXEC_LARGE_STREAMS_PER_ORG;
 process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS = '1000';
 process.env.PT_EXEC_STREAM_KEEPALIVE_MS = '40'; // the streamed path's keepalive, shortened
 
 let selectQueue: any[][] = [];
-const selectChain: any = {
-  from() { return this; }, where() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
-  orderBy() { return this; }, offset() { return this; },
-  limit() { return Promise.resolve(selectQueue.shift() ?? []); },
-  then(resolve: any, reject: any) { return Promise.resolve(selectQueue.shift() ?? []).then(resolve, reject); },
+/** The test's sandboxes by id: a query that names one gets its row, so calls on two orgs' sandboxes at once never swap rows. */
+const SANDBOXES: Record<string, any> = {};
+function namedSbx(v: unknown, seen = new Set<unknown>(), depth = 0): string | null {
+  if (typeof v === 'string') return Object.hasOwn(SANDBOXES, v) ? v : null;
+  if (!v || typeof v !== 'object' || depth > 8 || seen.has(v)) return null;
+  seen.add(v);
+  for (const x of Array.isArray(v) ? v : Object.values(v)) { const id = namedSbx(x, seen, depth + 1); if (id) return id; }
+  return null;
+}
+const selectChain = () => {
+  let rows: any[] | null = null;
+  const rowsNow = () => rows ?? selectQueue.shift() ?? [];
+  const c: any = {
+    from() { return c; }, innerJoin() { return c; }, leftJoin() { return c; }, orderBy() { return c; }, offset() { return c; },
+    where(...args: unknown[]) { const id = namedSbx(args); if (id) rows = [SANDBOXES[id]]; return c; },
+    limit() { return Promise.resolve(rowsNow()); },
+    then(resolve: any, reject: any) { return Promise.resolve(rowsNow()).then(resolve, reject); },
+  };
+  return c;
 };
 mock.module('../db/client', () => ({
   db: {
-    select: () => selectChain,
+    select: () => selectChain(),
     // The host lookup of the vsock dial (and the activity bumps, which ignore it).
     execute: async () => [{ public_ip: '127.0.0.1', internal_ip: null, region: null, host_alive: true }],
     insert: () => ({ values: async () => undefined, onConflictDoNothing: () => ({}) }),
@@ -85,6 +100,7 @@ const SBX = {
 const SBX2 = { ...SBX, id: 'sbx_other', orgId: ORG2 };
 /** A sandbox of ORG with its own exec rate bucket (50/s, bursts of 100), for the 100-call burst. */
 const SBX_BURST = { ...SBX, id: 'sbx_burst' };
+Object.assign(SANDBOXES, { [SBX.id]: SBX, [SBX2.id]: SBX2, [SBX_BURST.id]: SBX_BURST });
 
 // ── the stand-in host agent ─────────────────────────────────────────────────
 type Seen = { cap: string | undefined; frame: Record<string, unknown> };
@@ -96,6 +112,12 @@ let hostMode: 'new' | 'old' | ((res: ServerResponse) => void) = 'new';
 let beforeAnswer: () => Promise<void> = async () => {};
 /** The host drops the connection after this many bytes of a large frame (a guest or host that died mid-reply). */
 let cutAfter: number | null = null;
+/**
+ * While set and pending, a large frame's first MiB goes out, then 32 KiB every
+ * 20 ms (above every floor) until it resolves: replies held in flight, so a
+ * burst finds them all still streaming.
+ */
+let holdLarge: Promise<void> | null = null;
 /** Commands whose large response the CP stopped reading before its end (the host and guest then stop). */
 const abandoned: string[] = [];
 
@@ -112,9 +134,9 @@ function stdoutReply(n: number, extra = ''): Uint8Array {
   return out;
 }
 
-/** Write `b` in 1 MiB slices, waiting for the client each time; `cut` drops the connection partway. */
-async function writeSliced(res: ServerResponse, b: Uint8Array, cut: number | null = null) {
-  for (let i = 0; i < b.length; i += MiB) {
+/** Write `b` from `from` in 1 MiB slices, waiting for the client each time; `cut` drops the connection partway. */
+async function writeSliced(res: ServerResponse, b: Uint8Array, cut: number | null = null, from = 0) {
+  for (let i = from; i < b.length; i += MiB) {
     if (cut !== null && i >= cut) { res.socket?.destroy(); return; }
     if (res.destroyed) return;
     if (!res.write(b.subarray(i, Math.min(b.length, i + MiB)))) {
@@ -153,7 +175,18 @@ beforeAll(async () => {
         res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(4 + body.length) });
         res.on('close', () => { if (!res.writableFinished) abandoned.push(cmd); });
         res.write(head);
-        await writeSliced(res, body, cutAfter);
+        let from = 0;
+        const hold = holdLarge;
+        if (hold) {
+          let open = false;
+          void hold.then(() => { open = true; });
+          res.write(body.subarray(0, MiB));
+          for (from = MiB; !open && !res.destroyed && from + 32 * 1024 < body.length; from += 32 * 1024) {
+            res.write(body.subarray(from, from + 32 * 1024));
+            await Bun.sleep(20);
+          }
+        }
+        await writeSliced(res, body, cutAfter, from);
         if (!res.destroyed) res.end();
         return;
       }
@@ -170,7 +203,7 @@ afterAll(async () => {
   rmSync(caDir, { recursive: true, force: true });
 });
 beforeEach(() => {
-  seen.length = 0; abandoned.length = 0; enqueued = 0; hostMode = 'new'; beforeAnswer = async () => {}; cutAfter = null;
+  seen.length = 0; abandoned.length = 0; enqueued = 0; hostMode = 'new'; beforeAnswer = async () => {}; cutAfter = null; holdLarge = null;
   replyBudget.__resetExecReplyBudgetForTest();
   __setConfigValueForTest('limits.org_overrides', {});
 });
@@ -343,58 +376,117 @@ test('mixed versions: a host that predates the header holds the reply to 16 MiB 
   expect((await drain(ok)).error).toBeNull();
 });
 
-// ── stream slots: taken when a large reply starts, never before ───────────
-/** Hold every slot for another org (the bound is 20 here). */
-const saturate = () => Promise.all(Array.from({ length: 20 }, () => replyBudget.acquireLargeStream('o_other')));
+// ── stream slots: taken when a large reply starts, at once or never ───────
+/** A large reply held in flight until the returned open() (holdLarge). */
+function holdReplies(): () => void {
+  let open!: () => void;
+  holdLarge = new Promise<void>((r) => { open = r; });
+  return open;
+}
+type Started = { status: number; body?: any; drained?: Promise<{ n: number; sha: string; error: unknown }> };
+/** One large call: a 200 is read at once (so no floor cuts it), anything else is its JSON body. */
+async function startLarge(org = ORG, sbx: typeof SBX = org === ORG ? SBX_BURST : SBX2): Promise<Started> {
+  const res = await request('base64 < /tmp/f', 30000, org, sbx);
+  return res.status === 200 ? { status: 200, drained: drain(res) } : { status: res.status, body: await res.json() };
+}
+const BUSY_ORG = { code: 'exec_output_busy', command_ran: true, retryable: false, limit_scope: 'org', limit: 8 };
 
-test('past the bound, large replies wait for a slot and then pass whole; the bound is never passed', async () => {
+test('a burst of 30 large replies from one org: exactly 8 stream at once, the other 22 are refused at once (500 exec_output_busy, command ran)', async () => {
   setOrgMiB(192);
-  guestReply = () => CHECKED_64;
-  const results = await Promise.all(Array.from({ length: 30 }, async () => {
-    const res = await request('base64 < /tmp/f');
-    return { status: res.status, ...(res.status === 200 ? await drain(res) : { n: 0, sha: '', error: await res.text() }) };
-  }));
-  expect(results.map((r) => r.status)).toEqual(Array(30).fill(200));
-  expect(results.filter((r) => r.error !== null || r.sha !== SHA_64)).toHaveLength(0);
+  guestReply = () => CHECKED_20;
+  const open = holdReplies();
+  const t0 = performance.now();
+  const started = await Promise.all(Array.from({ length: 30 }, () => startLarge()));
+  const decidedMs = performance.now() - t0;
+  // Every refusal is in while all 8 are still streaming (held): none of them waited for a slot.
   const st = replyBudget.execReplyBudgetStats();
-  expect(st.peakActive).toBeLessThanOrEqual(20);
-  expect(st.waited).toBeGreaterThan(0);
-  expect(st.activeStreams).toBe(0);
-}, 120000);
+  console.log(`[exec-large] 30 large replies of one org: 8 streaming, 22 refused, all decided in ${decidedMs.toFixed(0)} ms`);
+  expect(st).toMatchObject({ activeStreams: 8, peakActive: 8, started: 8, refusedOrg: 22, refusedProcess: 0 });
+  expect(started.filter((s) => s.status === 200)).toHaveLength(8);
+  const busy = started.filter((s) => s.status !== 200);
+  expect(busy.map((s) => s.status)).toEqual(Array(22).fill(500));
+  for (const b of busy) {
+    expect(b.body).toMatchObject(BUSY_ORG);
+    expect(b.body.error).toContain('the command ran, but this org already has 8 large replies');
+  }
+  expect(decidedMs).toBeLessThan(10000);
+  open();
+  for (const s of started.filter((x) => x.status === 200)) expect(await s.drained).toEqual({ n: CHECKED_20.length + 11, sha: SHA_20, error: null });
+  expect(replyBudget.execReplyBudgetStats()).toMatchObject({ activeStreams: 0, orgs: 0 });
+  expect(enqueued).toBe(0);
+  expect(seen).toHaveLength(30); // each sent once, never again
+  expect(await until(() => abandoned.length === 22)).toBe(true); // the host stopped sending every refused one
+}, 60000);
 
-test('a large reply with no slot before its call\'s deadline is a 500 saying the command ran; small calls still run', async () => {
+test('two orgs bursting at once each get their own 8', async () => {
+  __setConfigValueForTest('limits.org_overrides', { [ORG]: { execOutputMaxMiB: 192 }, [ORG2]: { execOutputMaxMiB: 192 } });
+  guestReply = () => CHECKED_20;
+  const open = holdReplies();
+  const started = await Promise.all([...Array.from({ length: 12 }, () => startLarge(ORG)), ...Array.from({ length: 12 }, () => startLarge(ORG2))]);
+  expect(replyBudget.execReplyOrgStreams(ORG)).toBe(8);
+  expect(replyBudget.execReplyOrgStreams(ORG2)).toBe(8);
+  expect(replyBudget.execReplyBudgetStats()).toMatchObject({ activeStreams: 16, refusedOrg: 8, refusedProcess: 0 });
+  for (const half of [started.slice(0, 12), started.slice(12)]) {
+    expect(half.filter((s) => s.status === 200)).toHaveLength(8);
+    for (const b of half.filter((s) => s.status !== 200)) expect([b.status, b.body]).toMatchObject([500, BUSY_ORG]);
+  }
+  open();
+  for (const s of started.filter((x) => x.status === 200)) expect((await s.drained)!.sha).toBe(SHA_20);
+  expect(replyBudget.execReplyBudgetStats()).toMatchObject({ activeStreams: 0, orgs: 0 });
+}, 60000);
+
+test('with the org at its 8, its small calls all run and take no slot; a large one is refused at once, never queued', async () => {
   setOrgMiB(192);
-  const held = await saturate();
+  const held = Array.from({ length: 8 }, () => replyBudget.takeLargeStream(ORG));
   guestReply = (cmd) => (cmd.startsWith('base64') ? CHECKED_64 : json({ ok: true, stdout: 'v22\n', exit_code: 0 }));
-  // Nothing is refused before running: the org's small calls pass while every slot is held.
   const small = await Promise.all(Array.from({ length: 100 }, () => exec('node -v', 30000, ORG, SBX_BURST)));
   expect(small.map((s) => s.res.status)).toEqual(Array(100).fill(200));
+  expect(replyBudget.execReplyBudgetStats()).toMatchObject({ started: 8, refused: 0 });
   const t0 = Date.now();
-  const { res, body } = await exec('base64 < /tmp/f', 1000); // the call's deadline: 1 s + 2 s
+  const { res, body } = await exec('base64 < /tmp/f', 30000);
   expect(res.status).toBe(500);
-  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: false, command_ran: true });
-  expect(body.error).toContain('the command ran');
-  expect(Date.now() - t0).toBeLessThan(6000);
+  expect(body).toMatchObject(BUSY_ORG);
+  expect(Date.now() - t0).toBeLessThan(3000);
   expect(enqueued).toBe(0);
   expect(await until(() => abandoned.length === 1)).toBe(true); // the host stopped sending it
   for (const r of held) r();
 }, 60000);
 
-test("a host with no slot before the call's deadline: the same 500, from the host", async () => {
+test('a host with no stream slot says so before its 200: the same 500, from the host', async () => {
   setOrgMiB(192);
   hostMode = (res) => {
     res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end('vsock-rpc: large reply streams full: waited 2000ms for a slot (64 of 64 streaming, 3 waiting); the command ran\n');
+    res.end('vsock-rpc: large reply streams busy: 24 of 24 streaming on this host; the command ran, its reply of 67108900 bytes was not kept\n');
   };
-  const { res, body } = await exec('echo x');
+  const { res, body } = await exec('base64 < /tmp/f');
   expect(res.status).toBe(500);
-  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', retryable: false, command_ran: true, budget_where: 'host' });
+  expect(body).toMatchObject({ code: 'exec_output_busy', command_ran: true, retryable: false, limit_scope: 'host', limit: 24 });
+  expect(body.error).toContain("the sandbox's host already has 24 large replies");
   expect(enqueued).toBe(0);
+  expect(seen).toHaveLength(1);
+});
+
+test('a large reply that starts while the drain is ending streams is refused before its 200, saying the command ran', async () => {
+  setOrgMiB(192);
+  guestReply = () => CHECKED_64;
+  finishStreams();
+  try {
+    const { res, body } = await exec('base64 < /tmp/f');
+    expect(res.status).toBe(500);
+    expect(body).toMatchObject({ code: 'exec_output_busy', command_ran: true, retryable: false, limit_scope: 'restarting' });
+    expect(streamHolds()).toBe(0);
+    expect(await until(() => replyBudget.execReplyBudgetStats().activeStreams === 0)).toBe(true);
+    expect(await until(() => abandoned.length === 1)).toBe(true);
+  } finally {
+    _resetStreamHoldsForTests();
+  }
 });
 
 // ── many at once, small among large, one org beside another ────────────────
 const CHECKED_64 = stdoutReply(64 * MiB);
 const SHA_64 = answerSha(CHECKED_64);
+const CHECKED_20 = stdoutReply(20 * MiB);
+const SHA_20 = answerSha(CHECKED_20);
 
 /** The longest the event loop was held while `f` ran: a 1 ms timer's worst lateness. */
 async function lagDuring<T>(f: () => Promise<T>): Promise<{ out: T; lagMs: number }> {
@@ -404,13 +496,13 @@ async function lagDuring<T>(f: () => Promise<T>): Promise<{ out: T; lagMs: numbe
   try { return { out: await f(), lagMs: worst }; } finally { clearInterval(t); }
 }
 
-for (const n of [8, 16]) {
-  test(`${n} parallel 64 MiB reads from one org all pass whole, none refused`, async () => {
-    setOrgMiB(192);
+for (const [n, orgs] of [[8, [ORG]], [16, [ORG, ORG2]]] as const) {
+  test(`${n} parallel 64 MiB reads from ${orgs.length} org(s), 8 each, all pass whole, none refused`, async () => {
+    __setConfigValueForTest('limits.org_overrides', Object.fromEntries(orgs.map((o) => [o, { execOutputMaxMiB: 192 }])));
     guestReply = () => CHECKED_64;
     const t0 = performance.now();
-    const { out: results, lagMs } = await lagDuring(() => Promise.all(Array.from({ length: n }, async () => {
-      const res = await request('base64 < /tmp/f');
+    const { out: results, lagMs } = await lagDuring(() => Promise.all(Array.from({ length: n }, async (_, i) => {
+      const res = await request('base64 < /tmp/f', 30000, orgs[i % orgs.length]);
       return { status: res.status, ...(res.status === 200 ? await drain(res) : { n: 0, sha: '', error: await res.text() }) };
     })));
     const ms = performance.now() - t0;
@@ -475,6 +567,7 @@ for (const [label, reply] of invalidAtStart) {
     guestReply = reply;
     const { res, body } = await exec('base64 < /tmp/f');
     expect([res.status, body.code]).toEqual([500, 'exec_reply_invalid']);
+    expect(body).toMatchObject({ command_ran: true, retryable: false });
     expect(body.error).toContain('the command ran');
     expect(enqueued).toBe(0);
     expect(replyBudget.execReplyBudgetStats().activeStreams).toBe(0);
@@ -501,6 +594,7 @@ test('a large reply cut off by the host is never sent again: 500 before any byte
   cutAfter = 0;
   const early = await exec('base64 < /tmp/f');
   expect([early.res.status, early.body.code]).toEqual([500, 'exec_reply_cut']);
+  expect(early.body).toMatchObject({ command_ran: true, retryable: false });
   expect(early.body.error).toContain('Sending the call again runs the command again');
   // Cut 8 MiB in: the 200 is out, the response is aborted.
   cutAfter = 8 * MiB;
@@ -574,16 +668,16 @@ test('streamed: a large reply invalid from its start is exec_reply_invalid in th
   expect(body.result).toBeUndefined();
 });
 
-test('streamed: with every slot held, the reply waits after the keepalives and passes once one frees', async () => {
+test('streamed: with the org at its 8, a large reply is exec_output_busy in the 200 body, saying the command ran', async () => {
   setStreamedOrg(192);
-  const held = await saturate();
+  const held = Array.from({ length: 8 }, () => replyBudget.takeLargeStream(ORG));
   guestReply = () => CHECKED_64;
   const res = await execStreamed('sleep 100; base64 < /tmp/f');
   expect(res.status).toBe(200);
-  setTimeout(() => held[0](), 300);
   const body = JSON.parse(await res.text());
-  expect(body.result.stdout.length).toBe(64 * MiB);
-  expect(replyBudget.execReplyBudgetStats().waited).toBe(1);
+  expect(body).toMatchObject(BUSY_ORG);
+  expect(body.result).toBeUndefined();
+  expect(await until(() => abandoned.length === 1)).toBe(true);
   for (const r of held) r();
 }, 30000);
 

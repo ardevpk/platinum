@@ -1,61 +1,80 @@
-// ── LARGE EXEC REPLIES: A BOUND ON HOW MANY STREAM AT ONCE ──────────────────
+// ── LARGE EXEC REPLIES: HOW MANY STREAM AT ONCE ─────────────────────────────
 //
 // An org with its own execOutputMaxMiB (config.ts orgExecOutputMaxBytes) may get
 // an /exec reply past the 16 MiB every other org is held to, up to 256 MiB.
 // Such a reply is never held whole: it is passed through from the host agent to
 // the client as it arrives, with backpressure at every hop
 // (api/execLargeReply.ts). What one costs this process is its buffers while it
-// streams (~9 MiB measured for a slow one), so the bound is on how many stream at once:
-// EXEC_REPLY_MAX_STREAMS (execReplyLimits.ts).
+// streams, so the bound is on how many stream at once: EXEC_REPLY_ORG_STREAMS
+// for one org (8) and EXEC_REPLY_MAX_STREAMS for this process (24)
+// (execReplyLimits.ts).
 //
 // Nothing is decided before a command runs, and small replies never count: an
 // org's 100 parallel `node -v` run whatever its large replies do. A slot is
-// taken when a large reply STARTS (its frame's length is in), atomically. With
-// none free the reply waits, in line, for one: the guest holds its bytes and the
-// host reads none, so a waiting reply costs nothing here. The wait is bounded
-// by the call's own deadline; past it the call fails with the command run (500,
-// command_ran true, retryable false: a 502 or 503 body is replaced at the edge).
-//
-// Fair share: while replies of another org wait, an org holds at most
-// EXEC_REPLY_ORG_SHARE slots (a quarter of the bound); one org alone may use
-// them all. So one org's slow downloads cannot starve the others.
+// taken when a large reply STARTS (its frame's length is in), at once or not at
+// all: with none free the reply is refused there and then, its source stopped
+// (the host agent and the guest stop sending), and the call answers 500
+// exec_output_busy: the command ran, its output was not kept, and sending the
+// call again runs it again. Nothing waits, so nothing holds a slot, a host's
+// stream or a connection for a reply that has not got one.
 
-import { EXEC_REPLY_MAX_STREAMS } from './execReplyLimits';
+import { EXEC_REPLY_MAX_STREAMS, EXEC_REPLY_ORG_STREAMS } from './execReplyLimits';
 
-export { EXEC_REPLY_MAX_STREAMS };
+export { EXEC_REPLY_MAX_STREAMS, EXEC_REPLY_ORG_STREAMS };
 
-/** Slots one org holds while another org's reply waits. */
-export const EXEC_REPLY_ORG_SHARE = Math.max(1, Math.floor(EXEC_REPLY_MAX_STREAMS / 4));
+/** Whose bound refused a large reply. 'restarting': this control plane's drain is ending its streams. */
+export type ExecOutputBusyScope = 'org' | 'control_plane' | 'host' | 'restarting';
 
 /**
- * A large reply that could not be streamed: no slot here (or on its host agent)
- * before the call's deadline. `ran` says whether the command ran (always, once
- * its reply has started; a host agent's refusal may say otherwise).
+ * A large reply refused when it started: no slot for it here, on its host
+ * agent, or this control plane is restarting. The command has run; its output
+ * was not kept.
  */
-export class ExecReplyBudgetExhausted extends Error {
-  readonly code = 'exec_output_budget_exhausted';
-  readonly retryAfterS = 1;
+export class ExecOutputBusy extends Error {
+  readonly code = 'exec_output_busy';
   constructor(
     message: string,
-    public readonly ran: boolean,
-    public readonly where: 'control_plane' | 'host',
-    public readonly maxStreams: number | null,
-    public readonly activeStreams: number | null,
+    public readonly scope: ExecOutputBusyScope,
+    /** The bound that refused it, when known. */
+    public readonly limit: number | null,
   ) {
     super(message);
-    this.name = 'ExecReplyBudgetExhausted';
+    this.name = 'ExecOutputBusy';
   }
 }
 
-type Waiter = { org: string; resolve: (release: () => void) => void; reject: (e: Error) => void; cleanup: () => void };
+const AGAIN = 'Sending the call again runs the command again.';
+
+/** The refusal for one scope, its words the same wherever it is decided. */
+export function execOutputBusy(scope: ExecOutputBusyScope, limit: number | null): ExecOutputBusy {
+  const n = limit ?? 'the most';
+  const who = scope === 'org' ? `this org already has ${n} large replies`
+    : scope === 'control_plane' ? `this control plane already has ${n} large replies`
+    : scope === 'host' ? `the sandbox's host already has ${n} large replies`
+    : null;
+  return new ExecOutputBusy(who
+    ? `the command ran, but ${who} (over 16 MiB) in flight; its output was not kept. ${AGAIN}`
+    : `the command ran, but this control plane is restarting; its output was not kept. ${AGAIN}`, scope, limit);
+}
 
 let active = 0;
 const byOrg = new Map<string, number>();
-const line: Waiter[] = [];
 let generation = 0;
-const stats = { started: 0, waited: 0, timedOut: 0, peakActive: 0 };
+const stats = { started: 0, refusedOrg: 0, refusedProcess: 0, peakActive: 0 };
 
-function take(org: string): () => void {
+/**
+ * A slot for one large reply of `org`, now or never: its release
+ * (idempotent), or ExecOutputBusy when the org or this process is at its bound.
+ */
+export function takeLargeStream(org: string): () => void {
+  if ((byOrg.get(org) ?? 0) >= EXEC_REPLY_ORG_STREAMS) {
+    stats.refusedOrg++;
+    throw execOutputBusy('org', EXEC_REPLY_ORG_STREAMS);
+  }
+  if (active >= EXEC_REPLY_MAX_STREAMS) {
+    stats.refusedProcess++;
+    throw execOutputBusy('control_plane', EXEC_REPLY_MAX_STREAMS);
+  }
   active++;
   byOrg.set(org, (byOrg.get(org) ?? 0) + 1);
   stats.started++;
@@ -68,75 +87,24 @@ function take(org: string): () => void {
     active--;
     const n = (byOrg.get(org) ?? 1) - 1;
     if (n > 0) byOrg.set(org, n); else byOrg.delete(org);
-    grant();
   };
-}
-
-/** May a reply of `org` start now? A free slot, and the org under its share unless no other org waits. */
-function mayStart(org: string): boolean {
-  if (active >= EXEC_REPLY_MAX_STREAMS) return false;
-  if ((byOrg.get(org) ?? 0) < EXEC_REPLY_ORG_SHARE) return true;
-  return !line.some((w) => w.org !== org);
-}
-
-/** Start waiting replies in line order; one whose org is past its share waits while another org's goes first. */
-function grant(): void {
-  for (let i = 0; i < line.length && active < EXEC_REPLY_MAX_STREAMS;) {
-    const w = line[i];
-    if (!mayStart(w.org)) { i++; continue; }
-    line.splice(i, 1);
-    w.cleanup();
-    w.resolve(take(w.org));
-  }
-}
-
-/**
- * A slot for one large reply of `org`, taken atomically: at once when one is
- * free (and the org is within its share), else in line until `signal` (the
- * call's deadline) aborts. Resolves to its release (idempotent); rejects with
- * ExecReplyBudgetExhausted (ran: true).
- */
-export function acquireLargeStream(org: string, signal?: AbortSignal): Promise<() => void> {
-  if (!line.length && mayStart(org)) return Promise.resolve(take(org));
-  const refuse = () => {
-    stats.timedOut++;
-    return new ExecReplyBudgetExhausted(
-      `the command ran, but its reply is over 16 MiB and this control plane was streaming the most it may `
-        + `(${active} of ${EXEC_REPLY_MAX_STREAMS}) until the call's deadline. It was not returned, and the command `
-        + 'must not be sent again blindly: it would run again.',
-      true, 'control_plane', EXEC_REPLY_MAX_STREAMS, active,
-    );
-  };
-  if (signal?.aborted) return Promise.reject(refuse());
-  stats.waited++;
-  return new Promise<() => void>((resolve, reject) => {
-    const onAbort = () => {
-      const i = line.indexOf(w);
-      if (i < 0) return;
-      line.splice(i, 1);
-      reject(refuse());
-      grant(); // this org's absence may let another start
-    };
-    const w: Waiter = { org, resolve, reject, cleanup: () => signal?.removeEventListener('abort', onAbort) };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    line.push(w);
-    grant();
-  });
 }
 
 /** For /metrics and tests. */
 export function execReplyBudgetStats() {
-  return { maxStreams: EXEC_REPLY_MAX_STREAMS, orgShare: EXEC_REPLY_ORG_SHARE, activeStreams: active, waiting: line.length, ...stats };
+  return {
+    maxStreams: EXEC_REPLY_MAX_STREAMS, orgStreams: EXEC_REPLY_ORG_STREAMS,
+    activeStreams: active, orgs: byOrg.size, ...stats, refused: stats.refusedOrg + stats.refusedProcess,
+  };
 }
 
 /** Streams one org holds (tests). */
 export function execReplyOrgStreams(org: string): number { return byOrg.get(org) ?? 0; }
 
-/** Test hook: forget every stream and waiter. Releases from before it become no-ops. */
+/** Test hook: forget every stream. Releases from before it become no-ops. */
 export function __resetExecReplyBudgetForTest(): void {
   generation++;
   active = 0;
   byOrg.clear();
-  for (const w of line.splice(0)) { w.cleanup(); w.reject(new Error('reset')); }
   for (const k of Object.keys(stats) as Array<keyof typeof stats>) stats[k] = 0;
 }

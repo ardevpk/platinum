@@ -21,14 +21,15 @@ package main
 // What a stream costs is its chunk, not its size, so the only bound is on how
 // many stream at once (largeStreams). Nothing is refused before the guest runs
 // the command, and small replies never count. A slot is taken when a large
-// frame starts (its length is read), atomically; with none free the frame
-// waits in line until the request ends, reading nothing (the guest holds its
-// bytes), and past that is answered 503 "... the command ran" before any
-// header. Fairness between orgs is the control plane's (execReplyBudget.ts):
-// it is what waits on a slow client, and it sees whose call it is.
+// frame starts (its length is read), at once or not at all, before any status
+// is written: with none free the frame is answered 503 "vsock-rpc: large reply
+// streams busy: N of M streaming ...; the command ran" and the guest's
+// connection closed unread, so nothing waits here. With one, the 200 and the
+// frame's length go out at once, before any of its bytes: the control plane
+// takes its own slot (execReplyBudget.ts, per org) on that length, and when it
+// has none it hangs up, which ends this stream on its next write.
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -62,19 +63,17 @@ var (
 	largeFrameRateWindow   = 30 * time.Second
 )
 
-// streamBound counts the large replies streaming through this process, and
-// lines up those waiting for a slot.
+// streamBound counts the large replies streaming through this process.
 type streamBound struct {
 	mu     sync.Mutex
 	active int
 	max    int
 	peak   int
-	line   []chan struct{}
 }
 
-// largeStreams: PT_VSOCK_RPC_LARGE_STREAMS_MAX, default 64 (64 chunks of 1 MiB
+// largeStreams: PT_VSOCK_RPC_LARGE_STREAMS_MAX, default 24 (24 chunks of 1 MiB
 // and their sockets' buffers).
-var largeStreams = &streamBound{max: int(envPositiveInt64("PT_VSOCK_RPC_LARGE_STREAMS_MAX", 64))}
+var largeStreams = &streamBound{max: int(envPositiveInt64("PT_VSOCK_RPC_LARGE_STREAMS_MAX", 24))}
 
 func envPositiveInt64(key string, dflt int64) int64 {
 	v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv(key)), 10, 64)
@@ -84,65 +83,33 @@ func envPositiveInt64(key string, dflt int64) int64 {
 	return v
 }
 
-func (b *streamBound) take() {
+// tryTake takes a slot if one is free, and never waits: its release
+// (idempotent), or ok false with the slots in use.
+func (b *streamBound) tryTake() (release func(), active int, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.active >= b.max {
+		return nil, b.active, false
+	}
 	b.active++
 	if b.active > b.peak {
 		b.peak = b.active
 	}
-}
-
-func (b *streamBound) release() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.active--
-	for len(b.line) > 0 && b.active < b.max {
-		next := b.line[0]
-		b.line = b.line[1:]
-		b.take()
-		close(next) // the waiter's slot is taken for it
-	}
-}
-
-func (b *streamBound) releaser() func() {
 	var once sync.Once
-	return func() { once.Do(b.release) }
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			b.active--
+			b.mu.Unlock()
+		})
+	}, b.active, true
 }
 
-// acquire takes a slot at once when one is free and nobody waits, else in
-// line until ctx ends. The release is idempotent.
-func (b *streamBound) acquire(ctx context.Context) (func(), error) {
-	b.mu.Lock()
-	if len(b.line) == 0 && b.active < b.max {
-		b.take()
-		b.mu.Unlock()
-		return b.releaser(), nil
-	}
-	ch := make(chan struct{})
-	b.line = append(b.line, ch)
-	b.mu.Unlock()
-	select {
-	case <-ch:
-		return b.releaser(), nil
-	case <-ctx.Done():
-		b.mu.Lock()
-		for i, c := range b.line {
-			if c == ch {
-				b.line = append(b.line[:i], b.line[i+1:]...)
-				b.mu.Unlock()
-				return nil, ctx.Err()
-			}
-		}
-		b.mu.Unlock()
-		b.release() // granted as the request ended: give it back
-		return nil, ctx.Err()
-	}
-}
-
-// usage is the slots in use, the most ever in use, and the waiters (tests).
-func (b *streamBound) usage() (active, peak, waiting int) {
+// usage is the slots in use and the most ever in use (tests).
+func (b *streamBound) usage() (active, peak int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.active, b.peak, len(b.line)
+	return b.active, b.peak
 }
 
 // requestedReplyCap is the cap a request asks its reply to be held to, and
@@ -167,9 +134,10 @@ var errStreamCut = errors.New("large frame cut off")
 // relayFramedReply reads one framed reply from the guest and writes it. A
 // frame over maxReply is refused with 502 "oversized framed reply N", plus
 // " > <cap>" when the request named its cap. A frame over defaultReplyBytes is
-// streamed; one that cannot be passed through whole returns an error wrapping
-// errStreamCut, and the caller must abort the response (its 200 is out).
-func relayFramedReply(ctx context.Context, w http.ResponseWriter, conn net.Conn, sandboxID string, maxReply int, named bool, streams *streamBound) error {
+// streamed when a slot is free and refused with 503 when none is; one that
+// cannot be passed through whole returns an error wrapping errStreamCut, and
+// the caller must abort the response (its 200 is out).
+func relayFramedReply(w http.ResponseWriter, conn net.Conn, sandboxID string, maxReply int, named bool, streams *streamBound) error {
 	hdr := make([]byte, 4)
 	if _, err := io.ReadFull(conn, hdr); err != nil {
 		http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway)
@@ -185,12 +153,11 @@ func relayFramedReply(ctx context.Context, w http.ResponseWriter, conn net.Conn,
 		return nil
 	}
 	if n > defaultReplyBytes {
-		t0 := time.Now()
-		release, err := streams.acquire(ctx)
-		if err != nil {
-			active, _, waiting := streams.usage()
-			http.Error(w, fmt.Sprintf("vsock-rpc: large reply streams full: waited %s for a slot (%d of %d streaming, %d waiting); the command ran",
-				time.Since(t0).Round(time.Millisecond), active, streams.max, waiting), http.StatusServiceUnavailable)
+		release, active, ok := streams.tryTake()
+		if !ok {
+			// Before any status: the CP reads this as exec_output_busy (invmAgent.ts HOST_LARGE_STREAMS_BUSY).
+			http.Error(w, fmt.Sprintf("vsock-rpc: large reply streams busy: %d of %d streaming on this host; the command ran, its reply of %d bytes was not kept",
+				active, streams.max, n), http.StatusServiceUnavailable)
 			return nil
 		}
 		defer release()
@@ -216,9 +183,12 @@ func streamFrame(w http.ResponseWriter, conn net.Conn, sandboxID string, hdr []b
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Now().Add(largeFrameRateWindow))
+	// The status and the length go out now, before any of the frame's bytes:
+	// the CP decides on its own slot from them, and hangs up when it has none.
 	if _, err := w.Write(hdr); err != nil {
 		return fmt.Errorf("%w: writing to the control plane: %v", errStreamCut, err)
 	}
+	_ = rc.Flush() // a CP gone already fails the next write
 	buf := make([]byte, largeFrameChunk)
 	var sent int64
 	var guestWait time.Duration

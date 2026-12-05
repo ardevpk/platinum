@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -148,12 +147,12 @@ func TestRelayFramedReplyWithoutACapIsUnchanged(t *testing.T) {
 	streams := &streamBound{max: 64}
 	conn, _ := guestFrame(t, 17*testMiB)
 	rec := httptest.NewRecorder()
-	if err := relayFramedReply(context.Background(), rec, conn, "sbx_x", defaultReplyBytes, false, streams); err != nil || rec.Code != http.StatusBadGateway || rec.Body.String() != "oversized framed reply 17825792\n" {
+	if err := relayFramedReply(rec, conn, "sbx_x", defaultReplyBytes, false, streams); err != nil || rec.Code != http.StatusBadGateway || rec.Body.String() != "oversized framed reply 17825792\n" {
 		t.Fatalf("17 MiB frame, no cap: %v %d %q", err, rec.Code, rec.Body.String())
 	}
 	conn, frame := guestFrame(t, 1024)
 	rec = httptest.NewRecorder()
-	if err := relayFramedReply(context.Background(), rec, conn, "sbx_x", defaultReplyBytes, false, streams); err != nil || rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), frame) || rec.Header().Get("Content-Length") != "" {
+	if err := relayFramedReply(rec, conn, "sbx_x", defaultReplyBytes, false, streams); err != nil || rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), frame) || rec.Header().Get("Content-Length") != "" {
 		t.Fatalf("1 KiB frame: %v %d, %d bytes, content-length %q", err, rec.Code, rec.Body.Len(), rec.Header().Get("Content-Length"))
 	}
 }
@@ -162,13 +161,13 @@ func TestRelayFramedReplyStreamsAFrameUnderItsCap(t *testing.T) {
 	streams := &streamBound{max: 64}
 	conn, frame := guestFrame(t, 64*testMiB)
 	rec := httptest.NewRecorder()
-	if err := relayFramedReply(context.Background(), rec, conn, "sbx_x", maxLargeReplyBytes, true, streams); err != nil {
+	if err := relayFramedReply(rec, conn, "sbx_x", maxLargeReplyBytes, true, streams); err != nil {
 		t.Fatal(err)
 	}
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), frame) || rec.Header().Get("Content-Length") != "67108868" {
 		t.Fatalf("64 MiB frame under a 256 MiB cap: %d, %d bytes, content-length %q", rec.Code, rec.Body.Len(), rec.Header().Get("Content-Length"))
 	}
-	if active, _, _ := streams.usage(); active != 0 {
+	if active, _ := streams.usage(); active != 0 {
 		t.Fatalf("%d streams still counted after the reply", active)
 	}
 }
@@ -176,7 +175,7 @@ func TestRelayFramedReplyStreamsAFrameUnderItsCap(t *testing.T) {
 func TestRelayFramedReplyNamesTheCapItRefused(t *testing.T) {
 	conn, _ := guestFrame(t, 25_000_000)
 	rec := httptest.NewRecorder()
-	_ = relayFramedReply(context.Background(), rec, conn, "sbx_x", 20*testMiB, true, &streamBound{max: 64})
+	_ = relayFramedReply(rec, conn, "sbx_x", 20*testMiB, true, &streamBound{max: 64})
 	if rec.Code != http.StatusBadGateway || rec.Body.String() != "oversized framed reply 25000000 > 20971520\n" {
 		t.Fatalf("25 MB frame over a 20 MiB cap: %d %q", rec.Code, rec.Body.String())
 	}
@@ -194,7 +193,7 @@ func TestRelayFramedReplyStreamsTheLargestReadInAboutOneChunk(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	t0 := time.Now()
-	if err := relayFramedReply(context.Background(), w, conn, "sbx_x", maxLargeReplyBytes, true, &streamBound{max: 64}); err != nil {
+	if err := relayFramedReply(w, conn, "sbx_x", maxLargeReplyBytes, true, &streamBound{max: 64}); err != nil {
 		t.Fatal(err)
 	}
 	took := time.Since(t0)
@@ -209,55 +208,198 @@ func TestRelayFramedReplyStreamsTheLargestReadInAboutOneChunk(t *testing.T) {
 	}
 }
 
-// A slot is taken when a large frame starts, never before: frames past the
-// bound wait (reading nothing) and then stream, and the bound is never passed.
-func TestLargeStreamsWaitForASlotAndNeverPassTheBound(t *testing.T) {
+// gateWriter holds every write of a 200 until gate closes (a control plane
+// reading slowly); a refusal's status and body go through at once.
+type gateWriter struct {
+	discardWriter
+	gate <-chan struct{}
+}
+
+func (g *gateWriter) Write(p []byte) (int, error) {
+	if g.code == 0 || g.code == http.StatusOK {
+		<-g.gate
+	}
+	return g.discardWriter.Write(p)
+}
+
+// A slot is taken when a large frame starts, never before, and never waited
+// for: frames past the bound are refused at once with 503 before any status,
+// saying the command ran, while the ones holding the slots still stream; those
+// then pass whole. Nothing is cut after its 200.
+func TestLargeStreamsPastTheBoundAreRefusedAtOnceBeforeAnyStatus(t *testing.T) {
 	streams := &streamBound{max: 2}
+	gate := make(chan struct{})
+	writers := make([]*gateWriter, 6)
+	errs := make([]error, 6)
+	refused := make(chan int, 6)
 	var wg sync.WaitGroup
-	codes := make([]int, 6)
-	for i := range codes {
+	for i := range writers {
+		writers[i] = &gateWriter{gate: gate}
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			w := &slowWriter{}
-			_ = relayFramedReply(context.Background(), w, guestStream(20*testMiB), "sbx_x", maxLargeReplyBytes, true, streams)
-			if w.n.Load() == 4+20*testMiB {
-				codes[i] = w.code
+			conn := guestStream(20 * testMiB)
+			defer conn.Close()
+			errs[i] = relayFramedReply(writers[i], conn, "sbx_x", maxLargeReplyBytes, true, streams)
+			if writers[i].code == http.StatusServiceUnavailable {
+				refused <- i
 			}
 		}(i)
 	}
-	wg.Wait()
-	active, peak, waiting := streams.usage()
-	if peak != 2 || active != 0 || waiting != 0 {
-		t.Fatalf("peak %d (bound 2), %d active and %d waiting after", peak, active, waiting)
-	}
-	for i, c := range codes {
-		if c != http.StatusOK {
-			t.Fatalf("frame %d: %d, not passed whole", i, c)
+	// Four refusals while the two streams are held at their first write: nothing waited for a slot.
+	deadline := time.After(2 * time.Second)
+	for k := 0; k < 4; k++ {
+		select {
+		case <-refused:
+		case <-deadline:
+			t.Fatalf("%d of 4 frames refused within 2 s while 2 streams held the bound", k)
 		}
+	}
+	if active, _ := streams.usage(); active != 2 {
+		t.Fatalf("%d streams active while held, want 2", active)
+	}
+	close(gate)
+	wg.Wait()
+	ok, busy := 0, 0
+	for i, w := range writers {
+		switch w.code {
+		case http.StatusOK:
+			if errs[i] != nil || w.n.Load() != 4+20*testMiB {
+				t.Fatalf("frame %d: 200 but %v, %d bytes: cut after its 200", i, errs[i], w.n.Load())
+			}
+			ok++
+		case http.StatusServiceUnavailable:
+			if errs[i] != nil || w.Header().Get("Content-Length") != "" {
+				t.Fatalf("frame %d: refusal %v, content-length %q", i, errs[i], w.Header().Get("Content-Length"))
+			}
+			busy++
+		default:
+			t.Fatalf("frame %d: status %d", i, w.code)
+		}
+	}
+	active, peak := streams.usage()
+	if ok != 2 || busy != 4 || peak != 2 || active != 0 {
+		t.Fatalf("%d passed, %d refused, peak %d (bound 2), %d active after", ok, busy, peak, active)
 	}
 }
 
-// A frame that waits for a slot until its request ends is answered 503
-// before any header, saying the command ran; the slot it never got is not counted.
-func TestAWaitForAStreamSlotEndsWithItsRequest(t *testing.T) {
+// The refusal is the text the control plane maps to exec_output_busy
+// (invmAgent.ts HOST_LARGE_STREAMS_BUSY): the bound, and that the command ran.
+// The slot it never got is not counted, and a freed slot is taken again.
+func TestAFrameWithNoStreamSlotIsRefusedWithTheBound(t *testing.T) {
 	streams := &streamBound{max: 1}
-	held, _ := streams.acquire(context.Background())
-	defer held()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
+	held, _, ok := streams.tryTake()
+	if !ok {
+		t.Fatal("no first slot")
+	}
 	rec := httptest.NewRecorder()
 	conn := guestStream(20 * testMiB)
 	defer conn.Close()
-	if err := relayFramedReply(ctx, rec, conn, "sbx_x", maxLargeReplyBytes, true, streams); err != nil {
+	t0 := time.Now()
+	if err := relayFramedReply(rec, conn, "sbx_x", maxLargeReplyBytes, true, streams); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "large reply streams full") || !strings.Contains(rec.Body.String(), "the command ran") {
-		t.Fatalf("a frame with no slot before its request ended: %d %q", rec.Code, rec.Body.String())
+	want := "vsock-rpc: large reply streams busy: 1 of 1 streaming on this host; the command ran, its reply of 20971520 bytes was not kept\n"
+	if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != want {
+		t.Fatalf("a frame with no slot: %d %q", rec.Code, rec.Body.String())
 	}
-	if active, peak, waiting := streams.usage(); active != 1 || peak != 1 || waiting != 0 {
-		t.Fatalf("%d active, peak %d, %d waiting", active, peak, waiting)
+	if took := time.Since(t0); took > 500*time.Millisecond {
+		t.Fatalf("the refusal took %s", took)
 	}
+	if active, peak := streams.usage(); active != 1 || peak != 1 {
+		t.Fatalf("%d active, peak %d", active, peak)
+	}
+	held()
+	held() // idempotent
+	conn, frame := guestFrame(t, 20*testMiB)
+	rec = httptest.NewRecorder()
+	if err := relayFramedReply(rec, conn, "sbx_x", maxLargeReplyBytes, true, streams); err != nil || rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), frame) {
+		t.Fatalf("with the slot back: %v %d", err, rec.Code)
+	}
+	if active, _ := streams.usage(); active != 0 {
+		t.Fatalf("%d active after", active)
+	}
+}
+
+// flushWriter records the response as it stood when it was first flushed.
+type flushWriter struct {
+	discardWriter
+	mu      sync.Mutex
+	flushed int64
+	code    int
+	length  string
+}
+
+func (f *flushWriter) Flush() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.code == 0 {
+		f.flushed, f.code, f.length = f.n.Load(), f.discardWriter.code, f.h.Get("Content-Length")
+	}
+}
+
+// The 200 and the frame's length go out before any of its bytes, so the
+// control plane decides on its own slot from them without waiting on the guest.
+func TestALargeFrameSendsItsLengthBeforeItsBytes(t *testing.T) {
+	relaySide, guestSide := net.Pipe()
+	defer relaySide.Close()
+	go func() {
+		hdr := make([]byte, 4)
+		binary.BigEndian.PutUint32(hdr, uint32(20*testMiB))
+		_, _ = guestSide.Write(hdr)
+		time.Sleep(300 * time.Millisecond) // the command's output not sent yet
+		_ = guestSide.Close()
+	}()
+	w := &flushWriter{}
+	done := make(chan error, 1)
+	go func() {
+		done <- relayFramedReply(w, relaySide, "sbx_x", maxLargeReplyBytes, true, &streamBound{max: 1})
+	}()
+	time.Sleep(100 * time.Millisecond)
+	w.mu.Lock()
+	code, flushed, length := w.code, w.flushed, w.length
+	w.mu.Unlock()
+	if code != http.StatusOK || flushed != 4 || length != "20971524" {
+		t.Fatalf("before the guest's bytes: status %d, %d bytes flushed, content-length %q", code, flushed, length)
+	}
+	if err := <-done; !errors.Is(err, errStreamCut) {
+		t.Fatalf("a guest gone after its length: %v", err)
+	}
+}
+
+// hangupWriter takes the 200 and the length, then fails every write, as a
+// connection the control plane closed does.
+type hangupWriter struct{ discardWriter }
+
+func (h *hangupWriter) Write(p []byte) (int, error) {
+	if h.n.Load() >= 4 {
+		return 0, errors.New("write: broken pipe")
+	}
+	return h.discardWriter.Write(p)
+}
+
+// A control plane with no slot of its own hangs up once it has the length: the
+// host's slot is back at once, never held for a reply nobody takes.
+func TestAControlPlaneThatHangsUpAfterTheLengthFreesTheHostSlot(t *testing.T) {
+	streams := &streamBound{max: 1}
+	conn := guestStream(64 * testMiB)
+	defer conn.Close()
+	t0 := time.Now()
+	err := relayFramedReply(&hangupWriter{}, conn, "sbx_x", maxLargeReplyBytes, true, streams)
+	if !errors.Is(err, errStreamCut) {
+		t.Fatalf("a control plane gone after the length: %v", err)
+	}
+	if took := time.Since(t0); took > 500*time.Millisecond {
+		t.Fatalf("the hang-up ended the stream after %s", took)
+	}
+	if active, _ := streams.usage(); active != 0 {
+		t.Fatalf("%d slots held after the hang-up", active)
+	}
+	release, _, ok := streams.tryTake()
+	if !ok {
+		t.Fatal("the freed slot could not be taken")
+	}
+	release()
 }
 
 // A guest that declares a large frame and trickles it is cut once it has been
@@ -284,7 +426,7 @@ func TestRelayFramedReplyCutsAGuestThatTricklesALargeFrame(t *testing.T) {
 	streams := &streamBound{max: 64}
 	done := make(chan error, 1)
 	go func() {
-		done <- relayFramedReply(context.Background(), &discardWriter{}, relaySide, "sbx_x", maxLargeReplyBytes, true, streams)
+		done <- relayFramedReply(&discardWriter{}, relaySide, "sbx_x", maxLargeReplyBytes, true, streams)
 	}()
 	select {
 	case err := <-done:
@@ -294,7 +436,7 @@ func TestRelayFramedReplyCutsAGuestThatTricklesALargeFrame(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("a guest trickling a 20 MiB frame at ~50 KiB/s held the relay past 3 s")
 	}
-	if active, _, _ := streams.usage(); active != 0 {
+	if active, _ := streams.usage(); active != 0 {
 		t.Fatalf("%d streams still counted after the cut", active)
 	}
 }
@@ -308,7 +450,7 @@ func TestRelayFramedReplyCutsAControlPlaneThatStopsReading(t *testing.T) {
 	defer conn.Close()
 	w := &stallWriter{after: 4 * testMiB}
 	t0 := time.Now()
-	err := relayFramedReply(context.Background(), w, conn, "sbx_x", maxLargeReplyBytes, true, &streamBound{max: 64})
+	err := relayFramedReply(w, conn, "sbx_x", maxLargeReplyBytes, true, &streamBound{max: 64})
 	if !errors.Is(err, errStreamCut) || !strings.Contains(err.Error(), "writing to the control plane") {
 		t.Fatalf("stalled control plane: %v", err)
 	}
@@ -327,14 +469,14 @@ func TestTwoLargeStreamsOnOneHostAreIndependent(t *testing.T) {
 	defer stalled.Close()
 	stalledDone := make(chan error, 1)
 	go func() {
-		stalledDone <- relayFramedReply(context.Background(), &stallWriter{after: 2 * testMiB}, stalled, "sbx_a", maxLargeReplyBytes, true, streams)
+		stalledDone <- relayFramedReply(&stallWriter{after: 2 * testMiB}, stalled, "sbx_a", maxLargeReplyBytes, true, streams)
 	}()
 	time.Sleep(50 * time.Millisecond)
 	other := guestStream(64 * testMiB)
 	defer other.Close()
 	w := &discardWriter{}
 	t0 := time.Now()
-	if err := relayFramedReply(context.Background(), w, other, "sbx_b", maxLargeReplyBytes, true, streams); err != nil || w.n.Load() != 4+64*testMiB {
+	if err := relayFramedReply(w, other, "sbx_b", maxLargeReplyBytes, true, streams); err != nil || w.n.Load() != 4+64*testMiB {
 		t.Fatalf("the other stream: %v, %d bytes", err, w.n.Load())
 	}
 	if took := time.Since(t0); took > time.Second {
@@ -348,7 +490,7 @@ func TestTwoLargeStreamsOnOneHostAreIndependent(t *testing.T) {
 	if err := <-stalledDone; !errors.Is(err, errStreamCut) {
 		t.Fatalf("stalled stream: %v", err)
 	}
-	if active, _, _ := streams.usage(); active != 0 {
+	if active, _ := streams.usage(); active != 0 {
 		t.Fatalf("%d streams still counted", active)
 	}
 }

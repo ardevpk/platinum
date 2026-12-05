@@ -102,7 +102,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes } from '../config';
-import { ExecReplyBudgetExhausted } from '../execReplyBudget';
+import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
@@ -1220,21 +1220,17 @@ function execOutputTooLarge(maxBytes?: number): { error: string; code: 'output_t
 }
 
 /**
- * /exec refused by a large-reply budget (execReplyBudget.ts here, the host
- * agent's on its host): 503 with Retry-After. `command_ran` false means it was
- * refused before running and sending it again is safe.
+ * The 500 body of an /exec whose command ran but whose reply was not returned:
+ * cut off, not a valid reply, or refused when it started (ExecOutputBusy).
+ * Every one says the command ran and that sending it again is not a retry.
  */
-function execReplyBudgetAnswer(c: any, e: ExecReplyBudgetExhausted, extra: Record<string, unknown>) {
-  c.header('retry-after', String(e.retryAfterS));
-  return c.json(execReplyBudgetBody(e, extra), 503);
+function execRanNotReturnedBody(error: string, code: string, extra: Record<string, unknown>): Record<string, unknown> {
+  return { error, code, command_ran: true, retryable: false, ...extra };
 }
 
-function execReplyBudgetBody(e: ExecReplyBudgetExhausted, extra: Record<string, unknown>): Record<string, unknown> {
-  return {
-    error: e.message, code: e.code, retryable: !e.ran, command_ran: e.ran, budget_where: e.where,
-    ...(e.maxStreams !== null ? { max_streams: e.maxStreams } : {}),
-    retry_after_s: e.retryAfterS, ...extra,
-  };
+/** A large reply refused when it started (execReplyBudget.ts): which bound, and how many it allows. */
+function execOutputBusyBody(e: ExecOutputBusy, extra: Record<string, unknown>): Record<string, unknown> {
+  return execRanNotReturnedBody(e.message, e.code, { limit_scope: e.scope, ...(e.limit !== null ? { limit: e.limit } : {}), ...extra });
 }
 
 /**
@@ -1245,6 +1241,12 @@ function execReplyBudgetBody(e: ExecReplyBudgetExhausted, extra: Record<string, 
  * read rate, aborts the response (and stops the host and the guest).
  */
 function largeExecResponse(c: any, reply: StreamedExecReply, extra: Record<string, unknown>): Response {
+  // The drain is ending every open stream (streamHolds.ts): this one would be
+  // cut at once after its 200, so it is refused before it, saying so.
+  if (streamsFinishing()) {
+    reply.body.cancel(new Error('the control plane is restarting')).catch(() => {});
+    return c.json(execOutputBusyBody(execOutputBusy('restarting', null), extra), EXEC_REPLY_CUT_STATUS);
+  }
   const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
   // Registered with the drain (streamHolds.ts), as a streamed call is: a deploy
   // waits for it, bounded, and cuts it if it is still going.
@@ -1256,7 +1258,7 @@ function largeExecResponse(c: any, reply: StreamedExecReply, extra: Record<strin
 
 /**
  * The status of an exec answer whose command ran but whose reply did not make
- * it (cut off, not a valid reply, or no stream slot before the deadline): 500,
+ * it (cut off, not a valid reply, or no stream slot when it started): 500,
  * never 502/503, whose bodies the edge replaces with its own page.
  */
 const EXEC_REPLY_CUT_STATUS = 500;
@@ -8001,7 +8003,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // An org with execOutputMaxMiB may get up to that much back
     // (orgExecOutputMaxBytes); every other org gets 16 MiB and none of this
     // runs. Nothing is refused before the command runs: a reply that turns out
-    // large takes a stream slot when it starts (execReplyBudget.ts).
+    // large takes a stream slot when it starts, or is refused right then
+    // (500 exec_output_busy, execReplyBudget.ts); small replies take none.
     const maxReplyBytes = orgExecOutputMaxBytes(sbx.orgId);
     if (maxReplyBytes > MAX_RPC_REPLY_BYTES && sbx.internalIp) { run.maxReplyBytes = maxReplyBytes; run.org = sbx.orgId; }
     // A command asked to outlast the edge's budget streams when the caller's
@@ -8028,7 +8031,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     const outcome = await runExecUnderBudget(c, run, budget);
     if (outcome.stream) return largeExecResponse(c, outcome.stream.reply, outcome.stream.extra);
-    if (outcome.retryAfterS !== undefined) c.header('retry-after', String(outcome.retryAfterS));
     return c.json(outcome.body, outcome.status);
   })
 
@@ -13217,8 +13219,6 @@ type ExecOutcome = {
    * (execLargeReply.ts). `body` is empty then.
    */
   stream?: { reply: StreamedExecReply; extra: Record<string, unknown> };
-  /** A large-reply budget's refusal: the synchronous answer's Retry-After. */
-  retryAfterS?: number;
 };
 
 /** The sandbox and command one /exec runs, once the route's guards have passed. */
@@ -13230,7 +13230,7 @@ type ExecRun = {
   requestedMs: number;
   /** Set only for an org allowed a reply over 16 MiB (orgExecOutputMaxBytes); absent, the run is what it always was. */
   maxReplyBytes?: number;
-  /** That org: its large replies' fair share of stream slots. */
+  /** That org: its large replies take its stream slots (execReplyBudget.ts). */
   org?: string;
 };
 
@@ -13293,31 +13293,21 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
       fireForget('audit', audit(auth, 'sandbox.exec', id, c));
       return { status: 200, body: { result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) } };
     } catch (e: any) {
-      // A large-reply budget (here or on the host) refused it: a 503 that says
-      // whether the command ran. Never the queue below.
-      if (e instanceof ExecReplyBudgetExhausted) {
-        // Not run (an older host's refusal): 503, retry. Run (no stream slot in time): 500, never retry blindly.
-        return e.ran
-          ? { status: EXEC_REPLY_CUT_STATUS, body: execReplyBudgetBody(e, clampEcho(clamped, timeoutMs)) }
-          : { status: 503, body: execReplyBudgetBody(e, clampEcho(clamped, timeoutMs)), retryAfterS: e.retryAfterS };
-      }
+      // A large reply with no stream slot when it started (the org's, this
+      // process's, the host's): the command ran and its output was not kept.
+      // Refused at once, never waited for, never re-queued.
+      if (e instanceof ExecOutputBusy) return { status: EXEC_REPLY_CUT_STATUS, body: execOutputBusyBody(e, clampEcho(clamped, timeoutMs)) };
       // The guest answered and its reply was cut off on the way: the command
       // ran. Never re-queued (it would run twice).
       if (e instanceof ExecReplyCut) {
-        return { status: EXEC_REPLY_CUT_STATUS, body: {
-          error: `${e.message}. Sending the call again runs the command again.`,
-          code: e.code,
-          ...clampEcho(clamped, timeoutMs),
-        } };
+        return { status: EXEC_REPLY_CUT_STATUS, body: execRanNotReturnedBody(
+          `${e.message}. Sending the call again runs the command again.`, e.code, clampEcho(clamped, timeoutMs)) };
       }
       // The guest answered, with something that is not an exec reply (an org's
       // own guest can send anything): refused unparsed, never re-queued.
       if (e instanceof ExecReplyInvalid) {
-        return { status: EXEC_REPLY_CUT_STATUS, body: {
-          error: `the command ran, but ${e.message}; it was not returned. Sending the call again runs the command again.`,
-          code: e.code,
-          ...clampEcho(clamped, timeoutMs),
-        } };
+        return { status: EXEC_REPLY_CUT_STATUS, body: execRanNotReturnedBody(
+          `the command ran, but ${e.message}; it was not returned. Sending the call again runs the command again.`, e.code, clampEcho(clamped, timeoutMs)) };
       }
       // The command ran; its output is over the reply cap. Typed 413, never
       // the 504 below (it did not time out) and never the queue (it would
