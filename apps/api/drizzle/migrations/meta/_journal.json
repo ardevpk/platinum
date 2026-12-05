@@ -1576,6 +1576,13 @@
       "when": 1796492824754,
       "tag": "0234_browser_credentials",
       "breakpoints": true
+    },
+    {
+      "idx": 235,
+      "version": "7",
+      "when": 1796493233377,
+      "tag": "0235_browser_auto_mode",
+      "breakpoints": true
     }
   ]
 }

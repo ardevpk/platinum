@@ -182,6 +182,22 @@ class Status(Enum):
     deleted = 'deleted'
 
 
+class Egress(Enum):
+    direct = 'direct'
+    residential = 'residential'
+    fixed = 'fixed'
+
+
+class Auto(BaseModel):
+    """
+    mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made.
+    """
+    egress: Egress | None = None
+    country: str | None = None
+    direct: list[str] | None = None
+    changes: conint(ge=0) | None = None
+
+
 class Viewport(BaseModel):
     """
     The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.
@@ -1993,6 +2009,8 @@ class Browser(BaseModel):
     web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
     captcha: BrowserCaptcha | None = None
+    mode: str | None = Field(None, description='"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.')
+    auto: Auto | None = Field(None, description='mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.')
     solve_captchas: bool = Field(..., description='Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.')
     credential_ids: list[str] | None = Field(None, description="The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.")
     last_error: str | None

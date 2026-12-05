@@ -1,0 +1,28 @@
+-- Browser mode "auto" (browsers/auto.ts).
+--
+-- browser_site_routes is GLOBAL (db/ownership.ts), written through dbGlobal like browser_profiles:
+-- per org and host, the egress that loaded the host after the other one was blocked there, written
+-- only when it worked, and used until expires_at. New table: its primary key is built empty.
+--
+-- browsers gains one nullable column with no default (catalog-only ADD COLUMN, null = not an auto
+-- browser for every existing row): the auto browser's egress state. Expand-only.
+--
+-- Numbered 0235 behind the carrier's 0234 (#3923's credentials): renumber if another migration lands first.
+CREATE TABLE IF NOT EXISTS "browser_site_routes" (
+	"org_id" text NOT NULL,
+	"host" text NOT NULL,
+	"egress" text NOT NULL,
+	"country" text,
+	"signal" text,
+	"ok_count" integer DEFAULT 1 NOT NULL,
+	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"expires_at" timestamp with time zone NOT NULL,
+	CONSTRAINT "browser_site_routes_org_id_host_pk" PRIMARY KEY("org_id","host")
+);
+--> statement-breakpoint
+ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "auto" jsonb;--> statement-breakpoint
+DO $$ BEGIN
+ ALTER TABLE "browser_site_routes" ADD CONSTRAINT "browser_site_routes_org_id_bauth_organization_id_fk" FOREIGN KEY ("org_id") REFERENCES "public"."bauth_organization"("id") ON DELETE no action ON UPDATE no action;
+EXCEPTION
+ WHEN duplicate_object THEN null;
+END $$;

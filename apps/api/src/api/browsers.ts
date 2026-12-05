@@ -78,6 +78,10 @@ const CreateFields = z.object({
   // CAPTCHA solving (browsers/captcha.ts): "auto" (the browser solves what it meets), "manual"
   // (POST /:id/captcha/solve), "off". Granted per org (limits.org_overrides[org].captchaSolving).
   captcha: CaptchaBody.optional(),
+  // "auto" (browsers/auto.ts): the browser chooses what the create leaves out (its egress, CAPTCHA
+  // solving) and moves to the residential exit when a site blocks it. Granted per org
+  // (limits.org_overrides[org].browserAuto); anything else given is an override it keeps.
+  mode: z.enum(['auto']).optional(),
   // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
   record: z.boolean().optional(),
   // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
@@ -217,7 +221,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // The request's own signal: a create without an Idempotency-Key whose client disconnects
       // before it answers is stopped and leaves nothing behind (browsers/service.ts abandon).
       let out: Awaited<ReturnType<typeof createBrowser>>;
-      try { out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds, sealed, claim, captcha: captchaSettingsFrom(captcha) }, idemKey, c.req.raw.signal)); }
+      try { out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds, sealed, claim, captcha: captcha === undefined ? undefined : captchaSettingsFrom(captcha) }, idemKey, c.req.raw.signal)); }
       catch (e) { await release(); throw e; }
       // A create with the same Idempotency-Key won the insert: this one made nothing, so holds nothing.
       if (claimed && out.body?.id !== claimed) await release();

@@ -458,8 +458,13 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
  *
  * A caller's address allow is refused: the host refuses webOnly beside one (an allowed address
  * on every port is what webOnly closes), so it would fail the apply instead.
+ *
+ * `direct`: hosts an auto browser (browsers/auto.ts) keeps on the datacenter address while on the
+ * exit, because they block residential exits (Google search) or already loaded directly. Only the
+ * control plane's own decision puts a host here; POST /:id/network never does (browserNetworkUpdate
+ * passes none), so a caller still cannot open a bypass on a managed browser.
  */
-export function browserResidential(p: NetworkPolicy, apiHost: string | null = platformApiHost()): NetworkPolicy {
+export function browserResidential(p: NetworkPolicy, apiHost: string | null = platformApiHost(), direct: readonly string[] = []): NetworkPolicy {
   if (!p.residential) return p;
   if (p.allow.length) {
     throw new Error('a managed-proxy browser\'s sandbox takes no address in allow_out: its traffic leaves through the residential exit, on ports 80 and 443 only');
@@ -467,7 +472,7 @@ export function browserResidential(p: NetworkPolicy, apiHost: string | null = pl
   return {
     ...p,
     allowDns: uniq([...p.allowDns, ...GUEST_RESOLVERS]),
-    residential: { country: p.residential.country, bypass: apiHost ? [apiHost] : [], webOnly: true },
+    residential: { country: p.residential.country, bypass: uniq([...(apiHost ? [apiHost] : []), ...direct.map(normalizeDomain)]), webOnly: true },
   };
 }
 

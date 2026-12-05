@@ -1455,6 +1455,7 @@ class _Browsers:
                console_events: Optional[bool] = None,
                solve_captchas: Optional[bool] = None,
                captcha: Optional[Dict[str, Any]] = None,
+               mode: Optional[str] = None,
                extensions: Optional[List[str]] = None,
                credentials: Optional[List[str]] = None,
                exclusive: Optional[bool] = None,
@@ -1500,6 +1501,12 @@ class _Browsers:
         ``solve_captchas=True``: the browser clicks the checkbox of a Cloudflare Turnstile widget or
         challenge page itself, for any client (not reCAPTCHA, hCaptcha or GeeTest); refused with
         ``web_bot_auth`` or ``fingerprint=False``.
+        ``mode="auto"`` (granted per organization), for a browser without ``profile_id``: the browser
+        chooses what you leave out. It starts on its datacenter address, moves to a checked residential
+        exit in ``fingerprint["country"]`` (US when none) when a site blocks it, keeps hosts that load
+        directly off the exit, goes back after clean loads, solves CAPTCHAs when your organization may,
+        and remembers per host what worked. ``proxy``, ``captcha`` and ``headful`` given beside it are
+        kept as given.
 
         ``extensions`` (at most 5 ``bex_…`` ids from ``browsers.extensions.upload``) are loaded
         when Chromium starts. A browser with ``cdp_access="restricted"`` or a sealed profile refuses
@@ -1533,7 +1540,7 @@ class _Browsers:
                            "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record,
                            "viewport": viewport,
                            "console_events": console_events,
-                           "solve_captchas": solve_captchas, "captcha": captcha,
+                           "solve_captchas": solve_captchas, "captcha": captcha, "mode": mode,
                            "extensions": extensions, "credentials": credentials, "exclusive": exclusive,
                            "start_url": start_url}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
