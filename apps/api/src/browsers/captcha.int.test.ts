@@ -31,7 +31,7 @@ const pg = intPg(2);
 const RUN = `${process.pid}_${Date.now().toString(36)}`;
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED, K.ENFORCE_ORG_ALLOWLIST, K.ORG_OVERRIDES, K.CAPTCHA_SOLVING_ENABLED,
   K.BROWSERS_ENABLED, K.CAPTCHA_PRICES, K.CAPTCHA_MARKUP_PCT, K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY, K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER,
-  K.CAPTCHA_MAX_ATTEMPTS_PER_BROWSER] as const;
+  K.CAPTCHA_MAX_ATTEMPTS_PER_BROWSER, K.CAPTCHA_EXIT_MOVE] as const;
 let snapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 let templateId = '';
 const orgs: string[] = [];
@@ -393,25 +393,63 @@ describe('the solver balance', () => {
   });
 });
 
-describe('the exit rung: another exit when a site keeps rejecting this one', () => {
+describe('the exit rung: off by default (advice), never for a saved profile; with it on, another exit', () => {
   const MANAGED = { type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.7', country: 'US', timezone: 'America/New_York', locale: 'en-US' };
   const look = (ip: string, country: string, timezone: string, doh = true) => ({ lookup: { ip, country, timezone }, doh });
   /** Fake guest and host: each rotate is the next session; each look answers the next exit in `exits`. */
   function fakeExits(exits: ReturnType<typeof look>[], profile: { orgId: string; profileId: string } | null = null) {
-    const calls = { rotate: 0, restored: [] as number[], recorded: [] as Array<[string, number]>, session: 4 };
+    const calls = { reads: 0, rotate: 0, restored: [] as number[], session: 4 };
     __setExitMoveDepsForTests({
-      sandbox: async () => ({ session: 4, country: 'US', profile }),
+      sandbox: async () => { calls.reads++; return { session: 4, country: 'US', profile }; },
       rotate: async () => { calls.rotate++; return ++calls.session; },
       restore: async (_sid, n) => { calls.restored.push(n); calls.session = n; },
       look: async () => exits[Math.min(calls.rotate, exits.length) - 1]!,
-      recordProfile: async (_o, _p, country, n) => { calls.recorded.push([country, n]); },
     });
     return calls;
   }
   const moveOf = (fx: Fx) => api(fx)('POST', '/exit', { type: 'cloudflare_challenge', url: 'https://shop.example.com/' });
-  afterEach(() => __setExitMoveDepsForTests(null));
+  const moveSwitch = async (on: boolean | null) => {
+    if (on === null) await pg`DELETE FROM app_config WHERE key = ${K.CAPTCHA_EXIT_MOVE} AND updated_by = ${ACTOR}`;
+    else await setConfig(K.CAPTCHA_EXIT_MOVE, on, ACTOR);
+    await loadConfig();
+  };
+  // The move's own tests run with it on; the gate's tests turn it back off.
+  beforeEach(() => moveSwitch(true));
+  afterEach(async () => { __setExitMoveDepsForTests(null); await moveSwitch(null); });
 
-  dbTest('a managed browser moves to the first exit in its country, at its offset, new, with DNS: the read shows it, the profile keeps it', async () => {
+  dbTest('off (the default): nothing is read, pushed, switched or counted; the agent is told to advise instead', async () => {
+    await moveSwitch(null);
+    const fx = await fixture();
+    await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
+    await pg`UPDATE sandboxes SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"residentialSession": 4}'::jsonb WHERE id = ${fx.sandboxId}`;
+    // The REAL move path (no fakes): a move that ran would push the policy and change the session number.
+    const r = await (await moveOf(fx)).json() as any;
+    expect(r).toMatchObject({ moved: false, code: 'exit_move_off', tries: 0 });
+    expect((await pg`SELECT metadata FROM sandboxes WHERE id = ${fx.sandboxId}`)[0].metadata.residentialSession).toBe(4);
+    const row = (await pg`SELECT proxy, captcha FROM browsers WHERE id = ${fx.browserId}`)[0];
+    expect(row.captcha.exit_moves).toBeUndefined();
+    expect(row.proxy.exit_ip).toBe('198.51.100.7');
+    expect(events.filter((e) => e.event === 'browser.captcha_exit_moved' || e.event === 'browser.captcha_limit_reached')).toEqual([]);
+    // With fakes too: not one read, rotation or restore.
+    const calls = fakeExits([look('203.0.113.4', 'US', 'America/New_York')]);
+    expect(await (await moveOf(fx)).json()).toMatchObject({ moved: false, code: 'exit_move_off' });
+    expect(calls).toMatchObject({ reads: 0, rotate: 0, restored: [] });
+    // One org turned on by its override while the flag is off: it moves.
+    await grant(fx.orgId, { captchaExitMove: true });
+    expect(await (await moveOf(fx)).json()).toMatchObject({ moved: true, exit_ip: '203.0.113.4' });
+  });
+
+  dbTest('a browser from a saved profile never moves, with the move on: nothing pushed or counted', async () => {
+    const fx = await fixture();
+    await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
+    const calls = fakeExits([look('203.0.113.4', 'US', 'America/New_York')], { orgId: fx.orgId, profileId: 'bpr_test' });
+    expect(await (await moveOf(fx)).json()).toMatchObject({ moved: false, code: 'exit_move_profile', tries: 0 });
+    expect(calls).toMatchObject({ rotate: 0, restored: [] });
+    expect((await pg`SELECT captcha FROM browsers WHERE id = ${fx.browserId}`)[0].captcha.exit_moves).toBeUndefined();
+    expect(events.filter((e) => e.event === 'browser.captcha_exit_moved')).toEqual([]);
+  });
+
+  dbTest('on: a managed browser moves to the first exit in its country, at its offset, new, with DNS: the read shows it', async () => {
     const fx = await fixture();
     await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
     const calls = fakeExits([
@@ -419,10 +457,10 @@ describe('the exit rung: another exit when a site keeps rejecting this one', () 
       look('203.0.113.2', 'DE', 'Europe/Berlin'),             // another country
       look('203.0.113.3', 'US', 'America/Los_Angeles'),       // another offset
       look('203.0.113.4', 'US', 'America/Detroit'),           // same offset as New York: kept
-    ], { orgId: fx.orgId, profileId: 'bpr_test' });
+    ]);
     const r = await (await moveOf(fx)).json() as any;
     expect(r).toMatchObject({ moved: true, exit_ip: '203.0.113.4', tries: 4 });
-    expect(calls).toMatchObject({ rotate: 4, restored: [], recorded: [['US', 8]] });
+    expect(calls).toMatchObject({ rotate: 4, restored: [] });
     const row = (await pg`SELECT proxy, captcha FROM browsers WHERE id = ${fx.browserId}`)[0];
     expect(row.proxy).toMatchObject({ exit_ip: '203.0.113.4', country: 'US', timezone: 'America/New_York' });
     expect(row.captcha.exit_moves).toBe(1);
@@ -434,13 +472,13 @@ describe('the exit rung: another exit when a site keeps rejecting this one', () 
     expect(await billed(fx.sandboxId)).toHaveLength(0);
   });
 
-  dbTest('no exit keeps the identity: the browser goes back to its own session, the profile is not touched', async () => {
+  dbTest('no exit keeps the identity: the browser goes back to its own session', async () => {
     const fx = await fixture();
     await pg`UPDATE browsers SET proxy = ${pg.json(MANAGED as any)} WHERE id = ${fx.browserId}`;
-    const calls = fakeExits([look('203.0.113.9', 'US', 'America/Los_Angeles')], { orgId: fx.orgId, profileId: 'bpr_test' });
+    const calls = fakeExits([look('203.0.113.9', 'US', 'America/Los_Angeles')]);
     const r = await (await moveOf(fx)).json() as any;
     expect(r).toMatchObject({ moved: false, code: 'no_matching_exit', tries: 6 });
-    expect(calls).toMatchObject({ rotate: 6, restored: [4], recorded: [] });
+    expect(calls).toMatchObject({ rotate: 6, restored: [4] });
     expect((await pg`SELECT proxy FROM browsers WHERE id = ${fx.browserId}`)[0].proxy.exit_ip).toBe('198.51.100.7');
     expect(events.find((e) => e.event === 'browser.captcha_exit_moved')?.payload).toMatchObject({ moved: false, code: 'no_matching_exit' });
   });

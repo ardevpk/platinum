@@ -62,7 +62,7 @@ const site = Bun.serve({
 });
 
 // ── the control plane, as the agent sees it ──
-const cp = { solves: [] as any[], events: [] as any[], exits: [] as any[], moved: false, auth: new Set<string>(), mode: 'ok' as 'ok' | 'down' | 'no-exit' };
+const cp = { solves: [] as any[], events: [] as any[], exits: [] as any[], moved: false, auth: new Set<string>(), mode: 'ok' as 'ok' | 'down' | 'no-exit' | 'move-off' };
 const plane = Bun.serve({
   port: 0, hostname: '127.0.0.1',
   async fetch(req) {
@@ -87,6 +87,8 @@ const plane = Bun.serve({
     }
     if (u.pathname === '/v1/browser-captcha/exit') {
       cp.exits.push(await req.json());
+      // The control plane's default: automatic exit moves are off.
+      if (cp.mode === 'move-off') return Response.json({ moved: false, code: 'exit_move_off', error: 'automatic exit moves are off', tries: 0, ms: 1 });
       cp.moved = true;
       return Response.json({ moved: true, exit_ip: '203.0.113.4', tries: 1, ms: 900 });
     }
@@ -231,6 +233,21 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
     const { sessionId } = await c.send('Target.attachToTarget', { targetId: (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.url.includes('/none')).targetId, flatten: true });
     const leaked = await c.send('Runtime.evaluate', { expression: `document.documentElement.outerHTML.includes('SLOW-TOKEN')`, returnByValue: true }, sessionId);
     expect(leaked.result.value).toBe(false);
+    c.close();
+  }, 60_000);
+
+  test('exit moves off (the default): the site that rejects the clearance is left alone and the client is told to start a new browser; nothing switches', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'move-off' });
+    const c = await launch('auto');
+    await visit(c, '/cf', `document.querySelector('h1')?.textContent || null`, 3_000);
+    for (const t0 = Date.now(); !cp.events.some((e) => e.code === 'captcha_repeats') && Date.now() - t0 < 30_000;) await Bun.sleep(250);
+    expect(cp.exits).toHaveLength(1);
+    expect(cp.moved).toBe(false);
+    expect(cp.events.find((e) => e.event === 'captcha.failed' && e.code === 'captcha_repeats')?.reason).toContain('start a new browser');
+    // Held: no more solves asked for that site.
+    const solves = cp.solves.length;
+    await Bun.sleep(3000);
+    expect(cp.solves.length).toBe(solves);
     c.close();
   }, 60_000);
 
