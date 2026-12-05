@@ -387,7 +387,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			releaseIP(ipOct)
 			return "", err
 		}
-		patched, err := patchSnapshotConfig(cfgBytes, oldMac, mac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"))
+		patched, err := patchSnapshotConfig(cfgBytes, oldMac, mac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), vmRateLimitsFor(sandboxID))
 		if err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
@@ -478,7 +478,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		if len(cfg.Disks) > 0 {
 			diskDst = cfg.Disks[0].Path
 		}
-		patched, err := patchSnapshotConfig(cfgBytes, mac, mac, tapName, diskDst, filepath.Join(jailDir, "vsock.sock"))
+		patched, err := patchSnapshotConfig(cfgBytes, mac, mac, tapName, diskDst, filepath.Join(jailDir, "vsock.sock"), vmRateLimitsFor(sandboxID))
 		if err != nil {
 			cleanupNet()
 			return "", fmt.Errorf("patch restore config: %w", err)
@@ -1204,7 +1204,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
-	patched, err := patchSnapshotConfig(cfgBytes, img.bakedMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"))
+	patched, err := patchSnapshotConfig(cfgBytes, img.bakedMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), vmRateLimitsFor(sandboxID))
 	if err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
@@ -1531,9 +1531,11 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 // Any virtio-fs device is dropped: no fs backend is ever running at restore
 // time, and CH aborts the whole restore on a device whose vhost-user socket
 // cannot be connected.
-// The NIC's and guest disks' rate limiters are set to this host's PT_VM_*
-// flags (applyVMRateLimitsToSnapConfig).
-func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string) ([]byte, error) {
+// The NIC's and guest disks' rate limiters are set to lim
+// (applyVMRateLimitsToSnapConfig): the caller passes vmRateLimitsFor(sandboxID),
+// this host's PT_VM_* flags with the sandbox's own disk numbers when its org
+// has them (vm_disklimits.go).
+func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string, lim vmRateLimits) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
 		return nil, fmt.Errorf("config json: %w", err)
@@ -1571,7 +1573,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	delete(c, "fs")
 	// This host's per-sandbox speed limits, not the ones the template or source
 	// was captured under (vm_ratelimit.go): a warm-pool create is this restore.
-	if lim := vmRateLimitsFromEnv(); applyVMRateLimitsToSnapConfig(c, lim) {
+	if applyVMRateLimitsToSnapConfig(c, lim) {
 		log.Printf("[host-agent] clone/restore config: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
 			lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
 	}

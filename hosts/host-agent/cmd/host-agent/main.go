@@ -2419,6 +2419,7 @@ func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 // heartbeat reconciliation path to drain orphans left over from races between
 // host-agent restarts and sandbox deletes.
 func reapStaleVM(sandboxID string) {
+	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
@@ -2848,6 +2849,15 @@ func handle(ctx context.Context, c hostCommand) {
 		if vmLifecycleOps[c.Op] || vmTeardownOps[c.Op] {
 			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
 		}
+	}
+	// The org's own disk limits for the VM this command brings up, or none:
+	// recorded before the command runs, so every disk the boot or restore
+	// builds gets them (vm_disklimits.go). A command without them forgets any.
+	if vmLifecycleOps[c.Op] {
+		noteSandboxDiskLimits(c.Op, sbxLabel, c.Payload)
+	}
+	if c.Op == "sandbox.delete" || c.Op == "sandbox.archive" || c.Op == "sandbox.delete_dir" {
+		defer forgetSandboxDiskLimits(sbxLabel)
 	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
@@ -6175,8 +6185,10 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	}
 	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
 	// above and the NIC below, never on the module disk or the vsock. All off
-	// leaves every spec exactly as built.
-	rateLimits := vmRateLimitsFromEnv()
+	// leaves every spec exactly as built. The sandbox's org may have its own
+	// disk numbers in place of the host's (vm_disklimits.go); the NIC's are
+	// always the host's.
+	rateLimits := vmRateLimitsFor(sandboxID)
 	if rateLimits.enabled() {
 		log.Printf("[host-agent] %s boot with rate limits: net=%d Mb/s each way, disk=%d MB/s %d IOPS each (0 = unlimited)",
 			sandboxID, rateLimits.NetMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)
@@ -6238,7 +6250,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// no-kvmapf (guestAsyncPFArg): see guestKernelCmdline.
 		// liveResizeCmdline: memory hotplug onlining, only on a boot that has
 		// a virtio-mem region (live_resize.go).
-		"--cmdline", guestKernelCmdline(netCmdline)+liveResizeCmdline(liveBoot),
+		"--cmdline", guestKernelCmdline(netCmdline, rateLimits)+liveResizeCmdline(liveBoot),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -8007,10 +8019,10 @@ func guestCmdlineExtra() string {
 // guestKernelCmdline is the kernel command line every cold boot gets.
 // netCmdline is the pt_ip/pt_gw/pt_mask triple. See the --cmdline comment in
 // startVM for why each token is there.
-func guestKernelCmdline(netCmdline string) string {
+func guestKernelCmdline(netCmdline string, lim vmRateLimits) string {
 	return "console=ttyS0 " + guestQuietArg() + "root=/dev/vda rw " + guestPanicArg() +
 		" clocksource=kvm-clock" + guestAsyncPFArg() + guestInitcallBlacklist + " init=/sbin/pt-init " + netCmdline +
-		guestSysctlArgs() + guestCmdlineExtra()
+		guestSysctlArgs(lim) + guestCmdlineExtra()
 }
 
 // guestInitcallBlacklist skips two built-in initcalls that cost every cold

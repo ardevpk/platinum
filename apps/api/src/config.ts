@@ -227,6 +227,11 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // schedBurstSpreadEnabled, ...) says what it turns on.
 const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread']);
 
+// One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
+// entry only (a tier never carries them). Stored values above the clamp are
+// accepted here and clamped by the resolver; the admin PATCH refuses them.
+const ORG_DISK_LIMIT_FIELDS = new Set(['vmDiskMBps', 'vmDiskIOPS']);
+
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
 // compatible for values already stored by a newer control plane.  A scoped
@@ -289,6 +294,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'mutRatePerS', 'mutBurst',
   // Long commands over one /exec for one org: flags.exec_long_stream, execLongStreamEnabled().
   'execLongStream',
+  // One org's own guest disk limits in place of each host's: orgDiskLimits().
+  'vmDiskMBps', 'vmDiskIOPS',
 ]);
 
 /**
@@ -412,6 +419,12 @@ export function validateOrgOverrides(v: unknown): string | null {
       if (field === 'spawnBurstQueue') {
         // One org's create burst waits for spawn slots with burst room (orgSpawnBurstQueue).
         if (typeof raw !== 'boolean') return `${at}.spawnBurstQueue must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (ORG_DISK_LIMIT_FIELDS.has(field)) {
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+          return `${at}.${field} must be a non-negative whole number, got ${j(raw)}`;
+        }
         continue;
       }
       if (field === 'residentialProvider') {
@@ -3109,6 +3122,59 @@ export function orgMaxApps(orgId: string): number {
 // override wins, else the tier's, else `def` (runners/vm.ts ORG_MAX_RUNNERS:
 // config.ts sits under everything, so the default is passed in). 0 is a real
 // value: no runners for this org. Never throws.
+/**
+ * The most one org's own disk limits may be (orgDiskLimits): far past what one
+ * host's NVMe does, so a typo cannot hand out an unbounded bucket.
+ */
+export const ORG_VM_DISK_MBPS_MAX = 5000;
+export const ORG_VM_DISK_IOPS_MAX = 500_000;
+
+/** One org's own guest disk limits, as a VM-booting host command carries them. */
+export type OrgDiskLimits = { mbps?: number; iops?: number };
+
+/**
+ * One org's own disk limits in place of each host's PT_VM_DISK_MBPS /
+ * PT_VM_DISK_IOPS (host-agent vm_disklimits.go): its vmDiskMBps (MB/s per
+ * guest disk) and vmDiskIOPS (operations/s per guest disk) from
+ * limits.org_overrides. Only the org's own entry counts, never its tier. A
+ * value clamps to ORG_VM_DISK_*_MAX; 0, a fraction or a non-number is unset
+ * (the host's own value for that field). undefined when the org sets neither,
+ * so its commands are unchanged. Never throws.
+ */
+export function orgDiskLimits(orgId: string | null | undefined): OrgDiskLimits | undefined {
+  if (!orgId) return undefined;
+  try {
+    const o = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId];
+    if (!o || typeof o !== 'object') return undefined;
+    const own = (k: string, max: number): number | undefined => {
+      const v = o[k];
+      return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? Math.min(v, max) : undefined;
+    };
+    const mbps = own('vmDiskMBps', ORG_VM_DISK_MBPS_MAX);
+    const iops = own('vmDiskIOPS', ORG_VM_DISK_IOPS_MAX);
+    if (mbps === undefined && iops === undefined) return undefined;
+    return { ...(mbps !== undefined ? { mbps } : {}), ...(iops !== undefined ? { iops } : {}) };
+  } catch { return undefined; }
+}
+
+// anyOrgDiskLimits' answer for the overrides map it last saw (the cached
+// object is replaced on every config load, so identity is its version).
+let diskLimitsSeen: { map: unknown; any: boolean } | undefined;
+
+/**
+ * Does any org have its own disk limits? Lets the enqueue path skip looking up
+ * a sandbox's org while no org uses the setting (the default). Never throws.
+ */
+export function anyOrgDiskLimits(): boolean {
+  let map: unknown;
+  try { map = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES); } catch { return false; }
+  if (diskLimitsSeen && diskLimitsSeen.map === map) return diskLimitsSeen.any;
+  const any = !!map && typeof map === 'object'
+    && Object.keys(map as Record<string, unknown>).some((org) => orgDiskLimits(org) !== undefined);
+  diskLimitsSeen = { map, any };
+  return any;
+}
+
 export function orgMaxRunners(orgId: string, def: number): number {
   try {
     const o = resolveOrgEntry(orgId) as { tier?: string; maxRunners?: unknown } | undefined;
@@ -3329,6 +3395,16 @@ export async function patchOrgOverride(
   if (typeof set.volMaxGiB === 'number' && (set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB
     || (set.volMaxGiB > VOL_GROW_MAX_GIB && !(VOL_SIZE_CLASSES_GIB as readonly number[]).includes(set.volMaxGiB)))) {
     throw new Error(`set.volMaxGiB must be at most ${VOL_GROW_MAX_GIB}, or exactly one of the size classes ${VOL_SIZE_CLASSES_GIB.filter((c) => c > VOL_GROW_MAX_GIB).join(', ')} GiB, got ${set.volMaxGiB}`);
+  }
+  // An org's own disk limits: a whole number above 0, at most the clamp. 0 is
+  // refused rather than stored: it would read as "the host's limits", which is
+  // what unsetting the field says.
+  for (const [field, max] of [['vmDiskMBps', ORG_VM_DISK_MBPS_MAX], ['vmDiskIOPS', ORG_VM_DISK_IOPS_MAX]] as const) {
+    const v = set[field];
+    if (v === undefined) continue;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || v > max) {
+      throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
+    }
   }
 
   // app_config is a GLOBAL table. This was the fourth writer of it still on the
