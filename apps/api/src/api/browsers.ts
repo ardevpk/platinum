@@ -5,10 +5,16 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
+import { browserFilesRoute } from './browserFiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
+import { browserExtensionsRoute } from './browserExtensions';
+import { EXTENSIONS_PER_BROWSER, extensionsForCreate } from '../browsers/extensions';
+import { CredentialRefs, NOT_ENABLED, browserCredentialUseRoute, browserCredentialsRoute, credentialsOn } from './browserCredentials';
+import { credentialIdsFor } from '../browsers/credentials';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
+import { browserEventsRoute } from './browserEvents';
 import { browsersEnabled } from '../config';
 import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
@@ -17,8 +23,10 @@ import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
-import { MetadataBody, metadataFilter } from '../browsers/metadata';
+import { MetadataBody, metadataFilter, reservedMetadataKeys, reservedMetadataRefusal } from '../browsers/metadata';
 import { START_URL_MAX_LENGTH } from '../browsers/startUrl';
+import { deleteRecording, getRecording, listRecordings } from '../browsers/recordings';
+import { internalAuth } from '../internalRequest';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -58,15 +66,30 @@ const CreateFields = z.object({
   start_url: z.string().min(1).max(START_URL_MAX_LENGTH).refine((u) => /^https?:\/\//i.test(u), { message: 'must be an http or https URL' }).optional(),
   // Sign every request the browser sends (browsers/webBotAuth.ts); widened below to take an org key.
   web_bot_auth: z.boolean().optional(),
+  // The browser clicks Cloudflare Turnstile and challenge checkboxes itself (browsers/guest/captcha-solver.cjs).
+  solve_captchas: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
+  record: z.boolean().optional(),
+  // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
+  // withViewport); bounds are checked by the create, which words them.
+  viewport: z.object({ width: z.number().int(), height: z.number().int() }).strict().optional(),
+  // Chrome extensions from the org's store (browsers/extensions.ts), loaded at Chromium's start.
+  extensions: z.array(z.string().min(1).max(64)).max(EXTENSIONS_PER_BROWSER).optional(),
+  // The org's login credentials it may sign in with (browsers/credentials.ts), by name or id.
+  // Restricted CDP only: left out, cdp_access is "restricted"; "full" with credentials is refused.
+  credentials: CredentialRefs.optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
 // (browsers/signingKeys.ts). Still strict: extend keeps the object's unknown-key refusal.
 const CreateBody = CreateFields.extend({ web_bot_auth: WebBotAuthBody.optional() });
 
-const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
+// `live`: the live template of that class (browsers/liveImage.ts), baked now when it has none,
+// whatever browsers.live_image says: the giga check browsers.live_image_randomness proves a host's
+// CPU vendor on it before the flag may take effect there.
+const TemplateBody = z.object({ headful: z.boolean().default(false), live: z.enum(['us-en-managed', 'us-en-bare']).optional() }).strict();
 
 const CdpBody = z.object({
   ttl_seconds: z.number().int().min(60).max(86400).default(DEFAULT_CDP_TTL_S),
@@ -110,6 +133,11 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
   .route('/signing-keys', browserSigningKeysRoute)
+  .route('/extensions', browserExtensionsRoute)
+  .route('/credentials', browserCredentialsRoute)
+  // A browser's downloads and uploads (browsers/files.ts).
+  .route('/', browserFilesRoute)
+  .route('/', browserCredentialUseRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');
@@ -119,6 +147,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    // `pt.compat.` metadata is the SDK compatibility layer's alone (browsers/metadata.ts), checked
+    // before the regional hop, so no region takes one from outside.
+    const reserved = reservedMetadataKeys(parsed.data.metadata);
+    if (reserved.length && !internalAuth(c.req.raw)) return c.json(reservedMetadataRefusal(reserved), 400);
     // A browser's row lives in its sandbox's region (db/ownership.ts), so a create that names a
     // region this control plane does not serve goes there whole, with the caller's own
     // credential, before anything is made here. The in-process sandbox create cannot forward it:
@@ -130,17 +162,49 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, extensions: extensionIds, credentials, ...input } = parsed.data;
+      // Saved logins ship off: an org without the grant may not name any.
+      if (credentials && !credentialsOn(auth)) throw new BrowserError(403, NOT_ENABLED.code, NOT_ENABLED.error);
+      // Credentials sign in where no CDP client can see (browsers/credentialGuest.ts), which only a
+      // restricted browser's filter guarantees. Checked, like a key, before anything is made.
+      if (credentials && input.cdp_access === 'full') {
+        throw new BrowserError(400, 'credentials_need_restricted_cdp',
+          'credentials sign in only on a browser with cdp_access "restricted": a full CDP client can read a filled field and the request that sends it. Leave cdp_access out, or set it to "restricted"');
+      }
+      // Nor where the display is captured: a headful browser's live view or a recording could show
+      // the username and the code while they are typed. `record` is #4031's create field.
+      if (credentials && input.headful) {
+        throw new BrowserError(400, 'credentials_not_on_headful', 'credentials are not offered on headful browsers yet: the display (live view, recordings) could show the username and the code while they are typed');
+      }
+      if (credentials && (parsed.data as Record<string, unknown>).record === true) {
+        throw new BrowserError(400, 'credentials_not_with_recording', 'credentials are not offered on a browser that records: a recording could show the username and the code while they are typed');
+      }
+      // Nor through a proxy the caller runs: a network path it controls is where a certificate check
+      // would be the only defence. The managed proxy only.
+      if (credentials && input.proxy && input.proxy.type !== 'managed') {
+        throw new BrowserError(400, 'credentials_need_managed_proxy', 'credentials sign in only without a proxy or through the managed proxy (type "managed"): a proxy you run sits on the path the password travels');
+      }
+      if (credentials) input.cdp_access = 'restricted';
+      const credentialIds = credentials ? await credentialIdsFor(auth, credentials) : undefined;
       // An org key is checked before anything is made: another org's or a retired one is refused here.
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
-      const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
-      await audit(c, 'browser.create', on(out.body.id, true));
+      // Extensions are the org's own, and none that could export cookies goes into a browser with
+      // restricted CDP or a sealed profile: refused here, before anything is made.
+      const extensions = extensionIds?.length
+        ? await extensionsForCreate(auth, extensionIds, { restricted: input.cdp_access === 'restricted', profileId: profile_id })
+        : undefined;
+      // Its pinned machine (fingerprint.ts Machine) comes from the same read: the create's own
+      // fingerprint.platform still wins over it for this browser.
+      const { pin, sealed, prepare } = profile_id ? await profileLoader(auth, profile_id) : { pin: null, sealed: false, prepare: undefined };
+      // The request's own signal: a create without an Idempotency-Key whose client disconnects
+      // before it answers is stopped and leaves nothing behind (browsers/service.ts abandon).
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds, sealed }, idemKey, c.req.raw.signal));
+      await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
     } catch (e) {
-      await audit(c, 'browser.create', on(null, false));
+      await audit(c, 'browser.create', { ...on(null, false), ...(parsed.data.solve_captchas ? { metadata: { solve_captchas: true, ...(e instanceof BrowserError ? { code: e.code } : {}) } } : {}) });
       if (e instanceof BrowserError) return refusal(c, e);
       throw e;
     }
@@ -189,6 +253,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /events and GET /:id/events (api/browserEvents.ts): before GET /:id, so /events is no browser id.
+  .route('/', browserEventsRoute)
+
   // Operator path for the pinned global template (the headful one with
   // {"headful": true}): admins only, and the templates route it drives refuses
   // a global build to anyone else as well.
@@ -200,7 +267,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = TemplateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const out = await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
+    const out = parsed.data.live
+      ? await (await import('../browsers/liveImage')).liveTemplateNow(parsed.data.live, auth)
+      : await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })
@@ -222,6 +291,22 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const v = await getBrowser(c.get('auth'), c.req.param('id'));
     return { ...v, handoff: await handoffField(v) };
   }))
+
+  // Session recordings (browsers/recordings.ts): newest first, `before` (a started_at) pages back.
+  .get('/:id/recordings', (c) => answer(c, async () => {
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
+    const before = c.req.query('before');
+    if (before !== undefined && Number.isNaN(Date.parse(before))) throw new BrowserError(400, 'bad_request', 'before must be a timestamp (a recording\'s started_at)');
+    return listRecordings(c.get('auth'), c.req.param('id'), limit, before);
+  }))
+  // One recording, with a URL to its MP4 that plays without a credential until url_expires_at.
+  .get('/:id/recordings/:rid', (c) => answer(c, () => getRecording(c.get('auth'), c.req.param('id'), c.req.param('rid'))))
+  .delete('/:id/recordings/:rid', async (c) => {
+    const id = c.req.param('id');
+    const res = await answer(c, () => deleteRecording(c.get('auth'), id, c.req.param('rid')));
+    await audit(c, 'browser.recording_delete', { ...on(id, res.status < 400), metadata: { recording_id: c.req.param('rid') } });
+    return res;
+  })
 
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');
