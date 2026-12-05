@@ -29,7 +29,7 @@
     {
       "id": "apps/api/src/compat/browsers (contractMore.test.ts with the four real SDKs and Playwright, routesMore.test.ts, kernel/browseruse/hyperbrowser/anchor map.test.ts, and #4053's files)",
       "kind": "unit",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 262 pass, 0 fail across 16 files (the 11 idleEnd.int tests skip there without a database; Playwright steps against Chromium 1255)",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 268 pass, 0 fail across 16 files (the 12 idleEnd.int tests skip there without a database; Playwright steps against Chromium 1255)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With createSession's soft-field fallback disabled (a vendor default the deployment does not serve is refused instead of dropped), contractMore.test.ts and routesMore.test.ts fail 13 of 35: every Browser Use create, every Anchor create, and the release and scope checks built on them."
@@ -37,10 +37,10 @@
     {
       "id": "apps/api/src/compat/browsers/idleEnd.test.ts, idleEnd.int.test.ts, heldActivity.test.ts (idle Kernel and Anchor sessions END; a socket held on any live process, a stale beat, a handoff, a claim re-check keep them; a process that cannot beat for 2 min closes what it holds)",
       "kind": "integration",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.test.ts src/compat/browsers/heldActivity.test.ts: 42 pass; DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.int.test.ts: 11 pass, 0 fail",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.test.ts src/compat/browsers/heldActivity.test.ts: 48 pass; DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.int.test.ts: 12 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Mutations each fail a test: no registry in the candidate SQL (int), no beat freshness gate, no health reset as new leader, beat chained behind the refresh pass (1,000 held, 2.9 s statements), passes asking while the beat fails, no self-fence, drop not waiting for a sent beat, tombstone overwritten (int), no SKIP LOCKED (int), no 503 when fenced, no handoff skip or delete mark (int)."
+      "without_change": "Mutations each fail a test: no registry in the candidate SQL (int), no beat freshness gate, no health reset as new leader, beat behind the refresh pass, no self-fence, fence or 503 for an unlooked-up plain sandbox, a late-committing beat not counted, no first-beat gate, drop not waiting for a sent beat, tombstone or seq overwritten (int), no SKIP LOCKED (int), no handoff skip (int)."
     },
     {
       "id": "apps/api/src/compat/browsers/routesMore.test.ts::Anchor profiles made from one session are capped where its end saves them",
@@ -77,9 +77,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "da44f6ec5a2e",
+      "commit": "8c3d43fecd6d",
       "result": "pass",
-      "detail": "Local: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; all 35 src/compat unit files ok one process per file under bun 1.4.2 (569 pass, 0 fail); idleEnd.int.test.ts 11 pass on its own migrated Postgres 18; src/*guard*.test.ts 103 pass; liveRelay, live and browser-lifetime tests 42 pass; apps/web unit 629 pass; giga discovery 1103 OK at daed4928181e.",
+      "detail": "Local: apps/api tsc clean but for the known main-only fingerprint.test.ts:143; full api-unit one process per file, 4 at a time (795 files, 9005 pass; src/compat 575 pass, 0 fail; 4 load timeouts outside this PR); idleEnd.int.test.ts 12 pass on its own Postgres 18; guards 103 pass; relay and lifetime tests 42 pass; apps/web 629 pass.",
       "source": "bunx tsc --noEmit -p apps/api; scripts/test-files.sh over src/compat; DATABASE_URL=(own database) bun test idleEnd.int.test.ts; bun test src/*guard*.test.ts; bun test src/browsers/liveRelay.test.ts src/browsers/live.revoke.test.ts src/browsers/liveScope.test.ts src/api/sandboxes.browser-lifetime.test.ts; cd apps/web && bun test test"
     }
   ],
