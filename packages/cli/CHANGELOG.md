@@ -35,6 +35,10 @@ The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576
   rows that carry every pair. Repeat the flag for more pairs.
 - `pt browser profile create <name> --sealed` and `pt browser profile seal <id>` make a sealed profile: browsers still load
   it and save to it, and `download` is refused for every key. `pt browser profile list` shows a `sealed` column.
+- Full browser profiles: `pt browser profile create <name> --full` and `pt browser save-profile <id> <profile-id> --full`
+  keep a browser's whole Chromium profile directory (IndexedDB, service workers, saved passwords) as versions;
+  `pt browser profile upload|download <id> <file> --archive` move a tar.zst of it; `pt browser profile versions <id>` and
+  `pt browser profile rollback <id> <version>` list and restore versions.
 
 ## 0.8.2
 

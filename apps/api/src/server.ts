@@ -59,6 +59,9 @@ import { volumeS3Front } from './api/volumeS3';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
+import { PROXY_HEADER } from './crossRegionProxy';
+import { RECORDING_FILE_PATH, readRecordingToken, recordingResponse } from './browsers/recordings';
+import { startRecordingKeeper } from './browsers/recordingCollect';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
@@ -86,12 +89,13 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
-import { cdpMessage, idleEndHold, liveUpgrade, retireLiveRelay, tagCdpSocket } from './browsers/liveRelay';
+import { cdpMessage, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
-import { startBrowserOrphanReaper, startBrowserTemplateKeeper } from './browsers/service';
+import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
+import { startBrowserTemplateCopies } from './browsers/regionCopies';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -140,7 +144,7 @@ import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
-import { isHomeRegion } from './cpRegion';
+import { isHomeRegion, PT_REGION } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
@@ -161,7 +165,7 @@ import { startResidentialRefill } from './residentialRefill';
 import { startResidentialHealthProbe } from './residentialHealth';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { orgRuntimes, workersGate } from './runtimeAccess';
-import { listRegions } from './regions';
+import { apiOriginForRegion, listRegions } from './regions';
 import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
@@ -1895,6 +1899,22 @@ app.post(`${PTXP_LINK_PATH}/check`, ptxpAgentLinkCheck);
 // src/workerStorage.ts.
 app.all(`${WORKER_STORAGE_PATH}/*`, (c: any) => handleWorkerStorage(c.req.raw));
 
+// Browser session recordings' MP4s — PUBLIC in the sense a live link is: the URL's token
+// (GET /v1/browsers/:id/recordings/:rid mints it, expiring) is the credential, so a <video>
+// element plays it without a header. A recording is read where it was recorded: a token naming
+// another region is answered by that region (browsers/recordings.ts).
+app.get(`${RECORDING_FILE_PATH}/:file`, async (c: any) => {
+  const m = /^(brec_[0-9A-Z]{26})\.mp4$/.exec(c.req.param('file'));
+  if (!m) return c.json({ error: 'no such recording', code: 'not_found' }, 404);
+  const token = c.req.query('t');
+  const claims = token ? readRecordingToken(token) : null;
+  if (claims?.g && claims.g !== PT_REGION && c.req.header(PROXY_HEADER) !== '1') {
+    const { forwardToRegion } = await import('./crossRegionProxy');
+    return forwardToRegion(c, apiOriginForRegion(claims.g));
+  }
+  return recordingResponse(m[1], token, c.req.header('range'), c.req.query('download') === '1');
+});
+
 app.use('/v1/*', authMiddleware);
 
 // Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))
@@ -3589,11 +3609,17 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
+startBrowserStaleStartSweep(() => regionLeader.isLeader());
+// Session recordings: the leader reads every running recorded browser's chunks out, settles open
+// recordings of browsers that stopped, and erases recordings past their retention (regional).
+startRecordingKeeper(() => regionLeader.isLeader());
 // Every browser kind's current template (browsers/service.ts): built at boot and checked every
 // 10 minutes while Browsers are on, so no create waits for a build. The home region's leader
 // only: the template catalogue is global, and a build stamps its host's region on the row,
 // which every create that names no region inherits.
 startBrowserTemplateKeeper(() => isHomeRegion() && regionLeader.isLeader());
+// Each region keeps its own copy of the current browser templates (browsers/regionCopies.ts).
+startBrowserTemplateCopies(() => regionLeader.isLeader());
 // Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.
@@ -3870,6 +3896,9 @@ const server = Bun.serve(scopeServe({
           // rebuilt Request returns false, passing req works). Header parsing
           // inside resolveSandboxWebSocketUpgrade uses mappedReq so it sees the
           // rewritten Host (and the stamped x-pt-peer-ip).
+          // A browser's display stream opens for a live link only, which this route never takes.
+          const screen = screenRefusal(mappedReq);
+          if (screen) return screen;
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
           const no = await tagCdpSocket(r.data); if (no) { r.data.release?.(); return no; }
@@ -3908,12 +3937,13 @@ const server = Bun.serve(scopeServe({
           // returns false, passing req works). Same pattern as the terminal
           // upgrade below. Header parsing inside resolveSandboxWebSocketUpgrade
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
-          // A live link's token is checked first and swapped for one of ours (browsers/liveRelay.ts).
+          // A live link's token is checked first and swapped for one of ours (browsers/liveRelay.ts);
+          // a browser's display stream opens for a live link only.
           const live = await liveUpgrade(reqWithPeer);
           if (live instanceof Response) return live;
           const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer);
           if (r.kind === 'response') return r.response;
-          const no = await tagCdpSocket(r.data, live?.link); if (no) { r.data.release?.(); return no; }
+          const no = await tagCdpSocket(r.data, live?.link, live ?? {}); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -4015,9 +4045,17 @@ const server = Bun.serve(scopeServe({
         const { eq } = await import('drizzle-orm');
         const [row] = await db.select({
           orgId: sandboxes.orgId, state: sandboxes.state, runtime: sandboxes.runtime, deletedAt: sandboxes.deletedAt,
+          metadata: sandboxes.metadata,
         }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
         const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
         if (refused) return refused;
+        // A sealed browser's sandbox gets no shell (browsers/sealedSandbox.ts); only browsers' sandboxes
+        // are asked, once ownership is proven above, and an unsealed one is recorded as touched.
+        const { browserSandboxSealed } = await import('./browsers/sealedSandbox');
+        if (await browserSandboxSealed(sandboxId, row!.metadata, { touch: true })) {
+          const sealedRefused = terminalPreflight(sandboxId, { ...row!, sealed: true }, auth, req.headers.get('upgrade'));
+          if (sealedRefused) return sealedRefused;
+        }
       }
       // The per-sandbox cap on long-held calls (sandboxHolds.ts). No Hono
       // limiter sees this branch, and each open costs two sandbox reads, a TLS
@@ -4464,6 +4502,13 @@ async function gracefulShutdown(signal: string) {
   } else {
     console.log(`[control-plane] drain complete`);
   }
+  // A browser create answered before its exit check (browsers.answer_at_restore) finishes the check
+  // after its response: wait for those too, within the same deadline, or the browser is left
+  // starting (reapStrandedStarts cleans it up later).
+  try {
+    const left = await drainBrowserFinishes(Math.max(0, deadline - Date.now()));
+    if (left) console.warn(`[control-plane] ${left} browser exit check(s) still running at exit`);
+  } catch {}
   // Bounded (it never throws, and gives up 1 s after it started): a dead
   // database leaves the row to go stale, as after a crash.
   await liveRetired;

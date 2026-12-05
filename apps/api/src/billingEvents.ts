@@ -22,7 +22,7 @@ export function decodeEventCursor(raw: string): EventCursor | null {
 const encodeEventCursor = (us: string | number, id: string) => Buffer.from(`${us}.${id}`).toString('base64url');
 
 /** The event_type of every volume meter event; size_class names the kind
- *  (volume, volume_snapshot, scratch, worker_storage), as in /v1/billing/usage. */
+ *  (volume, volume_snapshot, scratch, worker_storage, browser_recording), as in /v1/billing/usage. */
 const VOLUME_STORAGE_EVENT = 'volume.storage';
 
 /** A volume meter event's resource. null on a sandbox meter's event. */

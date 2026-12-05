@@ -103,6 +103,8 @@ A Browserbase context and a Steel profile are a Platinum browser [profile](../br
 - Browserbase: create a context, then pass `browserSettings.context: { id, persist: true }`.
 - Steel: pass `persistProfile: true` (a new profile is made) or `profileId`.
 
+A session from a saved context or profile presents the machine the profile was first saved from (see [Keep a profile on one machine](../browsers-profiles.md#keep-a-profile-on-one-machine)). `browserSettings.os` or `fingerprint.operatingSystems` sets the platform for that session only.
+
 Where the deployment saves a profile at every stop, the profile is saved when the session ends, by release or by timeout. Otherwise it is saved when you release the session. A Browserbase session with `persist: true` then needs `keepAlive: true`, and the create says so if it is missing. A save that fails still releases the session, and the release returns an error that names the profile.
 
 ## Browserbase reference

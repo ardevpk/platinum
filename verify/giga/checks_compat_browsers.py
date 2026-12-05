@@ -221,3 +221,66 @@ def kernel_browseruse_hyperbrowser_anchor_sdk(ctx):
     if len(r["passed"]) < MORE_MIN_ROWS:
         raise Fail(f"only {len(r['passed'])} rows ran; the flow stopped early: {' | '.join(tail)[:300]}")
     ctx.note(f"{len(r['passed'])} rows passed; {len(r['created'])} sessions made")
+
+
+def _vendor(key):
+    """The headers each vendor's SDK sends its API key in (compat/browsers/<vendor>/router.ts tokenHeaders)."""
+    return {"browserbase": {"X-BB-API-Key": key}, "steel": {"steel-api-key": key}}
+
+
+@check("compat.browserbase_steel_contract", "compat", kind="correctness", cost="light", serial=True)
+def browserbase_steel_contract(ctx):
+    """The Browserbase and Steel compat surfaces answer as their SDKs expect, and no browser is made: a context's round
+    trip (create, retrieve, delete) through /compat/browserbase, both session lists, an unsupported create field refused
+    by name before anything is made, and a wrong key refused with 401 in the vendor's own header."""
+    made = []
+
+    def call(vendor, method, path, body=None, key=None):
+        code, b, _ = ctx.req(method, f"/compat/{vendor}{path}", body, retry_503=False,
+                             headers=_vendor(key or ctx.t.key)[vendor])
+        if method == "POST" and path == "/v1/sessions" and code in (200, 201) and isinstance(b, dict) and b.get("id"):
+            made.append(b["id"])
+        return code, b
+
+    # Both may switch a global flag on for the check (and back), so the check is serial; it starts no browser, so it
+    # does not wait for a browser template.
+    with browsers_on(ctx, template=False), compat_on(ctx):
+        try:
+            code, b = call("browserbase", "POST", "/v1/contexts", {"name": f"giga-compat-{os.urandom(4).hex()}"})
+            pid = b.get("id") if isinstance(b, dict) else None
+            if code != 201 or not str(pid or "").startswith("bpf_"):
+                raise Fail(f"browserbase POST /v1/contexts -> {code}: {str(b)[:200]}")
+            try:
+                code, got = call("browserbase", "GET", f"/v1/contexts/{pid}")
+                if code != 200 or not isinstance(got, dict) or got.get("id") != pid:
+                    raise Fail(f"browserbase GET /v1/contexts/{pid} -> {code}: {str(got)[:200]}")
+            finally:
+                code, _ = call("browserbase", "DELETE", f"/v1/contexts/{pid}")
+                if code != 204:
+                    raise Fail(f"browserbase DELETE /v1/contexts/{pid} -> {code}")
+            code, gone = call("browserbase", "GET", f"/v1/contexts/{pid}")
+            if code != 404:
+                raise Fail(f"a deleted context still reads: GET /v1/contexts/{pid} -> {code}: {str(gone)[:160]}")
+            code, lst = call("browserbase", "GET", "/v1/sessions")
+            if code != 200 or not isinstance(lst, list):
+                raise Fail(f"browserbase GET /v1/sessions -> {code}: {str(lst)[:200]}")
+            code, lst = call("steel", "GET", "/v1/sessions")
+            if code != 200 or not isinstance(lst, dict) or not isinstance(lst.get("sessions"), list):
+                raise Fail(f"steel GET /v1/sessions -> {code}: {str(lst)[:200]}")
+            # Refused by name, before a browser is made (map.ts createBody).
+            code, err = call("browserbase", "POST", "/v1/sessions", {"browserSettings": {"blockAds": True}})
+            if code != 400 or "browserSettings.blockAds" not in str(err):
+                raise Fail(f"browserbase blockAds -> {code}, not a 400 naming browserSettings.blockAds: {str(err)[:200]}")
+            code, err = call("steel", "POST", "/v1/sessions", {"userAgent": "giga"})
+            if code != 400 or "userAgent" not in str(err):
+                raise Fail(f"steel userAgent -> {code}, not a 400 naming userAgent: {str(err)[:200]}")
+            for vendor in ("browserbase", "steel"):
+                code, err = call(vendor, "GET", "/v1/sessions", key="pt_live_gigawrongkey_" + os.urandom(8).hex())
+                if code != 401:
+                    raise Fail(f"{vendor} with a wrong key in its own header -> {code}, not 401: {str(err)[:160]}")
+        finally:
+            for bid in made:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", retry_503=False)
+    if made:
+        raise Fail(f"a refused create made a browser: {made}")
+    ctx.note("context round trip, both session lists, two refusals by name and two wrong keys answered as the SDKs expect")
