@@ -383,7 +383,7 @@ test.skipIf(!run || !pub)('policy and filter: a page off loopback gets neither u
 
 test.skipIf(!run)('policy: the create\'s proof passes only where the policy holds and the filter refuses the cookies', async () => {
   const exitOf = async (proxy: number, devtoolsPort: number, waitS: number) => {
-    const [, , , , js] = restrictedCdpProbeCmd(waitS);
+    const [, , , , js] = restrictedCdpProbeCmd(waitS, false);
     const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${proxy},C=${devtoolsPort};`)], { stdout: 'pipe', stderr: 'ignore' });
     const code = await p.exited;
     expect(await new Response(p.stdout).text()).toBe('');
@@ -535,7 +535,7 @@ test.skipIf(!run)('policy: the in-guest proof needs this filter generation answe
       env: { ...process.env, PT_PROXY_PORT: String(proxy), PT_CHROMIUM_PORT: String(devtoolsPort), PT_PROXY_HOST: '127.0.0.1',
         PT_CDP_FILTER_FILE: file, PT_BROWSER_CDP_ACCESS: 'restricted' } as Record<string, string>, stdout: 'ignore', stderr: 'ignore',
     }));
-    const [, , , , js] = restrictedCdpProbeCmd(8);
+    const [, , , , js] = restrictedCdpProbeCmd(8, false);
     const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${proxy},C=${devtoolsPort};`)], { stdout: 'pipe', stderr: 'ignore' });
     exits[label] = await p.exited;
   }

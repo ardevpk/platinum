@@ -340,7 +340,7 @@ async function upgradeStatus(url: string): Promise<string> {
 }
 /** The create's in-guest proof (image.ts restrictedCdpProbeCmd), pointed at a test guest's ports. */
 async function proofExit(url: string, waitS: number) {
-  const [, , , , js] = restrictedCdpProbeCmd(waitS);
+  const [, , , , js] = restrictedCdpProbeCmd(waitS, false);
   const { port } = new URL(url);
   const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${port},C=${guests.get(url)!.devtools};`)], { stdout: 'pipe', stderr: 'ignore' });
   const code = await p.exited;

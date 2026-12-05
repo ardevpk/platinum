@@ -99,7 +99,11 @@
  *  guest at a higher one (a newer control plane's, during a rolling deploy) is left as it is.
  *  A restricted client may ask for it (Platinum.restrictedGeneration, answered here), which is how
  *  a proof knows the filter it reached is this one. restrictedCdp.test.ts pins what it stands for. */
-const GENERATION = 3;
+const GENERATION = 4;
+/** The loopback port of the policy proof's TLS server (untrustedSite): Chromium connects to it from
+ *  the browser user's network rules, which let this port and two others through. PT_PROOF_PORT=0 in
+ *  a test that runs several guests in one namespace. */
+const PROOF_PORT = process.env.PT_PROOF_PORT === undefined ? 18121 : Number(process.env.PT_PROOF_PORT);
 const GENERATION_METHOD = 'Platinum.restrictedGeneration';
 
 /** Exact methods a client may send, by domain. */
@@ -404,7 +408,9 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   const p = m.params === undefined ? {} : m.params;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { reply: answer(id, m.sessionId, -32602, "'params' must be an object") };
   const check = policy.checks.get(m.method);
-  if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
+  let ok = true;
+  try { ok = !check || check(p, m, st); } catch (e) { if (e instanceof RangeError) return { reply: answer(id, m.sessionId, -32600, 'the message is nested too deeply') }; throw e; }
+  if (!ok) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
   if (m.method === 'Browser.setDownloadBehavior') {
     // Pinned: a client's path (Playwright sends one of its own machine's) is replaced.
     if (p.behavior === 'allow' || p.behavior === 'allowAndName') p.downloadPath = DOWNLOAD_DIR; else delete p.downloadPath;
@@ -412,7 +418,10 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), HISTORY);
   else if (m.method === 'Target.createBrowserContext') remember(st.asked, key(m.sessionId, id), CONTEXT);
   else if (SETTLES.has(m.method)) st.paused.delete(key(m.sessionId, p.requestId));
-  return { forward: JSON.stringify(m) };
+  // Deeply nested params make JSON.stringify throw a RangeError (stack depth): refused, never thrown.
+  let out;
+  try { out = JSON.stringify(m); } catch { return { reply: answer(id, m.sessionId, -32600, 'the message is nested too deeply') }; }
+  return { forward: out };
 }
 
 /** One Chromium answer to a command whose answer this connection waits to read (st.asked): a
@@ -588,8 +597,11 @@ function untrustedSite() {
   return new Promise((resolve, reject) => {
     const s = require('https').createServer(selfSignedCert(), (q, r) => r.end('untrusted'));
     s.on('tlsClientError', () => {});
-    s.on('error', reject);
-    s.listen(0, '127.0.0.1', () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() }));
+    // A port of its own that the guest's network rules let Chromium reach (image.ts restrictedNetScript);
+    // another is taken only when it is in use, as a test that runs several guests in one namespace does.
+    const up = () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() });
+    s.once('error', (e) => { if (e && e.code === 'EADDRINUSE' && PROOF_PORT) { s.removeAllListeners('error'); s.on('error', reject); s.listen(0, '127.0.0.1', up); } else reject(e); });
+    s.listen(PROOF_PORT, '127.0.0.1', up);
   });
 }
 /** On a certificate warning page: whether it offers a way past it ("true"/"false"), as its own
@@ -879,5 +891,5 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 
 module.exports = {
   relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
-  METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT, selfSignedCert, GENERATION, GENERATION_METHOD,
+  METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT, selfSignedCert, GENERATION, GENERATION_METHOD, PROOF_PORT,
 };
