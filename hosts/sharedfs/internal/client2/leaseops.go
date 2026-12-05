@@ -393,7 +393,7 @@ func (c *Client) leasedSetattr(req wire2.Req) (*wire2.Inode, bool, syscall.Errno
 
 // uploadAsync PUTs the chunks metad lacks from an in-memory snapshot; the
 // returned channel yields the result once.
-func (c *Client) uploadAsync(snap map[string][]byte) chan error {
+func (c *Client) uploadAsync(snap map[string][]byte, deltas map[string]chunkDelta) chan error {
 	ch := make(chan error, 1)
 	go func() {
 		if c.testNoUpload.Load() {
@@ -404,7 +404,8 @@ func (c *Client) uploadAsync(snap map[string][]byte) chan error {
 		// retried until it succeeds: the batch carrying the publish waits
 		// for it, and the bytes exist nowhere else
 		for try := 0; ; try++ {
-			err := c.uploadSnap(snap)
+			err := c.uploadSnap(snap, deltas)
+			deltas = nil // a retry sends whole chunks
 			if err == nil {
 				ch <- nil
 				return
@@ -421,7 +422,7 @@ func (c *Client) uploadAsync(snap map[string][]byte) chan error {
 	return ch
 }
 
-func (c *Client) uploadSnap(snap map[string][]byte) error {
+func (c *Client) uploadSnap(snap map[string][]byte, deltas map[string]chunkDelta) error {
 	{
 		ctx, cancel := context.WithTimeout(context.Background(), putMax(c))
 		defer cancel()
@@ -453,7 +454,19 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 					defer func() { <-sem; wg.Done() }()
 					cctx, cancel := context.WithTimeout(pctx, putMax(c))
 					tp := track("c:up_put")
-					e := c.st.putChunk(cctx, s, snap[s])
+					var e error
+					sent := false
+					if d, ok := deltas[s]; ok {
+						var old bool
+						if sent, old = c.st.putDelta(cctx, s, d, snap[s]); sent {
+							c.stats.deltaPuts.Add(1)
+						} else if old {
+							c.noDelta.Store(true) // whole chunks from now on
+						}
+					}
+					if !sent {
+						e = c.st.putChunk(cctx, s, snap[s])
+					}
 					tp.done()
 					cancel()
 					if e != nil {

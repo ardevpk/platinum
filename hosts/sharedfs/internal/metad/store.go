@@ -98,6 +98,9 @@ type ChunkStore struct {
 	arriving atomic.Int64
 	// fillWaits: upload batches sent because their fill time ran out
 	fillWaits atomic.Int64
+	// deltas: chunks stored from delta PUTs (delta.go); deltaHits: of
+	// those, bases found in memory; deltaRefused: deltas answered 409
+	deltas, deltaHits, deltaRefused atomic.Int64
 
 	// dirErr: chunk dirs whose fsync failed (mu). A failed fsync may drop
 	// the dir's unsynced entries and a later fsync returning 0 does not mean
@@ -808,5 +811,6 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(), "f2_adopted_chunks": s.adopted.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
 		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
-		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load(), "f2_fill_waits": s.fillWaits.Load()}
+		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load(), "f2_fill_waits": s.fillWaits.Load(),
+		"delta_puts": s.deltas.Load(), "delta_base_hits": s.deltaHits.Load(), "delta_refused": s.deltaRefused.Load()}
 }

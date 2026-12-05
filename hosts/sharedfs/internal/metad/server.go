@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -549,10 +550,33 @@ func (s *Server) httpHandler() http.Handler {
 			return
 		}
 		lift()
+		hdr := r.Header
+		delta := r.Header.Get(wire2.DeltaBaseHeader) != ""
+		if delta {
+			// ranges over a chunk this store holds (delta.go): 409 =
+			// send the whole chunk
+			raw, err := cs.applyDelta(r.Header.Get(wire2.DeltaBaseHeader), b)
+			if err != nil {
+				cs.deltaRefused.Add(1)
+				http.Error(w, "delta: "+err.Error(), http.StatusConflict)
+				return
+			}
+			b = dedupe.Encode(raw)
+			hdr = hdr.Clone()
+			hdr.Set("X-Sfs-Codec", "1") // b is its stored form
+		}
 		var fc *freshChunk
-		if b, fc, err = acceptChunk(sha, b, r.Header); err != nil {
+		if b, fc, err = acceptChunk(sha, b, hdr); err != nil {
+			if delta {
+				cs.deltaRefused.Add(1)
+				http.Error(w, "delta: "+err.Error(), http.StatusConflict)
+				return
+			}
 			http.Error(w, err.Error(), 400)
 			return
+		}
+		if delta {
+			cs.deltas.Add(1)
 		}
 		if r.Header.Get("X-Sfs-Replica") != "" {
 			err = cs.putLocalF(sha, b, false, false, fc)
@@ -560,6 +584,9 @@ func (s *Server) httpHandler() http.Handler {
 		} else {
 			err = cs.putReplicatedA(sha, b, false, fc, arrived)
 			w.Header().Set("X-Sfs-Durability", cs.Durability())
+			if err == nil && fc != nil {
+				cs.noteRaw(sha, fc.raw) // the base of this file's next delta
+			}
 		}
 		if errors.Is(err, ErrDiskLow) {
 			http.Error(w, err.Error(), http.StatusInsufficientStorage)
