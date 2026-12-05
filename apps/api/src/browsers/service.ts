@@ -31,7 +31,7 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAnswerAtRestoreOn, browserCamoWave3, browserDefaultPlatform, browserHumanLikeEnabled, cfgBool, cfgNumber, K } from '../config';
+import { browserAnswerAtRestoreOn, browserCamoWave3, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -924,6 +924,10 @@ type ExitOptions = {
   readonly sticky?: boolean;
   /** The exit race of this create (exitRace.ts), set once the sandbox exists; null without one. */
   readonly race?: { settled: Promise<ExitRaceSettled> | null };
+  /** The residential bytes saver (proxy.ts SAVER_SWITCHES) and its ad and tracker sub-flag (adHosts.ts),
+   *  decided once at the create so the env and any launch file carry the same switches. */
+  readonly saver?: boolean;
+  readonly ads?: boolean;
 };
 
 /**
@@ -948,6 +952,7 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
   const exit = r?.win && r.kept ? { ip: r.win.ip, country: r.win.country } : undefined;
   const applied = await applyProxy(sandboxId, proxy, {
     geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
+    saver: opts.saver ?? false, ads: opts.ads ?? false,
   });
   // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
   // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
@@ -1197,6 +1202,11 @@ async function initializeSteps(
     // redraws it); a place known at create, a country of one zone, or an exit in the zone drawn
     // keeps it as it started. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null;
+    // The residential bytes saver (proxy.ts SAVER_SWITCHES), for an org that has it: decided once, here,
+    // so the create's env and any launch file written later carry the same switches. Its ad and
+    // tracker sub-flag (adHosts.ts) writes the guest's /etc/hosts before the exit check.
+    const saver = proxy?.type === 'managed' && browserProxySaver(auth.orgId);
+    const ads = saver && browserProxySaverAds(auth.orgId);
     // A managed exit outside the country asked for is moved on from (exitSession.ts). A browser from
     // a profile starts on the exit its profile last kept in this country, and the exit it ends on
     // is the profile's from then on. One that found no exit in the country leaves the profile past
@@ -1212,7 +1222,7 @@ async function initializeSteps(
     // rotation and a profile's sticky session.
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
-      rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky,
+      rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky, saver, ads,
       race: { settled: null },
     };
     // The exit race (exitRace.ts): beside the sandbox create, so the create waits for none of it.
@@ -1244,7 +1254,7 @@ async function initializeSteps(
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: '3' } : {}),
-      ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
+      ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
       // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
       // the guest focuses the start page, presses like a mouse and starts headful Chromium sooner.
       ...(human ? { [HUMAN_ENV]: '1' } : {}),
@@ -1365,7 +1375,7 @@ async function initializeSteps(
         if (proxy) await proxyStep(sid, !quickProxy);
         // After the proxy's step, which may have written the launch flags: the extensions' switch
         // joins them. Without a flags file, Chromium's are the env's (a quick proxy's switches).
-        if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed') : [], restricted);
+        if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed', saver) : [], restricted);
       }, gone);
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

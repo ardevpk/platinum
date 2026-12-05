@@ -228,7 +228,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // camoWave3 turns camouflage wave 3 on or off for one org's new browsers (browserCamoWave3).
 // browserExitRace turns the exit race of a managed-proxy browser's create on or off for one org (browserExitRaceEnabled, flags.browser_exit_race).
 // browserHumanLike turns browsers that read like a person's on or off for one org (browserHumanLikeEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'browserHumanLike', 'browserAccounts', 'browserExitRace']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -286,6 +286,10 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Browsers: the residential bytes saver for one org, browserProxySaver(), and its ad and
+  // tracker sub-flag, browserProxySaverAds().
+  'proxySaver',
+  'proxySaverAds',
   // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
   'browserLiveImage',
   // Browsers: one org's restored managed-proxy creates answered before the exit check, browserAnswerAtRestoreOn().
@@ -1088,6 +1092,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'flags.browser_exit_race': { type: 'boolean', default: false, category: 'flags', description: 'Exit race for managed-proxy browsers (browsers/exitRace.ts), and a bounded exit check. On: a POST /v1/browsers with proxy {type: "managed"} and no profile_id asks the residential provider for fresh sessions from the control plane at the start of the create: two at once, two more after 1.5 s if neither answered. Through each it opens CONNECT + TLS to www.cloudflare.com:443 and GETs /cdn-cgi/trace (the exit\'s IP and country). The first answer from the asked country is the browser\'s exit (one from another country only when none from it answered); the others are closed and never used. Its answer is the exit check: exit_ip is always recorded and no lookup runs in the guest. No exit within 4 s fails the create with 502 proxy_exit_unreachable naming the country and what each try saw. It runs beside the restore; the host\'s first grant waits for the winner at most 4.5 s from the create\'s start. A browser from a saved profile keeps the profile\'s exit: its guest runs the lookup and the check side by side, each within 6 s, instead of one after the other with 15 s each. Measured on Dev 2026-12-05 (managed US, emulated with two browsers per race): keeping the faster of two exits cut the first navigation\'s commit p50 1717 -> 1165 ms headless, p90 9085 -> 2153 ms headful. Off (the default): every create keeps its own session and today\'s check. Per-org: limits.org_overrides[orgId].browserExitRace = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.browser_proxy_saver': { type: 'boolean', default: false, category: 'flags', description: 'Residential bytes saver for browsers on a managed proxy (browsers/proxy.ts SAVER_SWITCHES): Chromium starts with its own background fetches (the component updater and GCM, its push channel) pointed at a closed port in the guest, so they never cross the residential exit. Pages see the same browser: no Blink setting and no --disable-features (the template\'s own list stays the one Chromium keeps). Read at each create (the switches ride on the create\'s env), so it applies to browsers created after a change. OFF = every org, unless limits.org_overrides[orgId].proxySaver = true; ON = every org, unless that override is false.' },
+  'flags.browser_proxy_saver_ads': { type: 'boolean', default: false, category: 'flags', description: 'Sub-flag of the residential bytes saver (flags.browser_proxy_saver): a browser that has the saver also never sends requests to a built-in list of ad, ad-measurement and analytics-beacon hostnames (browsers/adHosts.ts). They resolve to an address inside the guest (its /etc/hosts), so the request fails at once and nothing crosses the residential exit. A page can tell those requests failed, as for any person\'s ad blocker, which is why it is a flag of its own. No effect without the saver. Read at each create. OFF = every org, unless limits.org_overrides[orgId].proxySaverAds = true; ON = every org, unless that override is false.' },
   'browsers.solve_captchas_per_hour': { type: 'number', default: 20, min: 0, max: 10000, category: 'limits', description: 'Browsers: how many browsers with solve_captchas one organization may create in any hour in a region (browsers/service.ts), deleted ones included; browsers live in their region\'s database, so each region counts its own. Past it a create answers 429 solve_captchas_rate_limited with Retry-After. Each such browser clicks at most 10 CAPTCHA checkboxes an hour (guest/captcha-solver.cjs), so this bounds an organization\'s clicks as well. 0 = no solve_captchas creates.' },
   'flags.browser_display_stream': { type: 'boolean', default: false, category: 'flags', description: 'A headful browser\'s display stream (browsers/rfbScope.ts, docs/internal/browser-live-view-display.md): a live link\'s screen_url, the whole window as RFB in a WebSocket for noVNC, which the dashboard and the live page show instead of CDP screencast frames (a key took 31 ms to reach the screen against 110 ms, about 32 frames a second against 13, on Dev). Off: POST /v1/browsers/:id/live-url answers screen_url null, the stream\'s path refuses every live link (verdict live-screen-off), and every view keeps the screencast. Headful browsers draw on the same display either way (Xvnc on a Unix socket in the guest). Per-org: limits.org_overrides[orgId].browserDisplayStream = true enables one org while this is off, false disables one org while it is on.' },
   'browsers.default_platform': { type: 'string', default: 'linux', validate: validateBrowserPlatform, category: 'limits', description: 'Browsers: the operating system a new browser\'s fingerprint presents (browsers/fingerprint.ts) when its create names no fingerprint.platform and its profile is pinned to none: linux (the default), windows or mac ("macos" is read as mac). Read at each create, and shown by GET /v1/browsers/limits as default_platform. A saved profile keeps the platform of the first browser saved into it (browser_profiles.fingerprint), so changing this never moves a saved login to another machine; profiles saved before the pin existed are pinned to linux (migration 0228). An explicit fingerprint.platform on a create always wins.' },
@@ -1624,6 +1630,8 @@ export const K = {
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSER_EXIT_RACE: 'flags.browser_exit_race',
+  BROWSER_PROXY_SAVER: 'flags.browser_proxy_saver',
+  BROWSER_PROXY_SAVER_ADS: 'flags.browser_proxy_saver_ads',
   BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
   BROWSER_HUMAN_LIKE: 'flags.browser_human_like',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
@@ -2594,6 +2602,38 @@ export function browserExitRaceEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.BROWSER_EXIT_RACE); } catch { return false; }
+}
+
+/**
+ * The residential bytes saver for an org's browsers on a managed proxy (browsers/proxy.ts
+ * SAVER_SWITCHES): its explicit `proxySaver` override, else flags.browser_proxy_saver (default
+ * off). `true` turns it on for one org while the flag is off; `false` keeps one org off while it
+ * is on. Read at each create only: the switches ride on the create's env, so a browser keeps what
+ * it was created with across pauses and resumes.
+ */
+export function browserProxySaver(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { proxySaver?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.proxySaver; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_PROXY_SAVER);
+}
+
+/**
+ * The saver's ad and tracker sub-flag (browsers/adHosts.ts): only for an org that has the saver
+ * (browserProxySaver), then its explicit `proxySaverAds` override, else
+ * flags.browser_proxy_saver_ads (default off). Read at each create.
+ */
+export function browserProxySaverAds(orgId: string | null | undefined): boolean {
+  if (!orgId || !browserProxySaver(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { proxySaverAds?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.proxySaverAds; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_PROXY_SAVER_ADS);
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */
