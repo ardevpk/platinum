@@ -154,7 +154,7 @@ dbTest('agent compat on: a restored create answers only after the in-guest CDP p
   expect(probeAnsweredAt[0]).toBeLessThanOrEqual(answeredAt);
 });
 
-dbTest('agent compat off (the default): a restored create answers without waiting for the probe; no env', async () => {
+dbTest('agent compat off (the default): a restored create answers without waiting for Chromium; no env', async () => {
   reset();
   await override(undefined);
   via = 'restore';
@@ -163,11 +163,12 @@ dbTest('agent compat off (the default): a restored create answers without waitin
   const r = await call('POST', '/v1/browsers', {});
   expect(r.status).toBe(201);
   expect(creates[0].envVars?.[AGENT_COMPAT_ENV]).toBeUndefined();
-  // Handed out while the probe (started, unawaited) is still waiting on Chromium.
-  expect(probeAnsweredAt).toHaveLength(0);
+  // Handed out once its proxy listens, with no CDP probe in the guest (service.ts: the restored path
+  // runs none beside Chromium's start; a read's own probe marks it answered).
   expect(Date.now() - t0).toBeLessThan(1500);
+  expect(steps.map((s) => s.op)).toEqual(['proxy-listening']);
   await Bun.sleep(1600);
-  expect(probeAnsweredAt).toHaveLength(1);
+  expect(probeAnsweredAt).toHaveLength(0);
 });
 
 dbTest('the org override off wins over the flag on', async () => {
