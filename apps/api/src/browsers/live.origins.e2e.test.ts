@@ -164,7 +164,7 @@ beforeAll(async () => {
 module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: async () => true }) };
 `);
   guests.restricted.port = await startGuest({ PT_BROWSER_CDP_ACCESS: 'restricted', PT_CDP_FILTER_FILE: only });
-});
+}, 60_000); // two Chromium starts: bun's 5 s hook default is short on a loaded CI box
 afterAll(() => {
   for (const p of procs) p.kill(9);
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
@@ -195,7 +195,7 @@ const attach = async (c: Client, targetId: string) => (await c.call('Target.atta
 const urlOf = async (agent: Client, targetId: string) => (await agent.call('Target.getTargetInfo', { targetId })).result?.targetInfo?.url as string;
 const pageCount = async (agent: Client) => ((await agent.call('Target.getTargets')).result?.targetInfos ?? []).filter((t: any) => t.type === 'page').length;
 const blockedUrls = (c: Client) => c.events.filter((e) => e.method === 'Platinum.navigationBlocked').map((e) => e.params.url as string);
-async function until(f: () => Promise<boolean> | boolean, ms = 3000) {
+async function until(f: () => Promise<boolean> | boolean, ms = 8000) {
   for (const end = Date.now() + ms; Date.now() < end;) { if (await f()) return true; await Bun.sleep(50); }
   return false;
 }
@@ -530,15 +530,19 @@ test.skipIf(!chrome)('adversarial: a service worker of another origin, history e
   await agent.call('Target.closeTarget', { targetId: inst });
   const { result: { targetId } } = await agent.call('Target.createTarget', { url: at(OTHER, '/plain') });
   const a = await attach(agent, targetId);
-  await until(async () => (await urlOf(agent, targetId)) === at(OTHER, '/plain'));
+  // Waits are long: a loaded CI box commits these pages seconds late, and the history below needs both.
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(OTHER, '/plain'), 15000)).toBe(true);
   await agent.call('Page.navigate', { url: at(GOOD, '/back') }, a);
-  await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/back'));
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/back'), 15000)).toBe(true);
   const drive = await cdp('drive', { origins: GOOD_ONLY() });
   const s = await attach(drive, targetId);
   // History: the entry on the other origin is refused, by the relay.
-  const h = await drive.call('Page.getNavigationHistory', {}, s);
-  const entry = (h.result.entries as any[]).find((e) => e.url === at(OTHER, '/plain'));
-  expect(entry).toBeDefined();
+  let entry: any;
+  expect(await until(async () => {
+    const h = await drive.call('Page.getNavigationHistory', {}, s);
+    entry = (h.result?.entries as any[] | undefined)?.find((e) => e.url === at(OTHER, '/plain'));
+    return !!entry;
+  }, 10000)).toBe(true);
   expect((await drive.call('Page.navigateToHistoryEntry', { entryId: entry.id }, s)).error?.message).toContain('allowed origins');
   bypass['history entry (Page.navigateToHistoryEntry)'] = 'refused by the relay: an entry on another origin is not a destination this link may open';
   // The page's own history.back() to it: no request when the back/forward cache restores it.
