@@ -12,7 +12,10 @@ import { hosts } from '../db/schema';
 import { K, setConfig } from '../config';
 import * as scheduler from '../scheduler';
 import * as orgPool from '../orgPool';
+import * as gateCache from '../creditGateCache';
 import { CREDIT_GATE_CACHE_MS } from '../creditGateCache';
+import * as residency from '../templateResidency';
+import { invalidateOrgSuspension } from '../orgSuspension';
 import { lookupTemplate } from '../templateLookup';
 import { notifyCommand } from '../sandboxEvents';
 import { flushAudit } from '../audit';
@@ -283,4 +286,59 @@ dbTest('fork: the same rows and host command as without the setting', async () =
     const row = (r: any) => ({ ...r.row, metadata: Object.keys(r.row.metadata).sort() });
     expect(row(runs.true)).toEqual(row(runs.false));
   } finally { loop = false; await standIn; }
+});
+
+dbTest('a suspension written elsewhere refuses within CREDIT_GATE_CACHE_MS of the cached admit\'s query (postpaid org); one this process writes refuses at once', async () => {
+  await setting(true);
+  await pg`UPDATE bauth_organization SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"postpaid": "true"}'::jsonb WHERE id = ${org}`;
+  const suspend = () => pg`INSERT INTO org_suspensions (org_id, reason, suspended_by, expires_at) VALUES (${org}, 'frt test', 'frt', now() + interval '1 hour')
+    ON CONFLICT (org_id) DO UPDATE SET expires_at = excluded.expires_at`;
+  const lift = () => pg`DELETE FROM org_suspensions WHERE org_id = ${org}`;
+  try {
+    // Another control plane suspends: only the bound protects this one.
+    gateCache.forgetCreditGate(org);
+    const t0 = performance.now();
+    expect((await createCold()).status).toBe(201);  // the admit, its query sent after t0
+    await suspend();
+    let refusedAt = -1, admitted = 0;
+    while (performance.now() - t0 < CREDIT_GATE_CACHE_MS + 1_000) {
+      const r = await createCold();
+      if (r.status === 201) { admitted++; await Bun.sleep(100); continue; }
+      expect(r.status).toBe(403);
+      expect(await r.json()).toMatchObject({ code: 'organization_suspended' });
+      refusedAt = performance.now() - t0;
+      break;
+    }
+    expect(refusedAt).toBeGreaterThan(0);
+    expect(refusedAt).toBeLessThanOrEqual(CREDIT_GATE_CACHE_MS + 150);
+    await lift(); invalidateOrgSuspension(org);
+    // This process suspends (invalidateOrgSuspension, as admin.ts and abuseResponse.ts do): refused at once.
+    expect((await createCold()).status).toBe(201);
+    expect((await createCold()).status).toBe(201);  // served from the admit
+    await suspend(); invalidateOrgSuspension(org);
+    expect((await createCold()).status).toBe(403);
+  } finally {
+    await lift(); invalidateOrgSuspension(org);
+    await pg`UPDATE bauth_organization SET metadata = metadata - 'postpaid' WHERE id = ${org}`;
+  }
+});
+
+dbTest('p_credit never reuses an early cached answer past CREDIT_GATE_CACHE_MS of its query, however recent the request', async () => {
+  await setting(true);
+  const balance = (micros: number) => pg`UPDATE credit_accounts SET balance_micros = ${micros} WHERE org_id = ${org}`;
+  const real = residency.residencyFor;
+  try {
+    gateCache.forgetCreditGate(org);
+    expect((await createCold()).status).toBe(201);  // the admit's query: t0
+    await Bun.sleep(700);                            // young: the next create's early answer is this admit
+    await balance(0);
+    // The create takes 1.5 s between its early answer and p_credit (an inline
+    // build or a slow residency read does): the admit is ~2.2 s old by then.
+    const slow = spyOn(residency, 'residencyFor').mockImplementation(async (...a: any[]) => { await Bun.sleep(1_500); return (real as any)(...a); });
+    try {
+      const r = await createCold();
+      expect(r.status).toBe(402);
+      expect(await r.json()).toMatchObject({ code: 'insufficient_credits' });
+    } finally { slow.mockRestore(); }
+  } finally { await balance(1_000_000_000_000); }
 });

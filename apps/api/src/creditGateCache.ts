@@ -3,10 +3,10 @@
 // default). The gate itself, and every caller without the setting, stay in
 // billingGate.ts, unchanged.
 //
-// billingGate is read through its namespace, not a named import: unit tests
-// that replace that module with a partial mock (mock.module) keep loading every
-// route that imports this one, and only a call with the setting on reaches it.
-import * as billingGate from './billingGate';
+// No static runtime import: billingGate is loaded on the first query. The
+// suspension and tombstone memos (orgSuspension.ts, orgTombstone.ts) call
+// forgetCreditGate, and their importers, unit tests with partial module mocks
+// among them, must not pull the gate's own dependencies in with them.
 import type { GateBlockReason } from './billingGate';
 
 // ── THE ADMIT CACHE (org setting spawnFewerRoundTrips; off by default) ─────────
@@ -21,29 +21,40 @@ import type { GateBlockReason } from './billingGate';
 // never kept (the next create asks again, so an org that pays is admitted at
 // once), and neither is the fail-open null of a failed lookup.
 //
-// THE BOUND. A kept admit is served for CREDIT_GATE_CACHE_MS from the moment its
-// query was SENT, never longer. Once it is half that old, the next create that
+// THE BOUND, END TO END. An answer is aged from the moment its query was SENT,
+// never from when a request received it: gateAt() hands every caller that time
+// (askedAt), and POST /v1/sandboxes reuses an early answer at its p_credit gate
+// only while it is younger than CREDIT_GATE_REUSE_MS (= this bound) from there.
+// So a create, clone or fork is admitted by a database answer at most
+// CREDIT_GATE_CACHE_MS old, which is the same 2 s a create already reused its
+// own early answer for. Once a kept admit is half that old, the next call that
 // uses it also sends a fresh query in the background; a refusal from that query
-// removes the admit at once. So an org that runs out, is suspended or is deleted
-// is refused within CREDIT_GATE_CACHE_MS of the change, on every control plane
-// (each keeps its own). That is the same 2 s POST /v1/sandboxes already reuses
-// its own early answer for (CREDIT_GATE_REUSE_MS), and the reaper's grace window
-// covers the gate-then-debit race exactly as it does for an answer that is 2 s
-// old. An answer is applied only if no newer one has been: a slow admit can never
-// overwrite a newer refusal.
+// removes the admit at once. An org that runs out, is suspended (postpaid orgs
+// included: for them suspension is the only refusal) or is deleted is therefore
+// refused within CREDIT_GATE_CACHE_MS of the change on every control plane (each
+// keeps its own), and at once on the one that wrote the suspension, tombstone or
+// postpaid change: those writers call forgetCreditGate (orgSuspension.ts
+// invalidateOrgSuspension, orgTombstone.ts invalidateOrgTombstone, admin.ts's
+// postpaid route). forget leaves a marker, so an admit whose query was sent
+// before it can never come back. The reaper's grace window covers the
+// gate-then-debit race exactly as it does for any answer that old. An answer is
+// applied only if no newer one has been: a slow admit never overwrites a newer
+// refusal.
 //
-// Callers use it only for an org with the setting (spawnFewerRoundTripsEnabled)
-// and call creditGateBlockReason, unchanged, for every other org.
+// Callers use it only for an org with the setting (spawnFewerRoundTripsEnabled,
+// read once by the route) and call creditGateBlockReason, unchanged, for every
+// other org.
 export const CREDIT_GATE_CACHE_MS = 2_000;
 const CREDIT_GATE_CACHE_MAX_ORGS = 10_000;
 
 export function createCreditGateCache(
-  ask: (orgId: string) => Promise<{ reason: GateBlockReason | null; looked: boolean }> = (orgId) => billingGate.creditGateAnswer(orgId),
+  ask: (orgId: string) => Promise<{ reason: GateBlockReason | null; looked: boolean }> = (orgId) => import('./billingGate').then((g) => g.creditGateAnswer(orgId)),
   now: () => number = () => performance.now(),
+  wall: () => number = () => Date.now(),
 ) {
-  // Per org: when the newest APPLIED answer's query was sent, and whether it admitted.
+  // Per org: when the newest APPLIED answer's query was sent (or forget ran), and whether it admitted.
   const last = new Map<string, { sentAt: number; admit: boolean; refreshing: boolean }>();
-  const query = async (orgId: string): Promise<GateBlockReason | null> => {
+  const query = async (orgId: string): Promise<{ reason: GateBlockReason | null; sentAt: number }> => {
     const sentAt = now();
     let a: { reason: GateBlockReason | null; looked: boolean };
     try { a = await ask(orgId); }
@@ -56,9 +67,10 @@ export function createCreditGateCache(
       // A failed lookup applies as "not an admit": nothing may be reused from it.
       last.set(orgId, { sentAt, admit: a.looked && a.reason === null, refreshing: false });
     } else if (cur) cur.refreshing = false;
-    return a.reason;
+    return { reason: a.reason, sentAt };
   };
-  async function gate(orgId: string): Promise<GateBlockReason | null> {
+  /** The answer, and the wall-clock time (ms) its query was sent. */
+  async function gateAt(orgId: string): Promise<{ reason: GateBlockReason | null; askedAt: number }> {
     const cur = last.get(orgId);
     const age = cur ? now() - cur.sentAt : Infinity;
     if (cur?.admit && age < CREDIT_GATE_CACHE_MS) {
@@ -66,12 +78,23 @@ export function createCreditGateCache(
         cur.refreshing = true;
         query(orgId).catch(() => {});
       }
-      return null;
+      return { reason: null, askedAt: wall() - age };
     }
-    return query(orgId);
+    const r = await query(orgId);
+    return { reason: r.reason, askedAt: wall() - (now() - r.sentAt) };
   }
-  return { gate, forget: (orgId: string) => { last.delete(orgId); }, size: () => last.size };
+  return {
+    gateAt,
+    gate: async (orgId: string) => (await gateAt(orgId)).reason,
+    // A marker, not a delete: an admit whose query was sent before this is never applied.
+    forget: (orgId: string) => { last.set(orgId, { sentAt: now(), admit: false, refreshing: false }); },
+    size: () => last.size,
+  };
 }
 const creditGateCache = createCreditGateCache();
 /** creditGateBlockReason for a create, clone or fork of an org with spawnFewerRoundTrips: see THE ADMIT CACHE above. */
 export const creditGateCached = creditGateCache.gate;
+/** creditGateCached, with the wall-clock time (ms) the answering query was sent: age a reuse from there. */
+export const creditGateCachedAt = creditGateCache.gateAt;
+/** This process just wrote something the gate reads for the org (a suspension, a tombstone, postpaid): drop its admit. */
+export const forgetCreditGate = creditGateCache.forget;

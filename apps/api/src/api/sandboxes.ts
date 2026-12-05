@@ -157,7 +157,7 @@ import { holdStream, streamsFinishing } from '../streamHolds';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
-import { creditGateCached } from '../creditGateCache';
+import { creditGateCached, creditGateCachedAt } from '../creditGateCache';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
@@ -4579,10 +4579,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // with spawnFewerRoundTrips (config.ts flags.spawn_fewer_round_trips) is
     // keyed on this one answer, so a flip mid-request cannot mix the two paths.
     const fewerRoundTrips = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId);
-    const creditGateAsked = createOpening?.creditAsked ?? Date.now();
+    // When the answer's query was SENT (wall ms): every reuse below is aged from
+    // here. A cached answer (fewerRoundTrips) was sent before this request, and
+    // says when (creditGateCachedAt), so the 2 s bound holds end to end.
+    let creditGateAsked = createOpening?.creditAsked ?? Date.now();
     const creditGateEarly = auth.role !== 'admin'
       ? (createOpening ? createOpening.credit()
-        : fewerRoundTrips ? creditGateCached(auth.orgId) : creditGateBlockReason(auth.orgId)) : Promise.resolve(null);
+        : fewerRoundTrips ? creditGateCachedAt(auth.orgId).then((a) => { creditGateAsked = a.askedAt; return a.reason; })
+        : creditGateBlockReason(auth.orgId)) : Promise.resolve(null);
     creditGateEarly.catch(() => {}); // a refusal above the gates never reads it
     // Volumes: parsed and validated before anything is reserved. Resolving them
     // to images (and building a sub_path image) happens just before the spawn
@@ -5511,8 +5515,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // implies paying would fix it. One query, two distinct answers.
     // The early answer stands unless this request has run long enough (an inline
     // image build) for the balance to have moved since: then ask again.
+    // With fewerRoundTrips the early answer is judged once it has arrived (its
+    // send time comes with it) and is never reused past CREDIT_GATE_REUSE_MS of
+    // that send; an older one asks again, through the cache, which serves
+    // nothing older either.
     const gateReason = auth.role !== 'admin'
-      && await (Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS ? creditGateEarly : creditGateBlockReason(auth.orgId));
+      && await (fewerRoundTrips
+        ? creditGateEarly.then((r) => (Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS ? r : creditGateCached(auth.orgId)))
+        : Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS ? creditGateEarly : creditGateBlockReason(auth.orgId));
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
