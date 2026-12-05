@@ -210,7 +210,7 @@ dbTest('a failed start records created, then failed with the reason, once; never
   bootState = 'failed-start';
   try {
     const r = await call(orgA, 'POST', '/v1/browsers', { name: 'events-failed' });
-    expect(r.status).toBe(502);
+    expect(r.status).toBe(500);
   } finally { bootState = 'running'; }
   const [row] = await pg`SELECT id, last_error FROM browsers WHERE org_id = ${orgA} AND name = 'events-failed'`;
   const got = await eventsOf(orgA, row.id);
@@ -389,7 +389,7 @@ dbTest('after browser.ready, a create fails the browser only when its sandbox fa
   // The sandbox failed between the CDP probe and the final read: browser.failed, cleaned up.
   onProbe = async (sid) => { await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${sid}`; };
   const broken = await call(orgA, 'POST', '/v1/browsers', { name: 'events-after-ready-broken' });
-  expect(broken.status).toBe(502);
+  expect(broken.status).toBe(500);
   const b = await rowOf('events-after-ready-broken');
   const brokenEvents = await eventsOf(orgA, b.id);
   expect(brokenEvents.map((e) => [e.seq, e.type, e.status])).toEqual([
@@ -434,7 +434,7 @@ dbTest('a create past its deadline fails itself: browser.failed, its sandbox del
   let r;
   try { r = await call(orgA, 'POST', '/v1/browsers', { name: 'events-deadline' }); }
   finally { service.__setCreateDeadlineForTests(); }
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.error).toContain('not ready within');
   const [row] = await pg`SELECT id, sandbox_id, failed_at, ready_at FROM browsers WHERE org_id = ${orgA} AND name = 'events-deadline'`;
   expect(row.failed_at).not.toBeNull();
@@ -506,7 +506,7 @@ dbTest('a browser marked failed while its sandbox is being created records no br
     expect(await service.failStaleStarts()).toContain(id);
   };
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'events-failed-during-create' });
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect((await eventsOf(orgA, browserId)).map((e) => [e.seq, e.type])).toEqual([[1, 'browser.failed']]);
   // The sandbox the create made anyway is cleaned up.
   const live = await pg`SELECT id FROM sandboxes WHERE metadata->>'browser_id' = ${browserId} AND deleted_at IS NULL`;
