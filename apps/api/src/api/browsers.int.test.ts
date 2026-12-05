@@ -588,7 +588,7 @@ dbTest('browsers.answer_at_restore: a restored managed create answers before its
     expect(r.body.status).toBe('starting');
     expect(r.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
     expect(r.body.proxy.exit_ip).toBeNull();
-    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
     // The hold went in with the one listening check, before the answer, and is still in.
     expect(listenCmds.length).toBe(1);
     expect(listenCmds[0]).toContain(': >/var/lib/pt-browser-launch/exit-hold.new');
@@ -611,7 +611,7 @@ dbTest('browsers.answer_at_restore: a restored managed create answers before its
     // A dead exit: the create has answered, so the held clients are refused with the check's code,
     // and the browser fails and loses its sandbox, as a failed create does.
     guestCalls.length = 0;
-    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}'; fallbackAnswer = '{"ok":false,"error":"timeout"}';
     probeGate = new Promise((r) => { open = r; });
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'early-dead', proxy: { type: 'managed', country: 'de' } });
     expect([dead.status, dead.body.status]).toEqual([201, 'starting']);
@@ -632,7 +632,7 @@ dbTest('browsers.answer_at_restore: a restored managed create answers before its
       // The answer won the race: the check fails after it, as above.
       expect(await eventually(() => holdRefused(deadFast.body.sandbox_id) === 'proxy_exit_unreachable')).toBe(true);
     } else {
-      expect([deadFast.status, deadFast.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+      expect([deadFast.status, deadFast.body.code]).toEqual([500, 'proxy_exit_unreachable']);
     }
     await eventually(async () => (await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead-fast' AND failed_at IS NOT NULL`)[0].n === 1);
     await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'early-dead-fast'`;
@@ -659,7 +659,7 @@ dbTest('browsers.answer_at_restore: a restored managed create answers before its
     open(); probeGate = null;
     via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
     proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
-    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}'; fallbackAnswer = '{"ok":true,"status":200,"body":null}';
     await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
     // Never another test's "failed browser", whatever this one stopped at.
     await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name LIKE 'early%'`;
@@ -673,14 +673,14 @@ async function earlyOn() {
   bootState = 'running'; via = 'restore'; cdpUp = false; listening = true; switchesSeen = true;
   guestCalls.length = 0; listenCmds.length = 0; releaseFailures = 0;
   proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.31","country":"DE","timezone":"Europe/Berlin"}}';
-  exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  exitCheckAnswer = '{"ok":true,"status":200,"body":null}'; fallbackAnswer = '{"ok":true,"status":200,"body":null}';
 }
 async function earlyOff() {
   probeGate = null; releaseFailures = 0; deleteFailures = 0; EARLY_CHECK.capMs = 25_000;
   STRANDED.batch = 50; STRANDED.cleanupTries = 5; resetStrandedLeft();
   via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
   proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
-  exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  exitCheckAnswer = '{"ok":true,"status":200,"body":null}'; fallbackAnswer = '{"ok":true,"status":200,"body":null}';
   await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, false, 'browsers.int.test'); await loadConfig();
   await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name LIKE 'hard-%'`;
 }
@@ -744,7 +744,7 @@ dbTest('answer_at_restore: a proxy that does not listen in time: the hold is dro
     expect(ops.filter((o) => o === 'drop').length).toBe(2);
     expect(ops).not.toContain('release');
     // Had its control plane died before the ready mark, the reaper would not take it for a passed check.
-    await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '6 minutes' WHERE id = ${r.body.id}`;
+    await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '16 minutes' WHERE id = ${r.body.id}`;
     const out = await reapStrandedStarts();
     expect(out.ready).not.toContain(r.body.id);
     expect(out.failed).toContain(r.body.id);
@@ -764,9 +764,9 @@ dbTest('answer_at_restore: the before-answer and after-answer paths make the sam
     expect(exitOps(on.body.sandbox_id).length).toBeGreaterThan(0);
     expect(exitOps(on.body.sandbox_id)).toStrictEqual(exitOps(off.body.sandbox_id));
     // And with a dead exit, the same calls before failing.
-    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}'; fallbackAnswer = '{"ok":false,"error":"timeout"}';
     const offDead = await managedDe('hard-same-off-dead');
-    expect([offDead.status, offDead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect([offDead.status, offDead.body.code]).toEqual([500, 'proxy_exit_unreachable']);
     const offSid = (await pg`SELECT sandbox_id FROM browsers WHERE org_id = ${orgA} AND name = 'hard-same-off-dead'`)[0].sandbox_id;
     await setConfig(K.BROWSERS_ANSWER_AT_RESTORE, true, 'browsers.int.test'); await loadConfig();
     let open = () => {};
@@ -800,7 +800,7 @@ dbTest('answer_at_restore: a late failure is audited as a failed browser.create'
   await earlyOn();
   let open = () => {};
   try {
-    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}'; fallbackAnswer = '{"ok":false,"error":"timeout"}';
     probeGate = new Promise((r) => { open = r; });
     const r = await managedDe('hard-audit');
     expect(r.status).toBe(201);
@@ -839,7 +839,7 @@ dbTest('stranded starts: released or checked-but-held is made ready, unchecked h
     const plain = await managedDe('hard-strand-plain');
     expect(plain.body.status).toBe('running');
     const strand = [released, checked, held, silent, raced, plain];
-    for (const b of strand) await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '6 minutes' WHERE id = ${b.body.id}`;
+    for (const b of strand) await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '16 minutes' WHERE id = ${b.body.id}`;
     expect((await pg`SELECT proxy->>'exit_ip' AS ip FROM browsers WHERE id = ${checked.body.id}`)[0].ip).toBe('198.51.100.31');
     expect((await pg`SELECT proxy->>'exit_ip' AS ip FROM browsers WHERE id = ${held.body.id}`)[0].ip).toBeNull();
     silentGuests.add(silent.body.sandbox_id);
@@ -875,6 +875,7 @@ dbTest('stranded starts: released or checked-but-held is made ready, unchecked h
 
 const sbxState = async (sid: string) => (await pg`SELECT state FROM sandboxes WHERE id = ${sid}`)[0].state;
 const deletesOf = (sid: string) => calls.filter((c) => c.method === 'DELETE' && c.path === `/${sid}`).length;
+// A stranded start is one past STARTING_STALE_MS (a create may run CREATE_DEADLINE_MS, 10 min, and its failure gets 5 more): 16 min is stale, 6 is a live create.
 const stranded = async (b: { body: any }, minutesAgo: number) =>
   pg`UPDATE browsers SET ready_at = NULL, created_at = now() - make_interval(mins => ${minutesAgo}) WHERE id = ${b.body.id}`;
 
@@ -886,7 +887,7 @@ dbTest('stranded starts: oldest first, and one left for later does not take the 
     probeGate = new Promise((r) => { open = r; });
     const older = await managedDe('hard-starve-silent');
     const newer = await managedDe('hard-starve-held');
-    await stranded(older, 8); await stranded(newer, 6);
+    await stranded(older, 18); await stranded(newer, 16);
     silentGuests.add(older.body.sandbox_id);
     const first = await reapStrandedStarts();
     expect(first).toEqual({ ready: [], failed: [], skipped: [older.body.id] });
@@ -904,7 +905,7 @@ dbTest('a cleanup that did not land is retried on the next pass and audited once
     // The stranded-start reaper fails a browser; its first delete is refused.
     probeGate = new Promise((r) => { open = r; });
     const reaped = await managedDe('hard-retry-reaped');
-    await stranded(reaped, 6);
+    await stranded(reaped, 16);
     deleteFailures = 1;
     expect((await reapStrandedStarts()).failed).toEqual([reaped.body.id]);
     expect(await sbxState(reaped.body.sandbox_id)).toBe('running');
@@ -912,7 +913,7 @@ dbTest('a cleanup that did not land is retried on the next pass and audited once
     open(); probeGate = null;
     expect(await drainBrowserFinishes(5000)).toBe(0);
     // An early answer whose check fails; its delete is refused too.
-    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}'; fallbackAnswer = '{"ok":false,"error":"timeout"}';
     probeGate = new Promise((r) => { open = r; });
     const late = await managedDe('hard-retry-late');
     deleteFailures = 1;
@@ -940,7 +941,7 @@ dbTest('a cleanup that never lands stops after its tries and audits that it gave
     STRANDED.cleanupTries = 3;
     probeGate = new Promise((r) => { open = r; });
     const never = await managedDe('hard-giveup');
-    await stranded(never, 6);
+    await stranded(never, 16);
     const sid = never.body.sandbox_id;
     deleteFailures = 1000;
     expect((await reapStrandedStarts()).failed).toEqual([never.body.id]);
@@ -1460,11 +1461,13 @@ dbTest('a profile\'s timezone stays with its exit: a failed lookup keeps the zon
   const [z1, z2] = ['America/Chicago', 'America/Denver', 'America/Los_Angeles'].filter((z) => z !== seeded);
   const ok = (ip: string, tz: string, country = 'US') => JSON.stringify({ ok: true, status: 200, body: { ip, country, timezone: tz } });
   const RATE_LIMITED = '{"ok":true,"status":429,"body":null}';
+  // A lookup that names the exit's country and no zone (a managed US exit is placed in the US, so served; its zone is not known).
+  const noZone = (ip: string) => JSON.stringify({ ok: true, status: 200, body: { ip, country: 'US' } });
   /** One create of the profile behind the managed US proxy: the zone its page runs, and the answer's. */
-  const create = async (lookup: string) => {
+  const create = async (lookup: string, proxy: Record<string, unknown> = { type: 'managed', country: 'US' }) => {
     guestCalls.length = 0; calls.length = 0;
     proxyAnswer = lookup;
-    const r = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    const r = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy });
     expect(r.status).toBe(201);
     const relaunch = launched('/pt-browser-launch/fp');
     const page = relaunch ? fpOf(relaunch.body!) : fpOf(createEnv().PT_BROWSER_FP);
@@ -1492,19 +1495,29 @@ dbTest('a profile\'s timezone stays with its exit: a failed lookup keeps the zon
     const [sessions] = await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`;
     expect(Object.keys(sessions.exit_zones).sort()).toEqual([expect.stringMatching(/^custom:[0-9a-f]{16}:US$/), 'managed:US']);
     expect(sessions.exit_zones['managed:US']).toMatchObject({ ip: '198.51.100.30', tz: z1 });
-    // Rate limited: the same exit keeps its zone, not New York, nor the other runs' zone.
-    expect(await create(RATE_LIMITED)).toMatchObject({ zone: z1, shown: z1 });
-    // The same IP placed outside the proxy's country: still the zone this exit had.
-    expect(await create(ok('198.51.100.30', 'America/Toronto', 'CA'))).toMatchObject({ zone: z1, shown: z1 });
+    // A lookup that names no zone: the same exit keeps its zone, not New York, nor the other runs' zone.
+    expect(await create(noZone('198.51.100.30'))).toMatchObject({ zone: z1, shown: z1 });
+    // A managed exit no lookup places (rate limited) is no longer served at all: it fails closed
+    // (browsers.int.test.ts "proxy_exit_unverified", the country rule), and the profile's zone is untouched.
+    guestCalls.length = 0; calls.length = 0; proxyAnswer = RATE_LIMITED;
+    const unplaced = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect([unplaced.status, unplaced.body.code]).toEqual([503, 'proxy_exit_unverified']);
+    expect((await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`)[0].exit_zones['managed:US']).toMatchObject({ ip: '198.51.100.30', tz: z1 });
+    // The same IP placed outside the proxy's country is not served either (it was served with this zone before the country rule).
+    proxyAnswer = ok('198.51.100.30', 'America/Toronto', 'CA');
+    const outside = await call(orgA, 'POST', '/v1/browsers', { profile_id: pid, proxy: { type: 'managed', country: 'US' } });
+    expect([outside.status, outside.body.code]).toEqual([502, 'proxy_exit_country_mismatch']);
+    expect((await pg`SELECT exit_zones FROM browser_profiles WHERE id = ${pid}`)[0].exit_zones['managed:US']).toMatchObject({ ip: '198.51.100.30', tz: z1 });
     expect(await create(ok('198.51.100.30', z1))).toMatchObject({ zone: z1, shown: z1 });
     // The provider replaced the exit: the new IP's zone, kept from then on.
     expect(await create(ok('198.51.100.31', z2))).toMatchObject({ zone: z2, shown: z2 });
-    expect(await create(RATE_LIMITED)).toMatchObject({ zone: z2, shown: z2 });
-    // A new IP the lookup places in no zone of the country: not another exit's zone, the profile's own.
-    expect(await create(ok('198.51.100.32', 'America/Toronto', 'CA'))).toMatchObject({ zone: seeded, shown: seeded });
+    expect(await create(noZone('198.51.100.31'))).toMatchObject({ zone: z2, shown: z2 });
+    // A managed exit placed outside the country is moved on from, never served (exitSession.ts), so
+    // an exit in no zone of the country is a custom proxy's: not another exit's zone, the profile's own.
+    expect(await create(ok('198.51.100.32', 'America/Toronto', 'CA'), { server: 'http://p.example:3128', country: 'US' })).toMatchObject({ zone: seeded, shown: seeded });
     // A browser without a profile keeps the zone it was drawn with, and says so.
     guestCalls.length = 0; calls.length = 0;
-    proxyAnswer = RATE_LIMITED;
+    proxyAnswer = noZone('198.51.100.33');
     const loose = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US' } });
     expect(loose.status).toBe(201);
     expect(launched('/pt-browser-launch/fp')).toBeUndefined();
@@ -1559,12 +1572,13 @@ dbTest('a profile keeps at most 16 exit sessions: custom ones go first, oldest f
     for (let i = 0; i <= 5; i++) expect(z[customKey(i)]).toBeUndefined();
     expect(z['managed:US']).toMatchObject({ ip: '198.51.100.50', tz: zm });
 
-    // A map of 1,001 sessions written by hand: a create reads its own entry only (a rate-limited
-    // lookup keeps the managed session's zone) and writes nothing; its next write trims it to 16.
+    // A map of 1,001 sessions written by hand: a create reads its own entry only (a lookup that
+    // names the US and no zone keeps the managed session's zone; a rate-limited one is no longer
+    // served, see the country rule) and writes nothing; its next write trims it to 16.
     const big: Zones = { 'managed:US': { ip: '198.51.100.50', tz: zm, at: 1 } };
     for (let i = 0; i < 1000; i++) big[customKey(i)] = { ip: '203.0.113.1', tz: 'America/Chicago', at: 1000 + i };
     await pg`UPDATE browser_profiles SET exit_zones = ${pg.json(big)} WHERE id = ${pid}`;
-    expect(await create({ type: 'managed', country: 'US' }, '{"ok":true,"status":429,"body":null}')).toBe(zm);
+    expect(await create({ type: 'managed', country: 'US' }, '{"ok":true,"status":200,"body":{"ip":"198.51.100.50","country":"US"}}')).toBe(zm);
     expect(Object.keys(await zones())).toHaveLength(1001);
     expect(await create({ type: 'managed', country: 'US' }, ok('198.51.100.51', zn))).toBe(zn);
     z = await zones();
@@ -1768,9 +1782,13 @@ dbTest('a managed proxy whose lookup names no country is located by the second l
       const probes = guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path));
       expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL, EXIT_CHECK_URL]);
       expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
-      // The proxy's switches were in the create's env; nothing is written and Chromium is not restarted.
-      expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
-      expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+      // The proxy's switches were in the create's env. The fingerprint follows the exit it was not drawn
+      // in (Denver): Chromium restarts with the new identity (and the same switches) exactly then.
+      const created = calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars;
+      expect(created.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
+      const flagsWrite = guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'));
+      expect(!!flagsWrite).toBe(fpOf(created.PT_BROWSER_FP).timezone !== 'America/Denver');
+      if (flagsWrite) expect(flagsWrite.body).toContain('--disable-quic');
       await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
     }
     // ipinfo.io refuses residential addresses: its 403 crossed the exit, so only the second lookup is asked.
@@ -1826,11 +1844,13 @@ dbTest('a managed proxy with no country whose lookup fails starts with no exit I
     expect(r.body.status).toBe('running');
     // No zone from the lookup: the page keeps the zone it was drawn with, and the answer says it.
     const drawnZone = fpOf(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_FP).timezone;
-    expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US', timezone: drawnZone, locale: 'en-US' });
+    expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: null, timezone: drawnZone, locale: 'en-US' });
     // The lookup gets its 3 tries, cut off at 4, 6 and 8 s (proxy.ts LOOKUP_TRIES_S), straight out.
     const probes = guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path));
-    expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
-    expect(probes.map((g) => g.argv![2].split(' ').slice(0, 5).join(' '))).toStrictEqual(['4', '6', '8'].map((s) => `exec timeout -k 1 ${s}`));
+    // The exit check runs after the lookup's tries as for any lookup that got no answer (proxy.test.ts, same case), so a
+    // resolver's answer does not skip it: the pre-fold test asserted the lookup alone (#3956) against #4034's second step.
+    expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, EXIT_CHECK_URL]);
+    expect(probes.slice(0, 3).map((g) => g.argv![2].split(' ').slice(0, 5).join(' '))).toStrictEqual(['4', '6', '8'].map((s) => `exec timeout -k 1 ${s}`));
     expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
     // The proxy's switches were in the create's env; nothing is written and Chromium is not restarted.
     expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
@@ -1929,7 +1949,7 @@ dbTest('a managed exit outside the country is moved on from before the browser i
       // One move: the row's session number, then the policy pushed to the host again.
       expect(await sessionOfRow(r.body.sandbox_id)).toBe(1);
       expect(pushes).toEqual([r.body.sandbox_id]);
-      expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+      expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
       // A browser without a profile starts at its own first exit: nothing on the service channel.
       expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.service).toEqual({ browser_id: r.body.id });
       await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
@@ -2017,7 +2037,8 @@ dbTest('a dead exit on a browser from a saved profile says the profile keeps tha
   const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'dead-exit-profile' });
   proxyAnswer = '{"ok":true,"status":0,"body":null}';
   exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
-  // A resolver that answers proves the exit (proxy.ts DOH_PROBE_URLS): none does on a dead exit.
+  // A dead exit answers no probe: neither lookup (the second one too), nor a resolver (proxy.ts DOH_PROBE_URLS).
+  fallbackAnswer = '{"ok":true,"status":0,"body":null}';
   dohAnswer = '{"ok":true,"status":0,"body":null}';
   try {
     const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit-from-profile', profile_id: pid, proxy: { type: 'managed', country: 'us' } });
@@ -2032,6 +2053,7 @@ dbTest('a dead exit on a browser from a saved profile says the profile keeps tha
   } finally {
     proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
     exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    fallbackAnswer = '{"ok":true,"status":200,"body":null}';
     dohAnswer = '{"ok":true,"status":200,"body":null}';
     await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
   }
@@ -2383,12 +2405,12 @@ dbTest('save-profile captures a running browser; a create with the profile loads
     // A load that fails on the restored path fails the create and cleans up.
     loadAnswer = '{"ok":false,"error":"could not open a page of https://app.example.com"}'; calls.length = 0;
     const bad = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-load-fails', profile_id: pid });
-    expect([bad.status, bad.body.code]).toEqual([502, 'browser_profile_load_failed']);
+    expect([bad.status, bad.body.code]).toEqual([500, 'browser_profile_load_failed']);
     expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${lastSandbox}`)).toBe(true);
     // Chromium never answered (the script exits 3): a start that failed, not the profile.
     loadAnswer = '{"ok":false,"error":"Chromium is not answering on its DevTools endpoint"}'; loadExit = 3;
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-no-chromium', profile_id: pid });
-    expect([dead.status, dead.body.code]).toEqual([502, 'browser_init_failed']);
+    expect([dead.status, dead.body.code]).toEqual([500, 'browser_init_failed']);
     loadExit = undefined; loadAnswer = '{"ok":true,"cookies":2,"origins":1}';
     await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name IN ('warm-load-fails', 'warm-no-chromium')`;
 
@@ -2670,7 +2692,13 @@ dbTest('live images: on for the org, an in-class create takes the live template 
     const { PT_BROWSER_SUM: _s, ...rest } = c.envVars;
     expect(c.envVars).toEqual(withEnvSum(rest));
     // The managed proxy's class.
-    const m = await created({ proxy: { type: 'managed', country: 'us' } });
+    // (The exit is in the US: a managed exit outside the country asked for is refused, so the lookup says US.)
+    const lookupBefore = proxyAnswer;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.77","country":"US","timezone":"America/New_York"}}';
+    // A fingerprint that names its place does not move with the exit, so the live Chromium's identity is settled
+    // at the create (a US exit has several zones: an unplaced fingerprint is redrawn at its exit, which a live image cannot do).
+    const m = await created({ proxy: { type: 'managed', country: 'us' }, fingerprint: { timezone: 'America/New_York' } });
+    proxyAnswer = lookupBefore;
     expect(m.template).toBe(managed);
     expect(m.envVars.PT_BROWSER_LAUNCH_FLAGS).toBe('--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
     // Out of class: another locale, platform or country, no fingerprint, restricted CDP, console events.
@@ -2803,7 +2831,7 @@ dbTest('an exit no lookup places fails the create with 503 proxy_exit_unverified
     expect(r.body.error).toContain('Create the browser again in a moment');
     // A Retry-After, so a client that retries a 503 waits instead of creating again at once.
     expect(Number(r.headers.get('retry-after'))).toBeGreaterThanOrEqual(30);
-    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL]);
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL]);
     expect(pushes).toEqual([]);
     const [row] = await pg`SELECT sandbox_id, failed_at FROM browsers WHERE org_id = ${orgA} AND name = 'unplaced'`;
     expect(row.failed_at).toBeTruthy();
