@@ -12,14 +12,24 @@ import { Hono } from 'hono';
 
 let selectQueue: any[][] = [];
 let reads = 0;
+// The coming-up wait's own read selects exactly { state, deletedAt }.
+let pollReads = 0;
+let lastCols: any;
+// When set, answers every read (by its columns) instead of the scripted queue.
+let selectFn: ((pollRead: boolean) => any[]) | null = null;
 const selectChain: any = {
   from() { return this; }, where() { return this; },
   orderBy() { return this; }, offset() { return this; },
-  limit() { reads++; return Promise.resolve(selectQueue.shift() ?? []); },
+  limit() {
+    reads++;
+    const pollRead = !!lastCols && Object.keys(lastCols).join() === 'state,deletedAt';
+    if (pollRead) pollReads++;
+    return Promise.resolve(selectFn ? selectFn(pollRead) : (selectQueue.shift() ?? []));
+  },
 };
 mock.module('../db/client', () => ({
   db: {
-    select: () => selectChain,
+    select: (cols?: any) => { lastCols = cols; return selectChain; },
     execute: async () => [],
     insert: () => ({ values: async () => undefined, onConflictDoNothing: () => ({}) }),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
@@ -52,7 +62,8 @@ const exec = (id: string) => app.request(`/${id}/exec`, {
 });
 
 beforeEach(() => {
-  execs = 0; reads = 0; delete process.env.PT_EXEC_COMING_UP_WAIT_MS;
+  execs = 0; reads = 0; pollReads = 0; selectFn = null; delete process.env.PT_EXEC_COMING_UP_WAIT_MS;
+  delete process.env.PT_SBX_RPC_RATE; delete process.env.PT_SBX_RPC_BURST;
   __setConfigValueForTest('limits.org_overrides', { [ORG]: { execWaitComingUp: true } });
   __setConfigValueForTest('flags.exec_wait_coming_up', undefined);
 });
@@ -114,6 +125,41 @@ test('a coming-up sandbox deleted during the wait is a 404', async () => {
   const r = await exec('sbx_cu4');
   expect(r.status).toBe(404);
   expect(execs).toBe(0);
+});
+
+// A sandbox that comes up at `upAt`: every read answers what it would then.
+const comesUpAt = (id: string, upAt: number) => (pollRead: boolean) => {
+  const state = Date.now() >= upAt ? 'running' : 'resuming';
+  return pollRead ? [{ state, deletedAt: null }] : [row(id, state)];
+};
+
+test('parallel execs at one resuming sandbox share one poll of its row', async () => {
+  const t0 = Date.now();
+  selectFn = comesUpAt('sbx_cu7', t0 + 500);
+  const rs = await Promise.all(Array.from({ length: 50 }, () => exec('sbx_cu7')));
+  expect(rs.map((r) => r.status)).toEqual(Array(50).fill(200));
+  expect(execs).toBe(50);
+  // ~500 ms at one read per 100 ms is ~6 reads; one poll per call was ~300.
+  expect(pollReads).toBeLessThanOrEqual(12);
+});
+
+test('the flood guard refuses the excess at once instead of after the wait', async () => {
+  process.env.PT_SBX_RPC_RATE = '1';
+  process.env.PT_SBX_RPC_BURST = '3';
+  process.env.PT_SHED_DELAY_MS = '0';
+  const t0 = Date.now();
+  selectFn = comesUpAt('sbx_cu8', t0 + 400);
+  const timed = await Promise.all(Array.from({ length: 10 }, async () => {
+    const r = await exec('sbx_cu8');
+    return { status: r.status, ms: Date.now() - t0 };
+  }));
+  delete process.env.PT_SHED_DELAY_MS;
+  const refused = timed.filter((t) => t.status === 429);
+  expect(timed.filter((t) => t.status === 200).length).toBe(3);
+  expect(refused.length).toBe(7);
+  // Refused before the sandbox came up: none of them waited.
+  expect(Math.max(...refused.map((t) => t.ms))).toBeLessThan(300);
+  expect(execs).toBe(3);
 });
 
 test('off by default: without the org setting a resuming sandbox is refused at once, as before', async () => {

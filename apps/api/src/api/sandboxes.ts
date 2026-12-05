@@ -3406,22 +3406,76 @@ function comingUpWaitMs(): number {
 /** What the call keeps of its request budget for its own work after the wait. */
 const COMING_UP_RESERVE_MS = 20_000;
 
+/** How often the shared poll of a coming-up sandbox reads its row. */
+const COMING_UP_POLL_MS = 100;
+
+/** What a poll of a coming-up sandbox last read: its state, or null once it is gone or deleted. */
+type ComingUpSeen = { state: string } | null;
+interface ComingUpPoll {
+  /** Settles with the first read, so a call never answers from nothing. */
+  first: Promise<void>;
+  last: ComingUpSeen;
+  /** The latest deadline of any call waiting on it: the poll stops reading there. */
+  until: number;
+  /** Settles with the read that ended the poll. */
+  done: Promise<ComingUpSeen>;
+}
+
+/**
+ * ONE POLL PER SANDBOX, whatever the number of calls waiting on it. Each call
+ * reading on its own made 50 parallel execs at one resuming sandbox 500 row
+ * reads a second; they now share a single read every COMING_UP_POLL_MS.
+ */
+const comingUpPolls = new Map<string, ComingUpPoll>();
+
+function comingUpPoll(id: string, until: number): ComingUpPoll {
+  const live = comingUpPolls.get(id);
+  if (live) {
+    live.until = Math.max(live.until, until);
+    return live;
+  }
+  let firstRead!: () => void;
+  const poll: ComingUpPoll = { first: new Promise<void>((r) => { firstRead = r; }), last: null, until, done: null as any };
+  comingUpPolls.set(id, poll);
+  poll.done = (async () => {
+    try {
+      for (;;) {
+        const [r] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+          .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+        poll.last = !r || r.deletedAt ? null : { state: r.state };
+        firstRead();
+        if (!poll.last || !COMING_UP_STATES.has(poll.last.state) || Date.now() >= poll.until) return poll.last;
+        await Bun.sleep(COMING_UP_POLL_MS);
+      }
+    } finally {
+      if (comingUpPolls.get(id) === poll) comingUpPolls.delete(id);
+      firstRead();
+    }
+  })();
+  // Every waiter sees a failed read through its own race; this only keeps one
+  // that outlived all of them from being an unhandled rejection.
+  poll.done.catch(() => {});
+  return poll;
+}
+
 /**
  * Wait until sandbox `id` leaves the coming-up states, reading the row fresh
- * (the request cache would keep answering the state it cached). Returns the
- * state it reached, or null once the row is gone or deleted. The caller already
- * read this row through its org scope.
+ * (the request cache would keep answering the state it cached) through the
+ * sandbox's shared poll. Returns the state it reached, or null once the row is
+ * gone or deleted. The caller already read this row through its org scope.
  */
 async function waitComingUp(id: string, maxMs: number): Promise<string | null> {
   const deadline = Date.now() + maxMs;
-  let state: string | null = null;
   for (;;) {
-    const [r] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
-      .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
-    if (!r || r.deletedAt) return null;
-    state = r.state;
-    if (!COMING_UP_STATES.has(state) || Date.now() >= deadline) return state;
-    await Bun.sleep(100);
+    const poll = comingUpPoll(id, deadline);
+    await poll.first;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<'timeout'>((r) => { timer = setTimeout(() => r('timeout'), Math.max(0, deadline - Date.now())); });
+    const seen = await Promise.race([poll.done, timedOut]).finally(() => clearTimeout(timer));
+    if (seen === 'timeout') return poll.last ? poll.last.state : null;
+    if (!seen || !COMING_UP_STATES.has(seen.state) || Date.now() >= deadline) return seen ? seen.state : null;
+    // The poll stopped at its deadline just before this call joined it with a
+    // later one: read on with a new poll.
   }
 }
 
@@ -7923,7 +7977,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ({ sbx, auth, id } = await loadSbxCached(c));
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
+    // The sandbox flood guard runs after the state check, so a 409 spends no
+    // token. A call about to wait for a coming-up sandbox is charged first
+    // instead: a flood at a resuming sandbox is refused at once rather than
+    // parking every call for up to 30 s, and the bucket bounds how many wait.
+    // Its one cost: such a call that then finds the sandbox not running has
+    // spent a token on its 409.
+    let floodChecked = false;
     if (sbx.state !== 'running' && COMING_UP_STATES.has(sbx.state) && execWaitComingUpEnabled(auth.orgId)) {
+      if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
+      floodChecked = true;
       const reached = await waitComingUp(id, Math.min(comingUpWaitMs(), Math.max(0, budget.remainingMs() - COMING_UP_RESERVE_MS)));
       if (reached === null) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       // The cached row still says the state the call arrived in.
@@ -7935,7 +7998,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-    if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
+    if (!floodChecked && execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
