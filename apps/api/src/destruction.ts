@@ -205,6 +205,11 @@ export const DESTROY_SITES = {
   // In-process calls into DELETE /v1/sandboxes/:id: the route's tombstone above,
   // reached from code that is not the route. Each caller is its own entry, because
   // 'user-delete-sandbox' is only honest for a request the owner sent to the route.
+  'sandbox-ttl-expiry': {
+    file: 'sandboxTtl.ts', sites: 1, safety: 'user-requested',
+    why: 'the expiry sweep: DELETE /v1/sandboxes/:id in-process for a sandbox whose owner gave it a hard lifetime at create '
+       + '(ttl_seconds, #4043), admitted by the route only while expires_at is still the value the sweep read and past.',
+  },
   'browser-sandbox-delete': {
     file: 'browsers/service.ts', sites: 1, safety: 'user-requested',
     why: 'deleteSandboxes: the browser\'s own sandbox, inside its owner\'s request: DELETE /v1/browsers/:id, the '
