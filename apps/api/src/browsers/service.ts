@@ -1480,7 +1480,12 @@ async function initializeSteps(
   } catch (e) {
     // Its client left: initialize deletes it (abandon), not as a failure.
     if (gone?.aborted) throw e;
-    throw e instanceof BrowserError ? e : notHandedOut(id, (e as Error).message);
+    const err = e instanceof BrowserError ? e : notHandedOut(id, (e as Error).message);
+    // With no Idempotency-Key nothing can ever come back for this id (the error is all the caller
+    // gets): it is cleaned up like any failed create. With one, it is kept for the retry above.
+    const [keyed] = await db.select({ key: browsers.idempotencyKey }).from(browsers).where(eq(browsers.id, id)).limit(1);
+    if (!keyed?.key) await failAndClean(auth, id, (e as Error).message, true);
+    throw err;
   }
 }
 
@@ -1799,6 +1804,11 @@ export async function deleteBrowser(auth: AuthCtx, id: string, saveBudgetMs?: nu
       const now = new Date();
       const marked = await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt))).returning({ id: browsers.id });
       if (marked.length) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
+    } else if (row.failedAt) {
+      // A failed create's cleanup already hid the row (failAndClean) without a browser.deleted; the
+      // first explicit DELETE of it records one, once.
+      const [had] = await db.execute(sql`SELECT 1 AS one FROM browser_events WHERE browser_id = ${id} AND type = 'browser.deleted' LIMIT 1`) as unknown as Record<string, unknown>[];
+      if (!had) await recordBrowserEvent(id, 'browser.deleted', 'deleted');
     }
   } finally { await release(); }
   // Released on every DELETE, a repeated one too: that is how a release that failed is retried.

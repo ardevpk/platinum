@@ -111,8 +111,10 @@ const mainPid = (dir: string) => readdirSync('/proc').filter((d) => /^\d+$/.test
   try { const c = readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0'); return c.includes(`--user-data-dir=${dir}`) && !c.some((x) => x.startsWith('--type=')); } catch { return false; }
 });
 
-function guest(script: string, mode: string, arg: string) {
-  const r = spawnSync('node', ['-e', script, mode, arg], { encoding: 'utf8', timeout: 120_000 });
+function guest(script: string, mode: string, arg: string, port?: number) {
+  // The profile guest reads its DevTools port from PT_PROFILE_CDP_PORT (default 9222): no literal to rewrite.
+  const env = port ? { ...process.env, PT_PROFILE_CDP_PORT: String(port) } : process.env;
+  const r = spawnSync('node', ['-e', script, mode, arg], { encoding: 'utf8', timeout: 120_000, env });
   const line = (r.stdout ?? '').trim().split('\n').pop() ?? '';
   try { return JSON.parse(line); } catch { return { ok: false, error: `no answer (exit ${r.status}): ${r.stderr?.slice(-400)}` }; }
 }
@@ -194,7 +196,7 @@ test.skipIf(!chrome)('a full profile carries a sign-in a storage state cannot: c
   const before = await ca.visit(`${ORIGIN}/`, LOOK);
   expect(before).toEqual({ signedIn: true, sessionCookie: true, localStorage: 'alice', indexedDB: TOKEN });
   // The storage-state capture (today's profiles) of the same signed-in browser.
-  const stateCapture = guest(PROFILE_GUEST_SCRIPT.replaceAll('127.0.0.1:9222', `127.0.0.1:${a.port}`), 'capture', a.dir);
+  const stateCapture = guest(PROFILE_GUEST_SCRIPT, 'capture', a.dir, a.port);
   expect(stateCapture.ok).toBe(true);
   ca.close();
 
@@ -282,7 +284,7 @@ test.skipIf(!chrome)('a full profile carries a sign-in a storage state cannot: c
   let cc = await cdp(c.port);
   const statePath = join(root, 'state.json');
   writeFileSync(statePath, JSON.stringify(stateCapture.state), { mode: 0o600 });
-  expect(guest(PROFILE_GUEST_SCRIPT.replaceAll('127.0.0.1:9222', `127.0.0.1:${c.port}`), 'load', statePath).ok).toBe(true);
+  expect(guest(PROFILE_GUEST_SCRIPT, 'load', statePath, c.port).ok).toBe(true);
   const state = await cc.visit(`${ORIGIN}/`, LOOK);
   cc.close();
   const statePassword = readPassword(c.dir);
