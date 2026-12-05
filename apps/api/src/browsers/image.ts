@@ -841,6 +841,139 @@ export function cdpProbeOk(r: { exit_code?: number; stdout?: string } | null | u
   return !!r && (r.exit_code ?? 1) === 0 && /"product"/.test(r.stdout ?? '');
 }
 
+/** How long clients through BROWSER_PORT may go unanswered while Chromium's own port answers before
+ *  the create's wait calls the CDP proxy stuck: two of the probe's 2 s clients in a row. A healthy
+ *  proxy lets a client through within one poll of its fingerprint session attaching (~0.1 s after
+ *  Chromium answers, after a restart too). Longer than the proxy's own INJECTOR_TRY_MS (3 s,
+ *  guest/cdp-proxy.cjs; cdpWait.test.ts holds the two apart): a proxy the create restarted has had
+ *  its own retry before the create calls it held again and fails. */
+export const CDP_HELD_MS = 4_000;
+/** Chromium exits logged by the supervisor during one wait, with no answer between, that make a
+ *  crash loop: the wait fails then instead of after CDP_READY_TIMEOUT_MS. */
+export const CDP_CRASH_EXITS = 3;
+/** No Chromium browser process for this long, the guest not waiting on its disk: none is coming.
+ *  The supervisor starts the next one about a second after an exit; the headful one first waits up to
+ *  10 s for its display (WAIT_FOR_DISPLAY), which a restored guest already has, so a cold-booted
+ *  headful guest can pass this once and is then started again (cdpWait.ts), not failed. */
+export const CDP_ABSENT_MS = 8_000;
+/** A Chromium browser process that is not waiting on I/O, in a guest not waiting on its disk, whose
+ *  DevTools port has not answered for this long is wedged. A restored guest's Chromium answers 1-8 s
+ *  after a start (Dev and the bench lane, 2026-12-03/04); a cold one reading its files waits on I/O,
+ *  which does not count. */
+export const CDP_WEDGED_MS = 15_000;
+/** How long the wait gives a guest restored from the template's memory image (Chromium's files
+ *  are in its page cache: it answers 1-8 s after a start, Dev and the bench lane, 2026-12-03/04)
+ *  before it fails, against CDP_READY_TIMEOUT_MS for a cold boot. Time the guest spent waiting on
+ *  its disk does not count. */
+export const CDP_RESTORED_TIMEOUT_MS = 30_000;
+/** How the browser's supervisor (supervisor()) begins: the template's entrypoint is `exec sh -c
+ *  "<script>"`, so cdpWaitCmd knows it by its command line. */
+const SUPERVISOR_HEAD = `exec >>${APP_LOG} 2>&1\nR=${RUN_DIR} `;
+/** What cdpWaitCmd prints before it exits without a client through (cdpWait.ts reads it). */
+export const CDP_SEEN_MARK = 'PT_CDP ';
+/** cdpWaitCmd's exits: a client got through (0), the wait ran out (1), the CDP proxy holds every
+ *  client while Chromium answers (3), Chromium exits as it starts (4), no Chromium process (5), a
+ *  Chromium that does not answer (6). */
+export const CDP_WAIT_EXIT = { ok: 0, timeout: 1, held: 3, crashing: 4, absent: 5, wedged: 6 } as const;
+
+/**
+ * The create's wait for Chromium (browsers/cdpWait.ts), from inside the guest: what cdpProbeCmd
+ * does (a CDP client through BROWSER_PORT asking Browser.getVersion, every CDP_PROBE_POLL_MS, each
+ * given 2 s), and between clients it looks at why none got through, so a browser that will never
+ * answer is told apart from one still starting:
+ *
+ * - Chromium's own DevTools port answers and the proxy has answered no client's upgrade for
+ *   CDP_HELD_MS: the proxy holds every client (its fingerprint session never attached). The proxy
+ *   waits INJECTOR_WAIT_MS before it lets a client through without the session, and a 2 s client
+ *   never sees that: the create failed after 90 s (bench lane, 11 times 2026-11-30..12-04, each
+ *   right after proxy.ts applyLaunch restarted Chromium: Node 22's WebSocket fires only `error` for
+ *   a handshake a killed Chromium cut off, and the proxy waited for a `close`). The proxy now opens
+ *   its session again on that `error` and drops a try that hangs after INJECTOR_TRY_MS; this exit
+ *   is for a proxy where that did not bring the session back (cdpWait.ts). Exits 3. Not for a restricted browser:
+ *   its filter holds clients while it proves the policy (up to 10 s).
+ * - CDP_CRASH_EXITS "Chromium exited" lines from the supervisor since the wait began, and Chromium's
+ *   own port does not answer: a crash loop. Exits 4.
+ * - No Chromium browser process for CDP_ABSENT_MS: none was started. Exits 5.
+ * - A Chromium browser process not waiting on I/O whose own port has not answered for CDP_WEDGED_MS.
+ *   Exits 6.
+ * - Otherwise exits 1 when `waitS` runs out.
+ *
+ * A guest waiting on its disk is slow, not dead (Dev, 2026-12-05, a full org pool: a Chromium the
+ * create restarted waited 10-50 s on the guest's disk, its threads and the supervisor's in D, and
+ * then answered): while a thread of any process but the kernel's is in D (uninterruptible, an I/O
+ * wait; looked at every 200 ms), the held, absent and wedged clocks stand still and the time counts
+ * as stalled. The kernel's own writeback and journal threads waiting do not count: an idle guest
+ * whose Chromium is stopped shows them, and the guest's I/O pressure with them, all the time (Dev,
+ * 2026-12-05: io "full" avg10 over 10 % with only jbd2 in D).
+ *
+ * Before any exit but 0 it prints one CDP_SEEN_MARK line of JSON: whether Chromium's own port
+ * answered, whether a Chromium browser process runs, the exits seen and the last one, the last line
+ * Chromium itself logged (printable ASCII, 200 characters), whether the guest was restored from the
+ * template's image (CAPTURE_READY is in its run directory) and whether it is restricted, whether the
+ * browser's supervisor runs, the ms the guest waited on its disk and the processes seen waiting. The
+ * paths and ports are the script's first statement and the limits its second, so a test can point
+ * them elsewhere.
+ */
+export function cdpWaitCmd(waitS: number): string[] {
+  const s = Math.max(1, Math.ceil(waitS));
+  const js = `const P=${BROWSER_PORT},C=${CHROMIUM_CDP_PORT},LOG=${JSON.stringify(APP_LOG)},PROC="/proc",WARM=${JSON.stringify(CAPTURE_READY)},FILTER=${JSON.stringify(CDP_FILTER_FILE)};
+const S=${s},HELD=${CDP_HELD_MS},EXITS=${CDP_CRASH_EXITS},TRY=2000,POLL=${CDP_PROBE_POLL_MS},MARK=${JSON.stringify(CDP_SEEN_MARK)},ABSENT=${CDP_ABSENT_MS},WEDGED=${CDP_WEDGED_MS},SUP=${JSON.stringify(SUPERVISOR_HEAD)};
+const fs=require("fs"),http=require("http");const end=Date.now()+S*1000;const sleep=(ms)=>new Promise((r)=>setTimeout(r,ms));
+const client=()=>new Promise((res)=>{let done=0,open=0;const w=new WebSocket("ws://127.0.0.1:"+P+"/");
+const fin=(v)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}res(v)};
+const k=setTimeout(()=>fin(open?{}:{held:1}),TRY);
+w.onopen=()=>{open=1;w.send(JSON.stringify({id:1,method:"Browser.getVersion"}))};
+w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(r&&r.id===1)fin(r.result&&r.result.product?{ok:JSON.stringify(r.result)}:{})};
+w.onerror=w.onclose=()=>fin({})});
+const own=()=>new Promise((res)=>{const g=http.get({host:"127.0.0.1",port:C,path:"/json/version",timeout:1000},(r)=>{let b="";r.setEncoding("utf8");
+r.on("data",(d)=>{b+=d});r.on("end",()=>res(/webSocketDebuggerUrl/.test(b)));r.on("close",()=>res(false));r.on("error",()=>res(false))});
+g.on("error",()=>res(false));g.on("timeout",()=>{g.destroy();res(false)})});
+let at=-1;try{at=fs.statSync(LOG).size}catch{}
+const since=()=>{try{const z=fs.statSync(LOG).size;if(at<0||z<at)at=0;const n=Math.min(z-at,65536);if(n<=0)return "";
+const b=Buffer.alloc(n),fd=fs.openSync(LOG,"r");try{fs.readSync(fd,b,0,n,z-n)}finally{fs.closeSync(fd)}return b.toString("utf8")}catch{return ""}};
+const rd=(f)=>{let st="";try{st=fs.readFileSync(f,"utf8")}catch{return null}const i=st.indexOf(" ("),j=st.lastIndexOf(") ");if(i<0||j<i)return null;
+const x=st.slice(j+2).split(" ");return{n:st.slice(i+2,j),s:x[0],pp:x[1],k:(Number(x[6])&0x200000)!==0}};
+const look=()=>{const ps=new Map();let ds=[];try{ds=fs.readdirSync(PROC)}catch{}
+for(const d of ds){if(!/^[0-9]+$/.test(d)||d===String(process.pid))continue;const p=rd(PROC+"/"+d+"/stat");if(!p)continue;
+if(!p.k&&p.s!=="D"){let ts=[];try{ts=fs.readdirSync(PROC+"/"+d+"/task")}catch{}for(const t of ts){const q=t===d?null:rd(PROC+"/"+d+"/task/"+t+"/stat");if(q&&q.s==="D"){p.io=1;break}}}
+ps.set(d,p)}
+let main=null,sup=false,user=false;const io=[];
+for(const[d,p]of ps){const w=p.s==="D"||p.io;if(w){io.push(p.n.slice(0,32));if(!p.k)user=true}
+const up=ps.get(p.pp);if(/^chrom/.test(p.n)&&!/^chrome_crash/.test(p.n)&&!(up&&/^chrom/.test(up.n))){let c="";if(!w)try{c=fs.readFileSync(PROC+"/"+d+"/cmdline","utf8")}catch{}
+if(!c.includes("--type="))main={pid:+d,state:w?"D":p.s}}
+if(p.n==="sh"&&!w&&!sup){let c="";try{c=fs.readFileSync(PROC+"/"+d+"/cmdline","utf8")}catch{}const a=c.split("\\0");
+if(a[1]==="-c"&&String(a[2]).startsWith(SUP))sup=true}}
+return{main,sup,io,stalled:user}};
+const plain=(t)=>String(t||"").replace(/[^ -~]/g,"").slice(0,200);
+const EXITED=/\\[pt-browser\\] Chromium exited \\([0-9]+\\)/g;
+let g=look(),stall=g.stalled,stalledMs=0;const waited=[];
+const tick=setInterval(()=>{g=look();if(g.stalled){stall=true;for(const n of g.io)if(waited.length<8&&!waited.includes(n))waited.push(n)}},200);
+(async()=>{let read=0,ex=[],last=Date.now(),held=0,absent=0,wedged=0,wpid=0;for(;;){const c=await client();if(c.ok){console.log(c.ok);process.exit(0)}
+const o=await own(),now=Date.now(),dt=now-last,restricted=fs.existsSync(FILTER),st=stall||g.stalled;last=now;stall=false;
+if(st)stalledMs+=dt;const run=st?0:dt;
+held=c.held&&o&&!restricted?held+run:0;
+absent=g.main?0:absent+run;
+wedged=g.main&&g.main.pid===wpid&&g.main.state!=="D"&&!o?wedged+run:0;wpid=g.main?g.main.pid:0;
+if(now-read>=500){read=now;ex=since().match(EXITED)||[]}
+const out=(state,code)=>{clearInterval(tick);const t=since(),x=t.match(EXITED)||[];
+console.log(MARK+JSON.stringify({state:state||(o?"refused":g.main?"starting":"absent"),own:o,chromium:!!g.main,exits:x.length,
+exit:x.length?x[x.length-1].replace(/[^0-9]/g,""):"",said:plain(t.split("\\n").filter((l)=>l.trim()&&!/^\\[pt-/.test(l)).pop()),
+restored:fs.existsSync(WARM),restricted,supervisor:g.sup,stalledMs,waited}));process.exit(code)};
+if(held>=HELD)out("held",${CDP_WAIT_EXIT.held});
+if(!o&&ex.length>=EXITS)out("crashing",${CDP_WAIT_EXIT.crashing});
+if(absent>=ABSENT)out("absent",${CDP_WAIT_EXIT.absent});
+if(wedged>=WEDGED)out("wedged",${CDP_WAIT_EXIT.wedged});
+if(now>=end)out("",${CDP_WAIT_EXIT.timeout});
+await sleep(POLL)}})();`;
+  return ['sh', '-c', RELEASE_HOLD + 'exec node -e "$1"', 'cdp-wait', js];
+}
+
+/** Restart the guest's CDP proxy: the supervisor starts it again within 0.5 s, and the new one opens
+ *  its fingerprint session on the running Chromium. What the watch does once a browser has missed
+ *  WATCH_MISSES checks while Chromium answers (WATCH_SH), which the create cannot wait for: the
+ *  watch counts no miss for WATCH_BOOT_S after a Chromium start. No open tab is lost. */
+export const RESTART_CDP_PROXY_CMD: string[] = ['sh', '-c', `${KILL_PROXY}; exit 0`];
+
 /** Chromium after a cold boot or a resume. */
 export const CDP_READY_TIMEOUT_MS = 90_000;
 /** The sandbox reaching `running`, counted from the create/resume call (which holds up to 60 s
