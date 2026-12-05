@@ -124,7 +124,7 @@
   {
    "id": "verify/giga/checks_browsers_captcha.py::browsers.captcha_contract",
    "kind": "giga",
-   "command": "cd verify/giga && GIGA_TARGETS=<targets with dev> GIGA_DEV_KEY=... python3 giga.py run --target dev --check browsers.captcha_contract (Dev runs main, which does not know the captcha field: the registered check skips by design, run 20261205T142957-0ceea8, 1 skip, 0 fail). Its granted-org and not-granted branches are exercised by captcha.int.test.ts and the 403 refusal in checkCaptchaCreate; on the lane it runs at this head",
+   "command": "python3 verify/giga/giga.py run --target dev --check browsers.captcha_contract: Dev runs main, which lacks the field, so it skips by design (run 20261205T142957-0ceea8); on the lane it runs at this head",
    "result": "pass",
    "fails_without_change": false
   }
