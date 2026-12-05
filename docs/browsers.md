@@ -67,7 +67,7 @@ A browser runs headless unless you ask for headful. Both have the same size and 
 | | Headless (default) | Headful |
 | --- | --- | --- |
 | Window | None | A real Chromium window, maximized on a virtual 1920x1080 screen |
-| Fonts | A small set | A desktop font set |
+| Fonts | A desktop font set | The same |
 | What a page sees | The fingerprint's screen size | A 1920x1080 screen |
 | Create with | Nothing | `headful: true` |
 

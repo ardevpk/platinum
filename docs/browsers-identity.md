@@ -33,9 +33,11 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `country` | the proxy's country, else the exit IP's country, else `US` | ISO 3166-1 alpha-2. Picks the languages and the timezone. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. |
 | `timezone` | the country's | IANA timezone, such as `Europe/Berlin`. |
 | `locale` | the country's first language | BCP 47 locale, such as `de-DE`. |
-| `platform` | `linux` | `linux` (the browser's real OS), `windows` or `mac`. |
+| `platform` | `linux` | `linux` (the browser's real OS), `windows` or `mac`. Keep `linux` unless a site needs another OS. |
 
-The fingerprint is drawn from the [saved profile](browsers-profiles.md) when you pass `profile_id`, and from the browser otherwise. So every browser you start from one profile is the same machine. A [headful](browsers.md#choose-headless-or-headful) browser presents its 1920x1080 screen; the rest of the fingerprint applies.
+The fingerprint is drawn from the [saved profile](browsers-profiles.md) when you pass `profile_id`, and from the browser otherwise. So every browser you start from one profile is the same machine. A [headful](browsers.md#choose-headless-or-headful) browser presents its 1920x1080 screen, with its window maximized clear of the platform's bars: a 48 px taskbar at the bottom for `windows`, a top bar for `linux` and `mac`. The rest of the fingerprint applies.
+
+With `windows`, a page that looks up a font by family name (CSS `font-family`, `system-ui`) finds the families of a Windows 10 or 11 desktop and not the browser's Linux ones. A Linux font stands in for each. A page that loads a font with CSS `local()` still finds the Linux fonts and no Windows ones. The text, emoji and WebGL rendering stay Linux's, so checkers that compare them with the OS can still flag the browser: Fingerprint's demo calls it an anti-detect browser, and iphey calls it unreliable. With `mac`, the fonts are Linux's.
 
 Pass `"fingerprint": false` if your client applies a fingerprint of its own.
 

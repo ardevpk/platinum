@@ -28,7 +28,7 @@ import { getAdminOrgId, type AuthCtx } from '../auth';
 import { cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
-  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
+  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
@@ -573,6 +573,26 @@ export function withEnvSum(env: Record<string, string>): Record<string, string> 
 }
 const START_ENV_KEY = 'PT_BROWSER_START';
 
+/**
+ * The fingerprint a browser of this kind starts with. Headful: the screen is the virtual display's
+ * (image.ts HEADFUL_SCREEN) and the window is maximized in its work area, so the fingerprint says
+ * what the page will read rather than a drawn size. The work area keeps the drawn OS bars
+ * (fingerprint.ts WORK_AREA: a Windows taskbar at the bottom, a GNOME or macOS bar at the top),
+ * which the display keeps free once the env names them (image.ts HEADFUL_WORK_AREA_FROM_ENV); the
+ * window is the display less those bars. With the display's own top bar for every OS, a Windows
+ * fingerprint's env named the GNOME bar and its window sat below it.
+ */
+export function drawFingerprint(seed: string, kind: BrowserKind, fin: FingerprintInput): Fingerprint {
+  const drawn = fingerprintFor(seed, fin);
+  if (kind !== 'headful') return drawn;
+  const { top, bottom } = drawn.workArea;
+  return {
+    ...drawn,
+    screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
+    window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height - top - bottom },
+  };
+}
+
 async function initialize(
   auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
@@ -588,18 +608,7 @@ async function initialize(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
     if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
-    // Headful: the screen is the virtual display's and the window is maximized in its work area,
-    // so the fingerprint says what the page will read (image.ts HEADFUL_SCREEN, HEADFUL_WORK_AREA)
-    // rather than a drawn size.
-    const draw = (fin: FingerprintInput): Fingerprint => {
-      const drawn = fingerprintFor(input.profileId ?? id, fin);
-      return kind === 'headful' ? {
-        ...drawn,
-        screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
-        workArea: { ...HEADFUL_WORK_AREA },
-        window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height - HEADFUL_WORK_AREA.top - HEADFUL_WORK_AREA.bottom },
-      } : drawn;
-    };
+    const draw = (fin: FingerprintInput): Fingerprint => drawFingerprint(input.profileId ?? id, kind, fin);
     const fp = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null : draw(fpIn);
     // No place named by the caller or known from the proxy: the exit's, once the check finds it.
     const follow = fp && !fpIn.country && !fpIn.timezone && !fpIn.locale

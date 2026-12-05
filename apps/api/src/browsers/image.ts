@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
+import { FONT_SETS, FONTS_ENV, SYSTEM_FONT, windowsFontConfig } from './fontPersona';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
 import { WBA_SIGNER_SCRIPT } from './webBotAuthGuest';
 
@@ -411,6 +412,9 @@ const guestBundle = (flags: readonly string[], extra: Record<string, string> = {
   // the entrypoint stays under its cap.
   'policy.sh': UNBLOCK_PERMISSIONS,
   'wba-signer.js': shrinker.transformSync(WBA_SIGNER_SCRIPT),
+  // A Windows fingerprint's fonts (fontPersona.ts), one fontconfig file per set: Chromium starts
+  // with the one its create env names (FONTS_ENV).
+  ...Object.fromEntries(FONT_SETS.map((set) => [`fontconfig-${set}.conf`, windowsFontConfig(set === 'windows-11')])),
   ...extra,
 }), { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }).toString('base64');
 /** The files a supervisor writes into the run directory, by name, as the guest unpacks them. */
@@ -525,6 +529,32 @@ PTENV
 fi
 `;
 }
+/**
+ * The headful display's work area, once the create's env is known (after the capture hold): the
+ * fingerprint's own OS bars (fingerprint.ts WORK_AREA, which its PT_BROWSER_SCREEN names as
+ * workAreaTop and workAreaBottom), not the GNOME top bar the display started with
+ * (HEADFUL_WORK_AREA). A Windows fingerprint's taskbar is 48 px at the bottom: with the top bar a
+ * maximized Windows window sat at screenY 32 with screen.availTop 32, which no Windows desktop
+ * shows. openbox reloads its config (--reconfigure), and the wait (at most 2 s) lets _NET_WORKAREA,
+ * which Chromium reads for screen.avail*, change before Chromium starts. A display not up yet (a
+ * cold boot) reads the file when it starts. Only digits are used, at most 4 each and without a
+ * leading zero, else nothing changes: dash reads 08 in $(( )) as a bad octal number and exits the
+ * shell, and this script is sourced by the supervisor, so that would stop every Chromium.
+ */
+const HEADFUL_WORK_AREA_FROM_ENV = `t=\${PT_BROWSER_SCREEN#*workAreaTop=} b=\${PT_BROWSER_SCREEN#*workAreaBottom=}
+t=\${t%%[!0-9]*} b=\${b%%[!0-9]*}
+case "$t" in 0?*) t=;; esac; case "$b" in 0?*) b=;; esac
+if [ -n "$t" ] && [ -n "$b" ] && [ \${#t} -le 4 ] && [ \${#b} -le 4 ] && [ "$t/$b" != "${HEADFUL_WORK_AREA.top}/${HEADFUL_WORK_AREA.bottom}" ]; then
+  m="<margins><top>$t</top><bottom>$b</bottom></margins>"
+  sed "s#</openbox_config>#$m&#" ${OPENBOX_RC} >$o.new; grep -q margins $o.new || echo "<openbox_config>$m</openbox_config>" >$o.new
+  mv -f $o.new $o
+  if DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --reconfigure 2>/dev/null; then
+    h=$((${HEADFUL_SCREEN.height} - t - b)) n=0
+    until DISPLAY=${X_DISPLAY} xprop -root _NET_WORKAREA 2>/dev/null | grep -q "= 0, $t, ${HEADFUL_SCREEN.width}, $h" || [ $n -ge 20 ]; do sleep 0.1; n=$((n + 1)); done
+  fi
+fi
+`;
+
 /** A supervisor's display (headful) and capture hold, as files of the guest bundle (brotli, then
  *  base64) that it sources from the run directory, which is root's and made afresh at every start:
  *  inline, they put the headful entrypoint over the cap it had then (TEMPLATE_CMD_MAX, 16384
@@ -533,7 +563,7 @@ fi
  *  cap is TEMPLATE_ENTRYPOINT_MAX_GLOBAL now, its spec line SPEC_LINE_MAX_BYTES. Sourced, the
  *  hold's exports reach the supervisor as inline. */
 const guestScripts = (display: boolean, capture: boolean): Record<string, string> => ({
-  ...(display ? { 'display.sh': HEADFUL_DISPLAY } : {}), ...(capture ? { 'hold.sh': captureHold(display) } : {}),
+  ...(display ? { 'display.sh': HEADFUL_DISPLAY, 'workarea.sh': HEADFUL_WORK_AREA_FROM_ENV } : {}), ...(capture ? { 'hold.sh': captureHold(display) } : {}),
 });
 
 /**
@@ -580,6 +610,11 @@ const guestScripts = (display: boolean, capture: boolean): Record<string, string
  * restarted on its own when it exits). A browser without them starts as before. They come after
  * the fingerprint's switches and TZ, so they win; a browser with a fingerprint gets none for its
  * languages or timezone (service.ts setUpProxy), only the proxy's own.
+ *
+ * A Windows fingerprint's create env names its font set (fontPersona.ts FONTS_ENV): Chromium starts
+ * with that set's fontconfig file from the guest bundle (FONTCONFIG_FILE) and Segoe UI as its UI
+ * font (--system-font-family, one argument), and only a value of FONT_SETS does that. The headful display takes the fingerprint's work area once the env is
+ * known (HEADFUL_WORK_AREA_FROM_ENV).
  */
 function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
   return `exec >>${APP_LOG} 2>&1
@@ -599,7 +634,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${WRITE_RESTRICTED_POLICY}(while :; do
+${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -619,7 +654,8 @@ while :; do
   fi
   x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL} ${fingerprintFlags} $x &
+  u=; case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e" u="--system-font-family=${SYSTEM_FONT}";; esac
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!
