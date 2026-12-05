@@ -133,19 +133,18 @@ func guestGuardInstall(lim vmRateLimits) string {
 	}
 	return guestScratchCaches + guestZram + fmt.Sprintf(`if [ -z "$R" ] && [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
 %s  if grep -qs ' /run/pt tmpfs ' /proc/mounts; then
-    v=%s gp= want=PT_GUARD_DISK_BPS=%d hc=
+    v=%s gp=
     read -r have 2>/dev/null < /run/pt/guard.version || have=
     read -r gp 2>/dev/null < /run/pt/guard.pid || gp=
-    read -r hc 2>/dev/null < /run/pt/guard.conf || hc=
     gc=
     [ -n "$gp" ] && read -r gc 2>/dev/null < /proc/$gp/comm
-    if [ "$have" != "$v" ] || [ "$gc" != pt-guard ] || [ "$hc" != "$want" ]; then
+    if [ "$have" != "$v" ] || [ "$gc" != pt-guard ]; then
       cat > /run/pt/pt-guard.new <<'PTGUARD'
 %s
 PTGUARD
       chmod 755 /run/pt/pt-guard.new && mv -f /run/pt/pt-guard.new /run/pt/pt-guard
       s=$(command -v sleep) && cp -L "$s" /run/pt/sleep 2>/dev/null
-      echo "$want" > /run/pt/guard.conf
+      echo "PT_GUARD_DISK_BPS=%d" > /run/pt/guard.conf
       [ "$gc" = pt-guard ] && kill "$gp" 2>/dev/null
       setsid /run/pt/pt-guard </dev/null >/dev/null 2>&1 &
       echo "$v" > /run/pt/guard.version
@@ -154,5 +153,36 @@ PTGUARD
     fi
   fi
 fi
-`, guestRunTmpfs, ptGuardVersion(), bps, strings.TrimRight(ptGuardScript, "\n"))
+`, guestRunTmpfs, ptGuardVersion(), strings.TrimRight(ptGuardScript, "\n"), bps)
+}
+
+// guestGuardInstallFor is the install for one sandbox. Without an org's own
+// disk limits it is guestGuardInstall exactly. With them, the guard's conf is
+// also compared with the wanted rate and, when it differs (a guest restored
+// from a capture taken at another rate), re-written and the guard restarted:
+// the guard reads its conf only when it starts.
+func guestGuardInstallFor(lim vmRateLimits, override bool) string {
+	s := guestGuardInstall(lim)
+	if !override {
+		return s
+	}
+	bps := int64(lim.diskBytesPerSec())
+	if bps <= 0 {
+		bps = guestDirtyAssumeBps
+	}
+	want := fmt.Sprintf("PT_GUARD_DISK_BPS=%d", bps)
+	edits := [][2]string{
+		{"    v=" + ptGuardVersion() + " gp=\n", "    v=" + ptGuardVersion() + " gp= want=" + want + " hc=\n"},
+		{"    read -r gp 2>/dev/null < /run/pt/guard.pid || gp=\n", "    read -r gp 2>/dev/null < /run/pt/guard.pid || gp=\n    read -r hc 2>/dev/null < /run/pt/guard.conf || hc=\n"},
+		{`    if [ "$have" != "$v" ] || [ "$gc" != pt-guard ]; then` + "\n", `    if [ "$have" != "$v" ] || [ "$gc" != pt-guard ] || [ "$hc" != "$want" ]; then` + "\n"},
+		{`      echo "` + want + `" > /run/pt/guard.conf` + "\n", `      echo "$want" > /run/pt/guard.conf` + "\n"},
+	}
+	out := s
+	for _, e := range edits {
+		if strings.Count(out, e[0]) != 1 {
+			return s // the install moved: the base install, as without an override
+		}
+		out = strings.Replace(out, e[0], e[1], 1)
+	}
+	return out
 }

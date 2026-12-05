@@ -341,11 +341,15 @@ func TestGuestTuningFollowsTheSandboxsDiskLimits(t *testing.T) {
 		t.Error("startVMAt's kernel cmdline is not sized to the sandbox's limits")
 	}
 
-	for id, bps := range map[string]int64{"sbx_fast": 2_000_000_000, "sbx_slow": 20_000_000, "sbx_plain": 200_000_000} {
+	for id, bps := range map[string]int64{"sbx_fast": 2_000_000_000, "sbx_slow": 20_000_000} {
 		s := guestBaselineScript(id)
 		if !strings.Contains(s, fmt.Sprintf("want=PT_GUARD_DISK_BPS=%d ", bps)) || !strings.Contains(s, `[ "$hc" != "$want" ]`) {
 			t.Errorf("%s: pt-guard is not set to %d B/s, or not re-set when its conf differs", id, bps)
 		}
+	}
+	// No override: the base's install, the host's rate, no conf compare.
+	if s := guestBaselineScript("sbx_plain"); !strings.Contains(s, `echo "PT_GUARD_DISK_BPS=200000000" > /run/pt/guard.conf`) || strings.Contains(s, `"$hc"`) {
+		t.Error("sbx_plain: not the base's pt-guard install at the host's 200 MB/s")
 	}
 	if !strings.Contains(funcBody(t, srcOf(t, "guest_baseline.go"), "func applyGuestBaseline("), "guestBaselineScript(sandboxID)") {
 		t.Error("the restore/resume baseline does not use the sandbox's limits")
@@ -441,6 +445,25 @@ func TestOrgDiskLimitsStoreIsTheAgentsAndOutsideTheJail(t *testing.T) {
 	// The jail chown walks vms/<id> only.
 	if !strings.Contains(funcBody(t, srcOf(t, "ch_uid.go"), "func chownJailForCH("), "filepath.WalkDir(jailDir") {
 		t.Error("chownJailForCH no longer walks only the jail dir: recheck the store's place")
+	}
+}
+
+// A sandbox without an override gets exactly the base's pt-guard install
+// (no conf compare, no restart); only one with an override compares the conf.
+func TestNoOverrideKeepsTheBasesGuardInstall(t *testing.T) {
+	useTempDataRoot(t)
+	t.Cleanup(restartAgent)
+	for _, env := range [][3]string{{"", "", ""}, {"500", "200", "10000"}, {"", "350", ""}} {
+		setVMRateEnv(t, env[0], env[1], env[2])
+		s := guestBaselineScript("sbx_plain")
+		if !strings.Contains(s, guestGuardInstall(vmRateLimitsFromEnv())) || strings.Contains(s, `"$hc" != "$want"`) {
+			t.Errorf("env %v: the no-override baseline is not the base's guard install", env)
+		}
+	}
+	setProdRateEnv(t)
+	noteFor(t, "sandbox.start", "sbx_o", `{"sandboxId":"sbx_o","diskLimits":{"mbps":2000}}`)
+	if s := guestBaselineScript("sbx_o"); !strings.Contains(s, `"$hc" != "$want"`) || !strings.Contains(s, "want=PT_GUARD_DISK_BPS=2000000000 ") {
+		t.Error("an override does not re-apply the guard's conf")
 	}
 }
 

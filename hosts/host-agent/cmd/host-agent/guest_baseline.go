@@ -63,6 +63,7 @@ func guestSysctlArgs(lim vmRateLimits) string {
 func guestBaselineScript(sandboxID string) string {
 	lim := vmRateLimitsFor(sandboxID)
 	host := vmRateLimitsFromEnv()
+	_, override := sandboxDiskOverride(sandboxID)
 	var kv []string
 	for _, f := range guestSysctlFloors {
 		kv = append(kv, fmt.Sprintf("%s=%d", strings.ReplaceAll(f.key, ".", "/"), f.min))
@@ -79,7 +80,7 @@ if ! grep -q pt-vm-baseline "$R/sbin/pt-init" 2>/dev/null && [ -e "$R/dev/fuse" 
    && [ "$(stat -c %a "$R/dev/fuse" 2>/dev/null)" = 600 ] && chmod 0666 "$R/dev/fuse"; then
   echo "opened /dev/fuse"
 fi
-` + guestWritebackFor(lim).scriptFrom(guestWritebackFor(host)) + guestGuardInstall(lim) + `exit 0
+` + guestWritebackFor(lim).scriptFrom(guestWritebackFor(host)) + guestGuardInstallFor(lim, override) + `exit 0
 `
 }
 
