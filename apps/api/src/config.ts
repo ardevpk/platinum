@@ -264,6 +264,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browsers',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
+  // One org's create burst waits for spawn slots with burst room: orgSpawnBurstQueue().
+  'spawnBurstQueue',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
@@ -388,6 +390,11 @@ export function validateOrgOverrides(v: unknown): string | null {
       }
       if (ORG_BOOL_FIELDS.has(field)) {
         if (typeof raw !== 'boolean') return `${at}.${field} must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'spawnBurstQueue') {
+        // One org's create burst waits for spawn slots with burst room (orgSpawnBurstQueue).
+        if (typeof raw !== 'boolean') return `${at}.spawnBurstQueue must be a boolean, got ${j(raw)}`;
         continue;
       }
       if (field === 'residentialProvider') {
@@ -1078,6 +1085,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // It has run on dev's hosts since 2026-08-30 (celld 0.6.2 since 2026-10-19,
   // infra/celld/README.md). Turn it on deliberately, per environment.
   'flags.signups_paused': { type: 'boolean', default: false, category: 'flags', description: 'Emergency brake for self-serve signups. ON = every new account is refused (an invited address and PT_ADMIN_EMAILS still get in) and GET /v1/auth/config reports signupsOpen:false, so the dashboard hides Sign up. Existing users sign in as before. Live within the config refresh (~20 s); the env allowlist needs a release to change.' },
+  'flags.spawn_burst_queue': { type: 'boolean', default: false, category: 'flags', description: 'A create waiting for a spawn slot (spawnAdmission.ts) gets burst room: 256 waiters and a 2 s grace instead of 64 and 750 ms, so a 100-create burst on one control plane is admitted whole instead of shedding its tail with 503 spawn_busy. Per org: limits.org_overrides[org].spawnBurstQueue (true/false) wins over this. OFF = 64 / 750 ms, as before.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host. One org: limits.org_overrides[org].cell (true or false) wins over this flag.' },
   // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
   // purpose. Capture OFF means the settlement transaction runs exactly as it
@@ -1643,6 +1651,7 @@ export const K = {
   VOL_MAX_TAGS:     'vol.max_tags',
   VOL_FORK_GROW:    'flags.vol_fork_grow',
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
+  SPAWN_BURST_QUEUE: 'flags.spawn_burst_queue',
   SIGNUPS_PAUSED:   'flags.signups_paused',
   PROMOTIONS:       'flags.promotions',
   USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
@@ -2610,6 +2619,21 @@ export function ptxpEnabled(orgId: string | null | undefined): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.PTXP);
+}
+
+/**
+ * Does this org's create burst wait for spawn slots with burst room? Its own
+ * spawnBurstQueue (true/false), else flags.spawn_burst_queue (default off).
+ * Never throws.
+ */
+export function orgSpawnBurstQueue(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { spawnBurstQueue?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.spawnBurstQueue; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.SPAWN_BURST_QUEUE);
 }
 
 /**
