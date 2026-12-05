@@ -752,7 +752,7 @@ dbTest('a headful create runs on the headful template alone and reads back headf
   }
   expect(calls).toEqual([]);
   // Once: the first create's building row stops the second from starting another.
-  expect(builds.map((b) => b.body)).toEqual([HEADFUL_TEMPLATE_BUILD]);
+  expect(builds.map((b) => [b.route, b.body])).toEqual([['/from-spec', HEADFUL_TEMPLATE_BUILD]]);
 
   // The build it started finishes, and the next headful create runs on it.
   const headfulId = builds[0].id;
@@ -797,7 +797,7 @@ dbTest('the operator builds the headful template with {"headful": true}, once', 
     expect((await asAdmin({ headful: 'yes' })).status).toBe(400);
     const first = await asAdmin({ headful: true });
     expect(first.status).toBe(202);
-    expect(builds.map((b) => [b.route, b.body])).toEqual([['/from-image', HEADFUL_TEMPLATE_BUILD]]);
+    expect(builds.map((b) => [b.route, b.body])).toEqual([['/from-spec', HEADFUL_TEMPLATE_BUILD]]);
     const again = await asAdmin({ headful: true });
     expect(again.body).toMatchObject({ name: HEADFUL_TEMPLATE, state: 'building' });
     // No body is the headless template, as before: already there, nothing built.

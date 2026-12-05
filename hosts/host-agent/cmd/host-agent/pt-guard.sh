@@ -373,7 +373,7 @@ spared() {
 	control_comm "$1" && return 0
 	case "$1" in
 	bash|zsh|fish|sh|dash|ksh|tcsh|login|su|sudo|tmux|tmux:*|screen|mosh-server|sshd-session|systemd*|init|dbus-daemon) return 0 ;;
-	Xvfb|Xorg|openbox) return 0 ;;
+	Xvfb|Xtigervnc|Xorg|openbox) return 0 ;;
 	esac
 	return 1
 }

@@ -214,7 +214,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -256,6 +256,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialProvider',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
+  // A headful browser's display stream for one org: flags.browser_display_stream, browserDisplayStreamEnabled().
+  'browserDisplayStream',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
@@ -1053,6 +1055,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.solve_captchas_per_hour': { type: 'number', default: 20, min: 0, max: 10000, category: 'limits', description: 'Browsers: how many browsers with solve_captchas one organization may create in any hour in a region (browsers/service.ts), deleted ones included; browsers live in their region\'s database, so each region counts its own. Past it a create answers 429 solve_captchas_rate_limited with Retry-After. Each such browser clicks at most 10 CAPTCHA checkboxes an hour (guest/captcha-solver.cjs), so this bounds an organization\'s clicks as well. 0 = no solve_captchas creates.' },
+  'flags.browser_display_stream': { type: 'boolean', default: false, category: 'flags', description: 'A headful browser\'s display stream (browsers/rfbScope.ts, docs/internal/browser-live-view-display.md): a live link\'s screen_url, the whole window as RFB in a WebSocket for noVNC, which the dashboard and the live page show instead of CDP screencast frames (a key took 31 ms to reach the screen against 110 ms, about 32 frames a second against 13, on Dev). Off: POST /v1/browsers/:id/live-url answers screen_url null, the stream\'s path refuses every live link (verdict live-screen-off), and every view keeps the screencast. Headful browsers draw on the same display either way (Xvnc on a Unix socket in the guest). Per-org: limits.org_overrides[orgId].browserDisplayStream = true enables one org while this is off, false disables one org while it is on.' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
@@ -1564,6 +1567,7 @@ export const K = {
   APPS_ENABLED:     'flags.apps_enabled',
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
+  BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   BROWSERS_SOLVE_CAPTCHAS_PER_HOUR: 'browsers.solve_captchas_per_hour',
   INFERENCE_ENABLED: 'flags.inference_enabled',
@@ -2406,6 +2410,20 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * A headful browser's display stream (screen_url) for an org: its explicit
+ * `browserDisplayStream` override, else flags.browser_display_stream (default off).
+ */
+export function browserDisplayStreamEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserDisplayStream?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserDisplayStream; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.BROWSER_DISPLAY_STREAM);
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */

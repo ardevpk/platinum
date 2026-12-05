@@ -69,6 +69,7 @@ A browser runs headless unless you ask for headful. Both have the same size and 
 | Window | None | A real Chromium window, maximized on a virtual 1920x1080 screen |
 | Fonts | A small set | A desktop font set |
 | What a page sees | The fingerprint's screen size | A 1920x1080 screen |
+| Live view | The page, as screencast frames | The whole window, streamed from its display |
 | Create with | Nothing | `headful: true` |
 
 Pick headful when a site checks for a real display. Pick headless for everything else.
@@ -88,6 +89,13 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 ```
 
 In the dashboard's **New browser**, turn on **Headful**.
+
+A person can watch and drive a headful browser's whole window, so its Chromium keeps its own UI closed. These rules apply to CDP clients too:
+
+- `file://`, `chrome://`, `devtools://` and `view-source:` pages and typed `javascript:` URLs are blocked. A navigation to one fails with `net::ERR_BLOCKED_BY_ADMINISTRATOR`.
+- The password manager, extensions, incognito windows, guest mode and printing are off. `window.print()` returns at once. `Page.printToPDF` still works.
+- Page zoom resets at each Chromium start, so `devicePixelRatio` starts at 1.
+- A page's popup keeps the size it asks for. Only the browser's own window is maximized.
 
 ## Create a browser
 
@@ -264,6 +272,8 @@ Watch a browser by opening it in the dashboard. It opens in a browser tab of its
 A blank tab shows as an empty New Tab, with the address bar ready. A browser that starts on Chromium's New Tab page shows it the same way. No live link acts on that page, so an address typed there opens in a new tab.
 
 The view drives the browser over a `drive` [live link](browsers-manage.md#share-a-live-view), so its tabs and address bar work while you hold control. If the API refuses the `drive` mode, the view says so and does not connect.
+
+A headful browser's view shows the whole window, with its tabs and address bar, at the display's pace. A headless browser's view shows the page.
 
 Use **Take control** to sign in by hand, then [save the login to a profile](browsers-profiles.md).
 

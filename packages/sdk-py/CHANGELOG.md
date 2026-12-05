@@ -8,6 +8,9 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa
 The async client (`platinum.aio`) has each of these too.
 
 ### Added
+- A live link of a headful browser carries `screen_url`: its whole screen as RFB (VNC) in a WebSocket, for noVNC or any
+  RFB 3.8 client, pixels only. `None` for a headless browser, for a drive link, and while display streaming
+  (early access) is off for the organization.
 - `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
   folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
   commit (409 `path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is

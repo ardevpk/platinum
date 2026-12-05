@@ -243,6 +243,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 | --- | --- |
 | `url` | The page to show or embed. |
 | `cdp_url` | The same link as a CDP WebSocket URL, for a viewer of your own. |
+| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, for a `drive` link, and while display streaming is off for your organization. |
 | `expires_at` | After this, the link opens no new connection. A connection already open stays open. |
 | `id` | The link's id, to revoke it. |
 
@@ -263,11 +264,61 @@ The page shows the browser's tabs and follows the tab the agent uses. A `control
 
 The page posts `{ type: "platinum.live", event }` to its parent window. `event` is `connected`, `disconnected` or `handoff_ended`.
 
-The live view shows page content only. Native pickers, permission prompts and file choosers do not appear.
+On a headless browser the live view shows page content only: native pickers and permission prompts do not appear. On a headful browser it streams the whole window from its [display](#stream-a-headful-browsers-display).
 
 ### Build your own viewer
 
 Connect any CDP client to the link's `cdp_url`. Both modes accept target discovery and screencast commands, such as `Page.startScreencast` and `Page.captureScreenshot`. A `control` link also accepts `Input` commands, `Page.reload` and `Page.handleJavaScriptDialog`. A `drive` link also accepts `Target.createTarget`, `Target.closeTarget`, `Page.navigate`, `Page.navigateToHistoryEntry` and `Page.stopLoading`. Any other command answers a CDP error, and the connection stays open.
+
+A key the page does not handle would reach Chromium's own shortcuts, so a `control` link's keys are checked one event at a time:
+
+- Without Ctrl, only the keys a person types with go on: letters, digits, punctuation, Space, Enter, Tab, Escape, the editing and navigation keys, the numpad, Shift, CapsLock, NumLock, and accent and IME keys. Shift+Escape is refused.
+- With Ctrl held, only A, C, V, X, Y, Z, F and the editing keys go on. With Ctrl and Shift held, only Z, V and the editing keys but Delete.
+- Alt and Meta are refused, and so is the wheel with Ctrl held, which zooms.
+
+### Stream a headful browser's display
+
+A headful browser's `screen_url` streams its whole display: the window, its tabs and its address bar. It is in early access: it is `null` until display streaming is on for your organization. When it goes off, open streams close. The live page uses it by itself, and falls back to screencast frames when it cannot connect. On a development region, a key took 31 ms to reach the screen, against 110 ms over screencast frames, at about 32 frames a second against 13.
+
+The stream is RFB (the VNC protocol, version 3.8) inside a WebSocket with the subprotocol `binary`. Use noVNC or any RFB 3.8 client.
+
+```ts
+const link = await client.browsers.liveUrl(browser.id, { mode: "control" });
+console.log(link.screen_url); // null for a headless browser
+```
+```python
+link = client.browsers.live_url(browser["id"], mode="control")
+print(link["screen_url"])  # None for a headless browser
+```
+```bash
+pt browser live-url brw_01... --mode control --screen
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "control"}'
+```
+
+```js
+import RFB from "@novnc/novnc/core/rfb.js";
+const rfb = new RFB(element, link.screen_url, { shared: true, wsProtocols: ["binary"] });
+rfb.viewOnly = true; // a control link's input goes over cdp_url
+rfb.scaleViewport = true;
+```
+
+The control plane reads every message of the stream, both ways:
+
+- The stream carries the screen only for a `view` link and a `control` link. Keys and pointer events sent on it never reach the browser. A `control` link sends input over its `cdp_url`, under the rules above.
+- A `drive` link has no stream: its `screen_url` is `null`, and its token is refused on the stream's path. A `drive` link can send a tab to a private address, and the link then shows that tab nothing. The display shows whatever tab is in front, so it would show that tab. To watch a headful browser that a person drives, mint a `view` link beside the `drive` link and draw its `screen_url`. The dashboard does that.
+- A display stream shows the whole screen. Anyone with a `view` link sees every window. That includes a tab on a private address that a `drive` link's CDP view hides. Mint a `view` link only for people who may see everything the browser shows.
+- The clipboard never crosses, either way. The screen size never changes.
+- A message outside the protocol's allowed set closes the stream.
+- A viewer that sends more than 2,000 messages or 256 KiB in a second closes the stream. So does one WebSocket message over 64 KiB. noVNC sends tens of messages a second.
+- A browser takes three streams at a time. A fourth gets a 429.
+
+The stream closes when its link is revoked or its handoff ends, as a CDP link does. The browser's CDP URL never opens it. On a browser started before the display stream shipped, it closes within 10 seconds.
+
+The stream's path is as exposed as the CDP port. A preview token sent straight to a host's edge skips the control plane unless the edge peer gate is on (`EDGE_PEER_GATE=enforce`). On a [restricted browser](browsers.md#restricted-cdp), that also skips the restricted filter, which reads CDP only. Run the gate on a self-hosted deployment that hands out restricted headful browsers.
 
 ### Revoke a live link
 
@@ -321,7 +372,14 @@ While the handoff is active, connections made with the browser's CDP URL (the ag
 - `block: "input"`, the default, refuses input, navigation, and opening, closing or switching tabs. Other commands pass, script included, so script can still change the page.
 - `block: "all"` refuses every command except what keeps the browser responsive, and sends the agent no page content. Use it when the person types a password or a code.
 
-In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
+In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers an error that names the handoff and says when to retry, for example `Page.navigate is refused: a person has control of this browser (handoff hnd_…); retry once it ends`. The connection stays open, and the agent can retry after the handoff ends.
+
+Playwright and Puppeteer agents read that message:
+
+- `page.goto`, `page.evaluate`, `keyboard.type`, `locator.click` and `locator.fill` fail at once with it, instead of retrying until their timeout. A refused script call throws the message inside the script.
+- Once the handoff ends, the agent's next `page.evaluate` or click works without a reconnect, also on a page the person opened during the handoff. An execution context named by a refused evaluation starts afresh and loses the handles taken in it.
+- An action inside an out-of-process iframe still retries until its timeout.
+- A worker evaluate refused during the handoff keeps failing until the worker restarts.
 
 Live links are not held: every `control` or `drive` link can act during a handoff. So give an agent the CDP URL, never a control link.
 

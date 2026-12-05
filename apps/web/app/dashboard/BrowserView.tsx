@@ -13,6 +13,17 @@
 //
 // What the screen shows is browser-view.ts phaseOf; who drives is controllerOf; the frame's size, its
 // screencast resolution and the address bar's rules are there too, tested without React.
+//
+// A headful browser's screen is its display stream instead (screen-view.tsx: noVNC, the whole window at
+// the display's pace), once it connects: the screen_url of a view link minted beside the drive link (a
+// drive link has none, browser-parts.tsx mintDrive). It carries pixels only: the person's mouse and keys
+// go over the drive link's CDP socket (ScreenInput), as the canvas's do, so the drive scope, its key
+// filter and a handoff's input hold judge them alike. The CDP socket stops
+// screencasting while the stream is shown, and keeps the tabs, the address bar and the activity. A
+// browser whose stream does not connect (headless, or started before display streaming) keeps the
+// screencast, and so does a tab the live view does not show (its placeholder covers the stage). That is
+// best effort, not a boundary: the display shows whatever window is in front, which can change before the
+// view hears of it (an agent's switch, a popup, a closed tab); the person is an org member.
 
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -22,6 +33,8 @@ import {
   Activity, DRIVE_REFUSED, Fav, LiveCanvas, OpenPage, Svg, badgeClass, blankTab, errText, h, label, topToast, useBrowserLive,
 } from './browser-parts';
 import { isPasteKey, keyParams, mouseParams, wheelParams } from './live-session';
+import { ScreenInput, ScreenView } from './screen-view';
+import { DISPLAY, showScreen } from './screen';
 import { isEmptyTab, isNewTabPage, tabName } from './browser-tabs';
 import {
   activeHandoff, addressTarget, controllerOf, displayUrl, endOwnHandoff, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
@@ -41,6 +54,30 @@ const PHASE_TEXT = {
   loading: 'Loading', starting: 'Starting', resuming: 'Resuming', pausing: 'Pausing', deleting: 'Deleting', unresponsive: 'Restarting',
   paused: 'Paused', failed: 'Failed', gone: 'Deleted', connecting: 'Connecting', live: 'Live', empty: 'No page open', lost: 'Reconnecting',
 };
+
+// The display stream's state for one live session (screen.ts). A new URL (a reconnect) starts over.
+// Once the stream is live the CDP session stops screencasting; once it has failed the screencast is the view.
+function useScreen(live, wanted) {
+  const [st, setSt] = useState({ url: null, state: 'off' });
+  const state = st.url === live.screenUrl ? st.state : 'off';
+  const on = wanted && showScreen(live.screenUrl, state);
+  useEffect(() => { live.setScreenShown(on && state === 'live'); }, [on, state]);
+  return on ? { url: live.screenUrl, state, onState: (x) => setSt({ url: live.screenUrl, state: x }) } : null;
+}
+
+// The display stream over the frame. While the person does not drive, a cover takes the press (noVNC
+// keeps every mouse event it sees, even view only) and takes control with it; while they do, ScreenInput
+// sends their mouse and keys over the CDP link, mapped onto the page.
+function ScreenLayer({ screen, live, drive, onPress, onEscape }) {
+  const shown = screen.state === 'live';
+  const boxRef = useRef(null);
+  return h(React.Fragment, null,
+    h(ScreenView, { url: screen.url, onState: screen.onState, boxRef,
+      // Until it is live the canvas under it takes the clicks (a press there takes control).
+      style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, pointerEvents: shown ? 'auto' : 'none', background: shown ? '#000' : 'transparent' } }),
+    shown && (drive ? h(ScreenInput, { live, boxRef, onEscape })
+      : h('div', { style: { position: 'absolute', inset: 0 }, onMouseDown: (e) => { if (e.button === 0) onPress(); } })));
+}
 
 export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const { confirm, toast } = ui;
@@ -107,7 +144,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
         }
       }
     },
-  });
+  }, { screen: true });
 
   liveRef.current = live;
   const busyAct = pending[id];
@@ -125,6 +162,9 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   // with the address bar focused. An address typed there goes in that tab; from Chromium's New Tab page, which
   // no live link acts in, it opens in a tab of its own (live-session.ts navigate).
   const ntp = !!cur && phase === 'live' && isEmptyTab(cur);
+  // A headful browser's display stream, while there is a page to show.
+  const screen = useScreen(live, b?.status === 'running' && !hidden && !ntp && (phase === 'live' || phase === 'connecting'));
+  const screenLive = screen?.state === 'live';
 
   // In a tab of its own (Open, Launch & open), the tab's title names the browser.
   useEffect(() => {
@@ -173,7 +213,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     }, 500);
     return () => clearInterval(t);
   }, [live.last, live.sess]);
-  const rect = fitRect(box.w, box.h, vp.w, vp.h);
+  const rect = screenLive ? fitRect(box.w, box.h, DISPLAY.w, DISPLAY.h) : fitRect(box.w, box.h, vp.w, vp.h);
   const shotRef = useRef(null);
   useEffect(() => {
     if (!rect.width) return;
@@ -450,12 +490,13 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             style: { width: rect.width, height: rect.height, left: rect.left, top: rect.top } },
             h(LiveCanvas, { live, innerRef: cvRef, tabIndex: phase === 'live' ? 0 : -1, className: 'bv-canvas',
               'aria-label': you ? 'The page. You are in control: Esc gives it back.' : 'The page. Click to take control.',
-              style: { cursor: you ? 'default' : phase === 'live' && controller === 'agent' ? 'pointer' : 'default' },
+              style: { cursor: you ? 'default' : phase === 'live' && controller === 'agent' ? 'pointer' : 'default', ...(screenLive ? { visibility: 'hidden' } : {}) },
               onPointerDown: (e) => { if (phase === 'live' && e.button === 0) { try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* not capturable */ } } },
               onMouseDown: mouse('mousePressed'), onMouseUp: mouse('mouseReleased'), onMouseMove: mouse('mouseMoved'),
               onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
               onKeyDown: key('keyDown'), onKeyUp: key('keyUp'), onPaste: paste,
               onBlur: () => { flushMove(); } }),
+            screen && h(ScreenLayer, { screen, live, drive: you, onPress: () => { if (pressTakes({ type: 'mousePressed', controller, phase })) void take(); }, onEscape: () => { void release(); } }),
             phase === 'live' && controller === 'agent' && !blank && !hidden && h('div', { className: 'bv-takehint' }, h(Svg, { n: 'pointer', s: 13 }), 'Click the page to take control')),
           ntp ? h(NewTabSurface, { own: isNewTabPage(cur.url), onFocus: () => addrRef.current?.focus() })
             : hidden ? h(HiddenCard, { hidden, live, onNew: newTab }) : h(StageCard, { phase, b, live, blank, now, enteredAt, retryAt, onResume: () => doAct('resume'), onDelete: () => doAct('delete'), onBack: onClose, onReconnect: () => { tries.current = 0; live.restart(); }, readErr })),

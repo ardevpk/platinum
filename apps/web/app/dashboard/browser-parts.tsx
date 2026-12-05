@@ -76,18 +76,27 @@ export const topToast = (text, sub) => pushTop?.(text, sub);
 // else"), so an API that refuses the drive mode is the view's error, said in words (DRIVE_REFUSED).
 // `extra`: the live link's Platinum.* events (a handoff started or ended) and its open socket.
 export const DRIVE_REFUSED = 'The live view needs a drive live link (to open tabs and go to addresses), and the API refused one';
-export async function mintDrive(api, browserId) {
+// `screen` (the full-size view, a headful browser): a view link is minted beside it for the display stream's URL.
+// A drive link has no display stream (apps/api live.ts screenFor): it can send a tab to a private address that
+// its own view then hides, and the display would show it. The view link carries pixels only; the person's input
+// stays on the drive link. A view link that fails to mint leaves the screencast.
+export async function mintDrive(api, browserId, opts = {}) {
   let r;
   try { r = await api.post(`/v1/browsers/${browserId}/live-url`, { mode: 'drive', ttl_seconds: 900 }, { quiet: true }); }
   catch (e) { if (e?.status === 400) throw new Error(`${DRIVE_REFUSED}: ${errText(e)}`); throw e; }
-  return { url: r.cdp_url, exp: r.expires_at };
+  let screen = null;
+  if (opts.screen) {
+    try { screen = (await api.post(`/v1/browsers/${browserId}/live-url`, { mode: 'view', ttl_seconds: 900 }, { quiet: true })).screen_url ?? null; }
+    catch { screen = null; }
+  }
+  return { url: r.cdp_url, exp: r.expires_at, screen };
 }
-export function useBrowserLive(api, browser, extra = {}) {
+export function useBrowserLive(api, browser, extra = {}, opts = {}) {
   return useLiveView({
     ...extra,
     key: browser.id,
     active: browser.status === 'running',
-    mint: () => mintDrive(api, browser.id),
+    mint: () => mintDrive(api, browser.id, { screen: !!opts.screen && !!browser.headful }),
   });
 }
 

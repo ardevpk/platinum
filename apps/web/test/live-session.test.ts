@@ -12,7 +12,7 @@ import { addressTarget } from '../app/dashboard/browser-view';
 type Sent = { id: number; method: string; params: any; sessionId?: string };
 
 /** A CDP browser socket that answers from `reply` and records what the session sent. */
-function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: number; owner?: OwnerChannel } = {}) {
+function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: number; owner?: OwnerChannel; screen?: { on: boolean } } = {}) {
   const sent: Sent[] = [];
   const timers: Array<() => void> = [];
   const frames: Array<[string, string]> = [];
@@ -39,6 +39,7 @@ function harness(opts: { follow?: boolean; reply?: (m: Sent) => any; now?: numbe
     onFrame: (b64, sid) => frames.push([b64, sid]),
     onPlatinum: (m, p) => platinum.push([m, p]),
     following: () => follow,
+    ...(opts.screen ? { screencast: () => !opts.screen!.on, front: () => opts.screen!.on } : {}),
     owner: opts.owner,
     now: () => opts.now ?? 10_000,
     setTimeout: (fn) => { timers.push(fn); return 0; },
@@ -703,4 +704,38 @@ test('handing control back: the person\'s tabs are never the agent\'s; a popup t
   h.sock().deliver({ method: 'Target.targetInfoChanged', params: { targetInfo: { ...page('P', 'https://p.example/next', 'P'), attached: true } } });
   // (Its activity then counts like any tab's; the harness clock is fixed, so ties go to the later listed.)
   assert.equal(h.state.tabs!.find((t) => t.id === 'P')!.by, undefined);
+});
+
+test('a headful browser\'s display stream shown: no screencast, one still, and a shown tab is brought to the front', async () => {
+  const screen = { on: true };
+  const h = harness({ reply: browser, screen });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  const tail = h.sent.slice(-4);
+  assert.deepEqual(tail.map((m) => [m.method, m.sessionId]), [
+    ['Target.attachToTarget', undefined], ['Page.bringToFront', 's-A'], ['Page.getNavigationHistory', 's-A'], ['Page.captureScreenshot', 's-A'],
+  ]);
+  assert.equal(h.sent.some((m) => m.method === 'Page.startScreencast'), false);
+  // The still still makes the view live: the tab is there.
+  h.session.painted('s-A');
+  assert.equal(h.state.state, 'live');
+  // The stream fails: the screencast comes back on the watched tab, and the next attach screencasts.
+  screen.on = false;
+  h.session.setScreencast(true);
+  assert.deepEqual([h.sent.at(-1)!.method, h.sent.at(-1)!.sessionId], ['Page.startScreencast', 's-A']);
+  h.session.watch('B');
+  for (let i = 0; i < 5; i++) await h.settle();
+  assert.deepEqual(h.sent.slice(-3).map((m) => [m.method, m.sessionId]), [['Page.startScreencast', 's-B'], ['Page.getNavigationHistory', 's-B'], ['Page.captureScreenshot', 's-B']]);
+  h.session.setScreencast(false);
+  assert.deepEqual([h.sent.at(-1)!.method, h.sent.at(-1)!.sessionId], ['Page.stopScreencast', 's-B']);
+});
+
+test('metrics: the watched page\'s CSS viewport from Page.getLayoutMetrics, on its session; null with no page', async () => {
+  const h = harness({ reply: (m) => m.method === 'Page.getLayoutMetrics' ? { result: { cssLayoutViewport: { clientWidth: 1905, clientHeight: 937 } } } : browser(m) });
+  assert.equal(await h.session.metrics(), null);
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.deepEqual(await h.session.metrics(), { w: 1905, h: 937 });
+  const asked = h.sent.filter((m) => m.method === 'Page.getLayoutMetrics');
+  assert.deepEqual(asked.map((m) => m.sessionId), ['s-A']);
 });

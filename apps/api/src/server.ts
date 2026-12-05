@@ -86,7 +86,7 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
-import { cdpMessage, liveUpgrade, retireLiveRelay, tagCdpSocket } from './browsers/liveRelay';
+import { cdpMessage, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
@@ -3854,6 +3854,9 @@ const server = Bun.serve(scopeServe({
           // rebuilt Request returns false, passing req works). Header parsing
           // inside resolveSandboxWebSocketUpgrade uses mappedReq so it sees the
           // rewritten Host (and the stamped x-pt-peer-ip).
+          // A browser's display stream opens for a live link only, which this route never takes.
+          const screen = screenRefusal(mappedReq);
+          if (screen) return screen;
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
           await tagCdpSocket(r.data);
@@ -3892,12 +3895,13 @@ const server = Bun.serve(scopeServe({
           // returns false, passing req works). Same pattern as the terminal
           // upgrade below. Header parsing inside resolveSandboxWebSocketUpgrade
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
-          // A live link's token is checked first and swapped for one of ours (browsers/liveRelay.ts).
+          // A live link's token is checked first and swapped for one of ours (browsers/liveRelay.ts);
+          // a browser's display stream opens for a live link only.
           const live = await liveUpgrade(reqWithPeer);
           if (live instanceof Response) return live;
           const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer);
           if (r.kind === 'response') return r.response;
-          await tagCdpSocket(r.data, live?.link);
+          await tagCdpSocket(r.data, live?.link, live ?? {});
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);

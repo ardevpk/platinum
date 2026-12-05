@@ -1271,12 +1271,19 @@ func TestPtGuardProtectsOnlyTheFrameOfABrowser(t *testing.T) {
 // every tab and killing it takes the browser down. The browser's heaviest tab
 // is killed instead, and nothing is slowed.
 func TestPtGuardNeverPicksTheDisplayOfAHeadfulBrowser(t *testing.T) {
+	// Xvfb, and TigerVNC's Xvnc, which replaced it so the display also streams to live links.
+	for _, display := range []string{"Xvfb", "Xtigervnc"} {
+		t.Run(display, func(t *testing.T) { ptGuardSparesDisplay(t, display) })
+	}
+}
+
+func ptGuardSparesDisplay(t *testing.T, display string) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
 	root := memRoot(t)
 	proc(t, root, "70", "sh", "1", 256, "0", "666")
-	proc(t, root, "75", "Xvfb", "70", 307200, "0", "700")
+	proc(t, root, "75", display, "70", 307200, "0", "700")
 	proc(t, root, "76", "openbox", "70", 2560, "0", "666")
 	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
 	proc(t, root, "91", "chromium", "90", 12800, "0", "670")
@@ -1290,7 +1297,7 @@ func TestPtGuardNeverPicksTheDisplayOfAHeadfulBrowser(t *testing.T) {
 	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
 		t.Errorf("pt-hog holds %q: something was slowed", got)
 	}
-	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "Xvfb") || strings.Contains(ev, "openbox") {
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, display) || strings.Contains(ev, "openbox") {
 		t.Errorf("events touch the display:\n%s", ev)
 	}
 }

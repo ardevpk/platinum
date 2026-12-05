@@ -124,6 +124,9 @@ afterAll(async () => {
 });
 
 type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
+/** Why an agent's command was refused: a CDP error, or for its script (Runtime.evaluate, callFunctionOn)
+ *  the exception it is answered as throwing (liveScope.ts thrownAnswer, #4029). */
+const refusal = (r: Msg): string | undefined => r.error?.message ?? r.result?.exceptionDetails?.text;
 async function cdp(url: string, onEvent: (m: Msg) => void = () => {}) {
   const w = new WebSocket(url);
   await new Promise((r, j) => { w.onopen = r; w.onerror = () => j(new Error('no connection')); });
@@ -483,7 +486,7 @@ test.skipIf(!run)('a process that went idle (its last CDP connection closed) hol
     // Its next agent connection waits for a read (its row written first), as at a cold start: held for the handoff.
     const again = await cdp(`ws://127.0.0.1:${b.port}/?sbx=${sbx}`);
     const a2 = (await again.call('Target.attachToTarget', { targetId, flatten: true })).result.sessionId as string;
-    expect((await again.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a2)).error?.message).toContain(`a person has control of this browser (handoff ${hid})`);
+    expect(refusal(await again.call('Runtime.evaluate', { expression: '1', returnByValue: true }, a2))).toContain(`a person has control of this browser (handoff ${hid})`);
     again.close(); person.close();
   } finally {
     await cleanUp(sbx, rec);
@@ -551,11 +554,11 @@ test.skipIf(!run)('a process that starts cold during a stall opens the agent hel
     for (let i = 0; i < 50 && !b.lines.some((l) => l.startsWith(`GATE ${sbx} ${hid} `)); i++) await Bun.sleep(100);
     const after = await tries();
     console.log(`[live xp] cold during a stall: agent connected in ${openedMs} ms (fenced at ${b.at('FENCED ') - t0} ms), attach ${a ? 'kept' : 'refused'}; `
-      + `during the stall ${stalled.filter((r) => r.error).length}/3 refused (${String(stalled[0]?.error?.message).slice(0, 120)}...); `
-      + `read the handoff ${b.at(`GATE ${sbx} ${hid} `) - releasedAt} ms after the lock went; then ${after.filter((r) => r.error).length}/3 refused`);
+      + `during the stall ${stalled.filter((r) => refusal(r)).length}/3 refused (${String(refusal(stalled[0])).slice(0, 120)}...); `
+      + `read the handoff ${b.at(`GATE ${sbx} ${hid} `) - releasedAt} ms after the lock went; then ${after.filter((r) => refusal(r)).length}/3 refused`);
     expect(a).toBeDefined();
-    expect(stalled.every((r) => r.error?.message?.includes('cannot rule out that a person has control of this browser'))).toBe(true);
-    expect(after.every((r) => r.error?.message?.includes(`a person has control of this browser (handoff ${hid})`))).toBe(true);
+    expect(stalled.every((r) => refusal(r)?.includes('cannot rule out that a person has control of this browser'))).toBe(true);
+    expect(after.every((r) => refusal(r)?.includes(`a person has control of this browser (handoff ${hid})`))).toBe(true);
     expect(JSON.stringify([...stalled, ...after])).not.toContain(secret);
     agent.close(); person.close(); await b.stop();
   } finally {

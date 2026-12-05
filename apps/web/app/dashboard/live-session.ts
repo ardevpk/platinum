@@ -81,6 +81,14 @@ export type SessionDeps = {
   owner?: OwnerChannel;
   /** Whether to keep showing the agent's tab (read on every tab event). */
   following: () => boolean;
+  /** Whether the watched tab is screencast (read at each attach; default yes). Off while a
+   *  headful browser's display stream is shown instead (screen-view.tsx): a screencast costs the
+   *  browser its own frame rate (13 against 40 frames a second on Dev). The view still takes one
+   *  still of each tab it attaches to, so it knows the tab is there. */
+  screencast?: () => boolean;
+  /** Bring each tab the view attaches to to the front (read at each attach; default no): a
+   *  display stream shows only the front tab, so showing a tab means bringing it forward. */
+  front?: () => boolean;
   now?: () => number;
   setTimeout?: (fn: () => void, ms: number) => unknown;
   random?: () => number;
@@ -118,6 +126,11 @@ export type LiveSession = {
   screenshot(): Promise<string | null>;
   /** The caller painted a frame of `sessionId`: the view is live once the watched tab has painted. */
   painted(sessionId: string): void;
+  /** Start or stop the watched tab's screencast (deps.screencast says which at the next attach). */
+  setScreencast(on: boolean): void;
+  /** The watched page's viewport in CSS pixels (Page.getLayoutMetrics), or null with no page: a
+   *  display stream's view maps the person's input onto the page with it. */
+  metrics(): Promise<{ w: number; h: number } | null>;
   /** Whether a frame of `sessionId` would still be shown (a slow decode must not paint the old tab). */
   current(sessionId: string): boolean;
   /** The watched page's CSS viewport, from the screencast's metadata. */
@@ -196,7 +209,8 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       if (want !== targetId) { send('Target.detachFromTarget', { sessionId: sid }); return; }
       sess.sid = sid;
       if (fronting?.id === targetId) { const f = fronting; fronting = null; send('Page.bringToFront', {}, sid, (r) => f.done(!r.error)); }
-      send('Page.startScreencast', shot, sid);
+      else if (deps.front?.()) send('Page.bringToFront', {}, sid);
+      if (deps.screencast?.() !== false) send('Page.startScreencast', shot, sid);
       readHistory();
       // Idle pages emit no screencast frames: grab one still so the canvas is never blank.
       send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, sid, (s) => { if (s.result?.data && sid === sess.sid) deps.onFrame(s.result.data, sid); });
@@ -459,6 +473,18 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
         if (ws.readyState !== 1) return resolve({ error: { message: 'not connected' } });
         send(method, params, undefined, resolve);
       });
+    },
+    metrics() {
+      return new Promise((resolve) => {
+        if (!sess.sid || ws.readyState !== 1) return resolve(null);
+        send('Page.getLayoutMetrics', {}, sess.sid, (r) => {
+          const v = r.result?.cssLayoutViewport;
+          resolve(v && v.clientWidth > 0 && v.clientHeight > 0 ? { w: v.clientWidth, h: v.clientHeight } : null);
+        });
+      });
+    },
+    setScreencast(on) {
+      if (sess.sid) send(on ? 'Page.startScreencast' : 'Page.stopScreencast', on ? shot : {}, sess.sid);
     },
     painted(sessionId) {
       if (sessionId === sess.sid && !closed) deps.onChange({ state: 'live', note: '', switching: false });

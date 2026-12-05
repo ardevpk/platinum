@@ -10,7 +10,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE } from '../browsers/image';
+import { BROWSER_TEMPLATE, HEADFUL_TEMPLATE } from '../browsers/image';
 import { ulid } from 'ulid';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -77,7 +77,7 @@ const { browserLiveRoute } = await import('./browserLive');
 const { liveUpgrade, cdpMessage, tagCdpSocket, _test } = await import('../browsers/liveRelay');
 const { HANDOFF_SETTLE_MS, mintLiveToken, readLiveToken } = await import('../browsers/live');
 const { flushAudit } = await import('../audit');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, loadConfig, setConfig, __setConfigValueForTest } = await import('../config');
 
 let orgA = '', orgB = '', templateId = '';
 const call = async (org: string, method: string, path: string, body?: unknown) => {
@@ -195,6 +195,71 @@ dbTest('the upgrade: a good link goes on with a preview token of ours; a raised 
   expect(verdict(await upgrade(r.body.cdp_url.replace(t, mintLiveToken({ ...claims, o: orgB }))))).toBe('live-no-browser');
   // Anything that is not a live token is not this module's.
   expect(await upgrade(r.body.cdp_url.replace(t, 'abc.def'))).toBeNull();
+});
+
+dbTest('the display stream: a headful browser\'s link opens it on /.pt/screen; a headless one, a preview token or a misspelling do not', async () => {
+  const screenOf = (u: string) => { const x = new URL(u); x.pathname = '/.pt/screen'; return x.toString(); };
+  // Headless: no stream, and its link's token on the stream's path is refused.
+  const plain = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'view' });
+  expect(plain.status).toBe(200);
+  expect(plain.body.screen_url).toBeNull();
+  expect(verdict(await upgrade(screenOf(plain.body.cdp_url)))).toBe('live-no-display');
+  // The same sandbox on a headful template.
+  const headful = await makeTemplate(pg);
+  await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE}, org_id = NULL WHERE id = ${headful}`;
+  const [{ template_id: was }] = await pg`SELECT template_id FROM sandboxes WHERE id = ${sandboxId}`;
+  await pg`UPDATE sandboxes SET template_id = ${headful} WHERE id = ${sandboxId}`;
+  try {
+    // flags.browser_display_stream off (the default): no stream, and the path refuses the link.
+    __setConfigValueForTest(K.BROWSER_DISPLAY_STREAM, false);
+    const off = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control' });
+    expect(off.status).toBe(200);
+    expect(off.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(off.body.cdp_url)))).toBe('live-screen-off');
+    expect(await upgrade(off.body.cdp_url)).toMatchObject({ screen: false, display: false });
+    // On for this org only (limits.org_overrides): the stream.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserDisplayStream: true } });
+    const r = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control' });
+    expect(r.status).toBe(200);
+    expect(r.body.screen_url).toBe(screenOf(r.body.cdp_url));
+    const ok = await upgrade(r.body.screen_url);
+    expect(verdict(ok)).toBe('through');
+    expect(ok).toMatchObject({ screen: true, display: true, link: { m: 'control' } });
+    expect(new URL((ok as { req: Request }).req.url).pathname).toBe('/.pt/screen');
+    // Its CDP link says the browser streams (Platinum.getLiveInfo `screen`).
+    expect(await upgrade(r.body.cdp_url)).toMatchObject({ screen: false, display: true });
+    // A drive link has no stream (live.ts screenFor): no screen_url, its token refused on the path, and its
+    // CDP link says so.
+    const drive = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'drive' });
+    expect(drive.status).toBe(200);
+    expect(drive.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(drive.body.cdp_url)))).toBe('live-screen-drive');
+    expect(await upgrade(drive.body.cdp_url)).toMatchObject({ screen: false, display: false, link: { m: 'drive' } });
+    // A view link has it.
+    const view = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'view' });
+    expect(verdict(await upgrade(view.body.screen_url))).toBe('through');
+    // Another spelling of the path with a live token: refused, never sent on as a CDP path.
+    for (const p of ['/.pt/screen/', '/.PT/screen', '/x/.pt/screen']) {
+      const u = new URL(r.body.screen_url); u.pathname = p;
+      expect(verdict(await upgrade(u.toString()))).toBe('live-bad-screen-path');
+    }
+    // The browser's own CDP URL (a preview token) never opens the stream: in the query or a header.
+    const cdp = await call(orgA, 'POST', `/v1/browsers/${browserId}/cdp-url`, {});
+    expect(cdp.status).toBe(200);
+    expect(verdict(await upgrade(screenOf(cdp.body.cdp_url)))).toBe('live-screen-needs-live-link');
+    const bare = new URL(screenOf(cdp.body.cdp_url).replace(/^ws/, 'http'));
+    const token = bare.searchParams.get('t')!;
+    bare.search = '';
+    expect(verdict(await liveUpgrade(new Request(bare.toString(), { headers: { host: bare.host, upgrade: 'websocket', 'x-pt-token': token } }))))
+      .toBe('live-screen-needs-live-link');
+    // A revoked link's stream is refused like its CDP link.
+    expect((await call(orgA, 'DELETE', `/v1/browsers/${browserId}/live-url/${r.body.id}`)).status).toBe(200);
+    expect(verdict(await upgrade(r.body.screen_url))).toBe('live-revoked');
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    await pg`UPDATE sandboxes SET template_id = ${was} WHERE id = ${sandboxId}`;
+    await pg`DELETE FROM templates WHERE id = ${headful}`;
+  }
 });
 
 dbTest('revocation: one link by its id, and every link by rotating the CDP URL', async () => {
