@@ -1559,36 +1559,36 @@
     {
       "idx": 232,
       "version": "7",
-      "when": 1796492824752,
-      "tag": "0232_browser_profile_accounts",
+      "when": 1796492768088,
+      "tag": "0232_browser_credentials",
       "breakpoints": true
     },
     {
       "idx": 233,
       "version": "7",
-      "when": 1796492824753,
-      "tag": "0233_browser_captcha_solving",
+      "when": 1796496450683,
+      "tag": "0233_browser_profile_accounts",
       "breakpoints": true
     },
     {
       "idx": 234,
       "version": "7",
-      "when": 1796492869757,
-      "tag": "0234_browser_profile_persist",
+      "when": 1796496450684,
+      "tag": "0234_browser_captcha_solving",
       "breakpoints": true
     },
     {
       "idx": 235,
       "version": "7",
-      "when": 1796492869758,
-      "tag": "0235_browser_pristine",
+      "when": 1796496538462,
+      "tag": "0235_browser_profile_persist",
       "breakpoints": true
     },
     {
       "idx": 236,
       "version": "7",
-      "when": 1796492869759,
-      "tag": "0236_browser_credentials",
+      "when": 1796496538463,
+      "tag": "0236_browser_pristine",
       "breakpoints": true
     }
   ]
