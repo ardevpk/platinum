@@ -948,6 +948,17 @@
             },
             "maxProperties": 50,
             "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given."
+          },
+          "fingerprint": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BrowserProfileMachine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux."
           }
         },
         "required": [
@@ -962,7 +973,8 @@
           "created_at",
           "updated_at",
           "exportable",
-          "metadata"
+          "metadata",
+          "fingerprint"
         ]
       },
       "BrowserProfileArchive": {
@@ -1177,6 +1189,27 @@
           "max_file_bytes",
           "max_total_bytes",
           "truncated"
+        ]
+      },
+      "BrowserPlatform": {
+        "type": "string",
+        "enum": [
+          "linux",
+          "windows",
+          "mac"
+        ],
+        "description": "The operating system a browser's fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it."
+      },
+      "BrowserProfileMachine": {
+        "type": "object",
+        "description": "The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile.",
+        "properties": {
+          "platform": {
+            "$ref": "#/components/schemas/BrowserPlatform"
+          }
+        },
+        "required": [
+          "platform"
         ]
       },
       "BrowserStorageState": {
@@ -5628,6 +5661,14 @@
             "type": "integer",
             "description": "The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never."
           },
+          "default_platform": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BrowserPlatform"
+              }
+            ],
+            "description": "The platform a new browser's fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none."
+          },
           "max_duration_minutes_max": {
             "type": "integer",
             "description": "The largest max_duration_minutes a create takes."
@@ -5643,6 +5684,7 @@
           "browser_size",
           "pool",
           "default_idle_timeout_minutes",
+          "default_platform",
           "max_duration_minutes_max",
           "prices"
         ]
@@ -8649,7 +8691,7 @@
                   },
                   "profile_id": {
                     "type": "string",
-                    "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned."
+                    "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint)."
                   },
                   "cdp_access": {
                     "type": "string",
@@ -8699,7 +8741,7 @@
                               "windows",
                               "mac"
                             ],
-                            "description": "Default linux: the browser's real OS, so its fonts and network stack agree with it."
+                            "description": "The operating system the browser presents. Default: the profile's pinned platform (BrowserProfile.fingerprint), else the installation's default (GET /v1/browsers/limits default_platform, linux). Given here, it wins for this browser and does not change the profile's pin. With windows or mac the fonts and text rendering stay Linux's, which fingerprint checkers that compare them with the OS flag."
                           }
                         }
                       }

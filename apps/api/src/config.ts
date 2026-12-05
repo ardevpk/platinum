@@ -162,6 +162,13 @@ export function validateTierMode(v: unknown): string | null {
   return null;
 }
 
+/** browsers.default_platform: fingerprint.ts's platforms, and "macos" for mac. */
+const BROWSER_PLATFORM_VALUES = ['linux', 'windows', 'mac', 'macos'];
+function validateBrowserPlatform(v: unknown): string | null {
+  if (typeof v !== 'string' || !BROWSER_PLATFORM_VALUES.includes(v)) return `must be one of linux, windows, mac (or macos), got ${j(v)}`;
+  return null;
+}
+
 /** storage.*_reap — the mode of one storage-leak reaper (storageLeakReap.ts). */
 function validateReapMode(v: unknown): string | null {
   if (v !== 'off' && v !== 'dry_run' && v !== 'apply') return `must be exactly "off", "dry_run" or "apply", got ${j(v)}`;
@@ -821,6 +828,10 @@ function positiveIntEnv(name: string, d: number): number {
   return Number.isSafeInteger(n) && n > 0 ? n : d;
 }
 
+/** The cloud-browser compat flags' default: on for the Dev lane (PT_SENTRY_ENV, which env.sh pins
+ *  per profile to dev|staging|production), off for every other lane and for a local run. */
+const COMPAT_BROWSERS_DEFAULT = (process.env.PT_SENTRY_ENV ?? '').trim().toLowerCase() === 'dev';
+
 export const REGISTRY: Record<string, CfgDef> = {
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
@@ -1056,6 +1067,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.solve_captchas_per_hour': { type: 'number', default: 20, min: 0, max: 10000, category: 'limits', description: 'Browsers: how many browsers with solve_captchas one organization may create in any hour in a region (browsers/service.ts), deleted ones included; browsers live in their region\'s database, so each region counts its own. Past it a create answers 429 solve_captchas_rate_limited with Retry-After. Each such browser clicks at most 10 CAPTCHA checkboxes an hour (guest/captcha-solver.cjs), so this bounds an organization\'s clicks as well. 0 = no solve_captchas creates.' },
   'flags.browser_display_stream': { type: 'boolean', default: false, category: 'flags', description: 'A headful browser\'s display stream (browsers/rfbScope.ts, docs/internal/browser-live-view-display.md): a live link\'s screen_url, the whole window as RFB in a WebSocket for noVNC, which the dashboard and the live page show instead of CDP screencast frames (a key took 31 ms to reach the screen against 110 ms, about 32 frames a second against 13, on Dev). Off: POST /v1/browsers/:id/live-url answers screen_url null, the stream\'s path refuses every live link (verdict live-screen-off), and every view keeps the screencast. Headful browsers draw on the same display either way (Xvnc on a Unix socket in the guest). Per-org: limits.org_overrides[orgId].browserDisplayStream = true enables one org while this is off, false disables one org while it is on.' },
+  'browsers.default_platform': { type: 'string', default: 'linux', validate: validateBrowserPlatform, category: 'limits', description: 'Browsers: the operating system a new browser\'s fingerprint presents (browsers/fingerprint.ts) when its create names no fingerprint.platform and its profile is pinned to none: linux (the default), windows or mac ("macos" is read as mac). Read at each create, and shown by GET /v1/browsers/limits as default_platform. A saved profile keeps the platform of the first browser saved into it (browser_profiles.fingerprint), so changing this never moves a saved login to another machine; profiles saved before the pin existed are pinned to linux (migration 0229). An explicit fingerprint.platform on a create always wins.' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'browsers.recording_retention_days': { type: 'number', default: 7, min: 1, max: 90, category: 'limits', description: 'Browsers: how long a session recording (POST /v1/browsers {record: true}, browsers/recordings.ts) is kept after it ends, in days. The retention sweep then erases its key and deletes its chunks; DELETE /v1/browsers/:id/recordings/:rid does it earlier. A change applies to recordings that end after it.' },
   'browsers.recording_max_fps': { type: 'number', default: 5, min: 1, max: 15, category: 'limits', description: 'Browsers: the most frames per second a session recording takes while its tab changes (guest/recorder.cjs screenshots the tab; a still one is looked at every 2 s and stored once). While the guest\'s CPU is contended it takes one a second. A tab that changes without pause for 3 s is taken at 2 a second. Measured on a 2-vCPU guest at 5: a page animating without pause cost 0.17-0.26 core more, a still page full of text 0.12-0.13; a page animating while recorded drew 54-60 frames a second against 58-60 without. Lower it to trade frames for both. Applies to browsers created after the change.' },
@@ -1157,6 +1169,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // apps/api/src/compat/*. Requires the per-vendor domain env (e.g. PT_E2B_DOMAIN).
   'flags.compat_e2b_enabled':     { type: 'boolean', default: false, category: 'flags', description: 'SDK compatibility control plane. OFF = /api/e2b plus configured API/envd hosts return 404.' },
   'flags.compat_daytona_enabled': { type: 'boolean', default: false, category: 'flags', description: 'SDK compatibility control plane. OFF = /api/daytona plus root sandbox/toolbox aliases return 404.' },
+  // Cloud-browser vendors (compat/browsers): ON by default on the Dev lane only (PT_SENTRY_ENV=dev,
+  // pinned per profile by env.sh), OFF elsewhere until switched on. Each also needs Platinum
+  // Browsers on for the caller (flags.browsers_enabled), as every native call does.
+  'flags.compat_browserbase_enabled': { type: 'boolean', default: COMPAT_BROWSERS_DEFAULT, category: 'flags', description: 'Browserbase SDK compatibility: the Browserbase sessions and contexts API under /compat/browserbase/v1/ on Platinum browsers and profiles (an unmodified @browserbasehq/sdk with baseURL https://<api>/compat/browserbase). OFF = /compat/browserbase returns 404. Default: on for the Dev lane (PT_SENTRY_ENV=dev), off elsewhere.' },
+  'flags.compat_steel_enabled':       { type: 'boolean', default: COMPAT_BROWSERS_DEFAULT, category: 'flags', description: 'Steel SDK compatibility: the Steel sessions API under /compat/steel/v1/ on Platinum browsers (an unmodified steel-sdk with baseURL https://<api>/compat/steel). OFF = /compat/steel returns 404. Default: on for the Dev lane (PT_SENTRY_ENV=dev), off elsewhere.' },
   // Storage metering. OFF by default: turning it on starts billing every
   // sandbox's disk (disk_gb) per GiB-hour at pricing.storage_gb_hour_micros —
   // for RUNNING sandboxes (on top of cpu+ram) AND STOPPED ones (disk-only, no
@@ -1582,6 +1599,7 @@ export const K = {
   BROWSERS_RECORDING_MAX_MINUTES: 'browsers.recording_max_minutes',
   BROWSERS_RECORDING_MAX_MB: 'browsers.recording_max_mb',
   BROWSERS_RECORDING_MAX_ORG_GB: 'browsers.recording_max_org_gb',
+  BROWSERS_DEFAULT_PLATFORM: 'browsers.default_platform',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -1674,6 +1692,8 @@ export const K = {
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
+  COMPAT_BROWSERBASE_ENABLED: 'flags.compat_browserbase_enabled',
+  COMPAT_STEEL_ENABLED: 'flags.compat_steel_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   BILLING_WRITE_MODE: 'billing.write_mode',
   BILLING_RESUME_AT: 'billing.resume_at',
@@ -2458,6 +2478,18 @@ export function browserIdleTimeoutDefault(orgId: string): number {
     else if (ok(fromTier)) minutes = fromTier;
   } catch { /* the global default */ }
   return Math.min(minutes, BROWSER_IDLE_TIMEOUT_MAX);
+}
+
+/**
+ * Browsers: the platform a new browser's fingerprint presents when neither its create nor its
+ * profile names one (browsers.default_platform): 'linux', 'windows' or 'mac' ("macos" reads as
+ * mac). Anything else (a row written around the validator) is linux, the guest's own OS. Never throws.
+ */
+export function browserDefaultPlatform(): 'linux' | 'windows' | 'mac' {
+  let v: string;
+  try { v = cfgString(K.BROWSERS_DEFAULT_PLATFORM); } catch { return 'linux'; }
+  if (v === 'macos') return 'mac';
+  return v === 'windows' || v === 'mac' ? v : 'linux';
 }
 
 /** Platinum Runners is switched on for this deployment (runners.enabled). Off: /v1/runners 404s and nothing new runs. */

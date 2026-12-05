@@ -13,7 +13,8 @@ import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { archiveLimits } from '../browsers/profileArchive';
 import { BrowserError } from '../browsers/service';
-import { MetadataBody, metadataFilter } from '../browsers/metadata';
+import { MetadataBody, metadataFilter, reservedMetadataKeys, reservedMetadataRefusal } from '../browsers/metadata';
+import { internalAuth } from '../internalRequest';
 // One namespace, not named imports: route tests mock this module with only the functions they
 // use, and a named import of one they leave out would fail the whole file at link time.
 import * as profiles from '../browsers/profiles';
@@ -71,6 +72,9 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/profiles', async (c) => {
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    // `pt.compat.` metadata is the SDK compatibility layer's alone (browsers/metadata.ts).
+    const reserved = reservedMetadataKeys(parsed.data.metadata);
+    if (reserved.length && !internalAuth(c.req.raw)) return c.json(reservedMetadataRefusal(reserved), 400);
     const res = await answer(c, () => profiles.createProfile(c.get('auth'), parsed.data), 201);
     const body = res.status < 400 ? await res.clone().json() : null;
     await audit(c, 'browser.profile_create', { ...on(body?.id ?? null, res.status < 400), metadata: { exportable: parsed.data.exportable ?? true, format: parsed.data.format ?? 'state' } });
@@ -92,6 +96,8 @@ export const browserProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const pid = c.req.param('id');
     const parsed = PatchBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    const reserved = reservedMetadataKeys(parsed.data.metadata);
+    if (reserved.length && !internalAuth(c.req.raw)) return c.json(reservedMetadataRefusal(reserved), 400);
     const res = await answer(c, () => profiles.updateProfile(c.get('auth'), pid, parsed.data));
     // The fields asked for (never the tags' values), a seal by name, a refusal by its code.
     const meta: Record<string, unknown> = { fields: Object.keys(parsed.data).sort() };

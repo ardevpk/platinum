@@ -72,6 +72,18 @@ The state is loaded once, at start. Later changes that sites make stay in that b
 
 Every browser started from one profile presents the same [fingerprint](browsers-identity.md), so sites see the same machine each time.
 
+## Keep a profile on one machine
+
+Sites tie a login to the device it was made on, so a saved profile is pinned to one machine.
+
+- The first browser you save into a profile pins it. Later browsers from the profile present that platform, screen and hardware.
+- A change to the default platform never moves a pinned profile.
+- Profiles made before pinning existed are pinned to `linux`, the default they were used under.
+- A `fingerprint.platform` on `create` wins for that browser only. The profile stays pinned to its first machine.
+- An uploaded state pins nothing. The first browser saved into the profile does.
+
+Reads show the pin as `fingerprint`, such as `{"platform": "linux"}`. It is `null` until a browser saves into the profile. Sealed profiles are pinned the same way.
+
 ## Upload or download a profile
 
 Upload a `storageState` file into a profile, or download a profile's state.

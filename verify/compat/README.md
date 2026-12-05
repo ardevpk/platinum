@@ -39,4 +39,11 @@ Row kinds printed by `daytona_ts.mjs`:
 | `SKIP` | The installed SDK version has no such method. | No |
 | `WARN` | Every candidate path for a probe hit the `501` catch-all, or a cleanup call failed. Check `apps/api/src/compat/daytona/` before believing a probe WARN — the harness infers those paths. | No |
 
+`browsers_ts.mjs` drives the cloud-browser layers (`/compat/browserbase`, `/compat/steel`) with
+the official Browserbase and Steel SDKs and Playwright: create, connect through the URL each SDK
+returns, navigate, live view, reconnect, a context that carries a cookie into the next session,
+release, and a refused field. Set `PT_PROXY_COUNTRY=US` to run every session on the managed
+residential proxy. `browsers_py.py` is the same contract for the Python SDKs (`pip install
+browserbase steel-sdk`), without Playwright.
+
 `packages/compat-matrix.json` is the matching truth table; keep the two in step.

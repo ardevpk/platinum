@@ -19,8 +19,9 @@ import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
-import { MetadataBody, metadataFilter } from '../browsers/metadata';
+import { MetadataBody, metadataFilter, reservedMetadataKeys, reservedMetadataRefusal } from '../browsers/metadata';
 import { deleteRecording, getRecording, listRecordings } from '../browsers/recordings';
+import { internalAuth } from '../internalRequest';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -127,6 +128,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    // `pt.compat.` metadata is the SDK compatibility layer's alone (browsers/metadata.ts), checked
+    // before the regional hop, so no region takes one from outside.
+    const reserved = reservedMetadataKeys(parsed.data.metadata);
+    if (reserved.length && !internalAuth(c.req.raw)) return c.json(reservedMetadataRefusal(reserved), 400);
     // A browser's row lives in its sandbox's region (db/ownership.ts), so a create that names a
     // region this control plane does not serve goes there whole, with the caller's own
     // credential, before anything is made here. The in-process sandbox create cannot forward it:
@@ -143,8 +148,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
-      const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
+      // Its pinned machine (fingerprint.ts Machine) comes from the same read: the create's own
+      // fingerprint.platform still wins over it for this browser.
+      const { pin, prepare } = profile_id ? await profileLoader(auth, profile_id) : { pin: null, prepare: undefined };
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare }, idemKey));
       await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
     } catch (e) {

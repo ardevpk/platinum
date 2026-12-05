@@ -36,7 +36,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import { BROWSER_SANDBOX } from './image';
-import { K, browserIdleTimeoutDefault } from '../config';
+import { K, browserDefaultPlatform, browserIdleTimeoutDefault } from '../config';
 import { meterPrice } from '../meterCharge';
 import { quotedPrices } from '../billingFinalize';
 import { effectiveOrgPool, orgPoolUsage, regionSupply } from '../orgPool';
@@ -202,6 +202,8 @@ export async function browserLimits(auth: AuthCtx) {
       disk_gb: { used: used.diskGb, cap: cap.diskGb },
     },
     default_idle_timeout_minutes: browserIdleTimeoutDefault(auth.orgId),
+    // What a create's fingerprint presents when neither it nor its profile names a platform.
+    default_platform: browserDefaultPlatform(),
     max_duration_minutes_max: MAX_DURATION_MAX,
     prices: browserPrices(),
   };

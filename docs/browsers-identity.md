@@ -33,11 +33,33 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `country` | the proxy's country, else the exit IP's country, else `US` | ISO 3166-1 alpha-2. Picks the languages and the timezone. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. |
 | `timezone` | the country's | IANA timezone, such as `Europe/Berlin`. |
 | `locale` | the country's first language | BCP 47 locale, such as `de-DE`. |
-| `platform` | `linux` | `linux` (the browser's real OS), `windows` or `mac`. |
+| `platform` | the profile's pinned platform, else `linux` | `linux` (the browser's real OS), `windows` or `mac`. See [Pick a platform](#pick-a-platform). |
 
-The fingerprint is drawn from the [saved profile](browsers-profiles.md) when you pass `profile_id`, and from the browser otherwise. So every browser you start from one profile is the same machine. A [headful](browsers.md#choose-headless-or-headful) browser presents its 1920x1080 screen; the rest of the fingerprint applies.
+The fingerprint is drawn from the [saved profile](browsers-profiles.md) when you pass `profile_id`, and from the browser otherwise. So every browser you start from one profile is the same machine. A profile also keeps the platform it was saved on (see [Keep a profile on one machine](browsers-profiles.md#keep-a-profile-on-one-machine)). A [headful](browsers.md#choose-headless-or-headful) browser presents its 1920x1080 screen; the rest of the fingerprint applies.
 
 Pass `"fingerprint": false` if your client applies a fingerprint of its own.
+
+### Pick a platform
+
+Keep the default, `linux`, unless a site refuses it. Some sites refuse or challenge a Linux desktop on the first request. For those sites only, create the browser as `windows`, the most common desktop.
+
+```ts
+// POST /v1/browsers with this field in the body (see the curl tab).
+```
+```python
+browser = client.browsers.create(fingerprint={"platform": "windows"})
+```
+```bash
+pt api POST /v1/browsers -d '{"fingerprint": {"platform": "windows"}}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"fingerprint": {"platform": "windows"}}'
+```
+
+The user agent, client hints, screen, GPU and speech voices match the platform you pick. The fonts and text rendering stay Linux's, so a fingerprint checker that compares them with the OS flags a `windows` or `mac` browser.
+
+A create without `platform` presents the profile's pinned platform, else the default. `GET /v1/browsers/limits` returns the default as `default_platform`.
 
 ## Route through your own proxy
 

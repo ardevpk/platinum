@@ -12,6 +12,7 @@ import { sql } from 'drizzle-orm';
 import { primaryKey } from 'drizzle-orm/pg-core';
 import { bauthOrganization } from '../auth/schema';
 import type { ProxyView } from './proxy';
+import type { Machine } from './fingerprint';
 
 export const browsers = pgTable('browsers', {
   id: text('id').primaryKey(),                                   // brw_<ulid>
@@ -65,6 +66,10 @@ export const browsers = pgTable('browsers', {
   // The recorder's limits as the create gave them (recordingCollect.ts recorderSettings): what the
   // control plane holds this browser's recordings to, whatever the config says later.
   recordingLimits: jsonb('recording_limits').$type<{ maxSegmentMs: number; maxSegmentBytes: number }>(),
+  // The machine the browser presents (fingerprint.ts Machine): { seed, platform } as drawn, or
+  // { platform: 'linux' } for Chromium as it is (no fingerprint). A save into an unpinned profile
+  // pins it there. Null for a browser made before migration 0229: its save pins nothing.
+  fingerprint: jsonb('fingerprint').$type<Machine>(),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -103,6 +108,11 @@ export const browserProfiles = pgTable('browser_profiles', {
   archiveSeq: integer('archive_seq').notNull().default(0),
   archiveVersion: integer('archive_version'),
   archives: jsonb('archives').$type<import('./profileArchive').ArchiveVersion[]>().notNull().default(sql`'[]'::jsonb`),
+  // The machine the profile is pinned to (fingerprint.ts Machine): the first browser saved into
+  // it sets it, and every browser started from it presents it unless its create names another
+  // platform. Null until then (a create draws browsers.default_platform). Migration 0229 pinned
+  // every profile that existed before it to { platform: 'linux' }, the default it was saved under.
+  fingerprint: jsonb('fingerprint').$type<Machine>(),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

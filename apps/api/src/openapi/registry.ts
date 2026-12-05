@@ -348,8 +348,15 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
       },
       metadata: OwnerMetadata(' `{}` when none was given.'),
+      fingerprint: {
+        oneOf: [ref('BrowserProfileMachine'), { type: 'null' }],
+        description: 'The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents '
+          + 'that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser '
+          + 'saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before '
+          + 'pinning existed are pinned to linux.',
+      },
     },
-    required: ['id', 'name', 'format', 'cookie_count', 'origins', 'state_bytes', 'archive', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata'],
+    required: ['id', 'name', 'format', 'cookie_count', 'origins', 'state_bytes', 'archive', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'fingerprint'],
   },
   BrowserProfileArchive: {
     type: 'object',
@@ -429,6 +436,16 @@ export const COMPONENTS: Record<string, JSON> = {
       truncated: { type: 'boolean' },
     },
     required: ['uploads', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'truncated'],
+  },
+  BrowserPlatform: {
+    type: 'string', enum: ['linux', 'windows', 'mac'],
+    description: 'The operating system a browser\'s fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.',
+  },
+  BrowserProfileMachine: {
+    type: 'object',
+    description: 'The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile.',
+    properties: { platform: ref('BrowserPlatform') },
+    required: ['platform'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -1660,10 +1677,11 @@ export const COMPONENTS: Record<string, JSON> = {
       browser_size: ref('BrowserSize'),
       pool: ref('BrowserPoolUse'),
       default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
+      default_platform: { allOf: [ref('BrowserPlatform')], description: 'The platform a new browser\'s fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none.' },
       max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
       prices: ref('BrowserPrices'),
     },
-    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max', 'prices'],
+    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'default_platform', 'max_duration_minutes_max', 'prices'],
   },
   BrowserPrices: {
     type: 'object',
@@ -1817,7 +1835,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
-      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint).' },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
@@ -1845,7 +1863,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
               country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: the proxy\'s country, else the exit country a lookup through the proxy finds; else US.' },
               timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
               locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
-              platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },
+              platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'The operating system the browser presents. Default: the profile\'s pinned platform (BrowserProfile.fingerprint), else the installation\'s default (GET /v1/browsers/limits default_platform, linux). Given here, it wins for this browser and does not change the profile\'s pin. With windows or mac the fonts and text rendering stay Linux\'s, which fingerprint checkers that compare them with the OS flag.' },
             },
           },
         ],

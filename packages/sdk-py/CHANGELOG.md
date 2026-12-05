@@ -20,6 +20,9 @@ The async client (`platinum.aio`) has each of these too.
 - A live link of a headful browser carries `screen_url`: its whole screen as RFB (VNC) in a WebSocket, for noVNC or any
   RFB 3.8 client, pixels only. `None` for a headless browser, for a drive link, and while display streaming
   (early access) is off for the organization.
+- A saved profile carries `fingerprint` (`{"platform": ...}`, or None until a browser saves into it): the machine it is
+  pinned to, which every browser started from it presents unless `create(fingerprint={"platform": ...})` names another.
+  `browsers.limits()` carries `default_platform`, what a create presents when neither it nor its profile names a platform.
 - `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
   folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
   commit (409 `path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
