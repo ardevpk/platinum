@@ -6,7 +6,9 @@
 // (headless and headful, the managed proxy in the US), open its live view, and use every control
 // the view has: the address bar, New tab, Back / Forward / Reload, Take control (mouse and keys
 // must reach the page), Release, Follow agent while an agent (Playwright over the browser's own
-// CDP URL) navigates, and the full-size view, also from its own URL when the branch has one.
+// CDP URL) navigates, and the full-size view, also from its own URL when the branch has one. Since
+// #4016 the full-size view opens in a browser tab of its own (Launch & open, and the panel's "open in
+// a new tab"): the run follows it there, and every step after view.open runs in that tab.
 // Each step is judged from outside the UI too: through the browser's CDP URL (what the tabs
 // really are and what the page holds) and the API. Every step leaves a screenshot and a clip of
 // the run's video in the run dir, and results.json + summary.txt say what passed, what failed and
@@ -402,7 +404,10 @@ async function runVariant(browser, web, variant) {
   };
   watchPage(page);
   ctx.on('page', (p) => { if (p !== page) watchPage(p); });
-  const V = view(page);
+  // The page the full-size view is in: the dashboard's own until view.open, then the browser tab the view
+  // opens in (#4016: "Open in a new tab" and Launch & open open it with window.open).
+  let vp = page;
+  let V = view(page);
   const frames = () => v.sockets.reduce((n, s) => n + s.frames, 0);
 
   // A step: its own screenshot, its slice of the video, and whatever the UI was told while it ran.
@@ -425,9 +430,9 @@ async function runVariant(browser, web, variant) {
     s.apiErrors = v.apiErrors.slice(marks[1]);
     s.framesDuring = frames() - marks[2];
     s.sentDuring = Object.fromEntries(Object.entries(v.sent).map(([k, n]) => [k, n - (sentBefore[k] || 0)]).filter(([k, n]) => n > 0 && !/screencastFrameAck|getTargetInfo/.test(k)));
-    s.notes = await visibleTexts(page, NOTE_SEL).catch(() => []);
+    s.notes = await visibleTexts(vp, NOTE_SEL).catch(() => []);
     const shot = join(dir, `${String(v.steps.length + 1).padStart(2, '0')}-${id.replace(/[^a-z0-9.-]/gi, '_')}.png`);
-    await page.screenshot({ path: shot }).then(() => { s.shot = shot; }).catch(() => {});
+    await vp.screenshot({ path: shot }).then(() => { s.shot = shot; }).catch(() => {});
     s.to = rel();
     v.steps.push(s);
     console.log(`${s.status.toUpperCase()} (${(s.ms / 1000).toFixed(1)} s)${s.status !== 'pass' && s.detail ? ' ' + short(s.detail, 240) : ''}`);
@@ -454,12 +459,12 @@ async function runVariant(browser, web, variant) {
     const wantProxy = PROXY !== 'NONE' ? { type: 'managed', country: PROXY } : null;
     await step('create', `Create a ${variant} browser${wantProxy ? ` with the managed proxy (${PROXY})` : ''} from the New browser panel`, async (s) => {
       const name = `dash-e2e-${variant}-${RUN}`.slice(0, 64);
-      let how = 'ui', uiErr = '';
+      let how = 'ui', uiErr = '', v4016 = false, launchTab = null;
       try {
         await page.getByRole('button', { name: /New browser/ }).filter({ visible: true }).first().click();
         const launch = page.getByRole('button', { name: /^(Launch & open|Create)$/ }).filter({ visible: true }).first();
         await launch.waitFor({ timeout: 15_000 });
-        const v4016 = (await launch.innerText()).includes('Launch');
+        v4016 = (await launch.innerText()).includes('Launch');
         if (!v4016) {
           // main: a side panel with segmented controls (BrowsersTab.tsx NewBrowserPanel)
           await page.locator('#nb-name').fill(name).catch(() => {});
@@ -482,8 +487,11 @@ async function runVariant(browser, web, variant) {
           }
         }
         const resp = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/v1/browsers', { timeout: 200_000 });
+        // #4016: Launch & open opens a browser tab of its own inside the click, then sends it to the view.
+        const popup = v4016 ? ctx.waitForEvent('page', { timeout: 15_000 }).catch(() => null) : null;
         await launch.click();
         const r = await resp;
+        launchTab = await popup;
         const text = await r.text().catch(() => '');
         if (!r.ok()) fail(`POST /v1/browsers -> ${r.status()}: ${short(text, 300)}`);
         v.created = JSON.parse(text);
@@ -504,6 +512,21 @@ async function runVariant(browser, web, variant) {
       const facts = [`id ${b.id}`, `status ${b.status}`, `headful ${b.headful ?? sent.headful ?? false}`, `proxy ${JSON.stringify(b.proxy ?? sent.proxy ?? null)}`, `started_in_ms ${b.started_in_ms}`];
       s.detail = facts.join(', ');
       if (how === 'api') fail(`the New browser panel could not be driven (${short(uiErr, 200)}); made the browser through the API instead: ${s.detail}`);
+      if (v4016) {
+        // Launch & open: its own tab goes to this browser's full-size view (viewHref: /dashboard?browser=<id>#browsers).
+        if (!launchTab) fail(`Launch & open opened no browser tab of its own: ${s.detail}`);
+        const at = await until(() => launchTab.url().includes(`browser=${v.browserId}`), 30_000, 300);
+        let where = launchTab.url();
+        try { const u = new URL(where); where = u.pathname + u.search + u.hash; } catch {}
+        const opened = at && await until(() => view(launchTab).open(), 60_000, 500);
+        s.detail += `; Launch & open's tab ${at ? `went to ${where}` : `stayed on ${where}`}${at ? (opened ? ', full-size view open there' : ', no full-size view there') : ''}`;
+        await launchTab.screenshot({ path: join(dir, 'launch-tab.png') }).catch(() => {});
+        const vid = launchTab.video();
+        await launchTab.close().catch(() => {});
+        const raw = await vid?.path().catch(() => null);
+        if (raw && existsSync(raw)) renameSync(raw, join(dir, 'launch-tab.webm'));
+        if (!at || !opened) fail(s.detail);
+      }
       if (wantHeadful && sent.headful !== true) fail(`the panel sent no headful: true (${JSON.stringify(sent)})`);
       if (wantProxy && !(sent.proxy?.type === 'managed' && String(sent.proxy?.country || '').toUpperCase() === PROXY)) fail(`the panel sent proxy ${JSON.stringify(sent.proxy)}, wanted managed ${PROXY}`);
       if (b.status !== 'running') {
@@ -552,16 +575,34 @@ async function runVariant(browser, web, variant) {
     await step('view.open', 'The full-size live view opens', async (s) => {
       if (await V.open()) { s.detail = 'already open'; return; }
       const ways = [
-        ['the panel\'s "open full size" button', page.locator('[aria-label="open full size"]')],
+        // #4016: the panel's header button and its live screen open the view in a browser tab of its own.
+        ['the panel\'s "open in a new tab" button', page.getByRole('button', { name: 'open in a new tab', exact: true })],
         ['a click on the live screen', page.locator('.brw-screen[role="button"]')],
+        // Before #4016: the view opened over the dashboard.
+        ['the panel\'s "open full size" button', page.locator('[aria-label="open full size"]')],
         ['the panel\'s "Open a tab" button (the screen is not live, so it cannot be clicked)', page.getByRole('button', { name: /Open a tab/ })],
       ];
       for (const [how, loc] of ways) {
         if (!await loc.first().isVisible().catch(() => false)) continue;
+        const popup = ctx.waitForEvent('page', { timeout: 10_000 }).catch(() => null);
         await loc.first().click({ timeout: 5000 }).catch(() => {});
-        if (await until(() => V.open(), 10_000)) { s.detail = `opened by ${how}`; return; }
+        const tab = await popup;
+        if (tab) {
+          v.viewFrom = rel();
+          await tab.waitForLoadState('domcontentloaded', { timeout: 120_000 }).catch(() => {});
+          const VT = view(tab);
+          let where = tab.url();
+          try { const u = new URL(where); where = u.pathname + u.search + u.hash; } catch {}
+          if (!where.includes(`browser=${v.browserId}`)) fail(`${how} opened a browser tab at ${where}, not this browser's view`);
+          if (!await until(() => VT.open(), 60_000, 500)) fail(`${how} opened a browser tab at ${where}, but no full-size view in it`);
+          vp = tab; V = VT;
+          await tab.bringToFront().catch(() => {});
+          s.detail = `opened by ${how}, in a browser tab of its own (${where})`;
+          return;
+        }
+        if (await until(() => V.open(), 10_000)) { s.detail = `opened by ${how}, over the dashboard`; return; }
       }
-      fail('nothing on the panel opened the full-size view (no "open full size", the screen is not clickable, no "Open a tab")');
+      fail('nothing on the panel opened the full-size view (no "open in a new tab", the screen is not clickable, no "open full size", no "Open a tab")');
     });
 
     // 5 ── the view is live: frames, a live dot, Take control enabled
@@ -704,9 +745,9 @@ async function runVariant(browser, web, variant) {
       if (!await V.driving()) fail('not in control');
       const box = await V.canvas.boundingBox();
       if (!box) fail('the canvas has no box');
-      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await vp.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
       await sleep(400);
-      await page.keyboard.type('hello platinum', { delay: 35 });
+      await vp.keyboard.type('hello platinum', { delay: 35 });
       await sleep(1200);
       let got;
       try { got = await readInput(); } catch (e) {
@@ -729,7 +770,7 @@ async function runVariant(browser, web, variant) {
       if (!released) fail('the view still shows the person in control');
       const before = await readInput().catch(() => null);
       await V.canvas.focus().catch(() => {});
-      await page.keyboard.type('zzz', { delay: 30 });
+      await vp.keyboard.type('zzz', { delay: 30 });
       await sleep(1200);
       const after = await readInput().catch(() => null);
       s.detail = `input before ${JSON.stringify(before?.value)}, after typing "zzz" ${JSON.stringify(after?.value)}`;
@@ -759,15 +800,14 @@ async function runVariant(browser, web, variant) {
 
     // 15 ── the full-size view at its own URL (open in a new tab), when the branch has one
     await step('view.url', 'The full-size view opens from its own URL (open in a new tab), when the branch has one', async (s) => {
-      const link = page.locator(`${VIEW_ROOT} a[target="_blank"], ${VIEW_ROOT} a[href*="view="]`).first();
-      const href = await link.getAttribute('href', { timeout: 1000 }).catch(() => null);
-      const url = href ? new URL(href, web).toString() : `${web}/dashboard?view=${v.browserId}#browsers`;
+      // The view's own address (browser-view.ts viewHref): /dashboard?browser=<id>#browsers.
+      const url = `${web}/dashboard?browser=${v.browserId}#browsers`;
       const p2 = await ctx.newPage();
       try {
         await p2.goto(url, { waitUntil: 'domcontentloaded', timeout: 120_000 });
         const V2 = view(p2);
         const opened = await until(() => V2.open(), 20_000, 500);
-        if (!opened) throw new NotPresent(`no link to the view and ${url.replace(web, '')} opens no full-size view on this branch`);
+        if (!opened) throw new NotPresent(`${url.replace(web, '')} opens no full-size view on this branch`);
         const live = await until(async () => (await V2.dot()) === 'on' && rendered(await canvasStats(V2.canvas)), 45_000, 500);
         const st = await canvasStats(V2.canvas);
         s.detail = `${url.replace(web, '')}: view open, dot ${await V2.dot()}, ${fmtCanvas(st)}`;
@@ -783,10 +823,15 @@ async function runVariant(browser, web, variant) {
     if (pwAgent) await pwAgent.close().catch(() => {});
     if (agent) agent.close();
     const vid = page.video();
+    const viewVid = vp !== page ? vp.video() : null;
     await ctx.close().catch(() => {});
     try {
       const raw = await vid?.path();
       if (raw && existsSync(raw)) { const to = join(dir, `${variant}.webm`); renameSync(raw, to); v.video = to; }
+    } catch {}
+    try {
+      const raw = await viewVid?.path();
+      if (raw && existsSync(raw)) { const to = join(dir, `${variant}-view.webm`); renameSync(raw, to); v.viewVideo = to; }
     } catch {}
     if (v.video) cutClips(v, dir);
     v.cleanup = {};
@@ -799,9 +844,12 @@ async function runVariant(browser, web, variant) {
 function cutClips(v, dir) {
   if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status !== 0) return;
   for (const [i, s] of v.steps.entries()) {
-    const from = Math.max(0, s.from - 0.5), dur = Math.max(1, s.to - from + 0.5);
+    // Steps after the view opened in a tab of its own are cut from that tab's video (it starts at v.viewFrom).
+    const inView = v.viewVideo && v.viewFrom != null && s.from >= v.viewFrom;
+    const start = inView ? s.from - v.viewFrom : s.from;
+    const from = Math.max(0, start - 0.5), dur = Math.max(1, (s.to - s.from) + 1);
     const out = join(dir, `${String(i + 1).padStart(2, '0')}-${s.id.replace(/[^a-z0-9.-]/gi, '_')}.mp4`);
-    const r = spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-ss', from.toFixed(2), '-i', v.video, '-t', dur.toFixed(2),
+    const r = spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-ss', from.toFixed(2), '-i', inView ? v.viewVideo : v.video, '-t', dur.toFixed(2),
       '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30', '-pix_fmt', 'yuv420p', '-vf', 'scale=960:-2', out]);
     if (r.status === 0) s.clip = out;
   }
@@ -831,6 +879,7 @@ function summarize(res) {
       if (s.shot) lines.push(`      screenshot: ${s.shot}`);
     }
     if (v.video) lines.push(`video: ${v.video}`);
+    if (v.viewVideo) lines.push(`view tab video: ${v.viewVideo}`);
     lines.push(`cleanup: ${JSON.stringify(v.cleanup)}`);
   }
   const all = res.variants.flatMap((v) => v.steps);
