@@ -1226,11 +1226,15 @@ function execOutputTooLarge(maxBytes?: number): { error: string; code: 'output_t
  */
 function execReplyBudgetAnswer(c: any, e: ExecReplyBudgetExhausted, extra: Record<string, unknown>) {
   c.header('retry-after', String(e.retryAfterS));
-  return c.json({
+  return c.json(execReplyBudgetBody(e, extra), 503);
+}
+
+function execReplyBudgetBody(e: ExecReplyBudgetExhausted, extra: Record<string, unknown>): Record<string, unknown> {
+  return {
     error: e.message, code: e.code, retryable: !e.ran, command_ran: e.ran, budget_where: e.where,
     ...(e.budgetBytes !== null ? { budget_bytes: e.budgetBytes } : {}),
     retry_after_s: e.retryAfterS, ...extra,
-  }, 503);
+  };
 }
 
 /**
@@ -7989,6 +7993,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     const run: ExecRun = { sbx, auth, id, cmd: cmdToRun, requestedMs: body.timeout_ms };
+    // An org with execOutputMaxMiB may get up to that much back
+    // (orgExecOutputMaxBytes); every other org gets 16 MiB and none of this
+    // runs. Whether this process has room for one more reply of the org's cap
+    // is decided here, before the command runs and before a streamed call's
+    // 200: no room is a 503, and nothing ran.
+    const maxReplyBytes = orgExecOutputMaxBytes(sbx.orgId);
+    if (maxReplyBytes > MAX_RPC_REPLY_BYTES) {
+      if (sbx.internalIp && !fitsBeforeRun(maxReplyBytes)) return execReplyBudgetAnswer(c, refusedBeforeRun(maxReplyBytes), {});
+      run.maxReplyBytes = maxReplyBytes;
+    }
     // A command asked to outlast the edge's budget streams when the caller's
     // org has long commands on (off by default): 200 now, keepalive whitespace,
     // then the same JSON body (STREAMED_EXEC_MAX_MS, streamExec). Everything up
@@ -8012,6 +8026,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return streamExec(c, run, hold);
     }
     const outcome = await runExecUnderBudget(c, run, budget);
+    if (outcome.raw) return largeExecResponse(c, outcome.raw.reply, outcome.raw.extra);
+    if (outcome.retryAfterS !== undefined) c.header('retry-after', String(outcome.retryAfterS));
     return c.json(outcome.body, outcome.status);
   })
 
@@ -13192,7 +13208,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
  * its body. A streamed call has sent its 200 before this exists, so it writes
  * the body alone (streamedExecOutcome).
  */
-type ExecOutcome = { status: 200 | 404 | 409 | 413 | 502 | 504; body: Record<string, unknown> };
+type ExecOutcome = {
+  status: 200 | 404 | 409 | 413 | 502 | 503 | 504; body: Record<string, unknown>;
+  /**
+   * A reply over 16 MiB (run.maxReplyBytes), never parsed: each path writes it
+   * spliced into its answer with `extra` (execLargeReply.ts) and releases it.
+   * `body` is empty then.
+   */
+  raw?: { reply: RawExecReply; extra: Record<string, unknown> };
+  /** A large-reply budget's refusal: the synchronous answer's Retry-After. */
+  retryAfterS?: number;
+};
 
 /** The sandbox and command one /exec runs, once the route's guards have passed. */
 type ExecRun = {
@@ -13201,6 +13227,8 @@ type ExecRun = {
   id: string;
   cmd: string[];
   requestedMs: number;
+  /** Set only for an org allowed a reply over 16 MiB (orgExecOutputMaxBytes); absent, the run is what it always was. */
+  maxReplyBytes?: number;
 };
 
 /**
@@ -13248,15 +13276,28 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
     // bump until completion, and the reaper kills the live sandbox mid-call.
     bumpActivity(id);   // throttled; covers the reaper's 90s window
     const dispatchedAt = streamed ? Date.now() : 0;
+    const large = run.maxReplyBytes !== undefined && run.maxReplyBytes > MAX_RPC_REPLY_BYTES;
     try {
+      if (large) {
+        const r = await execInvmLargeReply(sbx.id, cmd, timeoutMs, run.maxReplyBytes!);
+        fireForget('audit', audit(auth, 'sandbox.exec', id, c));
+        if (isRawExecReply(r)) return { status: 200, body: {}, raw: { reply: r, extra: clampEcho(clamped, timeoutMs) } };
+        return { status: 200, body: { result: r, error: r.ok ? undefined : r.error, ...clampEcho(clamped, timeoutMs) } };
+      }
       const result = await execInvm(sbx.id, cmd, timeoutMs);
       fireForget('audit', audit(auth, 'sandbox.exec', id, c));
       return { status: 200, body: { result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) } };
     } catch (e: any) {
+      // A large-reply budget (here or on the host) refused it: a 503 that says
+      // whether the command ran. Never the queue below.
+      if (e instanceof ExecReplyBudgetExhausted) {
+        return { status: 503, body: execReplyBudgetBody(e, clampEcho(clamped, timeoutMs)), retryAfterS: e.retryAfterS };
+      }
       // The command ran; its output is over the reply cap. Typed 413, never
       // the 504 below (it did not time out) and never the queue (it would
-      // run the command a second time).
-      if (isRpcReplyTooLarge(e)) return { status: 413, body: { ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) } };
+      // run the command a second time). An org with its own cap is told the
+      // cap that refused it (an older host or guest holds it to 16 MiB).
+      if (isRpcReplyTooLarge(e)) return { status: 413, body: { ...execOutputTooLarge(large ? e?.maxBytes : undefined), ...clampEcho(clamped, timeoutMs) } };
       // Fall through to the queued path ONLY on a real vsock failure (CH
       // crash, agent restart) — i.e. one where the request provably never
       // reached the guest. A TIMEOUT is the opposite: the command WAS
@@ -13397,11 +13438,19 @@ function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
   let open = true;
   let answered = false;
   let releaseStreamHold: () => void = () => {};
+  // A reply over 16 MiB being written (answerRaw): its parts, where the
+  // writing is, and its budget lease, held until the connection ends.
+  let rawParts: Uint8Array[] | null = null;
+  let rawIdx = 0;
+  let rawOff = 0;
+  let releaseRaw: () => void = () => {};
   // The connection's end: the keepalive stops, the idle timeout goes back, and
   // the drain stops waiting for it.
   const end = (failed: boolean) => {
     open = false;
     clearInterval(tick);
+    rawParts = null;
+    releaseRaw();
     restoreIdle(failed);
     releaseStreamHold();
   };
@@ -13418,6 +13467,51 @@ function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
     write(new TextEncoder().encode(json));
     if (open && ctrl) { try { ctrl.close(); } catch { /* the client went away */ } }
     end(false);
+  };
+  // A raw reply goes out in 1 MiB views of its own buffer, one more each time
+  // the client has taken the last (pull), never copied and never all queued at
+  // once. An enqueue can call pull, and so this, before it returns: the slice
+  // is claimed first, and a call made from inside one does nothing.
+  let pumping = false;
+  const pump = () => {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (rawParts && open && ctrl && (ctrl.desiredSize ?? 0) > 0) {
+        while (rawIdx < rawParts.length && rawOff >= rawParts[rawIdx].length) { rawIdx++; rawOff = 0; }
+        if (rawIdx >= rawParts.length) {
+          try { ctrl.close(); } catch { /* the client went away */ }
+          end(false);
+          return;
+        }
+        const part = rawParts[rawIdx];
+        const from = rawOff;
+        rawOff = Math.min(part.length, from + 1024 * 1024);
+        write(part.subarray(from, rawOff));
+      }
+    } finally { pumping = false; }
+  };
+  // The answer for a reply over 16 MiB (execLargeReply.ts): the same JSON the
+  // synchronous path sends, after the keepalive spaces already written.
+  const answerRaw = (raw: NonNullable<ExecOutcome['raw']>) => {
+    if (answered) { raw.reply.release(); return; }
+    const parts = execAnswerParts(raw.reply.json, raw.extra);
+    if (!parts) {
+      let out: Record<string, unknown>;
+      try {
+        const result = JSON.parse(new TextDecoder().decode(raw.reply.json));
+        out = { result, error: result?.ok ? undefined : result?.error, ...raw.extra };
+      } catch { out = { error: 'the exec result could not be decoded', code: 'internal' }; }
+      finally { raw.reply.release(); }
+      answer(out);
+      return;
+    }
+    answered = true;
+    // No keepalive from here on: a space between two slices of a string would change it.
+    clearInterval(tick);
+    releaseRaw = raw.reply.release;
+    rawParts = parts;
+    pump();
   };
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -13442,9 +13536,10 @@ function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
         queuedVisibilityS: streamedQueuedVisibilityS,
       };
       void streamedExecOutcome(c, run, opts)
-        .catch((): { status: number; body: Record<string, unknown> } => ({ status: 500, body: { error: 'internal error', code: 'internal' } }))
-        .then(({ status, body }) => {
-          if (answered) return;   // the drain answered first; the caller has its answer
+        .catch((): StreamedOutcome => ({ status: 500, body: { error: 'internal error', code: 'internal' } }))
+        .then(({ status, body, raw }) => {
+          if (answered) { raw?.reply.release(); return; }   // the drain answered first; the caller has its answer
+          if (raw) { answerRaw(raw); return; }
           if (status === 200) { answer(body); return; }
           // Its status is overtaken by the stream's 200, so the body keeps its
           // `code`: the one the route set, or the status-derived one
@@ -13456,6 +13551,7 @@ function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
         })
         .finally(releaseHold);
     },
+    pull() { pump(); },
     cancel() { end(true); },
   });
   return new Response(stream, { status: 200, headers: {
@@ -13482,7 +13578,9 @@ function auditStreamedExecFailure(c: any, id: string, code: string): void {
  * fault, what apiOnError (the boundary a synchronous call would have reached)
  * answers. Never rejects.
  */
-async function streamedExecOutcome(c: any, run: ExecRun, opts: StreamedExecOpts): Promise<{ status: number; body: Record<string, unknown> }> {
+type StreamedOutcome = { status: number; body: Record<string, unknown>; raw?: ExecOutcome['raw'] };
+
+async function streamedExecOutcome(c: any, run: ExecRun, opts: StreamedExecOpts): Promise<StreamedOutcome> {
   try {
     return await runExecUnderBudget(c, run, execBudget(Date.now(), STREAMED_EXEC_BUDGET_MS), opts);
   } catch (e) {

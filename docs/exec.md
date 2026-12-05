@@ -116,6 +116,8 @@ The higher cap applies to `exec` only. `run-code`, `files` replies and managed p
 
 Large replies share a memory budget on each control plane and host. When the budget is full, the call fails with `503 exec_output_budget_exhausted`. `command_ran: false` means the command did not run, so send it again after `Retry-After`.
 
+A [long command](#run-a-command-for-up-to-290-s) gets this `503` before its `200`. A large result follows the keepalive spaces as usual.
+
 ## Run a code snippet
 
 Run a snippet by passing the code and a `lang`. `lang` is `python`, `node`, `bash` or `sh`.

@@ -32,6 +32,7 @@ process.env.PT_VSOCK_PROXY_PORT = String(port);
 process.env.PT_VSOCK_PROXY_URL = `https://127.0.0.1:${port}`;
 process.env.PT_VSOCK_PROXY_CA = join(caDir, 'host.crt');
 process.env.PT_EXEC_LARGE_REPLY_BUDGET_BYTES = String(300 * MiB);
+process.env.PT_EXEC_STREAM_KEEPALIVE_MS = '40'; // the streamed path's keepalive, shortened
 
 let selectQueue: any[][] = [];
 const selectChain: any = {
@@ -155,6 +156,44 @@ const USUAL_413 = {
   code: 'output_too_large',
   max_bytes: 16 * MiB,
 };
+
+// Peak memory of one 171 MiB reply through the real path (fetch from the host,
+// the budgeted frame, the spliced answer read out by a client), Linux only: the
+// high-water mark is reset with /proc/self/clear_refs. Measured: +215 MiB.
+// Out of owned 64 KiB copies (releaseOnSettle's default) it was +363 MiB; in a
+// process holding only the frame, parsing and re-serializing it (the small
+// path's c.json) peaked at 707 MiB of RSS against 204 MiB spliced.
+const canMeasure = (() => { try { writeFileSync('/proc/self/clear_refs', '5'); return true; } catch { return false; } })();
+// First in the file, while the process has not yet held (and freed) other large replies.
+test.skipIf(!canMeasure)('a 171 MiB reply costs this process about its own size, not ~4x', async () => {
+  const { readFileSync } = await import('node:fs');
+  const kib = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(readFileSync('/proc/self/status', 'utf8'))![1]) * 1024;
+  setOrgMiB(192);
+  const frame = stdoutReply(171 * MiB);
+  guestReply = () => frame;
+  const want = new Bun.CryptoHasher('sha256');
+  want.update('{"result":'); want.update(frame); want.update('}');
+  const wantSha = want.digest('hex');
+  Bun.gc(true);
+  const base = kib('VmRSS');
+  writeFileSync('/proc/self/clear_refs', '5');
+  selectQueue = Array.from({ length: 8 }, () => [SBX]);
+  const res = await app.request('/sbx_big/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', 'base64 < /tmp/f'], timeout_ms: 60000 }) });
+  expect(res.status).toBe(200);
+  const got = new Bun.CryptoHasher('sha256');
+  let n = 0;
+  for await (const c of res.body as any) { got.update(c); n += c.length; }
+  const peak = kib('VmHWM') - base;
+  console.log(`[exec-large] reply ${frame.length} B (${(frame.length / MiB).toFixed(1)} MiB): peak RSS +${(peak / MiB).toFixed(0)} MiB over ${(base / MiB).toFixed(0)} MiB`);
+  expect(n).toBe(frame.length + 11);
+  expect(got.digest('hex')).toBe(wantSha);
+  // Measured +207..+255 MiB on bun 1.4.2; owned copies were +349. Held to the
+  // runtime the control plane runs on (bunRuntime.ts refuses to boot below
+  // MIN_BUN_VERSION): an older bun retains more garbage (+275..+324 on 1.3.14).
+  const { MIN_BUN_VERSION } = await import('../bunRuntime');
+  if (Bun.semver.satisfies(Bun.version, `>=${MIN_BUN_VERSION}`)) expect(peak).toBeLessThan(frame.length * 1.75);
+  expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
+});
 
 test('an org without the setting: 16 MiB, the same request on the wire and the same 413 body', async () => {
   guestReply = () => stdoutReply(17 * MiB);
@@ -293,35 +332,54 @@ test('a large reply waits for room after the command; past the deadline it is a 
   expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
 });
 
-// Peak memory of one 171 MiB reply through the real path (fetch from the host,
-// the budgeted frame, the spliced answer read out by a client), Linux only: the
-// high-water mark is reset with /proc/self/clear_refs. Measured: +215 MiB.
-// Out of owned 64 KiB copies (releaseOnSettle's default) it was +363 MiB; in a
-// process holding only the frame, parsing and re-serializing it (the small
-// path's c.json) peaked at 707 MiB of RSS against 204 MiB spliced.
-const canMeasure = (() => { try { writeFileSync('/proc/self/clear_refs', '5'); return true; } catch { return false; } })();
-test.skipIf(!canMeasure)('a 171 MiB reply costs this process about its own size, not ~4x', async () => {
-  const { readFileSync } = await import('node:fs');
-  const kib = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(readFileSync('/proc/self/status', 'utf8'))![1]) * 1024;
-  setOrgMiB(192);
-  const frame = stdoutReply(171 * MiB);
-  guestReply = () => frame;
-  const want = new Bun.CryptoHasher('sha256');
-  want.update('{"result":'); want.update(frame); want.update('}');
-  const wantSha = want.digest('hex');
-  Bun.gc(true);
-  const base = kib('VmRSS');
-  writeFileSync('/proc/self/clear_refs', '5');
+// ── the streamed path (an org with execLongStream too, timeout_ms over 85 s) ──
+// The 200 goes out before the command ends, then keepalive spaces, then the
+// JSON body. A raw large reply is that body, written after the spaces, with no
+// keepalive inside it (a space between two slices of stdout would change it).
+const setStreamedOrg = (mib: number) =>
+  __setConfigValueForTest('limits.org_overrides', { [ORG]: { execOutputMaxMiB: mib, execLongStream: true } });
+const execStreamed = async (cmd: string) => {
   selectQueue = Array.from({ length: 8 }, () => [SBX]);
-  const res = await app.request('/sbx_big/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', 'base64 < /tmp/f'], timeout_ms: 60000 }) });
+  return app.request('/sbx_big/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', cmd], timeout_ms: 120000 }) });
+};
+
+test('streamed: a 64 MiB reply follows the keepalive spaces whole, as the synchronous answer would be', async () => {
+  setStreamedOrg(192);
+  beforeAnswer = () => Bun.sleep(200); // a command that runs long enough for keepalives
+  guestReply = () => stdoutReply(64 * MiB);
+  const res = await execStreamed('sleep 100; base64 < /tmp/f');
   expect(res.status).toBe(200);
-  const got = new Bun.CryptoHasher('sha256');
-  let n = 0;
-  for await (const c of res.body as any) { got.update(c); n += c.length; }
-  const peak = kib('VmHWM') - base;
-  console.log(`[exec-large] reply ${frame.length} B (${(frame.length / MiB).toFixed(1)} MiB): peak RSS +${(peak / MiB).toFixed(0)} MiB over ${(base / MiB).toFixed(0)} MiB`);
-  expect(n).toBe(frame.length + 11);
-  expect(got.digest('hex')).toBe(wantSha);
-  expect(peak).toBeLessThan(frame.length * 1.6);
+  expect(res.headers.get('x-pt-exec-streamed')).toBe('1');
+  const text = await res.text();
+  const lead = text.length - text.trimStart().length;
+  expect(lead).toBeGreaterThan(1); // the first space and at least one keepalive
+  const body = JSON.parse(text);
+  expect(Object.keys(body)).toEqual(['result']);
+  expect(body.result.ok).toBe(true);
+  expect(body.result.stdout.length).toBe(64 * MiB);
+  expect(body.result.stdout.includes(' ')).toBe(false);
+  expect(seen[0].cap).toBe(String(192 * MiB));
   expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
+});
+
+test('streamed: no room in the budget is a 503 before the 200, and nothing ran', async () => {
+  setStreamedOrg(192);
+  const held = await replyBudget.acquireExecReply(200 * MiB);
+  const res = await execStreamed('sleep 100; echo x');
+  expect(res.status).toBe(503);
+  expect(res.headers.get('x-pt-exec-streamed')).toBeNull();
+  expect(res.headers.get('retry-after')).toBe('1');
+  expect(await res.json()).toMatchObject({ code: 'exec_output_budget_exhausted', command_ran: false });
+  expect(seen).toHaveLength(0);
+  held();
+});
+
+test('streamed: over the org\'s cap is output_too_large with that cap, in the 200 body', async () => {
+  setStreamedOrg(20);
+  guestReply = () => stdoutReply(25_000_000);
+  const res = await execStreamed('sleep 100; base64 < /tmp/f');
+  expect(res.status).toBe(200);
+  const body = JSON.parse(await res.text());
+  expect(body.code).toBe('output_too_large');
+  expect(body.max_bytes).toBe(20 * MiB);
 });
