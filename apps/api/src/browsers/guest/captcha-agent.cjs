@@ -29,13 +29,14 @@
 //   (b) a wait for that pass (config.wait[type], measured per type): nothing is solved before it;
 //   (c) the control plane's solver; IP-bound types only through a proxy of the customer's own
 //       (captcha.ts solverExitFor: a managed exit is never given to the solver);
-//   (d) another exit, once per site, when the site is rejecting this one: MOVE_AFTER hard
-//       challenges (no wait passed them) on one site within HARD_WINDOW_MS, or a clearance it
-//       rejected. The control plane moves a managed browser to an exit in the same country and
-//       timezone (captcha.ts moveCaptchaExit). A token CAPTCHA open now is still solved (nothing
-//       on the page is lost); a challenge page is loaded again from the new exit. A clearance
-//       rejected again after that (or with no exit to move to) leaves the site alone for
-//       REPEAT_HOLD_MS; widgets keep being solved within the caps.
+//   (d) when the site is rejecting this exit (MOVE_AFTER hard challenges, no wait passed them, on
+//       one site within HARD_WINDOW_MS, or a clearance it rejected), once per site: by default
+//       ADVICE, a captcha_repeats failure telling the client to start a new browser on another
+//       exit. Only where the control plane's automatic exit move is on (captcha.ts moveCaptchaExit,
+//       off by default, never for a saved profile's browser) is a managed browser moved to an
+//       exit in the same country and timezone; a challenge page is then loaded again from it. A
+//       clearance rejected again (or with no move) leaves the site alone for REPEAT_HOLD_MS;
+//       widgets keep being solved within the caps.
 // Anything that fails leaves the page as it was: the agent never blocks a client and never
 // clicks; a solver that is down or out of balance is reported, and the page stays untouched.
 'use strict';
@@ -432,7 +433,9 @@ class Agent {
     return list.length;
   }
 
-  /** Rung (d): another exit for this site, once. True when the browser moved. */
+  /** Rung (d), once per site: 'moved' when the control plane moved the browser to another exit,
+   *  'advise' when moves are off for it (off by default; never for a saved profile's browser),
+   *  false otherwise (already asked for this site, manual, a move that found no exit). */
   async tryMove(cap, view) {
     const site = siteOf(cap.url);
     if (!this.auto || !this.moveExit || this.moved.has(site)) return false;
@@ -440,15 +443,22 @@ class Agent {
     const ans = await this.moveExit({ type: cap.type, url: cap.url }).catch((e) => ({ moved: false, code: 'exit_move_failed', error: e.message }));
     this.hard.delete(site);
     this.log('captcha exit move:', ans && ans.moved ? 'moved' : `kept (${ans && ans.code})`);
-    if (ans && ans.moved) this.report({ event: 'captcha.exit_moved', ...view, tries: ans.tries, ms: ans.ms });
-    return !!(ans && ans.moved);
+    if (ans && ans.moved) { this.report({ event: 'captcha.exit_moved', ...view, tries: ans.tries, ms: ans.ms }); return 'moved'; }
+    return ans && (ans.code === 'exit_move_off' || ans.code === 'exit_move_profile') ? 'advise' : false;
+  }
+
+  /** The advice in place of a move: the client starts a new browser on another exit. */
+  advise(view, t0) {
+    const r = { ...view, outcome: 'failed', code: 'captcha_repeats', ms: Date.now() - t0 };
+    this.report({ event: 'captcha.failed', ...r, reason: 'the site keeps challenging this browser\'s exit: start a new browser on another exit' });
+    return r;
   }
 
   /** The site rejects this exit and none other is coming: leave it alone for a while. */
   hold(cap, view, t0, extra) {
     this.held.set(siteOf(cap.url), Date.now() + REPEAT_HOLD_MS);
     const r = { ...view, outcome: 'failed', code: 'captcha_repeats', ms: Date.now() - t0, ...extra };
-    this.report({ event: 'captcha.failed', ...r, reason: 'the site keeps rejecting this exit: it is left alone for 10 minutes' });
+    this.report({ event: 'captcha.failed', ...r, reason: 'the site keeps rejecting this browser\'s exit: start a new browser on another exit; this site is left alone for 10 minutes' });
     return r;
   }
 
@@ -480,10 +490,14 @@ class Agent {
     }
     // (d) a hard challenge again and again on this site: another exit first. A challenge page is
     // loaded again from it (the ladder starts over there); a widget is still solved below.
-    if (!opts.manual && this.countHard(site) >= MOVE_AFTER && await this.tryMove(cap, view) && CLEARANCE.has(cap.type)) {
-      this.markDone(sessionId, key, nav);
-      await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
-      return { ...view, outcome: 'failed', code: 'captcha_repeats', rung: 'exit', exit_moved: true, ms: Date.now() - t0 };
+    if (!opts.manual && this.countHard(site) >= MOVE_AFTER) {
+      const m = await this.tryMove(cap, view);
+      if (m === 'moved' && CLEARANCE.has(cap.type)) {
+        this.markDone(sessionId, key, nav);
+        await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+        return { ...view, outcome: 'failed', code: 'captcha_repeats', rung: 'exit', exit_moved: true, ms: Date.now() - t0 };
+      }
+      if (m === 'advise') this.advise(view, t0);
     }
     // (c) the solver.
     const { frameId, loaderId, solved, visible, callback, ...challenge } = cap;
@@ -495,9 +509,13 @@ class Agent {
       this.report({ event: 'captcha.failed', ...r, solve_id: ans && ans.id });
       // A challenge page no solve can be asked for here (a managed exit is never given to the
       // solver): another exit is the rung left, and the page again from it.
-      if (!opts.manual && CLEARANCE.has(cap.type) && r.code === 'needs_own_exit' && await this.tryMove(cap, view)) {
-        await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
-        return { ...r, exit_moved: true };
+      if (!opts.manual && CLEARANCE.has(cap.type) && r.code === 'needs_own_exit') {
+        const m = await this.tryMove(cap, view);
+        if (m === 'moved') {
+          await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+          return { ...r, exit_moved: true };
+        }
+        if (m === 'advise') this.advise(view, t0);
       }
       return r;
     }
@@ -519,7 +537,7 @@ class Agent {
         const r = { ...view, outcome: 'failed', code: 'clearance_rejected', ms: Date.now() - t0, solve_id: ans.id, injected: did };
         this.report({ event: 'captcha.failed', ...r });
         if (opts.manual) return r;
-        if (await this.tryMove(cap, view)) {
+        if (await this.tryMove(cap, view) === 'moved') {
           await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
           return { ...r, exit_moved: true };
         }

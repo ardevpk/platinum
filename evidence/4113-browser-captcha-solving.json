@@ -3,7 +3,7 @@
  "feature": "browser-captcha-solving",
  "pr": 4113,
  "commit": "0c8ba70c9157916da546bd0e7bca29a24ed8a82e",
- "claim": "Browsers with captcha auto pass the CAPTCHAs they meet with zero client calls, billed once per success; no overhead on pages with none; a managed browser moves exit when a site keeps rejecting it.",
+ "claim": "Browsers with captcha auto pass the CAPTCHAs they meet with zero client calls, billed once per success; no overhead on pages with none; exit moves are off by default and never move a profile.",
  "metrics": [
   {
    "name": "page load median, agent on minus agent off, example.com, one Dev browser, managed US proxy",
