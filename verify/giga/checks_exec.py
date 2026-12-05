@@ -54,13 +54,16 @@ def _org_override(ctx, admin, org, body):
     return b
 
 
-@check("exec.long_command_streams", "exec", cost="light", serial=True, needs=("fleet",))
+@check("exec.long_command_streams", "exec", cost="heavy", needs=("fleet",))
 def long_command_streams(ctx):
     """With long commands on for the org, a command past the edge's ~90 s header cut runs to its end
     over one /exec: `sleep 100; echo done` at timeout_ms 150000 answers 200, x-pt-exec-streamed: 1,
     keepalive whitespace, then stdout `done` and exit 0. Off (the default) it is clamped to 85 s and
     times out. The operator key turns the org's execLongStream on and puts it back after; Skip without
-    it. Serial: other checks of the org must not run under a setting they did not ask for."""
+    it. Heavy tier, in parallel: its sleep needs no host to itself, and a check of the same org that runs while
+    the setting is on sees what it would without it: only an exec asking for more than 85 s is streamed, it
+    still answers 200 with the same JSON after keepalive whitespace (gutil.jbody parses through it), and no
+    check asserts the 85 s clamp. Serial in the light tier it added ~3 min to every PR's lane run."""
     admin = _operator_key(ctx)
     if not admin:
         raise Skip("needs the operator key (meta.admin_key_file) to turn on long commands "
