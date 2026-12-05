@@ -1229,7 +1229,7 @@ async function initializeSteps(
       kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo || human,
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
