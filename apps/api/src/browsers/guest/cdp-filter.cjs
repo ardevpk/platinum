@@ -53,6 +53,15 @@
 //     the network path served as the https origin, with its Secure cookies and storage;
 //   - downloads anywhere but one directory: Browser.setDownloadBehavior's path is replaced with
 //     DOWNLOAD_DIR, so a download cannot land in the profile or anywhere a page loads from;
+//   - a way around the guest's network: a browser context with a proxy of its own (proxyServer,
+//     proxyBypassList; a proxy on the guest's loopback served its page under any public URL) or
+//     with origins of universal network access (a page that reads the guest's loopback services
+//     and Chromium's /json endpoints, and opens file:// tabs through /json/new): a context takes
+//     disposeOnDetach only. A tab opens only in a context this filter saw made (or the default
+//     one), not one made elsewhere with either. The local network permissions are never granted.
+//     Where a method can change where the browser reaches (contexts, tabs, navigation, a request
+//     sent on, interception, permissions, downloads) a parameter not listed here refuses the call,
+//     so one Chromium adds later is refused until it is read;
 //   - the browser's own pages: a session on a target that is not a web page, frame or worker
 //     (chrome://newtab, the omnibox popup, an extension's worker, file://, the DevTools origin)
 //     takes no command but the release of a target paused at its start. Those pages run with
@@ -64,7 +73,9 @@
 //     page it may load.
 // Kept: what Playwright's connectOverCDP and Puppeteer's connect send for page work (measured
 // with both against Chromium 159), the dashboard's live view, and DOM, CSS, Accessibility,
-// DOMSnapshot, Input, Runtime and Emulation, which act inside the page only.
+// DOMSnapshot, Input, Runtime and Emulation, which act inside the page only. Among them
+// Page.createIsolatedWorld's grantUniveralAccess (Playwright's utility world): measured on
+// Chromium 159, its fetch and XHR read no loopback service, no /json endpoint and no file://.
 //
 // Events (Chromium to client) of Network, Fetch and Audits lose every Cookie, Set-Cookie,
 // Authorization and Proxy-Authorization header, the cookie lists of the ExtraInfo events
@@ -88,7 +99,7 @@
  *  guest at a higher one (a newer control plane's, during a rolling deploy) is left as it is.
  *  A restricted client may ask for it (Platinum.restrictedGeneration, answered here), which is how
  *  a proof knows the filter it reached is this one. restrictedCdp.test.ts pins what it stands for. */
-const GENERATION = 2;
+const GENERATION = 3;
 const GENERATION_METHOD = 'Platinum.restrictedGeneration';
 
 /** Exact methods a client may send, by domain. */
@@ -224,13 +235,20 @@ const webUrl = (s) => {
 /** A history entry a client may step to: one of the above, by its exact recorded URL. */
 const historyUrl = (s) => typeof s === 'string' && s !== '' && webUrl(s);
 
+/** The browser contexts made through this filter (Target.createBrowserContext, as Chromium answered
+ *  it), across this proxy's connections: the ones a client may open a tab in besides the default.
+ *  This module lives as long as the proxy; an upgrade restarts Chromium with it, so no context made
+ *  under an older filter outlives it. */
+const CONTEXTS = new Map();
 /** What one connection has seen: its sessions (sessionId -> target as last announced, with a
  *  main-frame navigation in flight), the current state of every target (from its own discovery
  *  session, watchTargets), the history entries each session was shown, the requests Fetch paused
- *  and the requests the Network domain reported, each with its URL. */
-const newState = (sessions = new Map()) => ({ sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map(), requests: new Map() });
+ *  and the requests the Network domain reported, each with its URL, and the contexts made (CONTEXTS). */
+const newState = (sessions = new Map()) => ({ sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map(), requests: new Map(), contexts: CONTEXTS });
 const LIMIT = 16384;
 const remember = (map, key, value) => { if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
+/** Answers a connection waits to read (st.asked): what each one asked for. */
+const HISTORY = 'history', CONTEXT = 'context';
 const key = (sessionId, id) => `${typeof sessionId === 'string' ? sessionId : ''} ${id}`;
 
 /** The Fetch commands that let a paused request go, after which its URL is forgotten. */
@@ -273,11 +291,34 @@ function dragOk(p) {
     || String(it.data || '').split(/\r?\n/).every((l) => { const x = l.trim(); return !x || x.startsWith('#') || webUrl(x); }));
 }
 
+/** True when every parameter is one of `names`: where a method can change what the browser reaches,
+ *  a parameter Chromium adds later is refused until it is read and listed (Chromium 159's own). */
+const only = (...names) => { const known = new Set(names); return (p) => Object.keys(p).every((k) => known.has(k)); };
+const all = (...checks) => (p, m, st) => checks.every((c) => c(p, m, st));
+/** The permissions that open the guest's own network to a page (Local Network Access: localNetwork,
+ *  localNetworkAccess, loopbackNetwork, and their descriptor names), or a socket API: never granted.
+ *  By name, so one Chromium adds under a like name is refused too. */
+const NETWORK_PERMISSION = /network|loopback|socket/i;
+const permissionOk = (name) => typeof name === 'string' && !NETWORK_PERMISSION.test(name);
+/** A tab's context: the default one (none named), or one this filter saw made. */
+const contextOk = (p, _m, st) => p.browserContextId === undefined || (typeof p.browserContextId === 'string' && (st.contexts || CONTEXTS).has(p.browserContextId));
+
 /** Allowed methods whose parameters could reach past the page; false refuses the call. */
 const CHECKS = new Map([
-  ['Page.navigate', (p) => webUrl(p.url)],
-  ['Target.createTarget', (p) => webUrl(p.url)],
-  ['Fetch.continueRequest', continueOk],
+  ['Page.navigate', all(only('url', 'referrer', 'transitionType', 'frameId', 'referrerPolicy'), (p) => webUrl(p.url))],
+  ['Target.createTarget', all(only('url', 'left', 'top', 'width', 'height', 'windowState', 'browserContextId', 'enableBeginFrameControl',
+    'newWindow', 'background', 'forTab', 'hidden', 'focus'), (p) => webUrl(p.url), contextOk)],
+  // A context of the browser's own network and proxy: no proxyServer, proxyBypassList or
+  // originsWithUniversalNetworkAccess (Playwright's newContext sends disposeOnDetach alone,
+  // Puppeteer's createBrowserContext nothing).
+  ['Target.createBrowserContext', all(only('disposeOnDetach'), (p) => p.disposeOnDetach === undefined || typeof p.disposeOnDetach === 'boolean')],
+  ['Fetch.continueRequest', all(only('requestId', 'url', 'method', 'postData', 'headers', 'interceptResponse'), continueOk)],
+  ['Fetch.enable', only('patterns', 'handleAuthRequests')],
+  ['Browser.setDownloadBehavior', only('behavior', 'browserContextId', 'downloadPath', 'eventsEnabled')],
+  ['Browser.grantPermissions', all(only('permissions', 'origin', 'browserContextId'), (p) => Array.isArray(p.permissions) && p.permissions.every(permissionOk))],
+  // Denying one is fine; granting it, or leaving it to a prompt, is not.
+  ['Browser.setPermission', all(only('permission', 'setting', 'origin', 'embeddedOrigin', 'browserContextId'),
+    (p) => !!p.permission && typeof p.permission === 'object' && (p.setting === 'denied' || permissionOk(p.permission.name)))],
   // Only an entry this session was shown by Page.getNavigationHistory (what Playwright's and
   // Puppeteer's goBack and goForward send first), on a page Page.navigate could go to.
   ['Page.navigateToHistoryEntry', (p, m, st) => historyUrl(st.history.get(typeof m.sessionId === 'string' ? m.sessionId : '')?.get(p.entryId))],
@@ -368,17 +409,27 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
     // Pinned: a client's path (Playwright sends one of its own machine's) is replaced.
     if (p.behavior === 'allow' || p.behavior === 'allowAndName') p.downloadPath = DOWNLOAD_DIR; else delete p.downloadPath;
     m.params = p;
-  } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), 1);
+  } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), HISTORY);
+  else if (m.method === 'Target.createBrowserContext') remember(st.asked, key(m.sessionId, id), CONTEXT);
   else if (SETTLES.has(m.method)) st.paused.delete(key(m.sessionId, p.requestId));
   return { forward: JSON.stringify(m) };
 }
 
-/** One Chromium answer to a Page.getNavigationHistory this connection asked for: its entries
- *  become the ones that session may step to. Any other answer is left alone. */
+/** One Chromium answer to a command whose answer this connection waits to read (st.asked): a
+ *  Page.getNavigationHistory's entries become the ones that session may step to, and a
+ *  Target.createBrowserContext's context one a tab may open in. Any other answer is left alone. */
 function historyAnswer(text, st) {
   let m;
   try { m = JSON.parse(text); } catch { return; }
-  if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.id) || !st.asked.delete(key(m.sessionId, m.id))) return;
+  if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.id)) return;
+  const k = key(m.sessionId, m.id), kind = st.asked.get(k);
+  if (kind === undefined) return;
+  st.asked.delete(k);
+  if (kind === CONTEXT) {
+    const c = m.result && m.result.browserContextId;
+    if (typeof c === 'string') remember(st.contexts || CONTEXTS, c, 1);
+    return;
+  }
   const entries = m.result && Array.isArray(m.result.entries) ? m.result.entries : [];
   st.history.set(typeof m.sessionId === 'string' ? m.sessionId : '', new Map(entries.map((e) => [e && e.id, e && e.url])));
 }

@@ -10,7 +10,7 @@ import { POLICIES, type Policy } from '../liveScope';
 type Verdict = { forward?: string; reply?: string };
 type Target = { targetId?: string; type?: string; url?: string };
 type Sessions = Map<string, Target>;
-type State = { sessions: Sessions; targets: Map<string, Target>; history: Map<string, Map<number, string>>; asked: Map<string, number>; paused: Map<string, string>; requests: Map<string, string> };
+type State = { sessions: Sessions; targets: Map<string, Target>; history: Map<string, Map<number, string>>; asked: Map<string, string>; paused: Map<string, string>; requests: Map<string, string>; contexts: Map<string, number> };
 type Watch = (port: number, onReady: () => void, onLost: (why: string) => void) => { targets: Map<string, Target>; close(): void };
 const filter = require('./cdp-filter.cjs') as {
   command(text: string, sessions: Sessions, st?: State, policy?: Policy): Verdict;
@@ -804,4 +804,96 @@ test('a restricted client can ask the filter its generation; a live link cannot,
     const v = filter.command(JSON.stringify({ id: 6, method: filter.GENERATION_METHOD }), web, undefined, policy);
     expect([v.forward, refusal(v).error.code]).toEqual([undefined, -32601]);
   }
+});
+
+// ── adversarial review of #4063: a context's own proxy or network access, and other ways around the guest's network ──
+
+test('a browser context takes disposeOnDetach only: no proxy of its own, no bypass list, no origins of universal network access, nothing unknown', () => {
+  for (const params of [{}, { disposeOnDetach: true }, { disposeOnDetach: false }]) {
+    expect(cmd({ id: 1, method: 'Target.createBrowserContext', params }).forward).toBeDefined();
+  }
+  for (const params of [
+    { proxyServer: 'http://127.0.0.1:8080', disposeOnDetach: true }, { proxyServer: 'http://proxy.example:3128' }, { proxyServer: '' },
+    { proxyBypassList: '<-loopback>' }, { originsWithUniversalNetworkAccess: ['https://a.example'] }, { originsWithUniversalNetworkAccess: [] },
+    { disposeOnDetach: 'yes' }, { disposeOnDetach: true, somethingNew: 1 },
+  ]) {
+    expect(refusal(cmd({ id: 2, method: 'Target.createBrowserContext', params }))).toEqual({ id: 2, error: { code: -32602,
+      message: 'Target.createBrowserContext with these parameters is refused: this browser was created with cdp_access "restricted"' } });
+  }
+});
+
+test('a tab opens in the default context or one this filter saw made, on any connection of this proxy; never in one made elsewhere', () => {
+  const st = filter.newState(web);
+  const made = `CTX-${Math.random().toString(36).slice(2)}`;
+  // Before Chromium's answer names it, a context id is one made elsewhere.
+  expect(refusal(filter.command(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: made } }), web, st)).error.code).toBe(-32602);
+  expect(filter.command(JSON.stringify({ id: 2, method: 'Target.createBrowserContext', params: { disposeOnDetach: true } }), web, st).forward).toBeDefined();
+  // An answer to another command, or an error, names no context.
+  filter.historyAnswer(JSON.stringify({ id: 3, result: { browserContextId: 'CTX-forged' } }), st);
+  filter.historyAnswer(JSON.stringify({ id: 2, error: { code: -32000, message: 'no' } }), st);
+  expect(st.asked.size).toBe(0);
+  expect(filter.command(JSON.stringify({ id: 4, method: 'Target.createBrowserContext', params: {} }), web, st).forward).toBeDefined();
+  filter.historyAnswer(JSON.stringify({ id: 4, result: { browserContextId: made } }), st);
+  for (const params of [{ url: 'about:blank', browserContextId: made }, { url: 'https://a.example/', browserContextId: made, newWindow: true, background: true }, { url: 'about:blank' }]) {
+    expect(filter.command(JSON.stringify({ id: 5, method: 'Target.createTarget', params }), web, st).forward).toBeDefined();
+  }
+  // Another connection of the same proxy (Puppeteer's contexts outlive the one that made them).
+  expect(filter.command(JSON.stringify({ id: 6, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: made } }), web, filter.newState(web)).forward).toBeDefined();
+  for (const browserContextId of ['CTX-forged', 'CTX-elsewhere', 7, null]) {
+    expect(refusal(filter.command(JSON.stringify({ id: 7, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId } }), web, st)).error.code).toBe(-32602);
+  }
+});
+
+test('the local network permissions are never granted; others are, and any permission may be denied', () => {
+  const ok = [
+    ['Browser.grantPermissions', { permissions: ['geolocation', 'notifications', 'clipboardReadWrite'], origin: 'https://a.example' }],
+    ['Browser.grantPermissions', { permissions: [], browserContextId: 'C' }],
+    ['Browser.setPermission', { permission: { name: 'geolocation' }, setting: 'granted', origin: 'https://a.example' }],
+    ['Browser.setPermission', { permission: { name: 'local-network-access' }, setting: 'denied', origin: 'https://a.example' }],
+  ] as const;
+  for (const [method, params] of ok) expect([method, cmd({ id: 1, method, params }).forward !== undefined]).toEqual([method, true]);
+  const refused = [
+    ...['localNetworkAccess', 'localNetwork', 'loopbackNetwork', 'privateNetworkAccess', 'directSockets'].map((x) => ['Browser.grantPermissions', { permissions: ['geolocation', x], origin: 'https://a.example' }]),
+    ['Browser.grantPermissions', { permissions: 'localNetworkAccess' }], ['Browser.grantPermissions', { permissions: [7] }], ['Browser.grantPermissions', {}],
+    ['Browser.grantPermissions', { permissions: ['geolocation'], somethingNew: true }],
+    ...['local-network-access', 'local-network', 'loopback-network', 'Local-Network-Access'].flatMap((name) => ['granted', 'prompt'].map((setting) =>
+      ['Browser.setPermission', { permission: { name }, setting, origin: 'https://a.example' }])),
+    ['Browser.setPermission', { permission: 'local-network-access', setting: 'granted' }], ['Browser.setPermission', { setting: 'granted' }],
+    ['Browser.setPermission', { permission: { name: 'geolocation' }, setting: 'granted', somethingNew: true }],
+  ] as const;
+  for (const [method, params] of refused) expect([method, params, refusal(cmd({ id: 2, method, params }))?.error.code]).toEqual([method, params, -32602]);
+});
+
+test('where a method can change what the browser reaches, a parameter Chromium 159 does not name for it refuses the call', () => {
+  const cases: [string, object, object][] = [
+    ['Page.navigate', { url: 'https://a.example/', referrer: 'https://b.example/', transitionType: 'link', frameId: 'F', referrerPolicy: 'origin' }, { url: 'https://a.example/', proxy: 'x' }],
+    ['Target.createTarget', { url: 'about:blank', left: 0, top: 0, width: 800, height: 600, windowState: 'normal', enableBeginFrameControl: false, newWindow: true,
+      background: true, forTab: false, hidden: false, focus: true }, { url: 'about:blank', originsWithUniversalNetworkAccess: ['https://a.example'] }],
+    ['Fetch.continueRequest', { requestId: 'r', interceptResponse: false }, { requestId: 'r', proxyServer: 'x' }],
+    ['Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }], handleAuthRequests: true }, { patterns: [], somethingNew: true }],
+    ['Browser.setDownloadBehavior', { behavior: 'deny', browserContextId: 'C', eventsEnabled: true }, { behavior: 'allow', somethingNew: '/x' }],
+  ];
+  for (const [method, allowed, extra] of cases) {
+    expect([method, cmd({ id: 1, method, params: allowed, sessionId: 'S' }).forward !== undefined]).toEqual([method, true]);
+    expect([method, refusal(cmd({ id: 2, method, params: extra, sessionId: 'S' }))?.error.code]).toEqual([method, -32602]);
+  }
+  // Already refused by name: the request-interception and per-page download forms, and loading a resource from the browser.
+  for (const method of ['Network.setRequestInterception', 'Page.setDownloadBehavior', 'Network.loadNetworkResource', 'Storage.getCookies', 'Storage.setStorageBucketTracking']) {
+    expect([method, refusal(cmd({ id: 3, method, params: {} }))?.error.code]).toEqual([method, -32601]);
+  }
+});
+
+test('relay: a context Chromium made at this client\'s ask is one its tabs may open in; one it never named is not', async () => {
+  const r = await rig();
+  const made = `CTX-relay-${Math.random().toString(36).slice(2)}`;
+  r.client.write(wsFrame(1, JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: made } }), { mask: true }));
+  await until(() => r.framesAtClient().length >= 1);
+  expect(JSON.parse(r.framesAtClient()[0].payload.toString())).toMatchObject({ id: 1, error: { code: -32602 } });
+  r.client.write(wsFrame(1, JSON.stringify({ id: 2, method: 'Target.createBrowserContext', params: { disposeOnDetach: true } }), { mask: true }));
+  await until(() => r.framesAtChromium().length >= 1);
+  r.chromium.write(wsFrame(1, JSON.stringify({ id: 2, result: { browserContextId: made } })));
+  await until(() => r.framesAtClient().length >= 2);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 3, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: made } }), { mask: true }));
+  await until(() => r.framesAtChromium().length >= 2);
+  expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([2, 3]);
 });

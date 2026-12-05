@@ -847,8 +847,9 @@ const restrictedUpgrades = new Map<string, Promise<void>>();
 
 /** keepRestrictedCurrent's upgrade of a stale guest (image.ts restrictedUpgradeCmd): the filter goes
  *  in under a name of this upgrade's own, then one exec under the guest's lock asks again and does
- *  the rest. Recorded on success; on failure every URL is revoked, the failure counted, and the
- *  caller told to retry, or after RESTRICTED_UPGRADE_GIVE_UP in a row, to recreate. */
+ *  the rest. Recorded on success; on failure every URL is revoked, the guest's CDP proxy restarted
+ *  (the WebSockets already open through an older filter close with it), the failure counted, and
+ *  the caller told to retry, or after RESTRICTED_UPGRADE_GIVE_UP in a row, to recreate. */
 async function upgradeRestricted(auth: AuthCtx, id: string, sandboxId: string): Promise<void> {
   const tmp = `${CDP_FILTER_FILE}.${ulid()}.new`;
   let r: Awaited<ReturnType<typeof execInvm>> | null = null;
@@ -879,8 +880,13 @@ async function upgradeRestricted(auth: AuthCtx, id: string, sandboxId: string): 
     }).where(eq(browsers.id, id)).returning({ failures: browsers.restrictedUpgradeFailures })
     : [];
   const revoked = await revokeUrls(auth, sandboxId);
+  // The upgrade restarts the proxy on every way out once it has taken the mark off; this covers the
+  // rest (an exec that never ran or never answered, a lock wait). Under an upgrade that holds the
+  // guest's lock (RESTRICTED_SWEEP_HELD), that upgrade restarts it.
+  const restart = await execInvm(sandboxId, restrictedSweepRestartCmd(), 15_000).then((x) => x?.exit_code ?? null, () => null);
   const failures = n?.failures ?? 0;
-  console.warn(`[browsers] restricted CDP: ${id} could not be brought up to date (${why}; ${counted ? `${failures} in a row` : 'not counted'}; unexpose answered ${revoked ?? 'nothing'})`);
+  console.warn(`[browsers] restricted CDP: ${id} could not be brought up to date (${why}; ${counted ? `${failures} in a row` : 'not counted'}; `
+    + `unexpose answered ${revoked ?? 'nothing'}; proxy restart exited ${restart ?? 'nothing'})`);
   if (failures >= RESTRICTED_UPGRADE_GIVE_UP) throw new BrowserError(409, 'browser_cdp_restrict_stale', STALE_RESTRICTED);
   throw new BrowserError(503, 'browser_not_ready', `this restricted browser is being brought up to date to the current restricted CDP rules, and that `
     + `failed (${why}); its CDP URLs are off until it succeeds. Ask for its CDP URL again shortly.`, RESTRICTED_RETRY_S);

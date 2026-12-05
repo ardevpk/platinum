@@ -353,7 +353,7 @@ dbTest('restricted: a running guest an older control plane set up is upgraded un
   expect(steps.map((s) => s.op)).toEqual(['cdp-probe', 'state']);
 });
 
-dbTest('restricted: a failed upgrade revokes every URL and answers 503 to retry; three in a row answer 409, recreate', async () => {
+dbTest('restricted: a failed upgrade revokes every URL, restarts the guest\'s CDP proxy and answers 503 to retry; three in a row answer 409, recreate', async () => {
   const id = await restrictedBrowser();
   await setRecord(id, null);
   stateExit = RESTRICTED_STATE.older; stateGen = '0'; upgradeExit = 35;
@@ -362,7 +362,8 @@ dbTest('restricted: a failed upgrade revokes every URL and answers 503 to retry;
     const r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
     expect([n, r.status, r.body.code, r.body.cdp_url]).toEqual([n, status, code, undefined]);
     expect(r.body.error).toContain(status === 503 ? 'its proof exited 5' : 'Create a new browser');
-    expect(steps.map((s) => s.op)).toEqual(['cdp-probe', 'state', 'write', 'upgrade', 'unexpose']);
+    // The proxy restarted too: no WebSocket stays open through the older filter (review of #4063).
+    expect(steps.map((s) => s.op)).toEqual(['cdp-probe', 'state', 'write', 'upgrade', 'unexpose', 'kill-proxy']);
     expect([await record(id), await exposed(id)]).toEqual([{ v: null, f: n }, []]);
   }
   // Given up on: refused at once, the guest not asked again, its port kept unexposed.
@@ -437,15 +438,20 @@ dbTest('restricted: a lock wait or an exec that never answers is not counted; an
   // Another upgrade held the guest too long (exit 20), three times: 503 each time, nothing counted.
   upgradeExit = 20;
   for (let i = 0; i < 3; i++) {
+    steps.length = 0;
     const r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
     expect([r.status, r.body.code]).toEqual([503, 'browser_not_ready']);
     expect(r.body.error).toContain('another upgrade held the guest too long');
+    // The proxy restart is asked for, and left to the upgrade that holds the guest (its own exit restarts it).
+    expect(steps.map((s) => s.op).slice(-2)).toEqual(['unexpose', 'kill-proxy']);
   }
   expect(await record(id)).toEqual({ v: null, f: 0 });
   // The exec never answers: not counted either, and its temporary filter is removed.
   upgradeExit = 0; upgradeThrows = true; steps.length = 0;
   let r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
   expect([r.status, r.body.code]).toEqual([503, 'browser_not_ready']);
+  // Whatever the guest got to, the connections open through the older filter close: the proxy restarts.
+  expect(steps.map((s) => s.op).slice(-2)).toEqual(['unexpose', 'kill-proxy']);
   const tmp = steps.find((s) => s.op === 'write')!.path;
   expect(steps.filter((s) => s.op === 'delete').map((s) => s.path)).toEqual([tmp]);
   expect(await record(id)).toEqual({ v: null, f: 0 });

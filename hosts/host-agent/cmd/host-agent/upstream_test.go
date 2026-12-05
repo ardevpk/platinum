@@ -662,3 +662,101 @@ func TestMeterSpoolAckKeepsALargerFinalSpooledDuringTheReport(t *testing.T) {
 		}
 	}
 }
+
+// The stop's final can come before the last byte; the last connection to close
+// spools a larger final for the same epoch. The counter has left resiCounters
+// by then, so when the spool cannot take that final nothing else carries it:
+// it is tried again, a bounded number of times (adversarial review of #4063).
+func TestResidentialLateFinalIsRetriedWhenTheSpoolFails(t *testing.T) {
+	prevRoot, prevRetry, prevAppend := dataRoot, resiFinalRetry, resiSpoolAppend
+	dataRoot = t.TempDir()
+	resiFinalRetry = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
+	// Every write the counters ask for, and how many of the next ones fail.
+	var mu sync.Mutex
+	var tries []uint64
+	failNext := 0
+	resiSpoolAppend = func(r meterRecord) error {
+		mu.Lock()
+		defer mu.Unlock()
+		tries = append(tries, r.ResidentialBytes)
+		if failNext > 0 {
+			failNext--
+			return errors.New("no space left on device")
+		}
+		return meterSpoolAppend(r)
+	}
+	// Waits until n writes were asked for, then a little longer for any that should not come.
+	settle := func(n int) []uint64 {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			mu.Lock()
+			k := len(tries)
+			mu.Unlock()
+			if k >= n {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]uint64(nil), tries...)
+	}
+	t.Cleanup(func() {
+		settle(0)
+		dataRoot, resiFinalRetry, resiSpoolAppend = prevRoot, prevRetry, prevAppend
+	})
+	finals := func(sbx, epoch string) (got uint64) {
+		for _, r := range meterSpoolPending(time.Now()) {
+			if r.SandboxID == sbx && r.Epoch == epoch && r.Final && r.ResidentialBytes > got {
+				got = r.ResidentialBytes
+			}
+		}
+		return got
+	}
+
+	// One connection held across the stop: 1000 bytes before it, 500 after.
+	const sbx = "sbx_resi_late_retry"
+	ent := &proxyEntry{sandboxID: sbx}
+	rc := residentialCounterFor(ent)
+	rc.Add(1000)
+	finalizeResidential(sbx)
+	if got := finals(sbx, rc.epoch); got != 1000 {
+		t.Fatalf("the stop's final = %d, want 1000", got)
+	}
+	rc.Add(500)
+	// The late final fails twice, then the spool takes it.
+	mu.Lock()
+	tries, failNext = nil, 2
+	mu.Unlock()
+	rc.release()
+	if got := settle(3); len(got) != 3 || got[2] != 1500 {
+		t.Fatalf("writes of the late final = %v, want three tries of 1500", got)
+	}
+	if got := finals(sbx, rc.epoch); got != 1500 {
+		t.Fatalf("spooled final = %d, want 1500: the bytes after the stop were lost", got)
+	}
+
+	// A spool that never takes it: the first write and len(resiFinalRetry) more, then given up.
+	const sbx2 = "sbx_resi_late_given_up"
+	ent2 := &proxyEntry{sandboxID: sbx2}
+	rc2 := residentialCounterFor(ent2)
+	rc2.Add(700)
+	finalizeResidential(sbx2)
+	rc2.Add(300)
+	mu.Lock()
+	tries, failNext = nil, 1<<30
+	mu.Unlock()
+	rc2.release()
+	if got := settle(1 + len(resiFinalRetry)); len(got) != 1+len(resiFinalRetry) {
+		t.Fatalf("writes of a final the spool never takes = %v, want %d", got, 1+len(resiFinalRetry))
+	}
+	rc2.mu.Lock()
+	armed := rc2.retryArmed
+	rc2.mu.Unlock()
+	if armed {
+		t.Fatal("a try is still armed after the tries were spent")
+	}
+	mu.Lock()
+	failNext = 0
+	mu.Unlock()
+}

@@ -891,7 +891,10 @@ export const RESTRICTED_UPGRADE_EXIT: Record<number, string> = {
  * clear is done again should a Chromium be running once it ends), the proof (restrictedCdpProbeCmd:
  * the policy in force, the cookies refused, and this generation answering), once more after a
  * Chromium restart should the policy not be in force yet, and the mark. Prints "upgraded <g>".
- * Exits RESTRICTED_UPGRADE_EXIT's codes, or 30 + the proof's exit.
+ * Exits RESTRICTED_UPGRADE_EXIT's codes, or 30 + the proof's exit. Once the mark is off, every way
+ * out but the recorded generation restarts the CDP proxy too (an EXIT trap): a failure before the
+ * proxy's own restart (the filter or the policy not written) leaves no connection open through the
+ * older filter it loaded, and one after it none opened during the failed proof.
  */
 export function restrictedUpgradeCmd(tmpFilter: string, proveWaitS: number): string[] {
   const chromium = (act: string) => `for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) ${act};; esac; done`;
@@ -901,6 +904,9 @@ exec 9>"$lock" && flock -w ${RESTRICTED_LOCK_WAIT_S} 9 || exit 20
 g=$(cat "$mark" 2>/dev/null); case "$g" in ""|*[!0-9]*) g=0;; esac
 if [ "$g" -gt "$want" ] || { [ "$g" -eq "$want" ] && [ "$(cat "$pol" 2>/dev/null)" = "$polJson" ]; }; then echo "current $g"; exit 0; fi
 rm -f "$mark"
+upgraded=
+restart_proxy() { ${KILL_PROXY}; }
+trap 'rm -f "$tmp"; [ -n "$upgraded" ] || restart_proxy' EXIT
 chown root:root "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$filter" || exit 21
 mkdir -p "$(dirname "$pol")" && printf %s "$polJson" >"$pol.new" && chown root:root "$pol.new" && chmod 644 "$pol.new" && mv -f "$pol.new" "$pol" || exit 22
 ${KILL_PROXY}
@@ -917,6 +923,7 @@ node -e "$prove"; r=$?
 if [ $r -eq 4 ]; then ${chromium('kill -9 "${d#/proc/}" 2>/dev/null')}; node -e "$prove"; r=$?; fi
 [ $r -eq 0 ] || exit $((30 + r))
 printf %s "$want" >"$mark.new" && chmod 644 "$mark.new" && mv -f "$mark.new" "$mark" || exit 25
+upgraded=1
 echo "upgraded $want"`, 'restricted-upgrade',
   RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, tmpFilter, RESTRICTED_LOCK, CDP_FILTER_FILE,
   CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(proveWaitS)[4]];

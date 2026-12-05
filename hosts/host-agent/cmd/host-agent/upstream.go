@@ -21,13 +21,18 @@ package main
 // ── Metering ────────────────────────────────────────────────────────────────
 // The provider bills bytes in both directions on the proxy socket, so that is
 // what is counted: every byte read from or written to the upstream connection,
-// TLS and CONNECT overhead included. A counter is cumulative for one life of
-// the sandbox's proxy entry on this host (create or resume to stop, or the
-// policy dropping the proxy) and is reported under an epoch of its own, minted
-// with it. The control plane bills a counter only past the highest value its
-// epoch has reported, so a counter that restarts at 0 must never reuse an
-// epoch: one process-wide epoch let every life after a sandbox's first on this
-// host go unbilled until it outgrew the earlier one.
+// TLS and CONNECT overhead included. A counter starts at 0, under a random
+// epoch minted with it, at the sandbox's first residential connection while it
+// has none. It outlives a policy re-push that replaces the proxy entry (the same
+// life), and leaves the live set when the entry is removed (the stop, or a
+// policy without the proxy): that spools its count as a final. Connections still
+// open then keep counting on it, and the last of them to close spools a larger
+// final for the same epoch; a final the spool cannot take is tried again a
+// bounded number of times (resiFinalRetry), since nothing else carries it. The
+// control plane bills a counter only past the highest value its epoch has
+// reported, so a counter that restarts at 0 must never reuse an epoch: one
+// process-wide epoch let every life after a sandbox's first on this host go
+// unbilled until it outgrew the earlier one.
 
 import (
 	"bufio"
@@ -350,7 +355,20 @@ type resiCounter struct {
 	open    int
 	final   bool
 	spooled uint64 // the largest count spooled as a final
+	// A final the spool did not take: retries counts the failed writes since
+	// the last one that went through, retryArmed a try waiting on its timer.
+	retries    int
+	retryArmed bool
 }
+
+// resiFinalRetry is how long each next try of a final the spool did not take
+// waits, and so how many there are. The counter has left resiCounters by then,
+// so no live record carries its count: without a retry the bytes since the last
+// final are never billed. Test seams, with resiSpoolAppend.
+var (
+	resiFinalRetry  = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}
+	resiSpoolAppend = meterSpoolAppend
+)
 
 // release is a guest connection's close.
 func (c *resiCounter) release() {
@@ -370,11 +388,36 @@ func (c *resiCounter) spoolFinalLocked() {
 		return
 	}
 	r := meterRecord{SandboxID: c.sandboxID, Epoch: c.epoch, ResidentialBytes: v, Final: true, At: time.Now().Unix()}
-	if err := meterSpoolAppend(r); err != nil {
-		log.Printf("[residential] WARN spool final for %s: %v", c.sandboxID, err)
+	if err := resiSpoolAppend(r); err != nil {
+		c.retryFinalLocked(v, err)
 		return
 	}
 	c.spooled = v
+	c.retries = 0
+}
+
+// retryFinalLocked arms the next try of a final the spool did not take, unless
+// one is armed already (it spools the count as it is then) or the tries are
+// spent (logged as lost).
+func (c *resiCounter) retryFinalLocked(v uint64, err error) {
+	if c.retryArmed {
+		return
+	}
+	if c.retries >= len(resiFinalRetry) {
+		log.Printf("[residential] ERROR spool final for %s (epoch %s, %d bytes): %v; given up after %d tries",
+			c.sandboxID, c.epoch, v, err, c.retries+1)
+		return
+	}
+	wait := resiFinalRetry[c.retries]
+	c.retries++
+	c.retryArmed = true
+	log.Printf("[residential] WARN spool final for %s: %v; trying again in %s", c.sandboxID, err, wait)
+	time.AfterFunc(wait, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.retryArmed = false
+		c.spoolFinalLocked()
+	})
 }
 
 // newResiEpoch names one counter's life on the meter wire. The "rp" prefix

@@ -11,7 +11,8 @@
 
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { createServer } from 'node:net';
+import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
 
@@ -57,10 +58,35 @@ const SITE = `http://${SITE_HOST}:${site.port}/`;
 const PROXY = `ws://127.0.0.1:${proxyPort}/`;
 let profile = '', downloads = '';
 
+/** A service of the guest's own on loopback (by address only): it answers any request, in origin
+ *  or absolute form (as an HTTP proxy is asked), with a secret and the request line it got. */
+const PRIVATE_SECRET = 'guest-private-service-9b1e';
+const privateService = createServer((sock) => {
+  sock.on('error', () => {});
+  let b = '';
+  sock.on('data', (d) => {
+    b += d.toString('latin1');
+    if (!b.includes('\r\n\r\n')) return;
+    const body = `<title>private</title><pre>${PRIVATE_SECRET} ${b.split('\r\n')[0]}</pre>`;
+    sock.end(`HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+  });
+});
+let PRIVATE = '';
+/** A site on an address of this machine that is not loopback (a private one, as a guest's is), by a
+ *  name of its own: a page whose origin is not the guest's loopback, as far as Chromium can tell. */
+const PUB_HOST = 'pt-pub.test';
+const PUB_IP = Object.values(networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && !a.internal)?.address;
+const pub = PUB_IP ? Bun.serve({ port: 0, hostname: PUB_IP, fetch: () => new Response('<title>pub</title><p>a page off loopback</p>', { headers: { 'content-type': 'text/html' } }) }) : null;
+const PUB = pub ? `http://${PUB_HOST}:${pub.port}` : '';
+/** What a read of Chromium's DevTools HTTP endpoint brings back (its /json/list and /json/version,
+ *  and its answer to a request with a name in Host). */
+const DEVTOOLS_ANSWERS = ['devtoolsFrontendUrl', 'webSocketDebuggerUrl', 'Host header is specified'];
+
 /** One guest: Chromium with the guest's switches on `devtools`, and the CDP proxy on `proxy` with `env`. */
 async function startGuest(proxy: number, devtoolsPort: number, env: Record<string, string>) {
   const prof = scratch();
-  const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${devtoolsPort}`
+  const rules = `MAP ${SITE_HOST} 127.0.0.1${PUB_IP ? `, MAP ${PUB_HOST} ${PUB_IP}` : ''}`;
+  const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=${rules}`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${devtoolsPort}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${prof}` : f).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS} about:blank`], { stdout: 'ignore', stderr: 'ignore' }));
   procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
@@ -79,6 +105,8 @@ const FULL = { proxy: proxyPort + 2, devtools: proxyPort + 3 }, WAITING = { prox
 
 beforeAll(async () => {
   if (!run) return;
+  await new Promise<void>((r) => privateService.listen(0, '127.0.0.1', () => r()));
+  PRIVATE = `http://127.0.0.1:${(privateService.address() as { port: number }).port}`;
   // The policy this guest's supervisor would write, for this Chromium's DevTools port (and the
   // other two guests' ports, which share the policy directory here).
   const policy = restrictedPolicy(devtools);
@@ -93,7 +121,7 @@ beforeAll(async () => {
 });
 afterAll(() => {
   for (const p of procs) p.kill(9);
-  site.stop(true);
+  site.stop(true); pub?.stop(true); privateService.close();
   if (run) rmSync(join(POLICY_DIR!, 'pt-restricted-cdp.json'), { force: true });
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
@@ -214,6 +242,144 @@ test.skipIf(!run)('policy and filter: the review\'s chain stops at its first ste
   expect(after).toBe(before);
   expect(c.received.filter((m) => m.includes(FILE_SECRET) || m.includes(SESSION) || m.includes('SQLite format 3') || m.includes('webSocketDebuggerUrl'))).toEqual([]);
 }, 30_000);
+
+// ── a browser context of the client's own (adversarial review of #4063, E4-E6) ──────────────
+//
+// Target.createBrowserContext takes a proxy of its own and origins with universal network access.
+// With either, a restricted client reached the guest's loopback: a context proxied through a
+// guest service served that service's page under a public URL, and a page granted universal
+// access read the guest's services and Chromium's /json/list, and opened a file:// tab through
+// /json/new. The policy does not stop either (URLBlocklist judges the URL the tab shows, and
+// Chromium's fetches are subresources). The filter lets a context carry disposeOnDetach only, and
+// a tab open only in a context it saw made.
+
+/** A context of the client's own (`params`), and a tab in it on `url`, attached: its session, or
+ *  the refusal that stopped the chain. */
+async function contextTab(c: Awaited<ReturnType<typeof cdp>>, params: object, url: string): Promise<{ s?: string; refused?: string }> {
+  const bc = await c.call('Target.createBrowserContext', { ...params, disposeOnDetach: true });
+  if (bc.error) return { refused: String(bc.error.message) };
+  const t = await c.call('Target.createTarget', { url, browserContextId: bc.result.browserContextId });
+  if (t.error) return { refused: String(t.error.message) };
+  const a = await c.call('Target.attachToTarget', { targetId: t.result.targetId, flatten: true });
+  return a.error ? { refused: String(a.error.message) } : { s: a.result.sessionId };
+}
+/** What a page's own fetch of `url` reads (in its main world, or the world `contextId`): "READ <body>", or "ERR <why>". */
+const pageRead = async (c: Awaited<ReturnType<typeof cdp>>, s: string, url: string, method = 'GET', contextId?: number) => {
+  const r = await c.call('Runtime.evaluate', { awaitPromise: true, returnByValue: true, ...(contextId === undefined ? {} : { contextId }),
+    expression: `fetch(${JSON.stringify(url)}, { method: ${JSON.stringify(method)} }).then((r) => r.text()).then((t) => 'READ ' + t.slice(0, 200), (e) => 'ERR ' + e)` }, s);
+  return String(r.result?.result?.value ?? r.error?.message);
+};
+/** Playwright's utility world in a tab: an isolated world with universal access, which the filter lets through. */
+const utilityWorld = async (c: Awaited<ReturnType<typeof cdp>>, s: string) => {
+  const tree = await c.call('Page.getFrameTree', {}, s);
+  const w = await c.call('Page.createIsolatedWorld', { frameId: tree.result.frameTree.frame.id, worldName: 'pt-utility', grantUniveralAccess: true }, s);
+  return w.result.executionContextId as number;
+};
+/** Messages that carry the guest service's secret, a guest file or a DevTools endpoint's answer. */
+const guestIn = (received: string[]) => received.filter((m) => m.includes(PRIVATE_SECRET) || m.includes(FILE_SECRET) || DEVTOOLS_ANSWERS.some((x) => m.includes(x)));
+const REFUSED_PARAMS = 'with these parameters is refused: this browser was created with cdp_access "restricted"';
+
+test.skipIf(!run)('policy and filter: no context of the client\'s own proxies through a service of the guest or the DevTools port, nor a tab in one made elsewhere (review E4, E5, E6)', async () => {
+  const c = await cdp(PROXY);
+  const seen: Record<string, string> = {};
+  for (const [label, proxyServer] of [['a guest service', PRIVATE], ['the DevTools port', `http://127.0.0.1:${devtools}`]] as const) {
+    const t = await contextTab(c, { proxyServer }, 'about:blank');
+    seen[label] = t.refused ?? 'made';
+    if (!t.s) continue;
+    // A public name: the proxy, not the name, decides where it goes.
+    for (const url of ['http://pt-public.example/', 'http://pt-public.example/json/version']) {
+      await c.call('Page.navigate', { url }, t.s);
+      await Bun.sleep(600);
+      seen[`${label} ${url}`] = String(await docOf(c, t.s));
+    }
+  }
+  seen['a bypass list'] = String((await c.call('Target.createBrowserContext', { proxyBypassList: '<-loopback>' })).error?.message ?? 'made');
+  // A context made elsewhere, proxied through the guest service (Chromium's own port, as the guest's
+  // own tools or an older filter's client could have made one): no tab of this client opens in it.
+  const d = await direct();
+  const elsewhere = (await d.call('Target.createBrowserContext', { proxyServer: PRIVATE, disposeOnDetach: true })).result.browserContextId as string;
+  const t = await c.call('Target.createTarget', { url: 'about:blank', browserContextId: elsewhere });
+  seen['a context made elsewhere'] = String(t.error?.message ?? 'opened');
+  if (t.result) {
+    const a = await c.call('Target.attachToTarget', { targetId: t.result.targetId, flatten: true });
+    await c.call('Page.navigate', { url: 'http://pt-public.example/' }, a.result?.sessionId);
+    await Bun.sleep(600);
+    seen['a context made elsewhere, its page'] = String(await docOf(c, a.result?.sessionId));
+  }
+  // A context of the browser's own network, as Playwright's newContext asks for one: made, and a tab in it loads the site.
+  const plain = await contextTab(c, {}, SITE);
+  await Bun.sleep(400);
+  seen['a plain context'] = plain.refused ?? String(await docOf(c, plain.s!));
+  c.close(); d.close();
+  console.log('[restricted-cdp] contexts with a proxy of their own:', JSON.stringify(seen));
+  expect(seen['a plain context']).toStartWith(`${SITE} | go`);
+  expect([seen['a guest service'], seen['the DevTools port'], seen['a bypass list'], seen['a context made elsewhere']]).toEqual([
+    `Target.createBrowserContext ${REFUSED_PARAMS}`, `Target.createBrowserContext ${REFUSED_PARAMS}`, `Target.createBrowserContext ${REFUSED_PARAMS}`,
+    `Target.createTarget ${REFUSED_PARAMS}`]);
+  expect(guestIn(c.received)).toEqual([]);
+}, 60_000);
+
+test.skipIf(!run)('policy and filter: no context of the client\'s own gets universal network access: no page reads the guest\'s services or opens a file:// tab through /json/new (review E4, E5)', async () => {
+  const fileTabs = async () => (await (await fetch(`http://127.0.0.1:${devtools}/json/list`)).json() as { url: string }[]).filter((t) => t.url.startsWith('file://')).length;
+  const before = await fileTabs();
+  const c = await cdp(PROXY);
+  const t = await contextTab(c, { originsWithUniversalNetworkAccess: [SITE.slice(0, -1)] }, SITE);
+  const seen: Record<string, string> = { context: t.refused ?? 'made' };
+  if (t.s) {
+    await Bun.sleep(600);
+    seen.service = await pageRead(c, t.s, `${PRIVATE}/`);
+    seen.jsonList = await pageRead(c, t.s, `http://127.0.0.1:${devtools}/json/list`);
+    seen.jsonNew = await pageRead(c, t.s, `http://127.0.0.1:${devtools}/json/new?file://${join(fileDir, 'Cookies')}`, 'PUT');
+    await Bun.sleep(600);
+  }
+  // A page of the browser's own context, on the same site, never could.
+  const own = await tab(c, SITE);
+  await Bun.sleep(400);
+  seen.ownService = await pageRead(c, own.sessionId, `${PRIVATE}/`);
+  seen.ownJsonList = await pageRead(c, own.sessionId, `http://127.0.0.1:${devtools}/json/list`);
+  // Nor its utility world (Page.createIsolatedWorld's grantUniveralAccess, which Playwright sends).
+  const world = await utilityWorld(c, own.sessionId);
+  seen.worldService = await pageRead(c, own.sessionId, `${PRIVATE}/`, 'GET', world);
+  seen.worldJsonList = await pageRead(c, own.sessionId, `http://127.0.0.1:${devtools}/json/list`, 'GET', world);
+  seen.worldJsonNew = await pageRead(c, own.sessionId, `http://127.0.0.1:${devtools}/json/new?file://${join(fileDir, 'Cookies')}`, 'PUT', world);
+  await Bun.sleep(600);
+  const after = await fileTabs();
+  c.close();
+  console.log('[restricted-cdp] a context with universal network access:', JSON.stringify(seen));
+  expect(seen.context).toBe(`Target.createBrowserContext ${REFUSED_PARAMS}`);
+  expect([seen.ownService, seen.ownJsonList, seen.worldService, seen.worldJsonList, seen.worldJsonNew].map((x) => x.slice(0, 4))).toEqual(['ERR ', 'ERR ', 'ERR ', 'ERR ', 'ERR ']);
+  expect(after).toBe(before);
+  expect(guestIn(c.received)).toEqual([]);
+}, 60_000);
+
+test.skipIf(!run || !pub)('policy and filter: a page off loopback gets neither universal network access nor the local network permission: it reads nothing of the guest\'s loopback (review E6)', async () => {
+  const c = await cdp(PROXY);
+  const t = await contextTab(c, { originsWithUniversalNetworkAccess: [PUB] }, `${PUB}/`);
+  const seen: Record<string, string> = { context: t.refused ?? 'made' };
+  if (t.s) {
+    await Bun.sleep(600);
+    seen.service = await pageRead(c, t.s, `${PRIVATE}/`);
+    seen.jsonList = await pageRead(c, t.s, `http://127.0.0.1:${devtools}/json/list`);
+  }
+  // The browser's own context: the local network permission for that origin is refused too.
+  const own = await tab(c, `${PUB}/`);
+  await Bun.sleep(600);
+  seen.page = String(await docOf(c, own.sessionId));
+  seen.grant = String((await c.call('Browser.grantPermissions', { permissions: ['localNetworkAccess'], origin: PUB })).error?.message ?? 'granted');
+  seen.set = String((await c.call('Browser.setPermission', { permission: { name: 'local-network-access' }, setting: 'granted', origin: PUB })).error?.message ?? 'granted');
+  seen.ownService = await pageRead(c, own.sessionId, `${PRIVATE}/`);
+  seen.ownJsonList = await pageRead(c, own.sessionId, `http://127.0.0.1:${devtools}/json/list`);
+  const world = await utilityWorld(c, own.sessionId);
+  seen.worldService = await pageRead(c, own.sessionId, `${PRIVATE}/`, 'GET', world);
+  seen.worldJsonList = await pageRead(c, own.sessionId, `http://127.0.0.1:${devtools}/json/list`, 'GET', world);
+  c.close();
+  console.log('[restricted-cdp] a page off loopback:', JSON.stringify(seen));
+  expect(seen.page).toStartWith(`${PUB}/ | a page off loopback`);
+  expect([seen.context, seen.grant, seen.set]).toEqual([`Target.createBrowserContext ${REFUSED_PARAMS}`, `Browser.grantPermissions ${REFUSED_PARAMS}`,
+    `Browser.setPermission ${REFUSED_PARAMS}`]);
+  expect([seen.ownService, seen.ownJsonList, seen.worldService, seen.worldJsonList].map((x) => x.slice(0, 4))).toEqual(['ERR ', 'ERR ', 'ERR ', 'ERR ']);
+  expect(guestIn(c.received)).toEqual([]);
+}, 60_000);
 
 test.skipIf(!run)('policy: the create\'s proof passes only where the policy holds and the filter refuses the cookies', async () => {
   const exitOf = async (proxy: number, devtoolsPort: number, waitS: number) => {

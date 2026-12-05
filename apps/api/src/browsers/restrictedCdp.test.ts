@@ -10,7 +10,7 @@ import {
   RESTRICTED_STATE, RESTRICTED_SWEEP_HELD, restrictedMarkCmd, restrictedStateCmd, restrictedSweepRestartCmd, restrictedUpgradeCmd,
 } from './image';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchFlags } from './proxy';
@@ -102,7 +102,7 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
  *  pair here; a change it need not get (a comment, a test seam) only pins the new pair. Either way
  *  it is a decision, not an accident: existing restricted browsers are upgraded in place (a CDP
  *  proxy and Chromium restart) only when the generation moves. */
-const PINNED = { generation: 2, filter: 'cd1c8012279ad61553b90710d48632feb74ada94fb1381de48e6984d2720d53b', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+const PINNED = { generation: 3, filter: '290d5382a63687324f440b4188a9a45dbaf3c19f8478feb12b1d43b38cf6885c', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {
@@ -222,8 +222,9 @@ test('a saved profile carries cookies and localStorage only: no Preferences, so 
 test('the upgrade\'s stale path: mark off, filter and policy in, the proxy and Chromium restarted, decisions cleared as the browser user, proven, marked', () => {
   const cmd = restrictedUpgradeCmd('/tmp/x.new', 20);
   const script = cmd[2];
-  const order = ['flock -w 120 9', 'rm -f "$mark"', 'mv -f "$tmp" "$filter"', 'mv -f "$pol.new" "$pol"', "pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'",
-    'setpriv --reuid=kernel --regid=kernel --init-groups -- node -e "$clear" "$prefs" || exit 23', 'node -e "$prove"; r=$?', 'mv -f "$mark.new" "$mark"', 'echo "upgraded $want"'];
+  const order = ['flock -w 120 9', 'rm -f "$mark"', `trap 'rm -f "$tmp"; [ -n "$upgraded" ] || restart_proxy' EXIT`, 'mv -f "$tmp" "$filter"', 'mv -f "$pol.new" "$pol"',
+    "\npkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'\ni=0",
+    'setpriv --reuid=kernel --regid=kernel --init-groups -- node -e "$clear" "$prefs" || exit 23', 'node -e "$prove"; r=$?', 'mv -f "$mark.new" "$mark"', 'upgraded=1\necho "upgraded $want"'];
   const at = order.map((x) => script.indexOf(x));
   expect(at.every((i) => i >= 0)).toBe(true);
   expect([...at].sort((a, b) => a - b)).toEqual(at);
@@ -231,6 +232,42 @@ test('the upgrade\'s stale path: mark off, filter and policy in, the proxy and C
   expect([cmd[11], cmd[12], cmd[13]]).toEqual([CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(20)[4]]);
   expect(cmd[13]).toContain(`const G=${RESTRICTED_GENERATION};`);
   expect(cmd[13]).toContain("method:'Platinum.restrictedGeneration'");
+});
+
+// Adversarial review of #4063: a failure before the upgrade's own proxy restart (exit 21, 22) left
+// the proxy serving every WebSocket already open through the older filter, URLs revoked or not.
+test('a failed upgrade restarts the CDP proxy once the mark is off: no connection stays on the older filter; a current guest is left as it is', () => {
+  const d = tmp();
+  try {
+    const bin = join(d, 'bin'), killed = join(d, 'killed');
+    mkdirSync(bin);
+    // The guest's pkill, recording what it was asked; chown (root's, in the guest) does nothing here.
+    writeFileSync(join(bin, 'pkill'), `#!/bin/sh\nprintf '%s\\n' "$*" >>'${killed}'\n`);
+    writeFileSync(join(bin, 'chown'), '#!/bin/sh\nexit 0\n');
+    for (const f of ['pkill', 'chown']) chmodSync(join(bin, f), 0o755);
+    writeFileSync(join(d, 'not-a-dir'), '');
+    const p = { mark: join(d, 'mark'), policy: join(d, 'policy'), tmp: join(d, 'cdp-filter.cjs.01TEST.new'), lock: join(d, 'lock'), filter: join(d, 'cdp-filter.cjs') };
+    const g = RESTRICTED_GENERATION;
+    const run = (over: Record<number, string> = {}, env: Record<string, string> = {}) => {
+      const at = restrictedUpgradeCmd(p.tmp, 20).map((a, i) => ({ 4: p.mark, 6: p.policy, 9: p.lock, 10: p.filter, ...over } as Record<number, string>)[i] ?? a);
+      rmSync(killed, { force: true });
+      const r = Bun.spawnSync(at, { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env } });
+      return { exit: r.exitCode, killed: existsSync(killed) ? readFileSync(killed, 'utf8').trim().split('\n') : [], mark: existsSync(p.mark) };
+    };
+    const proxy = "-9 -u kernel -f ^node /run/pt-browser/cdp-proxy.js";
+    writeFileSync(p.filter, 'the older filter');
+    // Current: under the lock nothing is done, the proxy left running.
+    writeFileSync(p.mark, String(g)); writeFileSync(p.policy, RESTRICTED_POLICY_JSON); writeFileSync(p.tmp, 'a new filter');
+    expect(run()).toEqual({ exit: 0, killed: [], mark: true });
+    // 21: the filter not moved into place (its temporary file gone). The mark is off and the proxy restarted.
+    writeFileSync(p.mark, String(g - 1)); rmSync(p.tmp, { force: true });
+    expect(run()).toEqual({ exit: 21, killed: [proxy], mark: false });
+    expect(readFileSync(p.filter, 'utf8')).toBe('the older filter');
+    // 22: the filter in, the policy not written. Restarted, whatever the exec's environment says.
+    writeFileSync(p.mark, String(g - 1)); writeFileSync(p.tmp, 'a new filter');
+    expect(run({ 6: join(d, 'not-a-dir', 'policy') }, { upgraded: '1' })).toEqual({ exit: 22, killed: [proxy], mark: false });
+    expect(readFileSync(p.filter, 'utf8')).toBe('a new filter');
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
 test('the operator\'s sweep restarts a guest\'s CDP proxy only when no upgrade holds the guest\'s lock', async () => {
