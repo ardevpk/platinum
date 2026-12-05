@@ -25,7 +25,9 @@ func TestTemplateCaptureFreezesTheGuestAcrossTheSnapshot(t *testing.T) {
 	if !strings.Contains(capture, "FsFrozen: quiesce == stopQuiesceFrozen") {
 		t.Fatal("the capture's meta must record that it was taken frozen")
 	}
-	restore := funcBody(t, src, "func restoreClone(")
+	// restoreClone delegates to restoreCloneOpts (the per-call options of a
+	// restore_clone command); the capture's meta is read and applied there.
+	restore := funcBody(t, src, "func restoreCloneOpts(")
 	if !strings.Contains(restore, "thawFS: meta.FsFrozen") {
 		t.Fatal("a clone of a frozen capture must thaw (restoreCloneFrom's thawFS)")
 	}
