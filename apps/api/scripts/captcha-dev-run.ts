@@ -5,7 +5,7 @@
 // Check); it never makes a CAPTCHA call.
 //
 //   cd apps/api && DATABASE_URL=postgres://.../migrated PT_API_KEY=... PT_CAPTCHA_SOLVER_KEY=... \
-//     PT_CAPTCHA_SOLVER_URL=... bun ../../verify/browsers-captcha/dev-run.ts [types] > dev-run.json
+//     PT_CAPTCHA_SOLVER_URL=... bun scripts/captcha-dev-run.ts [types] > dev-run.json
 //
 // Output: one JSON document: per type the page's own verdict, the ladder (what was asked, how long),
 // the solve rows, the billing events, the balance moved, and the solver balance before and after.
@@ -14,10 +14,10 @@ import { createRequire } from 'node:module';
 import postgres from 'postgres';
 import { ulid } from 'ulid';
 const require = createRequire(import.meta.url);
-const agentMod = require('../../apps/api/src/browsers/guest/captcha-agent.cjs');
-const cap = await import('../../apps/api/src/browsers/captcha');
-const cfg = await import('../../apps/api/src/config');
-const { solverBalance } = await import('../../apps/api/src/browsers/captchaSolver');
+const agentMod = require('../src/browsers/guest/captcha-agent.cjs');
+const cap = await import('../src/browsers/captcha');
+const cfg = await import('../src/config');
+const { solverBalance } = await import('../src/browsers/captchaSolver');
 const API = process.env.PT_API || 'https://api-dev.platinum.dev';
 const KEY = process.env.PT_API_KEY!;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -73,7 +73,7 @@ try {
     const events: any[] = [];
     const agent = new agentMod.Agent({
       url: b.cdp_url, solve: (ch: any) => plane.solve(ch, !!P.manual), report: (e: any) => { events.push({ event: e.event, type: e.type, outcome: e.outcome, ms: e.ms, code: e.code }); plane.report(e); },
-      log: () => {}, auto: !P.manual, wait: P.manual ? {} : { turnstile: 6000, recaptcha_v2: 1500, geetest: 1500 },
+      log: () => {}, auto: !P.manual, ...(P.manual ? { action: P.manual.action, onlyType: P.type } : {}), wait: P.manual ? {} : { turnstile: 6000, recaptcha_v2: 1500, geetest: 1500 },
     });
     await agent.start();
     // The scripted client: navigate, then (for a page with a check) do what a person does.
@@ -101,8 +101,14 @@ try {
         if (filled) break;
       }
       res.token_in_page_ms = Date.now() - t0;
-      if (P.verify) res.site_verdict = await read(P.verify);
+      if (P.verify) {
+        res.site_verdict = await read(P.verify);
+        // A verdict that navigates the page answers nothing: read what the next page says.
+        if (res.site_verdict == null) { await sleep(5000); res.site_verdict = (await read(`/(Verification Success|dashboard|logout|welcome|success)/i.test(document.body.innerText + location.href) ? 'ok' : 'no'`)) ?? 'unread'; }
+      }
     }
+    // A solve the control plane is still following settles (and bills) within a minute.
+    for (let i = 0; i < 30 && (await pg`SELECT 1 FROM browser_captcha_solves WHERE browser_id = ${b.id} AND status = 'pending'`).length; i++) await sleep(2000);
     res.ladder_events = events;
     const rows = await pg`SELECT id, type, status, error_code, via_exit, price_micros, provider_micros, latency_ms FROM browser_captcha_solves WHERE browser_id = ${b.id} ORDER BY created_at`;
     res.solves = rows.map((x) => ({ id: x.id, type: x.type, status: x.status, error_code: x.error_code, price_usd: Number(x.price_micros) / 1e6, solver_ms: x.latency_ms }));

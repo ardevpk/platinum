@@ -88,7 +88,7 @@ async function launch(agentMode: 'auto' | 'off') {
   }
   let ws = '';
   for (let i = 0; i < 100 && !ws; i++) {
-    try { ws = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
+    try { ws = ((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl; } catch { await Bun.sleep(100); }
   }
   const c = await cdp(ws);
   await Bun.sleep(1200); // the agent attaches to Chromium
