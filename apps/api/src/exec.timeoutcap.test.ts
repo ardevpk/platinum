@@ -444,7 +444,7 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     expect(body.code).toBe('bad_request');
   });
 
-  // ComputeSDK's cpu, fs-io and dax benchmarks pass 600000 as a safety margin
+  // A benchmark client's cpu, fs-io and dax benchmarks pass 600000 as a safety margin
   // for commands that finish in seconds. The old field max (300000) answered
   // every such call with a 400 (Dev 2026-12-04); it is a generous timeout, so it
   // is admitted and clamped like 240000.

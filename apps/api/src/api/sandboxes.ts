@@ -976,7 +976,7 @@ const SandboxKeyBody = z.object({
  * and the response says so. It used to be 300000, refused with a 400 above
  * that, which contradicts the clamp's own rule (admit a generous timeout, shrink
  * the deadline): a benchmark harness that passes 600000 as a safety margin for
- * a command that finishes in seconds got a 400 on every call (ComputeSDK's
+ * a command that finishes in seconds got a 400 on every call (a benchmark client's
  * cpu, fs-io and dax sandbox benchmarks, Dev 2026-12-04). One hour bounds the
  * field to a sane number without refusing such callers.
  */
