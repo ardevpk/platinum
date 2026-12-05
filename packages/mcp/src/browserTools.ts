@@ -528,6 +528,8 @@ export function registerBrowserTools(
     on_expire: z.string().nullable().optional(),
     usage: z.object({
       running_seconds: z.number(), egress_bytes: z.number(), residential_bytes: z.number(), estimated_cost_usd: z.number(),
+      // With the org's browserAccounts grant: true once a deleted browser's usage no longer changes.
+      final: z.boolean().optional(),
     }).nullable().optional(),
   };
   const usageOf = (b: Browser) => {
@@ -538,12 +540,13 @@ export function registerBrowserTools(
       max_duration_minutes: typeof b.max_duration_minutes === 'number' ? b.max_duration_minutes : null,
       on_expire: b.on_expire ?? null,
       usage: u ? { running_seconds: num(u.running_seconds), egress_bytes: num(u.egress_bytes), residential_bytes: num(u.residential_bytes),
-        estimated_cost_usd: num(u.estimated_cost_usd) } : null,
+        estimated_cost_usd: num(u.estimated_cost_usd), ...(typeof u.final === 'boolean' ? { final: u.final } : {}) } : null,
     };
   };
   const usageLine = (r: ReturnType<typeof usageOf>) => [
     ...(r.usage ? [`ran ${Math.round(r.usage.running_seconds / 60)} min, sent ${(r.usage.egress_bytes / 2 ** 20).toFixed(1)} MiB `
-      + `(${(r.usage.residential_bytes / 2 ** 20).toFixed(1)} MiB residential), about $${r.usage.estimated_cost_usd.toFixed(4)} so far (an estimate)`] : []),
+      + `(${(r.usage.residential_bytes / 2 ** 20).toFixed(1)} MiB residential), about $${r.usage.estimated_cost_usd.toFixed(4)}`
+      + `${r.usage.final ? ' in all (final: it no longer changes)' : ' so far (an estimate)'}`] : []),
     ...(r.expires_at ? [`${r.on_expire === 'delete' ? 'deleted' : 'paused'} at ${r.expires_at}: it runs at most ${r.max_duration_minutes} min in one go`] : []),
   ];
 

@@ -704,9 +704,13 @@ class _AsyncBrowsers:
                console_events: Optional[bool] = None,
                solve_captchas: Optional[bool] = None,
                extensions: Optional[List[str]] = None,
-               credentials: Optional[List[str]] = None) -> dict[str, Any]:
+               credentials: Optional[List[str]] = None,
+               exclusive: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``exclusive=True`` (with ``profile_id``): this browser holds the profile until it is deleted,
+        and every other create from it answers 409 ``profile_in_use`` with the holder's
+        ``browser_id``. Needs the organization's browserAccounts grant.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
         browser presents, drawn from the profile (else the browser); ``False``: Chromium as it is.
 
@@ -763,7 +767,7 @@ class _AsyncBrowsers:
                            "viewport": viewport,
                            "console_events": console_events,
                            "solve_captchas": solve_captchas,
-                           "extensions": extensions, "credentials": credentials}),
+                           "extensions": extensions, "credentials": credentials, "exclusive": exclusive}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -896,20 +900,40 @@ class _AsyncBrowserProfiles:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def create(self, name: str, exportable: Optional[bool] = None,
-               metadata: Optional[Dict[str, str]] = None, format: Optional[str] = None) -> dict[str, Any]:
+    async def create(self, name: Optional[str] = None, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None,
+               format: Optional[str] = None) -> dict[str, Any]:
         """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
         ``format="full"`` keeps the whole Chromium profile directory (``upload_archive``,
-        ``save_profile(..., format="full")``). ``exportable=False`` makes it sealed: it loads and
-        saves, and ``download`` is refused (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
+        ``save_profile(..., format="full")``).
+        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
+        (403 ``profile_sealed``) for every key. ``metadata`` tags it. ``external_id`` is your own id
+        for it (your user's account id), unique in the organization: when the organization already
+        has a profile with it, that profile is answered as it is (``created: False``), so a retried
+        create never makes a second one; ``name`` may then be left out. ``external_id`` needs the
+        organization's browserAccounts grant (403 ``browser_accounts_not_enabled`` without it)."""
+        if name is None and external_id is None:
+            raise ValueError("give a name or an external_id")
         return cast("dict[str, Any]", await self._c.request(
-            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "format": format, "exportable": exportable, "metadata": metadata})))
+            "POST", "/v1/browsers/profiles",
+            json=_compact({"name": name, "format": format, "exportable": exportable, "metadata": metadata, "external_id": external_id})))
 
     async def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
-             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
-        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair."""
+             metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair;
+        ``external_id`` keeps the one profile with it."""
         return cast("dict[str, Any]", await self._c.request(
-            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
+            "GET", "/v1/browsers/profiles",
+            query={"limit": limit, "offset": offset, "external_id": external_id, **_metadata_query(metadata)}))
+
+    async def find_by_external_id(self, external_id: str) -> Optional[dict[str, Any]]:
+        """The profile with this external_id, or None: one ``list(external_id=...)`` read."""
+        if not isinstance(external_id, str) or not external_id:
+            raise ValueError("find_by_external_id: give a non-empty external_id")
+        page = cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/profiles", query={"external_id": external_id, "limit": 1}))
+        rows = page.get("rows") or []
+        return cast("dict[str, Any]", rows[0]) if rows else None
 
     async def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
@@ -936,13 +960,28 @@ class _AsyncBrowserProfiles:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/rollback", json={"version": version}))
 
-    async def update(self, profile_id: str, exportable: Optional[bool] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
-        """Seal the profile (``exportable=False``, for good) or replace its metadata.
-        ``exportable=True`` on a sealed profile is refused (409 ``profile_sealed``)."""
+    async def usage(self, profile_id: str) -> dict[str, Any]:
+        """What the browsers started from the profile sent, through the residential proxy too:
+        ``{browsers, egress_bytes, residential_bytes, estimated_cost_usd, breakdown_usd}`` over this
+        region's browsers, deleted ones included. Needs the organization's browserAccounts grant
+        (403 ``browser_accounts_not_enabled`` without it)."""
         return cast("dict[str, Any]", await self._c.request(
-            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}",
-            json=_compact({"exportable": exportable, "metadata": metadata})))
+            "GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/usage"))
+
+    async def update(self, profile_id: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None,
+               clear_external_id: bool = False) -> dict[str, Any]:
+        """Seal the profile (``exportable=False``, for good), replace its metadata, or set
+        ``external_id`` (``clear_external_id=True`` removes it). ``exportable=True`` on a sealed
+        profile is refused (409 ``profile_sealed``); an external_id another profile has, with 409
+        ``external_id_taken``."""
+        if clear_external_id and external_id is not None:
+            raise ValueError("give external_id or clear_external_id, not both")
+        body: dict[str, Any] = _compact({"exportable": exportable, "metadata": metadata, "external_id": external_id})
+        if clear_external_id:
+            body["external_id"] = None
+        return cast("dict[str, Any]", await self._c.request(
+            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}", json=body))
 
     async def delete(self, profile_id: str) -> dict[str, Any]:
         """Browsers started from it keep what they loaded."""

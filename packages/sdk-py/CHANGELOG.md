@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Added
+- `browsers.profiles.create(external_id=...)`: your own id for a profile, unique in the organization. A create that names
+  one the organization already has returns that profile as it is (`created: False`), so a retry never makes a second one;
+  `name` is then optional. `profiles.list(external_id=...)`, `profiles.find_by_external_id(id)` and
+  `profiles.update(id, external_id=...)` (`clear_external_id=True` removes it). Profiles read `external_id`. Needs the
+  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it). The async client has each of these.
+- `browsers.create(profile_id=..., exclusive=True)`: the browser holds the profile until it is deleted; any other
+  create from it answers 409 `profile_in_use` with the holder's `browser_id`. Profiles read `exclusive_browser_id`, and
+  a deleted browser's `usage` reads `final`. Same grant; the async client has it too.
+- `browsers.profiles.usage(profile_id)`: what the browsers started from a profile sent (`browsers`, `egress_bytes`,
+  `residential_bytes`, `estimated_cost_usd`), this region's, deleted ones included. Same grant; the async client has it too.
 - `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
   pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
   `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you

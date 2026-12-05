@@ -564,6 +564,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles/{id}/versions": {
         parameters: {
             query?: never;
@@ -2334,8 +2350,34 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it. */
+            external_id: string | null;
+            /** @description The browser that holds this profile (created with exclusive: true) until it is deleted; null when none. */
+            exclusive_browser_id: string | null;
+            /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
+            created?: boolean;
             /** @description The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux. */
             fingerprint: components["schemas"]["BrowserProfileMachine"] | null;
+        };
+        /** @description The network part of the estimate, in US dollars at the list per-GiB prices. */
+        BrowserProfileCostBreakdown: {
+            egress: number;
+            residential: number;
+        };
+        /** @description What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it. */
+        BrowserProfileUsage: {
+            profile_id: string;
+            /** @description Always true: these numbers are an estimate, not the bill. */
+            estimate: boolean;
+            /** @description This region's browsers started from the profile, deleted ones included. */
+            browsers: number;
+            /** @description Bytes those browsers sent out, the residential proxy's included. */
+            egress_bytes: number;
+            /** @description Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress. */
+            residential_bytes: number;
+            /** @description The sum of breakdown_usd. */
+            estimated_cost_usd: number;
+            breakdown_usd: components["schemas"]["BrowserProfileCostBreakdown"];
         };
         /** @description One kept version of a full profile. */
         BrowserProfileArchive: {
@@ -2758,6 +2800,15 @@ export interface components {
             ts: string;
             /** @description Set on `volume.storage` events; null on the others. */
             resource: components["schemas"]["BillingEventResource"] | null;
+            /** @description Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox. */
+            browser?: {
+                id: string;
+                metadata: {
+                    [key: string]: string;
+                };
+                /** @description The saved profile (bpf_…) the browser started from; null when none. */
+                profile_id: string | null;
+            } | null;
         };
         BillingEventPage: {
             events: components["schemas"]["BillingEvent"][];
@@ -3775,6 +3826,8 @@ export interface components {
             /** @description The sum of breakdown_usd. */
             estimated_cost_usd: number;
             breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
+            /** @description Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true. */
+            final?: boolean;
         };
         /** @description Estimated dollars by what was used. */
         BrowserCostBreakdown: {
@@ -4084,6 +4137,8 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile's `profile_id`. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string | null;
                 };
             };
         };
@@ -5748,6 +5803,7 @@ export interface operations {
             query?: {
                 cursor?: string;
                 event_type?: string;
+                include?: string;
                 limit?: number;
             };
             header?: never;
@@ -5882,10 +5938,12 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
                     profile_id?: string;
                     /** @description Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world ("world": "MAIN"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one. */
                     extensions?: string[];
+                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    exclusive?: boolean;
                     /**
                      * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
                      * @default full
@@ -6163,6 +6221,7 @@ export interface operations {
                 };
                 limit?: number;
                 offset?: number;
+                external_id?: string;
             };
             header?: never;
             path?: never;
@@ -6202,8 +6261,8 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description Unique in the org. */
-                    name: string;
+                    /** @description Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder's `profile_id`). Left out with an external_id: the profile is named after it. */
+                    name?: string;
                     /**
                      * @description full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload.
                      * @default state
@@ -6219,10 +6278,21 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string;
                 };
             };
         };
         responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
             /** @description OK */
             201: {
                 headers: {
@@ -6354,6 +6424,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfileUsage"];
                 };
             };
             /** @description Unauthorized */

@@ -1075,6 +1075,24 @@
             "maxProperties": 50,
             "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given."
           },
+          "external_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it."
+          },
+          "exclusive_browser_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The browser that holds this profile (created with exclusive: true) until it is deleted; null when none."
+          },
+          "created": {
+            "type": "boolean",
+            "description": "Only on a create that named an external_id: true when this create made the profile, false when it already existed."
+          },
           "fingerprint": {
             "oneOf": [
               {
@@ -1100,7 +1118,66 @@
           "updated_at",
           "exportable",
           "metadata",
-          "fingerprint"
+          "fingerprint",
+          "external_id",
+          "exclusive_browser_id"
+        ]
+      },
+      "BrowserProfileCostBreakdown": {
+        "type": "object",
+        "description": "The network part of the estimate, in US dollars at the list per-GiB prices.",
+        "properties": {
+          "egress": {
+            "type": "number"
+          },
+          "residential": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "egress",
+          "residential"
+        ]
+      },
+      "BrowserProfileUsage": {
+        "type": "object",
+        "description": "What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it.",
+        "properties": {
+          "profile_id": {
+            "type": "string"
+          },
+          "estimate": {
+            "type": "boolean",
+            "description": "Always true: these numbers are an estimate, not the bill."
+          },
+          "browsers": {
+            "type": "integer",
+            "description": "This region's browsers started from the profile, deleted ones included."
+          },
+          "egress_bytes": {
+            "type": "integer",
+            "description": "Bytes those browsers sent out, the residential proxy's included."
+          },
+          "residential_bytes": {
+            "type": "integer",
+            "description": "Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress."
+          },
+          "estimated_cost_usd": {
+            "type": "number",
+            "description": "The sum of breakdown_usd."
+          },
+          "breakdown_usd": {
+            "$ref": "#/components/schemas/BrowserProfileCostBreakdown"
+          }
+        },
+        "required": [
+          "profile_id",
+          "estimate",
+          "browsers",
+          "egress_bytes",
+          "residential_bytes",
+          "estimated_cost_usd",
+          "breakdown_usd"
         ]
       },
       "BrowserProfileArchive": {
@@ -2456,6 +2533,40 @@
               }
             ],
             "description": "Set on `volume.storage` events; null on the others."
+          },
+          "browser": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "profile_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The saved profile (bpf_…) the browser started from; null when none."
+                  }
+                },
+                "required": [
+                  "id",
+                  "metadata",
+                  "profile_id"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox."
           }
         },
         "required": [
@@ -5900,6 +6011,10 @@
           },
           "breakdown_usd": {
             "$ref": "#/components/schemas/BrowserCostBreakdown"
+          },
+          "final": {
+            "type": "boolean",
+            "description": "Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true."
           }
         },
         "required": [
@@ -6443,6 +6558,16 @@
                     },
                     "maxProperties": 50,
                     "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Replaces the profile's metadata whole."
+                  },
+                  "external_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_.:@=+-]+$",
+                    "description": "Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile's `profile_id`. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
                   }
                 }
               }
@@ -9040,6 +9165,15 @@
             }
           },
           {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -9308,7 +9442,7 @@
                   },
                   "profile_id": {
                     "type": "string",
-                    "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint)."
+                    "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (exclusive) answers 409 profile_in_use with that browser's `browser_id`."
                   },
                   "extensions": {
                     "type": "array",
@@ -9317,6 +9451,10 @@
                       "type": "string"
                     },
                     "description": "Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access \"restricted\" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world (\"world\": \"MAIN\"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one."
+                  },
+                  "exclusive": {
+                    "type": "boolean",
+                    "description": "true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
                   },
                   "cdp_access": {
                     "type": "string",
@@ -9850,6 +9988,16 @@
               "type": "integer",
               "minimum": 0
             }
+          },
+          {
+            "name": "external_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Only the profile with this external_id. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
+            }
           }
         ],
         "security": [
@@ -9899,12 +10047,13 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Give a name, an external_id, or both.",
                 "properties": {
                   "name": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "description": "Unique in the org."
+                    "description": "Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder's `profile_id`). Left out with an external_id: the profile is named after it."
                   },
                   "format": {
                     "type": "string",
@@ -9929,11 +10078,15 @@
                     },
                     "maxProperties": 50,
                     "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it."
+                  },
+                  "external_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_.:@=+-]+$",
+                    "description": "Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
                   }
-                },
-                "required": [
-                  "name"
-                ]
+                }
               }
             }
           }
@@ -9944,6 +10097,17 @@
           }
         ],
         "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile",
+                  "description": "The external_id named a profile the organization already has: that profile, as it is, with `created: false`."
+                }
+              }
+            }
+          },
           "201": {
             "description": "OK",
             "content": {
@@ -10108,6 +10272,41 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/profiles/{id}/usage": {
+      "get": {
+        "operationId": "getV1BrowsersProfilesIdUsage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfileUsage"
                 }
               }
             }

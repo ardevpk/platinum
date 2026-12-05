@@ -162,6 +162,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `viewport` | the fingerprint's | `{ "width", "height" }`: a headless browser's page viewport, in CSS pixels. See [Set the viewport](#set-the-viewport). |
 | `region` | the platform's choice | The [region](regions.md) to run in. |
 | `profile_id` | none | A [saved profile](browsers-profiles.md) to start from, already signed in. |
+| `exclusive` | `false` | With `profile_id`: this browser holds the profile until it is deleted, and any other create from it answers 409 `profile_in_use`. Enabled per organization. See [Run one profile per user account](browsers-profiles.md#run-one-profile-per-user-account). |
 | `extensions` | none | Up to 5 Chrome extensions from your organization's store, loaded before `create` returns. See [Extensions](browsers-extensions.md). |
 | `fingerprint` | on | The desktop the browser presents. See [Fingerprint and proxies](browsers-identity.md). |
 | `proxy` | none | A proxy for the browser's traffic. See [Fingerprint and proxies](browsers-identity.md#route-through-your-own-proxy). |

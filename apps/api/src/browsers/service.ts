@@ -85,7 +85,8 @@ const INTERRUPTED = 'browser creation was interrupted before Chromium was ready'
 export const DEFAULT_CDP_TTL_S = 3600;
 
 export class BrowserError extends Error {
-  constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
+  /** `extra`: fields the refusal's body carries beside `error` and `code` (external_id_taken's `profile_id`). */
+  constructor(public status: number, public code: string, message: string, public retryAfterS?: number, public extra?: Record<string, unknown>) { super(message); }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
 // The browser API never answers 502 or 504: the edge in front of the API (Cloudflare) swaps those
@@ -774,6 +775,9 @@ type CreateInput = {
    *  marked `early`, at once on a restored create (it waits for Chromium itself).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: ((sandboxId: string, opts?: { chromiumUp?: boolean }) => Promise<void>) & { early?: boolean };
+  /** Runs with the new browser's id before anything is made (profileLease.ts holdExclusive): its
+   *  BrowserError refuses the create. The caller releases what it took if the create then fails. */
+  claim?: (browserId: string) => Promise<void>;
 };
 
 /** `clientSignal`: the create request's own (the route passes it), aborted when the client
@@ -827,6 +831,7 @@ export async function createBrowser(
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas
     || !!input.record || !!input.viewport || !!input.extensions?.length);
   const id = `brw_${ulid()}`;
+  if (input.claim) await input.claim(id);
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
   // The machine it presents (fingerprint.ts machineFor), drawn only for the current recipe's

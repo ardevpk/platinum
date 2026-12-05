@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  API_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, MAX_EXTENSIONS, PLATFORMS,
+  API_CREATE_FIELDS, API_ONLY_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, MAX_EXTENSIONS, PLATFORMS,
   PROXY_COUNTRIES, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
   countryName, durationLabel, fieldCount, flagOf, money, noLocaleNote, regionChoices, residentialCostLine, residentialNote,
   runCost, startSeconds, timeoutMinutes, type CreateForm,
@@ -263,7 +263,11 @@ test('the panel follows the API contract on main', () => {
   // Headful and a viewport exclude each other, so the panel's fields are those of both full forms.
   const panelKeys = [...new Set([...Object.keys(full(FULL)), ...Object.keys(full(FULL_HEADLESS)), ...gated])].sort();
   assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
-  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k)), [], 'every CreateBody field is settable from the panel');
+  const apiOnly: readonly string[] = API_ONLY_CREATE_FIELDS;
+  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !apiOnly.includes(k)), [],
+    'every CreateBody field is settable from the panel, or listed in API_ONLY_CREATE_FIELDS with why');
+  assert.deepEqual(apiOnly.filter((k) => panelKeys.includes(k) || !createKeys.includes(k)), [],
+    'an API-only field is a CreateBody field the panel does not set');
   for (const k of Object.keys(GATED)) assert.equal(apiHas(k), createKeys.includes(k), `${k}: offered exactly when the API has it`);
   assert.match(create, new RegExp(`max_duration_minutes: z\\.number\\(\\)\\.int\\(\\)\\.min\\(1\\)\\.max\\(${MAX_DURATION_MAX}\\)`));
   assert.match(create, /on_expire: z\.enum\(\['pause', 'delete'\]\)/);

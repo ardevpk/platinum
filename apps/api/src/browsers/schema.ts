@@ -143,11 +143,21 @@ export const browserProfiles = pgTable('browser_profiles', {
   // its own session's entry. Not on reads. Null until a browser of it first follows an exit behind
   // a proxy that names a country.
   exitZones: jsonb('exit_zones').$type<Record<string, { ip: string; tz: string; at?: number }>>(),
+  // The caller's own id for the profile (a platform customer's account id), unique in the org:
+  // a create that names one already there answers that profile (profiles.ts createProfile). Null = none.
+  externalId: text('external_id'),
+  // The browser that holds the profile (a create with exclusive: true, profileLease.ts) until it is
+  // deleted: any other create from the profile is refused with 409 profile_in_use. Null = none.
+  exclusiveBrowserId: text('exclusive_browser_id'),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgName: uniqueIndex('browser_profiles_org_name_uniq').on(t.orgId, t.name),
+  // Built CONCURRENTLY by apps/api/migrations/2026-12-05-browser-profiles-accounts.sql.
+  orgExternal: uniqueIndex('browser_profiles_org_external_uniq').on(t.orgId, t.externalId).where(sql`${t.externalId} is not null`),
+  // Built CONCURRENTLY by the same hand migration.
+  exclusiveBrowser: index('browser_profiles_exclusive_browser_idx').on(t.exclusiveBrowserId).where(sql`${t.exclusiveBrowserId} is not null`),
 }));
 
 // A login an organization's browsers may sign in with (browsers/credentials.ts): a username,

@@ -80,9 +80,16 @@ const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
-  'record', 'viewport', 'extensions', 'credentials',
+  'record', 'viewport', 'extensions', 'credentials', 'exclusive',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
+/**
+ * CreateBody fields the panel deliberately does not offer, each with why. The test still fails on a
+ * field that is in neither the panel nor this list.
+ *  - exclusive: browser profile accounts (#4104), behind a per-org grant for platforms that run one
+ *    profile per user account; any other org's create with it answers 403.
+ */
+export const API_ONLY_CREATE_FIELDS = ['exclusive'] as const;
 
 export type Display = 'headless' | 'headful';
 export type Network = 'direct' | 'managed' | 'custom';

@@ -227,7 +227,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // before their exit check, or never does (browserAnswerAtRestoreOn).
 // camoWave3 turns camouflage wave 3 on or off for one org's new browsers (browserCamoWave3).
 // browserHumanLike turns browsers that read like a person's on or off for one org (browserHumanLikeEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'browserHumanLike']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'browserHumanLike', 'browserAccounts']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -275,6 +275,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserDisplayStream',
   // Camouflage wave 3 for one org's new browsers: browsers.camo_wave3, browserCamoWave3().
   'camoWave3',
+  // Browser profile accounts for one org (browsers/profiles.ts external_id): browserAccountsEnabled().
+  'browserAccounts',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
@@ -2559,6 +2561,20 @@ export function browserHumanLikeEnabled(orgId: string | null | undefined): boole
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.BROWSER_HUMAN_LIKE);
+}
+
+/**
+ * Browser profile accounts (browsers/profiles.ts): a profile carries the caller's own id for it
+ * (external_id), a create naming one the org has answers that profile, and the list finds it.
+ * Off unless limits.org_overrides[orgId].browserAccounts is true; operator (admin) keys always.
+ * Browsers themselves (browsersEnabled) are checked first by the route's gate.
+ */
+export function browserAccountsEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { browserAccounts?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserAccounts === true;
+  } catch { return false; }
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */
