@@ -29,6 +29,13 @@
 //    client opens can start before it. Should the session be down, clients still get through
 //    (a browser without its fingerprint beats no browser), and it is opened again.
 //
+//    For a browser created with PT_BROWSER_HUMAN (HUMAN, image.ts HUMAN_ENV), the page Chromium starts
+//    with gets the keyboard focus (Page.bringToFront), once per Chromium. Chromium gives a start page on
+//    about:blank to its address bar, not to the page, and a client's Page.navigate does not move it:
+//    every page a client loaded there read document.hasFocus() false and got no focus event, headless
+//    and headful alike (Dev, 2026-12-05: 29 of 29 creates), where a person's page has the focus once
+//    they have typed its address. A tab a client opens has it already.
+//
 // 3. Restricted CDP (cdp-filter.cjs). A browser created with cdp_access "restricted" has the
 //    filter written beside its launch settings by the create (CDP_FILTER_FILE, root's in a
 //    directory only root writes to), and its sandbox env names the mode. Once either is seen,
@@ -104,6 +111,16 @@
 //    disconnects, so the session sets it again once the last client has closed (never while another
 //    is connected, whose own choice it would replace; meanwhile the managed policy keeps Chromium's
 //    own folder DL). This runs with fingerprint: false too (the session then attaches to nothing).
+// 7. A mouse's pressure, for a browser created with PT_BROWSER_HUMAN (HUMAN). A page reads PointerEvent.pressure 0.5 while a real mouse holds a button
+//    down (the Pointer Events default for hardware without pressure) and 0 otherwise. Chromium
+//    takes a CDP mouse event's pressure from its force, which a client almost never sends (neither
+//    Playwright's nor Puppeteer's mouse does) and which defaults to 0: every click a client made
+//    read pressure 0 on pointerdown, where the same click through the display read 0.5 (Dev,
+//    2026-12-05, the headful display's own input against CDP's). So a client's
+//    Input.dispatchMouseEvent with no force and a mouse pointer (the default) goes on with force
+//    0.5: a press and a drag read 0.5, and with no button held Chromium still reads 0, as a mouse
+//    does. A force the client sent, a pen's or a touch's event go on as sent. A browser created with
+//    console_events is relayed as it was before part 4, byte for byte, so its clients' events too.
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -160,6 +177,9 @@ const exitRefused = () => {
   catch { return null; }
 };
 const KEEP_PAGE_MS = 1000;
+/** Browsers that read like a person's (image.ts HUMAN_ENV, config.ts browserHumanLikeEnabled): part 2's
+ *  start-page focus and 6. In the env the capture hold exports before this proxy starts. */
+const HUMAN = process.env.PT_BROWSER_HUMAN === '1';
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
 
 /** A live image (above). The run directory is root's: the supervisor writes the release there. */
@@ -381,6 +401,9 @@ function matchVersion(f, product) {
 // `ok` says whether the session is attached now; an upgrade polls it, so a session opened again
 // (a new `ready`) while the upgrade waits still lets it through.
 const injector = { ws: null, ready: null, ok: false, dl: null };
+/** The Chromium (its browser target's path) whose start page has had the focus: a session opened
+ *  again on the same Chromium leaves its pages as they are. */
+let focusedOn = null;
 let markReady = () => {};
 const resetReady = () => { injector.ok = false; injector.ready = new Promise((r) => { markReady = () => { injector.ok = true; r(); }; }); };
 resetReady();
@@ -428,7 +451,7 @@ function startInjector() {
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
-      if (msg.method === 'Target.attachedToTarget') { if (f || LIVE) prepare(ws, f, msg.params, msg.sessionId); return; }
+      if (msg.method === 'Target.attachedToTarget') { if (f || LIVE) prepare(ws, f, msg.params, msg.sessionId, v.path); return; }
       if (msg.method === 'Target.detachedFromTarget') { for (const [t, ses] of pageSessions) if (ses === msg.params.sessionId) pageSessions.delete(t); }
       if (DL && !msg.sessionId && /^Browser\.download/.test(msg.method)) onDownload(msg.method, msg.params || {});
       if (solver && solver.event) solver.event(msg);
@@ -543,7 +566,7 @@ function startInjector() {
 
   /** Everything for one target, sent in one go (a session runs its commands in order), the
    *  release last. A command a target type does not have answers an error, which is ignored. */
-  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }, parent) {
+  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }, parent, browser) {
     const q = (method, params) => send(ws, method, params, s);
     if (t.type === 'page') pageSessions.set(t.targetId, s);
     // A live image before its release: nothing of a browser's own yet.
@@ -573,6 +596,8 @@ function startInjector() {
         // This target's own children: its out-of-process frames and its workers.
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
+      // The start page: there before this session (not held for it), the first page of a new Chromium.
+      if (HUMAN && t.type === 'page' && !waitingForDebugger && focusedOn !== browser) { focusedOn = browser; all.push(q('Page.bringToFront')); }
     } else if (t.type === 'worker' || t.type === 'shared_worker' || t.type === 'service_worker') {
       all.push(
         q('Network.setUserAgentOverride', ua),
@@ -674,6 +699,8 @@ const FIRST_ID = 2e9, LAST_ID = 2 ** 31 - 1;
 const MAX_MESSAGE = 256 * 1024 * 1024;
 const MAX_MESSAGE_DOWN = Number(process.env.PT_PROXY_MAX_MESSAGE_DOWN) || 128 * 1024 * 1024;
 const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
+/** The force a mouse button press carries (part 6): what Chromium gives a mouse that reports none. */
+const MOUSE_FORCE = 0.5;
 /** What Playwright's setContent logs, from its utility world, right after document.open(), and
  *  waits for as a console message before it waits for the load (its frames.ts setContent). */
 const SET_CONTENT = /"(--playwright--set--content--[\w-]{1,128}--)"/;
@@ -844,8 +871,13 @@ function hide(c, u, first) {
     const text = p.toString();
     let m = null;
     if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)
-      || text.includes('--playwright--set--content--')) {
+      || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"'))) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
+    }
+    // A mouse's pressure (part 6): a press with no force of the client's own goes on with a mouse's.
+    if (HUMAN && m && m.method === 'Input.dispatchMouseEvent' && m.params && m.params.force === undefined && (m.params.pointerType ?? 'mouse') === 'mouse') {
+      m.params.force = MOUSE_FORCE;
+      p = Buffer.from(JSON.stringify(m));
     }
     const s = m && sessions.get(m.sessionId), q = (m && m.params) || {};
     if (s) {

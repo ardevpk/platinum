@@ -505,8 +505,16 @@ const WRITE_DOWNLOADS_POLICY = `mkdir -p ${DOWNLOADS_POLICY_FILE.replace(/\/[^/]
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
 const X_SOCKETS = '/tmp/.X11-unix';
+/** Root's mark, in the run directory, that the window manager owns the display (HEADFUL_DISPLAY
+ *  writes it once xprop sees openbox's _NET_SUPPORTING_WM_CHECK, and removes it when openbox exits). */
+export const WM_READY = `${RUN_DIR}/wm-ready`;
 /** Bounded (10 s): a Chromium started without a display exits, and the loop starts it again. */
 const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && DISPLAY=${X_DISPLAY} xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`;
+/** The same for a browser created with HUMAN_ENV: shell tests only, no process. The display and the
+ *  window manager are in the template's image, so a restored browser's first Chromium start finds
+ *  both at once; the xprop and grep of WAIT_FOR_DISPLAY were the restored headful guest's only forks
+ *  between its kill scan and Chromium. */
+const WAIT_FOR_MARK = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && [ -f ${WM_READY} ] || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`;
 
 /** The display server's RFB socket (Xtigervnc -rfbunixpath), in a directory of the browser user's
  *  own inside the run directory: the CDP proxy, which runs as that user, bridges it
@@ -519,6 +527,19 @@ export const SCREEN_BRIDGE = '/opt/pt-browser/screen.cjs';
 /** Run before each headful Chromium start, as the browser user: the profile's zoom levels go
  *  (guest/unzoom.cjs), so a zoom never outlives its Chromium into the fingerprint. */
 export const ZOOM_RESET = '/opt/pt-browser/unzoom.cjs';
+const UNZOOM = `  ${AS_BROWSER} node ${ZOOM_RESET} ${PROFILE_DIR}/Default/Preferences`;
+/** The same for a browser created with HUMAN_ENV: only for a profile that names a zoom level (both keys
+ *  unzoom.cjs removes end in it), read by the browser user. A create's first start has an empty profile
+ *  (no Preferences at all), and node started for nothing before it. */
+const UNZOOM_IF_ZOOMED = `  z=${PROFILE_DIR}/Default/Preferences; [ -f $z ] && ${AS_BROWSER} grep -qs zoom_level $z && ${AS_BROWSER} node ${ZOOM_RESET} $z`;
+/** A create of an org with browsers that read like a person's (config.ts browserHumanLikeEnabled) passes
+ *  this as 1: the headful Chromium start waits on the window manager's mark and runs the zoom reset only
+ *  for a zoomed profile, and the CDP proxy focuses the start page and gives a client's mouse press a
+ *  mouse's pressure (guest/cdp-proxy.cjs parts 2 and 6). A PT_BROWSER_ name, so the capture hold exports
+ *  it. Without it the guest runs as it did before it. */
+export const HUMAN_ENV = 'PT_BROWSER_HUMAN';
+/** The headful Chromium start's display wait and zoom reset, by HUMAN_ENV. */
+const BEFORE_HEADFUL_START = `  if [ -n "$${HUMAN_ENV}" ]; then\n${UNZOOM_IF_ZOOMED}\n${WAIT_FOR_MARK}\n  else\n${UNZOOM}\n${WAIT_FOR_DISPLAY}\n  fi`;
 
 /**
  * The headful browser's display: TigerVNC's Xvnc, an X server that is also the display stream's
@@ -543,7 +564,10 @@ export const ZOOM_RESET = '/opt/pt-browser/unzoom.cjs';
  * HEADFUL_STEPS) with margins added, root's in the run directory: they keep the work area's top bar
  * (HEADFUL_WORK_AREA) out of a maximized window and out of _NET_WORKAREA, which Chromium reads for
  * screen.avail*. An image with no config to add them to (sed says so in the log) gets a minimal
- * one: the window still leaves the bar the fingerprint says is there.
+ * one: the window still leaves the bar the fingerprint says is there. Once openbox owns the display
+ * the window manager's loop marks it (WM_READY), and unmarks it when openbox exits, so a Chromium
+ * start of a browser created with HUMAN_ENV waits on two file tests (WAIT_FOR_MARK). The mark is
+ * kept whatever the create: the display starts in the template's builder, before any create's env.
  */
 const OPENBOX_RC = '/etc/xdg/openbox/rc.xml';
 const HEADFUL_DISPLAY = `X=${X_SOCKETS} S=${SCREEN_DIR}
@@ -558,8 +582,13 @@ sed "s#</openbox_config>#$m&#" ${OPENBOX_RC} >$o; grep -q margins $o || echo "<o
 done) &
 (while :; do
   until [ -S $X/X1 ]; do sleep 0.1; done
-  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable --config-file $o
-  echo "[pt-browser] the window manager exited ($?); starting it again"
+  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable --config-file $o &
+  b=$! n=0
+  until DISPLAY=${X_DISPLAY} xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || ! kill -0 $b 2>/dev/null || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+  kill -0 $b 2>/dev/null && : >${WM_READY}
+  wait $b; s=$?
+  rm -f ${WM_READY}
+  echo "[pt-browser] the window manager exited ($s); starting it again"
   sleep 0.5
 done) &
 `;
@@ -1075,7 +1104,7 @@ while :; do
   e=; [ -f $L/env ] && e=$(cat $L/env)
   u=; case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e" u="--system-font-family=${SYSTEM_FONT}";; esac
   cf=chromium.flags; [ "$${CAMO_ENV}" = 3 ] && cf=chromium-camo3.flags
-${display ? `  ${AS_BROWSER} node ${ZOOM_RESET} ${PROFILE_DIR}/Default/Preferences\n${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
+${display ? `${BEFORE_HEADFUL_START}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!

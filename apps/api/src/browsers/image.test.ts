@@ -7,7 +7,7 @@
 
 import { afterAll, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -15,7 +15,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
   RESTART_CHROMIUM_CMD, RESTART_NOW_FILE, RESTRICTED_POLICY_FILE, SCREEN_BRIDGE, SCREEN_POLICY_FILE, SCREEN_SOCKET, cdpProbeCmd, cdpProbeOk, guestFiles,
-  kindOfTemplate, proxyListeningCmd, restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, ZOOM_RESET,
+  kindOfTemplate, proxyListeningCmd, restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, HUMAN_ENV, WM_READY, ZOOM_RESET,
   CAMO_ENV, CHROMIUM_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3, strictStealth,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
@@ -371,7 +371,7 @@ test('headful openbox keeps a top bar out of the maximized window: the image con
   const lines = display.split('\n');
   const conf = [lines.find((l) => l.startsWith("m='"))!, lines.find((l) => l.startsWith('sed '))!].join('\n');
   expect(conf).toContain('/etc/xdg/openbox/rc.xml');
-  expect(display).toContain('openbox --sm-disable --config-file $o\n');
+  expect(display).toContain('openbox --sm-disable --config-file $o &\n');
   expect(conf).toContain(' o=$R/openbox.xml\n');
   const run = (rc: string | null) => {
     const d = mkdtempSync(join(tmpdir(), 'openbox-'));
@@ -785,6 +785,100 @@ test('a zoom never outlives its Chromium: before each headful start the profile 
   expect(run(f)).toBe(0);
   expect(readFileSync(f, 'utf8')).toBe('{"partition":');
 });
+
+/** The headful supervisor's lines from `if [ -n "$PT_BROWSER_HUMAN" ]; then` to its `fi`. */
+function humanBlock(): string[] {
+  const l = HEADFUL_SUPERVISOR.split('\n');
+  const a = l.indexOf(`  if [ -n "$${HUMAN_ENV}" ]; then`);
+  expect(a).toBeGreaterThan(0);
+  return l.slice(a, l.indexOf('  fi', a) + 1);
+}
+const AS_BROWSER_ = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups -- ';
+
+test('a headful Chromium start: with PT_BROWSER_HUMAN no fork on the display wait and node only for a zoomed profile; without it, the lines as before', () => {
+  expect(HUMAN_ENV).toBe('PT_BROWSER_HUMAN');
+  const block = humanBlock();
+  const at = HEADFUL_SUPERVISOR.indexOf(block.join('\n'));
+  // Right before the headful Chromium start, inside the restart loop.
+  expect(HEADFUL_SUPERVISOR.slice(at + block.join('\n').length)).toStartWith('\n  DISPLAY=:1 TZ="${PT_BROWSER_TZ:-UTC}" env $e ');
+  expect(BROWSER_SUPERVISOR).not.toContain(HUMAN_ENV);
+  expect(block[3]).toBe('  else');
+  // Without it: exactly the zoom reset and display wait of the supervisor before this flag.
+  expect(block.slice(4, 6)).toEqual([
+    `  ${AS_BROWSER_}node ${ZOOM_RESET} /var/lib/platinum-browser/profile/Default/Preferences`,
+    "  n=0; until [ -S /tmp/.X11-unix/X1 ] && DISPLAY=:1 xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done",
+  ]);
+  // With it: the reset only for a profile that names a zoom level, and the wait on shell tests only.
+  expect(block[1]).toBe(`  z=/var/lib/platinum-browser/profile/Default/Preferences; [ -f $z ] && ${AS_BROWSER_}grep -qs zoom_level $z && ${AS_BROWSER_}node ${ZOOM_RESET} $z`);
+  expect(block[2]).toBe(`  n=0; until [ -S /tmp/.X11-unix/X1 ] && [ -f ${WM_READY} ] || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`);
+  expect(block[2].replaceAll('||', '').replaceAll('&&', '')).not.toMatch(/xprop|\||\$\((?!\()|`/);
+  // The builder's warm-up still waits for the window manager itself (no create's env there yet).
+  expect(HEADFUL_EXPANDED).toContain("until [ -S /tmp/.X11-unix/X1 ] && DISPLAY=:1 xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 600 ]");
+
+  // Run, with a stand-in node and xprop, a display socket and the mark.
+  const d = mkdtempSync(join(tmpdir(), 'pt-human-start-'));
+  const bin = join(d, 'bin');
+  Bun.spawnSync(['mkdir', '-p', bin, join(d, 'p', 'Default'), join(d, 'x')]);
+  writeFileSync(join(bin, 'node'), `#!/bin/sh\necho "node $*" >>${join(d, 'ran')}\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'xprop'), `#!/bin/sh\necho xprop >>${join(d, 'ran')}; echo '_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x200001'\n`, { mode: 0o755 });
+  const sock = Bun.listen({ unix: join(d, 'x', 'X1'), socket: { data() {} } });
+  writeFileSync(join(d, 'wm-ready'), '');
+  const script = block.join('\n').replaceAll(AS_BROWSER_, '').replaceAll('/var/lib/platinum-browser/profile', join(d, 'p'))
+    .replaceAll('/tmp/.X11-unix', join(d, 'x')).replaceAll(WM_READY, join(d, 'wm-ready'));
+  const run = (human: boolean) => {
+    rmSync(join(d, 'ran'), { force: true });
+    const r = Bun.spawnSync(['sh', '-c', script], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...(human ? { PT_BROWSER_HUMAN: '1' } : {}) } });
+    expect(r.stderr.toString()).toBe('');
+    expect(r.exitCode).toBe(0);
+    return existsSync(join(d, 'ran')) ? readFileSync(join(d, 'ran'), 'utf8').trim().split('\n') : [];
+  };
+  const prefs = join(d, 'p', 'Default', 'Preferences');
+  // A create's first start (no profile yet): with the flag nothing runs at all; without it node and xprop, as before.
+  expect(run(true)).toEqual([]);
+  expect(run(false)).toEqual([`node ${ZOOM_RESET} ${prefs}`, 'xprop']);
+  // A profile with no zoom: nothing either; a zoomed site or a default zoom: the reset runs on the file.
+  writeFileSync(prefs, JSON.stringify({ partition: { other: 1 }, profile: { name: 'p' } }));
+  expect(run(true)).toEqual([]);
+  writeFileSync(prefs, JSON.stringify({ partition: { per_host_zoom_levels: { x: { 'example.com': { zoom_level: 0.5 } } } } }));
+  expect(run(true)).toEqual([`node ${ZOOM_RESET} ${prefs}`]);
+  writeFileSync(prefs, JSON.stringify({ partition: { default_zoom_level: { x: 1.2 } } }));
+  expect(run(true)).toEqual([`node ${ZOOM_RESET} ${prefs}`]);
+  sock.stop(true);
+  rmSync(d, { recursive: true, force: true });
+});
+
+test('the window manager loop marks the display while openbox owns it, and unmarks it when openbox exits', async () => {
+  expect(WM_READY).toBe('/run/pt-browser/wm-ready');
+  // The window manager loop, run with a stand-in openbox (owns the display 0.3 s after it starts,
+  // exits after 1.2 s) and xprop: the mark is there while openbox owns the display, gone once it
+  // exits, and back when the loop has started it again.
+  const display = guestFiles(HEADFUL_SUPERVISOR)['display.sh'];
+  const loop = display.slice(display.indexOf('(while :; do\n  until [ -S $X/X1 ]'));
+  expect(loop).toContain(`: >${WM_READY}`);
+  const d = mkdtempSync(join(tmpdir(), 'pt-wm-'));
+  const bin = join(d, 'bin');
+  Bun.spawnSync(['mkdir', '-p', bin]);
+  writeFileSync(join(bin, 'openbox'), `#!/bin/sh\nsleep 0.3; : >${d}/owned; sleep 0.9; rm -f ${d}/owned; exit 3\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'xprop'), `#!/bin/sh\n[ -f ${d}/owned ] && echo '_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x200001' || echo '_NET_SUPPORTING_WM_CHECK:  not found.'\n`, { mode: 0o755 });
+  const sock = Bun.listen({ unix: join(d, 'X1'), socket: { data() {} } });
+  const mark = join(d, 'wm-ready');
+  const script = `X=${d} o=/dev/null\n${loop.replaceAll(WM_READY, mark).replace('HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups -- openbox', 'openbox')}wait\n`;
+  const p = Bun.spawn(['timeout', '6', 'sh', '-c', script], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdout: 'pipe', stderr: 'pipe' });
+  const seen: string[] = [];
+  const t0 = Date.now();
+  let last = '';
+  while (Date.now() - t0 < 3600) {
+    const now = existsSync(mark) ? 'marked' : 'unmarked';
+    if (now !== last) { seen.push(now); last = now; }
+    await Bun.sleep(20);
+  }
+  p.kill(15);
+  await p.exited;
+  sock.stop(true);
+  expect(seen.slice(0, 4)).toEqual(['unmarked', 'marked', 'unmarked', 'marked']);
+  expect(await new Response(p.stdout).text()).toContain('[pt-browser] the window manager exited (3); starting it again');
+  rmSync(d, { recursive: true, force: true });
+}, 15_000);
 
 // The image's own policy (Dev guest, 2026-12-03) with the two permission lines the image ships.
 const IMAGE_POLICY = `{

@@ -28,10 +28,10 @@ import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAnswerAtRestoreOn, browserCamoWave3, browserDefaultPlatform, cfgBool, cfgNumber, K } from '../config';
+import { browserAnswerAtRestoreOn, browserCamoWave3, browserDefaultPlatform, browserHumanLikeEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
-  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
+  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
@@ -877,6 +877,8 @@ async function initialize(
     // Camouflage wave 3 (browsers.camo_wave3, per org): the draw, Chromium's switches and the init
     // script of a browser created with it on (image.ts CAMO_ENV); off, all three as they always were.
     const camo = browserCamoWave3(auth.orgId);
+    // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like).
+    const human = browserHumanLikeEnabled(auth.orgId);
     // Headful: the screen is the virtual display's and the window is maximized in its work area
     // (drawFingerprint); headless with a viewport: the page's viewport the create asked for.
     const draw = (fin: FingerprintInput): Fingerprint => {
@@ -907,6 +909,9 @@ async function initialize(
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: '3' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
+      // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
+      // the guest focuses the start page, presses like a mouse and starts headful Chromium sooner.
+      ...(human ? { [HUMAN_ENV]: '1' } : {}),
     };
     // A live image (liveImage.ts): the same browser from a template whose image holds Chromium
     // already running, for a create in a live class while browsers.live_image is on for the org.
@@ -915,7 +920,7 @@ async function initialize(
       kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo,
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo || human,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {

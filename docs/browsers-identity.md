@@ -39,7 +39,9 @@ The fingerprint is drawn from the [saved profile](browsers-profiles.md) when you
 
 With `windows`, a page that looks up a font by family name (CSS `font-family`, `system-ui`) finds the families of a Windows 10 or 11 desktop and not the browser's Linux ones. A Linux font stands in for each. A page that loads a font with CSS `local()` still finds the Linux fonts and no Windows ones. The text, emoji and WebGL rendering stay Linux's, so checkers that compare them with the OS can still flag the browser: Fingerprint's demo calls it an anti-detect browser, and iphey calls it unreliable. With `mac`, the fonts are Linux's.
 
-Pass `"fingerprint": false` if your client applies a fingerprint of its own.
+Human-like input is off by default; Platinum turns it on one organization at a time. With it on, a page your client loads in the browser's first tab has the keyboard focus, as a page does once a person has typed its address: `document.hasFocus()` is `true`. A tab your client opens has it either way. A mouse event your client sends with `Input.dispatchMouseEvent` and no `force` presses like a mouse: `pointerdown` reads `pressure` 0.5, and an event with no button held reads 0. A `force` you send, and a pen or touch event, go to the page as sent. It applies to headless and headful browsers created after it is turned on.
+
+Pass `"fingerprint": false` if your client applies a fingerprint of its own. The first tab of such a browser starts as Chromium starts it, with the keyboard focus in its address bar.
 
 ### Pick a platform
 
