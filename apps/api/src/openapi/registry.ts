@@ -158,9 +158,17 @@ export const COMPONENTS: Record<string, JSON> = {
       mode: ref('BrowserLiveMode'),
       url: { type: 'string', description: 'The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.' },
       cdp_url: { type: 'string', description: 'wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.' },
+      screen_url: {
+        type: ['string', 'null'],
+        description: 'wss://… A headful browser\'s whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), '
+          + 'for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input '
+          + 'over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP '
+          + 'screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the '
+          + 'screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.',
+      },
       expires_at: { type: 'string' },
     },
-    required: ['id', 'mode', 'url', 'cdp_url', 'expires_at'],
+    required: ['id', 'mode', 'url', 'cdp_url', 'screen_url', 'expires_at'],
   },
   BrowserHandoff: {
     type: 'object',
@@ -210,6 +218,11 @@ export const COMPONENTS: Record<string, JSON> = {
       web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
       captcha: ref('BrowserCaptcha'),
+      solve_captchas: { type: 'boolean', description: 'Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.' },
+      credential_ids: {
+        type: 'array', items: { type: 'string' },
+        description: 'The organization\'s login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.',
+      },
       last_error: { type: ['string', 'null'] },
       proxy: {
         oneOf: [ref('BrowserProxyView'), { type: 'null' }],
@@ -223,8 +236,77 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'null while it starts, and for a browser that never became ready.',
       },
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
+      record: { type: 'boolean', description: 'Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.' },
+      viewport: {
+        type: ['object', 'null'], description: 'The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.',
+        properties: { width: { type: 'integer' }, height: { type: 'integer' } }, required: ['width', 'height'],
+      },
+      extensions: {
+        type: 'array', items: ref('BrowserAttachedExtension'),
+        description: 'The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none.',
+      },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'solve_captchas', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata', 'record', 'viewport'],
+  },
+  BrowserRecording: {
+    type: 'object',
+    description: 'One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. '
+      + 'A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser\'s delete.',
+    properties: {
+      id: { type: 'string', description: 'brec_<ulid>' },
+      browser_id: { type: 'string' },
+      status: { type: 'string', enum: ['recording', 'ready'], description: 'recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.' },
+      started_at: { type: 'string', description: 'When its first frame was taken.' },
+      ended_at: { type: ['string', 'null'], description: 'When its last frame was taken; null while recording.' },
+      end_reason: {
+        type: ['string', 'null'], enum: ['paused', 'deleted', 'handoff', 'limit', 'error', null],
+        description: 'Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached '
+          + 'its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.',
+      },
+      duration_ms: { type: 'integer', minimum: 0, description: 'From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still.' },
+      size_bytes: { type: 'integer', minimum: 0, description: 'The MP4\'s size.' },
+      width: { type: ['integer', 'null'], description: 'The video\'s width in pixels: the tab\'s, scaled down to fit 1280x800.' },
+      height: { type: ['integer', 'null'] },
+      content_type: { type: 'string', enum: ['video/mp4'] },
+      expires_at: { type: ['string', 'null'], description: 'When it is erased (its retention after it ended). null while recording.' },
+    },
+    required: ['id', 'browser_id', 'status', 'started_at', 'ended_at', 'end_reason', 'duration_ms', 'size_bytes', 'width', 'height', 'content_type', 'expires_at'],
+  },
+  BrowserAttachedExtension: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'bex_… in your extension store.' },
+      name: { type: 'string' },
+      version: { type: 'string' },
+      chrome_id: { type: 'string', description: 'The ID Chromium gives it: chrome-extension://<chrome_id>/.' },
+    },
+    required: ['id', 'name', 'version', 'chrome_id'],
+  },
+  BrowserExtension: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'bex_<ulid>.' },
+      name: { type: 'string', description: 'The upload\'s `name`, else the manifest\'s (localized from its default locale).' },
+      version: { type: 'string' },
+      description: { type: ['string', 'null'] },
+      chrome_id: {
+        type: 'string',
+        description: 'The ID Chromium gives it in every browser: its manifest `key`\'s (a CRX\'s key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser.',
+      },
+      permissions: { type: 'array', items: { type: 'string' }, description: 'API permissions it asks for, optional ones included.' },
+      host_permissions: { type: 'array', items: { type: 'string' }, description: 'Host patterns it asks for, optional ones and content script matches included.' },
+      allowed_permissions: { type: 'array', items: { type: 'string' }, description: 'The dangerous permissions the upload allowed by name (allow_permissions).' },
+      restricted_blockers: {
+        type: 'array', items: { type: 'string' },
+        description: 'Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today\'s rules on every read and create. Empty: any browser takes it.',
+      },
+      size_bytes: { type: 'integer', description: 'The upload\'s size.' },
+      unpacked_bytes: { type: 'integer' },
+      files: { type: 'integer' },
+      sha256: { type: 'string', description: 'SHA-256 of the upload, hex.' },
+      created_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'version', 'description', 'chrome_id', 'permissions', 'host_permissions', 'allowed_permissions', 'restricted_blockers', 'size_bytes', 'unpacked_bytes', 'files', 'sha256', 'created_at'],
   },
   BrowserCaptcha: {
     type: 'object',
@@ -294,9 +376,11 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
       + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
       + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. '
-      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
-      + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
-      + 'a failed lookup alone only leaves exit_ip null.',
+      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. '
+      + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. '
+      + 'A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, '
+      + 'up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
+      + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -319,10 +403,16 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   BrowserProfile: {
     type: 'object',
-    description: 'A saved profile: a browser\'s cookies and localStorage under a name. Reads show counts and origins, never values.',
+    description: 'A saved profile: a browser\'s cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values.',
     properties: {
       id: { type: 'string', description: 'bpf_<ulid>' },
       name: { type: 'string' },
+      format: {
+        type: 'string', enum: ['state', 'full'],
+        description: 'state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.',
+      },
+      archive: { anyOf: [ref('BrowserProfileArchive'), { type: 'null' }], description: 'A full profile\'s current version; null for a state profile or before the first save.' },
+      chromium_restarted: { type: 'boolean', description: 'Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.' },
       cookie_count: { type: 'integer' },
       origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
       state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
@@ -335,8 +425,104 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
       },
       metadata: OwnerMetadata(' `{}` when none was given.'),
+      fingerprint: {
+        oneOf: [ref('BrowserProfileMachine'), { type: 'null' }],
+        description: 'The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents '
+          + 'that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser '
+          + 'saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before '
+          + 'pinning existed are pinned to linux.',
+      },
     },
-    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata'],
+    required: ['id', 'name', 'format', 'cookie_count', 'origins', 'state_bytes', 'archive', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'fingerprint'],
+  },
+  BrowserProfileArchive: {
+    type: 'object',
+    description: 'One kept version of a full profile.',
+    properties: {
+      version: { type: 'integer', minimum: 1 },
+      bytes: { type: 'integer', description: 'The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it.' },
+      unpacked_bytes: { type: 'integer', description: 'The tar stream it decompresses to.' },
+      files: { type: 'integer' },
+      chromium_version: { type: 'string', description: 'The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer).' },
+      sha256: { type: 'string', description: 'Of the tar.zst.' },
+      source: { type: 'string', enum: ['capture', 'upload'] },
+      browser_id: { type: ['string', 'null'], description: 'The browser a capture came from.' },
+      saved_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['version', 'bytes', 'unpacked_bytes', 'files', 'chromium_version', 'sha256', 'source', 'browser_id', 'saved_at'],
+  },
+  BrowserFile: {
+    type: 'object',
+    description: 'One file of a browser: a page\'s download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.',
+    properties: {
+      name: { type: 'string', maxLength: 255 },
+      size: { type: 'integer', description: 'Bytes.' },
+      mime: { type: 'string', description: 'The type the name\'s extension says; application/octet-stream when none.' },
+      created_at: { type: 'string', format: 'date-time' },
+      sha256: { type: 'string', pattern: '^[0-9a-f]{64}$', description: 'Of the bytes, hex.' },
+    },
+    required: ['name', 'size', 'mime', 'created_at', 'sha256'],
+  },
+  BrowserUpload: {
+    allOf: [ref('BrowserFile'), {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). '
+            + 'A restricted browser\'s clients may name these files, and only these, in a file input.',
+        },
+      },
+      required: ['path'],
+    }],
+  },
+  BrowserDownloads: {
+    type: 'object',
+    description: 'What the browser\'s pages downloaded, newest first. Kept on the browser\'s disk through pause and resume, until deleted. '
+      + 'Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.',
+    properties: {
+      downloads: { type: 'array', items: ref('BrowserFile') },
+      running: {
+        type: 'array',
+        description: 'Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' }, received_bytes: { type: 'integer' }, total_bytes: { type: 'integer', description: '0 when the site gave no length.' },
+            started_at: { type: ['string', 'null'], format: 'date-time' },
+          },
+          required: ['name', 'received_bytes', 'total_bytes', 'started_at'],
+        },
+      },
+      total_bytes: { type: 'integer' },
+      max_file_bytes: { type: 'integer', description: 'A download over it is cancelled and not kept.' },
+      max_total_bytes: { type: 'integer', description: 'A download that would take the total over it, running ones counted, is cancelled and not kept.' },
+      max_files: { type: 'integer', description: 'Files kept in all; one more is cancelled and not kept.' },
+      truncated: { type: 'boolean', description: 'More than 1000 files: the newest 1000 are listed.' },
+    },
+    required: ['downloads', 'running', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'max_files', 'truncated'],
+  },
+  BrowserUploads: {
+    type: 'object',
+    description: 'The files put into the browser for its pages to upload, newest first.',
+    properties: {
+      uploads: { type: 'array', items: ref('BrowserUpload') },
+      total_bytes: { type: 'integer' },
+      max_file_bytes: { type: 'integer' },
+      max_total_bytes: { type: 'integer' },
+      truncated: { type: 'boolean' },
+    },
+    required: ['uploads', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'truncated'],
+  },
+  BrowserPlatform: {
+    type: 'string', enum: ['linux', 'windows', 'mac'],
+    description: 'The operating system a browser\'s fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.',
+  },
+  BrowserProfileMachine: {
+    type: 'object',
+    description: 'The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile.',
+    properties: { platform: ref('BrowserPlatform') },
+    required: ['platform'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -410,6 +596,68 @@ export const COMPONENTS: Record<string, JSON> = {
       created_at: { type: 'string', format: 'date-time' },
     },
     required: ['id', 'name', 'public_key', 'source', 'signature_agent', 'directory_url', 'status', 'replaces', 'replaced_by', 'retires_at', 'created_at'],
+  },
+  BrowserCredential: {
+    type: 'object',
+    description: 'A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. '
+      + 'Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser\'s own login step, '
+      + 'in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change '
+      + 'origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. '
+      + 'Enabled per organization: without the grant every route answers 404 credentials_not_enabled.',
+    properties: {
+      id: { type: 'string', description: 'bcr_<ulid>' },
+      name: { type: 'string', description: 'Unique in the organization; credentials are named by it or by id.' },
+      origins: { type: 'array', items: { type: 'string' }, description: 'The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted.' },
+      login_url: { type: ['string', 'null'], description: 'Where a login starts when the call names no url; on one of the origins.' },
+      has_totp: { type: 'boolean', description: 'Whether it holds a TOTP secret, so a login answers a code step by itself.' },
+      last_used_at: { type: ['string', 'null'], format: 'date-time' },
+      last_outcome: { type: ['string', 'null'], description: 'The last login\'s status (BrowserLogin.status), or error:<code>.' },
+      created_at: { type: 'string', format: 'date-time' },
+      updated_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'origins', 'login_url', 'has_totp', 'last_used_at', 'last_outcome', 'created_at', 'updated_at'],
+  },
+  BrowserCredentialTotp: {
+    description: 'A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. '
+      + 'Never returned; the browser is sent only the codes of the 30-second windows around a login.',
+    oneOf: [
+      { type: 'string', maxLength: 2048 },
+      {
+        type: 'object', additionalProperties: false,
+        properties: {
+          secret: { type: 'string', maxLength: 512 }, digits: { type: 'integer', default: 6 }, period: { type: 'integer', default: 30 },
+          algorithm: { type: 'string', enum: ['SHA1', 'SHA256', 'SHA512'], default: 'SHA1' },
+        },
+        required: ['secret'],
+      },
+    ],
+  },
+  BrowserLoginStatus: {
+    type: 'string', enum: ['logged_in', 'no_login_form', 'login_failed', 'needs_code', 'other_origin', 'insecure', 'unexpected_form', 'cross_origin_form'],
+    description: 'logged_in: typed, and no login form is left (the session\'s cookies are now the browser\'s). no_login_form: nothing to type (already signed in, '
+      + 'or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked '
+      + 'for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential '
+      + 'does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. '
+      + 'unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. '
+      + 'cross_origin_form: the form would post to another origin or into another window; nothing was typed into it.',
+  },
+  BrowserLogin: {
+    type: 'object',
+    properties: {
+      status: ref('BrowserLoginStatus'),
+      credential_id: { type: 'string' },
+      credential: { type: 'string', description: 'The credential\'s name.' },
+      origin: { type: ['string', 'null'], description: 'The origin the login tab ended on.' },
+      typed: {
+        type: 'object', description: 'What was typed (never the values).',
+        properties: { username: { type: 'boolean' }, password: { type: 'boolean' }, totp: { type: 'boolean' } },
+        required: ['username', 'password', 'totp'],
+      },
+      steps: { type: 'integer', description: 'Forms submitted (a username page, a password page and a code page are three).' },
+      cookies: { type: 'integer', description: 'Cookies copied into the browser\'s own context on logged_in.' },
+      duration_ms: { type: 'integer' },
+    },
+    required: ['status', 'credential_id', 'credential', 'origin', 'typed', 'steps', 'cookies', 'duration_ms'],
   },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
@@ -536,6 +784,39 @@ export const COMPONENTS: Record<string, JSON> = {
       },
     },
     required: ['error'],
+  },
+  // ── Browser lifecycle events (/v1/browsers/events, browsers/events.ts) ──
+  BrowserEventType: {
+    type: 'string', enum: ['browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted'],
+    description: 'Also the webhook event name (x-pt-event).',
+  },
+  BrowserEvent: {
+    type: 'object',
+    description: 'One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`.',
+    properties: {
+      id: { type: 'string', description: 'bev_… The same id in the list and in the webhook delivery: dedupe on it.' },
+      type: ref('BrowserEventType'),
+      browser_id: { type: 'string' },
+      org_id: { type: 'string' },
+      status: { type: 'string', description: 'The browser status when the event was recorded (a Browser `status` value).' },
+      sandbox_id: { type: ['string', 'null'] },
+      region: { type: ['string', 'null'] },
+      seq: { type: 'integer', minimum: 1, description: '1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list.' },
+      occurred_at: { type: 'string', format: 'date-time' },
+      reason: { type: 'string', description: 'Why the browser failed. browser.failed only.' },
+    },
+    required: ['id', 'type', 'browser_id', 'org_id', 'status', 'sandbox_id', 'region', 'seq', 'occurred_at'],
+  },
+  BrowserEventPage: {
+    type: 'object',
+    description: 'Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored.',
+    properties: {
+      rows: { type: 'array', items: ref('BrowserEvent') },
+      has_more: { type: 'boolean' },
+      next_cursor: { type: ['string', 'null'] },
+      retention_days: { type: 'integer', description: 'Events older than this are not returned.' },
+    },
+    required: ['rows', 'has_more', 'next_cursor', 'retention_days'],
   },
   // ── Billing (/v1/billing) ──
   StoredResourceKind: { type: 'string', enum: ['volume', 'volume_snapshot', 'scratch', 'worker_storage'], description: 'What the volume meter bills.' },
@@ -1526,19 +1807,22 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   BrowserLimits: {
     type: 'object',
-    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, in this region. A browser is a sandbox '
-      + 'of browser_size, so its limit is the pool every sandbox create is checked against.',
+    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, and how many more a create '
+      + 'would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.',
     properties: {
       running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
-      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running.' },
-      available: { type: 'integer', description: 'Browsers that fit now, beside everything the organization runs (its sandboxes included).' },
+      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running: the organization\'s ceiling, not a promise that the region has room for them.' },
+      available: { type: 'integer', description: 'Browsers a create would place now: what the pool has room for beside everything the organization runs '
+        + '(its sandboxes included), and no more than the region\'s machines can take, each browser whole on one machine. 0 while no machine has room '
+        + 'for one browser, however much room the pool or the region has in total.' },
       browser_size: ref('BrowserSize'),
       pool: ref('BrowserPoolUse'),
       default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
+      default_platform: { allOf: [ref('BrowserPlatform')], description: 'The platform a new browser\'s fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none.' },
       max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
       prices: ref('BrowserPrices'),
     },
-    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max', 'prices'],
+    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'default_platform', 'max_duration_minutes_max', 'prices'],
   },
   BrowserPrices: {
     type: 'object',
@@ -1692,13 +1976,19 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
-      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint).' },
+      extensions: {
+        type: 'array', maxItems: 5, items: { type: 'string' },
+        description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
+          + 'An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page\'s own world ("world": "MAIN"); an extension\'s restricted_blockers say why not: 400 extension_not_allowed. '
+          + '502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
+      },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
           + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
           + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
-          + '502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
+          + '500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
       },
       console_events: {
         type: 'boolean', default: false,
@@ -1717,10 +2007,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           {
             type: 'object', additionalProperties: false,
             properties: {
-              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: the proxy\'s country, else the exit country a lookup through the proxy finds; else US.' },
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit\'s timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser\'s region reaches the internet from (us-east: America/New_York).' },
               timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
               locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
-              platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },
+              platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'The operating system the browser presents. Default: the profile\'s pinned platform (BrowserProfile.fingerprint), else the installation\'s default (GET /v1/browsers/limits default_platform, linux). Given here, it wins for this browser and does not change the profile\'s pin. With windows or mac the fonts and text rendering stay Linux\'s, which fingerprint checkers that compare them with the OS flag.' },
             },
           },
         ],
@@ -1728,6 +2018,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       proxy: ref('BrowserProxy'),
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
+      solve_captchas: { type: 'boolean', default: false, description: 'The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create, and shown on every read. While a handoff is active the browser clicks nothing. An organization creates at most browsers.solve_captchas_per_hour of these in any hour in each region (20 unless the installation sets otherwise), deleted ones counted: 429 solve_captchas_rate_limited with Retry-After past it. 400 with web_bot_auth or fingerprint false. Sites\' terms may forbid automated solving.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
       captcha: {
         type: 'object', additionalProperties: false,
@@ -1742,16 +2033,90 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         },
         required: ['solve'],
       },
+      record: {
+        type: 'boolean', default: false,
+        description: 'Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser\'s own recorder outside every page, '
+          + 'so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. '
+          + 'Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.',
+      },
+      viewport: {
+        type: 'object', additionalProperties: false,
+        description: 'The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen '
+          + 'the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing '
+          + 'is emulated, so a page reads the same size from every API. Default: the fingerprint\'s drawn window. 400 for a headful browser, whose window fills its 1920x1080 display.',
+        properties: {
+          width: { type: 'integer', minimum: 500, maximum: 1920, description: 'CSS pixels. Headless Chromium draws no window narrower than 500.' },
+          height: { type: 'integer', minimum: 300, maximum: 1080 },
+        },
+        required: ['width', 'height'],
+      },
+      credentials: {
+        type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20,
+        description: 'Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). '
+          + 'Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. Not with headful: true '
+          + '(400 credentials_not_on_headful) or a recording (400 credentials_not_with_recording): the display could show the username and the code. '
+          + 'Not with a proxy of your own (400 credentials_need_managed_proxy): no proxy, or the managed one. '
+          + 'An unknown one, 404 credential_not_found.',
+      },
     },
+  },
+  'POST /v1/browsers/credentials': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the organization: 1-64 letters, digits, "_" and "-".' },
+      origins: {
+        type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10,
+        description: 'Exact https origins the password may be typed on: https://host[:port], no path, no wildcard. https://example.com does not cover https://www.example.com.',
+      },
+      login_url: { type: 'string', description: 'Where a login starts by default: https, on one of the origins. Omitted: the first origin.' },
+      username: { type: 'string', maxLength: 1024, description: 'Write-only.' },
+      password: { type: 'string', minLength: 1, maxLength: 1024, description: 'Write-only.' },
+      totp_secret: ref('BrowserCredentialTotp'),
+    },
+    required: ['name', 'origins', 'username', 'password'],
+  },
+  'PATCH /v1/browsers/credentials/{id}': {
+    type: 'object', additionalProperties: false, description: 'Give at least one field. Resets the stop after refused logins.',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      origins: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10 },
+      login_url: { type: ['string', 'null'], description: 'null removes it.' },
+      username: { type: 'string', maxLength: 1024 },
+      password: { type: 'string', minLength: 1, maxLength: 1024 },
+      totp_secret: { oneOf: [ref('BrowserCredentialTotp'), { type: 'null' }], description: 'null removes it.' },
+    },
+  },
+  'POST /v1/browsers/{id}/credentials': {
+    type: 'object', additionalProperties: false,
+    properties: { credentials: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'Names or bcr_ ids.' } },
+    required: ['credentials'],
+  },
+  'POST /v1/browsers/{id}/login': {
+    type: 'object', additionalProperties: false,
+    description: 'The login starts at the credential\'s login_url (else its first origin): the caller names no URL.',
+    properties: {
+      credential: { type: 'string', description: 'An attached credential, by name or bcr_ id.' },
+    },
+    required: ['credential'],
   },
   'POST /v1/browsers/profiles': {
     type: 'object',
     properties: {
       name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' },
+      format: { type: 'string', enum: ['state', 'full'], default: 'state', description: 'full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload.' },
       exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
     },
     required: ['name'],
+  },
+  'PUT /v1/browsers/profiles/{id}/archive': {
+    type: 'string', format: 'binary',
+    description: 'A tar.zst of a Chromium user-data-dir (tar -C <dir> -cf - . | zstd), at most 256 MiB by default and 100 MiB through api.platinum.dev. Regular files and directories only, relative paths, a Last Version file. Checked whole before it is kept.',
+  },
+  'POST /v1/browsers/profiles/{id}/rollback': {
+    type: 'object',
+    properties: { version: { type: 'integer', minimum: 1, description: 'A kept version (GET /v1/browsers/profiles/{id}/versions).' } },
+    required: ['version'],
   },
   'PATCH /v1/browsers/profiles/{id}': {
     type: 'object',
@@ -1764,8 +2129,18 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
   'POST /v1/browsers/{id}/save-profile': {
     type: 'object',
-    properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
+    properties: {
+      profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced.' },
+      format: { type: 'string', enum: ['state', 'full'], description: 'The profile\'s own format when left out. full closes and restarts the browser\'s Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.' },
+      service_worker_cache: { type: 'boolean', default: false, description: 'Full only: keep the Cache API storage of service workers, which is left out by default.' },
+    },
     required: ['profile_id'],
+  },
+  'POST /v1/browsers/{id}/uploads': {
+    type: 'string', format: 'binary',
+    description: 'The file\'s bytes, with ?name=. Or multipart/form-data with exactly one file part (curl -F file=@invoice.pdf), '
+      + 'named by its filename unless ?name= is given. At most 100 MiB (less where the host transport takes less in one write; 413 payload_too_large), '
+      + 'and 1 GiB of uploads per browser (413 uploads_full). A file of the same name is replaced.',
   },
   'POST /v1/browsers/{id}/live-url': {
     type: 'object', additionalProperties: false,
@@ -1816,6 +2191,13 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
       },
     },
+  },
+  'POST /v1/browsers/extensions': {
+    type: 'string', format: 'binary',
+    description: 'The extension: a CRX (version 2 or 3) or a zip of an unpacked extension, at most 10 MiB (40 MiB unpacked, 3000 files). '
+      + 'Send it raw (application/zip, application/x-chrome-extension or application/octet-stream), or as multipart/form-data with a `file` part and `name` and `allow_permissions` fields. '
+      + 'manifest_version 3 only. 400 extension_invalid names what is wrong; 413 payload_too_large past the size. '
+      + 'debugger, nativeMessaging, proxy and privacy are refused (400 extension_permission_refused) unless named in allow_permissions. At most 50 per organization (409 extension_limit); one upload at a time per organization (429 extension_upload_busy, Retry-After).',
   },
   'POST /v1/browsers/signing-keys/{id}/rotate': {
     type: 'object', additionalProperties: false,
@@ -2202,13 +2584,18 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * the same live-route namespace makes generated clients honest without
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
+  'POST /v1/browsers/{id}/uploads': 'application/octet-stream',
+  'POST /v1/browsers/extensions': 'application/octet-stream',
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{v}/files/content': 'application/octet-stream',
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': 'application/octet-stream',
+  'PUT /v1/browsers/profiles/{id}/archive': 'application/zstd',
 };
 
 export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
+  'GET /v1/browsers/{id}/downloads/{name}': { '200': 'application/octet-stream' },
   'GET /v1/volumes/{v}/files/content': { '200': 'application/octet-stream', '206': 'application/octet-stream' },
+  'GET /v1/browsers/profiles/{id}/archive': { '200': 'application/zstd' },
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
@@ -2285,6 +2672,35 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['settings', 'totals', 'solves'],
     },
   },
+  'GET /v1/browsers/{id}/recordings': {
+    '200': {
+      type: 'object',
+      properties: {
+        rows: { type: 'array', items: ref('BrowserRecording'), description: 'Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50).' },
+        has_more: { type: 'boolean' },
+      },
+      required: ['rows', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/{id}/recordings/{rid}': {
+    '200': {
+      allOf: [ref('BrowserRecording'), {
+        type: 'object',
+        properties: {
+          url: {
+            type: ['string', 'null'],
+            description: 'The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). '
+              + 'Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored.',
+          },
+          url_expires_at: { type: ['string', 'null'] },
+        },
+        required: ['url', 'url_expires_at'],
+      }],
+    },
+  },
+  'DELETE /v1/browsers/{id}/recordings/{rid}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+  },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
   'POST /v1/browsers/{id}/live-url': { '200': ref('BrowserLiveUrl') },
@@ -2296,6 +2712,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/browsers/{id}/handoff/complete': {
     '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
+  },
+  'GET /v1/browsers/{id}/downloads': { '200': ref('BrowserDownloads') },
+  'GET /v1/browsers/{id}/downloads/{name}': { '200': { type: 'string', format: 'binary', description: 'The file, whole, as an attachment (Content-Type from its name).' } },
+  'DELETE /v1/browsers/{id}/downloads/{name}': {
+    '200': {
+      type: 'object',
+      description: 'deleted: the file is gone. cancelled: no file had that name, and this many running downloads of that name were cancelled.',
+      properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] }, cancelled: { type: 'integer', minimum: 1 } },
+      required: ['name'],
+    },
+  },
+  'GET /v1/browsers/{id}/uploads': { '200': ref('BrowserUploads') },
+  'POST /v1/browsers/{id}/uploads': { '201': ref('BrowserUpload') },
+  'DELETE /v1/browsers/{id}/uploads/{name}': {
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['name', 'deleted'] },
   },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
@@ -2317,6 +2748,20 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'PUT /v1/browsers/profiles/{id}/state': { '200': ref('BrowserProfile') },
   'GET /v1/browsers/profiles/{id}/state': { '200': ref('BrowserStorageState') },
+  'PUT /v1/browsers/profiles/{id}/archive': { '200': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles/{id}/archive': { '200': { type: 'string', format: 'binary', description: 'The current version\'s tar.zst. 403 profile_sealed for a sealed profile, whatever the key.' } },
+  'GET /v1/browsers/profiles/{id}/versions': {
+    '200': {
+      type: 'object',
+      properties: {
+        id: { type: 'string' }, format: { type: 'string', enum: ['state', 'full'] },
+        current: { type: ['integer', 'null'], description: 'The version a browser loads.' },
+        versions: { type: 'array', items: ref('BrowserProfileArchive'), description: 'Newest first: the last 3 saves by default, and the current one.' },
+      },
+      required: ['id', 'format', 'current', 'versions'],
+    },
+  },
+  'POST /v1/browsers/profiles/{id}/rollback': { '200': ref('BrowserProfile') },
   'DELETE /v1/browsers/{id}': {
     '200': {
       type: 'object',
@@ -2324,6 +2769,26 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['id', 'status'],
     },
   },
+  'POST /v1/browsers/credentials': { '201': ref('BrowserCredential') },
+  'GET /v1/browsers/credentials': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserCredential') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/credentials/{id}': { '200': ref('BrowserCredential') },
+  'PATCH /v1/browsers/credentials/{id}': { '200': ref('BrowserCredential') },
+  'DELETE /v1/browsers/credentials/{id}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+  },
+  'POST /v1/browsers/{id}/credentials': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, credential_ids: { type: 'array', items: { type: 'string' } } }, required: ['id', 'credential_ids'] },
+  },
+  'DELETE /v1/browsers/{id}/credentials/{credential}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, credential_ids: { type: 'array', items: { type: 'string' } } }, required: ['id', 'credential_ids'] },
+  },
+  'POST /v1/browsers/{id}/login': { '200': ref('BrowserLogin') },
   'POST /v1/browsers/signing-keys': { '201': ref('BrowserSigningKey') },
   'GET /v1/browsers/signing-keys': {
     '200': {
@@ -2334,6 +2799,22 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'GET /v1/browsers/signing-keys/{id}': { '200': ref('BrowserSigningKey') },
   'POST /v1/browsers/signing-keys/{id}/rotate': { '201': ref('BrowserSigningKey') },
+  'POST /v1/browsers/extensions': { '201': ref('BrowserExtension') },
+  'GET /v1/browsers/extensions': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserExtension') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/extensions/{id}': { '200': ref('BrowserExtension') },
+  'DELETE /v1/browsers/extensions/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
+    },
+  },
   'DELETE /v1/browsers/signing-keys/{id}': {
     '200': {
       type: 'object',
@@ -2842,6 +3323,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '202': { type: 'object', description: 'The pull is still running: POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed with reason pull_pending and the command_id to POST again with. A pull sent while the mount is already pulling waits on that pull.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
     '409': ref('ApiError'), '503': ref('ApiError'),
   },
+  'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
+  'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
   'GET /v1/me': { '200': ref('Identity') },
   'GET /health': { '200': ref('Health') },
@@ -2872,6 +3355,13 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'POST /v1/browsers/{id}/uploads': [q('name', 'string', false, { minLength: 1, maxLength: 255, description: 'The file\'s name in the browser. Required for a raw body; for multipart, it replaces the part\'s filename.' })],
+  'GET /v1/browsers/extensions': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'POST /v1/browsers/extensions': [
+    q('name', 'string', false, { minLength: 1, maxLength: 64, description: 'A name of your own; default: the manifest\'s.' }),
+    q('allow_permissions', 'string', false, { description: 'Comma-separated dangerous permissions you allow it: debugger, nativeMessaging, proxy, privacy.' }),
+  ],
+  'GET /v1/browsers/credentials': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
@@ -2882,6 +3372,17 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('since_ms', 'integer', false, { description: 'Window start, epoch ms (default 30 days ago).' }),
     q('until_ms', 'integer', false, { description: 'Window end, epoch ms (default now).' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Resources listed (default 200). Totals always cover the whole window.' }),
+  ],
+  // api/browserEvents.ts: the same three on both. The org's list stops 5 s before now (events.ts EVENTS_SETTLE_MS).
+  'GET /v1/browsers/events': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }),
+    q('cursor', 'string', false, { description: 'next_cursor from the previous page.' }),
+    q('since', 'string', false, { format: 'date-time', description: 'Only events at or after this time. Never older than 7 days. This list leaves out the last 5 seconds, so an event stored a moment after a later one still shows before it: read again for newer events.' }),
+  ],
+  'GET /v1/browsers/{id}/events': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }),
+    q('cursor', 'string', false, { description: 'next_cursor from the previous page.' }),
+    q('since', 'string', false, { format: 'date-time', description: 'Only events at or after this time. Never older than 7 days.' }),
   ],
   'POST /v1/sandboxes': [
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),

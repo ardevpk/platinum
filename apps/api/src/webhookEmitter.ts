@@ -61,8 +61,11 @@ export const WEBHOOK_EVENTS = [
   // A browser's CAPTCHA agent (browsers/captcha.ts): one found on a page, passed (by waiting, free;
   // or by a solve, billed), not passed (free), or a solve/spend cap reached.
   'browser.captcha_detected', 'browser.captcha_solved', 'browser.captcha_failed', 'browser.captcha_limit_reached',
+  // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
+  // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
+  'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
 ] as const;
-type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
+export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 // One delivery's whole deadline: DNS, connect, request and the reply sample.
