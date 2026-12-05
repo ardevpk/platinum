@@ -84,6 +84,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
+  newBurstSpread, settleBurstSpread, lastSpreadHost,
   type CapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
@@ -100,7 +101,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -5686,6 +5687,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A placeholder-mode secret needs a host that resolves guest-written
     // placeholders (v3); any other the header-mode floor (v2).
     const minSecretPolicyV = requiredSecretsWireV(attachSet.map((r) => (r.secret.mode === 'placeholder' ? 'placeholder' : 'header')));
+    // THE BURST-SPREAD PICK (org setting schedBurstSpread, off by default;
+    // scheduler.ts reserveSpread). Decided once per create. While on, this
+    // create's placements count in each host's depth for every later pick of
+    // this process until it settles below: when its spawn transaction ends.
+    const burstSpread = schedBurstSpreadEnabled(auth.orgId) ? newBurstSpread() : null;
     // The unpinned placement request. ONE builder for the early reservation
     // below and the in-transaction schedule(), so the two can never ask for
     // different hosts.
@@ -5701,6 +5707,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ...mountNeeds,
       pool: reqPool, poolFallback: reqPoolFallback,
       deferCapacityReconcile: defer,
+      burstSpread,
       // A Worker's first cell (a later one is pinned above) sets the host
       // every later one joins: it goes to the roomiest one, not where the
       // template already is nor where the queue is shortest (dev
@@ -5742,7 +5749,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
       && ((preparedMounts.length === 0 && heldMounts.length === 0) || terminalPrivateMounts)
-      && !poolPref;
+      && !poolPref
+      // Its placement is one statement inside the transaction, chosen in SQL:
+      // the burst-spread pick chooses in this process, so it takes the ordinary path.
+      && !burstSpread;
     const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
     let early: { id: string; pool: string } | null | undefined;
     let earlyKept = false;
@@ -6851,6 +6861,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The early reservation became the committed sandbox's allocation; any other
     // outcome committed no sandbox, so it is returned now.
     if (terminalGates) early = undefined;
+    // The committed create's host command now counts in the depth key itself;
+    // any other outcome committed nothing for its placements.
+    settleBurstSpread(burstSpread, outcome?.kind === 'cold' ? outcome.placement.hostId : null);
     if (outcome?.kind === 'cold') earlyKept = true;
     else if (early) {
       await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
@@ -6986,6 +6999,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // this reservation is the only allocation for. Releasing it would undercount
       // the host, which admits more than fits; keeping it overcounts until the
       // reconciler's per-cycle recompute, which is the safe direction.
+      // The burst-spread notes follow the reservation: nothing committed, dropped.
+      // A transaction that may have committed settles as committed now: a later
+      // read counts that host command only if it exists.
+      settleBurstSpread(burstSpread, !spawnTxBegan || keyOnlyTransaction ? null : lastSpreadHost(burstSpread));
       if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
       else if (early && !earlyKept) console.warn(`[spawn] reservation on ${early.id} kept after a spawn transaction threw; the reconciler's recompute settles it`);
     }
