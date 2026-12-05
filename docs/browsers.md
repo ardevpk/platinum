@@ -247,6 +247,8 @@ Restricted CDP does not stop a page's own script. `document.cookie` still return
 
 ### When a browser runs out of memory
 
+A browser short of memory closes its tabs one at a time, heaviest first, until it has room again. CDP reports each closed tab as crashed (`Target.targetCrashed`). The other tabs and the connections stay. While memory is short, its status can show `unresponsive`. In our tests it showed `running` again within 40 seconds.
+
 A browser whose Chromium exits or stops answering restarts it. Open tabs are lost. The profile on disk is kept. While it restarts, its status is `unresponsive`. Reconnect when it is `running` again.
 
 ## Watch a browser in the dashboard

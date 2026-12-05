@@ -1565,12 +1565,7 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 		return fmt.Errorf("dial guest: %w", err)
 	}
 	defer conn.Close()
-	enc := base64.StdEncoding.EncodeToString([]byte(b.String()))
-	// A temp file, then rename: a restored browser's guest reads this file while it is written,
-	// and a truncate-then-write gave it a torn file (no fingerprint; e2e 2026-12-03).
-	// A write that fails part-way removes its temp file: it holds the env, and the snapshot scrub
-	// cleans /etc/pt-env, not this name.
-	script := fmt.Sprintf("{ printf '%%s' '%s' | base64 -d > /etc/pt-env.new && mv -f /etc/pt-env.new /etc/pt-env; } || { rm -f /etc/pt-env.new; exit 1; }", enc)
+	script := guestEnvWriteScript(base64.StdEncoding.EncodeToString([]byte(b.String())), env)
 	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-c", guestPathPrefix + script}}); err != nil {
 		return fmt.Errorf("exec write: %w", err)
 	}
@@ -1582,6 +1577,20 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 		return fmt.Errorf("env write exit=%d err=%s", r.ExitCode, r.Error)
 	}
 	return nil
+}
+
+// guestEnvWriteScript writes the base64 env file to /etc/pt-env and, for a
+// browser's env, the guard's kind in the same exec (guest_guard.go
+// guestEnvGuardKind): the control plane rewrites /etc/pt-env right after a
+// restore, and a baseline reading it then could miss the browser's keys.
+//
+// The env goes to a temp file, then a rename: a restored browser's guest reads this file while it
+// is written, and a truncate-then-write gave it a torn file (no fingerprint; e2e 2026-12-03).
+// A write that fails part-way removes its temp file: it holds the env, and the snapshot scrub
+// cleans /etc/pt-env, not this name. A failed write exits 1 before the guard's kind, which never
+// fails the exec itself.
+func guestEnvWriteScript(enc string, env map[string]string) string {
+	return fmt.Sprintf("{ printf '%%s' '%s' | base64 -d > /etc/pt-env.new && mv -f /etc/pt-env.new /etc/pt-env; } || { rm -f /etc/pt-env.new; exit 1; }", enc) + guestEnvGuardKind(env)
 }
 
 // guestSyncClock sets the guest's wall clock to the host's current time on
