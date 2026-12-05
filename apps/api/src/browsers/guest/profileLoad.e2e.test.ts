@@ -110,12 +110,16 @@ async function restarted(dir: string, port: number, old: string | undefined) {
   return cdp(port);
 }
 function guest(script: string, mode: string, ...args: string[]) {
-  const r = spawnSync('node', ['-e', script, mode, ...args], { encoding: 'utf8', timeout: 120_000 });
+  // The state script reads this test browser's DevTools port from PT_PROFILE_CDP_PORT (stateScript).
+  const port = script.startsWith(STATE_PORT_TAG) ? script.slice(STATE_PORT_TAG.length, script.indexOf('\n')) : null;
+  if (port !== null) script = script.slice(script.indexOf('\n') + 1);
+  const r = spawnSync('node', ['-e', script, mode, ...args], { encoding: 'utf8', timeout: 120_000, env: port === null ? process.env : { ...process.env, PT_PROFILE_CDP_PORT: port } });
   const line = (r.stdout ?? '').trim().split('\n').pop() ?? '';
   try { return JSON.parse(line); } catch { return { ok: false, error: `no answer (exit ${r.status}): ${r.stderr?.slice(-400)}` }; }
 }
-/** The state script, talking to this test browser's DevTools port instead of the guest's 9222. */
-const stateScript = (port: number) => PROFILE_GUEST_SCRIPT.replaceAll('127.0.0.1:9222', `127.0.0.1:${port}`);
+/** The state script, talking to this test browser's DevTools port instead of the guest's 9222: guest() reads the port from a first line and passes it as PT_PROFILE_CDP_PORT. */
+const STATE_PORT_TAG = '//port=';
+const stateScript = (port: number) => `${STATE_PORT_TAG}${port}\n${PROFILE_GUEST_SCRIPT}`;
 
 // ── two sites (different hosts, so different cookie jars): /login?u= signs in, /me says who ──
 

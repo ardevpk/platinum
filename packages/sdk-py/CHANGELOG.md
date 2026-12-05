@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+- `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
+  pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
+  `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you
+  hold. The async client has the same methods.
+- `browsers.create(record=True)` records the tab the agent is on as an H.264 MP4 while the browser runs;
+  `browsers.recordings.list|get|delete` list a browser's recordings, give one with its MP4 `url`, and delete one.
+  `browsers.create(viewport={"width": ..., "height": ...})` sets a headless browser's page viewport. The async client has
+  the same.
+- `browsers.extensions.upload|list|get|delete` manage your organization's Chrome extensions (a CRX or a zip, manifest_version 3,
+  at most 10 MiB), and `browsers.create(extensions=[id])` loads up to 5 into a browser. The async client has the same.
+
 ## 0.9.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.
@@ -12,6 +24,12 @@ The async client (`platinum.aio`) has each of these too.
   delete, the idle timeout, `max_duration_minutes`), as the profile's one writer. `browsers.load_profile(browser_id,
   profile_id)` loads a profile into a running browser, replacing what it stores. `browsers.delete` waits as long as
   `pause`, since a persist browser saves first. The async client has the same.
+- A live link of a headful browser carries `screen_url`: its whole screen as RFB (VNC) in a WebSocket, for noVNC or any
+  RFB 3.8 client, pixels only. `None` for a headless browser, for a drive link, and while display streaming
+  (early access) is off for the organization.
+- A saved profile carries `fingerprint` (`{"platform": ...}`, or None until a browser saves into it): the machine it is
+  pinned to, which every browser started from it presents unless `create(fingerprint={"platform": ...})` names another.
+  `browsers.limits()` carries `default_platform`, what a create presents when neither it nor its profile names a platform.
 - `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
   folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
   commit (409 `path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is

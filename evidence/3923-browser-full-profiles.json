@@ -192,6 +192,6 @@
     "apps/api/src/api/browsers.fullprofiles.int.test.ts",
     "apps/api/src/browsers/guest/fullProfile.e2e.test.ts",
     "verify/giga/checks_browsers_full_profile.py",
-    "docs/browsers.md"
+    "docs/browsers-profiles.md"
   ]
 }

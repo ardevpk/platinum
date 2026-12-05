@@ -186,6 +186,7 @@ afterAll(async () => {
   __setConfigValueForTest(K.BROWSERS_ENABLED, undefined);
   for (const o of [org, org2]) {
     await pg`DELETE FROM browsers WHERE org_id = ${o}`;
+    await pg`DELETE FROM browser_extensions WHERE org_id = ${o}`;
     await pg`DELETE FROM browser_profiles WHERE org_id = ${o}`;
     await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`;
@@ -272,7 +273,7 @@ dbTest('a create that fails gives the lease back; a holder that is provably gone
   expect(upload.status).toBe(200);
   loadAnswer = { ok: false, error: 'tar exited 2' };
   const failed = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid, name: 'fails' });
-  expect([failed.status, failed.body.code]).toEqual([502, 'browser_profile_load_failed']);
+  expect([failed.status, failed.body.code]).toEqual([500, 'browser_profile_load_failed']);
   expect(await holderOf(pid)).toBeNull();
   loadAnswer = { ok: true, chromium_version: '155.0.8059.84' };
 
@@ -744,4 +745,55 @@ dbTest('a browser made before touches were recorded (no pristine_at) is refused 
   // An exportable profile still loads into it.
   expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: await newProfile(org, 'pre-pristine-open') })).status).toBe(200);
   await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+});
+
+// ── extensions and sealed profiles: the create-time rule, kept for every later way in ──────────────
+
+/** An extension of the org's, as the store holds it: `permissions` decide what a sealed browser takes. */
+const extensionRow = async (orgId: string, permissions: string[]) => {
+  const id = `bex_test_${Math.random().toString(36).slice(2, 12)}`;
+  await pg`INSERT INTO browser_extensions (id, org_id, name, version, chrome_id, permissions, host_permissions, content_script_worlds, bundle, size_bytes, unpacked_bytes, files, sha256)
+           VALUES (${id}, ${orgId}, ${'ext-' + id}, '1.0.0', ${'c'.repeat(32)}, ${pg.json(permissions)}, ${pg.json([])}, ${pg.json(['MAIN'])}, ${Buffer.from('zip')}, 3, 3, 1, ${'0'.repeat(64)})`;
+  return id;
+};
+const attach = (id: string) => [{ id, name: 'ext-' + id, version: '1.0.0', chrome_id: 'c'.repeat(32) }];
+
+dbTest('a sealed profile loads, saves and persists only into a browser whose extensions a sealed browser allows', async () => {
+  const bad = await extensionRow(org, ['storage', 'cookies']);
+  const good = await extensionRow(org, ['storage']);
+  const sealed = (await call(org, 'POST', '/v1/browsers/profiles', { name: 'ext-sealed', exportable: false })).body.id;
+  expect((await call(org, 'PUT', `/v1/browsers/profiles/${sealed}/state`, STATE)).status).toBe(200);
+  const open = await newProfile(org, 'ext-open');
+  // A create that names the extension is refused at the route, with the profile's lease untouched.
+  const refused = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: sealed, extensions: [bad] });
+  expect([refused.status, refused.body.code]).toEqual([400, 'extension_not_allowed']);
+  expect(await holderOf(sealed)).toBeNull();
+
+  // A browser that carries it (a row, as a create would have recorded it) is refused every later way in.
+  const b = (await call(org, 'POST', '/v1/browsers', {})).body;
+  await pg`UPDATE browsers SET extensions = ${pg.json(attach(bad))} WHERE id = ${b.id}`;
+  log.length = 0;
+  const load = await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: sealed });
+  expect([load.status, load.body.code]).toEqual([409, 'extension_not_allowed']);
+  expect(load.body.error).toContain(bad);
+  expect((await browserRow(b.id)).sealed_at).toBeNull();
+  expect(ops(b.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
+  const save = await call(org, 'POST', `/v1/browsers/${b.id}/save-profile`, { profile_id: sealed });
+  expect([save.status, save.body.code]).toEqual([409, 'extension_not_allowed']);
+  expect(ops(b.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
+  // An exportable profile is not the rule's business.
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: open })).status).toBe(200);
+  // With an extension the rule allows, or none, the same load goes in.
+  await pg`UPDATE browsers SET extensions = ${pg.json(attach(good))} WHERE id = ${b.id}`;
+  expect((await call(org, 'POST', `/v1/browsers/${b.id}/load-profile`, { profile_id: sealed })).status).toBe(200);
+  await call(org, 'DELETE', `/v1/browsers/${b.id}`);
+
+  // A persist browser that carries it saves nothing into the sealed profile at its stop, and says why.
+  const p = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: sealed })).body;
+  await pg`UPDATE browsers SET extensions = ${pg.json(attach(bad))} WHERE id = ${p.id}`;
+  log.length = 0;
+  const paused = await call(org, 'POST', `/v1/browsers/${p.id}/pause`);
+  expect(paused.body).toMatchObject({ status: 'paused', last_persist_at: null, last_persist_error: { code: 'extension_not_allowed' } });
+  expect(ops(p.sandbox_id)).not.toContain('capture');
+  await call(org, 'DELETE', `/v1/browsers/${p.id}`);
 });
