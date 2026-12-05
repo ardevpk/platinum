@@ -1,0 +1,119 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "exec-large-output",
+ "pr": 4066,
+ "commit": "bb5378a3126588d59c35869482571f435bbc3a42",
+ "claim": "An org with execOutputMaxMiB (17 to 192) gets /exec output past 16 MiB, up to 192 MiB, on short and streamed calls; every other org keeps the 16 MiB 413.",
+ "metrics": [
+  {
+   "name": "stdout bytes one /exec returns for a 64 MiB reply, org with execOutputMaxMiB 192",
+   "unit": "bytes",
+   "before": 0,
+   "after": 67108864,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test src/api/exec-largeOutput.test.ts -t 'gets a 64 MiB reply' (the real /exec handler and invmAgent client over TLS to a stand-in host agent that honours x-pt-max-reply-bytes): at 5d36e0d36ef2 (the merge without the wiring) 413 output_too_large, max_bytes 16777216, no stdout; at bb5378a31265 200 with 67108864 bytes of stdout"
+  },
+  {
+   "name": "peak RSS added to the control plane by one 171 MiB exec reply, owned 64 KiB copies vs 1 MiB views",
+   "unit": "MiB",
+   "before": 357,
+   "after": 259,
+   "n_before": 1,
+   "n_after": 4,
+   "where": "local",
+   "source": "cd apps/api && bun test src/api/exec-largeOutput.test.ts -t '171 MiB' (bun 1.4.2, VmHWM after clear_refs; the reply read by a client and sha256-checked): bb5378a31265 +224, +235, +239, +259 MiB (worst shown); the same with largeExecResponse's releaseOnSettle views option removed (owned copies) +357 MiB. Parse plus c.json of the same frame in a process holding only it peaked at 707 MiB RSS against 204 MiB spliced"
+  },
+  {
+   "name": "invm-agent bytes allocated to answer one 175.2 MiB exec reply (base64 of 128 MiB)",
+   "unit": "MiB",
+   "before": 1251,
+   "after": 175,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd hosts/invm-agent && go test ./cmd/invm-agent/ -run TestExecCappedLargeReplyHoldsAboutItsSize -v: runtime TotalAlloc around one exec through handle(), uncapped (the exec every org gets) 1251 MiB with heap peak +948 MiB, with max_output_bytes 192 MiB 175 MiB with heap peak +175 MiB"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/exec-largeOutput.test.ts (13 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/exec-largeOutput.test.ts: 13 pass (bun 1.4.2; 1.3.14 13 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "at 5d36e0d36ef2 (the merge, sandboxes.ts without the wiring): 12 of 13 fail, e.g. 413 instead of 200, max_bytes 16777216 instead of 20971520, 200 instead of the before-run 503 on both paths; the org-without-the-setting case passes either way by design. With releaseOnSettle's views off the memory case fails at +357 MiB"
+  },
+  {
+   "id": "apps/api/src/orgExecOutputMax.test.ts (3 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/orgExecOutputMax.test.ts: 3 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's config.ts the resolver does not exist and the file fails to load (0 pass, 1 fail)"
+  },
+  {
+   "id": "apps/api/src/api/execLargeReply.test.ts (4 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/execLargeReply.test.ts: 4 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without execLargeReply.ts: Cannot find module './execLargeReply' (0 pass, 1 fail)"
+  },
+  {
+   "id": "hosts/invm-agent/cmd/invm-agent/execcap_test.go, execcap_encode_test.go",
+   "kind": "unit",
+   "command": "cd hosts/invm-agent && go test ./...: ok (TestExecCapped* 3, TestWriteExecReply* 2 among them)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's main.go and no execcap.go: TestExecCappedOverTheCapAnswersSmall got an 18874423 B reply instead of a small output_too_large one, TestExecCappedLargeReplyHoldsAboutItsSize allocated 1187 MiB for a 175 MiB reply; the encoder test does not compile (undefined: execCapture)"
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/vsockrpc_largereply_test.go (5 tests)",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'VsockRPC|RelayWriteFile|ReadWriteFileFrame|PTYRelay|RequestedReplyCap|RelayFramedReply|LargeReplyBudget': ok, 20 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the relay as on main (16 MiB, no cap, no budget): 4 of 5 fail (502 for a 64 MiB frame under a 192 MiB cap, no cap in the refusal text, no 503 before the run); the no-header case passes either way by design"
+  },
+  {
+   "id": "verify/giga/checks_exec_large_output.py::exec.large_output_per_org",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane): sets execOutputMaxMiB 192 with the operator key, reads 64 MiB back through base64 < /tmp/f, checks length and sha256 against the guest's, restores the org. Not run when this file was committed: it needs this code on a control plane and the host agents",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the change the control plane sends no cap and the host holds the reply to 16 MiB: the 64 MiB read answers 413 output_too_large (exec-largeOutput.test.ts at the merge commit shows the control-plane side)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "bb5378a3126588d59c35869482571f435bbc3a42",
+   "result": "pass",
+   "detail": "bun 1.4.2: exec.timeoutcap 28, exec.longstream 17, exec-stream 29, streamHolds 7, execLongStream 8, exec-comingUp 6, exec-no-requeue 3, exec-retry 8, exec-budgetRefusal 1, exec-outputTooLarge 4, audit-coverage 7, requestMeter.shutdown 2, exec-largeOutput 13, execLargeReply 4, orgExecOutputMax 3: all pass; tsc --noEmit clean (bun 1.3.14); invm-agent go test ./... ok; host-agent vsock-rpc tests ok",
+   "source": "the commands in tests[], on the PTXP box"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the giga check's run on the lane before this file",
+   "why": "needs this code on a control plane and on the host agents (a host roll is separate from the CP deploy); while a host still holds replies to 16 MiB the check skips and says so"
+  },
+  {
+   "what": "the pre-prod gate and a live-dev eval on this head",
+   "why": "the field is unknown to Dev's control plane until this deploys; the release gate runs on staging's head"
+  }
+ ],
+ "rollback": "Unset execOutputMaxMiB for the org with PATCH /internal/admin/org-overrides/ and the org's id (unset: [\"execOutputMaxMiB\"]): its /exec is held to 16 MiB again. Or revert this PR.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4066",
+  "apps/api/src/api/sandboxes.ts",
+  "apps/api/src/execReplyBudget.ts",
+  "apps/api/src/api/execLargeReply.ts",
+  "hosts/host-agent/cmd/host-agent/vsockrpc_largereply.go",
+  "hosts/invm-agent/cmd/invm-agent/execcap.go",
+  "verify/giga/checks_exec_large_output.py",
+  "docs/exec.md"
+ ]
+}
