@@ -50,7 +50,7 @@ const (
 	// short fires on the runtime's next poll, often ~1 ms later, which
 	// is why a lone chunk with nothing arriving does not wait for one.
 	batchArrivePoll = 50 * time.Microsecond
-	recipePutPar   = 16
+	recipePutPar    = 16
 )
 
 var cdc = volfmt.NewChunker(volfmt.FileCDC)
