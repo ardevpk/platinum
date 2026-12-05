@@ -32,12 +32,12 @@ test('a browser with credentials, attach, detach and login', async () => {
   await pt.browsers.create({ credentials: ['shop'] });
   await pt.browsers.attachCredentials('brw_1', ['mail']);
   await pt.browsers.detachCredential('brw_1', 'mail');
-  await pt.browsers.login('brw_1', { credential: 'shop', url: 'https://shop.example.com/signin' });
+  await pt.browsers.login('brw_1', { credential: 'shop' });
   expect(seen.map((s) => [s.method, s.url.replace('http://t', ''), s.body])).toEqual([
     ['POST', '/v1/browsers', { credentials: ['shop'] }],
     ['POST', '/v1/browsers/brw_1/credentials', { credentials: ['mail'] }],
     ['DELETE', '/v1/browsers/brw_1/credentials/mail', undefined],
-    ['POST', '/v1/browsers/brw_1/login', { credential: 'shop', url: 'https://shop.example.com/signin' }],
+    ['POST', '/v1/browsers/brw_1/login', { credential: 'shop' }],
   ]);
   // A name that is not a path segment never reaches the URL.
   await expect(pt.browsers.detachCredential('brw_1', '../x')).rejects.toThrow('credential must be');

@@ -267,16 +267,22 @@ dbTest('login: only an attached credential of the org, only on its origins, and 
   expect([notAttached.status, notAttached.body.code]).toEqual([409, 'credential_not_attached']);
   // orgB's credential of the same name is not orgA's browser's, nor is orgA's browser orgB's.
   expect((await call(orgB, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop6' })).status).toBe(404);
-  for (const url of ['https://evil.example.com/signin', 'http://shop.example.com/signin', 'https://sub.shop.example.com/', 'https://shop.example.com.evil.test/']) {
+  // The caller names no URL: a login starts at the credential's own login_url, wherever the caller would rather.
+  for (const url of ['https://evil.example.com/signin', 'https://shop.example.com/settings']) {
     const r = await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop6', url });
-    expect([url, r.status, r.body.code]).toEqual([url, 400, 'origin_not_allowed']);
+    expect([url, r.status, r.body.code]).toEqual([url, 400, 'bad_request']);
   }
   expect(execs.filter((e) => e.cmd[2]?.includes('pt-credentials'))).toEqual([]);
-  // An attacker with write access to the table adds an origin: the seal no longer opens.
-  await pg`UPDATE browser_credentials SET origins = '["https://evil.example.com", "https://shop.example.com"]'::jsonb WHERE id = ${cid}`;
-  const tampered = await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop6', url: 'https://evil.example.com/' });
+  // An attacker with write access to the table adds an origin, or moves the login URL: the seal no longer opens.
+  await pg`UPDATE browser_credentials SET login_url = 'https://shop.example.com/settings' WHERE id = ${cid}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop6' })).body.code).toBe('credential_unreadable');
+  await pg`UPDATE browser_credentials SET login_url = 'https://shop.example.com/signin', origins = '["https://evil.example.com", "https://shop.example.com"]'::jsonb WHERE id = ${cid}`;
+  const tampered = await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop6' });
   expect([tampered.status, tampered.body.code]).toEqual([500, 'credential_unreadable']);
   expect(execs.filter((e) => e.cmd[2]?.includes('pt-credentials'))).toEqual([]);
+  // Nothing was claimed by a login that never ran.
+  const [claim] = await pg`SELECT login_started_at FROM browser_credentials WHERE id = ${cid}` as any[];
+  expect(claim.login_started_at).toBeNull();
 });
 
 dbTest('login: at most LOGIN_PACE per credential per window (429 with Retry-After); refusals in a row stop it until it is updated', async () => {
@@ -371,4 +377,49 @@ dbTest('a display that is captured gets no credentials: headful browsers and bro
   expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop13' })).body.code).toBe('credentials_not_with_recording');
   await pg`UPDATE browsers SET record = false WHERE id = ${bid}`;
   expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop13' })).body.status).toBe('logged_in');
+});
+
+dbTest('a login goes only to a restricted browser behind no proxy or the managed one, checked before anything reaches the guest', async () => {
+  await setFlag(true);
+  await credential(orgA, 'shop14');
+  calls.length = 0;
+  const custom = await call(orgA, 'POST', '/v1/browsers', { credentials: ['shop14'], proxy: { server: 'http://proxy.example.com:8080' } });
+  expect([custom.status, custom.body.code]).toEqual([400, 'credentials_need_managed_proxy']);
+  expect(calls.filter((c) => c.method === 'POST' && c.path === '/')).toEqual([]);
+  const full = (await call(orgA, 'POST', '/v1/browsers', { cdp_access: 'full' })).body.id as string;
+  expect((await call(orgA, 'POST', `/v1/browsers/${full}/credentials`, { credentials: ['shop14'] })).body.code).toBe('credentials_need_restricted_cdp');
+  // A restricted browser that is attached, then found behind a proxy of the caller's, or of unknown access (from before it was recorded).
+  const bid = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['shop14'] })).body.id as string;
+  guestWrites.length = 0;
+  await pg`UPDATE browsers SET proxy = ${pg.json({ type: 'custom', server: 'http://proxy.example.com:8080', authenticated: false, exit_ip: null, country: null })} WHERE id = ${bid}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop14' })).body.code).toBe('credentials_need_managed_proxy');
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/credentials`, { credentials: ['shop14'] })).body.code).toBe('credentials_need_managed_proxy');
+  await pg`UPDATE browsers SET proxy = NULL, cdp_access = NULL WHERE id = ${bid}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop14' })).body.code).toBe('credentials_need_restricted_cdp');
+  expect(guestWrites.filter((g) => g.path.includes('/login-'))).toEqual([]);
+  await pg`UPDATE browsers SET proxy = ${pg.json({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US' })}, cdp_access = 'restricted' WHERE id = ${bid}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop14' })).body.status).toBe('logged_in');
+});
+
+dbTest('one login per credential at a time; a refusal counts and only a login the site took the password for clears the count', async () => {
+  await setFlag(true);
+  const cid = await credential(orgA, 'shop15');
+  const bid = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['shop15'] })).body.id as string;
+  await pg`UPDATE browser_credentials SET login_started_at = now() WHERE id = ${cid}`;
+  const busy = await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop15' });
+  expect([busy.status, busy.body.code]).toEqual([409, 'login_in_progress']);
+  // A claim left by a control plane that died is taken over once stale.
+  await pg`UPDATE browser_credentials SET login_started_at = now() - interval '1 hour', refusals = 2 WHERE id = ${cid}`;
+  loginAnswer = () => ({ ok: true, status: 'logged_in', typed: { username: false, password: false, totp: false }, steps: 1, origin: 'https://shop.example.com', cookies: 0 });
+  try {
+    expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop15' })).body.status).toBe('logged_in');
+    let [r] = await pg`SELECT refusals, login_started_at FROM browser_credentials WHERE id = ${cid}` as any[];
+    expect(r).toEqual({ refusals: 2, login_started_at: null });
+    loginAnswer = () => ({ ok: true, status: 'logged_in', typed: { username: true, password: true, totp: false }, steps: 1, origin: 'https://shop.example.com', cookies: 1 });
+    expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop15' })).body.status).toBe('logged_in');
+    [r] = await pg`SELECT refusals FROM browser_credentials WHERE id = ${cid}` as any[];
+    expect(r.refusals).toBe(0);
+  } finally {
+    loginAnswer = () => ({ ok: true, status: 'logged_in', typed: { username: true, password: true, totp: true }, steps: 2, origin: 'https://shop.example.com', cookies: 3 });
+  }
 });

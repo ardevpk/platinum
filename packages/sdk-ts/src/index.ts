@@ -1324,8 +1324,9 @@ export interface BrowserCredentialUpdateOptions {
 export interface BrowserLoginResult {
   /** `logged_in`, `no_login_form` (already signed in, or the form needs a click), `login_failed` (the
    *  same form came back; never retried), `needs_code` (no TOTP secret: hand off), `other_origin`
-   *  (nothing typed there), `insecure`. */
-  status: 'logged_in' | 'no_login_form' | 'login_failed' | 'needs_code' | 'other_origin' | 'insecure';
+   *  (nothing typed there), `insecure` (the page or one of its responses is not secure https),
+   *  `unexpected_form` (a form out of order: nothing more typed), `cross_origin_form`. */
+  status: 'logged_in' | 'no_login_form' | 'login_failed' | 'needs_code' | 'other_origin' | 'insecure' | 'unexpected_form' | 'cross_origin_form';
   credential_id: string;
   credential: string;
   origin: string | null;
@@ -1920,8 +1921,9 @@ export class Platinum {
     },
     /** POST /v1/browsers/:id/login — sign the browser in with one of its credentials. The browser
      *  types the username, the password and a TOTP code in a tab no CDP client can see (restricted
-     *  CDP), on the credential's exact origins only, and its cookies become the browser's. */
-    login: async (id: string, opts: { credential: string; url?: string }): Promise<BrowserLoginResult> =>
+     *  CDP), starting at the credential's own login_url, on its exact origins only, and its cookies
+     *  become the browser's. */
+    login: async (id: string, opts: { credential: string }): Promise<BrowserLoginResult> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/login`, opts, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** POST /v1/browsers/:id/credentials — let a browser sign in with more credentials (names or ids). */
     attachCredentials: async (id: string, credentials: string[]): Promise<{ id: string; credential_ids: string[] }> =>

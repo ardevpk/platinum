@@ -792,20 +792,20 @@ export function registerBrowserTools(
       + 'code where asked, only on the login\'s exact https origins, and its cookies become the browser\'s: every tab is signed in. '
       + 'You never see or type the password. status: logged_in; no_login_form (already signed in, or the page needs a click to show '
       + 'its form); login_failed (the site refused it; do NOT retry: after 3 refusals in a row the login stops until a person updates '
-      + 'it); needs_code (a code the login cannot answer: hand off to the user); other_origin (the page went to a site the login does not name).',
+      + 'it); needs_code (a code the login cannot answer: hand off to the user); other_origin (the page went to a site the login does not name); '
+      + 'insecure, unexpected_form or cross_origin_form (the login stopped for safety: tell the user).',
     inputSchema: {
       browser_id: browserId,
       credential: z.string().min(1).max(128).describe('The saved login\'s name (browser_credential_list).'),
-      url: z.string().url().max(2048).optional().describe('Where to start, on one of the login\'s origins. Omit for its own login page.'),
     },
     outputSchema: {
       status: z.string(), credential: z.string(), origin: z.string().nullable(),
       typed: z.object({ username: z.boolean(), password: z.boolean(), totp: z.boolean() }), steps: z.number().int(), duration_ms: z.number().int(),
     },
     annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, async ({ browser_id, credential, url }) => {
+  }, async ({ browser_id, credential }) => {
     try {
-      const r = await client.browsers.login(browser_id, { credential, ...(url ? { url } : {}) });
+      const r = await client.browsers.login(browser_id, { credential });
       const typed = Object.entries(r.typed).filter(([, v]) => v).map(([k]) => k);
       const next = r.status === 'logged_in' ? ['[the browser is signed in: browser_navigate to the site]']
         : r.status === 'login_failed' ? ['[the site refused the login; do not retry it, tell the user]']

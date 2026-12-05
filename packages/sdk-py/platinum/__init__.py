@@ -1437,15 +1437,16 @@ class _Browsers:
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
             json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
 
-    def login(self, browser_id: str, credential: str, url: Optional[str] = None) -> dict[str, Any]:
+    def login(self, browser_id: str, credential: str) -> dict[str, Any]:
         """Sign the browser in with one of its credentials (by name or id). The browser types the
-        username, the password and a TOTP code in a tab no CDP client can see, on the credential's
-        exact origins only, and the session's cookies become the browser's. Answers
+        username, the password and a TOTP code in a tab no CDP client can see, starting at the
+        credential's own login_url, on its exact origins only, and the session's cookies become the browser's. Answers
         ``{status, credential_id, origin, typed, steps, cookies, duration_ms}``; ``status`` is
-        ``logged_in``, ``no_login_form``, ``login_failed``, ``needs_code``, ``other_origin`` or ``insecure``."""
+        ``logged_in``, ``no_login_form``, ``login_failed``, ``needs_code``, ``other_origin``, ``insecure``,
+        ``unexpected_form`` or ``cross_origin_form``."""
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/login",
-            json=_compact({"credential": credential, "url": url}), timeout=_browser_wait(self._c)))
+            json={"credential": credential}, timeout=_browser_wait(self._c)))
 
     def attach_credentials(self, browser_id: str, credentials: List[str]) -> dict[str, Any]:
         """Let the browser sign in with more credentials (names or ids)."""

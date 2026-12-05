@@ -775,7 +775,7 @@ test('private contexts: a command naming one of their targets or the context is 
   expect(filter.command(JSON.stringify({ id: 8, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: DEFAULT_CTX } }), st.sessions, st).forward).toBeString();
 });
 
-test('private contexts: Target.getTargets and getBrowserContexts answer without them; other answers are untouched', () => {
+test('private contexts: Target.getTargets and getBrowserContexts answer without them, whatever id they came under', () => {
   const st = filter.newState(new Map()) as PState;
   const ask = (id: number, method: string) => filter.command(JSON.stringify({ id, method, params: {} }), st.sessions, st);
   expect(ask(1, 'Target.getTargets').forward).toBeString();
@@ -785,9 +785,30 @@ test('private contexts: Target.getTargets and getBrowserContexts answer without 
   expect(st.hidden.has('P1') && st.hidden.has('W1')).toBe(true);
   const contexts = filter.event(JSON.stringify({ id: 2, result: { browserContextIds: [PRIV, 'C2'], defaultBrowserContextId: DEFAULT_CTX } }), st.sessions, st)!;
   expect(JSON.parse(contexts).result).toEqual({ browserContextIds: ['C2'], defaultBrowserContextId: DEFAULT_CTX });
-  // An answer nobody asked to cut goes on as Chromium sent it.
-  const other = JSON.stringify({ id: 3, result: { targetInfos: [info('P9', PRIV)] } });
+  // Cut by its shape, not by the id it came under: a client that sent two commands with one id
+  // (Browser.getVersion and Target.getTargets) gets no uncut list (the 12-05 review's leak).
+  const reused = filter.event(JSON.stringify({ id: 7, result: { targetInfos: [info('T1', DEFAULT_CTX), info('P9', PRIV)] } }), st.sessions, st)!;
+  expect(JSON.parse(reused).result.targetInfos.map((t: Target) => t.targetId)).toEqual(['T1']);
+  expect(JSON.parse(filter.event(JSON.stringify({ id: 7, result: { browserContextIds: [PRIV] } }), st.sessions, st)!).result.browserContextIds).toEqual([]);
+  // One private target's info, or a private context named alone, answers as an unknown one.
+  expect(JSON.parse(filter.event(JSON.stringify({ id: 8, result: { targetInfo: info('P9', PRIV) } }), st.sessions, st)!).error.code).toBe(-32602);
+  expect(JSON.parse(filter.event(JSON.stringify({ id: 9, result: { browserContextId: PRIV } }), st.sessions, st)!).error.code).toBe(-32602);
+  // An answer with nothing private goes on as Chromium sent it.
+  const other = JSON.stringify({ id: 3, result: { targetInfos: [info('T2', DEFAULT_CTX)] } });
   expect(filter.event(other, st.sessions, st)).toBe(other);
+});
+
+test('certificate validation is never turned off: the three Security certificate methods are refused, with any parameters', () => {
+  for (const method of ['Security.setIgnoreCertificateErrors', 'Security.setOverrideCertificateErrors', 'Security.handleCertificateError']) {
+    expect(filter.METHODS.has(method)).toBe(false);
+    for (const params of [{ ignore: true }, { override: true }, { eventId: 1, action: 'continue' }, {}]) {
+      for (const sessionId of [undefined, 'S']) {
+        const v = filter.command(JSON.stringify({ id: 1, method, params, ...(sessionId ? { sessionId } : {}) }), web);
+        expect(v.forward).toBeUndefined();
+        expect(refusal(v).error.message).toContain(`${method} is refused`);
+      }
+    }
+  }
 });
 
 test('Fetch.enable only on a page, frame or worker session: never browser-wide', () => {

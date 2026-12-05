@@ -54,6 +54,9 @@ export const browsers = pgTable('browsers', {
   // The org's login credentials (browser_credentials.id) this browser may sign in with
   // (browsers/credentials.ts, POST /v1/browsers/:id/login). Null or [] = none.
   credentialIds: jsonb('credential_ids').$type<string[]>(),
+  // 'full' or 'restricted', as created (browsers/service.ts); null for a browser from before it was
+  // recorded. Read by credentials.ts: a login is only ever sent to a restricted browser.
+  cdpAccess: text('cdp_access'),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -117,6 +120,9 @@ export const browserCredentials = pgTable('browser_credentials', {
   // Logins in a row the site refused. At LOGIN_REFUSALS_MAX the credential stops logging in
   // until it is updated, so an agent's retries cannot lock the account.
   refusals: integer('refusals').notNull().default(0),
+  // Set while a login with this credential runs (one at a time); a stale one (a crashed control
+  // plane) is taken over after LOGIN_LOCK_S.
+  loginStartedAt: timestamp('login_started_at', { withTimezone: true }),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   lastOutcome: text('last_outcome'),
   createdBy: text('created_by'),

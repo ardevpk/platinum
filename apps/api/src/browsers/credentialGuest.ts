@@ -42,11 +42,23 @@
 // context, so every tab of the browser is signed in; then the context is disposed with its
 // tab, and its name removed.
 //
+// The context starts empty: no cookie of the browser's own (which a client may set) reaches the
+// login, so nothing a client planted can steer where the login lands. While it runs, every
+// response in the tab (every frame, worker and resource type) must come over a secure https
+// connection, or nothing more is typed ("insecure"): a script that a network path served despite
+// a certificate error could read the fields. Requests other than GET and HEAD to origins the
+// credential does not name are refused. Each value is typed at most once, in order (username,
+// password, then a code right after the password); a code field must say it is one (autocomplete
+// one-time-code or one-time-code wording; never a zip, postal, promo or coupon code); a form whose
+// action or formaction is another origin gets nothing.
+//
 // Statuses: logged_in (typed, and no login form is left), no_login_form (nothing to type: the
 // browser is already signed in, or the page needs a click to show its form), login_failed (the
 // same form came back after a submit), needs_code (a code is asked for and the credential has no
 // TOTP secret), other_origin (the page is on an origin the credential does not name; nothing was
-// typed there), insecure (the page is not a secure https document), navigation_failed.
+// typed there), insecure (the page or one of its responses is not secure https), unexpected_form
+// (a form out of order: a second password form, a code with no password before it),
+// cross_origin_form (the form posts to another origin), navigation_failed.
 
 import { BROWSER_PORT } from './image';
 
@@ -134,6 +146,23 @@ function nameContext(ctx) {
   fs.chmodSync(file, 0o644);
 }
 
+/** The filter hides a context from the moment it is named; for the few milliseconds before, a
+ *  client could have seen its id (Target.getBrowserContexts) and used it. Anything done with it
+ *  then, a target opened in it or a cookie set in it, is found here (once after naming, and again
+ *  before the first page loads, after anything sent before naming has landed) and the login stops. */
+async function untouched(cdp, ctx, ours) {
+  const { targetInfos } = await cdp.send('Target.getTargets', { filter: [{}] });
+  // What a client could have opened is a page and what runs in one (frames, workers). Chromium's own
+  // targets are not that: a page's "tab" wrapper, browser UI, and the worker its component
+  // extensions start in every context with a page (chrome-extension://, which no client can load).
+  const foreign = (t) => t.browserContextId === ctx && t.targetId !== ours
+    && /^(page|iframe|worker|shared_worker|service_worker)$/.test(t.type) && !/^chrome(-extension|-untrusted)?:\/\//.test(t.url);
+  const other = targetInfos.find(foreign);
+  if (other) throw new Stop('login_not_hidden', 'a ' + other.type + ' target was opened in the login\'s context before it was hidden; nothing was typed');
+  const { cookies } = await cdp.send('Storage.getCookies', { browserContextId: ctx });
+  if (cookies.length) throw new Stop('login_not_hidden', 'cookies were set in the login\'s context before it was hidden; nothing was typed');
+}
+
 /** Before anything is typed: a client of the CDP proxy, as an agent connects, must not see the
  *  login's tab or context. A proof of the filter actually running, not of a file on disk: an old
  *  filter still loaded, a name it cannot read, or a proxy that is not restricted all stop here. */
@@ -163,8 +192,6 @@ async function proveHidden(targetId, ctx) {
 }
 
 // ── cookies ─────────────────────────────────────────────────────────────────
-const hostOf = (o) => new URL(o).hostname;
-const domainMatch = (cookieDomain, host) => { const d = cookieDomain.replace(/^\./, '').toLowerCase(); return host === d || host.endsWith('.' + d); };
 function cookieParam(c) {
   const p = { name: c.name, value: c.value, domain: c.domain, path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly };
   if (c.sameSite) p.sameSite = c.sameSite;
@@ -175,14 +202,6 @@ function cookieParam(c) {
   if (c.partitionKey && typeof c.partitionKey === 'object') p.partitionKey = c.partitionKey;
   return p;
 }
-/** The default context's cookies of the credential's hosts go into the login's context: a
- *  device the site remembers (and skips a code for) is the same device. */
-async function seedCookies(cdp, ctx, origins) {
-  const hosts = origins.map(hostOf);
-  const { cookies } = await cdp.send('Storage.getCookies', {});
-  const mine = cookies.filter((c) => !c.partitionKeyOpaque && hosts.some((h) => domainMatch(c.domain, h))).map(cookieParam);
-  if (mine.length) await cdp.send('Storage.setCookies', { cookies: mine, browserContextId: ctx });
-}
 /** Every cookie the login left goes into the default context. */
 async function copyCookies(cdp, ctx) {
   const { cookies } = await cdp.send('Storage.getCookies', { browserContextId: ctx });
@@ -192,7 +211,7 @@ async function copyCookies(cdp, ctx) {
 }
 
 // ── the tab ─────────────────────────────────────────────────────────────────
-async function openTab(cdp, ctx) {
+async function openTab(cdp, ctx, origins) {
   // A plain page, not a hidden target (hidden: true makes a target of type "other", which the CDP
   // proxy's fingerprint session leaves alone: the site would see a different machine). Minimized
   // where Chromium has windows (headful), so a view of the display does not show it.
@@ -202,22 +221,57 @@ async function openTab(cdp, ctx) {
   const targetId = t.targetId;
   const { sessionId: s } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   // The main frame's document as committed: whether its response came over a secure https
-  // connection (by the loader that fetched it), and counters a submit's answer is read from.
-  const state = { secure: false, navs: 0, loads: 0, posts: 0, loaded: null };
+  // connection (by the loader that fetched it); the page as Chromium judges it (visible security
+  // state); whether ANY response in the tab, of any frame, worker or resource type, came over
+  // anything but a secure https connection ("tainted": a script served by a network path that
+  // certificate checks did not stop could read the fields); and counters a submit's answer is read
+  // from. Requests other than GET and HEAD to an origin the credential does not name are refused
+  // (Fetch, on the tab and every target under it), so nothing typed is posted elsewhere.
+  const state = { secure: false, visible: 'unknown', tainted: null, blocked: 0, navs: 0, loads: 0, posts: 0, loaded: null };
   const secureLoads = new Map();
+  const sessions = new Set([s]);
+  const httpsOk = (u) => { try { const x = new URL(u); return x.protocol === 'https:'; } catch { return false; } };
+  const webUrl = (u) => /^https?:/i.test(u);
   cdp.handlers.add((m) => {
-    if (m.sessionId !== s) return;
+    if (!sessions.has(m.sessionId)) return;
     const p = m.params || {};
-    if (m.method === 'Network.responseReceived' && p.type === 'Document' && p.frameId === targetId) {
-      if (secureLoads.size > 64) secureLoads.clear();
-      secureLoads.set(p.loaderId, p.response.securityState === 'secure' && /^https:/.test(p.response.url));
-    } else if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) {
+    if (m.method === 'Network.responseReceived' && p.response) {
+      if (webUrl(p.response.url) && !(p.response.securityState === 'secure' && httpsOk(p.response.url)) && !state.tainted) {
+        state.tainted = (() => { try { return new URL(p.response.url).origin; } catch { return 'a response'; } })();
+      }
+      if (m.sessionId === s && p.type === 'Document' && p.frameId === targetId) {
+        if (secureLoads.size > 64) secureLoads.clear();
+        secureLoads.set(p.loaderId, p.response.securityState === 'secure' && httpsOk(p.response.url));
+      }
+    } else if (m.method === 'Fetch.requestPaused') {
+      const r = p.request || {};
+      let o = null; try { o = new URL(r.url).origin; } catch {}
+      if (r.method !== 'GET' && r.method !== 'HEAD' && !origins.includes(o)) {
+        state.blocked++;
+        cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }, m.sessionId).catch(() => {});
+      } else cdp.send('Fetch.continueRequest', { requestId: p.requestId }, m.sessionId).catch(() => {});
+    } else if (m.method === 'Target.attachedToTarget' && p.sessionId) {
+      // An out-of-process frame or a worker of the tab: watched and held to the same rule.
+      sessions.add(p.sessionId);
+      const q = (method, params) => cdp.send(method, params || {}, p.sessionId).catch(() => {});
+      Promise.all([q('Network.enable'), q('Network.setBypassServiceWorker', { bypass: true }),
+        q('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }),
+        q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })])
+        .then(() => q('Runtime.runIfWaitingForDebugger'));
+    } else if (m.sessionId !== s) return;
+    else if (m.method === 'Security.visibleSecurityStateChanged' && p.visibleSecurityState) state.visible = p.visibleSecurityState.securityState;
+    else if (m.method === 'Page.frameNavigated' && p.frame && !p.frame.parentId) {
       state.secure = secureLoads.get(p.frame.loaderId) === true; state.navs++;
     } else if (m.method === 'Network.requestWillBeSent' && p.request && p.request.method !== 'GET') state.posts++;
     else if (m.method === 'Page.loadEventFired') { state.loads++; if (state.loaded) state.loaded(); }
   });
   await cdp.send('Page.enable', {}, s);
   await cdp.send('Network.enable', {}, s);
+  await cdp.send('Security.enable', {}, s);
+  // No service worker answers for the network: every response's security state is the network's.
+  await cdp.send('Network.setBypassServiceWorker', { bypass: true }, s);
+  await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, s);
+  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, s);
   await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, s);
   const call = (method, params) => cdp.send(method, params || {}, s);
   return {
@@ -249,8 +303,12 @@ function detectForm() {
   const textual = (i) => /^(text|email|tel|number|)$/.test(i.type);
   const ac = (i) => (i.getAttribute('autocomplete') || '').toLowerCase();
   const pass = inputs.filter((i) => i.type === 'password' && !/new-password/.test(ac(i)));
-  const isCode = (i) => textual(i) && (/one-time-code/.test(ac(i))
-    || /(^|[^a-z])(otp|totp|2fa|mfa|one[- ]?time|passcode|verification|security code|auth(entication)? code|code)([^a-z]|$)/.test(words(i)));
+  // A code field says so: autocomplete one-time-code, or explicit one-time-code wording. A bare
+  // "code" is not enough (a zip, postal, promo, coupon or invite code is not one), and any of
+  // those words rules a field out whatever else it says.
+  const notCode = /(zip|postal|post ?code|postcode|promo|coupon|discount|voucher|gift|referral|invit|country|area|phone|tax|vat|iban|swift|sort ?code|cvc|cvv|card)/;
+  const isCode = (i) => textual(i) && !notCode.test(words(i)) && (/one-time-code/.test(ac(i))
+    || /(^|[^a-z])(otp|totp|2fa|two[- ]?factor|mfa|one[- ]?time (pass)?code|one[- ]?time password|verification code|authenticator|authentication code|security code|passcode)([^a-z]|$)/.test(words(i)));
   const isUser = (i) => textual(i) && (/username|email/.test(ac(i)) || i.type === 'email' || /(user|e-?mail|login|account|identifier)/.test(words(i)));
   const g = globalThis.__ptLogin = {};
   const formOf = (el) => el.form || el.closest('form');
@@ -261,13 +319,20 @@ function detectForm() {
     return buttons.find((b) => b.type === 'submit' || (b.tagName === 'BUTTON' && !b.getAttribute('type') && f))
       || buttons.find((b) => /^(log ?in|sign ?in|continue|next|submit|verify|confirm|ok)$/i.test((b.textContent || b.value || '').trim()));
   };
+  // A form that would send what is typed to another origin (its action, or its submit button's
+  // formaction) is never typed into.
+  const elsewhere = (el, submit) => {
+    const f = formOf(el);
+    const to = [f && f.getAttribute('action') !== null ? f.action : null, submit && submit.getAttribute && submit.getAttribute('formaction') !== null ? submit.formAction : null];
+    return to.some((u) => { if (!u) return false; try { return new URL(u, location.href).origin !== location.origin; } catch (e) { return true; } });
+  };
   if (pass.length) {
     g.pass = pass[0];
     const f = formOf(g.pass);
     const users = inputs.filter((i) => i !== g.pass && isUser(i) && !isCode(i) && before(i, g.pass) && (!f || formOf(i) === f));
     g.user = users[users.length - 1] || null;
     g.submit = submitOf(g.pass) || null;
-    return { kind: 'password', user: !!g.user, submit: !!g.submit };
+    return { kind: 'password', user: !!g.user, submit: !!g.submit, elsewhere: elsewhere(g.pass, g.submit) };
   }
   const codes = inputs.filter(isCode);
   if (codes.length) {
@@ -276,12 +341,12 @@ function detectForm() {
     g.split = boxes.length >= 4;
     if (g.split) g.code = boxes[0];
     g.submit = submitOf(g.code) || null;
-    return { kind: 'code', split: g.split, submit: !!g.submit };
+    return { kind: 'code', split: g.split, submit: !!g.submit, elsewhere: elsewhere(g.code, g.submit) };
   }
   const users = inputs.filter((i) => isUser(i) && !isCode(i));
   if (users.length === 1) {
     g.user = users[0]; g.submit = submitOf(g.user) || null;
-    return { kind: 'username', submit: !!g.submit };
+    return { kind: 'username', submit: !!g.submit, elsewhere: elsewhere(g.user, g.submit) };
   }
   return { kind: 'none' };
 }
@@ -316,7 +381,7 @@ async function eligibleFrames(tab, origins) {
   const top = frameTree.frame;
   const origin = httpsOrigin(top.url);
   if (!origin || !origins.includes(origin) || (top.securityOrigin && top.securityOrigin !== origin)) return { origin, frames: [], why: 'other_origin' };
-  if (!tab.state.secure) return { origin, frames: [], why: 'insecure' };
+  if (!tab.state.secure || tab.state.tainted || tab.state.visible !== 'secure') return { origin, frames: [], why: 'insecure' };
   const frames = [];
   const walk = (node) => {
     const f = node.frame;
@@ -431,9 +496,16 @@ async function login(tab, p) {
     if (d.kind === 'none') return { status: steps ? 'logged_in' : 'no_login_form', typed, steps, origin: d.origin };
     if (last && d.kind === last.kind) return { status: 'login_failed', typed, steps, origin: d.origin, form: d.kind };
     if (steps >= MAX_STEPS) return { status: 'login_failed', typed, steps, origin: d.origin, form: d.kind };
+    // Each value is typed at most once, in the order a login asks for them: the username (alone,
+    // or with the password), the password, then a code, and a code only right after the password.
+    // Any other form (a second password form, a code with no password before it) gets nothing.
+    const outOfOrder = (d.kind === 'username' && (typed.username || typed.password)) || (d.kind === 'password' && typed.password)
+      || (d.kind === 'code' && (typed.totp || !last || last.kind !== 'password'));
+    if (outOfOrder) return { status: 'unexpected_form', typed, steps, origin: d.origin, form: d.kind };
+    if (d.elsewhere) return { status: 'cross_origin_form', typed, steps, origin: d.origin, form: d.kind };
     if (d.kind === 'code' && !p.totp) return { status: 'needs_code', typed, steps, origin: d.origin };
     if (d.kind === 'password') {
-      if (d.user) { await fill(tab, d, 'user', p.username, false); typed.username = true; }
+      if (d.user && !typed.username) { await fill(tab, d, 'user', p.username, false); typed.username = true; }
       await fill(tab, d, 'pass', p.password, false); typed.password = true;
     } else if (d.kind === 'username') {
       await fill(tab, d, 'user', p.username, false); typed.username = true;
@@ -461,10 +533,10 @@ async function login(tab, p) {
     cdp = await connect();
     ({ browserContextId: ctx } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true }));
     nameContext(ctx);
-    await seedCookies(cdp, ctx, p.origins);
-    const tab = await openTab(cdp, ctx);
+    await untouched(cdp, ctx, null);
+    const tab = await openTab(cdp, ctx, p.origins);
     let r;
-    try { await proveHidden(tab.targetId, ctx); r = await login(tab, p); }
+    try { await proveHidden(tab.targetId, ctx); await untouched(cdp, ctx, tab.targetId); r = await login(tab, p); }
     finally { await tab.close(); }
     p.password = p.username = ''; p.totp = null;
     if (r.status === 'logged_in') r.cookies = await copyCookies(cdp, ctx);

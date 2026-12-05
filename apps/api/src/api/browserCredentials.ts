@@ -52,7 +52,9 @@ const UpdateBody = z.object({
 /** `credentials` on POST /v1/browsers and on attach: names or ids of the org's credentials. */
 export const CredentialRefs = z.array(z.string().min(1).max(128)).min(1).max(MAX_PER_BROWSER);
 const AttachBody = z.object({ credentials: CredentialRefs }).strict();
-const LoginBody = z.object({ credential: z.string().min(1).max(128), url: z.string().min(1).max(2048).optional() }).strict();
+// No `url`: a login starts where the credential's owner said (login_url), never where the caller
+// says, so an agent cannot have the password typed into a form of its choosing on the origin.
+const LoginBody = z.object({ credential: z.string().min(1).max(128) }).strict();
 
 // Messages name the field and the rule, never the value (a password or a secret).
 const bad = (c: any, e: z.ZodError) =>

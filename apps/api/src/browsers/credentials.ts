@@ -52,6 +52,8 @@ export const LOGIN_PACE = Object.freeze({ max: 10, windowS: 600 });
 export const LOGIN_REFUSALS_MAX = 3;
 /** The guest step: a few page loads and up to MAX_STEPS forms. */
 const LOGIN_TIMEOUT_MS = 120_000;
+/** One login per credential at a time; a mark older than this (a crashed control plane) is stale. */
+export const LOGIN_LOCK_S = 150;
 
 export class CredentialInputError extends Error {}
 const bad = (msg: string) => new CredentialInputError(msg);
@@ -352,7 +354,7 @@ export async function credentialIdsFor(auth: AuthCtx, refs: readonly string[]): 
 
 async function browserRow(auth: AuthCtx, browserId: string) {
   const [b] = await db.select({
-    id: browsers.id, credentialIds: browsers.credentialIds, deletedAt: browsers.deletedAt,
+    id: browsers.id, credentialIds: browsers.credentialIds, deletedAt: browsers.deletedAt, cdpAccess: browsers.cdpAccess, proxy: browsers.proxy,
     // Whether the browser records its display (#4031's browsers.record). Read off the row as JSON,
     // so this holds before and after that column exists.
     record: sql<string | null>`to_jsonb(browsers.*) ->> 'record'`,
@@ -372,9 +374,21 @@ async function refuseDisplayCapture(auth: AuthCtx, browserId: string, record: st
   if ((await getBrowser(auth, browserId)).headful) throw NOT_ON_HEADFUL();
 }
 
+/** Checked here, before anything is written into the guest (which checks again): a login only on a
+ *  browser created with restricted CDP, and never through a proxy the caller runs. */
+export const NEED_RESTRICTED = () => new BrowserError(409, 'credentials_need_restricted_cdp',
+  'credentials sign in only on a browser created with cdp_access "restricted"; create a new browser with the credential');
+export const NEED_MANAGED_PROXY = () => new BrowserError(409, 'credentials_need_managed_proxy',
+  'credentials sign in only without a proxy or through the managed proxy: this browser runs behind a proxy you run, on the path the password travels');
+function refuseUnsafeBrowser(b: { cdpAccess: string | null; proxy: { type?: string } | null }) {
+  if (b.cdpAccess !== 'restricted') throw NEED_RESTRICTED();
+  if (b.proxy && b.proxy.type !== 'managed') throw NEED_MANAGED_PROXY();
+}
+
 /** Attach credentials to a browser (by name or id); returns the browser's credential ids. */
 export async function attachCredentials(auth: AuthCtx, browserId: string, refs: readonly string[]): Promise<{ id: string; credential_ids: string[] }> {
   const b = await browserRow(auth, browserId);
+  refuseUnsafeBrowser(b);
   await refuseDisplayCapture(auth, browserId, b.record);
   const add = await credentialIdsFor(auth, refs);
   // Ids of credentials deleted since (in another region's database) are dropped here.
@@ -398,8 +412,8 @@ export async function detachCredential(auth: AuthCtx, browserId: string, ref: st
 
 // ── login ───────────────────────────────────────────────────────────────────
 
-export type LoginStatus = 'logged_in' | 'no_login_form' | 'login_failed' | 'needs_code' | 'other_origin' | 'insecure';
-const STATUSES: readonly string[] = ['logged_in', 'no_login_form', 'login_failed', 'needs_code', 'other_origin', 'insecure'];
+export type LoginStatus = 'logged_in' | 'no_login_form' | 'login_failed' | 'needs_code' | 'other_origin' | 'insecure' | 'unexpected_form' | 'cross_origin_form';
+const STATUSES: readonly string[] = ['logged_in', 'no_login_form', 'login_failed', 'needs_code', 'other_origin', 'insecure', 'unexpected_form', 'cross_origin_form'];
 export type LoginResult = {
   status: LoginStatus; credential_id: string; credential: string; origin: string | null;
   typed: { username: boolean; password: boolean; totp: boolean }; steps: number; cookies: number; duration_ms: number;
@@ -430,51 +444,64 @@ function guestAnswer(r: { exit_code?: number; stdout?: string; error?: string },
   return { ok: false, code: 'browser_error', error: r.error ? 'the browser could not run the login step' : `the login step exited ${r.exit_code ?? 'without a status'}` };
 }
 
-/** One login allowed for this credential now (an atomic fixed window on its row), or the seconds to wait. */
-async function spendLogin(id: string, now = new Date()): Promise<number | null> {
+/**
+ * Claims the credential for one login, in one conditional UPDATE: no other login of it running
+ * (login_started_at, stale after LOGIN_LOCK_S), fewer than LOGIN_REFUSALS_MAX refusals in a row,
+ * and room in the pace window. A refusal says which of the three held it back.
+ */
+async function claimLogin(id: string, now = new Date()): Promise<void> {
   const w = LOGIN_PACE.windowS;
+  const at = now.toISOString();
   const rows = await dbGlobal.execute(sql`
     UPDATE browser_credentials SET
-      window_uses = CASE WHEN window_start IS NULL OR window_start <= ${now.toISOString()}::timestamptz - make_interval(secs => ${w}) THEN 1 ELSE window_uses + 1 END,
-      window_start = CASE WHEN window_start IS NULL OR window_start <= ${now.toISOString()}::timestamptz - make_interval(secs => ${w}) THEN ${now.toISOString()}::timestamptz ELSE window_start END
+      window_uses = CASE WHEN window_start IS NULL OR window_start <= ${at}::timestamptz - make_interval(secs => ${w}) THEN 1 ELSE window_uses + 1 END,
+      window_start = CASE WHEN window_start IS NULL OR window_start <= ${at}::timestamptz - make_interval(secs => ${w}) THEN ${at}::timestamptz ELSE window_start END,
+      login_started_at = ${at}::timestamptz
      WHERE id = ${id}
-       AND (window_start IS NULL OR window_start <= ${now.toISOString()}::timestamptz - make_interval(secs => ${w}) OR window_uses < ${LOGIN_PACE.max})
+       AND refusals < ${LOGIN_REFUSALS_MAX}
+       AND (login_started_at IS NULL OR login_started_at <= ${at}::timestamptz - make_interval(secs => ${LOGIN_LOCK_S}))
+       AND (window_start IS NULL OR window_start <= ${at}::timestamptz - make_interval(secs => ${w}) OR window_uses < ${LOGIN_PACE.max})
     RETURNING id`) as unknown as { id: string }[];
-  if (Array.from(rows).length) return null;
-  const [r] = await dbGlobal.select({ windowStart: t.windowStart }).from(t).where(eq(t.id, id)).limit(1);
-  const left = r?.windowStart ? Math.ceil((r.windowStart.getTime() + w * 1000 - now.getTime()) / 1000) : w;
-  return Math.max(1, left);
+  if (Array.from(rows).length) return;
+  const [r] = await dbGlobal.select({ refusals: t.refusals, startedAt: t.loginStartedAt, windowStart: t.windowStart, name: t.name }).from(t).where(eq(t.id, id)).limit(1);
+  if (!r) throw notFound();
+  if (r.refusals >= LOGIN_REFUSALS_MAX) {
+    throw new BrowserError(409, 'credential_refused', `the site refused the last ${r.refusals} logins with credential ${r.name}; `
+      + 'it stops here so retries cannot lock the account. Update the credential (PATCH) to try again');
+  }
+  if (r.startedAt && r.startedAt.getTime() > now.getTime() - LOGIN_LOCK_S * 1000) {
+    throw new BrowserError(409, 'login_in_progress', `a login with credential ${r.name} is running; one at a time`, 5);
+  }
+  const left = r.windowStart ? Math.ceil((r.windowStart.getTime() + w * 1000 - now.getTime()) / 1000) : w;
+  throw new BrowserError(429, 'rate_limited', `at most ${LOGIN_PACE.max} logins per ${LOGIN_PACE.windowS / 60} minutes with one credential`, Math.max(1, left));
 }
 
 /**
- * Sign the browser in with one of its credentials: the guest opens `url` (or the credential's
- * login URL, or its first origin) in a context no CDP client sees, types the username, the
+ * Sign the browser in with one of its credentials: the guest opens the credential's login URL (or
+ * its first origin; the caller names no URL) in a context no CDP client sees, types the username, the
  * password and a TOTP code where the page asks for them, and copies the session's cookies into
  * the browser's own context. Answers what happened; refusals of Platinum's own are errors.
  */
-export async function loginBrowser(auth: AuthCtx, browserId: string, input: { credential: string; url?: string }): Promise<LoginResult> {
+export async function loginBrowser(auth: AuthCtx, browserId: string, input: { credential: string }): Promise<LoginResult> {
   const b = await getBrowser(auth, browserId);
   if (b.status !== 'running' || !b.sandbox_id) throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a login needs a running browser`);
   if (b.headful) throw NOT_ON_HEADFUL();
   const row = await loadRow(auth, input.credential);
   const br = await browserRow(auth, browserId);
+  refuseUnsafeBrowser(br);
   if (br.record === 'true') throw NOT_WITH_RECORDING();
   const attached = br.credentialIds ?? [];
   if (!attached.includes(row.id)) {
     throw new BrowserError(409, 'credential_not_attached', `credential ${row.name} is not attached to this browser; attach it first (POST /v1/browsers/${browserId}/credentials)`);
   }
-  const url = input.url ?? row.loginUrl ?? `${row.origins[0]}/`;
+  const url = row.loginUrl ?? `${row.origins[0]}/`;
   if (!originAllowed(url, row.origins)) {
-    throw new BrowserError(400, 'origin_not_allowed', `url must be https and on one of the credential's origins (${row.origins.join(', ')})`);
+    throw new BrowserError(400, 'origin_not_allowed', `the login URL must be https and on one of the credential's origins (${row.origins.join(', ')})`);
   }
-  if (row.refusals >= LOGIN_REFUSALS_MAX) {
-    throw new BrowserError(409, 'credential_refused', `the site refused the last ${row.refusals} logins with credential ${row.name}; `
-      + 'it stops here so retries cannot lock the account. Update the credential (PATCH) to try again');
-  }
-  const wait = await spendLogin(row.id);
-  if (wait !== null) throw new BrowserError(429, 'rate_limited', `at most ${LOGIN_PACE.max} logins per ${LOGIN_PACE.windowS / 60} minutes with one credential`, wait);
-
+  // Opened before the claim: a row that does not open (credential_unreadable) leaves no claim behind.
   const secret = openSecret(row);
+  await claimLogin(row.id);
+
   const values = [secret.password, secret.username, ...(secret.totp ? [secret.totp.secret] : [])].filter((v) => v.length >= 4);
   const redact = (s: string) => values.reduce((acc, v) => acc.split(v).join('[redacted]'), s);
   const payload = JSON.stringify({
@@ -496,9 +523,12 @@ export async function loginBrowser(auth: AuthCtx, browserId: string, input: { cr
   }
   const status = a.ok && STATUSES.includes(a.status) ? a.status as LoginStatus : null;
   const outcome = status ?? `error:${typeof a.code === 'string' ? a.code : 'browser_error'}`;
+  // A refusal counts; only a login the site took the password for (logged_in, the password typed)
+  // clears the count. The claim is released in the same write.
+  const passwordTaken = status === 'logged_in' && a.typed && a.typed.password === true;
   await dbGlobal.update(t).set({
-    lastUsedAt: new Date(), lastOutcome: outcome.slice(0, 64),
-    ...(status === 'login_failed' ? { refusals: sql`${t.refusals} + 1` } : status === 'logged_in' ? { refusals: 0 } : {}),
+    lastUsedAt: new Date(), lastOutcome: outcome.slice(0, 64), loginStartedAt: null,
+    ...(status === 'login_failed' ? { refusals: sql`${t.refusals} + 1` } : passwordTaken ? { refusals: 0 } : {}),
   }).where(eq(t.id, row.id));
   if (!status) {
     const [http, msg] = GUEST_CODES[a.code] ?? [502, 'the login step failed in the browser'];

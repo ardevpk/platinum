@@ -63,6 +63,11 @@
 // Set-Cookie line, and request bodies (postData). Target.receivedMessageFromTarget is dropped.
 // Every other message passes as Chromium sent it.
 //
+// Certificate validation is never turned off: Security.setIgnoreCertificateErrors (Playwright's
+// ignoreHTTPSErrors), setOverrideCertificateErrors and handleCertificateError are refused. With
+// validation off, a network path the client chose (its own proxy) could serve the browser's https
+// pages and scripts, a login page's included, as the real origin.
+//
 // Private contexts (pt-private-contexts-v1). The browser's login component (browsers/
 // credentialGuest.ts) types a stored password in a tab of a browser context of its own, made on
 // Chromium's own DevTools port, and names that context in PRIVATE_DIR (a file per context id, only
@@ -135,7 +140,7 @@ const ALLOWED = {
   Runtime: 'awaitPromise callFunctionOn compileScript disable discardConsoleEntries enable evaluate getIsolateId getHeapUsage getProperties '
     + 'globalLexicalScopeNames queryObjects releaseObject releaseObjectGroup runIfWaitingForDebugger runScript setAsyncCallStackDepth '
     + 'setCustomObjectFormatterEnabled setMaxCallStackSizeToCapture terminateExecution addBinding removeBinding getExceptionDetails',
-  Security: 'disable enable setIgnoreCertificateErrors handleCertificateError setOverrideCertificateErrors',
+  Security: 'disable enable',
   Storage: 'setCookies clearCookies',
   // attachToBrowserTarget opens a flat session on this same connection, which this filter reads
   // like any other (Playwright's newCDPSession asks for it).
@@ -241,7 +246,7 @@ const newState = (sessions = new Map()) => ({ sessions, targets: new Map(), hist
   // Private contexts (header): their targets and the sessions Chromium attached this connection
   // to on them, target queries whose answers are cut, the commands this filter sends Chromium on
   // the client's behalf (outbox, drained by the relay) and the ids they went with (own).
-  hidden: new Set(), hiddenSessions: new Set(), targetAsks: new Map(), outbox: [], own: new Set() });
+  hidden: new Set(), hiddenSessions: new Set(), outbox: [], own: new Set() });
 const LIMIT = 16384;
 const remember = (map, key, value) => { if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
 const keep = (set, value) => { if (set.size >= LIMIT) set.delete(set.values().next().value); set.add(value); };
@@ -376,7 +381,6 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
     if (p.behavior === 'allow' || p.behavior === 'allowAndName') p.downloadPath = DOWNLOAD_DIR; else delete p.downloadPath;
     m.params = p;
   } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), 1);
-  else if (m.method === 'Target.getTargets' || m.method === 'Target.getBrowserContexts') remember(st.targetAsks, key(m.sessionId, id), m.method);
   else if (SETTLES.has(m.method)) st.paused.delete(key(m.sessionId, p.requestId));
   return { forward: JSON.stringify(m) };
 }
@@ -437,29 +441,32 @@ function privateMessage(m, st) {
     if (m.method === 'Target.detachedFromTarget' && st.hiddenSessions.delete(p.sessionId)) return null;
     return undefined;
   }
-  if (m.id === undefined || !st.targetAsks.size) return undefined;
-  const asked = st.targetAsks.get(key(m.sessionId, m.id));
-  if (!asked) return undefined;
-  st.targetAsks.delete(key(m.sessionId, m.id));
+  // Answers are cut by their shape, never by which command this connection says it sent: a
+  // client that reuses one id for two commands cannot get an uncut list past it.
+  if (m.id === undefined || !m.result || typeof m.result !== 'object') return undefined;
   const r = m.result;
-  if (!r || typeof r !== 'object') return undefined;
-  if (asked === 'Target.getTargets' && Array.isArray(r.targetInfos)) {
+  const isPrivate = (t) => !!t && typeof t === 'object' && (privateContext(t.browserContextId) || st.hidden.has(t.targetId));
+  let cut = false;
+  if (Array.isArray(r.targetInfos)) {
     const kept = r.targetInfos.filter((t) => {
-      const mine = !!t && (privateContext(t.browserContextId) || st.hidden.has(t.targetId));
+      const mine = isPrivate(t);
       if (mine && typeof t.targetId === 'string') keep(st.hidden, t.targetId);
       return !mine;
     });
-    if (kept.length === r.targetInfos.length) return undefined;
-    r.targetInfos = kept;
-    return JSON.stringify(m);
+    if (kept.length !== r.targetInfos.length) { r.targetInfos = kept; cut = true; }
   }
-  if (asked === 'Target.getBrowserContexts' && Array.isArray(r.browserContextIds)) {
+  if (Array.isArray(r.browserContextIds)) {
     const kept = r.browserContextIds.filter((c) => !privateContext(c));
-    if (kept.length === r.browserContextIds.length) return undefined;
-    r.browserContextIds = kept;
-    return JSON.stringify(m);
+    if (kept.length !== r.browserContextIds.length) { r.browserContextIds = kept; cut = true; }
   }
-  return undefined;
+  if (r.targetInfo && isPrivate(r.targetInfo)) {
+    if (typeof r.targetInfo.targetId === 'string') keep(st.hidden, r.targetInfo.targetId);
+    return JSON.stringify({ id: m.id, error: { code: -32602, message: 'No target with given id found' }, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) });
+  }
+  if (typeof r.browserContextId === 'string' && privateContext(r.browserContextId)) {
+    return JSON.stringify({ id: m.id, error: { code: -32602, message: 'Failed to find browser context' }, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) });
+  }
+  return cut ? JSON.stringify(m) : undefined;
 }
 
 /** One Chromium message: the same text, a scrubbed text, or null to drop it. A session's attach

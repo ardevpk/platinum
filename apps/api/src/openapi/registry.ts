@@ -419,11 +419,13 @@ export const COMPONENTS: Record<string, JSON> = {
     ],
   },
   BrowserLoginStatus: {
-    type: 'string', enum: ['logged_in', 'no_login_form', 'login_failed', 'needs_code', 'other_origin', 'insecure'],
+    type: 'string', enum: ['logged_in', 'no_login_form', 'login_failed', 'needs_code', 'other_origin', 'insecure', 'unexpected_form', 'cross_origin_form'],
     description: 'logged_in: typed, and no login form is left (the session\'s cookies are now the browser\'s). no_login_form: nothing to type (already signed in, '
       + 'or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked '
       + 'for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential '
-      + 'does not name; nothing was typed there. insecure: not a secure https page; nothing was typed.',
+      + 'does not name; nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. '
+      + 'unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. '
+      + 'cross_origin_form: the form would post to another origin; nothing was typed into it.',
   },
   BrowserLogin: {
     type: 'object',
@@ -1754,6 +1756,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         description: 'Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). '
           + 'Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. Not with headful: true '
           + '(400 credentials_not_on_headful) or a recording (400 credentials_not_with_recording): the display could show the username and the code. '
+          + 'Not with a proxy of your own (400 credentials_need_managed_proxy): no proxy, or the managed one. '
           + 'An unknown one, 404 credential_not_found.',
       },
     },
@@ -1791,9 +1794,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/browsers/{id}/login': {
     type: 'object', additionalProperties: false,
+    description: 'The login starts at the credential\'s login_url (else its first origin): the caller names no URL.',
     properties: {
       credential: { type: 'string', description: 'An attached credential, by name or bcr_ id.' },
-      url: { type: 'string', description: 'Where to start: https, on one of its origins. Omitted: its login_url, else its first origin.' },
     },
     required: ['credential'],
   },

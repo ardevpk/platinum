@@ -388,7 +388,7 @@ class BrowserCredentialTotp(RootModel[constr(max_length=2048) | BrowserCredentia
 
 class BrowserLoginStatus(Enum):
     """
-    logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name; nothing was typed there. insecure: not a secure https page; nothing was typed.
+    logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name; nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. cross_origin_form: the form would post to another origin; nothing was typed into it.
     """
     logged_in = 'logged_in'
     no_login_form = 'no_login_form'
@@ -396,6 +396,8 @@ class BrowserLoginStatus(Enum):
     needs_code = 'needs_code'
     other_origin = 'other_origin'
     insecure = 'insecure'
+    unexpected_form = 'unexpected_form'
+    cross_origin_form = 'cross_origin_form'
 
 
 class Typed(BaseModel):

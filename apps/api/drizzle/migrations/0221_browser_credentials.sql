@@ -8,8 +8,9 @@
 -- secret fields are only ever stored sealed (secrets.ts AES-256-GCM, an AAD naming the org, the
 -- credential and its origins).
 --
--- browsers is regional. Its new column is nullable with no default: a catalog-only ADD COLUMN,
--- null (no credentials) for every existing browser. Expand-only.
+-- browsers is regional. Its two new columns are nullable with no default: catalog-only ADD COLUMNs,
+-- null for every existing browser (no credentials; a CDP access from before it was recorded, which
+-- a login treats as not restricted). Expand-only.
 CREATE TABLE IF NOT EXISTS "browser_credentials" (
 	"id" text PRIMARY KEY NOT NULL,
 	"org_id" text NOT NULL,
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS "browser_credentials" (
 	"window_start" timestamp with time zone,
 	"window_uses" integer DEFAULT 0 NOT NULL,
 	"refusals" integer DEFAULT 0 NOT NULL,
+	"login_started_at" timestamp with time zone,
 	"last_used_at" timestamp with time zone,
 	"last_outcome" text,
 	"created_by" text,
@@ -29,6 +31,7 @@ CREATE TABLE IF NOT EXISTS "browser_credentials" (
 );
 --> statement-breakpoint
 ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "credential_ids" jsonb;--> statement-breakpoint
+ALTER TABLE "browsers" ADD COLUMN IF NOT EXISTS "cdp_access" text;--> statement-breakpoint
 DO $$ BEGIN
  ALTER TABLE "browser_credentials" ADD CONSTRAINT "browser_credentials_org_id_bauth_organization_id_fk" FOREIGN KEY ("org_id") REFERENCES "public"."bauth_organization"("id") ON DELETE no action ON UPDATE no action;
 EXCEPTION

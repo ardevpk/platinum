@@ -148,6 +148,11 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (credentials && (parsed.data as Record<string, unknown>).record === true) {
         throw new BrowserError(400, 'credentials_not_with_recording', 'credentials are not offered on a browser that records: a recording could show the username and the code while they are typed');
       }
+      // Nor through a proxy the caller runs: a network path it controls is where a certificate check
+      // would be the only defence. The managed proxy only.
+      if (credentials && input.proxy && input.proxy.type !== 'managed') {
+        throw new BrowserError(400, 'credentials_need_managed_proxy', 'credentials sign in only without a proxy or through the managed proxy (type "managed"): a proxy you run sits on the path the password travels');
+      }
       if (credentials) input.cdp_access = 'restricted';
       const credentialIds = credentials ? await credentialIdsFor(auth, credentials) : undefined;
       // An org key is checked before anything is made: another org's or a retired one is refused here.

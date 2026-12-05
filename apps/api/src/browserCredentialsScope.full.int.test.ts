@@ -46,7 +46,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   ORG = await makeOrg(pg);
-  await pg`INSERT INTO browsers (id, org_id) VALUES (${BROWSER}, ${ORG})`;
+  await pg`INSERT INTO browsers (id, org_id, cdp_access) VALUES (${BROWSER}, ${ORG}, 'restricted')`;
   tokens.full = await mintKey(['*'], 'f');
   tokens.browsers = await mintKey(['browsers:*'], 'b');
   tokens.secrets = await mintKey(['secrets:*'], 's');

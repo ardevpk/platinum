@@ -135,7 +135,7 @@ test('the guest step takes the login as a file: its argv carries a path, never a
   // that does not hide its context (the filter carries the mark).
   expect(CREDENTIAL_GUEST_SCRIPT.indexOf('fs.unlinkSync(payloadPath)')).toBeLessThan(CREDENTIAL_GUEST_SCRIPT.indexOf('await connect()'));
   // And proves its tab hidden from a client of the proxy before it types anything.
-  expect(CREDENTIAL_GUEST_SCRIPT).toContain('try { await proveHidden(tab.targetId, ctx); r = await login(tab, p); }');
+  expect(CREDENTIAL_GUEST_SCRIPT).toContain('try { await proveHidden(tab.targetId, ctx); await untouched(cdp, ctx, tab.targetId); r = await login(tab, p); }');
   expect(readFileSync(join(import.meta.dir, 'guest/cdp-filter.cjs'), 'utf8')).toContain(RESTRICTED_MARK);
 });
 

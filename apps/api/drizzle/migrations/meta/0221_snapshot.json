@@ -1,5 +1,5 @@
 {
-  "id": "24e80702-e9d0-4e1d-abf3-a88035f60046",
+  "id": "fead761f-3573-434c-8dd4-3756885575ee",
   "prevId": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "version": "7",
   "dialect": "postgresql",
@@ -4256,6 +4256,12 @@
           "notNull": true,
           "default": 0
         },
+        "login_started_at": {
+          "name": "login_started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "last_used_at": {
           "name": "last_used_at",
           "type": "timestamp with time zone",
@@ -4744,6 +4750,12 @@
         "credential_ids": {
           "name": "credential_ids",
           "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cdp_access": {
+          "name": "cdp_access",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
