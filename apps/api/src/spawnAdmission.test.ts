@@ -158,3 +158,82 @@ test('with no waiter room the excess is refused at once', async () => {
   await inside;
   delete process.env.PT_SPAWN_TX_WAITERS;
 });
+
+// The burst class waits in its own queue. Review of #4066: with one shared
+// queue, an org with spawnBurstQueue that parked 100 waiters made every
+// default-class spawn a SpawnBusyError at once (the 64 room counted the burst
+// org's waiters), and a default waiter queued behind them timed out at 750 ms.
+const holdSlot = () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  return { inside: withSpawnSlot(async () => { await held; }), release };
+};
+
+test('a burst org parking 100 waiters leaves the default class its own 64 room', async () => {
+  delete process.env.PT_SPAWN_TX_WAITERS;
+  delete process.env.PT_SPAWN_TX_GRACE_MS;
+  process.env.PT_SPAWN_TX_MAX = '1';
+  const slot = holdSlot();
+  await Bun.sleep(5);
+  const burst = Array.from({ length: 100 }, () => withSpawnSlot(async () => 'admitted', { burst: true }).catch((e) => e));
+  const settled: unknown[] = [];
+  const queued = Array.from({ length: 64 }, () => withSpawnSlot(async () => 'admitted').catch((e) => e)
+    .then((o) => { settled.push(o); return o; }));
+  await Bun.sleep(5);
+  expect(settled).toEqual([]);                       // all 64 wait, as on main
+  const t0 = Date.now();
+  const sixtyFifth = await withSpawnSlot(async () => 'admitted').catch((e) => e);
+  expect(sixtyFifth).toBeInstanceOf(SpawnBusyError); // main's 64 room, counted over the default class only
+  expect(Date.now() - t0).toBeLessThan(100);
+  expect(spawnAdmissionCounters().waiting).toBe(164);
+  slot.release();
+  await slot.inside;
+  expect((await Promise.all(queued)).every((o) => o === 'admitted')).toBe(true);
+  expect((await Promise.all(burst)).every((o) => o === 'admitted')).toBe(true);
+  expect(spawnAdmissionCounters().inFlight).toBe(0);
+});
+
+test('a default-class waiter is served before burst waiters queued ahead of it; the burst class still drains', async () => {
+  delete process.env.PT_SPAWN_TX_WAITERS;
+  delete process.env.PT_SPAWN_TX_GRACE_MS;
+  process.env.PT_SPAWN_TX_MAX = '1';
+  const order: string[] = [];
+  const slot = holdSlot();
+  await Bun.sleep(5);
+  // 50 burst waiters (inside main's 64 room, so the default waiter is queued,
+  // not shed) of 20 ms each: ~1 s of work, past the default 750 ms grace and
+  // inside the burst class's 2 s.
+  const burst = Array.from({ length: 50 }, (_, i) => withSpawnSlot(async () => {
+    order.push(`burst${i}`); await Bun.sleep(20); return 'admitted';
+  }, { burst: true }).catch((e) => e));
+  const dflt = withSpawnSlot(async () => { order.push('default'); return 'admitted'; }).catch((e) => e);
+  await Bun.sleep(20);
+  slot.release();
+  // Behind the 50 it would time out at 750 ms; first in line it runs at once.
+  expect(await dflt).toBe('admitted');
+  expect(order[0]).toBe('default');
+  // The burst org is not starved: every one of its waiters runs, in order.
+  const outcomes = await Promise.all(burst);
+  expect(outcomes.every((o) => o === 'admitted')).toBe(true);
+  expect(order.slice(1)).toEqual(Array.from({ length: 50 }, (_, i) => `burst${i}`));
+  expect(spawnAdmissionCounters().peak).toBeLessThanOrEqual(1);   // total in flight still capped
+  expect(spawnAdmissionCounters().inFlight).toBe(0);
+  await slot.inside;
+}, 10_000);
+
+test("a burst waiter's timeout frees its room at once", async () => {
+  process.env.PT_SPAWN_TX_MAX = '1';
+  process.env.PT_SPAWN_TX_WAITERS = '2';
+  process.env.PT_SPAWN_TX_GRACE_MS = '30';
+  const slot = holdSlot();
+  await Bun.sleep(5);
+  const first = await Promise.all([0, 1].map(() => withSpawnSlot(async () => 'admitted', { burst: true }).catch((e) => e)));
+  expect(first.every((o) => o instanceof SpawnBusyError)).toBe(true);
+  expect(spawnAdmissionCounters().waiting).toBe(0);
+  const again = withSpawnSlot(async () => 'admitted', { burst: true }).catch((e) => e);
+  slot.release();
+  expect(await again).toBe('admitted');
+  await slot.inside;
+  delete process.env.PT_SPAWN_TX_WAITERS;
+  delete process.env.PT_SPAWN_TX_GRACE_MS;
+});
