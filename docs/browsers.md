@@ -264,7 +264,7 @@ A restricted browser refuses:
 - Reading cookies, such as `Network.getAllCookies`. Playwright's `context.cookies()` and `storageState()` fail.
 - The `Cookie`, `Set-Cookie` and `Authorization` headers, and request bodies, in network events.
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
-- The browser's own files, file uploads by path, and `file://` pages.
+- The browser's own files, file uploads by path, and `file://` pages. A page can still take [files you uploaded](browsers-files.md#upload-a-file-to-a-page).
 - `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL.
 
 A refused call answers a CDP error that names the method. The connection stays open. Playwright and Puppeteer drive pages as usual.
@@ -306,6 +306,7 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Recordings | 240 minutes or 1 GiB each, kept 7 days, 100 GiB per organization. See [Record sessions](browsers-recordings.md#limits). |
 | Name | 1 to 64 characters |
 | Saved profile state | 4 MiB of JSON |
+| [Downloads and uploads](browsers-files.md#limits) | Downloads 256 MiB a file, 1 GiB and 1000 files per browser. Uploads 100 MiB a file, 1 GiB per browser. |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Signing keys per organization | 20, retired keys included |

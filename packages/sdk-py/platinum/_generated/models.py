@@ -315,6 +315,52 @@ class BrowserProfile(BaseModel):
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
 
 
+class BrowserFile(BaseModel):
+    """
+    One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.
+    """
+    name: constr(max_length=255)
+    size: int = Field(..., description='Bytes.')
+    mime: str = Field(..., description="The type the name's extension says; application/octet-stream when none.")
+    created_at: AwareDatetime
+    sha256: constr(pattern=r'^[0-9a-f]{64}$') = Field(..., description='Of the bytes, hex.')
+
+
+class BrowserUpload(BrowserFile):
+    path: str = Field(..., description="Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input.")
+
+
+class RunningItem(BaseModel):
+    name: str
+    received_bytes: int
+    total_bytes: int = Field(..., description='0 when the site gave no length.')
+    started_at: AwareDatetime | None
+
+
+class BrowserDownloads(BaseModel):
+    """
+    What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.
+    """
+    downloads: list[BrowserFile]
+    running: list[RunningItem] = Field(..., description='Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.')
+    total_bytes: int
+    max_file_bytes: int = Field(..., description='A download over it is cancelled and not kept.')
+    max_total_bytes: int = Field(..., description='A download that would take the total over it, running ones counted, is cancelled and not kept.')
+    max_files: int = Field(..., description='Files kept in all; one more is cancelled and not kept.')
+    truncated: bool = Field(..., description='More than 1000 files: the newest 1000 are listed.')
+
+
+class BrowserUploads(BaseModel):
+    """
+    The files put into the browser for its pages to upload, newest first.
+    """
+    uploads: list[BrowserUpload]
+    total_bytes: int
+    max_file_bytes: int
+    max_total_bytes: int
+    truncated: bool
+
+
 class SameSite(Enum):
     Strict = 'Strict'
     Lax = 'Lax'

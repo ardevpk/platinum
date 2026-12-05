@@ -1308,6 +1308,51 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 
+test('browser files: downloads listed, read as bytes and deleted; uploads put in raw, listed and deleted; names checked first', async () => {
+  const pdf = new Uint8Array([37, 80, 68, 70, 0, 255]);
+  const { dn, calls } = client((req) => (req.method === 'GET' && /\/downloads\/[^/]+$/.test(new URL(req.url).pathname)
+    ? new Response(pdf, { status: 200, headers: { 'content-type': 'application/pdf' } })
+    : json(200, { name: 'x', deleted: true, downloads: [], uploads: [], path: '/var/lib/pt-browser-files/uploads/cv.pdf' })));
+  await dn.browsers.downloads.list('brw_1');
+  expect(await dn.browsers.downloads.read('brw_1', 'Q3 report (1).pdf')).toEqual(pdf);
+  await dn.browsers.downloads.delete('brw_1', 'résumé.pdf');
+  const up = await dn.browsers.uploads.create('brw_1', 'cv 2026.pdf', pdf);
+  expect(up.path).toBe('/var/lib/pt-browser-files/uploads/cv.pdf');
+  await dn.browsers.uploads.list('brw_1');
+  await dn.browsers.uploads.delete('brw_1', 'cv 2026.pdf');
+  expect(calls.map((c) => `${c.method} ${c.url.pathname}${c.url.search}`)).toEqual([
+    'GET /v1/browsers/brw_1/downloads', 'GET /v1/browsers/brw_1/downloads/Q3%20report%20(1).pdf',
+    'DELETE /v1/browsers/brw_1/downloads/r%C3%A9sum%C3%A9.pdf', 'POST /v1/browsers/brw_1/uploads?name=cv%202026.pdf',
+    'GET /v1/browsers/brw_1/uploads', 'DELETE /v1/browsers/brw_1/uploads/cv%202026.pdf',
+  ]);
+  expect(new Uint8Array(await new Response(calls[3].body as any).arrayBuffer())).toEqual(pdf);
+  expect(calls[3].headers!.get('content-type')).toBe('application/octet-stream');
+  // A name that would leave the directory never reaches the server.
+  const n = calls.length;
+  for (const bad of ['../x', '.bashrc', 'a/b', '', 'a\nb', 'a'.repeat(256)]) {
+    await expect(dn.browsers.downloads.read('brw_1', bad)).rejects.toMatchObject({ code: 'invalid_file_name' });
+    await expect(dn.browsers.downloads.delete('brw_1', bad)).rejects.toMatchObject({ code: 'invalid_file_name' });
+    await expect(dn.browsers.uploads.create('brw_1', bad, 'x')).rejects.toMatchObject({ code: 'invalid_file_name' });
+  }
+  expect(calls.length).toBe(n);
+});
+
+test('browsers.setFileInput puts uploaded paths on the input the selector matches, over the caller\'s CDP session', async () => {
+  const { dn } = client(() => json(200, {}));
+  const sent: [string, any][] = [];
+  const cdp = { send: async (method: string, params?: any) => {
+    sent.push([method, params]);
+    return method === 'DOM.getDocument' ? { root: { nodeId: 1 } } : method === 'DOM.querySelector' ? { nodeId: params.selector === '#cv' ? 7 : 0 } : {};
+  } };
+  await dn.browsers.setFileInput(cdp, '#cv', '/var/lib/pt-browser-files/uploads/cv.pdf');
+  expect(sent).toEqual([
+    ['DOM.getDocument', { depth: 0 }], ['DOM.querySelector', { nodeId: 1, selector: '#cv' }],
+    ['DOM.setFileInputFiles', { nodeId: 7, files: ['/var/lib/pt-browser-files/uploads/cv.pdf'] }],
+  ]);
+  await expect(dn.browsers.setFileInput(cdp, '#nope', ['/x'])).rejects.toMatchObject({ code: 'no_such_element' });
+  expect(sent.filter(([m]) => m === 'DOM.setFileInputFiles').length).toBe(1);
+});
+
 test('browser metadata and sealed profiles: tags on create, metadata[k]=v filters on list, seal by update', async () => {
   const { dn, calls } = client(() => json(200, { id: 'bpf_1', rows: [], total: 0, has_more: false }));
   await dn.browsers.create({ name: 'x', metadata: { owner: 'u1' } });

@@ -130,13 +130,13 @@ const fake: Server<undefined> = Bun.serve({
 
 const PORT = 21000 + Math.floor(Math.random() * 8000);
 const proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent' },
+  env: { ...process.env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '' },
   stdout: 'ignore', stderr: 'inherit',
 });
 // The same proxy for a browser created with console_events (part 4 off).
 const CONSOLE_PORT = PORT + 1;
 const consoleProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(CONSOLE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CONSOLE_EVENTS: '1' },
+  env: { ...process.env, PT_PROXY_PORT: String(CONSOLE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '', PT_BROWSER_CONSOLE_EVENTS: '1' },
   stdout: 'ignore', stderr: 'inherit',
 });
 // And one whose console_events comes only from the file the create writes (no env).
@@ -144,7 +144,7 @@ const FILE_PORT = PORT + 2;
 const markerDir = mkdtempSync(join(tmpdir(), 'pt-console-events-'));
 const MARKER = join(markerDir, 'console-events');
 const fileProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: MARKER,
+  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '', PT_CONSOLE_EVENTS_FILE: MARKER,
     PT_PROXY_MAX_MESSAGE_DOWN: String(1024 * 1024) },
   stdout: 'ignore', stderr: 'inherit',
 });

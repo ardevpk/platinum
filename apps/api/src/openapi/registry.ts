@@ -336,6 +336,69 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata'],
   },
+  BrowserFile: {
+    type: 'object',
+    description: 'One file of a browser: a page\'s download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.',
+    properties: {
+      name: { type: 'string', maxLength: 255 },
+      size: { type: 'integer', description: 'Bytes.' },
+      mime: { type: 'string', description: 'The type the name\'s extension says; application/octet-stream when none.' },
+      created_at: { type: 'string', format: 'date-time' },
+      sha256: { type: 'string', pattern: '^[0-9a-f]{64}$', description: 'Of the bytes, hex.' },
+    },
+    required: ['name', 'size', 'mime', 'created_at', 'sha256'],
+  },
+  BrowserUpload: {
+    allOf: [ref('BrowserFile'), {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). '
+            + 'A restricted browser\'s clients may name these files, and only these, in a file input.',
+        },
+      },
+      required: ['path'],
+    }],
+  },
+  BrowserDownloads: {
+    type: 'object',
+    description: 'What the browser\'s pages downloaded, newest first. Kept on the browser\'s disk through pause and resume, until deleted. '
+      + 'Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.',
+    properties: {
+      downloads: { type: 'array', items: ref('BrowserFile') },
+      running: {
+        type: 'array',
+        description: 'Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' }, received_bytes: { type: 'integer' }, total_bytes: { type: 'integer', description: '0 when the site gave no length.' },
+            started_at: { type: ['string', 'null'], format: 'date-time' },
+          },
+          required: ['name', 'received_bytes', 'total_bytes', 'started_at'],
+        },
+      },
+      total_bytes: { type: 'integer' },
+      max_file_bytes: { type: 'integer', description: 'A download over it is cancelled and not kept.' },
+      max_total_bytes: { type: 'integer', description: 'A download that would take the total over it, running ones counted, is cancelled and not kept.' },
+      max_files: { type: 'integer', description: 'Files kept in all; one more is cancelled and not kept.' },
+      truncated: { type: 'boolean', description: 'More than 1000 files: the newest 1000 are listed.' },
+    },
+    required: ['downloads', 'running', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'max_files', 'truncated'],
+  },
+  BrowserUploads: {
+    type: 'object',
+    description: 'The files put into the browser for its pages to upload, newest first.',
+    properties: {
+      uploads: { type: 'array', items: ref('BrowserUpload') },
+      total_bytes: { type: 'integer' },
+      max_file_bytes: { type: 'integer' },
+      max_total_bytes: { type: 'integer' },
+      truncated: { type: 'boolean' },
+    },
+    required: ['uploads', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'truncated'],
+  },
   BrowserStorageState: {
     type: 'object',
     description: 'Playwright\'s storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.',
@@ -1769,6 +1832,12 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
     required: ['profile_id'],
   },
+  'POST /v1/browsers/{id}/uploads': {
+    type: 'string', format: 'binary',
+    description: 'The file\'s bytes, with ?name=. Or multipart/form-data with exactly one file part (curl -F file=@invoice.pdf), '
+      + 'named by its filename unless ?name= is given. At most 100 MiB (less where the host transport takes less in one write; 413 payload_too_large), '
+      + 'and 1 GiB of uploads per browser (413 uploads_full). A file of the same name is replaced.',
+  },
   'POST /v1/browsers/{id}/live-url': {
     type: 'object', additionalProperties: false,
     properties: {
@@ -2196,12 +2265,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * the same live-route namespace makes generated clients honest without
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
+  'POST /v1/browsers/{id}/uploads': 'application/octet-stream',
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{v}/files/content': 'application/octet-stream',
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': 'application/octet-stream',
 };
 
 export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
+  'GET /v1/browsers/{id}/downloads/{name}': { '200': 'application/octet-stream' },
   'GET /v1/volumes/{v}/files/content': { '200': 'application/octet-stream', '206': 'application/octet-stream' },
 };
 
@@ -2281,6 +2352,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/browsers/{id}/handoff/complete': {
     '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
+  },
+  'GET /v1/browsers/{id}/downloads': { '200': ref('BrowserDownloads') },
+  'GET /v1/browsers/{id}/downloads/{name}': { '200': { type: 'string', format: 'binary', description: 'The file, whole, as an attachment (Content-Type from its name).' } },
+  'DELETE /v1/browsers/{id}/downloads/{name}': {
+    '200': {
+      type: 'object',
+      description: 'deleted: the file is gone. cancelled: no file had that name, and this many running downloads of that name were cancelled.',
+      properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] }, cancelled: { type: 'integer', minimum: 1 } },
+      required: ['name'],
+    },
+  },
+  'GET /v1/browsers/{id}/uploads': { '200': ref('BrowserUploads') },
+  'POST /v1/browsers/{id}/uploads': { '201': ref('BrowserUpload') },
+  'DELETE /v1/browsers/{id}/uploads/{name}': {
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['name', 'deleted'] },
   },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
@@ -2857,6 +2943,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'POST /v1/browsers/{id}/uploads': [q('name', 'string', false, { minLength: 1, maxLength: 255, description: 'The file\'s name in the browser. Required for a raw body; for multipart, it replaces the part\'s filename.' })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),

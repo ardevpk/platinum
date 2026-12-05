@@ -252,7 +252,7 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
   }).listen(CHROME, '127.0.0.1');
   // No fingerprint in the env: the proxy only joins sockets (the stand-in speaks no CDP).
   proxy = Bun.spawn(['node', join(dir, 'cdp-proxy.js')], {
-    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(PROXY), PT_CHROMIUM_PORT: String(CHROME), PT_BROWSER_FP: '' },
+    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(PROXY), PT_CHROMIUM_PORT: String(CHROME), PT_BROWSER_FP: '', PT_CDP_DOWNLOAD_DIR: '' },
   });
   for (let i = 0; i < 100; i++) {
     const up = await new Promise<boolean>((ok) => {
@@ -286,7 +286,7 @@ test('an upgrade waits for a Chromium that is still starting instead of answerin
   writeFileSync(join(dir, 'cdp-proxy.js'), proxyJs());
   writeFileSync(join(dir, 'stealth.cjs'), guestJs('stealth.cjs'));
   const late = Bun.spawn(['node', join(dir, 'cdp-proxy.js')], {
-    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome), PT_BROWSER_FP: '' },
+    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome), PT_BROWSER_FP: '', PT_CDP_DOWNLOAD_DIR: '' },
   });
   let stand: net.Server | null = null;
   try {

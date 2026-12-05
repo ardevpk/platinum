@@ -2669,6 +2669,87 @@ def test_async_browser_profiles_routes():
     assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
 
 
+def _files_handler(seen):
+    def handler(req):
+        seen.append((req.method, req.url.raw_path.decode(), req.content, req.headers.get("content-type")))
+        if req.method == "GET" and "/downloads/" in req.url.path:
+            return httpx.Response(200, content=b"%PDF\x00\xff", headers={"content-type": "application/pdf"})
+        return httpx.Response(200, json={"name": "x", "deleted": True, "downloads": [], "uploads": [],
+                                         "path": "/var/lib/pt-browser-files/uploads/cv.pdf"})
+    return handler
+
+
+_FILES_CALLS = [
+    ("GET", "/v1/browsers/brw_1/downloads"), ("GET", "/v1/browsers/brw_1/downloads/Q3%20report%20%281%29.pdf"),
+    ("DELETE", "/v1/browsers/brw_1/downloads/r%C3%A9sum%C3%A9.pdf"), ("POST", "/v1/browsers/brw_1/uploads?name=cv+2026.pdf"),
+    ("GET", "/v1/browsers/brw_1/uploads"), ("DELETE", "/v1/browsers/brw_1/uploads/cv%202026.pdf"),
+]
+_BAD_NAMES = ["../x", ".bashrc", "a/b", "", "a\nb", "a" * 256]
+
+
+class _FakeCdp:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, method, params=None):
+        self.sent.append((method, params))
+        if method == "DOM.getDocument":
+            return {"root": {"nodeId": 1}}
+        if method == "DOM.querySelector":
+            return {"nodeId": 7 if params["selector"] == "#cv" else 0}
+        return {}
+
+
+class _AsyncFakeCdp(_FakeCdp):
+    async def send(self, method, params=None):  # type: ignore[override]
+        return _FakeCdp.send(self, method, params)
+
+
+def test_browser_files_and_set_file_input():
+    seen = []
+    dn = make_client(_files_handler(seen))
+    dn.browsers.downloads.list("brw_1")
+    assert dn.browsers.downloads.read("brw_1", "Q3 report (1).pdf") == b"%PDF\x00\xff"
+    dn.browsers.downloads.delete("brw_1", "résumé.pdf")
+    assert dn.browsers.uploads.create("brw_1", "cv 2026.pdf", b"%PDF")["path"] == "/var/lib/pt-browser-files/uploads/cv.pdf"
+    dn.browsers.uploads.list("brw_1")
+    dn.browsers.uploads.delete("brw_1", "cv 2026.pdf")
+    assert [(m, p) for m, p, *_ in seen] == _FILES_CALLS
+    assert seen[3][2:] == (b"%PDF", "application/octet-stream")
+    for bad in _BAD_NAMES:
+        for call in (lambda: dn.browsers.downloads.read("brw_1", bad), lambda: dn.browsers.downloads.delete("brw_1", bad),
+                     lambda: dn.browsers.uploads.create("brw_1", bad, b"x"), lambda: dn.browsers.uploads.delete("brw_1", bad)):
+            with pytest.raises(ValidationError) as error:
+                call()
+            assert error.value.code == "invalid_file_name"
+    assert len(seen) == 6
+    cdp = _FakeCdp()
+    dn.browsers.set_file_input(cdp, "#cv", "/var/lib/pt-browser-files/uploads/cv.pdf")
+    assert cdp.sent == [("DOM.getDocument", {"depth": 0}), ("DOM.querySelector", {"nodeId": 1, "selector": "#cv"}),
+                        ("DOM.setFileInputFiles", {"nodeId": 7, "files": ["/var/lib/pt-browser-files/uploads/cv.pdf"]})]
+    with pytest.raises(ValueError):
+        dn.browsers.set_file_input(cdp, "#nope", ["/x"])
+
+
+def test_async_browser_files_and_set_file_input():
+    seen = []
+    cdp = _AsyncFakeCdp()
+
+    async def go():
+        async with make_async_client(_files_handler(seen)) as dn:
+            await dn.browsers.downloads.list("brw_1")
+            assert await dn.browsers.downloads.read("brw_1", "Q3 report (1).pdf") == b"%PDF\x00\xff"
+            await dn.browsers.downloads.delete("brw_1", "résumé.pdf")
+            await dn.browsers.uploads.create("brw_1", "cv 2026.pdf", b"%PDF")
+            await dn.browsers.uploads.list("brw_1")
+            await dn.browsers.uploads.delete("brw_1", "cv 2026.pdf")
+            await dn.browsers.set_file_input(cdp, "#cv", ["/var/lib/pt-browser-files/uploads/cv.pdf"])
+
+    run(go())
+    assert [(m, p) for m, p, *_ in seen] == _FILES_CALLS
+    assert cdp.sent[-1] == ("DOM.setFileInputFiles", {"nodeId": 7, "files": ["/var/lib/pt-browser-files/uploads/cv.pdf"]})
+
+
 def test_browser_metadata_and_sealed_profiles_sync_and_async():
     seen = []
 

@@ -927,6 +927,162 @@
           "metadata"
         ]
       },
+      "BrowserFile": {
+        "type": "object",
+        "description": "One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "size": {
+            "type": "integer",
+            "description": "Bytes."
+          },
+          "mime": {
+            "type": "string",
+            "description": "The type the name's extension says; application/octet-stream when none."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Of the bytes, hex."
+          }
+        },
+        "required": [
+          "name",
+          "size",
+          "mime",
+          "created_at",
+          "sha256"
+        ]
+      },
+      "BrowserUpload": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BrowserFile"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input."
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        ]
+      },
+      "BrowserDownloads": {
+        "type": "object",
+        "description": "What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.",
+        "properties": {
+          "downloads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserFile"
+            }
+          },
+          "running": {
+            "type": "array",
+            "description": "Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "received_bytes": {
+                  "type": "integer"
+                },
+                "total_bytes": {
+                  "type": "integer",
+                  "description": "0 when the site gave no length."
+                },
+                "started_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "name",
+                "received_bytes",
+                "total_bytes",
+                "started_at"
+              ]
+            }
+          },
+          "total_bytes": {
+            "type": "integer"
+          },
+          "max_file_bytes": {
+            "type": "integer",
+            "description": "A download over it is cancelled and not kept."
+          },
+          "max_total_bytes": {
+            "type": "integer",
+            "description": "A download that would take the total over it, running ones counted, is cancelled and not kept."
+          },
+          "max_files": {
+            "type": "integer",
+            "description": "Files kept in all; one more is cancelled and not kept."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "More than 1000 files: the newest 1000 are listed."
+          }
+        },
+        "required": [
+          "downloads",
+          "running",
+          "total_bytes",
+          "max_file_bytes",
+          "max_total_bytes",
+          "max_files",
+          "truncated"
+        ]
+      },
+      "BrowserUploads": {
+        "type": "object",
+        "description": "The files put into the browser for its pages to upload, newest first.",
+        "properties": {
+          "uploads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserUpload"
+            }
+          },
+          "total_bytes": {
+            "type": "integer"
+          },
+          "max_file_bytes": {
+            "type": "integer"
+          },
+          "max_total_bytes": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "uploads",
+          "total_bytes",
+          "max_file_bytes",
+          "max_total_bytes",
+          "truncated"
+        ]
+      },
       "BrowserStorageState": {
         "type": "object",
         "description": "Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.",
@@ -5705,6 +5861,111 @@
         }
       }
     },
+    "/v1/browsers/{id}/downloads/{name}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersIdDownloadsName",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "deleted: the file is gone. cancelled: no file had that name, and this many running downloads of that name were cancelled.",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "cancelled": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersIdDownloadsName",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The file, whole, as an attachment (Content-Type from its name)."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/{id}/live-url/{link}": {
       "delete": {
         "operationId": "deleteV1BrowsersIdLiveurlLink",
@@ -5877,6 +6138,64 @@
                         "url_expires_at"
                       ]
                     }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/uploads/{name}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersIdUploadsName",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "deleted"
                   ]
                 }
               }
@@ -8635,6 +8954,41 @@
         }
       }
     },
+    "/v1/browsers/{id}/downloads": {
+      "get": {
+        "operationId": "getV1BrowsersIdDownloads",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserDownloads"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/{id}/recordings": {
       "get": {
         "operationId": "getV1BrowsersIdRecordings",
@@ -8676,6 +9030,96 @@
                     "rows",
                     "has_more"
                   ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/uploads": {
+      "get": {
+        "operationId": "getV1BrowsersIdUploads",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserUploads"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1BrowsersIdUploads",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The file's name in the browser. Required for a raw body; for multipart, it replaces the part's filename."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "The file's bytes, with ?name=. Or multipart/form-data with exactly one file part (curl -F file=@invoice.pdf), named by its filename unless ?name= is given. At most 100 MiB (less where the host transport takes less in one write; 413 payload_too_large), and 1 GiB of uploads per browser (413 uploads_full). A file of the same name is replaced."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserUpload"
                 }
               }
             }

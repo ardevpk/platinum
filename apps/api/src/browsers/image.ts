@@ -91,7 +91,7 @@ export const PROFILE_DIR = '/var/lib/platinum-browser/profile';
  *  sign a certificate Chromium accepts for any site. A fresh HOME starts with an empty one. */
 const HOME_DIR = '/var/lib/platinum-browser';
 /** Chromium's own DevTools port. Bound to 127.0.0.1 by Chromium; profile capture and load use it. */
-const CHROMIUM_CDP_PORT = 9222;
+export const CHROMIUM_CDP_PORT = 9222;
 const RUN_DIR = '/run/pt-browser';
 /** Per-browser launch settings, written by the control plane (browsers/proxy.ts) and read by the
  *  supervisor at each Chromium start. Root's, on the root disk so a pause or a cold boot keeps it:
@@ -350,6 +350,15 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
 `;
 
+/** Chromium's own download folder, for every context, whatever a client asked: the downloads
+ *  directory (guest/cdp-proxy.cjs DL, browsers/files.ts DOWNLOAD_DIR). A CDP client's download behavior
+ *  wins while that client is connected; when it disconnects, Chromium puts the context back to its own
+ *  behavior, which would otherwise save to $HOME/Downloads, a folder the API neither lists nor deletes
+ *  from. A managed policy, written by every supervisor at boot, before Chromium starts. */
+export const DOWNLOADS_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-downloads.json';
+export const downloadsPolicy = () => ({ DownloadDirectory: '/var/lib/platinum-browser/downloads', PromptForDownloadLocation: false });
+const WRITE_DOWNLOADS_POLICY = `mkdir -p ${DOWNLOADS_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(downloadsPolicy())}' >${DOWNLOADS_POLICY_FILE}`;
+
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
 const X_SOCKETS = '/tmp/.X11-unix';
@@ -418,6 +427,12 @@ export function guestFiles(supervisor: string): Record<string, string> {
   const m = /^echo ([A-Za-z0-9+/=]+) \| base64 -d \| node -e /m.exec(supervisor);
   if (!m) throw new Error('no guest files in the supervisor');
   return JSON.parse(brotliDecompressSync(Buffer.from(m[1], 'base64')).toString('utf8'));
+}
+/** The script a supervisor runs, the files it sources or runs from the bundle (`. $R/x.sh`,
+ *  `sh $R/x.sh`) put back where it does: what a reader (or a test) checks the order and content of. */
+export function expandedSupervisor(supervisorText: string): string {
+  const f = guestFiles(supervisorText);
+  return supervisorText.replace(/^(?:\.|sh) \$R\/([\w-]+\.sh)(\n|$)/gm, (m, name: string) => (f[name] ? `${f[name].replace(/\n?$/, '\n')}` : m));
 }
 // The minifier gives a module that names __dirname or __filename an empty one of its own.
 for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT]) {
@@ -603,6 +618,7 @@ chmod 711 $L
 chmod 700 ${WBA_DIR}
 echo ${guestBundle(flags, guestScripts(display, capture))} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
 sh $R/policy.sh
+${WRITE_DOWNLOADS_POLICY}
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &

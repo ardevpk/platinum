@@ -122,7 +122,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bea
 
 You can also skip `resume`. Connecting with a valid CDP URL wakes a paused browser.
 
-The profile on disk survives a pause. Memory may not. Plan to lose open tabs, session cookies not yet written to disk, and live network connections. To keep a login reliably, [save it to a profile](browsers-profiles.md).
+The profile on disk survives a pause, and so do the browser's [downloads and uploads](browsers-files.md). Memory may not. Plan to lose open tabs, session cookies not yet written to disk, and live network connections. To keep a login reliably, [save it to a profile](browsers-profiles.md).
 
 ### Set an idle timeout
 

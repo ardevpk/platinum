@@ -13,7 +13,8 @@ import { ulid } from 'ulid';
 import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, templates } from '../db/schema';
-import { browsers } from './schema';
+import { browserProfiles, browsers } from './schema';
+import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
@@ -827,6 +828,26 @@ export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView
   const usage = usageWanted() ? browserUsage(row, sbx?.cpu ?? null).catch(() => null) : Promise.resolve(null);
   const [v, u] = await Promise.all([checkedView(row, sbx), usage]);
   return { ...v, usage: u };
+}
+
+/** A running browser's sandbox and organization, for another module's guest steps (files.ts): the
+ *  row read as every read reads it (orgScope), 409 browser_not_running (`hint` after the status)
+ *  unless it runs. Chromium is not asked. */
+export async function runningBrowserSandbox(auth: AuthCtx, id: string, hint: string): Promise<{ sandboxId: string; orgId: string }> {
+  const { row, sbx } = await load(auth, id);
+  const { status } = deriveStatus(row, sbx);
+  if (status !== 'running' || !row.sandboxId) throw new BrowserError(409, 'browser_not_running', `browser is ${status}; ${hint}`);
+  return { sandboxId: row.sandboxId, orgId: row.orgId };
+}
+
+/** Whether the profile a browser was started from is sealed (exportable: false), now: read off its
+ *  sandbox's browser_profile_id. A browser started from no profile, or from one since deleted, is not. */
+export async function browserProfileSealed(sandboxId: string): Promise<boolean> {
+  const [s] = await db.select({ m: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  const pid = (s?.m as { browser_profile_id?: unknown } | null | undefined)?.browser_profile_id;
+  if (typeof pid !== 'string') return false;
+  const [p] = await dbGlobal.select({ exportable: browserProfiles.exportable }).from(browserProfiles).where(eq(browserProfiles.id, pid)).limit(1);
+  return !!p && !p.exportable;
 }
 
 /** The view right after an operation that already knows where Chromium stands. */

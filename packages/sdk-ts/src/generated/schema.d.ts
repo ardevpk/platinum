@@ -52,6 +52,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/downloads/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdDownloadsName"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdDownloadsName"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/live-url/{link}": {
         parameters: {
             query?: never;
@@ -79,6 +95,22 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["deleteV1BrowsersIdRecordingsRid"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/uploads/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdUploadsName"];
         options?: never;
         head?: never;
         patch?: never;
@@ -436,6 +468,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/downloads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdDownloads"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/recordings": {
         parameters: {
             query?: never;
@@ -446,6 +494,22 @@ export interface paths {
         get: operations["getV1BrowsersIdRecordings"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdUploads"];
+        put?: never;
+        post: operations["postV1BrowsersIdUploads"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2029,6 +2093,52 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /** @description One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes. */
+        BrowserFile: {
+            name: string;
+            /** @description Bytes. */
+            size: number;
+            /** @description The type the name's extension says; application/octet-stream when none. */
+            mime: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Of the bytes, hex. */
+            sha256: string;
+        };
+        BrowserUpload: components["schemas"]["BrowserFile"] & {
+            /** @description Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input. */
+            path: string;
+        };
+        /** @description What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed. */
+        BrowserDownloads: {
+            downloads: components["schemas"]["BrowserFile"][];
+            /** @description Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it. */
+            running: {
+                name: string;
+                received_bytes: number;
+                /** @description 0 when the site gave no length. */
+                total_bytes: number;
+                /** Format: date-time */
+                started_at: string | null;
+            }[];
+            total_bytes: number;
+            /** @description A download over it is cancelled and not kept. */
+            max_file_bytes: number;
+            /** @description A download that would take the total over it, running ones counted, is cancelled and not kept. */
+            max_total_bytes: number;
+            /** @description Files kept in all; one more is cancelled and not kept. */
+            max_files: number;
+            /** @description More than 1000 files: the newest 1000 are listed. */
+            truncated: boolean;
+        };
+        /** @description The files put into the browser for its pages to upload, newest first. */
+        BrowserUploads: {
+            uploads: components["schemas"]["BrowserUpload"][];
+            total_bytes: number;
+            max_file_bytes: number;
+            max_total_bytes: number;
+            truncated: boolean;
+        };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
             cookies?: {
@@ -3594,6 +3704,71 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersIdDownloadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdDownloadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        name: string;
+                        /** @enum {boolean} */
+                        deleted?: true;
+                        cancelled?: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     deleteV1BrowsersIdLiveurlLink: {
         parameters: {
             query?: never;
@@ -3682,6 +3857,40 @@ export interface operations {
                 content: {
                     "application/json": {
                         id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdUploadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        name: string;
                         /** @enum {boolean} */
                         deleted: true;
                     };
@@ -5414,6 +5623,35 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersIdDownloads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserDownloads"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersIdRecordings: {
         parameters: {
             query?: never;
@@ -5436,6 +5674,70 @@ export interface operations {
                         rows: components["schemas"]["BrowserRecording"][];
                         has_more: boolean;
                     };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdUploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserUploads"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdUploads: {
+        parameters: {
+            query?: {
+                name?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserUpload"];
                 };
             };
             /** @description Unauthorized */
