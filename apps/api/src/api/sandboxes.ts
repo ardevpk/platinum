@@ -11544,7 +11544,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       diskGb: sbx.diskGb,
       newPlacement: true,
     });
-    if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
+    // NOT retryable, and said so. The snapshot is taken; a retry of POST /fork
+    // would take another one, and the SDKs retry a 503 by default: on Dev
+    // (2026-12-04) a client's fork retries stacked 64 snapshots on one source in
+    // ~90 s. The retry that costs nothing is a clone of snapshot_id.
+    if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId,
+      retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 503);
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl3) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -11581,7 +11586,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       // The snapshot stays, as on the capacity 503 above: clone it later.
-      if (error instanceof PoolRefusedError) return c.json({ ...poolExceededBody(error.refusal), snapshot_id: snapId }, 429);
+      if (error instanceof PoolRefusedError) return c.json({ ...poolExceededBody(error.refusal), snapshot_id: snapId,
+        retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 429);
       return c.json({ error: 'could not admit fork', detail: String(error?.message ?? error).slice(0, 200), snapshot_id: snapId }, 500);
     }
     wakeHost(sbx.hostId!);
