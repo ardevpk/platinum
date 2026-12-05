@@ -12,7 +12,7 @@
       "after": 0,
       "n": 5,
       "where": "local",
-      "source": "apps/api: a one-off int test built from src/browsers/profilePin.int.test.ts's harness (fake sandbox layer, real Postgres 18 with migrations through 0229): 5 times, create with fingerprint.platform windows, save-profile into a fresh profile, create from it with no fingerprint, compare the drawn PT_BROWSER_FP. Before, with the runtime sources of gh/main 96821b5db: 'MEASURE n=5 other_os=5 other_machine=5'. After, at 9ac004bc65f2: 'MEASURE n=5 other_os=0 other_machine=0'."
+      "source": "apps/api: a one-off int test built from src/browsers/profilePin.int.test.ts's harness (fake sandbox layer, real Postgres 18 with migrations through 0228): 5 times, create with fingerprint.platform windows, save-profile into a fresh profile, create from it with no fingerprint, compare the drawn PT_BROWSER_FP. Before, with the runtime sources of gh/main 96821b5db: 'MEASURE n=5 other_os=5 other_machine=5'. After, at 9ac004bc65f2: 'MEASURE n=5 other_os=0 other_machine=0'."
     },
     {
       "name": "giga browsers.platform_pin_contract passing against a local API",
@@ -26,7 +26,7 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/browsers/profilePin.int.test.ts (4 tests: default_platform and GET /limits, the first save pins and later browsers present it, migration 0229 backfill keeps old profiles linux, what a save pins incl. sealed and upload)",
+      "id": "apps/api/src/browsers/profilePin.int.test.ts (4 tests: default_platform and GET /limits, the first save pins and later browsers present it, migration 0228 backfill keeps old profiles linux, what a save pins incl. sealed and upload)",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=(own Postgres 18 DB, both migration lanes) mise exec bun@1.4.2 -- bun test src/browsers/profilePin.int.test.ts: 4 pass, 0 fail",
       "result": "pass",
@@ -108,13 +108,13 @@
       "why": "browsers.default_platform stays linux: on 2026-12-04 camouflage wave 2 found a Windows identity on the Linux guest flagged by fingerprint.com and iphey. Served counts per identity: reports/Browser network fingerprint 2026-12-04.md."
     }
   ],
-  "rollback": "browsers.default_platform stays linux, so creates draw what they drew before. To remove the code, revert this PR on main and promote the revert: migration 0229 is expand-only, its two columns are nullable and an older build never reads them.",
+  "rollback": "browsers.default_platform stays linux, so creates draw what they drew before. To remove the code, revert this PR on main and promote the revert: migration 0228 is expand-only, its two columns are nullable and an older build never reads them.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/4045",
     "reports/Browser network fingerprint 2026-12-04.md",
     "apps/api/src/browsers/fingerprint.ts",
     "apps/api/src/browsers/profiles.ts",
-    "apps/api/drizzle/migrations/0229_browser_pinned_machine.sql",
+    "apps/api/drizzle/migrations/0228_browser_pinned_machine.sql",
     "apps/api/src/browsers/profilePin.int.test.ts",
     "verify/giga/checks_browsers_platform.py",
     "docs/browsers-identity.md",

@@ -4,7 +4,7 @@
   "pr": 4055,
   "commit": "4e0e2216903ec5449128e9d105f62f8eb852b383",
   "claim": "Orgs upload Chrome extensions (CRX or zip, MV3, up to 10 MiB) and attach up to 5 at browser create; restricted or sealed browsers refuse 5 cookie-reading classes.",
-  "rollback": "Revert this PR on main. Migration 0231 is expand-only (a new global table and a nullable browsers column) and may stay; browsers created with extensions keep their guest copy until deleted.",
+  "rollback": "Revert this PR on main. Migration 0230 is expand-only (a new global table and a nullable browsers column) and may stay; browsers created with extensions keep their guest copy until deleted.",
   "metrics": [
     {
       "name": "extensions a browser can load at create",

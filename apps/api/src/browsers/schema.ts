@@ -74,7 +74,7 @@ export const browsers = pgTable('browsers', {
   recordingLimits: jsonb('recording_limits').$type<{ maxSegmentMs: number; maxSegmentBytes: number }>(),
   // The machine the browser presents (fingerprint.ts Machine): { seed, platform } as drawn, or
   // { platform: 'linux' } for Chromium as it is (no fingerprint). A save into an unpinned profile
-  // pins it there. Null for a browser made before migration 0229: its save pins nothing.
+  // pins it there. Null for a browser made before migration 0228: its save pins nothing.
   fingerprint: jsonb('fingerprint').$type<Machine>(),
   // The extensions it was created with (browsers/extensions.ts attachedView), null when none.
   extensions: jsonb('extensions').$type<Array<{ id: string; name: string; version: string; chrome_id: string }>>(),
@@ -131,7 +131,7 @@ export const browserProfiles = pgTable('browser_profiles', {
   archives: jsonb('archives').$type<import('./profileArchive').ArchiveVersion[]>().notNull().default(sql`'[]'::jsonb`),
   // The machine the profile is pinned to (fingerprint.ts Machine): the first browser saved into
   // it sets it, and every browser started from it presents it unless its create names another
-  // platform. Null until then (a create draws browsers.default_platform). Migration 0229 pinned
+  // platform. Null until then (a create draws browsers.default_platform). Migration 0228 pinned
   // every profile that existed before it to { platform: 'linux' }, the default it was saved under.
   fingerprint: jsonb('fingerprint').$type<Machine>(),
   // The zone each proxy session's exit last had for this profile's browsers, as the exit-IP lookup

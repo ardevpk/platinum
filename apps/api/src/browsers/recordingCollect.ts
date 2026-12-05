@@ -447,7 +447,7 @@ export async function collect(b: BrowserRef, opts: { deadline?: number; waitForL
 }
 
 /**
- * stored_bytes copied to billed_bytes, which the meter's trigger reads (migration 0230): for one
+ * stored_bytes copied to billed_bytes, which the meter's trigger reads (migration 0229): for one
  * recording whenever they differ (`id`, at its end), else for every recording that differs and
  * ended, never billed, or last billed BILL_EVERY_MS ago. A growing recording opens a billing
  * interval every few minutes, not one per chunk.

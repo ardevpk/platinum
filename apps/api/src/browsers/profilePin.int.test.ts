@@ -1,7 +1,7 @@
 // A saved profile's pinned machine against real Postgres (fingerprint.ts Machine, profiles.ts):
 // browsers.default_platform for a create that names no platform, the first save pinning the
 // saving browser's machine, every later browser from the profile presenting it, an explicit
-// fingerprint.platform still winning for its own browser, and migration 0229's backfill pinning
+// fingerprint.platform still winning for its own browser, and migration 0228's backfill pinning
 // the profiles from before it to linux. The sandbox layer is faked at its one entry point
 // (internalRequest) and the guest at execInvm, as limits.int.test.ts does; the browsers and
 // browser_profiles rows are real.
@@ -197,14 +197,14 @@ dbTest('the first save pins the profile to the saving browser; every later brows
   expect(await pinOf(second)).toEqual({ seed: signIn.id, platform: 'windows' });
 }, 60_000);
 
-dbTest('migration 0229: a profile from before pinning is pinned to linux and stays the machine it was under any default', async () => {
+dbTest('migration 0228: a profile from before pinning is pinned to linux and stays the machine it was under any default', async () => {
   const org = orgs[2];
   const old = await newProfile(org, 'from-before');
   const alreadyPinned = await newProfile(org, 'already-pinned');
   await pg`UPDATE browser_profiles SET fingerprint = NULL WHERE id = ${old}`;
   await pg`UPDATE browser_profiles SET fingerprint = ${pg.json({ platform: 'windows', seed: 'brw_x' })} WHERE id = ${alreadyPinned}`;
   // The migration's own backfill statement, narrowed to this org: int files share one database.
-  const file = await Bun.file(new URL('../../drizzle/migrations/0229_browser_pinned_machine.sql', import.meta.url)).text();
+  const file = await Bun.file(new URL('../../drizzle/migrations/0228_browser_pinned_machine.sql', import.meta.url)).text();
   const backfill = file.split('--> statement-breakpoint').map((s) => s.replace(/^--.*$/gm, '').trim()).find((s) => /^UPDATE\b/.test(s))!;
   expect(backfill).toMatch(/WHERE "fingerprint" IS NULL;$/);
   await pg.unsafe(`${backfill.slice(0, -1)} AND org_id = $1`, [org]);

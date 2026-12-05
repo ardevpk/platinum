@@ -1,4 +1,4 @@
-// Session recordings against real Postgres (recordingCollect.ts, recordings.ts, migration 0230):
+// Session recordings against real Postgres (recordingCollect.ts, recordings.ts, migration 0229):
 // the collector reads a guest's finished chunks out in order, seals and stores each once, deletes
 // it from the guest and ends the recording when the guest does; two collectors never store a chunk
 // twice; a guest that lies is bounded; an open recording of a stopped or deleted browser settles;

@@ -212,7 +212,7 @@
       "why": "Measured on Dev through main's fingerprint windows (1080 to 937, 1048 to 905, 868 to 725: 143 px in the first tab, a new tab and a new context); browsers.recording_viewport asserts 1280x720 exactly on the lane."
     }
   ],
-  "rollback": "Erase the recordings first (DELETE each, or set browsers.recording_retention_days to 1 and let the sweep run), then revert the PR on main. Migration 0230 is expand-only (new tables, nullable or defaulted columns, NOT VALID check supersets) and stays.",
+  "rollback": "Erase the recordings first (DELETE each, or set browsers.recording_retention_days to 1 and let the sweep run), then revert the PR on main. Migration 0229 is expand-only (new tables, nullable or defaulted columns, NOT VALID check supersets) and stays.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/4031",
     "docs/browsers.md",
