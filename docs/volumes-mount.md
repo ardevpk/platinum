@@ -60,7 +60,7 @@ Unmount uploads anything still pending first. It reports a file it could not sav
 | You see others' changes | Within the refresh interval (`--refresh`, default 2 s) plus a second of attribute caching |
 | A file you open | Shows the version the mount last listed. A file changed elsewhere is read fresh on its next open. |
 
-Each save uploads the whole file. A small edit to a large file sends all of it again.
+Each save uploads the whole file. A small edit to a large file sends all of it again. A file over 8 MiB goes up in 8 MiB parts, four at a time.
 
 Two machines writing the same file at once do not merge. The last one to save wins.
 
@@ -73,7 +73,7 @@ Two machines writing the same file at once do not merge. The last one to save wi
 | Locks (`flock`, `fcntl`) | Hold on this machine only |
 | Extended attributes | Not stored. On macOS, the `._*` and `.DS_Store` files macOS writes stay on your machine. |
 | Fifos, sockets, devices | Not supported |
-| Requests | 20 per second per mount (`--rate`), with large-file reads paced at 80 per second. The first read of many small files is bound by this. |
+| Requests | 20 per second per mount (`--rate`). Blocks of large files, read or written, are paced at 80 per second. The first read of many small files is bound by this. |
 | Local cache | Up to 10 GiB per volume of file content (`--cache-max-mb`), in your user cache folder |
 | A crash or `kill -9` | Writes not yet uploaded are lost |
 
