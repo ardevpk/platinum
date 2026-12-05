@@ -284,3 +284,54 @@ def browserbase_steel_contract(ctx):
     if made:
         raise Fail(f"a refused create made a browser: {made}")
     ctx.note("context round trip, both session lists, two refusals by name and two wrong keys answered as the SDKs expect")
+
+
+# The four newer vendors, each as its own SDK sends: how it carries the key, its list route and what the list
+# answers with, and one create its SDK would refuse by name (the status and the word the refusal must carry).
+_MORE = (
+    ("kernel", lambda k: {"Authorization": f"Bearer {k}"}, "/compat/kernel/browsers", lambda b: isinstance(b, list),
+     "/compat/kernel/browsers", {"viewport": {"width": 1280, "height": 800, "refresh_rate": 60}}, 400, "viewport.refresh_rate"),
+    ("browser-use", lambda k: {"X-Browser-Use-API-Key": k}, "/compat/browser-use/api/v4/browsers",
+     lambda b: isinstance(b, dict) and isinstance(b.get("items"), list),
+     "/compat/browser-use/api/v4/browsers", {"proxyCountryCode": "zz9"}, 422, "proxyCountryCode"),
+    ("hyperbrowser", lambda k: {"x-api-key": k}, "/compat/hyperbrowser/api/sessions",
+     lambda b: isinstance(b, dict) and isinstance(b.get("sessions"), list),
+     "/compat/hyperbrowser/api/session", {"device": ["mobile"]}, 400, "device"),
+    ("anchor", lambda k: {"anchor-api-key": k}, "/compat/anchor/v1/sessions",
+     lambda b: isinstance(b, dict) and isinstance(b.get("data", {}).get("sessions"), list),
+     "/compat/anchor/v1/sessions", {"browser": {"adblock": {"active": True}}}, 400, "browser.adblock.active"),
+)
+
+
+@check("compat.kernel_browseruse_hyperbrowser_anchor_contract", "compat", kind="correctness", cost="light", serial=True)
+def kernel_browseruse_hyperbrowser_anchor_contract(ctx):
+    """The Kernel, Browser Use, Hyperbrowser and Anchor compat surfaces answer as their SDKs expect, and no browser is
+    made: each vendor's list route with its own key header, an unsupported create field refused by name before anything
+    is made, and a wrong key refused with 401 in the vendor's own error shape."""
+    made = []
+
+    def call(path, method="GET", body=None, headers=None):
+        code, b, _ = ctx.req(method, path, body, retry_503=False, headers=headers)
+        if method == "POST" and code in (200, 201) and isinstance(b, dict):
+            inner = b.get("data") if isinstance(b.get("data"), dict) else b
+            made.append(inner.get("session_id") or inner.get("id"))
+        return code, b
+
+    with browsers_on(ctx, template=False), compat_on(ctx, MORE_PROBES):
+        try:
+            for vendor, hdr, list_path, is_list, create_path, bad_body, bad_status, bad_word in _MORE:
+                code, b = call(list_path, headers=hdr(ctx.t.key))
+                if code != 200 or not is_list(b):
+                    raise Fail(f"{vendor} GET {list_path} -> {code}: {str(b)[:200]}")
+                code, err = call(create_path, "POST", bad_body, hdr(ctx.t.key))
+                if code != bad_status or bad_word not in str(err):
+                    raise Fail(f"{vendor} create with an unsupported field -> {code}, not a {bad_status} naming {bad_word}: {str(err)[:200]}")
+                code, err = call(list_path, headers=hdr("pt_live_gigawrongkey_" + os.urandom(8).hex()))
+                if code != 401:
+                    raise Fail(f"{vendor} with a wrong key in its own header -> {code}, not 401: {str(err)[:160]}")
+        finally:
+            for bid in made:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", retry_503=False)
+    if made:
+        raise Fail(f"a refused create made a browser: {made}")
+    ctx.note("four vendors: the list with the vendor's own key header, one refusal by name each and one wrong key each answered as the SDKs expect")
