@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
@@ -74,7 +76,8 @@ func TestOrgDiskLimitsFieldByField(t *testing.T) {
 		{"negative", `{"mbps":-5,"iops":-1}`, 200, 10000},
 		{"fraction", `{"mbps":1.5,"iops":2e3}`, 200, 10000},
 		{"string", `{"mbps":"2000"}`, 200, 10000},
-		{"over max", `{"mbps":1000001,"iops":100000001}`, 200, 10000},
+		{"past the control plane's caps: clamped", `{"mbps":1000001,"iops":100000001}`, 5000, 500000},
+		{"past uint64: clamped", `{"mbps":99999999999999999999999}`, 5000, 10000},
 		{"null", `null`, 200, 10000},
 		{"not an object", `[1,2]`, 200, 10000},
 	} {
@@ -206,7 +209,7 @@ func TestEveryGuestDiskPathUsesTheSandboxsLimits(t *testing.T) {
 	}
 	// Only vm_disklimits.go reads the disk override; the NIC never does.
 	for _, f := range []string{"vm_ratelimit.go", "vm_fairshare.go"} {
-		if strings.Contains(srcOf(t, f), "sandboxDiskLimits") {
+		if strings.Contains(srcOf(t, f), "diskLimitsMem") {
 			t.Errorf("%s reads the per-sandbox disk override", f)
 		}
 	}
@@ -223,8 +226,12 @@ func useTempDataRoot(t *testing.T) string {
 
 // restartAgent drops every in-memory override, as a host-agent restart does.
 func restartAgent() {
-	sandboxDiskLimits.Range(func(k, _ any) bool { sandboxDiskLimits.Delete(k); return true })
-	voldDiskBpsCache.Range(func(k, _ any) bool { voldDiskBpsCache.Delete(k); return true })
+	diskLimitsMu.Lock()
+	diskLimitsMem = map[string]diskLimitOverride{}
+	diskLimitsMu.Unlock()
+	voldDiskBpsMu.Lock()
+	voldDiskBps = map[string]voldDiskBpsAt{}
+	voldDiskBpsMu.Unlock()
 }
 
 // The override is kept in the jail dir: after a host-agent restart a
@@ -233,10 +240,10 @@ func restartAgent() {
 func TestOrgDiskLimitsSurviveAHostAgentRestart(t *testing.T) {
 	setProdRateEnv(t)
 	root := useTempDataRoot(t)
-	// A create records it before its jail dir exists; the first use after writes it.
+	// A create records it before its jail dir exists: the store is not in the jail.
 	noteFor(t, "sandbox.create", "sbx_p", `{"sandboxId":"sbx_p","diskLimits":{"mbps":2000,"iops":50000}}`)
-	if err := os.MkdirAll(filepath.Join(root, "vms", "sbx_p"), 0o755); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(root, "vms", "sbx_p")); !os.IsNotExist(err) {
+		t.Fatalf("the jail dir was made: %v", err)
 	}
 	if vmRateLimitsFor("sbx_p").DiskMBps != 2000 {
 		t.Fatal("override not applied before the restart")
@@ -360,5 +367,149 @@ func TestGuestTuningFollowsTheSandboxsDiskLimits(t *testing.T) {
 	}
 	if host.scriptFrom(host) != host.script() {
 		t.Error("without an override the writeback script is not today's")
+	}
+}
+
+// The store is the agent's own and outside every jail (chownJailForCH hands
+// vms/<id> to the Cloud Hypervisor user): 0700 dir, 0600 file. A planted or
+// edited file is clamped to the control plane's caps, and one that is not the
+// agent's, is writable by others, or is a symlink is ignored.
+func TestOrgDiskLimitsStoreIsTheAgentsAndOutsideTheJail(t *testing.T) {
+	setProdRateEnv(t)
+	root := useTempDataRoot(t)
+	t.Cleanup(restartAgent)
+	noteFor(t, "sandbox.start", "sbx_s", `{"sandboxId":"sbx_s","diskLimits":{"mbps":2000}}`)
+	p := diskLimitsFile("sbx_s")
+	jail := filepath.Join(root, "vms")
+	if p == "" || strings.HasPrefix(p, jail+string(filepath.Separator)) || strings.HasPrefix(diskLimitsDir(), jail) {
+		t.Fatalf("store %s is inside the jails under %s", p, jail)
+	}
+	if fi, err := os.Stat(diskLimitsDir()); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("store dir: %v %v, want 0700", fi, err)
+	}
+	if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("store file: %v %v, want 0600", fi, err)
+	}
+	if diskLimitsFile("../x") != "" || diskLimitsFile("a/b") != "" {
+		t.Error("an id with a path in it got a store file")
+	}
+
+	plant := func(body string, mode os.FileMode) {
+		t.Helper()
+		restartAgent()
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plant(`{"mbps":1000000,"iops":100000000}`, 0o600)
+	if got := vmRateLimitsFor("sbx_s"); got.DiskMBps != 5000 || got.DiskIOPS != 500000 {
+		t.Errorf("planted 1,000,000 MB/s / 100M IOPS read as %+v, want clamped to 5000 / 500000", got)
+	}
+	restartAgent()
+	if got := voldGuestDiskBps("sbx_s"); got != 5_000_000_000 {
+		t.Errorf("vold read the planted file as %d B/s, want 5000000000", got)
+	}
+	plant(`{"mbps":4000}`, 0o666)
+	if got := vmRateLimitsFor("sbx_s"); got != vmRateLimitsFromEnv() {
+		t.Errorf("a file writable by others was used: %+v", got)
+	}
+	plant(`{"mbps":4000}`, 0o600)
+	old := diskLimitsOwner
+	diskLimitsOwner = func() int { return os.Geteuid() + 4242 } // the file is not the agent's
+	if got := vmRateLimitsFor("sbx_s"); got != vmRateLimitsFromEnv() {
+		t.Errorf("a file not owned by the agent was used: %+v", got)
+	}
+	restartAgent()
+	if got := voldGuestDiskBps("sbx_s"); got != 0 {
+		t.Errorf("vold used a file not owned by the agent: %d", got)
+	}
+	diskLimitsOwner = old
+	restartAgent()
+	_ = os.Remove(p)
+	other := filepath.Join(t.TempDir(), "x.json")
+	_ = os.WriteFile(other, []byte(`{"mbps":4000}`), 0o600)
+	if err := os.Symlink(other, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := vmRateLimitsFor("sbx_s"); got != vmRateLimitsFromEnv() {
+		t.Errorf("a symlinked store file was followed: %+v", got)
+	}
+	_ = os.Remove(p)
+	// The jail chown walks vms/<id> only.
+	if !strings.Contains(funcBody(t, srcOf(t, "ch_uid.go"), "func chownJailForCH("), "filepath.WalkDir(jailDir") {
+		t.Error("chownJailForCH no longer walks only the jail dir: recheck the store's place")
+	}
+}
+
+// vold's cache drops answers past their TTL and is bounded; forget drops one.
+func TestVoldDiskBpsCacheIsPruned(t *testing.T) {
+	useTempDataRoot(t)
+	t.Cleanup(restartAgent)
+	restartAgent()
+	stale := time.Now().Add(-time.Hour)
+	voldDiskBpsMu.Lock()
+	for i := 0; i < voldDiskBpsMax+10; i++ {
+		voldDiskBps[fmt.Sprintf("sbx_gone_%d", i)] = voldDiskBpsAt{at: stale}
+	}
+	voldDiskBpsSwept = time.Now()
+	voldDiskBpsMu.Unlock()
+	voldGuestDiskBps("sbx_new")
+	voldDiskBpsMu.Lock()
+	n := len(voldDiskBps)
+	voldDiskBpsMu.Unlock()
+	if n > 1 {
+		t.Errorf("cache holds %d entries after a sweep, want only the new one", n)
+	}
+	forgetSandboxDiskLimits("sbx_new")
+	voldDiskBpsMu.Lock()
+	_, kept := voldDiskBps["sbx_new"]
+	voldDiskBpsMu.Unlock()
+	if kept {
+		t.Error("forget left the vold cache entry")
+	}
+}
+
+// Readers running while the override is forgotten never write it back: only
+// noteSandboxDiskLimits writes the store, under the lock forget takes.
+func TestForgottenOverrideIsNeverWrittenBack(t *testing.T) {
+	setProdRateEnv(t)
+	useTempDataRoot(t)
+	t.Cleanup(restartAgent)
+	for round := 0; round < 20; round++ {
+		noteSandboxDiskLimits("sandbox.start", "sbx_f", json.RawMessage(`{"sandboxId":"sbx_f","diskLimits":{"mbps":2000}}`))
+		restartAgent() // readers load it from the store
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-done:
+						return
+					default:
+						_ = vmRateLimitsFor("sbx_f")
+						_ = guestBaselineScript("sbx_f")
+					}
+				}
+			}()
+		}
+		forgetSandboxDiskLimits("sbx_f")
+		close(done)
+		wg.Wait()
+		if _, err := os.Lstat(diskLimitsFile("sbx_f")); !os.IsNotExist(err) {
+			t.Fatalf("round %d: the store file came back after forget (%v)", round, err)
+		}
+		if got := vmRateLimitsFor("sbx_f"); got != vmRateLimitsFromEnv() {
+			t.Fatalf("round %d: the override came back after forget: %+v", round, got)
+		}
+	}
+	src := srcOf(t, "vm_disklimits.go")
+	if n := strings.Count(src, "writeDiskLimitsFileLocked("); n != 2 || !strings.Contains(funcBody(t, src, "func noteSandboxDiskLimits("), "writeDiskLimitsFileLocked(id, o)") {
+		t.Errorf("the store must be written only by noteSandboxDiskLimits (%d mentions)", n)
 	}
 }
