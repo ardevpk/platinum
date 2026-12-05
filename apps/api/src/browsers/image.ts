@@ -725,10 +725,26 @@ export const BROWSER_KINDS = {
 export const kindOfTemplate = (name: string | null | undefined): BrowserKind =>
   name?.startsWith(HEADFUL_TEMPLATE_PREFIXES[0]) ? 'headful' : 'headless';
 
-/** One look, no waiting: does a CDP client get through right now? What a read of a
- *  running browser asks the guest (browsers/service.ts checkedView). */
+/** How long a read's probe (oneCdpProbe) keeps asking inside the guest. Counted from when the
+ *  probe's node process has started, so the spawn itself never eats into it. */
+export const READ_PROBE_WINDOW_S = 4;
+/** How long one ask of a read's probe waits for Chromium's answer. A Chromium busy for a moment
+ *  (starting its first pages right after a create, a heavy page) answers late, not never. */
+export const READ_PROBE_ATTEMPT_MS = 3_000;
+
+/** Does a CDP client get through? What a read of a running browser asks the guest
+ *  (browsers/service.ts checkedView), and what decides `running` against `unresponsive`.
+ *  One slow or missed ask is not enough: an ask may wait READ_PROBE_ATTEMPT_MS for its answer, and
+ *  a second one starts while READ_PROBE_WINDOW_S lasts. A healthy browser busy for a moment used to
+ *  read `unresponsive` (one ask, two seconds, inside a one-second window: Dev 2026-12-05, 2.9 s
+ *  after a create, while every page it loaded answered 200), and the dashboard closed its live
+ *  view on that read. A Chromium that is really gone still reads `unresponsive`, after at most
+ *  READ_PROBE_WINDOW_S plus one ask. */
 export function oneCdpProbe(): { cmd: string[]; timeoutMs: number } {
-  return { cmd: cdpProbeCmd(1), timeoutMs: 1_000 + CDP_PROBE_EXEC_SLACK_MS };
+  return {
+    cmd: cdpProbeCmd(READ_PROBE_WINDOW_S, READ_PROBE_ATTEMPT_MS),
+    timeoutMs: READ_PROBE_WINDOW_S * 1_000 + READ_PROBE_ATTEMPT_MS + CDP_PROBE_EXEC_SLACK_MS,
+  };
 }
 
 /** How often the guest asks while it waits. A refused local connect costs a few
@@ -745,9 +761,10 @@ export const CDP_PROBE_INTERVAL_MS = 250;
  *  Browser.getVersion, so the proxy and Chromium are both proven. One node process waits in
  *  the guest, trying every CDP_PROBE_POLL_MS until a client gets through or `waitS` seconds
  *  pass, so readiness is seen within a poll rather than one exec round trip per check. Prints
- *  the version object and exits 0 once one does; exits 1 when the wait runs out. node is in
+ *  the version object and exits 0 once one does; exits 1 when the wait runs out. One ask waits
+ *  `attemptMs` for its answer; an ask still open when the wait runs out finishes first. node is in
  *  this image and in the one before it, whose browsers this probe still reads. */
-export function cdpProbeCmd(waitS: number): string[] {
+export function cdpProbeCmd(waitS: number, attemptMs = 2_000): string[] {
   const s = Math.max(1, Math.ceil(waitS));
   return ['sh', '-c',
     RELEASE_HOLD + `exec node -e "const end=Date.now()+${s * 1000};`
@@ -755,7 +772,7 @@ export function cdpProbeCmd(waitS: number): string[] {
     + `const w=new WebSocket('ws://127.0.0.1:${BROWSER_PORT}/');`
     + 'const fin=(t)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}'
     + `if(t){console.log(t);process.exit(0)}Date.now()<end?setTimeout(f,${CDP_PROBE_POLL_MS}):process.exit(1)};`
-    + 'const k=setTimeout(()=>fin(),2000);'
+    + `const k=setTimeout(()=>fin(),${Math.max(1, Math.round(attemptMs))});`
     + "w.onopen=()=>w.send(JSON.stringify({id:1,method:'Browser.getVersion'}));"
     + 'w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(r&&r.id===1)fin(r.result&&JSON.stringify(r.result))};'
     + 'w.onerror=w.onclose=()=>fin()};f()"'];
