@@ -151,7 +151,7 @@
    "why": "it needs the provider credentials only Dev's control plane holds: the Dev run moved through the public network API onto Dev's own session and read its country in the guest (exit_country); the race is covered by auto.int.test.ts (race seam, grant read back)"
   }
  ],
- "rollback": "Set flags.browser_auto_mode_enabled false or remove limits.org_overrides[org].browserAuto: creates with mode answer 403 and running auto browsers keep their egress. Revert the PR; migration 0233 only adds an empty table and a nullable column.",
+ "rollback": "Set flags.browser_auto_mode_enabled false or remove limits.org_overrides[org].browserAuto: creates with mode answer 403 and running auto browsers keep their egress. Revert the PR; migration 0235 only adds an empty table and a nullable column.",
  "links": [
   "docs/browsers-auto.md",
   "apps/api/scripts/auto-dev-run.ts"
