@@ -90,7 +90,10 @@ def stateful_capture_warm_spawn(ctx):
 
 BURST = 8                 # under the per-IP spawn burst of 20, so the rate limiter is not what this times
 DENSIFY_SETTLE_S = 60     # the host densifies a new capture in the background (host-agent densify.go)
-RESTORE_CEILING_MS = 4000  # a restore whose guest never answered waits ~20 s, then cold-boots: ~30 s
+# A restore whose guest never answered waits ~20 s, then cold-boots: ~30 s. All 8 restores land on the one host
+# holding the capture (placement ranks capture locality first), ~550 ms each alone, so 10 s still separates a
+# slow burst from the dead-guest fallback without failing on a busy host.
+RESTORE_CEILING_MS = 10000
 
 
 def _timed_create(ctx, template):
@@ -102,10 +105,10 @@ def _timed_create(ctx, template):
     return (clock() - t0) * 1000, code, b if isinstance(b, dict) else {}
 
 
-@check("template.stateful_burst_restore", "template", kind="correctness", cost="heavy", needs=("fleet",))
+@check("template.stateful_burst_restore", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def stateful_burst_restore(ctx):
     """8 creates at once of a stateful template whose capture is on the host: each that restores comes up
-    in under 4 s (none waits out an unreachable guest and falls back to a cold boot). Times
+    in under 10 s (none waits out an unreachable guest and falls back to a cold boot). Times
     burst_restore_create_p50_ms / _max_ms next to solo_restore_create_ms, the one-at-a-time restore."""
     if ctx.created + BURST + 4 > ctx.t.budget_sandboxes:
         raise Skip("sandbox budget")
@@ -116,7 +119,7 @@ def stateful_burst_restore(ctx):
         restore_densify()
 
 
-DENSIFY_SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node
+CONFIG_SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node
 
 
 def _densify_on(ctx):
@@ -146,7 +149,7 @@ def _densify_on(ctx):
     old = patch({"set": {f: True for f in fields}}).get("old") or {}
     ctx.metric("template_densify", True)
     ctx.metric("restore_fast_net", True)
-    request_pause(ctx, DENSIFY_SETTLE_S)
+    request_pause(ctx, CONFIG_SETTLE_S)
 
     def undo():
         back = {f: old[f] for f in fields if isinstance(old.get(f), bool)}
