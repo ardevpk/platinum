@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-proxy-targeting",
   "pr": 4052,
-  "commit": "69669a63fbb3fcf35b36fc34141ddcf112ef73f9",
-  "claim": "A managed proxy takes state, city, asn, network mobile and strict_target beyond country; an exit outside the asked ASN (or, strict, the state or city) is refused on browsers and sandboxes.",
+  "commit": "282f7d511dca51083139a86fdad3bf30dfb58921",
+  "claim": "A managed proxy targets a state, city, ASN or the mobile pool; an exit outside the ASN is moved from like a country's, within 10 s.",
   "rollback": "Turn residential.targeting_enabled off and unset every org's residentialTargeting override, run the OPS.md rollback statement (auto_resume off for every targeted sandbox, stopped ones included), then revert this PR on main. Stored policies keep their extra fields, which the reverted code ignores.",
   "metrics": [
     {
@@ -24,14 +24,6 @@
       "source": "src/residentialTargeting.int.test.ts (sandbox create mobile, POST /network mobile with iproyal,brightdata) and src/api/browsers.targeting.int.test.ts (ASN 200454 with iproyal,massive), src/residentialTargeting.test.ts (checkProxy mobile): no sandbox row and no sandbox create call in each"
     },
     {
-      "name": "giga browsers.proxy_targeting on Dev without the change",
-      "unit": "pass",
-      "before": 0,
-      "n": 1,
-      "where": "dev",
-      "source": "GIGA_TARGETS=a targets file with the dev entry of targets.example.json python3 verify/giga/giga.py run --target dev --check browsers.proxy_targeting against Dev at git:674ef5d81dc9 (gh/main): FAIL 'malformed targeting {type: managed, country: US, state: US-ZZ} -> 400 bad_request: proxy: Unrecognized key', run 20261204T180942-41cc08"
-    },
-    {
       "name": "targeted-exit refusals (proxy_exit_asn_mismatch, proxy_exit_outside_target) on browsers and sandboxes",
       "unit": "count",
       "before": 0,
@@ -39,9 +31,44 @@
       "n": 4,
       "where": "local",
       "source": "src/api/browsers.targeting.int.test.ts (browser ASN and strict) and src/residentialTargeting.int.test.ts (sandbox create ASN, POST /network strict): 502 with nothing made or changed"
+    },
+    {
+      "name": "exit lookups per exit a targeted create asks beyond a country alone",
+      "unit": "requests",
+      "before": 1,
+      "after": 1,
+      "n": 6,
+      "where": "local",
+      "source": "apps/api/src/browsers/proxy.test.ts: probedNoDoh() for a country alone and for an ASN, state and city target: GEO_LOOKUP_URL once per exit, no second lookup and no exit check (the target is read from the one lookup)"
+    },
+    {
+      "name": "exit acquisition with every probe hanging, country alone against a full target",
+      "unit": "ms",
+      "before": 10002,
+      "after": 10002,
+      "n": 3,
+      "where": "local",
+      "source": "bun test (a scratch file: applyProxy against a guest whose every probe hangs, rotate given) at the real EXIT_ACQUIRE.capMs: medians of 10004, 10002, 10001 (country) and 10002, 10004, 10001 (asn, state, city, strict): both 500 proxy_exit_unreachable after 3 probes"
+    },
+    {
+      "name": "exits a create goes through to find the ASN asked for, before it is refused",
+      "unit": "exits",
+      "before": 1,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "proxy.test.ts: an exit outside the ASN before this change was refused at once (applyProxy exitTargetRefusal); now moved from up to EXIT_TRIES, only with EXIT_MOVE_MIN_LEFT_MS left, inside the 10 s"
     }
   ],
   "tests": [
+    {
+      "id": "verify/giga/checks_browser_proxy_targeting.py::browsers.proxy_targeting_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local --check browsers.proxy_targeting_contract; API: bun src/server.ts (NODE_ENV=development) at this head, throwaway Postgres 18, both lanes: PASS, run 20261205T145808-f0212d (7 malformed fields 400 proxy_invalid, targeting off named)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the carrier's API (#3923 1e7c18217, without this PR), run 20261205T145809-acbda0: FAIL, state US-ZZ -> 400 bad_request: proxy: Unrecognized key."
+    },
     {
       "id": "apps/api/src/residentialTargeting.test.ts",
       "kind": "unit",
@@ -53,7 +80,7 @@
     {
       "id": "apps/api/src/residentialTargeting.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy5 mise exec bun@1.4.2 -- bun test src/residentialTargeting.int.test.ts (7 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test src/residentialTargeting.int.test.ts (7 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Re-review: against 3e46d87e4 the file does not load (no residentialExit.ts); with only the OPS.md rollback test kept, 5 pass, 1 fail: the old OPS.md has no statement that reaches a stopped targeted sandbox."
@@ -61,23 +88,15 @@
     {
       "id": "apps/api/src/api/browsers.targeting.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750proxy5 mise exec bun@1.4.2 -- bun test src/api/browsers.targeting.int.test.ts (11 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=(own migrated Postgres 18 database) mise exec bun@1.4.2 -- bun test --timeout 120000 src/api/browsers.targeting.int.test.ts (11 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Re-review against 3e46d87e4: 6 pass, 5 fail: an AS701 exit for asn 7922 is served (201), strict_target is an unknown key, the org override is ignored, exit_asn is absent from the read."
     },
     {
-      "id": "verify/giga/checks_browser_proxy_targeting.py::browsers.proxy_targeting",
-      "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target dev (and the PR head on the bench lane) --check browsers.proxy_targeting",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "Against Dev at gh/main 674ef5d81 (run 20261204T180942-41cc08): FAIL at the first malformed state. Re-review: the oracle (13 passed) against the 3e46d87e4 check: 8 failed, 8 passed (no per-provider exit_in_target assertion, the deployment flag written instead of the org override, no sandbox exit check)."
-    },
-    {
       "id": "apps/web/test/browser-create.test.ts",
       "kind": "unit",
-      "command": "cd apps/web && mise exec bun@1.4.2 -- bun test test (633 pass, 0 fail; browser-create.test.ts 19 pass)",
+      "command": "cd apps/web && mise exec bun@1.4.2 -- bun test test (726 pass, 0 fail; browser-create.test.ts 24 pass); bun run lint: 0 errors",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Re-review against 3e46d87e4: 16 pass, 3 fail: the panel shows State, City, ASN and Mobile with targeting off, /me has no residentialTargetingEnabled, no strict_target."
@@ -97,15 +116,37 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With #4034's browsers/exitSession.ts (32da7c00a) added to the tree: 1 pass, 1 fail, naming its five country-keyed record functions. It stays red until the merge rule is applied."
+    },
+    {
+      "id": "apps/api/src/browsers/proxy.test.ts (a targeted exit: ASN rotation, strict state and city, the cap)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/proxy.test.ts: 50 pass, 0 fail (6 new: ASN moved from, tries exhausted, unnamed ASN served, strict state moved from, move needs time, the 10 s cap)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the ASN and strict-target moves removed from applyProxy (accept off), 3 of the new tests fail: the ASN case answered the first exit, 502 proxy_exit_asn_mismatch with 0 moves, and the strict state case was served from the exit outside."
+    },
+    {
+      "id": "apps/api/src/residentialSession.profile.int.test.ts, residentialExitRecord.guard.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(own migrated Postgres 18 database) bun test src/residentialSession.profile.int.test.ts: 5 pass, 0 fail; bun test src/residentialExitRecord.guard.test.ts: 2 pass (the profile's exit record is per target, a country alone keeps its key)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
     {
-      "kind": "live-dev",
-      "commit": "674ef5d81dc9",
+      "kind": "giga",
+      "commit": "282f7d511dca51083139a86fdad3bf30dfb58921",
       "result": "pass",
-      "detail": "Before side on Dev: the managed proxy schema refuses state, city and network as unrecognized keys, so the new check fails there as designed; the check runs end to end against the live API (giga harness, Dev key, browsers on).",
-      "source": "python3 verify/giga/giga.py run --target dev --check browsers.proxy_targeting, 2026-12-04 18:09 UTC"
+      "detail": "End to end through the real API process on a local control plane and Postgres 18: seven malformed state, city, ASN and strict_target values each answer 400 proxy_invalid naming the rule, and targeting off is named; no browser or sandbox was made.",
+      "source": "python3 -I giga.py run --target local --check browsers.proxy_targeting_contract: run 20261205T145808-f0212d, 1 pass, 0 fail"
+    },
+    {
+      "kind": "ci",
+      "commit": "282f7d511dca51083139a86fdad3bf30dfb58921",
+      "result": "pass",
+      "detail": "At this head on the carrier merge (#3923 1e7c18217): tsc -p apps/api clean but the known fingerprint.test.ts line; emit-openapi clean, TS and Python SDK types regenerated; the tests listed; the whole api-unit set the way CI runs it.",
+      "source": "pinned bun 1.4.2; bun test per file; scripts/test-files.sh over every non-int unit file"
     }
   ],
   "not_measured": [
@@ -114,8 +155,12 @@
       "why": "No provider credential on this box and this branch is not deployed. browsers.proxy_targeting asserts exit_in_target per provider (city Chicago, state US-CA, AS7922) on the lane and Dev; residential.targeting_enabled stays off until it passes there (OPS.md)."
     },
     {
+      "what": "the heavy check browsers.proxy_targeting (a browser per provider and case, the page's timezone, a sandbox exit) on this head",
+      "why": "It needs browser hosts, residential providers and the template, and Development serves main; the lane runs it once ready-for-test is on. No pass is claimed here."
+    },
+    {
       "what": "pre-prod gate on this head",
-      "why": "Runs on the bench lane for this PR head; not run from this box."
+      "why": "Not run from this session; the gate runs when the release train takes it."
     }
   ]
 }

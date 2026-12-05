@@ -190,7 +190,9 @@ In the dashboard, the **State**, **City**, **ASN** and **Exit pool** fields appe
 - Which combinations work depends on the deployment's residential providers. One that none of them serves is refused with `residential_targeting_unsupported`, and the message says what each provider lacks. A filter you asked for is never dropped on the way to a provider.
 - Each combination is its own exit. A [saved profile](browsers-profiles.md) used with two cities has two exit addresses.
 
-**Check where the exit landed.** At create, the browser looks its exit up through the proxy. The `asn` is enforced: an exit in another network fails the create. A `state` and a `city` are best effort, because the provider and the lookup place addresses with different geo databases. A miss is reported, and fails the create only with `strict_target`. The mobile pool is not checked.
+**Check where the exit landed.** At create, the browser looks its exit up through the proxy. The `asn` is enforced: an exit in another network is replaced by another exit, up to three, and the create fails with `proxy_exit_asn_mismatch` when none is in it. A `state` and a `city` are best effort, because the provider and the lookup place addresses with different geo databases. A miss is reported, and with `strict_target` the exit is replaced the same way, then the create fails with `proxy_exit_outside_target`. The check is the one lookup the country already needs, and the whole exit check, the replacements included, ends within 10 seconds. The mobile pool is not checked.
+
+The browser records the exit it ended on: `proxy.exit_ip`, and with it `exit_city`, `exit_region` and `exit_asn` when the lookup said. A saved profile keeps one exit per country, state, city, ASN and pool, so a browser asking for Los Angeles never moves the exit a Chicago browser of the same profile starts on.
 
 | Read field | Meaning |
 | --- | --- |
