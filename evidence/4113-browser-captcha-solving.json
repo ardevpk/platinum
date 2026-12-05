@@ -200,7 +200,7 @@
    "why": "Dev runs main, so the control-plane half runs only where this branch is deployed (the lane); it reuses the create's rotation and lookup, measured on Dev 2026-12-04 at 0.18-0.23 s per push and about 1 s per look"
   }
  ],
- "rollback": "Set flags.captcha_solving_enabled to false, or remove the org grant captchaSolving; revert the PR (migration 0231 only adds objects).",
+ "rollback": "Set flags.captcha_solving_enabled to false, or remove the org grant captchaSolving; revert the PR (migration 0232 only adds objects); browsers.captcha_max_exit_moves_per_browser = 0 stops exit moves alone.",
  "links": [
   "docs/browsers-captcha.md",
   "apps/api/src/browsers/captcha.ts"
