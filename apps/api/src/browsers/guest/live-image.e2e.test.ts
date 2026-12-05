@@ -187,7 +187,9 @@ async function audit(c: Awaited<ReturnType<typeof cdp>>, targetId: string) {
   return (await c.send('Runtime.evaluate', { expression: AUDIT, returnByValue: true }, sessionId)).result.value;
 }
 
-const PORT = 24000 + Math.floor(Math.random() * 1500) * 2;
+// Below every other guest test's range (cdp-proxy 21000-29000, webshare 23000-25000, guest 26000-28000):
+// they run beside this file, and a proxy of theirs meeting a Chromium of this one read its Linux UA.
+const PORT = 17000 + Math.floor(Math.random() * 1400) * 2;
 
 test.skipIf(!ok)('a live restore: renderers and the network service start again, then the zone, screen, window and first tab are the browser\'s before a client gets through', async () => {
   const g = await builder(PORT);
@@ -426,9 +428,12 @@ test.skipIf(!ok)('the image\'s profile: no UMA client id, sign-in off, its audit
   expect(typeof image.guid).toBe('string');
   expect(typeof image.device).toBe('string');
   expect(typeof image.entropy).toBe('string');
-  // Its startup requests' cache entries (the builder clears them over CDP: the restore test above);
-  // with Chromium stopped here, the files go.
-  rmSync(join(a, 'Default', 'Cache'), { recursive: true, force: true });
+  // What its startup requests left (cache entries; on a box with a network, a Reporting endpoint
+  // from www.google.com's Report-To): the builder clears them over CDP and kills the network service
+  // (the restore test above). With Chromium stopped here, the files go.
+  for (const f of ['Cache', 'Cookies', 'Cookies-journal', 'Reporting and NEL', 'Reporting and NEL-journal', 'Network']) {
+    rmSync(join(a, 'Default', f), { recursive: true, force: true });
+  }
   expect(tool('audit', a).stdout.toString()).toBe('');
   expect(tool('audit', a).exitCode).toBe(0);
   // A restart after the restore: scrubbed, then Chromium makes its own.

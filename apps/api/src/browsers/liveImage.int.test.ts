@@ -251,3 +251,38 @@ describe('the home region keeps one live template per class', () => {
     expect(derives().length).toBe(1);
   });
 });
+
+describe('the hosts\' CPUs, as the keeper and a create read them', () => {
+  dbTest('every ready host must be Intel offering RDRAND, read from the host rows: one AMD host stops the bakes', async () => {
+    on();
+    await seed(PARENT, HOUR);
+    const host = async (cpuModel: string, ecx: number) => {
+      const id = `host_zztest_${run}_${Math.random().toString(36).slice(2, 8)}`;
+      await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, metadata)
+               VALUES (${id}, 'zztest-dc', 'tz', '203.0.113.98', 'ready', 0, 0, 0, now(), now(),
+                       ${pg.json({ cpuModel, cpuFeatures: { '0x1.0.ecx': ecx, '0x7.0.ebx': 0 } })})`;
+      return id;
+    };
+    const ids = [await host('Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz', 0x7ffa3203)];
+    try {
+      // The other ready hosts of this database, if any, are not this test's: only on its own.
+      const others = Number((await pg`SELECT count(*)::int n FROM hosts WHERE state = 'ready' AND id NOT IN ${pg(ids)}`)[0].n);
+      if (others) return;
+      ids.push(await host('AMD EPYC 8434P 48-Core Processor', 0x7ffa3203));
+      __setFleetForTest(null);
+      await keepLiveTemplates();
+      expect(derives()).toEqual([]);
+      // Intel without RDRAND (bit 30 of CPUID 1 ECX) does not qualify either.
+      await pg`UPDATE hosts SET metadata = ${pg.json({ cpuModel: 'Intel(R) Xeon(R) Gold 6338', cpuFeatures: { '0x1.0.ecx': 0x7ffa3203 & ~(1 << 30) } })} WHERE id = ${ids[1]}`;
+      __setFleetForTest(null);
+      await keepLiveTemplates();
+      expect(derives()).toEqual([]);
+      await pg`DELETE FROM hosts WHERE id = ${ids[1]}`;
+      __setFleetForTest(null);
+      await keepLiveTemplates();
+      expect(derives().length).toBe(2);
+    } finally {
+      await pg`DELETE FROM hosts WHERE id IN ${pg(ids)}`;
+    }
+  });
+});

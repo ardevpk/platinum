@@ -152,8 +152,11 @@ let fleet: { at: number; qualify: boolean[] } | null = null;
 /** Whether each ready host this control plane places on qualifies (hostQualifies). */
 async function fleetQualifies(): Promise<boolean[]> {
   if (fleet && Date.now() - fleet.at < FLEET_CACHE_MS) return fleet.qualify;
-  const rows = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.state, 'ready'));
-  fleet = { at: Date.now(), qualify: rows.map((r) => hostQualifies(r.metadata)) };
+  // The two facts it needs, not the whole metadata (dbEgress.guard.test.ts).
+  const rows = await db.select({
+    cpuModel: sql<unknown>`${hosts.metadata}->'cpuModel'`, ecx: sql<unknown>`${hosts.metadata}->'cpuFeatures'->'0x1.0.ecx'`,
+  }).from(hosts).where(eq(hosts.state, 'ready'));
+  fleet = { at: Date.now(), qualify: rows.map((r) => hostQualifies({ cpuModel: r.cpuModel, cpuFeatures: { '0x1.0.ecx': r.ecx } })) };
   return fleet.qualify;
 }
 /** Every ready host qualifies, and there is one: live images can serve here at all. */
