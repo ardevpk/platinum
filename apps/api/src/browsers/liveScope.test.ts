@@ -170,7 +170,7 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   const { readFileSync } = require('node:fs') as typeof import('node:fs');
   const { join } = require('node:path') as typeof import('node:path');
   const web = join(import.meta.dir, '../../../web/app');
-  const src = ['dashboard/live-session.ts', 'dashboard/BrowsersTab.tsx', 'dashboard/BrowserView.tsx', 'dashboard/browser-parts.tsx', 'live/live-page.tsx']
+  const src = ['dashboard/live-session.ts', 'dashboard/BrowsersTab.tsx', 'dashboard/BrowserView.tsx', 'dashboard/browser-parts.tsx', 'dashboard/live-prime.ts', 'live/live-page.tsx']
     .map((f) => readFileSync(join(web, f), 'utf8')).join('\n');
   // Commands only: what goes through send(), cmd() or call(), not the events the viewer reads.
   const sent = new Set([...src.matchAll(/\b(?:send|cmd)\(\s*'([A-Z][A-Za-z]+\.[A-Za-z]+)'/g)].map((m) => m[1]!));
@@ -185,7 +185,10 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   const owner = [...(src.match(/export const OWNER_METHODS = \[([^\]]+)\]/)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1]!);
   expect(owner).toEqual(['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload', 'Target.closeTarget', 'Page.stopLoading']);
   for (const m of owner) expect(DRIVE_METHODS).toContain(m);
-  expect(src).toContain("/live-url`, { mode: 'drive', ttl_seconds: 900 }");
+  // One drive link body (live-prime.ts DRIVE_LINK), for the mint and for the reads the page starts as it loads.
+  expect(src).toContain("export const DRIVE_LINK = { mode: 'drive', ttl_seconds: 900 } as const;");
+  expect(src).toContain("/live-url`, DRIVE_LINK, { quiet: true }");
+  expect(src).toContain("/live-url`, { method: 'POST', body: DRIVE_LINK }");
   expect(src).not.toContain("mode: 'control'");
   const livePage = readFileSync(join(web, 'live/live-page.tsx'), 'utf8');
   for (const call of ['.openTab(', '.navigate(', '.history(', '.reload(', '.closeTab(', '.stop(']) expect(livePage).not.toContain(call);

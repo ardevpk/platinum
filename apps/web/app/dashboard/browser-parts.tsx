@@ -15,8 +15,9 @@ import {
 import { Button } from '@/components/ui/button';
 import { normalizeAddress } from './live-session';
 import { ago, hostOf, isEmptyTab } from './browser-tabs';
-import { addressTarget, hueOf } from './browser-view';
+import { addressTarget, hueOf, liveWanted } from './browser-view';
 import { useLiveView } from './use-live';
+import { DRIVE_LINK, takePrimed } from './live-prime';
 
 export const h = React.createElement as any;
 
@@ -76,17 +77,25 @@ export const topToast = (text, sub) => pushTop?.(text, sub);
 // else"), so an API that refuses the drive mode is the view's error, said in words (DRIVE_REFUSED).
 // `extra`: the live link's Platinum.* events (a handoff started or ended) and its open socket.
 export const DRIVE_REFUSED = 'The live view needs a drive live link (to open tabs and go to addresses), and the API refused one';
+// The first link of a full-size view opened at its own address was asked for as the page loaded
+// (live-prime.ts): it is taken once, and asked for again the usual way if that one failed.
 export async function mintDrive(api, browserId) {
   let r;
-  try { r = await api.post(`/v1/browsers/${browserId}/live-url`, { mode: 'drive', ttl_seconds: 900 }, { quiet: true }); }
-  catch (e) { if (e?.status === 400) throw new Error(`${DRIVE_REFUSED}: ${errText(e)}`); throw e; }
+  const early = takePrimed(browserId, 'link');
+  if (early) r = await early.catch(() => null);
+  if (!r?.cdp_url) {
+    try { r = await api.post(`/v1/browsers/${browserId}/live-url`, DRIVE_LINK, { quiet: true }); }
+    catch (e) { if (e?.status === 400) throw new Error(`${DRIVE_REFUSED}: ${errText(e)}`); throw e; }
+  }
   return { url: r.cdp_url, exp: r.expires_at };
 }
 export function useBrowserLive(api, browser, extra = {}) {
   return useLiveView({
     ...extra,
     key: browser.id,
-    active: browser.status === 'running',
+    // Kept through a read of `unresponsive` or `starting` (browser-view.ts liveWanted): one slow probe of
+    // Chromium in the guest must not close a socket that works.
+    active: liveWanted(browser.status),
     mint: () => mintDrive(api, browser.id),
   });
 }
