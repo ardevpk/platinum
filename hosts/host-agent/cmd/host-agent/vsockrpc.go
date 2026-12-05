@@ -219,7 +219,7 @@ func startVsockRPCProxy(addr string) {
 		// The reply cap this call asked for (an org allowed exec output past
 		// 16 MiB, vsockrpc_largereply.go). Decided before the guest is dialled.
 		maxReply, namedCap := requestedReplyCap(r.Header)
-		if request == nil && refuseLargeBeforeRun(w, maxReply, largeReplyBudget) {
+		if request == nil && refuseLargeBeforeRun(w, maxReply, largeStreams) {
 			return
 		}
 
@@ -267,7 +267,12 @@ func startVsockRPCProxy(addr string) {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return
 		}
-		relayFramedReply(r.Context(), w, conn, sandboxID, maxReply, namedCap, largeReplyBudget)
+		if err := relayFramedReply(w, conn, sandboxID, maxReply, namedCap, largeStreams); err != nil {
+			// A large frame cut after its 200: abort the connection, so the
+			// control plane reads a short body, never a reply that looks whole.
+			log.Printf("[vsock-rpc] %s: %v", sandboxID, err)
+			panic(http.ErrAbortHandler)
+		}
 	})
 
 	// Stream path — for read_file. The agent's reply is one framed-JSON ack

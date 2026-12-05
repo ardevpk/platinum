@@ -1,17 +1,16 @@
 // /exec's answer for a reply over 16 MiB (an org with execOutputMaxMiB,
 // invmAgent.ts execInvmLargeReply). The small path parses the guest's JSON and
 // re-serializes it with c.json; for a 171 MiB reply that peaked at 707 MiB of
-// RSS (the frame, its decoded text, the parsed strings, the stringified answer,
-// its bytes). Here the guest's JSON is spliced into the answer as it is:
+// RSS. A large reply is instead passed through as it arrives, never held whole:
 //
 //   {"result":<the guest's reply, byte for byte>,"error":...,"timeout_ms":...}
 //
 // which is the same JSON value c.json({ result, error, ...clamp }) writes (key
-// order included); only string escapes may be spelled differently. The bytes
-// go out as 1 MiB views of a pull-based stream (responseStream.ts
-// releaseOnSettle, views), so the process holds the frame and little else: the
-// same 171 MiB reply through the real /exec path peaked at +215 MiB of RSS
-// (exec-largeOutput.test.ts).
+// order included); only string escapes may be spelled differently. The prefix
+// goes out when the reply's head has been read, its body chunk by chunk as the
+// client takes it (ReplyPipe: pulled, so a slow client slows the host and the
+// guest down rather than filling a buffer), and the tail once the reply has
+// ended and its `ok` and `error` are known.
 //
 // The reply is the guest's, and an org's guest can be anything, so it is held
 // to what the guest agent writes (json.Marshal of a flat struct) before a byte
@@ -26,6 +25,10 @@
 //     (a raw newline made an unparseable 200; an invalid byte breaks a strict
 //     reader such as Python's json.loads on bytes);
 //   - a key, a literal or the `error` string past its small bound.
+//
+// A reply that turns invalid or is cut after the 200 has gone out cannot be
+// answered any more: the client's connection is aborted (ExecReplyCut,
+// ExecReplyInvalid), so it never reads JSON that looks whole.
 //
 // Only `ok` and `error` are read out (the answer's `error` member), keys
 // decoded first as JSON.parse would ("\u006fk" is ok). Nothing larger than
@@ -46,6 +49,19 @@ export class ExecReplyInvalid extends Error {
   constructor(public readonly reason: string) {
     super(`the sandbox's reply is not a well-formed exec result (${reason})`);
     this.name = 'ExecReplyInvalid';
+  }
+}
+
+/**
+ * The command ran, and its reply was cut off on the way (the guest or the host
+ * went away, the connection broke, or the client did). Never sent again: the
+ * command would run twice.
+ */
+export class ExecReplyCut extends Error {
+  readonly code = 'exec_reply_cut';
+  constructor(message: string) {
+    super(message);
+    this.name = 'ExecReplyCut';
   }
 }
 
@@ -238,6 +254,11 @@ export class ExecReplyScanner {
     this.s = S.AfterValue;
   }
 
+  /** Throws ExecReplyInvalid as soon as a pushed chunk has made the reply invalid. */
+  check(): void {
+    if (this.failed) throw new ExecReplyInvalid(this.failed);
+  }
+
   /** The reply's `ok` and `error`, once every byte has been pushed. */
   finish(): ExecReplyHead {
     if (!this.failed && this.s === S.Literal) this.endLiteral();
@@ -254,33 +275,30 @@ export function scanExecReply(json: Uint8Array): ExecReplyHead {
   return s.finish();
 }
 
+/** The answer's opening, before the guest's reply. */
+export const ANSWER_PREFIX = new TextEncoder().encode('{"result":');
+
 /**
- * The three parts of /exec's answer around a scanned raw reply. `extra` is
- * spread after `error`, as the small path spreads clampEcho.
+ * The answer's close, after the guest's reply: c.json({ result, error:
+ * result.ok ? undefined : result.error, ...extra }) drops undefined members.
  */
-export function execAnswerParts(head: ExecReplyHead, json: Uint8Array, extra: Record<string, unknown>): [Uint8Array, Uint8Array, Uint8Array] {
-  // c.json({ result, error: result.ok ? undefined : result.error, ...extra }): undefined members are dropped.
+export function answerTail(head: ExecReplyHead, extra: Record<string, unknown>): Uint8Array {
   let tail = '';
   if (!head.ok && head.error !== undefined) tail += `,"error":${JSON.stringify(head.error)}`;
   for (const [k, v] of Object.entries(extra)) if (v !== undefined) tail += `,${JSON.stringify(k)}:${JSON.stringify(v)}`;
-  const enc = new TextEncoder();
-  return [enc.encode('{"result":'), json, enc.encode(`${tail}}`)];
+  return new TextEncoder().encode(`${tail}}`);
 }
-
-const VIEW_BYTES = 1024 * 1024;
 
 /** How much a window may fall short of the floor: the bytes Bun's sink pulls ahead in one burst. */
 const RATE_SLACK_BYTES = 4 * 1024 * 1024;
 
-type WriterOpts = { minBytesPerS?: number; windowMs?: number; now?: () => number; timer?: boolean };
+type RateOpts = { minBytesPerS?: number; windowMs?: number; now?: () => number; timer?: boolean };
 
 /**
- * Hands out a reply's parts as views of at most 1 MiB of their own buffers,
- * one at a time as the client takes them; never a copy. A client that takes
- * too little over EXEC_REPLY_RATE_WINDOW_MS (or nothing: gone, or a response
- * built and never sent) gets `onSlow` once: the caller cuts the response and
- * releases the reply, which would otherwise hold up to 256 MiB of the budget
- * for as long as the connection stays open.
+ * The minimum rate a client reads a large reply at. A client that takes too
+ * little over EXEC_REPLY_RATE_WINDOW_MS (or nothing: gone, or a response built
+ * and never sent) gets `onSlow` once; the caller cuts the response, which
+ * stops the host and the guest too.
  *
  * "Too little" is the floor (EXEC_REPLY_MIN_BYTES_PER_S) over the window less
  * a slack of RATE_SLACK_BYTES (at most half of it): Bun's sink pulls in bursts
@@ -288,9 +306,7 @@ type WriterOpts = { minBytesPerS?: number; windowMs?: number; now?: () => number
  * a burst. At the defaults a client is cut below 26 MiB in 30 s, about
  * 0.87 MiB/s sustained; one reading at 1 MiB/s, in bursts, is never cut.
  */
-export class PartsWriter {
-  private idx = 0;
-  private off = 0;
+export class RateWatch {
   private sent = 0;
   private marks: Array<[number, number]> = [];
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -299,7 +315,7 @@ export class PartsWriter {
   private readonly now: () => number;
   private stopped = false;
 
-  constructor(private parts: Uint8Array[], private onSlow: () => void, opts: WriterOpts = {}) {
+  constructor(private onSlow: () => void, opts: RateOpts = {}) {
     this.min = opts.minBytesPerS ?? EXEC_REPLY_MIN_BYTES_PER_S;
     this.windowMs = opts.windowMs ?? EXEC_REPLY_RATE_WINDOW_MS;
     this.now = opts.now ?? Date.now;
@@ -309,6 +325,9 @@ export class PartsWriter {
       this.timer.unref?.();
     }
   }
+
+  /** `n` more bytes taken by the client. */
+  add(n: number): void { this.sent += n; }
 
   /** One look at the rate (the timer's tick; a test calls it with its own clock). */
   check(): void {
@@ -326,51 +345,87 @@ export class PartsWriter {
     }
   }
 
-  /** The next view, or null when everything has been handed out. */
-  next(): Uint8Array | null {
-    while (this.idx < this.parts.length && this.off >= this.parts[this.idx].length) { this.idx++; this.off = 0; }
-    if (this.idx >= this.parts.length) return null;
-    const part = this.parts[this.idx];
-    const from = this.off;
-    this.off = Math.min(part.length, from + VIEW_BYTES);
-    this.sent += this.off - from;
-    return part.subarray(from, this.off);
-  }
-
-  /** No more watching, and the parts are let go. Idempotent. */
+  /** No more watching. Idempotent. */
   stop(): void {
     this.stopped = true;
     clearInterval(this.timer);
-    this.parts = [];
+  }
+}
+
+/** A large reply as it arrives (invmAgent.ts StreamedExecReply's shape, without the import). */
+export type ReplySource = { body: ReadableStream<Uint8Array>; head: Promise<ExecReplyHead> };
+
+/**
+ * One large reply on its way to the client: the prefix, then the reply's
+ * chunks as `next()` is called (each read from the host only then), then the
+ * tail. A client slower than the floor gets `onSlow`; `cancel()` stops the
+ * reply at its source (the fetch to the host, so the host and the guest stop).
+ */
+export class ReplyPipe {
+  private stage = 0;
+  private reader: { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(reason?: unknown): Promise<void> };
+  private watch: RateWatch;
+
+  constructor(private reply: ReplySource, private extra: Record<string, unknown>, onSlow: () => void, opts?: RateOpts) {
+    this.reader = reply.body.getReader();
+    this.watch = new RateWatch(onSlow, opts);
+  }
+
+  /** The next bytes for the client, or null once the answer is whole. Throws when the reply was cut or turned invalid. */
+  async next(): Promise<Uint8Array | null> {
+    if (this.stage === 0) { this.stage = 1; this.watch.add(ANSWER_PREFIX.length); return ANSWER_PREFIX; }
+    if (this.stage === 1) {
+      const { value, done } = await this.reader.read();
+      if (!done && value) { this.watch.add(value.length); return value; }
+      this.stage = 2;
+      const tail = answerTail(await this.reply.head, this.extra);
+      this.watch.add(tail.length);
+      return tail;
+    }
+    this.watch.stop();
+    return null;
+  }
+
+  /** Stop: the reply's source is cancelled (the host and the guest stop sending). Idempotent. */
+  cancel(reason?: unknown): void {
+    this.watch.stop();
+    this.reader.cancel(reason).catch(() => {});
   }
 }
 
 /**
- * The response body of a large reply on the synchronous path: `parts` as
- * views, one per pull. `settle` runs exactly once: false once the last byte is
- * taken, true when the client cancels or reads too slowly (the stream is then
- * errored, which ends the response).
+ * The response body of a large reply on the synchronous path: a ReplyPipe,
+ * one piece per pull. `settle` runs exactly once: false once the answer is
+ * whole, true when the client cancels, reads too slowly, or the reply was cut
+ * or turned invalid (the stream then errors, which aborts the response).
  */
-export function largeReplyBody(parts: Uint8Array[], settle: (failed: boolean) => void): ReadableStream<Uint8Array> {
+export function largeReplyBody(reply: ReplySource, extra: Record<string, unknown>, settle: (failed: boolean) => void, opts?: RateOpts): ReadableStream<Uint8Array> {
   let settled = false;
   let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
   const finish = (failed: boolean) => {
     if (settled) return;
     settled = true;
-    writer.stop();
     try { settle(failed); } catch (e) { console.error('[exec] large reply settle threw:', (e as Error)?.stack ?? e); }
   };
-  const writer = new PartsWriter(parts, () => {
+  const pipe = new ReplyPipe(reply, extra, () => {
+    pipe.cancel(new Error('the client read below the minimum rate'));
     try { ctrl?.error(new Error('the client read the exec reply below the minimum rate')); } catch { /* already over */ }
     finish(true);
-  });
+  }, opts);
   return new ReadableStream<Uint8Array>({
     start(c) { ctrl = c; },
-    pull(c) {
-      const v = writer.next();
-      if (v) c.enqueue(v);
-      else { c.close(); finish(false); }
+    async pull(c) {
+      try {
+        const v = await pipe.next();
+        if (settled) return;
+        if (v) c.enqueue(v);
+        else { c.close(); finish(false); }
+      } catch (e) {
+        pipe.cancel(e);
+        try { c.error(e); } catch { /* already over */ }
+        finish(true);
+      }
     },
-    cancel() { finish(true); },
+    cancel(reason) { pipe.cancel(reason); finish(true); },
   }, { highWaterMark: 0 });
 }

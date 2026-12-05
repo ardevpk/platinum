@@ -7,7 +7,9 @@ import { expect, test } from 'bun:test';
 
 // The read-rate window, shortened for the slow-reader case (read at import).
 process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS = '300';
-const { execAnswerParts, ExecReplyInvalid, ExecReplyScanner, largeReplyBody, PartsWriter, scanExecReply } = await import('./execLargeReply');
+const { ANSWER_PREFIX, answerTail, ExecReplyInvalid, ExecReplyScanner, largeReplyBody, RateWatch, scanExecReply } = await import('./execLargeReply');
+/** The answer's three parts around a whole reply: what the pipe writes, piece by piece. */
+const execAnswerParts = (head: { ok: unknown; error: unknown }, json: Uint8Array, extra: Record<string, unknown>) => [ANSWER_PREFIX, json, answerTail(head, extra)];
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const spliced = (parts: Uint8Array[]) => {
@@ -112,43 +114,63 @@ test('a 171 MiB stdout is validated in one linear pass, in 64 KiB pushes as it a
   expect(ms).toBeLessThan(3000);
 });
 
-test('the answer goes out as views of the reply, at most 1 MiB each, settled once when it is all taken', async () => {
-  const json = new Uint8Array(5 * 1024 * 1024 + 9);
-  json.set(enc('{"ok":true,"stdout":"'));
-  json.fill(0x41, 21, json.length - 2);
-  json.set(enc('"}'), json.length - 2);
-  const parts = execAnswerParts(scanExecReply(json), json, {});
+/** A reply source as invmAgent.ts hands it over: chunks, then its head. */
+const source = (chunks: Uint8Array[], head = { ok: true, error: undefined as unknown }, failAt = -1) => {
+  let i = 0;
+  let cancelled = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (i === failAt) { c.error(new Error('cut off')); return; }
+      if (i < chunks.length) c.enqueue(chunks[i++]); else c.close();
+    },
+    cancel() { cancelled++; },
+  }, { highWaterMark: 0 });
+  return { src: { body, head: Promise.resolve(head) }, cancelled: () => cancelled };
+};
+
+test('the answer is the prefix, the reply as it comes, then the tail; settled once when whole', async () => {
+  const chunks = [enc('{"ok":false,"stdout":"ab'), enc('cd","error":"e"'), enc(',"exit_code":1}')];
+  const { src } = source(chunks, { ok: false, error: 'e' });
   const settled: boolean[] = [];
   const seen: Uint8Array[] = [];
-  for await (const c of largeReplyBody(parts, (f) => settled.push(f)) as any) seen.push(c);
-  expect(seen.filter((c) => c.buffer === json.buffer).length).toBe(6);
-  for (const c of seen) expect(c.byteLength).toBeLessThanOrEqual(1024 * 1024);
-  expect(spliced(seen)).toBe(spliced(parts));
+  for await (const c of largeReplyBody(src, { timeout_ms: 5 }, (f) => settled.push(f)) as any) seen.push(c);
+  expect(seen[1]).toBe(chunks[0]); // passed on as it came, never copied
+  const text = spliced(seen);
+  expect(JSON.parse(text)).toEqual({ result: { ok: false, stdout: 'abcd', error: 'e', exit_code: 1 }, error: 'e', timeout_ms: 5 });
   expect(settled).toEqual([false]);
 });
 
-test('a client that cancels settles it once, as failed', async () => {
-  const json = enc('{"ok":true,"stdout":"AAAA"}');
+test('a reply cut partway errors the response (never a whole-looking answer) and settles it as failed', async () => {
+  const { src } = source([enc('{"ok":true,"stdout":"ab'), enc('cd')], undefined, 2);
   const settled: boolean[] = [];
-  const body = largeReplyBody(execAnswerParts(scanExecReply(json), json, {}), (f) => settled.push(f));
-  const r = body.getReader();
+  const r = largeReplyBody(src, {}, (f) => settled.push(f)).getReader();
+  await r.read(); await r.read(); await r.read();
+  await expect(r.read()).rejects.toThrow('cut off');
+  expect(settled).toEqual([true]);
+});
+
+test('a client that cancels stops the reply at its source and settles it once, as failed', async () => {
+  const { src, cancelled } = source([enc('{"ok":true,"stdout":"AAAA"}')]);
+  const settled: boolean[] = [];
+  const r = largeReplyBody(src, {}, (f) => settled.push(f)).getReader();
   await r.read();
   await r.cancel();
   await r.cancel().catch(() => {});
   expect(settled).toEqual([true]);
+  expect(cancelled()).toBe(1);
 });
 
-test('a client that stops reading is cut and settled after the read-rate window (300 ms here, 30 s by default)', async () => {
-  const json = new Uint8Array(8 * 1024 * 1024);
-  json.set(enc('{"ok":true,"stdout":"'));
-  json.fill(0x41, 21, json.length - 2);
-  json.set(enc('"}'), json.length - 2);
+test('a client that stops reading is cut after the read-rate window (300 ms here, 30 s by default), and the source stopped', async () => {
+  const big = new Uint8Array(1024 * 1024).fill(0x41);
+  const chunks = [enc('{"ok":true,"stdout":"'), ...Array.from({ length: 8 }, () => big), enc('"}')];
+  const { src, cancelled } = source(chunks);
   const settled: boolean[] = [];
-  const r = largeReplyBody(execAnswerParts(scanExecReply(json), json, {}), (f) => settled.push(f)).getReader();
-  await r.read();   // one slice, then nothing
+  const r = largeReplyBody(src, {}, (f) => settled.push(f)).getReader();
+  await r.read();   // one piece, then nothing
   const t0 = Date.now();
   while (!settled.length && Date.now() - t0 < 3000) await Bun.sleep(20);
   expect(settled).toEqual([true]);
+  expect(cancelled()).toBe(1);
   await expect(r.read()).rejects.toThrow('minimum rate');
 });
 
@@ -178,10 +200,10 @@ test('a client reading at the floor in bursts is never cut; one at half of it is
   const run = (burstMiB: number) => {
     let now = 0;
     let cut = 0;
-    const w = new PartsWriter([new Uint8Array(400 * MiB)], () => { cut++; }, { minBytesPerS: MiB, windowMs: 30_000, now: () => now, timer: false });
+    const w = new RateWatch(() => { cut++; }, { minBytesPerS: MiB, windowMs: 30_000, now: () => now, timer: false });
     for (let t = 0; t <= 180_000 && !cut; t += 1000) {
       now = t;
-      if (t % 4000 === 0) for (let k = 0; k < burstMiB; k++) w.next();
+      if (t % 4000 === 0) w.add(burstMiB * MiB);
       w.check();
     }
     w.stop();

@@ -114,7 +114,9 @@ Platinum can raise the output cap of `exec` for one organization, up to 256 MiB.
 
 The higher cap applies to `exec` only. `run-code`, `files` replies and managed process logs keep their limits. Output over the organization's cap fails with `413 output_too_large`, and `max_bytes` holds that cap.
 
-Large replies share a memory budget on each control plane and host. One organization holds at most half of it, or its own limit when that is larger, and at most two large results at once. Results of 16 MiB or less never count. When there is no room, the call fails with `503 exec_output_budget_exhausted`. `command_ran: false` means the command did not run, so send it again after `Retry-After`.
+A result over 16 MiB streams to the client as the sandbox sends it. The response is `200` as soon as the result starts. If the result breaks off before its end, the connection closes before a complete body arrives. The command has run, so sending the call again runs it again.
+
+Each control plane and host streams a limited number of large results at once. At that limit, a call fails with `503 exec_output_budget_exhausted` and `command_ran: false`. The command did not run, so send it again after `Retry-After`. Results of 16 MiB or less never count.
 
 Read a large result at 1 MiB/s or faster. A client that reads less than 26 MiB in 30 s is cut off, and the result is lost.
 
@@ -218,7 +220,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 | `413` | `output_too_large` | `stdout` and `stderr` passed 16 MiB. The command has run. `max_bytes` holds the limit. |
 | `413` | `code_too_large` | The code sent to a `context` is over 64 KiB. |
 | `429` | `rate_limited` | Over 50 calls per second. Retry after `Retry-After`. |
-| `503` | `exec_output_budget_exhausted` | An organization with a raised output cap: too many large replies are in memory. `command_ran` says whether the command ran. |
+| `502` | `exec_reply_cut` | An organization with a raised output cap: the result broke off before the response started. The command has run. |
+| `503` | `exec_output_budget_exhausted` | An organization with a raised output cap: too many large results are streaming. The command did not run. |
 | `504` | `exec_timeout` | The sandbox did not answer in time. The command can still be running, so check before you send it again. |
 
 An `exec` call with [long commands](#run-a-command-for-up-to-290-s) has already sent `200`. It reports these errors in the body, with the same `code`.

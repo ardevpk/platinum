@@ -169,3 +169,42 @@ func TestExecCappedLargeReplyHoldsAboutItsSize(t *testing.T) {
 		t.Fatalf("a %d B reply allocated %d B, more than 1.5x its size", n, alloc)
 	}
 }
+
+// A host that stops reading a large reply (its control plane cut the client
+// off) closes the connection: the agent stops writing at once and lets the
+// reply go, never blocking on a reader that is gone.
+func TestExecCappedStopsWhenTheHostGoesAway(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "s")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if c, err := ln.Accept(); err == nil {
+			handle(c)
+		}
+	}()
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	b, _ := json.Marshal(map[string]any{"op": "exec", "cmd": []string{"sh", "-c", "head -c 67108864 /dev/zero | tr '\\0' a"}, "timeout_ms": 30000, "max_output_bytes": 128 << 20})
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(b)))
+	if _, err := c.Write(append(hdr[:], b...)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.ReadFull(c, make([]byte, 1<<20)); err != nil {
+		t.Fatalf("read the reply's first MiB: %v", err)
+	}
+	_ = c.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the agent kept writing to a host that had gone away")
+	}
+}
