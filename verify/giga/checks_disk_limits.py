@@ -97,7 +97,7 @@ def parse_host_view(out):
 def _host_view(ctx, sid):
     """The host agent's disk flag and the root disk's CH limiter, or (None, None) without host access."""
     cmd = ("P=$(systemctl show -p MainPID --value platinum-host-agent); "
-           "sudo -n tr '\\0' '\\n' < /proc/$P/environ | grep -E '^PT_VM_DISK_MBPS=' ; "
+           "sudo -n cat /proc/$P/environ | tr '\\0' '\\n' | grep -E '^PT_VM_DISK_MBPS=' ; "
            f"sudo -n curl -s --max-time 5 --unix-socket /var/platinum/data/vms/{sid}/api.sock http://localhost/api/v1/vm.info")
     try:
         return parse_host_view(g.host_ssh(cmd, timeout=60, ctx=ctx, sid=sid))
@@ -137,6 +137,10 @@ def org_disk_allowance(ctx):
             ctx.note(f"no host access: {mbps} MB/s recorded, the host's own disk limit unknown")
             return
         ctx.metric("host_disk_mbps_flag", host_mbps or 0)
+        # The org's limiter replaces the host's whether or not the host limits disk: judge it whenever it was read.
+        if bucket is not None and bucket != GRANT_MBPS * 1_000_000:
+            raise Fail(f"root disk limiter {bucket} bytes/s, wanted the org's {GRANT_MBPS * 1_000_000} "
+                       f"(host PT_VM_DISK_MBPS={host_mbps or 'unset'})")
         if not host_mbps:
             ctx.note(f"the host does not limit disk (PT_VM_DISK_MBPS unset): {mbps} MB/s recorded; root disk bucket {bucket}")
             return

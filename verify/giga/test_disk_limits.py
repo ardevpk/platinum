@@ -101,6 +101,21 @@ class OrgDiskAllowance(unittest.TestCase):
         self.assertEqual(len(patches), 2)
         self.assertTrue(ctx.notes and "does not limit disk" in ctx.notes[0])
 
+    def test_unlimited_host_still_judges_the_limiter(self):
+        # A host without PT_VM_DISK_MBPS must still carry the org's 2000 MB/s limiter: before, the check
+        # returned a pass on such a host without ever looking at it.
+        _, err = run(FakeCtx(NS(900)), host_out=INFO(200_000_000))
+        self.assertIsInstance(err, Fail)
+
+    def test_the_host_flag_is_read_as_root(self):
+        # `sudo -n tr ... < /proc/$P/environ` opens the file as the login user, which cannot read the agent's
+        # environ, so the flag was never seen. The read itself must run under sudo.
+        seen = []
+        with mock.patch.object(dl.g, "host_ssh", lambda cmd, **k: seen.append(cmd) or LIMITED):
+            dl._host_view(FakeCtx(NS(900)), "sbx_x")
+        self.assertIn("sudo -n cat /proc/$P/environ", seen[0])
+        self.assertNotIn("< /proc/$P/environ", seen[0])
+
     def test_stored_value_is_put_back(self):
         patches, err = run(FakeCtx(NS(900)), stored=800)
         self.assertIsNone(err)
