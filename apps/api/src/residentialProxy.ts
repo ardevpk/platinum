@@ -95,6 +95,18 @@ export function residentialSessionKey(sandboxId: string, opts: ResidentialOption
   return createHash('sha256').update(seed).digest('hex').slice(0, 16);
 }
 
+/**
+ * One candidate session of a browser's exit race (browsers/exitRace.ts): the `index`-th of
+ * the sessions raced for browser `browserId`, in the same 16-hex shape as
+ * residentialSessionKey, so each provider takes it as it takes any session. Seeded by the
+ * browser, which exists before its sandbox does: the race starts before the sandbox create.
+ * The winner is recorded on the sandbox (residentialGrants.ts RESIDENTIAL_EXIT_KEY) and
+ * replaces the sandbox's own key in every grant of it.
+ */
+export function exitRaceSessionKey(browserId: string, index: number): string {
+  return createHash('sha256').update(`pt-resi-race:${browserId}#${index}`).digest('hex').slice(0, 16);
+}
+
 /** IPRoyal's form of the session key: its first 8 characters, the session every
  *  running IPRoyal sandbox already has. */
 export function residentialSessionId(sandboxId: string, opts: ResidentialOptions): string {

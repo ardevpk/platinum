@@ -6,7 +6,7 @@ import { BrowserCompatError, NativeFieldUnsupported, unsupported } from './error
 import { BOOK, book } from './mapping';
 import { createHash } from 'node:crypto';
 import { ulid } from 'ulid';
-import type { AuthCtx, BrowserBackend, ListPage, NativeBrowser, NativeCreate, OptionalNativeField } from './types';
+import type { AuthCtx, BrowserBackend, ListPage, NativeBrowser, NativeCreate, NativeProfile, OptionalNativeField } from './types';
 
 /** The vendor's name for each optional native field it can send, for the refusal's message. */
 export type FieldNames = Partial<Record<OptionalNativeField, string>>;
@@ -34,6 +34,10 @@ export async function createSession(
     /** The vendor's region name when it was mapped to another Platinum one: a region refusal
      *  names both. */
     regionAsked?: string;
+    /** Optional fields in `body` only because they are the vendor's own default, not the
+     *  caller's ask (Browser Use solves CAPTCHAs unless told not to, Anchor records unless told
+     *  not to): a deployment that does not serve one makes the browser without it. */
+    soft?: OptionalNativeField[];
   },
 ): Promise<NativeBrowser & { cdp_url: string }> {
   try {
@@ -49,20 +53,30 @@ export async function createSession(
 
 async function createOnce(
   backend: BrowserBackend, body: NativeCreate,
-  opts: { idempotencyKey?: string; fieldNames: FieldNames; beforeReleasePersist?: () => void },
+  opts: { idempotencyKey?: string; fieldNames: FieldNames; beforeReleasePersist?: () => void; soft?: OptionalNativeField[] },
 ): Promise<NativeBrowser & { cdp_url: string }> {
-  const asked = body.persist && body.profile_id
+  let asked: NativeCreate = body.persist && body.profile_id
     ? { ...body, metadata: { ...body.metadata, [BOOK.persist]: 'native' } }
     : body;
-  try {
-    return await backend.create(asked, opts);
-  } catch (e) {
-    if (!(e instanceof NativeFieldUnsupported)) throw e;
-    const other = e.fields.find((f) => f !== 'persist');
-    if (other) throw unsupported(opts.fieldNames[other] ?? other, NOT_YET[other]);
-    opts.beforeReleasePersist?.();
-    const { persist: _persist, ...rest } = asked;
-    return await backend.create({ ...rest, metadata: { ...rest.metadata, [BOOK.persist]: 'release' } }, opts);
+  // Each pass drops at least one field, so this ends within OPTIONAL_NATIVE_FIELDS passes.
+  for (;;) {
+    try {
+      return await backend.create(asked, opts);
+    } catch (e) {
+      if (!(e instanceof NativeFieldUnsupported)) throw e;
+      const soft = new Set(opts.soft ?? []);
+      const other = e.fields.find((f) => f !== 'persist' && !soft.has(f));
+      if (other) throw unsupported(opts.fieldNames[other] ?? other, NOT_YET[other]);
+      const next: NativeCreate = { ...asked };
+      for (const f of e.fields) if (soft.has(f)) delete next[f];
+      if (e.fields.includes('persist') && next.persist) {
+        opts.beforeReleasePersist?.();
+        delete next.persist;
+        next.metadata = { ...next.metadata, [BOOK.persist]: 'release' };
+      }
+      if (!e.fields.some((f) => next[f] === undefined && asked[f] !== undefined)) throw e;
+      asked = next;
+    }
   }
 }
 
@@ -175,4 +189,78 @@ export async function sessionProfile(
 export async function connectUrlFor(backend: BrowserBackend, b: NativeBrowser & { cdp_url: string }, sessionSeconds: number): Promise<string> {
   if (sessionSeconds <= 3600) return b.cdp_url;
   return (await backend.cdpUrl(b.id, Math.min(sessionSeconds, 86400))).cdp_url;
+}
+
+/** Walks the native profile list (newest first) page by page, `keep`ing rows, until `want` are
+ *  kept or the scan cap is read; charged and capped as walkList is. */
+export async function walkProfiles(
+  backend: BrowserBackend,
+  opts: { metadata?: Record<string, string>; keep?: (p: NativeProfile) => boolean; want: number; scanMax?: number; chargePage?: () => void },
+): Promise<{ rows: NativeProfile[]; more: boolean; capped: boolean }> {
+  const scanMax = Math.min(opts.scanMax ?? SCAN_MAX, SCAN_MAX);
+  const rows: NativeProfile[] = [];
+  let offset = 0;
+  for (;;) {
+    if (offset > 0) opts.chargePage?.();
+    const page = await backend.listProfiles({ limit: LIST_PAGE, offset, metadata: opts.metadata });
+    for (const r of page) {
+      if (opts.keep && !opts.keep(r)) continue;
+      if (rows.length === opts.want) return { rows, more: true, capped: false };
+      rows.push(r);
+    }
+    offset += page.length;
+    if (page.length < LIST_PAGE) return { rows, more: false, capped: false };
+    if (offset >= scanMax) return { rows, more: true, capped: true };
+  }
+}
+
+/** The profile with this native name (names are unique in an org), or null. A lookup by name
+ *  walks the list (charged and capped as any walk); one past the cap is not found. */
+export async function profileByName(backend: BrowserBackend, name: string, chargePage?: () => void): Promise<NativeProfile | null> {
+  return (await walkProfiles(backend, { keep: (p) => p.name === name, want: 1, chargePage })).rows[0] ?? null;
+}
+
+/**
+ * Every row a list keeps, for a vendor list that pages by number, counts a total or sorts its own
+ * way: at most SCAN_MAX native rows are read (`capped` then), each page past the first charged.
+ */
+export async function allSessions(
+  backend: BrowserBackend, opts: { metadata?: Record<string, string>; keep?: (b: NativeBrowser) => boolean; chargePage?: () => void },
+): Promise<{ rows: NativeBrowser[]; capped: boolean }> {
+  const { rows, capped, more } = await walkList(backend, { ...opts, want: SCAN_MAX });
+  return { rows, capped: capped || more };
+}
+
+/**
+ * A profile a vendor call makes, made once however often the call is retried: with an
+ * Idempotency-Key (Stainless SDKs send one on every POST and keep it across their retries) it is
+ * tagged with a hash of the caller and the key, and a retry finds it by the tag instead of making
+ * a second one; a named one whose name a racing retry took is found the same way. `made`: this
+ * call made it (to delete it if what it was made for then fails).
+ */
+export async function idempotentProfile(
+  backend: BrowserBackend, auth: AuthCtx, idempotencyKey: string | undefined,
+  want: { name?: string; prefix: string; metadata?: Record<string, string> },
+): Promise<{ profile: NativeProfile; made: boolean }> {
+  if (!idempotencyKey) {
+    return { profile: await backend.createProfile({ name: want.name ?? `${want.prefix}-${ulid().toLowerCase()}`, metadata: want.metadata ?? {} }), made: true };
+  }
+  const tag = createHash('sha256').update(`${auth.apiKeyId ?? auth.userId ?? 'org'}\n${want.prefix}\n${idempotencyKey}`).digest('hex').slice(0, 32);
+  const find = async () => (await backend.listProfiles({ limit: 1, metadata: { [BOOK.idempotency]: tag } }))[0];
+  const found = await find();
+  if (found) return { profile: found, made: false };
+  try {
+    const metadata = { ...want.metadata, [BOOK.idempotency]: tag };
+    return { profile: await backend.createProfile({ name: want.name ?? `${want.prefix}-${tag}`, metadata }), made: true };
+  } catch (e) {
+    if (!(e instanceof BrowserCompatError) || e.code !== 'name_taken') throw e;
+    const raced = await find();
+    if (!raced) throw e;
+    return { profile: raced, made: false };
+  }
+}
+
+/** One page of `rows` by number (1-based). */
+export function pageOf<T>(rows: T[], page: number, size: number): T[] {
+  return rows.slice((page - 1) * size, page * size);
 }

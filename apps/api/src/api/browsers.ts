@@ -4,7 +4,8 @@
 
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { browserProfilesRoute } from './browserProfiles';
+import { accountsOff, accountsOn, browserProfilesRoute } from './browserProfiles';
+import { checkNotHeld, holdExclusive, releaseExclusive } from '../browsers/profileLease';
 import { browserFilesRoute } from './browserFiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { browserExtensionsRoute } from './browserExtensions';
@@ -24,8 +25,10 @@ import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
 import { MetadataBody, metadataFilter, reservedMetadataKeys, reservedMetadataRefusal } from '../browsers/metadata';
+import { START_URL_MAX_LENGTH } from '../browsers/startUrl';
 import { deleteRecording, getRecording, listRecordings } from '../browsers/recordings';
 import { internalAuth } from '../internalRequest';
+import { CaptchaBody, ManualSolveBody, captchaSettingsFrom } from '../browsers/captchaBody';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
@@ -47,6 +50,9 @@ const CreateFields = z.object({
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  // true (with profile_id): this browser holds the profile until it is deleted, and every other
+  // create from it is refused (browsers/profileLease.ts). Behind the org's browserAccounts grant.
+  exclusive: z.boolean().optional(),
   // "restricted": CDP clients can drive pages but not read cookies (browsers/guest/cdp-filter.cjs).
   cdp_access: z.enum(['full', 'restricted']).optional(),
   // true: CDP clients get the page's console calls and uncaught errors, and pages can tell a
@@ -60,12 +66,18 @@ const CreateFields = z.object({
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
   headful: z.boolean().optional(),
+  // The start tab opens it before the create answers (browsers/startUrl.ts): http(s), at most
+  // START_URL_MAX_LENGTH characters; with restricted CDP, the public web only (checked in createBrowser).
+  start_url: z.string().min(1).max(START_URL_MAX_LENGTH).refine((u) => /^https?:\/\//i.test(u), { message: 'must be an http or https URL' }).optional(),
   // Sign every request the browser sends (browsers/webBotAuth.ts); widened below to take an org key.
   web_bot_auth: z.boolean().optional(),
   // The browser clicks Cloudflare Turnstile and challenge checkboxes itself (browsers/guest/captcha-solver.cjs).
   solve_captchas: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
+  // CAPTCHA solving (browsers/captcha.ts): "auto" (the browser solves what it meets), "manual"
+  // (POST /:id/captcha/solve), "off". Granted per org (limits.org_overrides[org].captchaSolving).
+  captcha: CaptchaBody.optional(),
   // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
   record: z.boolean().optional(),
   // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
@@ -98,7 +110,7 @@ const bad = (c: any, e: z.ZodError) =>
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
 function refusal(c: any, e: BrowserError) {
   if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
-  return c.json({ error: e.message, code: e.code }, e.status as any);
+  return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
 }
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
@@ -158,7 +170,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, extensions: extensionIds, credentials, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, extensions: extensionIds, credentials, exclusive, captcha, ...input } = parsed.data;
+      if (exclusive !== undefined && !accountsOn(auth)) return accountsOff(c, 'exclusive');
+      if (exclusive && !profile_id) return c.json({ error: 'exclusive: holds a profile, so it needs a profile_id', code: 'bad_request' }, 400);
       // Saved logins ship off: an org without the grant may not name any.
       if (credentials && !credentialsOn(auth)) throw new BrowserError(403, NOT_ENABLED.code, NOT_ENABLED.error);
       // Credentials sign in where no CDP client can see (browsers/credentialGuest.ts), which only a
@@ -194,9 +208,19 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Its pinned machine (fingerprint.ts Machine) comes from the same read: the create's own
       // fingerprint.platform still wins over it for this browser.
       const { pin, sealed, prepare } = profile_id ? await profileLoader(auth, profile_id) : { pin: null, sealed: false, prepare: undefined };
+      // One browser per held profile (browsers/profileLease.ts). Only an org with the grant can hold one.
+      if (profile_id && !exclusive && accountsOn(auth)) await checkNotHeld(auth.orgId, profile_id);
+      let claimed: string | undefined;
+      const claim = exclusive ? async (bid: string) => { await holdExclusive(auth.orgId, profile_id!, bid); claimed = bid; } : undefined;
+      const release = () => claimed ? releaseExclusive(auth.orgId, claimed)
+        .catch((e) => console.warn(`[browsers] hold of ${claimed} not released: ${(e as Error).message}`)) : undefined;
       // The request's own signal: a create without an Idempotency-Key whose client disconnects
       // before it answers is stopped and leaves nothing behind (browsers/service.ts abandon).
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds, sealed }, idemKey, c.req.raw.signal));
+      let out: Awaited<ReturnType<typeof createBrowser>>;
+      try { out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds, sealed, claim, captcha: captchaSettingsFrom(captcha) }, idemKey, c.req.raw.signal)); }
+      catch (e) { await release(); throw e; }
+      // A create with the same Idempotency-Key won the insert: this one made nothing, so holds nothing.
+      if (claimed && out.body?.id !== claimed) await release();
       await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
     } catch (e) {
@@ -304,6 +328,27 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return res;
   })
 
+  // CAPTCHA solving (browsers/captcha.ts), loaded on use: what the browser solved and spent, and
+  // one manual pass of its agent over the open pages.
+  .get('/:id/captcha', (c) => answer(c, async () => {
+    const [{ captchaRow }, { captchaReport }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
+    const row = await captchaRow(c.get('auth'), c.req.param('id'));
+    return captchaReport(row, Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200));
+  }))
+  .post('/:id/captcha/solve', async (c) => {
+    const id = c.req.param('id');
+    const parsed = ManualSolveBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return bad(c, parsed.error);
+    const res = await held(c, () => answer(c, async () => {
+      const [{ captchaRow }, { CaptchaError, manualSolve }] = await Promise.all([import('../browsers/service'), import('../browsers/captcha')]);
+      const row = await captchaRow(c.get('auth'), id);
+      try { return await manualSolve(row, parsed.data); }
+      catch (e) { if (e instanceof CaptchaError) throw new BrowserError(e.status, e.code, e.message); throw e; }
+    }));
+    await audit(c, 'browser.captcha_solve', on(id, res.status < 400));
+    return res;
+  })
+
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');
     const res = await answer(c, () => pauseBrowser(c.get('auth'), id));
@@ -331,6 +376,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id', async (c) => {
     const id = c.req.param('id');
     const res = await answer(c, () => deleteBrowser(c.get('auth'), id));
+    // The profile it held (exclusive: true) is free again. Only an org with the grant can hold one.
+    if (res.status < 400 && accountsOn(c.get('auth'))) {
+      await releaseExclusive(c.get('auth').orgId, id).catch((e) => console.warn(`[browsers] hold of ${id} not released: ${(e as Error).message}`));
+    }
     await audit(c, 'browser.delete', on(id, res.status < 400));
     return res;
   });

@@ -20,8 +20,7 @@ function app() {
 }
 
 afterEach(() => {
-  __setConfigValueForTest(K.COMPAT_BROWSERBASE_ENABLED, undefined);
-  __setConfigValueForTest(K.COMPAT_STEEL_ENABLED, undefined);
+  for (const v of VENDORS) __setConfigValueForTest(v.flag, undefined);
 });
 
 describe('mount', () => {
@@ -47,6 +46,24 @@ describe('mount', () => {
     expect([st.status, await st.json()]).toEqual([200, { sessions: [], nextCursor: null }]);
   });
 
+  test('the newer vendors: each on its own flag, under the path its SDK appends, by its own header', async () => {
+    for (const v of VENDORS) __setConfigValueForTest(v.flag, true);
+    const a = app();
+    const calls: [string, Record<string, string>, unknown][] = [
+      ['/compat/kernel/browsers', { authorization: 'Bearer pt_live_ok' }, []],
+      ['/compat/browser-use/api/v4/browsers', { 'x-browser-use-api-key': 'pt_live_ok' }, { items: [], totalItems: 0, pageNumber: 1, pageSize: 10 }],
+      ['/compat/hyperbrowser/api/sessions', { 'x-api-key': 'pt_live_ok' }, { sessions: [], totalCount: 0, page: 1, perPage: 10 }],
+      ['/compat/anchor/v1/sessions', { 'anchor-api-key': 'pt_live_ok' }, { data: { sessions: [], total: 0, page: 1, total_pages: 0 } }],
+    ];
+    for (const [path, headers, body] of calls) {
+      const r = await a.request(path, { headers });
+      expect({ path, status: r.status, body: await r.json() }).toEqual({ path, status: 200, body });
+    }
+    __setConfigValueForTest(K.COMPAT_ANCHOR_ENABLED, false);
+    expect((await a.request('/compat/anchor/v1/sessions', { headers: { 'anchor-api-key': 'pt_live_ok' } })).status).toBe(404);
+    expect((await a.request('/compat/kernel/browsers', { headers: { authorization: 'Bearer pt_live_ok' } })).status).toBe(200);
+  });
+
   test('the flags default on for the Dev lane only', () => {
     const dev = (process.env.PT_SENTRY_ENV ?? '').trim().toLowerCase() === 'dev';
     for (const v of VENDORS) {
@@ -56,7 +73,9 @@ describe('mount', () => {
   });
 
   test('the public OpenAPI leaves every vendor surface out', () => {
-    expect(compatBrowserPrefixes()).toEqual(['/compat/browserbase', '/compat/steel']);
+    expect(compatBrowserPrefixes()).toEqual([
+      '/compat/browserbase', '/compat/steel', '/compat/kernel', '/compat/browser-use', '/compat/hyperbrowser', '/compat/anchor',
+    ]);
   });
 
   test('server.ts mounts it on its own app and hides it from the spec', async () => {

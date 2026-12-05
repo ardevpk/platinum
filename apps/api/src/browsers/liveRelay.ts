@@ -125,8 +125,11 @@ import { LIVE_POLL_DB_MAX } from '../db/poolSize';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { createWsBudget, rateLimitedBudgetLog } from '../../../edge/src/wsBudget';
 import { mintExposedPortUrl } from '../api/sandboxes';
+import { isCurrent, restrictedRecord } from './restrictedGate';
 import { browserDisplayStreamEnabled } from '../config';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
+import { dropHeldBeat, heldActivity, sandboxesEndingOnIdle, touchHeld, writeHeldBeat } from '../compat/browsers/heldActivity';
+import { captureMessage } from '../observability';
 import { BROWSER_PORT, SCREEN_PATH, kindOfTemplate } from './image';
 import { browsers } from './schema';
 import { sandboxes, templates } from '../db/schema';
@@ -602,12 +605,38 @@ function pollOnce(): Promise<void> {
   return polling;
 }
 
+/** A CDP or live-view socket held open keeps a browser that ends on idle (a compat Kernel or Anchor
+ *  session) in use, as those vendors count an open connection: this process's beat lists it, and the
+ *  idle sweep never ends a session a live process holds (compat/browsers/heldActivity.ts). server.ts
+ *  starts the beat at boot. */
+export const idleEndHold = heldActivity({
+  endsOnIdle: sandboxesEndingOnIdle, touch: touchHeld, heartbeat: writeHeldBeat, dropBeat: dropHeldBeat,
+  onFence: (closed, sinceMs) => {
+    console.warn(`[browsers] held-socket beat has not landed for ${Math.round(sinceMs / 1000)} s: closed ${closed} compat CDP/live socket(s) so their clients reconnect to a control plane that can register them`);
+    captureMessage('compat held-socket beat not landing: sockets fenced', 'warning', { alertKey: 'compat_held_fence', closed, since_s: Math.round(sinceMs / 1000) });
+  },
+});
+
+/** A process that cannot list a new connection in the held-socket registry (fenced: its beat has
+ *  not landed for HELD_FENCE_MS; or its first beat has not landed yet) refuses one to a browser
+ *  known to end on idle (a Kernel or Anchor session): 503, so the client's retry lands on a
+ *  process that can. Any other sandbox's socket (a plain sandbox's port 3000 too), one no lookup
+ *  answered for, and a plumbing socket, are never refused. */
+export async function fencedRefusal(data: SandboxProxyWSData, hold: Pick<typeof idleEndHold, 'refuses'> = idleEndHold): Promise<Response | null> {
+  if (data.plumbing || !(await hold.refuses(data.sbxId))) return null;
+  return new Response(JSON.stringify({
+    error: 'control_plane_fenced',
+    message: 'This control plane cannot register the connection right now. Retry: it lands on one that can.',
+  }), { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '1' } });
+}
+
 /** Closed connections leave: what an agent's held of the context budget goes back. */
 function sweep() {
   for (const s of sockets) if (s.readyState >= 2) { releaseContexts(tagOf(s)?.agent); sockets.delete(s); }
 }
 
 function track(ws: Ws) {
+  void idleEndHold.hold(ws).catch(() => {});
   sockets.add(ws);
   if (timer || retired) return;
   // The next poll is POLL_MS away: one now, unless the last read is younger than a poll.
@@ -732,6 +761,10 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
         if (gates.get(link.s)?.id !== link.h) return refused('handoff-ended');
       }
     }
+    // A restricted browser not recorded current gets no live connection: its link predates an
+    // upgrade its guest still needs, which a CDP URL, a live link or a resume made now brings first.
+    const rec = await restrictedRecord(link.s);
+    if (rec.restricted && !isCurrent(rec.version)) return refused('restricted-stale');
     // Rotate moves the port's generation: every link minted before it is gone with it.
     const minted = await mintExposedPortUrl(link.s, BROWSER_PORT, 60);
     if (!minted) return refused('port-not-exposed');
@@ -749,10 +782,15 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
 }
 
 /** Marks an upgraded socket's data before its edge leg is prepared. Async: an agent's waits for
- *  a fresh read of the handoffs (ensureFresh), and opens fenced if none lands. `opts` is
- *  liveUpgrade's: whether the link opened the display stream, and whether the browser has one. */
-export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, opts: { screen?: boolean; display?: boolean } = {}): Promise<void> {
+ *  a fresh read of the handoffs (ensureFresh), and opens fenced if none lands. A socket this process
+ *  cannot list in the held-socket registry is refused instead (fencedRefusal): the Response to answer.
+ *  `opts` is liveUpgrade's: whether the link opened the display stream, and whether the browser has one. */
+export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, opts: { screen?: boolean; display?: boolean } = {}): Promise<Response | undefined> {
   const d = data as SandboxProxyWSData & { cdp?: CdpTag; wrapClient?: (ws: Ws) => unknown };
+  if (link || data.previewPort === BROWSER_PORT) {
+    const refused = await fencedRefusal(data);
+    if (refused) return refused;
+  }
   if (link && opts.screen) {
     // Pixels only, whatever the link (rfbScope.ts): a drive link never gets here (liveUpgrade), and if one
     // did, its stream would still send no key or pointer event.

@@ -279,6 +279,8 @@ if (typeof module !== 'undefined') module.exports = { ptStealth, scriptFor };
 //   - It runs once per realm (the proxy reaches a service worker twice).
 //   - WebGL answers the drawn GPU's limits, precisions and extensions (webglProfile.ts);
 //     performance.memory.jsHeapSizeLimit is the drawn machine's (fingerprint.ts heapLimitFor).
+// Camouflage wave 4 (PT_BROWSER_CAMO=4, browsers.camo_wave4) is this script with the fields only it
+// reads (scriptFor3: gzipOs), on wave 3's switches and draw.
 function ptStealth3(fp, inWorker, workerHost) {
   'use strict';
   const g = globalThis;
@@ -631,6 +633,44 @@ function ptStealth3(fp, inWorker, workerHost) {
       return real.length ? real : apply(slice, list, []);
     });
   }
+  // Camouflage wave 4, a Windows or macOS fingerprint only (scriptFor: fp.gzipOs). A gzip stream's
+  // header carries the OS of the zlib that wrote it (RFC 1952, the byte at offset 9), and Chrome's
+  // CompressionStream("gzip") writes its build's: 10 on Windows (zlib's WIN32 OS_CODE), 19 on macOS
+  // (__APPLE__), 3 on Linux (Unix), the guest's. fingerprint-scan.com reads it (a 1-byte "x" stream,
+  // its gzipByte) and scored a Windows fingerprint's Hardware/OS 15 points lower with 10 there
+  // (local guest, Chrome for Testing 155, 2026-12-05). So the stream a page reads from a gzip
+  // CompressionStream has that byte; the compressed data and every other byte are Chromium's. The
+  // readable is Chromium's own piped through one TransformStream, made at the first read and the
+  // same object at every read. A stream is gzip when its first bytes are gzip's magic (1f 8b 08):
+  // zlib's "deflate" starts 78, and a raw deflate stream never starts 1f (a block type 3).
+  if (fp.gzipOs && g.CompressionStream && g.TransformStream && g.ReadableStream && g.TransformStreamDefaultController) {
+    const TS = g.TransformStream, pipe = g.ReadableStream.prototype.pipeThrough, os = fp.gzipOs;
+    const enqueue = g.TransformStreamDefaultController.prototype.enqueue;
+    const piped = new WeakMap(), wsetP = WeakMap.prototype.set;
+    if (typeof enqueue === 'function' && typeof pipe === 'function') {
+      getter(g.CompressionStream.prototype, 'readable', (orig) => function () {
+        const r = apply(orig, this, []);
+        const had = apply(wget, piped, [this]);
+        if (had) return had;
+        let at = 0, gzip = null;
+        const head = [];
+        const t = new TS({ transform(chunk, c) {
+          // Not bytes (Chromium only ever gives a Uint8Array) or not gzip: as it came.
+          if (gzip !== false && chunk !== null && typeof chunk === 'object' && typeof chunk.length === 'number') {
+            for (let i = 0; i < chunk.length && at + i < 3; i++) head[at + i] = chunk[i];
+            if (gzip === null && head.length >= 3) gzip = head[0] === 0x1f && head[1] === 0x8b && head[2] === 0x08;
+            if (gzip && at <= 9 && 9 < at + chunk.length) chunk[9 - at] = os;
+            at += chunk.length;
+          }
+          apply(enqueue, c, [chunk]);
+        } });
+        const out = apply(pipe, r, [t]);
+        apply(wsetP, piped, [this, out]);
+        return out;
+      });
+    }
+  }
+
   // Only for a browser created with console_events (cdp-proxy.cjs part 4): its clients' Runtime
   // domain reaches Chromium. Without it no console call is serialized and the console is native.
   if (fp.consoleGuard) {
@@ -690,14 +730,19 @@ function ptStealth3(fp, inWorker, workerHost) {
 
 /** This proxy's mark (ptStealth3's once-per-realm check): random, so no page can know it. */
 const MARK = require('crypto').randomBytes(16).toString('hex');
-/** The wave-3 script, with what it reads of the fingerprint. */
-const scriptFor3 = (f, inWorker, consoleGuard) => `(${ptStealth3.toString()})(${JSON.stringify({
+/** zlib's OS byte in a gzip header written by Chrome on each platform (wave 4, gzipOs above). */
+const GZIP_OS = { windows: 10, mac: 19 };
+/** The wave-3 script, with what it reads of the fingerprint; wave 4 adds what only it reads (at
+ *  wave 3 those fields are undefined, which JSON leaves out: wave 3's script, byte for byte). */
+const scriptFor3 = (f, inWorker, consoleGuard, wave = 3) => `(${ptStealth3.toString()})(${JSON.stringify({
   deviceMemory: f?.deviceMemory, jsHeapSizeLimit: f?.jsHeapSizeLimit, webgl: f?.webgl, voices: f?.voices, network: f?.network,
   platform: f && f.platform !== 'linux' ? f.navigatorPlatform : undefined, consoleGuard, mark: MARK,
+  gzipOs: wave >= 4 && f ? GZIP_OS[f.platform] : undefined,
 })}, ${inWorker});`;
-/** On for a browser whose create asked for wave 3: its proxy's env (image.ts CAMO_ENV). */
-const camo3 = () => typeof process !== 'undefined' && process.env.PT_BROWSER_CAMO === '3';
+/** The camouflage wave of a browser whose create asked for one: its proxy's env (image.ts
+ *  CAMO_ENV), 3 or 4; any other value is none (the script every browser had before). */
+const camoWave = () => { const v = typeof process !== 'undefined' ? process.env.PT_BROWSER_CAMO : undefined; return v === '3' ? 3 : v === '4' ? 4 : 0; };
 if (typeof module !== 'undefined') {
   const scriptFor1 = module.exports.scriptFor;
-  module.exports = { ptStealth, ptStealth3, scriptFor: (f, inWorker, consoleGuard) => (camo3() ? scriptFor3 : scriptFor1)(f, inWorker, consoleGuard) };
+  module.exports = { ptStealth, ptStealth3, scriptFor: (f, inWorker, consoleGuard) => { const w = camoWave(); return w ? scriptFor3(f, inWorker, consoleGuard, w) : scriptFor1(f, inWorker, consoleGuard); } };
 }

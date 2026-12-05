@@ -41,9 +41,10 @@ import { z } from 'zod';
 import { and, count, desc, eq, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { isUniqueViolation } from '../db/pgErrors';
+import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { orgScope } from '../api/_helpers';
 import { decryptWithAad, encryptWithAad } from '../secrets';
+import { browserAccountsEnabled } from '../config';
 import { deletePath, execInvm, maxWriteFilePayloadBytes, readFileStream, writeFile } from '../invmAgent';
 import type { AuthCtx } from '../auth';
 import { browserProfiles, browsers } from './schema';
@@ -60,6 +61,7 @@ import { BrowserError, browserMachine, getBrowser } from './service';
 import { CDP_READY_TIMEOUT_MS, PROFILE_DIR } from './image';
 import { browserSandboxSealed, noteSealedSandbox } from './sealedSandbox';
 import { captureCmd, loadCmd } from './profileGuest';
+import { type ProfileUsage, profileUsage } from './usage';
 import { MAX_PROFILE_ORIGINS } from './profileGuest';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
@@ -106,8 +108,11 @@ const StorageState = z.object({
 });
 export type StorageState = z.infer<typeof StorageState>;
 
-/** The one gate every state passes before it is stored: upload and capture alike. */
-function normalize(input: unknown): { state: StorageState; json: string } {
+/** The one gate every state passes before it is stored: upload and capture alike. Only cookies
+ *  and localStorage, each key named above: nothing else of a browser's profile (its Preferences,
+ *  and with them the hosts whose certificate warning someone passed) rides in a saved profile
+ *  into a new browser, restricted or not. */
+export function normalize(input: unknown): { state: StorageState; json: string } {
   const parsed = StorageState.safeParse(input);
   if (!parsed.success) {
     throw new BrowserError(400, 'bad_request', 'not a storage state: ' + parsed.error.issues.slice(0, 3)
@@ -167,6 +172,10 @@ function view(r: Row) {
     cookie_count: r.cookieCount, origins: r.origins, state_bytes: r.stateBytes,
     archive: current ? archiveView(current) : null,
     exportable: r.exportable, metadata: metadataView(r.metadata), fingerprint: machineView(r),
+    // The caller's own id for the profile (createProfile); null when none was given.
+    external_id: r.externalId ?? null,
+    // The browser holding the profile (a create with exclusive: true, profileLease.ts); null when none.
+    exclusive_browser_id: r.exclusiveBrowserId ?? null,
     saved_at: r.savedAt?.toISOString() ?? null,
     created_at: r.createdAt.toISOString(), updated_at: r.updatedAt.toISOString(),
   };
@@ -207,25 +216,60 @@ const formatMismatch = (has: 'state' | 'full') => new BrowserError(409, PROFILE_
 /** Nothing saved or uploaded yet: either format may still go in. */
 const isEmpty = (r: Row) => r.stateEnc === null && r.archiveVersion === null;
 
-export type ProfileCreate = { name: string; format?: 'state' | 'full'; exportable?: boolean; metadata?: Metadata };
+export type ProfileCreate = { name?: string; format?: 'state' | 'full'; exportable?: boolean; metadata?: Metadata; external_id?: string };
 
-export async function createProfile(auth: AuthCtx, input: ProfileCreate): Promise<ProfileView> {
-  const { name } = input;
+/** The unique index a create or an update with a taken external_id trips (the hand migration
+ *  apps/api/migrations/2026-12-05-browser-profiles-accounts.sql). */
+export const EXTERNAL_ID_INDEX = 'browser_profiles_org_external_uniq';
+
+/** The org's profile with this external_id, or null. One read of the unique index. */
+async function byExternalId(orgId: string, externalId: string): Promise<Row | null> {
+  const [r] = await dbGlobal.select().from(browserProfiles)
+    .where(and(eq(browserProfiles.orgId, orgId), eq(browserProfiles.externalId, externalId))).limit(1);
+  return r ?? null;
+}
+
+/**
+ * A new profile. With an `external_id` (the caller's own id for it: its account id) the create is
+ * idempotent on it: when the org already has a profile with that id, that profile is answered as
+ * it is (`created: false`) and nothing in the body is applied, and two such creates at once
+ * converge on one row (its unique index). `name` defaults to the external_id.
+ */
+export async function createProfile(auth: AuthCtx, input: ProfileCreate): Promise<ProfileView & { created?: boolean }> {
+  const xid = input.external_id;
+  if (xid) {
+    const found = await byExternalId(auth.orgId, xid);
+    if (found) return { ...view(found), created: false };
+  }
+  const name = input.name ?? xid!;
   try {
     const [r] = await dbGlobal.insert(browserProfiles).values({
       id: `bpf_${ulid()}`, orgId: auth.orgId, name, createdBy: auth.userId ?? null, format: input.format ?? 'state',
-      exportable: input.exportable ?? true, metadata: input.metadata ?? null,
+      exportable: input.exportable ?? true, metadata: input.metadata ?? null, externalId: xid ?? null,
     }).returning();
-    return view(r);
+    return xid ? { ...view(r), created: true } : view(r);
   } catch (e) {
-    if (isUniqueViolation(e)) throw new BrowserError(409, 'name_taken', `a browser profile named "${name}" already exists`);
-    throw e;
+    if (!isUniqueViolation(e)) throw e;
+    // The other create of the same external_id won the race: answer its profile.
+    if (xid && pgConstraintName(e) === EXTERNAL_ID_INDEX) {
+      const found = await byExternalId(auth.orgId, xid);
+      if (found) return { ...view(found), created: false };
+    }
+    // With the browserAccounts grant the refusal names the profile that holds the name, so a create
+    // retried after a lost answer finds its profile without a list scan.
+    const [held] = browserAccountsEnabled(auth.orgId, auth.role === 'admin')
+      ? await dbGlobal.select({ id: browserProfiles.id }).from(browserProfiles)
+        .where(and(eq(browserProfiles.orgId, auth.orgId), eq(browserProfiles.name, name))).limit(1)
+      : [];
+    throw new BrowserError(409, 'name_taken', `a browser profile named "${name}" already exists`, undefined, held ? { profile_id: held.id } : undefined);
   }
 }
 
-/** One page, newest first. `match`: only profiles whose metadata has every pair (metadata.ts). */
-export async function listProfiles(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}) {
-  const where = and(orgScope(auth, browserProfiles), metadataWhere(browserProfiles.metadata, match));
+/** One page, newest first. `match`: only profiles whose metadata has every pair (metadata.ts);
+ *  `externalId`: only the profile with that external_id. */
+export async function listProfiles(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}, externalId?: string) {
+  const where = and(orgScope(auth, browserProfiles), metadataWhere(browserProfiles.metadata, match),
+    externalId !== undefined ? eq(browserProfiles.externalId, externalId) : undefined);
   const [rows, [{ n }]] = await Promise.all([
     dbGlobal.select().from(browserProfiles).where(where)
       .orderBy(desc(browserProfiles.createdAt), desc(browserProfiles.id)).limit(limit).offset(offset),
@@ -238,19 +282,34 @@ export async function getProfile(auth: AuthCtx, id: string): Promise<ProfileView
   return view(await load(auth, id));
 }
 
+/** The profile's network use across this region's browsers started from it (browsers/usage.ts profileUsage). */
+export async function getProfileUsage(auth: AuthCtx, id: string): Promise<{ profile_id: string } & ProfileUsage> {
+  const row = await load(auth, id);
+  return { profile_id: row.id, ...(await profileUsage(row.orgId, row.id, row.createdAt)) };
+}
+
 /**
  * Seal a profile (`exportable: false`) or replace its metadata. Sealing is one
  * way: `exportable: true` on a sealed profile is refused, and the column's
  * trigger refuses it for any other writer too. Only `false` is ever written, so
  * a seal racing this update can never be undone by it.
  */
-export async function updateProfile(auth: AuthCtx, id: string, patch: { exportable?: boolean; metadata?: Metadata }): Promise<ProfileView> {
+export async function updateProfile(auth: AuthCtx, id: string, patch: { exportable?: boolean; metadata?: Metadata; external_id?: string | null }): Promise<ProfileView> {
   const row = await load(auth, id);
   if (patch.exportable === true && !row.exportable) throw sealedForGood();
   const set: Partial<Row> = { updatedAt: new Date() };
   if (patch.exportable === false) set.exportable = false;
   if (patch.metadata !== undefined) set.metadata = patch.metadata;
-  const [r] = await dbGlobal.update(browserProfiles).set(set).where(eq(browserProfiles.id, row.id)).returning();
+  if (patch.external_id !== undefined) set.externalId = patch.external_id;
+  let r: Row | undefined;
+  try {
+    [r] = await dbGlobal.update(browserProfiles).set(set).where(eq(browserProfiles.id, row.id)).returning();
+  } catch (e) {
+    if (!patch.external_id || !isUniqueViolation(e) || pgConstraintName(e) !== EXTERNAL_ID_INDEX) throw e;
+    const held = await byExternalId(auth.orgId, patch.external_id);
+    throw new BrowserError(409, 'external_id_taken', `another browser profile has external_id "${patch.external_id}"`,
+      undefined, held ? { profile_id: held.id } : undefined);
+  }
   // Deleted between the read and the write.
   if (!r) throw notFound();
   // Sealed: this region's live browsers started from it hold its state, and are marked now. Another
@@ -299,6 +358,61 @@ function guestAnswer(r: { ok?: boolean; exit_code?: number; stdout?: string; err
   return { ok: false, error: r.error ? `the browser could not run the step (${r.error})` : `the step exited ${r.exit_code ?? 'without a status'}` };
 }
 
+// ── guarded save ────────────────────────────────────────────────────────────
+
+/** The code a guarded save answers when the browser's cookie jar does not meet its guard. */
+export const PROFILE_SAVE_REFUSED = 'profile_save_refused';
+
+/**
+ * What a save must find in the browser's cookie jar before it may replace the profile, so a
+ * browser that was signed out (or never signed in) cannot overwrite a good profile.
+ *   require_origins: each origin needs at least `min_cookies` (default 1) cookies the browser
+ *     would send to it.
+ *   min_cookies alone: the whole jar needs at least that many cookies.
+ */
+export type SaveGuard = { require_origins?: string[]; min_cookies?: number };
+
+/** A refused guarded save: the profile was not written. `missing` names each origin short of the
+ *  guard (empty when the guard was min_cookies over the whole jar), never a cookie's name or value. */
+export class ProfileSaveRefused extends BrowserError {
+  constructor(message: string, public missing: string[], public cookieCount: number) { super(409, PROFILE_SAVE_REFUSED, message); }
+}
+
+const hostOf = (origin: string) => new URL(origin).hostname.toLowerCase().replace(/\.+$/, '');
+
+/** A cookie the browser would send to this origin, by the cookie rules that do not depend on the
+ *  request: its domain (host-only, or the domain and its subdomains), Secure only over https, not
+ *  expired. Its path is not asked: a cookie of /app is still the origin's. */
+export function cookieFor(c: StorageState['cookies'][number], origin: string, nowS = Date.now() / 1000): boolean {
+  if (c.expires !== -1 && c.expires > 0 && c.expires <= nowS) return false;
+  const u = new URL(origin);
+  if (c.secure && u.protocol !== 'https:') return false;
+  const host = hostOf(origin);
+  const domain = c.domain.toLowerCase().replace(/\.+$/, '');
+  if (!domain.startsWith('.')) return host === domain;
+  const bare = domain.slice(1);
+  return host === bare || host.endsWith(domain);
+}
+
+/** Whether the state meets the guard, and the origins of the guard it falls short of. An empty
+ *  guard always passes. */
+export function checkSaveGuard(state: StorageState, guard: SaveGuard, nowS = Date.now() / 1000): { ok: boolean; missing: string[] } {
+  const min = guard.min_cookies ?? 1;
+  const origins = guard.require_origins ?? [];
+  if (!origins.length) return { ok: guard.min_cookies === undefined || state.cookies.length >= min, missing: [] };
+  const missing = origins.filter((o) => state.cookies.filter((c) => cookieFor(c, o, nowS)).length < min);
+  return { ok: !missing.length, missing };
+}
+
+function refuseSave(state: StorageState, guard: SaveGuard, missing: string[]): ProfileSaveRefused {
+  const min = guard.min_cookies ?? 1;
+  const what = missing.length
+    ? `holds ${min === 1 ? 'no cookie' : `fewer than ${min} cookies`} for ${missing.join(', ')} (require_origins${guard.min_cookies !== undefined ? ', min_cookies' : ''})`
+    : `holds ${state.cookies.length} cookies, fewer than min_cookies ${min}`;
+  return new ProfileSaveRefused(`save refused: the browser's cookie jar ${what}, so the profile was left as it was. `
+    + 'Sign in again in this browser, then save.', missing, state.cookies.length);
+}
+
 // ── the seal, carried by a browser ──────────────────────────────────────────
 
 /** The code save-profile answers when a browser that holds a sealed profile's state saves into an exportable one. */
@@ -330,7 +444,7 @@ async function markBrowsersOf(row: Row): Promise<void> {
   for (const r of rows) noteSealedSandbox(r.sandbox_id);
 }
 
-export type SaveOptions = {
+export type SaveOptions = SaveGuard & {
   /** 'state' (cookies and localStorage) or 'full' (the whole profile directory); the profile's own when left out. */
   format?: 'state' | 'full';
   /** Full only: keep the Cache API storage of service workers, dropped by default. */
@@ -345,7 +459,12 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   // A browser that holds a sealed profile's state saves only into a sealed one: refused before the
   // browser is touched. A save into a sealed profile marks the browser.
   if (row.exportable && await browserSealed(browserId)) throw sealedBrowser();
-  if ((opts.format ?? row.format) === 'full') return saveFullProfile(auth, row, browserId, opts);
+  if ((opts.format ?? row.format) === 'full') {
+    if (opts.require_origins || opts.min_cookies !== undefined) {
+      throw new BrowserError(400, 'bad_request', 'require_origins and min_cookies guard a state save: a full profile is the whole directory, not a cookie jar');
+    }
+    return saveFullProfile(auth, row, browserId, opts);
+  }
   if (row.format === 'full' && !isEmpty(row)) throw formatMismatch('full');
   const [b, machine] = await Promise.all([getBrowser(auth, browserId), browserMachine(auth, browserId)]);
   if (b.status !== 'running' || !b.sandbox_id) {
@@ -362,6 +481,9 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   }
   if (!answer.ok) throw new BrowserError(500, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
+  const guard: SaveGuard = { ...(opts.require_origins ? { require_origins: opts.require_origins } : {}), ...(opts.min_cookies !== undefined ? { min_cookies: opts.min_cookies } : {}) };
+  const verdict = checkSaveGuard(state, guard);
+  if (!verdict.ok) throw refuseSave(state, guard, verdict.missing);
   return store(row, state, json, machine);
 }
 

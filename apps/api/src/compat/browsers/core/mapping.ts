@@ -15,7 +15,7 @@ import type { NativeBrowser, NativeProxyRequest } from './types';
  */
 export const COMPAT_PREFIX = 'pt.compat.';
 export const BOOK = {
-  /** The vendor that made the browser: browserbase | steel. */
+  /** The vendor that made the browser: browserbase | steel | kernel | browser-use | hyperbrowser | anchor. */
   vendor: 'pt.compat.vendor',
   /** The profile (vendor context/profile) the browser started from. */
   profile: 'pt.compat.profile_id',
@@ -32,14 +32,45 @@ export const BOOK = {
   interactive: 'pt.compat.interactive',
   /** "off": the browser runs without its fingerprint (Steel skipFingerprintInjection). */
   fingerprint: 'pt.compat.fingerprint',
-  /** On a profile this layer made for a session (Steel persistProfile without profileId): a hash
-   *  of the caller and the create's Idempotency-Key, so a retried create finds the same profile. */
+  /** A hash of the caller and a create's Idempotency-Key, so a retried create finds what its first
+   *  attempt made: on a profile this layer made (session.ts sessionProfile, idempotentProfile), and
+   *  on a named Kernel browser (its name check lets the retry through to the native replay). */
   idempotency: 'pt.compat.idempotency',
   /** The viewport the vendor asked for (WxH), echoed when the native read has none. */
   viewport: 'pt.compat.viewport',
+  /** Kernel stealth: true as asked (the managed proxy and CAPTCHA solving it stands for). */
+  stealth: 'pt.compat.stealth',
+  /** Anchor session tags: the JSON array as given. */
+  tags: 'pt.compat.tags',
+  /** The live link lifetime the vendor asked for at create, in seconds (Hyperbrowser). */
+  liveTtl: 'pt.compat.live_ttl',
+  /** Minutes without client activity after which the session ENDS (released, then deleted) rather
+   *  than pauses: Kernel timeout_seconds, Anchor idle_timeout (compat/browsers/idleEnd.ts). */
+  idleEnd: 'pt.compat.idle_end_minutes',
+} as const;
+
+/**
+ * What a vendor remembers about a PROFILE lives in the profile's metadata, under the same prefix.
+ * A vendor whose profile names are free text (Browser Use, Hyperbrowser: any length, not unique)
+ * keeps its name here, beside a generated native name, which is unique and at most 64 characters.
+ */
+export const PROFILE_BOOK = {
+  /** The vendor's own name for the profile. */
+  name: 'pt.compat.name',
+  /** Browser Use's userId. */
+  userId: 'pt.compat.user_id',
+  /** Anchor's description. */
+  description: 'pt.compat.description',
+  /** Anchor: the session this profile is saved from when that session ends (POST /v1/profiles
+   *  with source "session"). */
+  saveFrom: 'pt.compat.save_from',
 } as const;
 
 export const book = (b: Pick<NativeBrowser, 'metadata'>, key: string): string | undefined => b.metadata?.[key];
+
+/** How much later than a vendor's idle end (BOOK.idleEnd) the native idle pause comes: a backstop
+ *  for when the compat idle sweep (idleEnd.ts) cannot run. */
+export const IDLE_BACKSTOP_MIN = 5;
 
 /** The caller's metadata: every key but this layer's own. */
 export function callerMetadata(meta: Record<string, string> | null | undefined): Record<string, string> {
@@ -53,6 +84,8 @@ export function callerMetadata(meta: Record<string, string> | null | undefined):
 export const METADATA_MAX_KEYS = 50;
 export const METADATA_KEY_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 export const METADATA_VALUE_MAX = 512;
+/** The most metadata pairs one native list filter takes (browsers/metadata.ts). */
+export const METADATA_FILTER_MAX = 5;
 
 export function checkCallerKey(key: string, param: string): void {
   if (!METADATA_KEY_RE.test(key)) {
@@ -251,4 +284,60 @@ export function viewportField(v: unknown, param: string): { width: number; heigh
     throw badRequest(`${param} needs integer width and height`, param);
   }
   return { width, height };
+}
+
+/** An integer query parameter within [min, max]; absent or empty is `def`. */
+export function intParam(v: string | undefined, param: string, min: number, max: number, def: number): number {
+  if (v === undefined || v === '') return def;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < min || n > max) throw badRequest(`${param} must be an integer from ${min} to ${max}`, param);
+  return n;
+}
+
+/** An integer body field within [min, max], or undefined when absent. */
+export function intField(v: unknown, param: string, min: number, max: number): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) throw badRequest(`${param} must be an integer from ${min} to ${max}`, param);
+  return v;
+}
+
+/** An http(s) URL a vendor asks the browser to open first. */
+export function httpUrlField(v: unknown, param: string): string | undefined {
+  const s = stringField(v, param);
+  if (s === undefined || s === '') return undefined;
+  let u: URL;
+  try { u = new URL(s); } catch { throw badRequest(`${param} must be an absolute http or https URL`, param); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw badRequest(`${param} must be an absolute http or https URL`, param);
+  return s;
+}
+
+/** A field that is served only in its "off" form: `isOn` says when it asks for something. */
+export function offOnly(v: unknown, param: string, why: string, isOn: (v: unknown) => boolean = (x) => x !== undefined && x !== null && x !== false): void {
+  if (isOn(v)) throw unsupported(param, why);
+}
+
+/** A non-empty array or object asks for something; an empty one, null or absent does not. */
+export const nonEmpty = (v: unknown): boolean =>
+  v !== undefined && v !== null && (Array.isArray(v) ? v.length > 0 : typeof v === 'object' ? Object.keys(v as object).length > 0 : true);
+
+/** Caller metadata from a flat string map (Kernel tags, Browser Use metadata), checked under `param`. */
+export function stringMap(v: unknown, param: string, maxKeys = METADATA_MAX_KEYS): Record<string, string> {
+  const o = objectField(v, param);
+  if (!o) return {};
+  if (Object.keys(o).length > maxKeys) throw badRequest(`${param}: at most ${maxKeys} keys`, param);
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(o)) {
+    checkCallerKey(k, param);
+    if (typeof val !== 'string') throw badRequest(`${param}: the value of "${k}" must be a string`, param);
+    checkMetadataValue(k, val, param);
+    out[k] = val;
+  }
+  return out;
+}
+
+/** The viewport a browser has: the native read's, else the one the vendor asked for, else null. */
+export function viewportOf(b: Pick<NativeBrowser, 'viewport' | 'metadata'>): { width: number; height: number } | null {
+  if (b.viewport) return b.viewport;
+  const m = /^(\d+)x(\d+)$/.exec(book(b, BOOK.viewport) ?? '');
+  return m ? { width: Number(m[1]), height: Number(m[2]) } : null;
 }

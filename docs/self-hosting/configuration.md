@@ -126,6 +126,16 @@ curl -s -X PUT https://api.example.com/internal/admin/config/overcommit.ram_allo
 | `overcommit.ram_alloc_ratio` | `0.8` | The share of a host's RAM that sandboxes may be allocated |
 | `overcommit.host_cpu_refuse_pct` | `85` | No new sandboxes on a host above this measured CPU use |
 | `overcommit.host_ram_refuse_pct` | `90` | No new sandboxes on a host above this measured memory use |
+| `flags.browser_proxy_saver` | `false` | Browsers on the managed proxy start with Chromium's own background fetches (component updater, push channel) pointed at a closed port in the guest, so they never cross the residential exit. Pages see the same browser. Applies to browsers created after the change |
+| `flags.browser_proxy_saver_ads` | `false` | With the saver, a browser also never requests a built-in list of ad, ad-measurement and analytics-beacon hosts: they resolve inside the guest, so nothing reaches the residential exit. Pages can tell those requests failed, as with any ad blocker. No effect without `flags.browser_proxy_saver` |
+
+Turn `flags.browser_proxy_saver` on for one organization only with its override (`proxySaverAds` adds the ad and tracker list; leave it out for the saver alone):
+
+```bash
+curl -s -X PATCH https://api.example.com/internal/admin/org-overrides/$ORG_ID \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"set":{"proxySaver":true,"proxySaverAds":true}}'
+```
 
 `placement.regions` replaces the whole map. Include every region you keep:
 

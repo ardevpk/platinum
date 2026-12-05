@@ -55,10 +55,10 @@ async function cdp(url: string): Promise<Client> {
 let port = 24000 + Math.floor(Math.random() * 3000);
 /** Chromium as the guest starts it. With a fingerprint, behind the CDP proxy (the client is the
  *  proxy's); without one, the client is Chromium's own. */
-async function browser(fp: Fingerprint | null) {
+async function browser(fp: Fingerprint | null, wave: '3' | '4' = '3') {
   const proxyPort = (port += 2), chromePort = proxyPort + 1;
   const profile = mkdtempSync(join(tmpdir(), 'pt-camo-test-'));
-  const env = { ...process.env, ...(fp ? fingerprintEnv(fp) : {}), [CAMO_ENV]: '3' } as Record<string, string>;
+  const env = { ...process.env, ...(fp ? fingerprintEnv(fp) : {}), [CAMO_ENV]: wave } as Record<string, string>;
   const flags = CHROMIUM_FLAGS_CAMO3.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${chromePort}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
   const c = Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} about:blank ${fp ? FINGERPRINT_FLAGS : ''}`], { env, stdout: 'ignore', stderr: 'ignore' });
@@ -273,4 +273,35 @@ test.skipIf(!chrome)('a page sees none of the automation switches, and a client\
   expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([tall[0], tall[1]]);
   expect(tall[2]).toBe(tall[0] - 15);
   c.close();
+}, 60_000);
+
+// Camouflage wave 4 (PT_BROWSER_CAMO=4): wave 3's switches and draw, and two more of what a page reads.
+//   - A Windows fingerprint's gzip CompressionStream writes Windows' zlib OS byte (10), in a page and in
+//     a worker; Chromium itself (no proxy) writes the guest's Unix 3.
+//   - Code a client sends to run, as Playwright's (a class named UtilityScript) and Puppeteer's (a pptr:
+//     script URL) look, runs as sent, and a stack the page reads inside it names neither.
+const GZIP = `(async () => {
+  const run = (src) => new Response(new Blob(['x']).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer().then((b) => new Uint8Array(b)[9]);
+  const page = await run();
+  const w = new Worker(URL.createObjectURL(new Blob(["new Response(new Blob(['x']).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer().then((b) => postMessage(new Uint8Array(b)[9]))"], { type: 'text/javascript' })));
+  const worker = await new Promise((r) => { w.onmessage = (e) => r(e.data); setTimeout(() => r('timeout'), 5000); });
+  w.terminate();
+  return { page, worker };
+})()`;
+test.skipIf(!chrome)('wave 4: a Windows fingerprint\'s gzip header says Windows; a client\'s Playwright and Puppeteer names never reach a page\'s stack', async () => {
+  const fp = drawn('windows', /Intel\(R\) UHD/);
+  const page = sites({ '/s': '<script>window.__stack = () => new Error("probe").stack;</script>' });
+  const [w4, w3, bare] = await Promise.all([browser(fp, '4'), browser(fp, '3'), browser(null)]);
+  const [p4, p3, pb] = await Promise.all([open(w4, `${page.a}/s`), open(w3, `${page.a}/s`), open(bare, `${page.a}/s`)]);
+  expect(await pb.evaluate(GZIP)).toEqual({ page: 3, worker: 3 });
+  expect(await p3.evaluate(GZIP)).toEqual({ page: 3, worker: 3 });
+  expect(await p4.evaluate(GZIP)).toEqual({ page: 10, worker: 10 });
+  const pw = '(() => { var UtilityScript = class { run() { return window.__stack(); } }; return new UtilityScript().run(); })()';
+  const pp = 'window.__stack()\n//# sourceURL=pptr:evaluate;file%3A%2F%2F%2Fagent.js%3A3%3A9';
+  for (const [p, wave4] of [[p4, true], [p3, false]] as const) {
+    const [a, b] = [await p.evaluate(pw), await p.evaluate(pp)];
+    expect([a, b].every((x) => String(x).startsWith('Error: probe'))).toBe(true);
+    expect([String(a).includes('UtilityScript.run'), String(b).includes('pptr:evaluate')]).toEqual([!wave4, !wave4]);
+  }
+  w4.close(); w3.close(); bare.close();
 }, 60_000);

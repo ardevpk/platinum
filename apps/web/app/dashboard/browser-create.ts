@@ -48,6 +48,8 @@ export const PROXY_COUNTRIES = [
   'UZ', 'VA', 'VC', 'VE', 'VG', 'VI', 'VN', 'VU', 'WF', 'WS', 'YE', 'YT', 'ZA', 'ZM', 'ZW',
 ] as const;
 
+/** apps/api/src/browsers/startUrl.ts START_URL_MAX_LENGTH: the longest start_url a create takes. */
+export const START_URL_MAX = 4096;
 /** apps/api/src/browsers/fingerprint.ts VIEWPORT_LIMITS: the CSS-pixel viewport a headless browser
  *  may be given. A headful browser's window fills its display, so it takes none. */
 export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;
@@ -80,9 +82,16 @@ const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
-  'record', 'viewport', 'extensions', 'credentials',
+  'record', 'viewport', 'extensions', 'credentials', 'exclusive', 'start_url', 'captcha',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
+/**
+ * CreateBody fields the panel deliberately does not offer, each with why. The test still fails on a
+ * field that is in neither the panel nor this list.
+ *  - exclusive: browser profile accounts (#4104), behind a per-org grant for platforms that run one
+ *    profile per user account; any other org's create with it answers 403.
+ */
+export const API_ONLY_CREATE_FIELDS = ['exclusive'] as const;
 
 export type Display = 'headless' | 'headful';
 export type Network = 'direct' | 'managed' | 'custom';
@@ -101,6 +110,8 @@ export type CreateForm = {
   /** Save the browser back into profileId at every stop (persist). Needs the API's persist field. */
   persist: boolean;
   display: Display;
+  /** A page the first tab opens before the browser is handed out (start_url), or '' for the blank tab. */
+  startUrl: string;
   /** A headless browser's viewport in CSS pixels; both '' for the fingerprint's own window. */
   viewportWidth: string;
   viewportHeight: string;
@@ -140,6 +151,8 @@ export type CreateForm = {
   extensions: string[];
   /** The browser clicks Cloudflare Turnstile checkboxes itself (solve_captchas). */
   solveCaptchas: boolean;
+  /** Solve CAPTCHAs with the paid solver, automatically (CreateBody captcha: { solve: 'auto' }). */
+  captchaAuto: boolean;
   /** Record the session as H.264 MP4 (CreateBody record). */
   record: boolean;
   /** Saved logins the browser may sign in with (credentials), as typed: names, comma or space separated. */
@@ -151,6 +164,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   profileId: '',
   persist: false,
   display: 'headless',
+  startUrl: '',
   viewportWidth: '',
   viewportHeight: '',
   network: 'direct',
@@ -176,6 +190,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   webBotAuth: false,
   extensions: [],
   solveCaptchas: false,
+  captchaAuto: false,
   record: false,
   credentials: '',
 });
@@ -195,6 +210,7 @@ export type CreateBody = {
   fingerprint?: FingerprintBody;
   proxy?: ProxyBody;
   headful?: boolean;
+  start_url?: string;
   viewport?: { width: number; height: number };
   max_duration_minutes?: number;
   on_expire?: OnExpire;
@@ -205,6 +221,7 @@ export type CreateBody = {
   web_bot_auth?: boolean;
   extensions?: string[];
   solve_captchas?: boolean;
+  captcha?: { solve: 'auto' | 'manual' | 'off' };
   record?: boolean;
 };
 
@@ -273,6 +290,17 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
       if (!px(height, L.minHeight, L.maxHeight)) return fail('viewportHeight', `Viewport height: whole pixels from ${L.minHeight} to ${L.maxHeight}.`);
       body.viewport = { width: Number(width), height: Number(height) };
     }
+  }
+
+  // CreateBody start_url: http or https, at most START_URL_MAX characters. With restricted CDP the API
+  // also refuses a loopback or private address (the restricted filter's rule), naming it.
+  const start = f.startUrl.trim();
+  if (start) {
+    if (start.length > START_URL_MAX) return fail('startUrl', `Start page: at most ${START_URL_MAX} characters.`);
+    let ok = /^https?:\/\//i.test(start);
+    try { new URL(start); } catch { ok = false; }
+    if (!ok) return fail('startUrl', 'Start page: an http or https address, such as https://example.com/login.');
+    body.start_url = start;
   }
 
   if (f.network === 'managed') {
@@ -376,6 +404,8 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (f.solveCaptchas && f.webBotAuth) return fail('solveCaptchas', 'Solve CAPTCHAs: not with request signing, which tells sites the browser is an agent.');
   if (f.solveCaptchas && body.fingerprint === false) return fail('solveCaptchas', 'Solve CAPTCHAs: needs the identity on.');
   if (f.solveCaptchas) body.solve_captchas = true;
+  if (f.captchaAuto && f.webBotAuth) return fail('captchaAuto', 'Solve CAPTCHAs automatically: not with request signing, which tells sites the browser is an agent.');
+  if (f.captchaAuto) body.captcha = { solve: 'auto' };
 
   // Saved logins (apps/api/src/api/browsers.ts credentials): the API refuses them on a headful browser
   // and behind your own proxy, and makes the browser's CDP restricted.
