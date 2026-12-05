@@ -82,7 +82,7 @@ const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
-  'record', 'viewport', 'extensions', 'credentials', 'exclusive', 'start_url', 'captcha',
+  'record', 'viewport', 'extensions', 'credentials', 'exclusive', 'start_url', 'captcha', 'mode',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 /**
@@ -90,8 +90,10 @@ export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]
  * field that is in neither the panel nor this list.
  *  - exclusive: browser profile accounts (#4104), behind a per-org grant for platforms that run one
  *    profile per user account; any other org's create with it answers 403.
+ *  - mode: auto mode (#4119), behind a per-org grant (403 auto_mode_not_enabled for any other org)
+ *    and refused with a profile; an API client's choice to hand the browser its own network.
  */
-export const API_ONLY_CREATE_FIELDS = ['exclusive'] as const;
+export const API_ONLY_CREATE_FIELDS = ['exclusive', 'mode'] as const;
 
 export type Display = 'headless' | 'headful';
 export type Network = 'direct' | 'managed' | 'custom';
