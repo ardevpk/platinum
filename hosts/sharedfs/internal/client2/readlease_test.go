@@ -97,3 +97,48 @@ func TestBusyReaderEarnsLease(t *testing.T) {
 		t.Fatalf("b reads %q after a's close, want the new content", got)
 	}
 }
+
+// A listing with attrs carries small files' bytes in the frame payload
+// (PlusRaw) and gives the same inodes as the JSON form an older client gets.
+func TestReaddirPlusInlineInPayload(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	a.cfg.NoLeases = true
+	d := sharedMkdir(t, a, 1, "d")
+	want := map[string][]byte{}
+	for i := 0; i < 50; i++ {
+		data := bytes.Repeat([]byte{byte(i)}, i*160) // 0 .. 7840 bytes, one empty
+		name := fmt.Sprintf("f%d", i)
+		if _, e := a.LibCreateFile(d, name, data); e != 0 {
+			t.Fatal(e)
+		}
+		want[name] = data
+	}
+	big := bytes.Repeat([]byte("b"), wire2.InlineMax+1) // chunked: no inline bytes
+	if _, e := a.LibCreateFile(d, "big", big); e != 0 {
+		t.Fatal(e)
+	}
+	ents, plus, _, e := b.readdirPlus(d)
+	if e != 0 {
+		t.Fatal(e)
+	}
+	old, e := b.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: d, Limit: 1000}, Plus: true})
+	if e != 0 || len(old.InlineLens) != 0 || len(old.Data) != 0 {
+		t.Fatalf("JSON form: %v, lens %d, payload %d", e, len(old.InlineLens), len(old.Data))
+	}
+	if len(ents) != 51 || len(old.Inodes) != 51 {
+		t.Fatalf("%d entries, %d in the JSON form", len(ents), len(old.Inodes))
+	}
+	for i, en := range ents {
+		in, o := plus[i], old.Inodes[i]
+		if in == nil || in.Ino != o.Ino || in.Size != o.Size || !bytes.Equal(in.Inline, o.Inline) {
+			t.Fatalf("%s: payload form %+v, JSON form %+v", en.Name, in, o)
+		}
+		if w, ok := want[en.Name]; ok && in.Size == int64(len(w)) && len(in.Inline) > 0 && !bytes.Equal(in.Inline, w) {
+			t.Fatalf("%s: inline bytes differ from what was written", en.Name)
+		}
+	}
+	bad := &wire2.RespL{Inodes: make([]wire2.Inode, 2), InlineLens: []int{3, 4}, Resp: wire2.Resp{Data: make([]byte, 6)}}
+	if takeInline(bad) == 0 {
+		t.Fatal("a payload shorter than its lengths was taken")
+	}
+}

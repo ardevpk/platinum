@@ -1100,8 +1100,11 @@ func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, 
 func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inode, noXa []uint64, _ syscall.Errno) {
 	cursor := ""
 	for {
-		r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: ino, Cursor: cursor, Limit: 1000}, Plus: true})
+		r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: ino, Cursor: cursor, Limit: 1000}, Plus: true, PlusRaw: true})
 		if errno != 0 {
+			return nil, nil, nil, errno
+		}
+		if errno := takeInline(r); errno != 0 {
 			return nil, nil, nil, errno
 		}
 		all = append(all, r.Dirents...)
@@ -1124,6 +1127,33 @@ func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inod
 		cursor = r.Cursor
 	}
 	return all, plus, noXa, 0
+}
+
+// takeInline puts the inline bytes a readdirplus answer carried in its
+// payload (RespL.InlineLens) back into its inodes. An answer whose lengths
+// do not match its payload is refused (EIO): an inode left without the
+// bytes it names would read as zeros.
+func takeInline(r *wire2.RespL) syscall.Errno {
+	if r.InlineLens == nil {
+		return 0
+	}
+	if len(r.InlineLens) != len(r.Inodes) {
+		return syscall.EIO
+	}
+	off := 0
+	for i, n := range r.InlineLens {
+		if n < 0 || n > wire2.InlineMax || off+n > len(r.Data) {
+			return syscall.EIO
+		}
+		if n > 0 {
+			r.Inodes[i].Inline = r.Data[off : off+n : off+n]
+		}
+		off += n
+	}
+	if off != len(r.Data) {
+		return syscall.EIO
+	}
+	return 0
 }
 
 func (c *Client) prefetchAttrs(inos []uint64) {
