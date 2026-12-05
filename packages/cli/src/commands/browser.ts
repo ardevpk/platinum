@@ -164,7 +164,7 @@ const oneOf = (flag: string, v: unknown, allowed: string[]) => {
  *  --screen), so it pipes; it is a credential. A headless browser has no display stream. */
 function printLive(ctx: { output: string }, r: any, cdp: boolean, screen = false): void {
   if (ctx.output !== 'table') return render(r, ctx.output);
-  if (screen && !r.screen_url) throw new CliError('this browser is headless: it has no display stream (use --cdp for the screencast)');
+  if (screen && !r.screen_url) throw new CliError('this browser has no display stream: it is headless, or display streaming is off for your organization (use --cdp for the screencast)');
   process.stdout.write(String(screen ? r.screen_url : cdp ? r.cdp_url : r.url) + '\n');
 }
 const liveUrl = defineCommand({

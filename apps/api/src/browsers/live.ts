@@ -42,6 +42,7 @@ import { orgScope } from '../api/_helpers';
 import { previewTokenSecret } from '../hmac';
 import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
+import { browserDisplayStreamEnabled } from '../config';
 import type { AuthCtx } from '../auth';
 import { BrowserError, cdpUrl } from './service';
 import { kindOfTemplate, SCREEN_PATH } from './image';
@@ -113,7 +114,8 @@ export const revocationKey = (browserId: string, linkId: string) => `live:${brow
 // ── links ───────────────────────────────────────────────────────────────────
 
 /** `screen_url`: a headful browser's display stream for the same link (rfbScope.ts); null for a
- *  headless browser, whose view is the CDP screencast. */
+ *  headless browser, whose view is the CDP screencast, and while flags.browser_display_stream is
+ *  off for the org. */
 export type LiveUrl = { id: string; mode: LiveMode; url: string; cdp_url: string; screen_url: string | null; expires_at: string };
 
 /** The page that shows a link (apps/web app/live): the CDP URL rides in the fragment, which no
@@ -165,7 +167,8 @@ export async function createLiveUrl(
   const x = handoff ? handoff.expiresAt : Math.floor(Date.now() / 1000) + ttlS;
   host.searchParams.set('t', mintLiveToken({ s: row.sandboxId!, b: row.id, o: row.orgId, m: mode, k: linkId, g, x, ...(handoff ? { h: handoff.id } : {}) }));
   const cdp = host.toString();
-  const screen = await isHeadful(row.sandboxId!) ? screenUrlOf(cdp) : null;
+  // Behind flags.browser_display_stream (per org: browserDisplayStream).
+  const screen = browserDisplayStreamEnabled(row.orgId) && await isHeadful(row.sandboxId!) ? screenUrlOf(cdp) : null;
   return { id: linkId, mode, url: livePageUrl(cdp), cdp_url: cdp, screen_url: screen, expires_at: new Date(x * 1000).toISOString() };
 }
 

@@ -122,6 +122,7 @@ import { db } from '../db/client';
 import { LIVE_POLL_DB_MAX } from '../db/poolSize';
 import { parseSandboxHost } from '../../../edge/src/sandboxHost';
 import { mintExposedPortUrl } from '../api/sandboxes';
+import { browserDisplayStreamEnabled } from '../config';
 import { forwardSandboxProxyMessage, type SandboxProxyWSData } from '../sandboxProxy';
 import { BROWSER_PORT, SCREEN_PATH, kindOfTemplate } from './image';
 import { browsers } from './schema';
@@ -653,9 +654,11 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
       .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
       .where(and(eq(browsers.id, link.b), eq(browsers.orgId, link.o), eq(browsers.sandboxId, link.s), isNull(browsers.deletedAt))).limit(1);
     if (!row) return refused('no-browser');
-    const display = kindOfTemplate(row.template) === 'headful';
-    // A headless browser has no display to stream: its view is the CDP screencast.
-    if (screen && !display) return refused('no-display');
+    // A headless browser has no display to stream: its view is the CDP screencast. A headful one
+    // streams it behind flags.browser_display_stream (per org: browserDisplayStream).
+    const headful = kindOfTemplate(row.template) === 'headful';
+    const display = headful && browserDisplayStreamEnabled(link.o);
+    if (screen && !display) return refused(headful ? 'screen-off' : 'no-display');
     const rev = await db.execute(sql`SELECT 1 FROM token_revocations WHERE token = ${revocationKey(link.b, link.k)} LIMIT 1`) as any[];
     if (rev.length) return refused('revoked');
     if (link.h) {

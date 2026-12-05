@@ -243,7 +243,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 | --- | --- |
 | `url` | The page to show or embed. |
 | `cdp_url` | The same link as a CDP WebSocket URL, for a viewer of your own. |
-| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser. |
+| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, and while display streaming is off for your organization. |
 | `expires_at` | After this, the link opens no new connection. A connection already open stays open. |
 | `id` | The link's id, to revoke it. |
 
@@ -278,7 +278,7 @@ A key the page does not handle would reach Chromium's own shortcuts, so a `contr
 
 ### Stream a headful browser's display
 
-A headful browser's `screen_url` streams its whole display: the window, its tabs and its address bar. The live page uses it by itself, and falls back to screencast frames when it cannot connect. On a development region, a key took 31 ms to reach the screen, against 110 ms over screencast frames, at about 32 frames a second against 13.
+A headful browser's `screen_url` streams its whole display: the window, its tabs and its address bar. It is in early access: it is `null` until display streaming is on for your organization. The live page uses it by itself, and falls back to screencast frames when it cannot connect. On a development region, a key took 31 ms to reach the screen, against 110 ms over screencast frames, at about 32 frames a second against 13.
 
 The stream is RFB (the VNC protocol, version 3.8) inside a WebSocket with the subprotocol `binary`. Use noVNC or any RFB 3.8 client.
 

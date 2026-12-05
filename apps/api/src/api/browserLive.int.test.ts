@@ -62,7 +62,7 @@ const { browserLiveRoute } = await import('./browserLive');
 const { liveUpgrade, cdpMessage, tagCdpSocket, _test } = await import('../browsers/liveRelay');
 const { HANDOFF_SETTLE_MS, mintLiveToken, readLiveToken } = await import('../browsers/live');
 const { flushAudit } = await import('../audit');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, loadConfig, setConfig, __setConfigValueForTest } = await import('../config');
 
 let orgA = '', orgB = '', templateId = '';
 const call = async (org: string, method: string, path: string, body?: unknown) => {
@@ -195,6 +195,15 @@ dbTest('the display stream: a headful browser\'s link opens it on /.pt/screen; a
   const [{ template_id: was }] = await pg`SELECT template_id FROM sandboxes WHERE id = ${sandboxId}`;
   await pg`UPDATE sandboxes SET template_id = ${headful} WHERE id = ${sandboxId}`;
   try {
+    // flags.browser_display_stream off (the default): no stream, and the path refuses the link.
+    __setConfigValueForTest(K.BROWSER_DISPLAY_STREAM, false);
+    const off = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control' });
+    expect(off.status).toBe(200);
+    expect(off.body.screen_url).toBeNull();
+    expect(verdict(await upgrade(screenOf(off.body.cdp_url)))).toBe('live-screen-off');
+    expect(await upgrade(off.body.cdp_url)).toMatchObject({ screen: false, display: false });
+    // On for this org only (limits.org_overrides): the stream.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserDisplayStream: true } });
     const r = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control' });
     expect(r.status).toBe(200);
     expect(r.body.screen_url).toBe(screenOf(r.body.cdp_url));
@@ -222,6 +231,7 @@ dbTest('the display stream: a headful browser\'s link opens it on /.pt/screen; a
     expect((await call(orgA, 'DELETE', `/v1/browsers/${browserId}/live-url/${r.body.id}`)).status).toBe(200);
     expect(verdict(await upgrade(r.body.screen_url))).toBe('live-revoked');
   } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
     await pg`UPDATE sandboxes SET template_id = ${was} WHERE id = ${sandboxId}`;
     await pg`DELETE FROM templates WHERE id = ${headful}`;
   }

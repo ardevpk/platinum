@@ -405,6 +405,14 @@ cannot do. The PR changed as follows.
 
 ## After #4016 merged (2026-12-05)
 
+- **The stream is off by default.** `flags.browser_display_stream` (default off), per org
+  `limits.org_overrides[org].browserDisplayStream` (true or false wins over the flag). Off, a
+  live link answers `screen_url: null`, the stream's path refuses every live link (verdict
+  `live-screen-off`), and every view keeps the CDP screencast, so the dashboard and the live page
+  look as before. The template change is not gated: every headful browser draws on Xtigervnc
+  instead of Xvfb, with the same fingerprint (verified on Dev), and its RFB socket is a 0600 Unix
+  socket in the guest that only the CDP proxy's bridge reaches. Turning the flag off is the
+  rollback for the feature; reverting the template is a template rebuild.
 - **A drive stream's input waits for a handoff as its CDP link's does.** The RFB session marks
   each key and pointer message it lets through (`rfbScope.ts isInput`). While a handoff on the
   browser has not opened its input, the relay holds them in order (`liveRelay.ts

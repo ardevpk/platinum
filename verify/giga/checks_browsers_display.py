@@ -9,8 +9,12 @@ the handshake (RFB 3.8, security None) and a first framebuffer update on a view 
 view nor a control link's key on the stream reaches the page (the stream carries pixels only; a
 control link's input goes over its CDP link, which browsers.live_links checks); a fourth stream
 is refused; the browser's own CDP URL is refused on the stream's path.
+
+The stream is behind flags.browser_display_stream (off by default). Off on the target: its operator
+credential turns it on for the check and puts it back after; without one, the check Skips.
 """
 import base64
+import contextlib
 import os
 import socket
 import ssl
@@ -18,7 +22,7 @@ import struct
 import time
 import urllib.parse
 
-from checks_browsers import _Cdp, _resolves, browsers_on, failure_metric
+from checks_browsers import FLAG_OPEN_S, _Cdp, _operator_key, _resolves, browsers_on, failure_metric
 from checks_browsers_humanoid import _create, _delete, _kick_headful
 from core import Fail, Skip, check
 
@@ -142,9 +146,54 @@ def _screen_of(url):
     return urllib.parse.urlunparse(u._replace(path="/.pt/screen"))
 
 
+DISPLAY_FLAG = "flags.browser_display_stream"
+
+
+def _set_display_flag(ctx, key, value):
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{DISPLAY_FLAG}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{DISPLAY_FLAG} {value} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+@contextlib.contextmanager
+def _display_on(ctx):
+    """flags.browser_display_stream on for the check, and back to how it was after; with no operator
+    credential nothing is changed (a link with no screen_url then Skips the check)."""
+    key = _operator_key(ctx)
+    if not key:
+        yield False
+        return
+    old = _set_display_flag(ctx, key, True)
+    if old is not True:
+        ctx.note(f"{DISPLAY_FLAG} switched on for this check (was {old!r})")
+    try:
+        yield True
+    finally:
+        if old is not True:
+            _set_display_flag(ctx, key, bool(old) if isinstance(old, bool) else False)
+
+
+def _view_link(ctx, bid, switched):
+    """A view link with its screen_url, waiting out the config refresh after the flag was switched on."""
+    end = time.monotonic() + FLAG_OPEN_S
+    while True:
+        code, view, _ = ctx.req("POST", f"/v1/browsers/{bid}/live-url", {"mode": "view", "ttl_seconds": 600})
+        if code != 200 or not isinstance(view, dict):
+            raise Fail(f"live-url view -> {code}: {str(view)[:160]}")
+        if view.get("screen_url"):
+            return view
+        if not switched:
+            raise Skip(f"{DISPLAY_FLAG} is off for this org and the target gives no operator credential to switch it on")
+        if time.monotonic() > end:
+            raise Fail(f"{DISPLAY_FLAG} is on but live-url still answers screen_url null after {FLAG_OPEN_S} s")
+        time.sleep(3)
+
+
 @check("browsers.live_display", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_live_display(ctx):
-    with browsers_on(ctx), failure_metric(ctx):
+    with browsers_on(ctx), _display_on(ctx) as switched, failure_metric(ctx):
         _kick_headful(ctx)
         b, ms, waited = _create(ctx, {"name": f"giga-display-{os.urandom(3).hex()}", "headful": True}, "headful create")
         bid = b["id"]
@@ -163,9 +212,9 @@ def browsers_live_display(ctx):
             time.sleep(1)
 
             # A view link: the stream opens and draws; its key never reaches the page.
-            code, view, _ = ctx.req("POST", f"/v1/browsers/{bid}/live-url", {"mode": "view", "ttl_seconds": 600})
-            if code != 200 or not isinstance(view, dict) or view.get("screen_url") != _screen_of(view.get("cdp_url") or ""):
-                raise Fail(f"live-url view -> {code}: screen_url={str((view or {}).get('screen_url'))[:60]!r}")
+            view = _view_link(ctx, bid, switched)
+            if view.get("screen_url") != _screen_of(view.get("cdp_url") or ""):
+                raise Fail(f"live-url view: screen_url={str(view.get('screen_url'))[:60]!r} is not its cdp_url's display path")
             v, w, h = _rfb(view["screen_url"])
             streams.append(v)
             ctx.metric("display_size", f"{w}x{h}")

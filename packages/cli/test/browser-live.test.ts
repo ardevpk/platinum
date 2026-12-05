@@ -74,6 +74,6 @@ test('live-url --screen prints a headful browser\'s display stream; a headless o
   expect(h.out.trim()).toBe('wss://x/.pt/screen?t=lv1.a.b');
   const n = await pt(['browser', 'live-url', BRW, '--screen']);
   expect(n.code).not.toBe(0);
-  expect(n.err).toContain('this browser is headless: it has no display stream');
+  expect(n.err).toContain('this browser has no display stream: it is headless, or display streaming is off for your organization');
   expect(n.out).toBe('');
 });
