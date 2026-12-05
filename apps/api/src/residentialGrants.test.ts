@@ -5,8 +5,8 @@
 // Run: cd apps/api && bun test src/residentialGrants.test.ts
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
-  browserProfileOf, EXIT_RACE_GRANT_WAIT_MS, exitRaceCandidates, exitRaceOpenUntil, RESIDENTIAL_EXIT_KEY, RESIDENTIAL_EXIT_RACE_KEY,
-  residentialGrantKey, residentialGrantUrl, residentialPayAllows, settleExitRaces, type ResidentialPaySignals,
+  browserProfileOf, EXIT_RACE_GRANT_WAIT_MS, exitRaceCandidates, exitRaceOpenUntil, MAX_RESIDENTIAL_SESSION, RESIDENTIAL_EXIT_KEY, RESIDENTIAL_EXIT_RACE_KEY,
+  residentialGrantKey, residentialGrantUrl, residentialPayAllows, residentialSessionOf, settleExitRaces, type ResidentialPaySignals,
 } from './residentialGrants';
 import { exitRaceSessionKey, ResidentialProxyRequiresPayment, residentialSessionId, residentialSessionKey } from './residentialProxy';
 
@@ -95,6 +95,28 @@ describe('the session a grant carries', () => {
     expect(browserProfileOf(row('sbx_a', { browser_id: 'brw_01KZ00000000000000000000AA', browser_profile_id: 42 }))).toBeNull();
     expect(browserProfileOf(row('sbx_a', { browser_id: 'brw_01KZ00000000000000000000AA', browser_profile_id: PROFILE })))
       .toEqual({ orgId: ORG, profileId: PROFILE });
+  });
+
+  // The row's residentialSession is which exit of the session it has (browsers/exitSession.ts).
+  test('a sandbox moved to its session\'s next exit is granted that exit, its own or its profile\'s', () => {
+    const own = browser('sbx_a', 'brw_01KZ00000000000000000000AA');
+    const moved = { ...own, metadata: { ...(own.metadata as object), residentialSession: 2 } };
+    expect(session(residentialGrantUrl(moved, 'us'))).toBe(residentialSessionId('sbx_a', { country: 'us', session: 2 }));
+    expect(session(residentialGrantUrl(moved, 'us'))).not.toBe(session(residentialGrantUrl(own, 'us')));
+    const profiled = browser('sbx_b', 'brw_01KZ00000000000000000000AB', PROFILE);
+    const profiledMoved = { ...profiled, metadata: { ...(profiled.metadata as object), residentialSession: 1 } };
+    expect(session(residentialGrantUrl(profiledMoved, 'us')))
+      .toBe(residentialSessionId('sbx_b', { country: 'us', profile: { orgId: ORG, profileId: PROFILE }, session: 1 }));
+    expect(session(residentialGrantUrl(profiledMoved, 'us'))).not.toBe(session(residentialGrantUrl(profiled, 'us')));
+  });
+
+  test('only a whole number in range is a session number; anything else is the first exit', () => {
+    for (const v of [undefined, null, 0, -1, 1.5, '2', true, MAX_RESIDENTIAL_SESSION + 1, Number.NaN]) {
+      expect(residentialSessionOf({ metadata: { residentialSession: v } })).toBe(0);
+    }
+    expect(residentialSessionOf({ metadata: null })).toBe(0);
+    expect(residentialSessionOf({ metadata: { residentialSession: 3 } })).toBe(3);
+    expect(residentialSessionOf({ metadata: { residentialSession: MAX_RESIDENTIAL_SESSION } })).toBe(MAX_RESIDENTIAL_SESSION);
   });
 });
 

@@ -58,8 +58,11 @@ export const WEBHOOK_EVENTS = [
   // Auto top-up stopped charging the saved card (decline, authentication, or the
   // daily limit). Sent once per pause, deduped in billing_notifications.
   'billing.auto_topup_paused',
+  // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
+  // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
+  'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
 ] as const;
-type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
+export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 // One delivery's whole deadline: DNS, connect, request and the reply sample.

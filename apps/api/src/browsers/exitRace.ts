@@ -291,7 +291,9 @@ export function startExitRace(
     result,
     settle: async (sandboxId) => {
       const o = await result;
-      const w = o.win ? { ...o.win, provider: o.provider } : null;
+      // An exit from another country is never kept: the create's exit step moves it on (managedExit),
+      // and the sandbox's key would hold the grant on the wrong one. It is one of the tries `seen` names.
+      const w = o.win && !o.win.wrongCountry ? { ...o.win, provider: o.provider } : null;
       const kept = await record(sandboxId, w ? { key: w.key, provider: w.provider } : null).catch(() => false);
       const tries = o.seen.map((x, i) => `#${i + 1} ${x}`).filter(Boolean).join('; ');
       console.log(w
