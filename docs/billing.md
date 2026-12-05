@@ -302,7 +302,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 | Parameter | Effect |
 |---|---|
 | `since_ms` | Window start, epoch milliseconds |
-| `group=sandbox` | One row per sandbox, highest spend first |
+| `group=sandbox` | One row per sandbox, highest spend first. A row's spend is its compute, disk, requests and residential proxy. Egress counts only in the organization total. |
 | `series` | `hour` or `day` buckets. `hour` covers the last 24 hours by default. |
 
 ### Stored resources
@@ -319,6 +319,8 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 ## Read every charge
 
 Read every settled charge, oldest first, with `GET /v1/billing/events`. Use it to bill your own customers again. Store the `cursor` of the last event you processed, and pass it back as `?cursor=`. `next_cursor` is `null` when you have read everything.
+
+On platinum.dev the feed does not carry compute and disk time (`sandbox.uptime`): they settle as usage periods, not as events. Read them per sandbox with `GET /v1/billing/usage?group=sandbox`, which lists deleted sandboxes too.
 
 ```bash
 curl "$PT_API_URL/v1/billing/events?event_type=sandbox.residential_proxy&limit=500" \

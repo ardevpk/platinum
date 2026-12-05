@@ -151,7 +151,7 @@ export async function browserUsage(b: { orgId: string; sandboxId: string | null;
   const prices = { egress: meterPrice(K.EGRESS_PRICE), residential: meterPrice(K.RESIDENTIAL_PRICE) };
   const withFinal = browserAccountsEnabled(b.orgId, false);
   if (!b.sandboxId) {
-    const u = usageEstimate({ since: b.createdAt.toISOString(), cpu_seconds: 0, cost_breakdown_usd: { cpu: 0, ram: 0, storage: 0, requests: 0 } },
+    const u = usageEstimate({ since: b.createdAt.toISOString(), cpu_seconds: 0, cost_breakdown_usd: { cpu: 0, ram: 0, storage: 0, requests: 0, residential: 0 } },
       0, { egress: 0, residential: 0 }, prices);
     return withFinal ? { ...u, final: !!b.deletedAt } : u;
   }
