@@ -927,13 +927,25 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
   // through the session the sandbox now uses. No exit in the asked country within its budget fails
   // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
   // its own session first) leaves the lookup to the guest, as with the race off.
+  // A targeted race passed over exits in the country but outside the rest of the target (its ASN, or
+  // with strict_target its state or city): with none left, the create fails with that target's code,
+  // as the guest's check would after the same tries.
   const r = opts.race?.settled ? await opts.race.settled : null;
   if (r && !r.win && r.tried > 0) {
+    const tries = `${r.tried} tried within ${EXIT_RACE_BUDGET_MS} ms: ${r.seen.filter(Boolean).join('; ').slice(0, 400)}`;
+    const miss = r.missed[0];
+    if (miss) throw new BrowserError(502, miss.code, `proxy: ${miss.message} (${tries})`);
     throw new BrowserError(502, 'proxy_exit_unreachable',
       `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
       + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
   }
-  const exit = r?.win && r.kept ? { ip: r.win.ip, country: r.win.country } : undefined;
+  // The exit the race kept is the one used: its IP and country, and for a targeted race its city,
+  // region, AS number and zone too, are what the browser's read records (proxyView: exit_ip, and
+  // exit_city, exit_region, exit_asn, exit_in_target).
+  const exit = r?.win && r.kept
+    ? { ip: r.win.ip, country: r.win.country, timezone: r.win.timezone ?? null,
+      ...(r.win.city ? { city: r.win.city } : {}), ...(r.win.region ? { region: r.win.region } : {}), ...(r.win.asn != null ? { asn: r.win.asn } : {}) }
+    : undefined;
   const applied = await applyProxy(sandboxId, proxy, {
     geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
   });

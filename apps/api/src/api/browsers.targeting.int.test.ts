@@ -87,6 +87,13 @@ const call = async (method: string, path: string, body?: unknown) => {
   return { status: res.status, body: await res.json() as any };
 };
 const sandboxCreate = () => calls.find((c) => c.method === 'POST' && c.path === '/');
+/** The zone Chromium runs with: the launch files' when the exit made the fingerprint move (a redraw
+ *  writes them and restarts Chromium), else the create's own env. A city's first draw is any zone of
+ *  the country, so it may already be the exit's: then nothing is written, and the create's env has it. */
+const launchedTz = () => {
+  const env = guest.find((g) => g.op === 'write' && g.path?.endsWith('/env'))?.body;
+  return env ? /TZ=(\S+)/.exec(env)?.[1] : sandboxCreate()?.body.envVars?.PT_BROWSER_TZ;
+};
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -131,8 +138,8 @@ dbTest('a targeted state and city: the sandbox carries the targeting, the finger
   const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', state: 'US-CA', city: 'Los Angeles', network: 'mobile' } });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   expect(sandboxCreate()!.body.network).toEqual({ residential_proxy: { country: 'us', state: 'US-CA', city: 'Los Angeles', network: 'mobile' } });
-  // A city follows the exit: drawn again for the lookup's zone, written to the launch files.
-  expect(guest.find((g) => g.op === 'write' && g.path?.endsWith('/env'))?.body).toContain('TZ=America/Los_Angeles');
+  // A city follows the exit: Chromium runs the lookup's zone.
+  expect(launchedTz()).toBe('America/Los_Angeles');
   expect(r.body.proxy).toEqual({
     type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.30', country: 'US', timezone: 'America/Los_Angeles', locale: 'en-US',
     state: 'US-CA', city: 'Los Angeles', asn: null, network: 'mobile', exit_city: 'Los Angeles', exit_region: 'California', exit_asn: null, exit_in_target: true,
@@ -158,9 +165,8 @@ dbTest('a city whose zone no state names: the fingerprint follows the exit the l
   const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', city: 'Denver' } });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   expect(sandboxCreate()!.body.network).toEqual({ residential_proxy: { country: 'us', city: 'Denver' } });
-  // Drawn again for the exit: the launch files carry the lookup's zone, and Chromium restarts on them.
-  const envFile = guest.find((g) => g.op === 'write' && g.path?.endsWith('/env'));
-  expect(envFile?.body).toContain('TZ=America/Denver');
+  // Follows the exit: Chromium runs the lookup's zone (drawn again for it when the first draw had another).
+  expect(launchedTz()).toBe('America/Denver');
   expect(r.body.proxy.timezone).toBe('America/Denver');
   expect([r.body.proxy.exit_city, r.body.proxy.exit_in_target]).toEqual(['Denver', true]);
   await call('DELETE', `/v1/browsers/${r.body.id}`);
@@ -184,7 +190,7 @@ dbTest('L6: a city follows the exit\'s zone even where its state has another (El
     expect(r.status, JSON.stringify(r.body)).toBe(201);
     // Not settled at create from the state's zone (the quick path writes no launch files): the
     // fingerprint is drawn again for the exit, and its zone written to the launch files.
-    expect(guest.find((g) => g.op === 'write' && g.path?.endsWith('/env'))?.body).toContain(`TZ=${want}`);
+    expect(launchedTz()).toBe(want);
     expect(r.body.proxy.timezone).toBe(want);
     await call('DELETE', `/v1/browsers/${r.body.id}`);
   }
@@ -297,3 +303,66 @@ dbTest('re-review 5: the org\'s residentialTargeting override turns targeting on
     await loadConfig();
   }
 }, 30_000);
+
+// With the exit race on (#4106, browsers/exitRace.ts), a targeted create races the TARGETED session: the
+// candidates are asked with the targeting (only a provider that serves it), each exit is looked up in
+// full in the same one GET, and one outside the ASN is passed over inside the race's budget. The exit it
+// kept is the browser's, recorded as used (exit_ip, exit_asn, exit_city, exit_region, exit_in_target),
+// and the guest makes no lookup of its own. Only the network probe is faked; the race and its rules are real.
+dbTest('exit race on: a targeted race keeps the exit inside the target and records it; every raced exit outside the ASN fails at once with its code', async () => {
+  const { exitRaceSeams, EXIT_RACE_LOOKUP_TARGET } = await import('../browsers/exitRace');
+  const { cfgJson } = await import('../config');
+  const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...before, [org]: { ...((before as any)[org] ?? {}), browserExitRace: true } }, 'browsers.targeting.int.test');
+  await loadConfig();
+  process.env.RESIDENTIAL_PROXY_PROVIDERS = 'massive';
+  exitRaceSeams.allowed = async () => true;
+  const asked: string[] = [];
+  const targets: unknown[] = [];
+  // Each candidate's exit by its index: the first is outside the AS, the second inside.
+  let answers: Array<Record<string, unknown>> = [];
+  const { raceExits } = await import('../browsers/exitRace');
+  exitRaceSeams.race = (c, opts) => {
+    targets.push(opts?.target);
+    asked.push(...c.map((x) => decodeURIComponent(new URL(x.url).username)));
+    return raceExits(c, { ...opts, budgetMs: 2000, probe: async (url) => {
+      const i = c.findIndex((x) => x.url === url);
+      const a = answers[i];
+      if (!a) throw new Error('no answer');
+      await Bun.sleep(10 * (i + 1));
+      return { ms: 10, ip: String(a.ip), country: 'US', timezone: 'America/Los_Angeles', ...(a.city ? { city: String(a.city) } : {}), region: 'California', asn: Number(a.asn) };
+    } });
+  };
+  try {
+    calls.length = 0; guest.length = 0;
+    answers = [{ ip: '198.51.100.70', asn: 701 }, { ip: '198.51.100.71', asn: 7922, city: 'Los Angeles' }];
+    const r = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', asn: 7922 } });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect(targets[0]).toBe(EXIT_RACE_LOOKUP_TARGET);
+    // The candidates were asked with the targeting, as the grant will be.
+    expect(asked.length).toBeGreaterThan(0);
+    for (const u of asked) expect(u).toContain('-asn-7922');
+    expect([r.body.proxy.exit_ip, r.body.proxy.exit_asn, r.body.proxy.exit_city, r.body.proxy.exit_in_target]).toEqual(['198.51.100.71', 7922, 'Los Angeles', true]);
+    // No lookup in the guest: the race's answer is the exit check.
+    expect(guest.filter((g) => g.op === 'probe' && g.path === GEO_LOOKUP_URL)).toEqual([]);
+    const [sbx] = await pg`SELECT metadata FROM sandboxes WHERE id = ${r.body.sandbox_id}`;
+    expect(sbx.metadata.residentialExitKey).toMatch(/^[0-9a-f]{16}$/);
+    await call('DELETE', `/v1/browsers/${r.body.id}`);
+
+    // Every raced exit outside the AS: no exit is handed out, with the target's own code, and the browser is cleaned up.
+    calls.length = 0; guest.length = 0;
+    answers = [{ ip: '198.51.100.72', asn: 701 }, { ip: '198.51.100.73', asn: 3356 }, { ip: '198.51.100.74', asn: 701 }, { ip: '198.51.100.75', asn: 701 }];
+    const t0 = Date.now();
+    const bad = await call('POST', '/v1/browsers', { proxy: { type: 'managed', country: 'US', asn: 7922 } });
+    expect([bad.status, bad.body.code]).toEqual([502, 'proxy_exit_asn_mismatch']);
+    expect(bad.body.error).toContain('not AS7922');
+    expect(bad.body.error).toContain('4 tried');
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    expect(guest.filter((g) => g.op === 'probe' && g.path === GEO_LOOKUP_URL)).toEqual([]);
+  } finally {
+    delete exitRaceSeams.race; delete exitRaceSeams.allowed;
+    process.env.RESIDENTIAL_PROXY_PROVIDERS = 'iproyal,massive';
+    await setConfig(K.ORG_OVERRIDES, before, 'browsers.targeting.int.test');
+    await loadConfig();
+  }
+}, 60_000);

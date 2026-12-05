@@ -18,7 +18,9 @@ import {
   ResidentialProxyUnavailable, ResidentialTargetingUnsupported, residentialProviderUrl, residentialSessionKey,
 } from './residentialProxy';
 import { PROVIDER_TARGETING } from './residentialTargeting';
-import { grantSessionKey, profileSessionKeyFor, residentialGrantFor, residentialTargetingEnabled, residentialTargetingOff } from './residentialGrants';
+import {
+  exitRaceCandidates, grantSessionKey, profileSessionKeyFor, RESIDENTIAL_EXIT_KEY, residentialGrantFor, residentialGrantKey, residentialTargetingEnabled, residentialTargetingOff,
+} from './residentialGrants';
 import { normalizeNetwork, toPublicView } from './api/network';
 import { checkProxy, geoLookupFor, ProxyInput, proxyView, resolveProxy, sandboxNetwork } from './browsers/proxy';
 import { BrowserError } from './browsers/service';
@@ -246,6 +248,36 @@ describe('the deployment', () => {
     for (const k of keys) expect(k).toMatch(/^[0-9a-f]{16}$/);
     // The city is keyed by its slug: "new york" and "New York" are one session.
     expect(grantSessionKey(r, { country: 'us', city: 'new york' })).toBe(grantSessionKey(r, { country: 'us', city: 'New York' }));
+  });
+});
+
+// The exit race (browsers/exitRace.ts, #4106) with targeting: it races the session the grant will
+// use, so the exit it measured is the exit the browser gets.
+describe('the exit race asks for the targeted session', () => {
+  const BRW_ROW = (key: string) => ({ id: 'sbx_race', orgId: 'org_t', metadata: { browser_id: 'brw_race', [RESIDENTIAL_EXIT_KEY]: key } });
+
+  test('only a provider that serves the targeting is raced, each candidate URL carries it, and the grant of the winner asks for the same session', () => {
+    const t: ResidentialTarget = { country: 'us', asn: 7922 };
+    const plan = exitRaceCandidates('org_t', t, [SESS], () => true)!;
+    // IPRoyal has no ASN targeting: the race goes where the grant would.
+    expect(plan.provider).toBe('brightdata');
+    expect(plan.candidates).toEqual([{ key: SESS, url: url('brightdata', t) }]);
+    expect(opts(plan.candidates[0]!.url)).toContain('-asn-7922');
+    // The sandbox records the winner: its grant is the raced URL, byte for byte.
+    const g = residentialGrantFor(BRW_ROW(SESS), t, () => true, null, { now: 0 });
+    expect('url' in g && g.url).toBe(plan.candidates[0]!.url);
+    expect(residentialGrantKey(BRW_ROW(SESS), t)).toBe(SESS);
+  });
+
+  test('a target no configured provider serves races nothing; a country alone races as before', () => {
+    process.env.RESIDENTIAL_PROXY_PROVIDERS = 'iproyal,brightdata';
+    expect(exitRaceCandidates('org_t', { country: 'us', network: 'mobile' }, [SESS], () => true)).toBeNull();
+    const plain = exitRaceCandidates('org_t', 'us', [SESS], () => true)!;
+    expect(plain.provider).toBe('iproyal');
+    expect(plain.candidates[0]!.url).toBe(residentialProviderUrl('iproyal', { key: SESS, country: 'us' }));
+    // A sandbox with no winner keeps its own (targeted) session.
+    const own = { id: 'sbx_race', orgId: 'org_t', metadata: {} };
+    expect(residentialGrantKey(own, { country: 'us', state: 'US-CA' })).toBe(grantSessionKey(own, { country: 'us', state: 'US-CA' }));
   });
 });
 
