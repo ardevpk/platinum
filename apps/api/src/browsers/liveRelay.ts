@@ -336,6 +336,7 @@ function ended(r: HandoffRecord) {
     // The handoff's own link controlled the browser for the handoff only.
     if (live.link.h === r.id) closeWs(ws, 1000, `handoff ${r.status}`);
   }
+  holds.delete(r.id);
 }
 
 function revoked(sandboxId: string, linkId: string) {
@@ -488,23 +489,56 @@ export function retireLiveRelay(ms = 1000): Promise<boolean> {
  * the other processes' acks (the invariant above): every one allows it, or the database's clock is
  * past input_at. The row's times come back too.
  */
-async function acksAllow(sbx: string, id: string): Promise<{ allow: boolean; gone?: true; writtenAt?: string; inputAt?: string }> {
+async function acksAllow(sbx: string, id: string): Promise<{ allow: boolean; gone?: true; writtenAt?: string; inputAt?: string; due?: boolean; waitingOn?: string[] }> {
+  // `waiting_on` names the rows `waiting` counts (the same predicate), for the hold's log line (noteHeld).
   const [r] = rowsOf(await sideDb().execute(sql`/* live.acks */
     SELECT pg_is_in_recovery() AS standby,
            COALESCE(h.value->>'id' = ${id} AND h.value->>'status' = 'active', false) AS mine,
            h.value->>'written_at' AS written_at, h.value->>'input_at' AS input_at,
            COALESCE(now() >= (h.value->>'input_at')::timestamptz, false) AS due,
-           (SELECT count(*) FROM region_state a
-             WHERE a.key LIKE ${`${ACK_PREFIX}%`} AND a.key <> ${ackKey}
-               AND NOT (COALESCE((a.value->>'read_at')::timestamptz >= (h.value->>'written_at')::timestamptz, false)
-                        OR a.value->>'idle' = 'true'
-                        OR a.updated_at <= now() - ${sql.raw(`interval '${STALE_ACK_MS} milliseconds'`)}))::int AS waiting
-      FROM (SELECT 1) AS one LEFT JOIN region_state h ON h.key = ${handoffKey(sbx)}`));
+           w.n AS waiting, w.keys AS waiting_on
+      FROM (SELECT 1) AS one LEFT JOIN region_state h ON h.key = ${handoffKey(sbx)},
+      LATERAL (SELECT count(*)::int AS n,
+                      COALESCE(array_agg(substr(a.key, ${ACK_PREFIX.length + 1}::int) || ' read ' || COALESCE(a.value->>'read_at', 'never')
+                                         || ', written ' || floor(extract(epoch FROM now() - a.updated_at) * 1000)::bigint::text || ' ms ago'
+                                         ORDER BY a.key), '{}') AS keys
+                 FROM region_state a
+                WHERE a.key LIKE ${`${ACK_PREFIX}%`} AND a.key <> ${ackKey}
+                  AND NOT (COALESCE((a.value->>'read_at')::timestamptz >= (h.value->>'written_at')::timestamptz, false)
+                           OR a.value->>'idle' = 'true'
+                           OR a.updated_at <= now() - ${sql.raw(`interval '${STALE_ACK_MS} milliseconds'`)})) AS w`));
   const allow = r?.standby === false && r.mine === true && (r.due === true || Number(r.waiting) === 0);
+  const waitingOn = Array.isArray(r?.waiting_on) ? r.waiting_on.map(String) : typeof r?.waiting_on === 'string' ? pgTextArray(r.waiting_on) : undefined;
   return {
     allow, ...(r?.standby === false && r.mine !== true ? { gone: true as const } : {}), ...(r?.mine === true && typeof r.written_at === 'string' ? { writtenAt: r.written_at } : {}),
     ...(r?.mine === true && typeof r.input_at === 'string' ? { inputAt: r.input_at } : {}),
+    ...(r?.mine === true ? { due: r.due === true, ...(waitingOn ? { waitingOn } : {}) } : {}),
   };
+}
+
+/** A Postgres text[] in its text form ({a,"b c"}), for a driver that hands arrays back as text. */
+function pgTextArray(t: string): string[] {
+  const out: string[] = [];
+  const re = /"((?:[^"\\]|\\.)*)"|([^,{}]+)/g;
+  for (let m; (m = re.exec(t));) out.push(m[1] !== undefined ? m[1].replace(/\\(.)/g, '$1') : m[2]!);
+  return out;
+}
+
+/**
+ * Why a handoff's input waited, for one log line once it goes on or is refused (noteHeld): since when
+ * this process held it, how its ack checks went (how many failed), and the other processes' rows the
+ * last check that waited on any named. A person's input waits about a second when every process acks; a longer wait names
+ * the process that held it.
+ */
+const holds = new Map<string, { since: number; checks: number; failed: number; due: boolean; waitingOn: string[] }>();
+function noteHeld(id: string, outcome: string) {
+  const h = holds.get(id);
+  if (!h) return;
+  holds.delete(id);
+  const how = outcome !== 'sent' ? outcome : !opened.has(id) ? 'opened on this process\'s clock (input_at + slack: no ack check answered)'
+    : h.due ? 'opened at input_at, on the database\'s clock' : 'opened on every other process\'s ack';
+  console.log(`[browsers] live: handoff ${id}: the person's input waited ${Date.now() - h.since} ms, ${how}; `
+    + `${h.checks} ack check(s), ${h.failed} failed; it waited on ${h.waitingOn.length ? h.waitingOn.join('; ') : 'no other process'}`);
 }
 
 let pollingOn = true;
@@ -979,6 +1013,7 @@ function holdInput(ws: Ws, live: LiveState, t: string, m: any): boolean {
     const gate = activeGate(live.link.s);
     if (!gate || inputOpen(gate)) return false;
     live.inputFor = gate.id;
+    if (!holds.has(gate.id)) holds.set(gate.id, { since: Date.now(), checks: 0, failed: 0, due: false, waitingOn: [] });
   } else if (m?.method === 'Page.screencastFrameAck') return false;
   const bytes = Buffer.byteLength(t);
   const move = isMove(m);
@@ -1053,9 +1088,13 @@ function watchAcks(sbx: string, id: string) {
         const gate = activeGate(sbx);
         if (!gate || gate.id !== id || inputOpen(gate) || !waitsFor(id)) return;
         let v: Awaited<ReturnType<typeof acksAllow>> | null = null;
+        const h = holds.get(id);
         try { v = await acksAllow(sbx, id); } catch (e) {
+          if (h) h.failed++;
           if (Date.now() - ackCheckWarnedAt > 10_000) { ackCheckWarnedAt = Date.now(); console.warn('[browsers] live: ack check failed:', (e as Error).message); }
         }
+        // The rows a check waited on, the last time any did: the process that held the input.
+        if (h) { h.checks++; if (v) { h.due = v.due === true; if (v.waitingOn?.length) h.waitingOn = v.waitingOn; } }
         const cur = activeGate(sbx);
         if (v?.gone && cur?.id === id) {
           // The row is another handoff's now, or this one ended: what waited for it never goes.
@@ -1091,6 +1130,7 @@ function watchAcks(sbx: string, id: string) {
 function refuseInput(ws: Ws, live: LiveState, why: string) {
   clearTimeout(live.inputTimer);
   live.inputTimer = undefined;
+  if (live.inputFor) noteHeld(live.inputFor, `refused (${why})`);
   const held = live.input.splice(0);
   clearHeld(live);
   for (const t of held) refuse(ws, parseMessage(t), `${why}; it was not sent`);
@@ -1106,6 +1146,7 @@ function releaseInput(ws: Ws, live: LiveState) {
   if (!inputOpen(gate)) { armInput(ws, live); return; }
   const held = live.input.splice(0);
   clearHeld(live);
+  noteHeld(gate.id, 'sent');
   for (const t of held) liveCommand(ws, live, t, parseMessage(t));
 }
 
@@ -1174,7 +1215,7 @@ export const _test = {
   /** Off: nothing is read from the database (a test that sets the handoffs itself). */
   setPolling(on: boolean) { pollingOn = on; },
   reset() {
-    gates.clear(); sockets.clear(); opened.clear(); watching.clear();
+    gates.clear(); sockets.clear(); opened.clear(); watching.clear(); holds.clear();
     lastReadAt = 0; ackedAt = null; ackSentAt = -Infinity; wroteRow = false; gcAt = 0; steps = Promise.resolve(); retired = false;
     pollSeq = 0; seenIn.clear(); redo = false;
     pollingOn = true; discoveryStartMs = 10_000; holdMs = 300; polling = null; tidying = null; pollClient = null; sideClient = null; rawFactory = makeRaw;
