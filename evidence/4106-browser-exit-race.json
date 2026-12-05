@@ -1,0 +1,132 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-exit-race",
+  "pr": 4106,
+  "commit": "9e682154f4a66369f83779b8be0f2d06c8d95b47",
+  "claim": "With flags.browser_exit_race a managed-proxy browser gets the faster of two residential exits: first navigation commit p50 1717 to 1165 ms headless, 2107 to 1152 ms headful on Dev.",
+  "rollback": "Turn flags.browser_exit_race or limits.org_overrides[org].browserExitRace off: no race runs and grants read as before; a raced sandbox keeps its valid winner. Or revert this PR: the control plane then ignores residentialExitKey and grants the sandbox's own session.",
+  "metrics": [
+    {
+      "name": "headless managed-US browser: first navigation goto to commit, p50",
+      "unit": "ms",
+      "before": 1717,
+      "after": 1165,
+      "n_before": 9,
+      "n_after": 9,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/ab.mjs data/ab.jsonl 10 ctl,race,ctlhf,racehf 2 against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 11:10-11:35 UTC; race arm emulated with two browsers whose guests time CONNECT + TLS to ipinfo.io:443, the faster kept; python3 abstat.py data/ab.jsonl"
+    },
+    {
+      "name": "headful managed-US browser: first navigation goto to commit, p50",
+      "unit": "ms",
+      "before": 2107,
+      "after": 1152,
+      "n_before": 10,
+      "n_after": 9,
+      "where": "dev",
+      "source": "same run as above, arms ctlhf and racehf"
+    },
+    {
+      "name": "headful managed-US browser: first navigation goto to commit, p90",
+      "unit": "ms",
+      "before": 9085,
+      "after": 2153,
+      "n_before": 10,
+      "n_after": 9,
+      "where": "dev",
+      "source": "same run as above, arms ctlhf and racehf"
+    },
+    {
+      "name": "headless first navigation: CONNECT + TLS through the exit (Playwright request timing), p50",
+      "unit": "ms",
+      "before": 1149,
+      "after": 648,
+      "n_before": 9,
+      "n_after": 9,
+      "where": "dev",
+      "source": "same run as above, arms ctl and race, response.request().timing() connectStart to connectEnd"
+    },
+    {
+      "name": "headful heavy page (en.wikipedia.org/wiki/United_States) goto to load, p90",
+      "unit": "ms",
+      "before": 12284,
+      "after": 4554,
+      "n_before": 10,
+      "n_after": 9,
+      "where": "dev",
+      "source": "same run as above, arms ctlhf and racehf"
+    },
+    {
+      "name": "first connection of a fresh managed-US browser, CONNECT + TLS through its exit, p50 (range 356-15809 ms)",
+      "unit": "ms",
+      "before": 866,
+      "n": 39,
+      "where": "dev",
+      "source": "node ~/.cache/browser-boot-next/bench.mjs data/base.jsonl 10 hl,hf,hlp,hfp against https://api-dev.platinum.dev (main a3ab4ba9e131), 2026-12-05 10:58-11:08 UTC; light_timing.tls"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/residentialExitRace.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/bbnexitrace_1796470122 mise exec bun@1.4.2 -- bun test src/residentialExitRace.int.test.ts src/residentialSession.profile.int.test.ts (6 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With residentialGrants.ts's grant key and race wait put back to main's: 2 of 4 fail; the grant carried session e0d47eba instead of the winner's ee62bec3, and answered after 6 ms instead of waiting for the race's deadline."
+    },
+    {
+      "id": "apps/api/src/residentialGrants.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/residentialGrants.test.ts (15 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the same revert: a browser's grant carries the session its race won fails, the grant URL's session was 74cf0a8a instead of c9efe81d."
+    },
+    {
+      "id": "apps/api/src/browsers/exitRace.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitRace.test.ts (9 pass, 0 fail): real CONNECT + TLS through local stand-in proxies",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main df4edce6d there is no browsers/exitRace.ts: the file fails to load, so all 9 fail."
+    },
+    {
+      "id": "apps/api/src/browsers/exitRaceFlag.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitRaceFlag.test.ts (3 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_exit_race.py::browsers.exit_race",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.exit_race on this PR head's bench lane (needs the target's operator credential and a residential provider, else Skip); the merge waits for it to pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main the check's first step, PATCH /internal/admin/org-overrides/:orgId {set: {browserExitRace: true}}, is refused with 400 (config.ts patchOrgOverride: the field is not patchable), and no sandbox would record residentialExitKey."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "a3ab4ba9e131",
+      "result": "pass",
+      "detail": "Dev main baseline (40 creates: phase table) and the emulated race A/B (40 rounds) with the managed residential proxy US; every bench browser and profile was deleted after.",
+      "source": "~/.cache/browser-boot-next/bench.mjs, ab.mjs, analyze.py, abstat.py against https://api-dev.platinum.dev, 2026-12-05 10:55-11:40 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the race on a deployed build through the org override",
+      "why": "Dev deploys main only, so the flag can be switched on there only after merge; the A/B emulated the race with two browsers per round instead."
+    },
+    {
+      "what": "create time with the race on",
+      "why": "Needs a deployed build. The race ends in about 0.6-0.8 s from the request (the winning probe's p50 to p90) and the guest's first outbound connection comes after Chromium spawns at about 0.93 s, so the first grant is expected not to wait; the worst case is 3 s after the request."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "The gate runs on the bench lane once this PR's turn comes; the flag is off there, so it measures the flag-off path."
+    }
+  ]
+}
