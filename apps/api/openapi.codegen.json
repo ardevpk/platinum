@@ -798,6 +798,13 @@
             ],
             "description": "Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it."
           },
+          "exclusive_browser_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The browser that holds this profile (created with exclusive: true) until it is deleted; null when none."
+          },
           "created": {
             "type": "boolean",
             "description": "Only on a create that named an external_id: true when this create made the profile, false when it already existed."
@@ -814,7 +821,8 @@
           "updated_at",
           "exportable",
           "metadata",
-          "external_id"
+          "external_id",
+          "exclusive_browser_id"
         ]
       },
       "BrowserStorageState": {
@@ -1652,6 +1660,32 @@
               }
             ],
             "description": "Set on `volume.storage` events; null on the others."
+          },
+          "browser": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "id",
+                  "metadata"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox."
           }
         },
         "required": [
@@ -5096,6 +5130,10 @@
           },
           "breakdown_usd": {
             "$ref": "#/components/schemas/BrowserCostBreakdown"
+          },
+          "final": {
+            "type": "boolean",
+            "description": "Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true."
           }
         },
         "required": [
@@ -7639,6 +7677,15 @@
             }
           },
           {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -7907,7 +7954,11 @@
                   },
                   "profile_id": {
                     "type": "string",
-                    "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned."
+                    "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. A profile another browser holds (exclusive) answers 409 profile_in_use with that browser's `browser_id`."
+                  },
+                  "exclusive": {
+                    "type": "boolean",
+                    "description": "true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it."
                   },
                   "cdp_access": {
                     "type": "string",

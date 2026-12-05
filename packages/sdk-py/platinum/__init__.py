@@ -1352,9 +1352,13 @@ class _Browsers:
                metadata: Optional[Dict[str, str]] = None,
                max_duration_minutes: Optional[int] = None,
                on_expire: Optional[str] = None,
-               console_events: Optional[bool] = None) -> dict[str, Any]:
+               console_events: Optional[bool] = None,
+               exclusive: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``exclusive=True`` (with ``profile_id``): this browser holds the profile until it is deleted,
+        and every other create from it answers 409 ``profile_in_use`` with the holder's
+        ``browser_id``. Needs the organization's browserAccounts grant.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
         browser presents, drawn from the profile (else the browser); ``False``: Chromium as it is.
 
@@ -1389,7 +1393,7 @@ class _Browsers:
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
                            "max_duration_minutes": max_duration_minutes, "on_expire": on_expire,
-                           "console_events": console_events}),
+                           "console_events": console_events, "exclusive": exclusive}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

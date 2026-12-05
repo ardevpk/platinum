@@ -473,6 +473,9 @@ type CreateInput = {
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
+  /** Runs with the new browser's id before anything is made (profileLease.ts holdExclusive): its
+   *  BrowserError refuses the create. The caller releases what it took if the create then fails. */
+  claim?: (browserId: string) => Promise<void>;
 };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
@@ -500,6 +503,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   // A proxy, request signing and restricted CDP all need the current recipe's guest.
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
   const id = `brw_${ulid()}`;
+  if (input.claim) await input.claim(id);
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
   const inserted = await db.insert(browsers).values({

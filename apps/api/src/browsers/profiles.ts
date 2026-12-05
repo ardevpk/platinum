@@ -120,6 +120,8 @@ function view(r: Row) {
     exportable: r.exportable, metadata: metadataView(r.metadata),
     // The caller's own id for the profile (createProfile); null when none was given.
     external_id: r.externalId ?? null,
+    // The browser holding the profile (a create with exclusive: true, profileLease.ts); null when none.
+    exclusive_browser_id: r.exclusiveBrowserId ?? null,
     saved_at: r.savedAt?.toISOString() ?? null,
     created_at: r.createdAt.toISOString(), updated_at: r.updatedAt.toISOString(),
   };
@@ -148,7 +150,7 @@ async function store(row: Row, state: StorageState, json: string): Promise<Profi
 export type ProfileCreate = { name?: string; exportable?: boolean; metadata?: Metadata; external_id?: string };
 
 /** The unique index a create or an update with a taken external_id trips (the hand migration
- *  apps/api/migrations/2026-12-05-browser-profiles-external-id.sql). */
+ *  apps/api/migrations/2026-12-05-browser-profiles-accounts.sql). */
 export const EXTERNAL_ID_INDEX = 'browser_profiles_org_external_uniq';
 
 /** The org's profile with this external_id, or null. One read of the unique index. */

@@ -264,6 +264,7 @@ class BrowserProfile(BaseModel):
     exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
     external_id: str | None = Field(..., description="Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it.")
+    exclusive_browser_id: str | None = Field(..., description='The browser that holds this profile (created with exclusive: true) until it is deleted; null when none.')
     created: bool | None = Field(None, description='Only on a create that named an external_id: true when this create made the profile, false when it already existed.')
 
 
@@ -564,6 +565,14 @@ class BillingEventResource(BaseModel):
     debited_micros: int = Field(..., description='The part of amount_micros taken from the balance. 0 while the org is not enforced.')
 
 
+class Browser1(BaseModel):
+    """
+    Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox.
+    """
+    id: str
+    metadata: dict[str, str]
+
+
 class BillingEvent(BaseModel):
     """
     One settled charge. Immutable: use `id` as the idempotency key.
@@ -578,6 +587,7 @@ class BillingEvent(BaseModel):
     amount_micros: int = Field(..., description='The metered charge in µ$.')
     ts: AwareDatetime = Field(..., description='When the charge settled.')
     resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
+    browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox.')
 
 
 class BillingEventPage(BaseModel):
@@ -1748,6 +1758,7 @@ class BrowserUsage(BaseModel):
     residential_bytes: int = Field(..., description='Bytes through the residential (managed) proxy, both directions. Billed on top of egress.')
     estimated_cost_usd: float = Field(..., description='The sum of breakdown_usd.')
     breakdown_usd: BrowserCostBreakdown
+    final: bool | None = Field(None, description="Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true.")
 
 
 class BrowserPoolUse(BaseModel):

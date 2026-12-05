@@ -8,6 +8,9 @@
   second one. `profiles.list({ external_id })`, `profiles.findByExternalId(id)` and `profiles.update(id, { external_id })`
   (`null` clears it). `BrowserProfile` gains `external_id` and, on a create that named one, `created`. Needs the
   organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it).
+- `browsers.create({ profile_id, exclusive: true })`: the browser holds the profile until it is deleted; any other
+  create from it answers 409 `profile_in_use` with the holder's `browser_id`. `BrowserProfile.exclusive_browser_id`
+  names the holder, and `BrowserUsage.final` says a deleted browser's usage no longer changes. Same grant.
 
 ## 0.11.0
 

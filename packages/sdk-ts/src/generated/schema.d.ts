@@ -1960,6 +1960,8 @@ export interface components {
             };
             /** @description Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it. */
             external_id: string | null;
+            /** @description The browser that holds this profile (created with exclusive: true) until it is deleted; null when none. */
+            exclusive_browser_id: string | null;
             /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
             created?: boolean;
         };
@@ -2221,6 +2223,13 @@ export interface components {
             ts: string;
             /** @description Set on `volume.storage` events; null on the others. */
             resource: components["schemas"]["BillingEventResource"] | null;
+            /** @description Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox. */
+            browser?: {
+                id: string;
+                metadata: {
+                    [key: string]: string;
+                };
+            } | null;
         };
         BillingEventPage: {
             events: components["schemas"]["BillingEvent"][];
@@ -3238,6 +3247,8 @@ export interface components {
             /** @description The sum of breakdown_usd. */
             estimated_cost_usd: number;
             breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
+            /** @description Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true. */
+            final?: boolean;
         };
         /** @description Estimated dollars by what was used. */
         BrowserCostBreakdown: {
@@ -4845,6 +4856,7 @@ export interface operations {
             query?: {
                 cursor?: string;
                 event_type?: string;
+                include?: string;
                 limit?: number;
             };
             header?: never;
@@ -4979,8 +4991,10 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. A profile another browser holds (exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
                     profile_id?: string;
+                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    exclusive?: boolean;
                     /**
                      * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
                      * @default full

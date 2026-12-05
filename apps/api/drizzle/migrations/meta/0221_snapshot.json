@@ -4263,6 +4263,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "exclusive_browser_id": {
+          "name": "exclusive_browser_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -4324,6 +4330,22 @@
           ],
           "isUnique": true,
           "where": "\"browser_profiles\".\"external_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "browser_profiles_exclusive_browser_idx": {
+          "name": "browser_profiles_exclusive_browser_idx",
+          "columns": [
+            {
+              "expression": "exclusive_browser_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"browser_profiles\".\"exclusive_browser_id\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

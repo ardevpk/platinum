@@ -52,11 +52,12 @@ async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   }
 }
 
-// external_id is off unless the org has limits.org_overrides[org].browserAccounts (config.ts).
+// Browser profile accounts are off unless the org has limits.org_overrides[org].browserAccounts (config.ts).
 export const ACCOUNTS_NOT_ENABLED = 'browser_accounts_not_enabled';
-const accountsOn = (auth: AuthCtx) => browserAccountsEnabled(auth.orgId, auth.role === 'admin');
-const accountsOff = (c: any) => c.json({
-  error: 'external_id on browser profiles is not enabled for this organization', code: ACCOUNTS_NOT_ENABLED,
+// The same grant turns on exclusive creates (api/browsers.ts) and usage.final (browsers/usage.ts).
+export const accountsOn = (auth: AuthCtx) => browserAccountsEnabled(auth.orgId, auth.role === 'admin');
+export const accountsOff = (c: any, what = 'external_id on browser profiles') => c.json({
+  error: `${what} is not enabled for this organization`, code: ACCOUNTS_NOT_ENABLED,
 }, 403);
 
 const on = (id: string | null, ok: boolean) =>

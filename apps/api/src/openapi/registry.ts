@@ -309,9 +309,10 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'Your own id for the profile (for example your user\'s account id), unique in the organization; null when none was given. '
           + 'GET /v1/browsers/profiles?external_id= finds it.',
       },
+      exclusive_browser_id: { type: ['string', 'null'], description: 'The browser that holds this profile (created with exclusive: true) until it is deleted; null when none.' },
       created: { type: 'boolean', description: 'Only on a create that named an external_id: true when this create made the profile, false when it already existed.' },
     },
-    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'external_id'],
+    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'external_id', 'exclusive_browser_id'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -552,6 +553,10 @@ export const COMPONENTS: Record<string, JSON> = {
       amount_micros: { type: 'integer', description: 'The metered charge in µ$.' },
       ts: { type: 'string', format: 'date-time', description: 'When the charge settled.' },
       resource: { oneOf: [ref('BillingEventResource'), { type: 'null' }], description: 'Set on `volume.storage` events; null on the others.' },
+      browser: {
+        oneOf: [{ type: 'object', properties: { id: { type: 'string' }, metadata: { type: 'object', additionalProperties: { type: 'string' } } }, required: ['id', 'metadata'] }, { type: 'null' }],
+        description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags; null for any other sandbox.',
+      },
     },
     required: ['id', 'cursor', 'sandbox_id', 'event_type', 'size_class', 'quantity', 'unit_price_micros', 'amount_micros', 'ts', 'resource'],
   },
@@ -1484,6 +1489,12 @@ export const COMPONENTS: Record<string, JSON> = {
       residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions. Billed on top of egress.' },
       estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
       breakdown_usd: ref('BrowserCostBreakdown'),
+      final: {
+        type: 'boolean',
+        description: 'Only for an organization with the browserAccounts grant. true once a deleted browser\'s usage no longer changes: 2 minutes or more '
+          + 'after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser '
+          + 'from the usage you read once this is true.',
+      },
     },
     required: ['estimate', 'since', 'running_seconds', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
   },
@@ -1667,7 +1678,13 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
-      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. '
+        + 'A profile another browser holds (exclusive) answers 409 profile_in_use with that browser\'s `browser_id`.' },
+      exclusive: {
+        type: 'boolean',
+        description: 'true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the '
+          + 'profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+      },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
@@ -2807,6 +2824,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
     q('event_type', 'string', false, { description: 'Only this meter, e.g. `volume.storage` or `sandbox.residential_proxy`.' }),
+    q('include', 'string', false, { description: '`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 500, description: 'Default 100.' }),
   ],
   'GET /v1/billing/volume-usage': [

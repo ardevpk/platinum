@@ -1,4 +1,5 @@
-"""browsers.profiles external_id: what create, list, update and find_by_external_id send, sync and async."""
+"""Browser profile accounts: what profiles create/list/update/find_by_external_id send with external_id, and
+browsers.create with exclusive, sync and async."""
 import asyncio
 import json
 
@@ -71,3 +72,21 @@ def test_async_external_id_calls():
 
     asyncio.run(go())
     assert seen == EXPECTED
+
+
+def test_create_sends_exclusive_only_when_given():
+    seen = []
+    dn = Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_handler(seen)))
+    dn.browsers.create(profile_id="bpf_1", exclusive=True)
+    dn.browsers.create(profile_id="bpf_1")
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_handler(seen))) as adn:
+            await adn.browsers.create(profile_id="bpf_1", exclusive=True)
+
+    asyncio.run(go())
+    assert [(m, p, b) for m, p, _, b in seen] == [
+        ("POST", "/v1/browsers", {"profile_id": "bpf_1", "exclusive": True}),
+        ("POST", "/v1/browsers", {"profile_id": "bpf_1"}),
+        ("POST", "/v1/browsers", {"profile_id": "bpf_1", "exclusive": True}),
+    ]

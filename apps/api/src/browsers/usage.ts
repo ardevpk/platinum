@@ -14,12 +14,19 @@
 // It is an estimate, and says so: usage is metered about once a minute and egress settles
 // every 10 minutes, so the newest minute or two is not in it, and an hourly egress row is
 // dropped 30 days after it was settled (egressMetering.ts pruneEgressMetering).
+//
+// `final` (browser profile accounts, the org's browserAccounts grant): a deleted browser's usage
+// keeps growing for a minute or two after the delete, as its host reports the last proxy bytes and
+// the terminal compute flush runs. It turns true once nothing more is expected: the delete is
+// FINAL_AFTER_DELETE_MS old, the sandbox's compute is closed out (sandbox_billing_watermark
+// .finalized_at, or never billed), and its egress meter has not moved for METER_QUIET_MS. A host
+// that was unreachable at the delete reports its last bytes when it is back, after `final`.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { getSandboxUsage } from '../billing';
-import { K } from '../config';
+import { K, browserAccountsEnabled } from '../config';
 import { chargeMicros, meterPrice } from '../meterCharge';
 
 export type EgressPrices = { egress: number; residential: number };
@@ -33,7 +40,15 @@ export type BrowserUsage = {
   residential_bytes: number;
   estimated_cost_usd: number;
   breakdown_usd: { compute: number; storage: number; requests: number; egress: number; residential: number };
+  /** Only with the browserAccounts grant: true once a deleted browser's usage no longer changes. */
+  final?: boolean;
 };
+
+/** A deleted browser's usage is final no sooner than this after its delete (Dev 2026-12-05: the last
+ *  proxy bytes landed within 2 minutes of the delete, 2 of 2 browsers). */
+export const FINAL_AFTER_DELETE_MS = 120_000;
+/** ... and once its egress meter has not moved for this long (hosts report every 30 s). */
+export const METER_QUIET_MS = 60_000;
 
 // A request another region forwards here (crossRegionProxy.ts PROXY_HEADER: its ownership probe
 // of GET /v1/browsers/:id, or a forwarded call) reads no usage: the probe only needs the id, and a
@@ -80,16 +95,31 @@ async function sandboxBytes(sandboxId: string, since: Date): Promise<{ egress: n
   return { egress: Number(r?.egress ?? 0), residential: Number(r?.residential ?? 0) };
 }
 
+/** Whether a deleted browser's sandbox has nothing more to meter (see `final` above). */
+export async function meteringDone(sandboxId: string, deletedAt: Date, now = Date.now()): Promise<boolean> {
+  if (now - deletedAt.getTime() < FINAL_AFTER_DELETE_MS) return false;
+  const [r] = await db.execute(sql`
+    SELECT (SELECT finalized_at IS NOT NULL FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}) AS finalized,
+           (SELECT (EXTRACT(EPOCH FROM now() - max(updated_at)) * 1000)::float8 FROM sandbox_egress_cursor WHERE sandbox_id = ${sandboxId}) AS quiet_ms
+  `) as unknown as { finalized: boolean | null; quiet_ms: number | string | null }[];
+  // No watermark: never billed for compute, so nothing is left to close. No cursor: no bytes to come.
+  return r?.finalized !== false && (r?.quiet_ms === null || r?.quiet_ms === undefined || Number(r.quiet_ms) >= METER_QUIET_MS);
+}
+
 /** The browser's usage since it was created; zero before it has a sandbox. */
-export async function browserUsage(b: { orgId: string; sandboxId: string | null; createdAt: Date }, cpu: number | null): Promise<BrowserUsage> {
+export async function browserUsage(b: { orgId: string; sandboxId: string | null; createdAt: Date; deletedAt?: Date | null }, cpu: number | null): Promise<BrowserUsage> {
   const prices = { egress: meterPrice(K.EGRESS_PRICE), residential: meterPrice(K.RESIDENTIAL_PRICE) };
+  const withFinal = browserAccountsEnabled(b.orgId, false);
   if (!b.sandboxId) {
-    return usageEstimate({ since: b.createdAt.toISOString(), cpu_seconds: 0, cost_breakdown_usd: { cpu: 0, ram: 0, storage: 0, requests: 0 } },
+    const u = usageEstimate({ since: b.createdAt.toISOString(), cpu_seconds: 0, cost_breakdown_usd: { cpu: 0, ram: 0, storage: 0, requests: 0 } },
       0, { egress: 0, residential: 0 }, prices);
+    return withFinal ? { ...u, final: !!b.deletedAt } : u;
   }
-  const [billed, bytes] = await Promise.all([
+  const [billed, bytes, final] = await Promise.all([
     getSandboxUsage(b.orgId, b.sandboxId, b.createdAt.getTime()),
     sandboxBytes(b.sandboxId, b.createdAt),
+    withFinal && b.deletedAt ? meteringDone(b.sandboxId, b.deletedAt) : Promise.resolve(false),
   ]);
-  return usageEstimate(billed, cpu ?? 0, bytes, prices);
+  const u = usageEstimate(billed, cpu ?? 0, bytes, prices);
+  return withFinal ? { ...u, final } : u;
 }

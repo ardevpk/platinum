@@ -4,7 +4,8 @@
 
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { browserProfilesRoute } from './browserProfiles';
+import { accountsOff, accountsOn, browserProfilesRoute } from './browserProfiles';
+import { checkNotHeld, holdExclusive, releaseExclusive } from '../browsers/profileLease';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
@@ -39,6 +40,9 @@ const CreateFields = z.object({
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  // true (with profile_id): this browser holds the profile until it is deleted, and every other
+  // create from it is refused (browsers/profileLease.ts). Behind the org's browserAccounts grant.
+  exclusive: z.boolean().optional(),
   // "restricted": CDP clients can drive pages but not read cookies (browsers/guest/cdp-filter.cjs).
   cdp_access: z.enum(['full', 'restricted']).optional(),
   // true: CDP clients get the page's console calls and uncaught errors, and pages can tell a
@@ -75,7 +79,7 @@ const bad = (c: any, e: z.ZodError) =>
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
 function refusal(c: any, e: BrowserError) {
   if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
-  return c.json({ error: e.message, code: e.code }, e.status as any);
+  return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
 }
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
@@ -126,13 +130,25 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, exclusive, ...input } = parsed.data;
+      if (exclusive !== undefined && !accountsOn(auth)) return accountsOff(c, 'exclusive');
+      if (exclusive && !profile_id) return c.json({ error: 'exclusive: holds a profile, so it needs a profile_id', code: 'bad_request' }, 400);
       // An org key is checked before anything is made: another org's or a retired one is refused here.
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
+      // One browser per held profile (browsers/profileLease.ts). Only an org with the grant can hold one.
+      if (profile_id && !exclusive && accountsOn(auth)) await checkNotHeld(auth.orgId, profile_id);
+      let claimed: string | undefined;
+      const claim = exclusive ? async (bid: string) => { await holdExclusive(auth.orgId, profile_id!, bid); claimed = bid; } : undefined;
+      const release = () => claimed ? releaseExclusive(auth.orgId, claimed)
+        .catch((e) => console.warn(`[browsers] hold of ${claimed} not released: ${(e as Error).message}`)) : undefined;
+      let out: Awaited<ReturnType<typeof createBrowser>>;
+      try { out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare, claim }, idemKey)); }
+      catch (e) { await release(); throw e; }
+      // A create with the same Idempotency-Key won the insert: this one made nothing, so holds nothing.
+      if (claimed && out.body?.id !== claimed) await release();
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {
@@ -246,6 +262,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id', async (c) => {
     const id = c.req.param('id');
     const res = await answer(c, () => deleteBrowser(c.get('auth'), id));
+    // The profile it held (exclusive: true) is free again. Only an org with the grant can hold one.
+    if (res.status < 400 && accountsOn(c.get('auth'))) {
+      await releaseExclusive(c.get('auth').orgId, id).catch((e) => console.warn(`[browsers] hold of ${id} not released: ${(e as Error).message}`));
+    }
     await audit(c, 'browser.delete', on(id, res.status < 400));
     return res;
   });

@@ -1041,6 +1041,9 @@ export interface BrowserUsage {
   residential_bytes: number;
   estimated_cost_usd: number;
   breakdown_usd: { compute: number; storage: number; requests: number; egress: number; residential: number };
+  /** With the organization's browserAccounts grant: true once a deleted browser's usage no longer
+   *  changes (2 minutes or more after the delete, compute closed out, proxy meter quiet). */
+  final?: boolean;
 }
 
 /** `browsers.limits()`: the organization's running browsers against how many its pool fits, in this region. */
@@ -1175,6 +1178,10 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** With `profile_id`: this browser holds the profile until it is deleted, and every other create
+   *  from it answers 409 `profile_in_use` with the holder's `browser_id`. Needs the organization's
+   *  browserAccounts grant (403 `browser_accounts_not_enabled` without it). */
+  exclusive?: boolean;
   /** The desktop the browser presents, drawn from the profile (else the browser): the same
    *  machine every time for one profile. `country` picks languages and timezone (give your
    *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
@@ -1265,6 +1272,8 @@ export interface BrowserProfile {
   metadata: Record<string, string>;
   /** Your own id for the profile; null when none was given. */
   external_id: string | null;
+  /** The browser holding the profile (created with `exclusive: true`); null when none. */
+  exclusive_browser_id: string | null;
   /** Only on a create that named an external_id: whether this create made the profile. */
   created?: boolean;
 }
@@ -1765,6 +1774,7 @@ export class Platinum {
       if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;
       if (opts?.on_expire !== undefined) body.on_expire = opts.on_expire;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.exclusive !== undefined) body.exclusive = opts.exclusive;
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;

@@ -1,6 +1,6 @@
-"""Local oracle for checks_browsers_profile_accounts: the check passes against a fake API that keeps the
-external_id contract, and fails against one without the field (main before the change) or one whose
-racing creates make two profiles. It does not replace the live check."""
+"""Local oracle for checks_browsers_profile_accounts: each check passes against a fake API that keeps the
+contract, and fails against one without it (main before the change: no external_id field, no hold on a
+profile) or one whose racing creates make two profiles. It does not replace the live checks."""
 import contextlib
 import json
 import os
@@ -139,6 +139,78 @@ class ExternalIdCheck(unittest.TestCase):
     def test_skips_without_grant_or_operator_credential(self):
         with self.assertRaises(Skip):
             c._external_id(Ctx(FakeApi(), None))
+
+
+class FakeBrowsersApi:
+    """Profiles, browsers with an exclusive hold, usage.final and the billing feed, in memory."""
+
+    def __init__(self, *, holds=True):
+        self.holds, self.n, self.holder, self.deleted = holds, 0, {}, set()
+        self.browsers = {}
+
+    def handle(self, method, path, body, headers):
+        u = urllib.parse.urlparse(path)
+        if u.path == "/v1/me":
+            return 200, {"orgId": "org_1"}
+        if u.path == "/v1/browsers/profiles" and method == "GET":
+            return 200, {"rows": [], "total": 0, "has_more": False}
+        if u.path == "/v1/browsers/profiles" and method == "POST":
+            self.n += 1
+            return 201, {"id": f"bpf_{self.n}"}
+        if u.path.startswith("/v1/browsers/profiles/"):
+            pid = u.path.rsplit("/", 1)[-1]
+            return 200, ({"id": pid, "deleted": True} if method == "DELETE" else {"id": pid, "exclusive_browser_id": self.holder.get(pid)})
+        if u.path == "/v1/browsers" and method == "POST":
+            pid = body.get("profile_id")
+            if self.holds and pid and self.holder.get(pid):
+                return 409, {"error": "held", "code": "profile_in_use", "browser_id": self.holder[pid]}
+            self.n += 1
+            bid, sid = f"brw_{self.n}", f"sbx_{self.n}"
+            self.browsers[bid] = {"sid": sid, "metadata": body.get("metadata") or {}}
+            if self.holds and body.get("exclusive"):
+                self.holder[pid] = bid
+            return 201, {"id": bid, "sandbox_id": sid, "status": "running", "cdp_url": "wss://x"}
+        if u.path == "/v1/billing/events":
+            return 200, {"events": [{"id": "be_1", "sandbox_id": b["sid"], "browser": {"id": bid, "metadata": b["metadata"]}}
+                                    for bid, b in self.browsers.items()], "next_cursor": None}
+        if u.path.startswith("/v1/browsers/brw_"):
+            bid = u.path.rsplit("/", 1)[-1]
+            if method == "DELETE":
+                self.deleted.add(bid)
+                self.holder = {k: v for k, v in self.holder.items() if v != bid}
+                return 200, {"id": bid, "status": "deleted"}
+            return 200, {"id": bid, "usage": {"final": bid in self.deleted}}
+        return 404, {"error": "not faked"}
+
+
+class BrowserCtx(Ctx):
+    def __init__(self, api):
+        super().__init__(api, None)
+        self.adopted = []
+
+    def reserve(self):
+        pass
+
+    def adopt(self, sid):
+        self.adopted.append(sid)
+
+
+class ExclusiveCheck(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(c.time, "sleep", lambda s: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_passes_on_the_contract(self):
+        ctx = BrowserCtx(FakeBrowsersApi())
+        c._exclusive(ctx)
+        self.assertEqual(ctx.metrics["browser_charges_named"], 1)
+        self.assertIn("usage_final_after_delete_s", ctx.metrics)
+
+    def test_fails_without_the_hold(self):
+        with self.assertRaises(Fail) as e:
+            c._exclusive(BrowserCtx(FakeBrowsersApi(holds=False)))
+        self.assertIn("exclusive_browser_id", str(e.exception))
 
 
 if __name__ == "__main__":

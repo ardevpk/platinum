@@ -51,16 +51,40 @@ export function eventTypeFilter(eventType: string | undefined) {
   return sql`AND be.event_type = ${eventType} AND be.${sql.raw(TYPE_INDEX_EXCLUDES)}`;
 }
 
+/** A browser's id and owner tags, on the events of its sandbox (`include=browser`). */
+type EventBrowser = { id: string; metadata: Record<string, string> };
+
+/**
+ * The browsers behind these sandboxes, by sandbox id: one read of browsers_sandbox_id_uniq for a
+ * page (at most 500 ids). A deleted browser keeps its row, so its last charges still name it.
+ */
+export async function browsersOfSandboxes(orgId: string, sandboxIds: string[]): Promise<Map<string, EventBrowser>> {
+  const ids = [...new Set(sandboxIds)];
+  if (!ids.length) return new Map();
+  const rows = await db.execute(sql`
+    SELECT id, sandbox_id, metadata FROM browsers
+     WHERE org_id = ${orgId} AND sandbox_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))`) as unknown as
+    { id: string; sandbox_id: string; metadata: Record<string, string> | string | null }[];
+  return new Map(Array.from(rows).map((r) => [r.sandbox_id, {
+    id: r.id, metadata: (typeof r.metadata === 'string' ? JSON.parse(r.metadata) : r.metadata) ?? {},
+  }]));
+}
+
 /**
  * The org's billing events after `after`, oldest first, ordered by (ts, id) with
  * ts compared as exact microseconds. Events younger than two minutes are held
  * back: a settlement stamps ts inside its transaction, so one committing late
- * could otherwise land behind a cursor that already passed it.
+ * could otherwise land behind a cursor that already passed it. `browser`: each
+ * event also names the browser its sandbox runs (`browser: {id, metadata}`, null
+ * for any other sandbox), so a platform bills a browser's charges to its user.
  */
-export async function listBillingEvents(orgId: string, opts: { eventType?: string; limit: number; after: EventCursor | null }) {
+export async function listBillingEvents(orgId: string, opts: { eventType?: string; limit: number; after: EventCursor | null; browser?: boolean }) {
   const { limit } = opts;
   const rows = await db.execute(billingEventsQuery(orgId, opts)) as unknown as any[];
   const page = rows.slice(0, limit);
+  const byBrowser = opts.browser
+    ? await browsersOfSandboxes(orgId, page.map((r) => r.sandbox_id).filter((s): s is string => typeof s === 'string'))
+    : null;
   return {
     events: page.map((r) => ({
       id: String(r.id),
@@ -73,6 +97,7 @@ export async function listBillingEvents(orgId: string, opts: { eventType?: strin
       amount_micros: Math.round(Number(r.amount_micros)),
       ts: new Date(r.ts).toISOString(),
       resource: r.resource ? resourceOf(typeof r.resource === 'string' ? JSON.parse(r.resource) : r.resource) : null,
+      ...(byBrowser ? { browser: (r.sandbox_id && byBrowser.get(r.sandbox_id)) || null } : {}),
     })),
     next_cursor: rows.length > limit ? encodeEventCursor(page[page.length - 1].ts_us, page[page.length - 1].id) : null,
   };

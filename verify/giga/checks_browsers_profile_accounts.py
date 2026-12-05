@@ -10,16 +10,24 @@ same id again answers that profile as it is (200, created: false, nothing applie
 new id at once answer one profile id, exactly one of them created; GET /v1/browsers/profiles?external_id=
 lists exactly that profile; a PATCH to an id another profile holds is 409 external_id_taken naming it;
 null clears it. No operator credential and no grant: Skip.
+
+`browsers.profile_exclusive` starts real browsers, with the same grant: an exclusive create from a profile
+holds it (the profile reads exclusive_browser_id), and a second create from it, exclusive or not, is 409
+profile_in_use naming the holder. Once the holder is deleted the profile is free; its GET keeps answering
+with usage.final turning true within FINAL_WAIT_S; and GET /v1/billing/events?include=browser names the
+browser on its sandbox's charges when the feed has one (a charge settles some minutes after it is metered,
+so a feed without one is noted, not failed).
 """
 import concurrent.futures as cf
 import os
 import time
 import urllib.parse
 
-from checks_browsers import _operator_key, browsers_on, failure_metric
+from checks_browsers import _create_running, _operator_key, browsers_on, failure_metric
 from core import Fail, Skip, check
 
 SETTLE_S = 60  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
+FINAL_WAIT_S = 360  # usage.final: 2 min after the delete at the soonest, then a quiet meter and the compute close-out
 OFF = "browser_accounts_not_enabled"
 
 
@@ -136,6 +144,93 @@ def _external_id(ctx):
             raise Fail("a cleared external_id still finds its profile")
     finally:
         for pid in made:
+            with ctx.cleanup_phase():
+                ctx.req("DELETE", f"/v1/browsers/profiles/{pid}")
+        if res is not None:
+            old = res.get("old") if isinstance(res.get("old"), dict) else None
+            prev = (old or {}).get("browserAccounts")
+            _grant(ctx, admin, org, {"unset": ["browserAccounts"]} if prev is None else {"set": {"browserAccounts": prev}})
+
+
+def _granted(ctx, tag):
+    """(admin, org, the PATCH answer or None when the org already had the grant). Skip without a way to grant."""
+    org = _org(ctx)
+    admin = _operator_key(ctx)
+    probe = f"giga-{tag}-probe"
+    if _lookup(ctx, probe)[0] == 200:
+        return admin, org, None
+    if not admin:
+        raise Skip("this org has no browserAccounts grant and the target gives no operator credential "
+                   "(meta.admin_key_file) to grant one for the check")
+    res = _grant(ctx, admin, org, {"set": {"browserAccounts": True}})
+    _on_everywhere(ctx, probe)
+    return admin, org, res
+
+
+@check("browsers.profile_exclusive", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_profile_exclusive(ctx):
+    """exclusive: one browser holds a profile, a second create is 409 naming it, the delete frees it; usage.final turns true; include=browser names it."""
+    with browsers_on(ctx), failure_metric(ctx):
+        _exclusive(ctx)
+
+
+def _exclusive(ctx):
+    tag = os.urandom(4).hex()
+    admin, org, res = _granted(ctx, tag)
+    pid = None
+    bid = None
+    try:
+        code, p, _ = ctx.req("POST", "/v1/browsers/profiles", {"name": f"giga-{tag}-held", "exportable": False})
+        if code != 201 or not isinstance(p, dict):
+            raise Fail(f"create a profile -> {code}: {str(p)[:160]}")
+        pid = p["id"]
+        bid, sid, _ = _create_running(ctx, {"profile_id": pid, "exclusive": True, "metadata": {"giga_run": tag}})
+        code, p, _ = ctx.req("GET", f"/v1/browsers/profiles/{pid}")
+        if p.get("exclusive_browser_id") != bid:
+            raise Fail(f"the held profile reads exclusive_browser_id {p.get('exclusive_browser_id')!r}, wanted {bid}")
+        for body in ({"profile_id": pid, "exclusive": True}, {"profile_id": pid}):
+            code, b, _ = ctx.req("POST", "/v1/browsers", body, timeout=60, retry_503=False)
+            if isinstance(b, dict) and b.get("sandbox_id"):
+                ctx.adopt(b["sandbox_id"])
+            if code != 409 or not isinstance(b, dict) or b.get("code") != "profile_in_use" or b.get("browser_id") != bid:
+                raise Fail(f"a second create from the held profile {body} -> {code}: {str(b)[:200]} (wanted 409 profile_in_use naming {bid})")
+        code, _, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=90)
+        if code != 200:
+            raise Fail(f"DELETE the holder -> {code}")
+        deleted_at = time.monotonic()
+        code, p, _ = ctx.req("GET", f"/v1/browsers/profiles/{pid}")
+        if p.get("exclusive_browser_id") is not None:
+            raise Fail(f"after the holder's delete the profile reads exclusive_browser_id {p.get('exclusive_browser_id')!r}")
+
+        final_s = None
+        while time.monotonic() - deleted_at < FINAL_WAIT_S:
+            code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+            usage = (b or {}).get("usage") if isinstance(b, dict) else None
+            if code != 200 or not isinstance(usage, dict) or "final" not in usage:
+                raise Fail(f"GET a deleted browser -> {code}: usage {str(usage)[:160]} (wanted usage with final)")
+            if usage["final"] is True:
+                final_s = time.monotonic() - deleted_at
+                break
+            time.sleep(10)
+        if final_s is None:
+            raise Fail(f"usage.final still false {FINAL_WAIT_S} s after the delete")
+        ctx.metric("usage_final_after_delete_s", round(final_s))
+
+        code, feed, _ = ctx.req("GET", "/v1/billing/events?include=browser&limit=500")
+        if code != 200 or not isinstance(feed, dict) or not isinstance(feed.get("events"), list):
+            raise Fail(f"GET /v1/billing/events?include=browser -> {code}: {str(feed)[:160]}")
+        named = [e for e in feed["events"] if e.get("sandbox_id") == sid]
+        if any(e.get("browser") != {"id": bid, "metadata": {"giga_run": tag}} for e in named):
+            raise Fail(f"a charge of the browser's sandbox names {named[0].get('browser')!r}, wanted {bid} with its tags")
+        if not named:
+            ctx.note("no settled charge of the browser's sandbox in the first page of the feed yet")
+        ctx.metric("browser_charges_named", len(named))
+        bid = None
+    finally:
+        if bid:
+            with ctx.cleanup_phase():
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=90)
+        if pid:
             with ctx.cleanup_phase():
                 ctx.req("DELETE", f"/v1/browsers/profiles/{pid}")
         if res is not None:

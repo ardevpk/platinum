@@ -1,5 +1,6 @@
-// external_id on saved browser profiles: the method, path, query and body each call sends, with
-// only the options given, and findByExternalId answering the one profile or null.
+// Browser profile accounts: external_id on saved profiles (the method, path, query and body each
+// call sends, with only the options given; findByExternalId answering the one profile or null), and
+// exclusive on a create from a profile.
 import { expect, test } from 'bun:test';
 import { Platinum } from '../src/index';
 
@@ -41,4 +42,14 @@ test('findByExternalId: one list read, the profile or null; an empty id throws b
   expect(await none.dn.browsers.profiles.findByExternalId('nobody')).toBeNull();
   await expect(none.dn.browsers.profiles.findByExternalId('')).rejects.toThrow(TypeError);
   expect(none.sent).toHaveLength(1);
+});
+
+test('browsers.create sends exclusive only when given', async () => {
+  const { sent, dn } = recorder();
+  await dn.browsers.create({ profile_id: 'bpf_1', exclusive: true });
+  await dn.browsers.create({ profile_id: 'bpf_1' });
+  expect(sent.map(([m, p, , b]) => [m, p, b])).toEqual([
+    ['POST', '/v1/browsers', { profile_id: 'bpf_1', exclusive: true }],
+    ['POST', '/v1/browsers', { profile_id: 'bpf_1' }],
+  ]);
 });

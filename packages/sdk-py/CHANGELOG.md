@@ -8,6 +8,9 @@
   `name` is then optional. `profiles.list(external_id=...)`, `profiles.find_by_external_id(id)` and
   `profiles.update(id, external_id=...)` (`clear_external_id=True` removes it). Profiles read `external_id`. Needs the
   organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it). The async client has each of these.
+- `browsers.create(profile_id=..., exclusive=True)`: the browser holds the profile until it is deleted; any other
+  create from it answers 409 `profile_in_use` with the holder's `browser_id`. Profiles read `exclusive_browser_id`, and
+  a deleted browser's `usage` reads `final`. Same grant; the async client has it too.
 
 ## 0.9.0
 
