@@ -581,7 +581,7 @@ test('the boot policy edit: permissions at their defaults, new tabs blank, no fi
 const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 
 test('wave 3 off: Chromium gets the switches it had before, byte for byte; on: the same less six', () => {
-  // gh/main bc1a0ccca's CHROMIUM_FLAGS and HEADFUL_FLAGS, joined as the guest's chromium.flags.
+  // gh/main df4edce6d's CHROMIUM_FLAGS and HEADFUL_FLAGS, joined as the guest's chromium.flags.
   expect([sha(CHROMIUM_FLAGS.join(' ')), sha(HEADFUL_FLAGS.join(' '))]).toEqual(['448f8b345d62d081', '9a606dbd29ecbedb']);
   for (const [sup, off, on] of [[BROWSER_SUPERVISOR, CHROMIUM_FLAGS, CHROMIUM_FLAGS_CAMO3], [HEADFUL_SUPERVISOR, HEADFUL_FLAGS, HEADFUL_FLAGS_CAMO3]] as const) {
     const files = guestFiles(sup);
