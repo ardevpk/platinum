@@ -9,6 +9,7 @@
 import { afterAll, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { CHROMIUM_FLAGS, CHROMIUM_START_URL, FINGERPRINT_FLAGS } from '../image';
 import { fingerprintEnv, fingerprintFor } from '../fingerprint';
@@ -47,23 +48,40 @@ const until = async <T>(f: () => Promise<T> | T, ms: number): Promise<T | null> 
 const ACCEPT_CH = 'Sec-CH-UA-Platform-Version, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-WoW64';
 const PAGE = `<!doctype html><body><script>window.__pt = { platform: navigator.platform, share: 'share' in navigator, hl: history.length };</script>`;
 const KINDS = ['createTarget url', 'about:blank then navigate', 'createTarget url, new context', 'window.open', 'window.open noopener', 'target=_blank link'] as const;
-// Below the ephemeral range (32768+), and apart from the other browser tests' ports.
-let port = 32000 + Math.floor(Math.random() * 300) * 2;
+const free = (port: number) => new Promise<boolean>((r) => {
+  const s = createServer();
+  s.once('error', () => r(false));
+  s.listen(port, '127.0.0.1', () => s.close(() => r(true)));
+});
+/** A proxy port and Chromium's beside it, both free now: below the ephemeral range (32768+), and
+ *  apart from the other browser tests' ports. */
+async function ports() {
+  for (let i = 0; i < 50; i++) {
+    const p = 32000 + Math.floor(Math.random() * 350) * 2;
+    if (await free(p) && await free(p + 1)) return p;
+  }
+  throw new Error('no free port pair');
+}
 
 for (const persona of ['windows', 'linux'] as const) {
   test.skipIf(!chrome)(`a ${persona} persona: every new tab's first request has the persona's client hints and its first document the init script`, async () => {
     const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
     const fp = fingerprintFor('first-request', { platform: persona }, version);
     const env = { ...process.env, ...fingerprintEnv(fp) } as Record<string, string>;
-    const proxyPort = (port += 2), chromePort = proxyPort + 1;
-    const profile = mkdtempSync(join(tmpdir(), 'pt-first-request-'));
-    const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${chromePort}`
-      : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
-    const c1 = Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${CHROMIUM_START_URL} ${FINGERPRINT_FLAGS}`], { env, stdout: 'ignore', stderr: 'ignore' });
-    const c2 = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-      env: { ...env, PT_PROXY_PORT: String(proxyPort), PT_CHROMIUM_PORT: String(chromePort), PT_PROXY_HOST: '127.0.0.1' }, stdout: 'ignore', stderr: 'inherit',
-    });
-    stop.push(() => { c1.kill(9); c2.kill(9); rmSync(profile, { recursive: true, force: true }); });
+    let c: Client | null = null;
+    // A port taken between the check and the listen ends that proxy at once: another pair, then.
+    for (let tries = 0; tries < 3 && !c; tries++) {
+      const proxyPort = await ports(), chromePort = proxyPort + 1;
+      const profile = mkdtempSync(join(tmpdir(), 'pt-first-request-'));
+      const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${chromePort}`
+        : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
+      const c1 = Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${CHROMIUM_START_URL} ${FINGERPRINT_FLAGS}`], { env, stdout: 'ignore', stderr: 'ignore' });
+      const c2 = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+        env: { ...env, PT_PROXY_PORT: String(proxyPort), PT_CHROMIUM_PORT: String(chromePort), PT_PROXY_HOST: '127.0.0.1' }, stdout: 'ignore', stderr: 'ignore',
+      });
+      stop.push(() => { c1.kill(9); c2.kill(9); rmSync(profile, { recursive: true, force: true }); });
+      for (let i = 0; i < 100 && !c && c2.exitCode === null; i++) { await Bun.sleep(100); c = await cdp(`ws://127.0.0.1:${proxyPort}/`).catch(() => null); }
+    }
     const seen = new Map<string, { t: number; h: Record<string, string> }>();
     const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => {
       const u = new URL(req.url), h: Record<string, string> = {};
@@ -73,8 +91,6 @@ for (const persona of ['windows', 'linux'] as const) {
     } });
     stop.push(() => site.stop(true));
     const origin = `http://127.0.0.1:${site.port}`;
-    let c: Client | null = null;
-    for (let i = 0; i < 100 && !c; i++) { await Bun.sleep(100); c = await cdp(`ws://127.0.0.1:${proxyPort}/`).catch(() => null); }
     expect(c).not.toBeNull();
     stop.push(() => c!.close());
     const read = (sessionId: string) => until(async () => (await c!.send('Runtime.evaluate', { expression: 'window.__pt', returnByValue: true }, sessionId)).result?.value, 5000);
