@@ -7,8 +7,8 @@
 //
 // - the create is in a class: headless, fingerprinted on the current headless template, and what
 //   only Chromium's launch sets (the UA, --lang, --accept-lang, the proxy's switches) is the class's
-//   byte for byte; no saved profile, restricted CDP, request signing, console events, custom proxy,
-//   or managed proxy whose exit decides the fingerprint (liveEligible, liveClassOf). The default
+//   byte for byte; no saved profile, restricted CDP, request signing, console events, extensions,
+//   custom proxy, or managed proxy whose exit decides the fingerprint (liveEligible, liveClassOf). The default
 //   fingerprint is in one (Linux, US: en-US). Everything else takes the regular template, as before.
 // - the org has it on (config.ts browserLiveImageOn);
 // - every ready host is Intel with RDRAND (hostQualifies): BoringSSL mixes RDRAND into every draw of
@@ -110,10 +110,12 @@ export function liveClassOf(env: Record<string, string | undefined>): LiveClass 
 /** Whether a create may be given a live template at all, by what it asked for (the header). */
 export function liveEligible(x: {
   kind: BrowserKind; current: boolean; fingerprinted: boolean; profile: boolean; restricted: boolean;
-  webBotAuth: boolean; consoleEvents: boolean; proxy: 'managed' | 'custom' | null; quickProxy: boolean;
+  webBotAuth: boolean; consoleEvents: boolean; extensions: boolean; proxy: 'managed' | 'custom' | null; quickProxy: boolean;
 }): boolean {
+  // Extensions (extensionsGuest.ts) restart Chromium with their switches, so a live one has nothing
+  // to give such a create: it takes the regular template.
   return x.kind === 'headless' && x.current && x.fingerprinted && !x.profile && !x.restricted && !x.webBotAuth
-    && !x.consoleEvents && (x.proxy === null || (x.proxy === 'managed' && x.quickProxy));
+    && !x.consoleEvents && !x.extensions && (x.proxy === null || (x.proxy === 'managed' && x.quickProxy));
 }
 
 /** /proc/cpuinfo's vendor_id for a host's CPU model (hosts.metadata.cpuModel); null when unknown. */

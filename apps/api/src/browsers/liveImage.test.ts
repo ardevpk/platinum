@@ -58,13 +58,13 @@ describe('which creates are in a live class', () => {
     expect('PT_BROWSER_LAUNCH_FLAGS' in liveClassEnv('us-en-bare')).toBe(false);
   });
 
-  test('only a headless, fingerprinted create on the current template, with no profile, restricted CDP, signing, console events or custom proxy', () => {
+  test('only a headless, fingerprinted create on the current template, with no profile, restricted CDP, signing, console events, extensions or custom proxy', () => {
     const base = { kind: 'headless' as const, current: true, fingerprinted: true, profile: false, restricted: false, webBotAuth: false,
-      consoleEvents: false, proxy: null as 'managed' | 'custom' | null, quickProxy: false };
+      consoleEvents: false, extensions: false, proxy: null as 'managed' | 'custom' | null, quickProxy: false };
     expect(liveEligible(base)).toBe(true);
     expect(liveEligible({ ...base, proxy: 'managed', quickProxy: true })).toBe(true);
     for (const off of [{ kind: 'headful' as const }, { current: false }, { fingerprinted: false }, { profile: true }, { restricted: true },
-      { webBotAuth: true }, { consoleEvents: true }, { proxy: 'custom' as const }, { proxy: 'custom' as const, quickProxy: true },
+      { webBotAuth: true }, { consoleEvents: true }, { extensions: true }, { proxy: 'custom' as const }, { proxy: 'custom' as const, quickProxy: true },
       // A managed proxy whose exit decides the fingerprint (no place named): its Chromium restarts on a launch file.
       { proxy: 'managed' as const, quickProxy: false }]) {
       expect(liveEligible({ ...base, ...off })).toBe(false);

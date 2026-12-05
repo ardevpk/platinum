@@ -641,7 +641,7 @@ async function initialize(
     const live = await liveTemplateFor(auth.orgId, baseEnv, liveEligible({
       kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
-      proxy: proxy?.type ?? null, quickProxy,
+      extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
