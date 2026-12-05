@@ -208,6 +208,7 @@ export type CreateBody = {
   web_bot_auth?: boolean;
   extensions?: string[];
   solve_captchas?: boolean;
+  captcha?: { solve: 'auto' | 'manual' | 'off' };
   record?: boolean;
 };
 
