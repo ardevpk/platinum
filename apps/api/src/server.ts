@@ -93,6 +93,7 @@ import { cdpMessage, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket }
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
+import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
@@ -3647,6 +3648,9 @@ startAdminRollups(() => regionLeader.isLeader());
 // Browsers past their max_duration_minutes are paused, or deleted when they asked
 // (browsers/expiry.ts). Region leader: browsers and sandboxes are regional.
 startBrowserExpirySweep(() => regionLeader.isLeader());
+// Sandboxes past their ttl_seconds are deleted (sandboxTtl.ts). Region leader:
+// sandboxes are regional.
+startSandboxExpirySweep(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the

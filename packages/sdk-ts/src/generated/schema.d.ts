@@ -3070,6 +3070,11 @@ export interface components {
             orgId?: string;
             templateId?: string;
             hostId?: string | null;
+            /**
+             * Format: date-time
+             * @description Hard lifetime (ttl_seconds): deleted at this time; null = none.
+             */
+            expires_at?: string | null;
             /** @enum {string} */
             state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "restoring" | "migrating" | "archiving" | "archived" | "unarchiving" | "failed-provision" | "failed-start" | "lost" | "deleted";
             /** @enum {string} */
@@ -3195,6 +3200,11 @@ export interface components {
             pool_fallback?: string | null;
             /** @description Host pool it landed in ('general' or the requested pool). */
             placed_pool?: string | null;
+            /**
+             * Format: date-time
+             * @description Present when the create set ttl_seconds: the sandbox is deleted at this time.
+             */
+            expires_at?: string;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
             /** @description Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them. */
@@ -4617,6 +4627,8 @@ export interface operations {
                     auto_resume?: boolean;
                     /** @description Spend cap for this sandbox over its life, in dollars; null removes it. */
                     max_cost_usd?: number | null;
+                    /** @description A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged. */
+                    ttl_seconds?: number;
                 };
             };
         };
@@ -7007,6 +7019,8 @@ export interface operations {
                     max_cost_usd?: number;
                     /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
                     backup_interval_min?: number;
+                    /** @description Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime. */
+                    ttl_seconds?: number;
                     metadata?: {
                         [key: string]: unknown;
                     };
