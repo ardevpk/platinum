@@ -111,7 +111,7 @@ export function liveClassOf(env: Record<string, string | undefined>): LiveClass 
 export function liveEligible(x: {
   kind: BrowserKind; current: boolean; fingerprinted: boolean; profile: boolean; restricted: boolean;
   webBotAuth: boolean; consoleEvents: boolean; extensions: boolean; proxy: 'managed' | 'custom' | null; quickProxy: boolean;
-  /** solve_captchas, record or a viewport: the create sets up the guest for them itself. */
+  /** solve_captchas, record, a viewport or camouflage wave 3: the guest the create starts differs from any live class. */
   guestSteps?: boolean;
 }): boolean {
   // Extensions (extensionsGuest.ts) restart Chromium with their switches, so a live one has nothing

@@ -104,7 +104,7 @@ verdict by the check's time limit is `FAIL (no verdict)`. A config that could no
 | Id | Page | PASS when |
 |---|---|---|
 | `sannysoft` | bot.sannysoft.com | The table rendered and no cell or row has the `failed` or `warn` class |
-| `creepjs` | CreepJS | `0% headless` and `0% stealth`. `like headless` % is reported, not gating |
+| `creepjs` | CreepJS | `0% headless`, `0% stealth`, no lies and no extension named. The lies are `window.Fingerprint.lies.totalLies` (the page no longer prints them; before 2026-12-04 the check read a `lies (N)` line that was gone, so 204 lies passed). `like headless` % is reported, not gating |
 | `browserscan` | browserscan.net/bot-detection | `Test Results:` reads `Normal` and no sub-test reads Robot, Abnormal, Suspicious or Detected |
 | `botd` | FingerprintJS BotD | `Detection result` says `"bot": false` and no detector fired |
 | `pixelscan` | pixelscan.net/fingerprint-check | `Your Browser Fingerprint is consistent` and `No automated behavior detected`. A detected proxy is only a signal |

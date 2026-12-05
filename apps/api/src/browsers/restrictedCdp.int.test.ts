@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_POLICY_FILE, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_POLICY_FILE, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -93,7 +93,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('../api/browsers');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, cfgJson, loadConfig, setConfig } = await import('../config');
 
 let org = '';
 const call = async (method: string, path: string, body?: unknown) => {
@@ -268,5 +268,29 @@ dbTest('restricted: while only the previous template is ready, the create waits 
     for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b}`;
     builds.length = 0;
     await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE} WHERE id = ${templateId}`;
+  }
+});
+
+// Camouflage wave 3 (browsers.camo_wave3, image.ts CAMO_ENV): off by default, so a create's env and
+// its drawn machine are what they were; the org's camoWave3 grant puts PT_BROWSER_CAMO=3 in the env
+// (every start and resume of the box keeps it) and draws the wave-3 machine.
+dbTest('camouflage wave 3: off by default; an org grant puts it in the create\'s env with the wave-3 draw', async () => {
+  const fpOf = (env: Record<string, string>) => JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString('utf8'));
+  reset();
+  expect((await call('POST', '/v1/browsers', {})).status).toBe(201);
+  expect(creates[0].envVars[CAMO_ENV]).toBeUndefined();
+  expect('jsHeapSizeLimit' in fpOf(creates[0].envVars)).toBe(false);
+  const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  await setConfig(K.ORG_OVERRIDES, { ...before, [org]: { camoWave3: true } }, 'restrictedCdp.int.test');
+  await loadConfig();
+  try {
+    reset();
+    expect((await call('POST', '/v1/browsers', {})).status).toBe(201);
+    expect(creates[0].envVars[CAMO_ENV]).toBe('3');
+    const fp = fpOf(creates[0].envVars);
+    expect([fp.hardwareConcurrency, typeof fp.jsHeapSizeLimit, typeof fp.webgl.params]).toEqual([4, 'number', 'object']);
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, before, 'restrictedCdp.int.test');
+    await loadConfig();
   }
 });

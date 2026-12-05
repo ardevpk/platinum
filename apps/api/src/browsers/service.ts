@@ -28,13 +28,13 @@ import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAnswerAtRestoreOn, browserDefaultPlatform, cfgBool, cfgNumber, K } from '../config';
+import { browserAnswerAtRestoreOn, browserCamoWave3, browserDefaultPlatform, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
 } from './image';
 import {
@@ -839,8 +839,8 @@ const START_ENV_KEY = 'PT_BROWSER_START';
  * window is the display less those bars. With the display's own top bar for every OS, a Windows
  * fingerprint's env named the GNOME bar and its window sat below it.
  */
-export function drawFingerprint(seed: string, kind: BrowserKind, fin: FingerprintInput): Fingerprint {
-  const drawn = fingerprintFor(seed, fin);
+export function drawFingerprint(seed: string, kind: BrowserKind, fin: FingerprintInput, camo = false): Fingerprint {
+  const drawn = fingerprintFor(seed, fin, undefined, camo);
   if (kind !== 'headful') return drawn;
   const { top, bottom } = drawn.workArea;
   return {
@@ -874,10 +874,13 @@ async function initialize(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}), ...(machine ? { platform: machine.platform } : {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
     if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
+    // Camouflage wave 3 (browsers.camo_wave3, per org): the draw, Chromium's switches and the init
+    // script of a browser created with it on (image.ts CAMO_ENV); off, all three as they always were.
+    const camo = browserCamoWave3(auth.orgId);
     // Headful: the screen is the virtual display's and the window is maximized in its work area
     // (drawFingerprint); headless with a viewport: the page's viewport the create asked for.
     const draw = (fin: FingerprintInput): Fingerprint => {
-      const drawn = drawFingerprint(machine?.seed ?? id, kind, fin);
+      const drawn = drawFingerprint(machine?.seed ?? id, kind, fin, camo);
       return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : drawn;
     };
     const fp = machine ? draw(fpIn) : null;
@@ -902,6 +905,7 @@ async function initialize(
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
+      ...(camo ? { [CAMO_ENV]: '3' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
     };
     // A live image (liveImage.ts): the same browser from a template whose image holds Chromium
@@ -911,7 +915,7 @@ async function initialize(
       kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport,
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {

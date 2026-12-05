@@ -224,7 +224,7 @@ test('the supervisor starts the forwarder as nobody and Chromium with the launch
   for (const sup of [headless, headful]) expect(sup).toContain('x=$PT_BROWSER_LAUNCH_FLAGS; [ -f $L/flags ] && x=$(cat $L/flags)');
   expect(headless).toContain('setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json');
   expect(headless).toContain('env $e HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
-  expect(headless).toMatch(/\$\(cat \$R\/chromium\.flags\) .*\$\{PT_BROWSER_SCREEN:\+"--screen-info=\$PT_BROWSER_SCREEN"\} \$x &/);
+  expect(headless).toMatch(/\$\(cat \$R\/\$cf\) .*\$\{PT_BROWSER_SCREEN:\+"--screen-info=\$PT_BROWSER_SCREEN"\} \$x &/);
   expect(guestFiles(BROWSER_SUPERVISOR)['fwd.js']).toBeTruthy();
 });
 

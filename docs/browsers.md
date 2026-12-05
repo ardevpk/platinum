@@ -206,6 +206,21 @@ Plan for that page in your client:
 - After you close the last page, `context.waitForEvent('page')` can return the blank page.
 - To work in a fresh page, call `context.newPage()` instead of closing every page first.
 
+### Pages get Chrome's defaults (camouflage wave 3, per organization)
+
+This is off by default. Platinum turns it on for one organization at a time. It then applies to
+headless and headful browsers created after that; a browser keeps what it was created with.
+
+With it on, a page sees what it would see in Chrome, so some things wait for a user gesture:
+
+- A popup opens, and media plays with sound, only after a gesture. A click your client sends is one. So is an evaluate with `userGesture: true`, which Playwright and Puppeteer send with every `evaluate`. A raw `Runtime.evaluate` without it gets `null` from `window.open`.
+- A headless page that scrolls shows a 15 px scrollbar, as a headful one does. Screenshots keep their size.
+- A frame from another site stores its data apart, keyed by the site that embeds it. A [saved profile](browsers-profiles.md) keeps each site's own storage, not what a site stored inside another site's frame.
+- A page can change its history at most 200 times in 10 seconds.
+- Pages get the WebMCP interfaces (`ModelContext`, `WebMCPEvent`) only with Chrome's origin trial token. The `WebMCP` CDP domain still answers your client.
+
+Some things stay the guest's own, whatever the [fingerprint](browsers-identity.md): `navigator.gpu.requestAdapter()` resolves `null`, and with a `windows` or `mac` fingerprint the CSS system colors are Linux's (`ActiveText` is red, where Windows uses its link color).
+
 ### Console events
 
 Console events are off by default. Pages then cannot tell that a CDP client is attached. What
