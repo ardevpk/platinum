@@ -579,12 +579,19 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	wakePeerReconcileIfMember(sandboxID)
 	go watchCHExit(sandboxID, cmd, epoch)
 
-	// Wait for apiSock so we can talk to CH.
-	for i := 0; i < 200; i++ {
-		if _, err := os.Stat(apiSock); err == nil {
-			break
-		}
-		time.Sleep(2 * time.Millisecond)
+	// Wait until CH's API ANSWERS, not until its socket file exists. The file
+	// appears before CH accepts on it, and CH answers nothing until --restore
+	// finishes, which under a burst of restores on one host runs past the 400 ms
+	// this loop used to allow. The resume below then failed ("Error opening HTTP
+	// socket: Connection refused"), was logged as a warning, and the guest stayed
+	// PAUSED: the wait for its agent ran the full 20 s and the control plane
+	// cold-booted the create instead (Dev h3 2026-12-04 22:27:48: a 20-create
+	// burst, one restore 31.6 s; the only resume warn and the only
+	// "guest unreachable post-restore" on the host in two hours).
+	// waitCHAPIReady is the wait loadAndResume already uses for the same reason.
+	if err := waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("restore: %w", err)
 	}
 
 	// ─── critical section for clones ───
@@ -599,11 +606,12 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		defer release() // unlock + reap the per-source map entry
 	}
 
-	// CH 51 restore comes up Paused. Resume explicitly.
-	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
-		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
-			log.Printf("[host-agent] restoreVM resume warn for %s: %s", sandboxID, out)
-		}
+	// CH 51 restore comes up Paused. Resume explicitly. A resume that fails
+	// leaves the guest paused, so fail now: waiting on its agent only delays
+	// the caller's fallback.
+	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil && !resumeAlreadyRunning(out) {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("resume after restore: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 
@@ -1204,12 +1212,19 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	go watchCHExit(sandboxID, cmd, epoch)
 	tCh := time.Now()
 
-	// Wait for api.sock to exist (CH writes it once it's ready).
-	for i := 0; i < 200; i++ {
-		if _, err := os.Stat(apiSock); err == nil {
-			break
-		}
-		time.Sleep(2 * time.Millisecond)
+	// Wait until CH's API ANSWERS, not until its socket file exists. The file
+	// appears before CH accepts on it, and CH answers nothing until --restore
+	// finishes, which under a burst of restores on one host runs past the 400 ms
+	// this loop used to allow. The resume below then failed ("Error opening HTTP
+	// socket: Connection refused"), was logged as a warning, and the guest stayed
+	// PAUSED: the wait for its agent ran the full 20 s and the control plane
+	// cold-booted the create instead (Dev h3 2026-12-04 22:27:48: a 20-create
+	// burst, one restore 31.6 s; the only resume warn and the only
+	// "guest unreachable post-restore" on the host in two hours).
+	// waitCHAPIReady is the wait loadAndResume already uses for the same reason.
+	if err := waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("restore: %w", err)
 	}
 
 	// ── NO LOCK NEEDED ──
@@ -1222,11 +1237,12 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// template spawned on one host under burst). All control below is over vsock,
 	// which is independent of the guest IP and of bridge membership.
 
-	// Resume: CH 51 restore comes up Paused (verified empirically).
-	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
-		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
-			log.Printf("[host-agent] resume warn: %s", out)
-		}
+	// Resume: CH 51 restore comes up Paused (verified empirically). A resume
+	// that fails leaves the guest paused, so fail now instead of after the 20 s
+	// agent wait below: the control plane's cold-boot fallback starts at once.
+	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil && !resumeAlreadyRunning(out) {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("resume after restore: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 	tResume := time.Now()
@@ -2182,4 +2198,10 @@ func warmSkipLabel(read int64, skipped string) string {
 		return "none"
 	}
 	return strings.ReplaceAll(skipped, " ", "_")
+}
+
+// resumeAlreadyRunning: ch-remote's answer when the VM it was asked to resume
+// is not paused, which is the state a resume wants.
+func resumeAlreadyRunning(out []byte) bool {
+	return strings.Contains(string(out), "VM is not Paused") || strings.Contains(string(out), "Running")
 }
