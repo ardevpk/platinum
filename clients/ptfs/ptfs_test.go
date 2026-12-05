@@ -537,3 +537,40 @@ func TestErrnoMapping(t *testing.T) {
 		t.Error("unknown errors are EIO")
 	}
 }
+
+func TestMacMetadataStaysLocal(t *testing.T) {
+	f := newFakeVol("sharedfs")
+	o := live
+	o.LocalOnly = func(name string) bool { return strings.HasPrefix(name, "._") }
+	v, _ := mountFake(t, f, o)
+	write(t, v, "/._doc", "xattrs")
+	write(t, v, "/doc", "content")
+	if got := readAll(t, v, "/._doc"); got != "xattrs" {
+		t.Fatalf("local file reads %q", got)
+	}
+	f.Set("/other", "o") // the head moves: a new listing without ._doc
+	v.Refresh()
+	if v.tree.Lookup("/._doc") == nil {
+		t.Fatal("a refresh dropped the local-only file")
+	}
+	if err := v.Rename(v.tree.Root, "._doc", v.tree.Root, "._doc2", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Unlink(v.tree.Root, "._doc2"); err != nil {
+		t.Fatal(err)
+	}
+	if calls := strings.Join(f.Calls(), ","); calls != "PUT /files/content" {
+		t.Fatalf("calls %s", calls)
+	}
+}
+
+func TestFolderMtimeMovesWhenItsEntriesChange(t *testing.T) {
+	f := newFakeVol("sharedfs")
+	v, _ := mountFake(t, f, live)
+	before := v.tree.Attr(v.tree.Root).Mtime
+	f.Set("/new", "n")
+	v.Refresh()
+	if !v.tree.Attr(v.tree.Root).Mtime.After(before) {
+		t.Fatal("the root's mtime did not move when a file appeared (an NFS client would keep its old listing)")
+	}
+}

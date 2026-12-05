@@ -176,7 +176,7 @@ func mountCmd(args []string) {
 	// Uploads use their own context: an unmount must not cut one short.
 	v, err := OpenVolume(context.Background(), a, tree, Options{
 		Live: live, Writable: writable, CacheRoot: *cacheDir, CacheMax: *cacheMax << 20,
-		FlushOnRelease: !*useNFS, Idle: *idle,
+		FlushOnRelease: !*useNFS, Idle: *idle, LocalOnly: macMetadata,
 	})
 	if err != nil {
 		fail(err)
@@ -220,6 +220,12 @@ func mountCmd(args []string) {
 	logf("unmounted; %d fetches (%s), %d cache hits, %d uploads (%s)", v.Fetches.Load(), human(v.FetchedB.Load()), v.CacheHits.Load(), v.Uploads.Load(), human(v.UploadedB.Load()))
 }
 
+// macMetadata: the files macOS writes beside others on a file system
+// without extended attributes. On macOS they stay local to this mount.
+func macMetadata(name string) bool {
+	return runtime.GOOS == "darwin" && (strings.HasPrefix(name, "._") || name == ".DS_Store")
+}
+
 func modeWord(v *Volume) string {
 	switch {
 	case v.writable:
@@ -250,7 +256,7 @@ func mountNFS(ctx context.Context, v *Volume, dir, label string, started func())
 	}
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
-		cmd = exec.Command("mount_nfs", "-o", "vers=3,tcp,"+ro+"locallocks,nobrowse,noresvport,"+ac+",rsize=1048576,wsize=1048576,port="+p+",mountport="+p, "127.0.0.1:/", dir)
+		cmd = exec.Command("mount_nfs", "-o", "vers=3,tcp,"+ro+"locallocks,nobrowse,noresvport,nonegnamecache,"+ac+",rsize=1048576,wsize=1048576,port="+p+",mountport="+p, "127.0.0.1:/", dir)
 	} else {
 		ro = strings.ReplaceAll(ro, "rdonly", "ro")
 		cmd = exec.Command("mount", "-t", "nfs", "-o", "vers=3,tcp,"+ro+"nolock,"+ac+",rsize=1048576,wsize=1048576,port="+p+",mountport="+p, "127.0.0.1:/", dir)

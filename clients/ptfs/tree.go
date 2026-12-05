@@ -27,6 +27,7 @@ type Node struct {
 	parent     *Node
 	kids       map[string]*Node
 	gone       bool   // removed from the tree
+	localOnly  bool   // kept on this machine only (macOS metadata files)
 	local      string // stamp of the last change made here; "~" while one is pending
 
 	wmu sync.Mutex // serializes the write-back below and its upload
@@ -69,7 +70,7 @@ type Tree struct {
 // NewTree is an empty tree (a volume never written).
 func NewTree() *Tree {
 	t := &Tree{byPath: map[string]*Node{}, tomb: map[string]string{}, nextIno: 1}
-	t.Root = &Node{Ino: 1, path: "/", typ: "dir", mode: 0o755, kids: map[string]*Node{}}
+	t.Root = &Node{Ino: 1, path: "/", typ: "dir", mode: 0o755, mtime: time.Now(), kids: map[string]*Node{}}
 	t.byPath["/"] = t.Root
 	return t
 }
@@ -173,7 +174,18 @@ func (t *Tree) newNodeLocked(parent *Node, name, typ string) *Node {
 	}
 	parent.kids[name] = n
 	t.byPath[n.path] = n
+	touchDir(parent)
 	return n
+}
+
+// touchDir moves a folder's mtime when its entries change: an NFS client
+// trusts its cached listing of a folder until the folder's mtime moves.
+func touchDir(d *Node) {
+	now := time.Now()
+	if !now.After(d.mtime) {
+		now = d.mtime.Add(time.Microsecond)
+	}
+	d.mtime = now
 }
 
 // Insert adds (or replaces) parent/name, made here at stamp.
@@ -199,6 +211,7 @@ func (t *Tree) removeLocked(n *Node) {
 	n.gone = true
 	if n.parent != nil && n.parent.kids[n.name] == n {
 		delete(n.parent.kids, n.name)
+		touchDir(n.parent)
 	}
 	if t.byPath[n.path] == n {
 		delete(t.byPath, n.path)
@@ -225,8 +238,10 @@ func (t *Tree) Move(n, newParent *Node, newName, stamp string) {
 		t.removeLocked(cur)
 	}
 	delete(n.parent.kids, n.name)
+	touchDir(n.parent)
 	n.parent, n.name = newParent, newName
 	newParent.kids[newName] = n
+	touchDir(newParent)
 	t.repathLocked(n, path.Join(newParent.path, newName))
 	t.tomb[old] = maxStamp(t.tomb[old], stamp)
 	delete(t.tomb, n.path)
@@ -319,7 +334,9 @@ func (t *Tree) Apply(stamp string, entries []Entry) []Change {
 		if typ == "dir" {
 			n.size = 0
 		}
-		n.mtime = time.UnixMilli(e.Mtime)
+		if mt := time.UnixMilli(e.Mtime); typ != "dir" || mt.After(n.mtime) {
+			n.mtime = mt // a folder's only moves forward (touchDir)
+		}
 		n.uid, n.gid = e.UID, e.GID
 		n.version, n.at = e.Version, stamp
 		switch {

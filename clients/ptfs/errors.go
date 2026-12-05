@@ -79,5 +79,9 @@ func pathErr(op, p string, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &os.PathError{Op: op, Path: p, Err: errnoOf(err)}
+	e := errnoOf(err)
+	if e == syscall.EIO {
+		logf("%s %s: %v", op, p, err)
+	}
+	return &os.PathError{Op: op, Path: p, Err: e}
 }

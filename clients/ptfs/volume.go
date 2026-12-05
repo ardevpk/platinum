@@ -58,6 +58,12 @@ type Volume struct {
 	dmu   sync.Mutex
 	dirty map[*Node]struct{}
 
+	// localOnly names files that stay on this machine: macOS writes
+	// "._name" (extended attributes, which NFSv3 cannot carry) and
+	// .DS_Store files beside everything it touches; they are not the
+	// volume's content.
+	localOnly func(name string) bool
+
 	refreshMu sync.Mutex
 	kickCh    chan struct{}
 	onChange  func([]Change) // a front end's cache invalidation
@@ -96,6 +102,7 @@ type Options struct {
 	CacheMax       int64
 	FlushOnRelease bool
 	Idle           time.Duration
+	LocalOnly      func(name string) bool
 }
 
 func OpenVolume(ctx context.Context, api *API, tree *Tree, o Options) (*Volume, error) {
@@ -103,7 +110,7 @@ func OpenVolume(ctx context.Context, api *API, tree *Tree, o Options) (*Volume, 
 	v := &Volume{
 		api: api, tree: tree, ctx: ctx, live: o.Live, writable: o.Writable,
 		cacheDir: filepath.Join(root, "content"), stageDir: filepath.Join(root, "staging"), cacheMax: o.CacheMax,
-		flushOnRelease: o.FlushOnRelease, idle: o.Idle,
+		flushOnRelease: o.FlushOnRelease, idle: o.Idle, localOnly: o.LocalOnly,
 		flights: map[string]*flight{}, dirty: map[*Node]struct{}{}, kickCh: make(chan struct{}, 1),
 	}
 	if v.idle <= 0 {
@@ -506,8 +513,8 @@ func (v *Volume) flushLocked(n *Node) error {
 		return nil
 	}
 	a := v.tree.Attr(n)
-	if a.Gone {
-		wb.dirty = false // removed here: nothing to save
+	if a.Gone || n.localOnly {
+		wb.dirty = false // removed here, or never the volume's: nothing to save
 		return nil
 	}
 	o := PutOpts{Mode: a.Mode, MtimeMs: wb.mtimeMs}
@@ -542,6 +549,9 @@ func (v *Volume) flushLocked(n *Node) error {
 // copy of the version just uploaded (n.wmu held).
 func (v *Volume) dropLocked(n *Node) {
 	wb := n.wb
+	if n.localOnly && !v.tree.Attr(n).Gone {
+		return // its bytes live only here
+	}
 	n.wb = nil
 	v.dmu.Lock()
 	delete(v.dirty, n)
@@ -635,6 +645,7 @@ func (v *Volume) Create(parent *Node, name string, mode uint32, excl bool) (*Nod
 	}
 	n := v.tree.Insert(parent, name, "file", func(n *Node) {
 		n.mode, n.mtime, n.local = mode&0o7777, time.Now(), pendingStamp
+		n.localOnly = v.localOnly != nil && v.localOnly(name)
 		if n.mode == 0 {
 			n.mode = 0o644
 		}
@@ -820,6 +831,10 @@ func (v *Volume) Rename(oldParent *Node, oldName string, newParent *Node, newNam
 			return syscall.ENOTEMPTY
 		}
 	}
+	if n.localOnly {
+		v.tree.Move(n, newParent, newName, pendingStamp)
+		return nil
+	}
 	if err := v.flushTree(n); err != nil {
 		return err
 	}
@@ -865,7 +880,8 @@ func (v *Volume) SetAttr(n *Node, mode *uint32, size *int64, mtime *time.Time) e
 	}
 	var m uint32
 	var ms int64
-	if mode != nil && *mode&0o7777 != a.Mode && *mode&0o7777 != 0 {
+	// A link has no mode of its own (chmod follows it, lchmod is a no-op).
+	if mode != nil && a.Type != "symlink" && *mode&0o7777 != a.Mode && *mode&0o7777 != 0 {
 		m = *mode & 0o7777
 	}
 	if mtime != nil {
@@ -876,7 +892,7 @@ func (v *Volume) SetAttr(n *Node, mode *uint32, size *int64, mtime *time.Time) e
 	}
 	// A file with unsaved changes carries them in its upload.
 	n.wmu.Lock()
-	if wb := n.wb; wb != nil && wb.dirty {
+	if wb := n.wb; wb != nil && (wb.dirty || n.localOnly) {
 		if ms > 0 {
 			wb.mtimeMs = ms
 		}
