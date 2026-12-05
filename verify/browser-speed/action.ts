@@ -549,7 +549,9 @@ async function runAb(api: Api, b: BrowserRow & { sandbox_id?: string }, id: Conf
         log(`### ${id} round ${r + 1}/${rounds}: ${arm.name}${t > 1 ? ` (try ${t})` : ''}`);
         try {
           await swapGuest(api, b.sandbox_id!, arm.dir, log, arm.flag);
-          out = await runConfig(api, b, id, { ...o, samples: per }, log);
+          // The navigations' URLs carry the run: one of their own per arm and round, so no arm loads
+          // a page from the HTTP cache another arm filled.
+          out = await runConfig(api, b, id, { ...o, samples: per, run: `${o.run}-${arm.name}${r}t${t}` }, log);
         } catch (e) {
           log(`  ${arm.name} round ${r + 1} try ${t} failed: ${msg(e)}; its samples are dropped`);
           if (t >= 3) throw e;
