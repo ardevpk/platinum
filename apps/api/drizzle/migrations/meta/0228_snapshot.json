@@ -1,6 +1,6 @@
 {
-  "id": "430e4a9b-1894-4852-b607-e2fb41a2f15b",
-  "prevId": "2a9a9652-ad9e-44bc-88de-573303ca203c",
+  "id": "31b254ef-cc96-40fd-8781-5cd8903db746",
+  "prevId": "430e4a9b-1894-4852-b607-e2fb41a2f15b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4257,6 +4257,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "fingerprint": {
+          "name": "fingerprint",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -4597,12 +4603,11 @@
           "primaryKey": false,
           "notNull": false
         },
-        "solve_captchas": {
-          "name": "solve_captchas",
-          "type": "boolean",
+        "fingerprint": {
+          "name": "fingerprint",
+          "type": "jsonb",
           "primaryKey": false,
-          "notNull": true,
-          "default": false
+          "notNull": false
         }
       },
       "indexes": {
