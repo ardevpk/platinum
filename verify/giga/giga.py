@@ -24,6 +24,7 @@ import importlib
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 
@@ -207,22 +208,36 @@ def cmd_run(a):
     results = []
     # Correctness checks run in parallel (they are independent and cheap); destructive
     # ones (host-side tricks, fleet-wide accounting) and perf checks run one at a time
-    # afterwards so they neither disturb nor measure each other.
+    # afterwards so they neither disturb nor measure each other. Serial checks whose only
+    # conflict is with each other (beside_pool) run one at a time in a lane of their own,
+    # beside the parallel pass instead of after it.
     corr = [c for c in checks if c.kind == "correctness" and c.cost != "destructive" and not c.serial]
     if getattr(a, "longest_first", None):
         corr = longest_first(corr, a.longest_first)
     serial = [c for c in checks if c.kind == "correctness" and (c.cost == "destructive" or c.serial)]
+    beside = [c for c in serial if beside_pool(c)]
+    serial = [c for c in serial if not beside_pool(c)]
     perf = [c for c in checks if c.kind == "perf"]
-    with cf.ThreadPoolExecutor(max(1, a.parallel)) as ex:
-        for r in ex.map(lambda c: core.run_check(c, target, run_id), corr):
-            r["label"] = label
+    lock = threading.Lock()
+
+    def done(r):
+        r["label"] = label
+        with lock:
             results.append(r)
             _emit(r, out)
+
+    def lane():
+        for c in beside:
+            done(core.run_check(c, target, run_id))
+
+    with cf.ThreadPoolExecutor(1) as side, cf.ThreadPoolExecutor(max(1, a.parallel)) as ex:
+        side_run = side.submit(lane) if beside else None
+        for r in ex.map(lambda c: core.run_check(c, target, run_id), corr):
+            done(r)
+        if side_run:
+            side_run.result()
     for c in serial + perf:
-        r = core.run_check(c, target, run_id)
-        r["label"] = label
-        results.append(r)
-        _emit(r, out)
+        done(core.run_check(c, target, run_id))
     if a.series:
         _series(results, a.series)
     failed = [r for r in results if r["status"] in ("fail", "error")]
@@ -235,6 +250,21 @@ def cmd_run(a):
             r["status"] != "pass" and r["check"] in requested for r in results):
         return 2
     return 0
+
+
+# Serial checks that conflict only with each other. The browser checks are serial because each one switches the
+# GLOBAL flags.browsers_enabled on for itself and back off after (checks_browsers.browsers_on): two of them at once
+# would switch it off under each other, and a check that needs browsers off must never see it on. No heavy check
+# needs browsers off (web.browser_create_panel, the one other check that names /v1/browsers, reads the dashboard's
+# bundle, not the API), so the browser checks run one at a time BESIDE the parallel heavy pass. Measured on a lane
+# whole-suite run (2026-12-04, #3995): the parallel pass took 10.0 min six wide, then 24 browser checks ran alone
+# for 9.6 min, at concurrency 1.0. Every other serial check keeps its reason (the org write limiter, a global
+# memory_clone flag, host load) and still runs alone after the pass; light and destructive checks are unchanged.
+BESIDE_POOL_CATEGORIES = ("browsers",)
+
+
+def beside_pool(c):
+    return c.category in BESIDE_POOL_CATEGORIES and c.cost == "heavy" and c.kind == "correctness"
 
 
 def longest_first(checks, path):
