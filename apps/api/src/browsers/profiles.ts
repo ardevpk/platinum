@@ -46,7 +46,7 @@ import { archiveObjectKey, profileArchiveStore, type ProfileArchiveStore } from 
 import { archiveCaptureCmd, archiveLoadCmd, releaseHoldCmd } from './profileArchiveGuest';
 import { CDP_PROBE_EXEC_SLACK_MS, cdpProbeCmd, cdpProbeOk } from './image';
 import { BrowserError, getBrowser } from './service';
-import { PROFILE_DIR } from './image';
+import { CDP_READY_TIMEOUT_MS, PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
@@ -299,30 +299,40 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
 
 /**
  * For a create with a profile: checks the profile now (404 before any sandbox
- * exists) and returns the step that loads it into the new browser once
+ * exists) and returns the step that loads it into the new browser. The step is
+ * `early`: its script waits for Chromium in the guest, so it may start before
  * Chromium answers. A profile with nothing saved yet has no step.
  */
-export async function profileLoader(auth: AuthCtx, profileId: string): Promise<((sandboxId: string) => Promise<void>) | undefined> {
+export async function profileLoader(auth: AuthCtx, profileId: string): Promise<ProfileStep | undefined> {
   const row = await load(auth, profileId);
   if (row.format === 'full') return fullLoader(row);
   if (!row.stateEnc) return undefined;
   const json = openState(row);
-  return async (sandboxId) => {
+  const step = async (sandboxId: string, opts: { chromiumUp?: boolean } = {}) => {
     // The guest exec takes argv only, so the state goes in as a file the
     // script reads and deletes first; deleted here too if the script never ran.
     const path = `/tmp/pt-profile-${ulid()}.json`;
     let answer: ReturnType<typeof guestAnswer>;
+    let exitCode: number | undefined;
     try {
       await writeFile(sandboxId, path, Buffer.from(json), 0o600, 30_000);
-      answer = guestAnswer(await execInvm(sandboxId, loadCmd(path), GUEST_STEP_TIMEOUT_MS));
+      // Started early, the script waits for Chromium itself, as long as a create waits for it, then
+      // loads; started once Chromium answered, it waits for nothing and gets the load's own time.
+      const waitMs = opts.chromiumUp ? 0 : CDP_READY_TIMEOUT_MS;
+      const r = await execInvm(sandboxId, loadCmd(path, waitMs), waitMs + GUEST_STEP_TIMEOUT_MS);
+      exitCode = r?.exit_code;
+      answer = guestAnswer(r);
     } catch (e) {
       answer = { ok: false, error: (e as Error).message };
     }
     if (!answer.ok) {
       await deletePath(sandboxId, path).catch(() => {});
+      // Chromium never answered: the browser failed to start, not the profile to load.
+      if (exitCode === 3) throw new BrowserError(502, 'browser_init_failed', `browser failed to start: ${answer.error}`);
       throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
     }
   };
+  return Object.assign(step, { early: true as const });
 }
 
 // ── full profiles: the whole profile directory ──────────────────────────────
@@ -619,8 +629,9 @@ async function stageArchive(sandboxId: string, stage: string, plain: ReadableStr
  * sandbox exists: a profile a newer Chromium wrote never loads into this one), and the step that
  * loads it once Chromium answers. The archive is decrypted on the way into the guest, unpacked
  * as the browser user beside the profile directory, and swapped in while Chromium is stopped.
+ * Not `early` (ProfileStep): it stops and restarts Chromium, so a create runs it once Chromium answers.
  */
-function fullLoader(row: Row): ((sandboxId: string) => Promise<void>) | undefined {
+function fullLoader(row: Row): ProfileStep | undefined {
   const current = currentArchive(row);
   if (!current) return undefined;
   const store = storeFor(current);
@@ -705,3 +716,6 @@ export async function rollbackProfile(auth: AuthCtx, id: string, version: number
   });
   return view(r);
 }
+/** A create's profile step (service.ts CreateInput.prepare). `early`: it may start before Chromium
+ *  answers (its guest script waits for Chromium), so a restored create runs it at once. */
+export type ProfileStep = ((sandboxId: string, opts?: { chromiumUp?: boolean }) => Promise<void>) & { early?: boolean };

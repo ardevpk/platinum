@@ -99,6 +99,13 @@ const http = require('http'), net = require('net'), path = require('path');
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
 const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 const INJECTOR_WAIT_MS = 5000;
+// One try of the session, from asking Chromium for its version to the session attached. A try that
+// takes longer is dropped and made again: a request or a handshake caught by a Chromium killed as it
+// started (a restart the create asks for) can hang with no error and no close, and a session that
+// never attaches holds every client (Dev, 2026-12-03: 4 of 30 restarted guests, old supervisor and
+// new, never let a client through in 30 s). Under INJECTOR_WAIT_MS, so it is back before a client
+// that waits that long goes through without the fingerprint.
+const INJECTOR_TRY_MS = 3000;
 /** The create's console_events (browsers/service.ts): part 4 is off. The create puts it in the env
  *  (image.ts CONSOLE_EVENTS_ENV) and writes it as a file beside the launch settings
  *  (CONSOLE_EVENTS_FILE), read at each client and each target: a guest restored from the template's
@@ -113,6 +120,7 @@ const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
 const local = (s) => s.remoteAddress === s.localAddress || /^(::ffff:)?127\./.test(s.remoteAddress || '') || s.remoteAddress === '::1';
 // The browser target's path, as Chromium names it on /json/version; null while it does not answer.
+// An answer cut off by a Chromium that went away (no 'end', and no error on the request) is no answer.
 const browserVersion = () => new Promise((resolve) => {
   const g = http.get({ host: '127.0.0.1', port: CHROMIUM_PORT, path: '/json/version', timeout: 5000 }, (r) => {
     let b = ''; r.setEncoding('utf8'); r.on('data', (d) => { b += d; });
@@ -123,6 +131,7 @@ const browserVersion = () => new Promise((resolve) => {
         resolve(m ? { path: m[1], product: String(v.Browser || '') } : null);
       } catch { resolve(null); }
     });
+    r.on('close', () => resolve(null)); r.on('error', () => resolve(null));
   });
   g.on('error', () => resolve(null)); g.on('timeout', () => { g.destroy(); resolve(null); });
 });
@@ -202,15 +211,33 @@ function startInjector() {
     pending.set(i, resolve);
     ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
   });
-  const retry = (ms = 1000) => { injector.ws = null; resetReady(); setTimeout(startInjector, ms); };
+  // Whatever ends this try starts the next one, once: Chromium not answering yet, the session
+  // closing, or no session attached within INJECTOR_TRY_MS.
+  let over = false, sock = null;
+  const retry = (ms = 1000) => {
+    if (over) return;
+    over = true; clearTimeout(guard);
+    if (sock) { sock.onclose = null; try { sock.close(); } catch { /* already closed */ } }
+    for (const r of pending.values()) r(null);
+    pending.clear();
+    injector.ws = null; resetReady(); setTimeout(startInjector, ms);
+  };
+  const guard = setTimeout(() => { log('the injector session did not attach in time; opening it again'); retry(CHROMIUM_POLL_MS); }, INJECTOR_TRY_MS);
 
   (async () => {
     const v = await browserVersion();
+    if (over) return;
     if (!v) return retry(CHROMIUM_POLL_MS);
     const f = matchVersion(fp, v.product);
-    const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
-    ws.onerror = () => {};
-    ws.onclose = () => { for (const r of pending.values()) r(null); pending.clear(); log('the injector session closed; opening it again'); retry(); };
+    const ws = sock = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
+    // A handshake that fails (refused, closed before the upgrade, or Chromium refusing the id of the
+    // one it replaced) fires only `error` in Node 22: no `close`, readyState left at 0. Main ignored
+    // it, so that try waited out the whole INJECTOR_TRY_MS; it is made again at the poll's pace.
+    ws.onerror = () => retry(CHROMIUM_POLL_MS);
+    // A session that was attached closes when Chromium goes away (a restart the create asked for
+    // starts the next one at once): look for it again at the poll's pace, as on a first start. One
+    // that opened and never attached (Chromium refused the attach) waits a second before it tries again.
+    ws.onclose = () => { log('the injector session closed; opening it again'); retry(injector.ok ? CHROMIUM_POLL_MS : 1000); };
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
@@ -218,9 +245,12 @@ function startInjector() {
       else if (solver && solver.event) solver.event(msg);
     };
     ws.onopen = async () => {
+      if (over) return;
       injector.ws = ws;
       const r = await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+      if (over) return;
       if (!r) { ws.close(); return; }
+      clearTimeout(guard);
       log(`injector attached (${v.product})`);
       markReady();
     };

@@ -25,16 +25,38 @@
 
 export const PROFILE_GUEST_SCRIPT = String.raw`
 const fs = require('fs');
-const [mode, arg] = process.argv.slice(1);
+const [mode, arg, waitArg] = process.argv.slice(1);
 const CALL_MS = 15000;
 const MAX_ORIGINS = 400;
 
 function fail(msg) { process.stdout.write(JSON.stringify({ ok: false, error: msg }) + '\n'); process.exit(1); }
 
+// A load can start while Chromium is still starting (a restored browser's create loads the
+// profile right after the restore, not after waiting for Chromium): it asks every POLL_MS for up to
+// the wait it is given (argv, the create's own wait for Chromium), each ask for at most 2 s. A capture
+// finds Chromium running and asks once. A Chromium that never answers exits 3, which the control
+// plane reports as a start that failed, not as the profile's fault.
+const POLL_MS = 50;
+const WAIT_MS = mode === 'load' ? Math.max(0, Number(waitArg) || 0) : 0;
+const PORT = /^[0-9]{1,5}$/.test(process.env.PT_PROFILE_CDP_PORT || '') ? process.env.PT_PROFILE_CDP_PORT : '9222';
+
 async function connect() {
   let version;
-  try { version = await (await fetch('http://127.0.0.1:9222/json/version')).json(); }
-  catch { fail('Chromium is not answering on its DevTools endpoint'); }
+  const end = Date.now() + WAIT_MS;
+  for (;;) {
+    try { version = await (await fetch('http://127.0.0.1:' + PORT + '/json/version', { signal: AbortSignal.timeout(2000) })).json(); break; }
+    catch {
+      if (Date.now() >= end) {
+        process.stdout.write(JSON.stringify({ ok: false, error: 'Chromium is not answering on its DevTools endpoint' }) + '\n');
+        process.exit(3);
+      }
+    }
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
+  // Only Chromium's own browser endpoint on this port: whatever answers is not trusted to name another.
+  if (typeof version.webSocketDebuggerUrl !== 'string' || !version.webSocketDebuggerUrl.startsWith('ws://127.0.0.1:' + PORT + '/devtools/browser/')) {
+    fail('the DevTools endpoint named an unexpected address');
+  }
   const ws = new WebSocket(version.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('cannot open the DevTools connection')); });
   let seq = 0;
@@ -182,5 +204,6 @@ async function load(cdp, state) {
 /** argv for execInvm: capture the running browser's cookies and localStorage. */
 export const captureCmd = (userDataDir: string): string[] => ['node', '-e', PROFILE_GUEST_SCRIPT, 'capture', userDataDir];
 
-/** argv for execInvm: load the state file (written just before, deleted by the script). */
-export const loadCmd = (statePath: string): string[] => ['node', '-e', PROFILE_GUEST_SCRIPT, 'load', statePath];
+/** argv for execInvm: load the state file (written just before, deleted by the script), waiting up
+ *  to `waitMs` for Chromium to answer first. */
+export const loadCmd = (statePath: string, waitMs = 0): string[] => ['node', '-e', PROFILE_GUEST_SCRIPT, 'load', statePath, String(waitMs)];

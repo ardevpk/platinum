@@ -11,9 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, guestFiles } from './image';
+import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, guestFiles, RESTART_NOW_FILE } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, RESTART_CHROMIUM, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
@@ -28,11 +28,14 @@ type Answer = { exit_code?: number; stdout?: string } | Error;
 let guestProbe: (url: string) => Answer = () => ({ exit_code: 0, stdout: '' });
 const probed: [string, string][] = [];
 const wroteFlags: string[] = [];
+// Each Chromium restart's script.
+const restarts: string[] = [];
 let switchCheckExit = 0;   // what the guest's switch check answers (proxy.ts switchesInForceCmd)
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async (_sid: string, cmd: string[]) => {
+    if ((cmd[2] ?? '').includes('kill -9')) restarts.push(cmd[2]);
     if ((cmd[2] ?? '').includes('*--disable-quic*')) return { ok: true, exit_code: switchCheckExit, stdout: '' };
     const m = /fwd\.js probe (\S+) '([^']+)'$/.exec(cmd[2] ?? '');
     if (!m) return { ok: true, exit_code: 0, stdout: '' };
@@ -127,7 +130,7 @@ const LOOKUP = { ok: true, status: 200, body: { ip: '198.51.100.20', country: 'U
 const NO_ANSWER = { ok: true, status: 0, body: null };
 const GUEST_DNS_FAILED = { ok: false, code: 'proxy_unreachable', error: 'cannot connect (ENOTFOUND)' };
 const managed = () => resolveProxy(ProxyInput.parse({ type: 'managed', country: 'US' }));
-const guest = (f: (url: string) => Answer) => { guestProbe = f; probed.length = 0; wroteFlags.length = 0; };
+const guest = (f: (url: string) => Answer) => { guestProbe = f; probed.length = 0; wroteFlags.length = 0; restarts.length = 0; };
 
 test('the exit check leaves through the residential exit: another host than the lookup, on no bypass entry', () => {
   const check = new URL(EXIT_CHECK_URL), lookup = new URL(GEO_LOOKUP_URL);
@@ -185,6 +188,13 @@ test('a managed exit that answers neither request fails with 502 proxy_exit_unre
     expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
     expect(wroteFlags).toEqual([]);
   }
+});
+
+test('the restart that puts the proxy in asks the supervisor for no pause before it kills Chromium', async () => {
+  expect(RESTART_CHROMIUM).toStartWith(`: >${RESTART_NOW_FILE} 2>/dev/null; `);
+  guest(() => say(LOOKUP));
+  await applyProxy('sbx_t', managed());
+  expect(restarts).toEqual([RESTART_CHROMIUM]);
 });
 
 test('a managed check with the switches already in Chromium writes nothing and restarts nothing', async () => {
@@ -435,6 +445,149 @@ test('the CDP proxy applies a launch fingerprint over the create one, read again
     expect(locales.at(-1)).toBe('de-DE');
   } finally { proxy.kill(); chrome.stop(true); }
 }, 20_000);
+
+test('the CDP proxy is back on a restarted Chromium at the poll\'s pace, not after a second', async () => {
+  // A restart the create asks for starts the next Chromium at once (image.ts RESTART_NOW_FILE); the
+  // proxy holds every client until its session is on it, so a fixed second here would be the wait.
+  const d = mkdtempSync(join(tmpdir(), 'cdp-reopen-'));
+  const files = guestFiles(BROWSER_SUPERVISOR);
+  writeFileSync(join(d, 'cdp-proxy.js'), files['cdp-proxy.js']);
+  writeFileSync(join(d, 'stealth.cjs'), files['stealth.cjs']);
+  const fp = fingerprintFor('br_reopen', { country: 'US' });
+  const attaches: number[] = [];
+  const sockets: { close: () => void }[] = [];
+  const chrome = Bun.serve({
+    port: 0,
+    fetch(req, srv) {
+      if (new URL(req.url).pathname === '/json/version') {
+        return Response.json({ Browser: `Chrome/${fp.uaMetadata.fullVersion}`, webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
+      }
+      return srv.upgrade(req) ? undefined : new Response('no', { status: 400 });
+    },
+    websocket: {
+      open(ws) { sockets.push(ws); },
+      message(ws, m) {
+        const msg = JSON.parse(String(m));
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        if (msg.method === 'Target.setAutoAttach' && !msg.sessionId) attaches.push(performance.now());
+      },
+    },
+  });
+  // Below Linux's ephemeral range (#3934).
+  const port = 20000 + Math.floor(Math.random() * 90);
+  const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
+    stdout: 'ignore', stderr: 'ignore',
+    env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome.port), PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'), PT_BROWSER_FP_FILE: join(d, 'none') },
+  });
+  const until = async (ok: () => boolean, n = 100) => { for (let i = 0; i < n && !ok(); i++) await Bun.sleep(20); };
+  try {
+    // The proxy's start (a loaded runner can take seconds); the reconnect below is what is timed.
+    await until(() => attaches.length > 0, 250);
+    expect(attaches).toHaveLength(1);
+    await Bun.sleep(100);
+    // Chromium goes away and its successor answers at once.
+    const gone = performance.now();
+    for (const s of sockets.splice(0)) s.close();
+    await until(() => attaches.length > 1);
+    expect(attaches).toHaveLength(2);
+    expect(attaches[1] - gone).toBeLessThan(600);
+  } finally { proxy.kill(); chrome.stop(true); }
+}, 20_000);
+
+test('a refused handshake is made again at the poll\'s pace, not after the try\'s limit', async () => {
+  // Node 22 fires only `error` for a failed handshake (no `close`): a Chromium that refuses the id of
+  // the one it replaced, or closes before the upgrade. Main ignored it and hung for good.
+  const d = mkdtempSync(join(tmpdir(), 'cdp-refused-'));
+  const files = guestFiles(BROWSER_SUPERVISOR);
+  writeFileSync(join(d, 'cdp-proxy.js'), files['cdp-proxy.js']);
+  writeFileSync(join(d, 'stealth.cjs'), files['stealth.cjs']);
+  const fp = fingerprintFor('br_refused', { country: 'US' });
+  // The page keeper (cdp-proxy.cjs part 5) opens a session of its own beside the injector's, so the first two
+  // handshakes are refused: the injector's first is one of them, whichever comes first.
+  let refused = 0, firstUpgrade = 0;
+  const attached: number[] = [];
+  const chrome = Bun.serve({
+    port: 0,
+    fetch(req, srv) {
+      if (new URL(req.url).pathname === '/json/version') {
+        return Response.json({ Browser: `Chrome/${fp.uaMetadata.fullVersion}`, webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
+      }
+      if (refused < 2) { if (!refused++) firstUpgrade = performance.now(); return new Response('No such target id', { status: 404 }); }
+      return srv.upgrade(req) ? undefined : new Response('no', { status: 400 });
+    },
+    websocket: {
+      message(ws, m) {
+        const msg = JSON.parse(String(m));
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        if (msg.method === 'Target.setAutoAttach' && !msg.sessionId) attached.push(performance.now());
+      },
+    },
+  });
+  const port = 20100 + Math.floor(Math.random() * 90);
+  const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
+    stdout: 'ignore', stderr: 'ignore',
+    env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome.port), PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'), PT_BROWSER_FP_FILE: join(d, 'none') },
+  });
+  try {
+    for (let i = 0; i < 250 && attached.length === 0; i++) await Bun.sleep(20);
+    expect(attached).toHaveLength(1);
+    expect(refused).toBe(2);
+    expect(attached[0] - firstUpgrade).toBeLessThan(500);
+  } finally { proxy.kill(); chrome.stop(true); }
+}, 20_000);
+
+test('a session try that hangs (a handshake or an attach never answered) is dropped and made again', async () => {
+  // A Chromium killed as it starts can leave the session's request hanging with no error and no
+  // close; the session then never attached and the proxy held every client (Dev: 4 of 30 restarts).
+  const d = mkdtempSync(join(tmpdir(), 'cdp-hang-'));
+  const files = guestFiles(BROWSER_SUPERVISOR);
+  writeFileSync(join(d, 'cdp-proxy.js'), files['cdp-proxy.js']);
+  writeFileSync(join(d, 'stealth.cjs'), files['stealth.cjs']);
+  const fp = fingerprintFor('br_hang', { country: 'US' });
+  for (const hang of ['handshake', 'attach'] as const) {
+    // The page keeper (cdp-proxy.cjs part 5) opens a session of its own beside the injector's: the first two
+    // handshakes hang (the injector's first is one of them), and an attach is the injector's by its method.
+    let upgrades = 0, injectorSessions = 0, hungAttach = false;
+    const attached: number[] = [];
+    const chrome = Bun.serve<{ n: number }>({
+      port: 0,
+      fetch(req, srv) {
+        if (new URL(req.url).pathname === '/json/version') {
+          return Response.json({ Browser: `Chrome/${fp.uaMetadata.fullVersion}`, webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
+        }
+        upgrades++;
+        // The first handshakes are never answered.
+        if (hang === 'handshake' && upgrades <= 2) return new Promise<Response>(() => {});
+        return srv.upgrade(req, { data: { n: upgrades } }) ? undefined : new Response('no', { status: 400 });
+      },
+      websocket: {
+        message(ws, m) {
+          const msg = JSON.parse(String(m));
+          const attach = msg.method === 'Target.setAutoAttach' && !msg.sessionId;
+          if (attach) injectorSessions++;
+          // The injector's first attach is never answered.
+          if (hang === 'attach' && attach && !hungAttach) { hungAttach = true; return; }
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+          if (attach) attached.push(performance.now());
+        },
+      },
+    });
+    const port = 20200 + Math.floor(Math.random() * 90);
+    const t0 = performance.now();
+    const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
+      stdout: 'ignore', stderr: 'ignore',
+      env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome.port), PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'), PT_BROWSER_FP_FILE: join(d, 'none') },
+    });
+    try {
+      for (let i = 0; i < 300 && attached.length === 0; i++) await Bun.sleep(20);
+      expect([hang, attached.length]).toEqual([hang, 1]);
+      // A hung handshake never reached an attach; a hung attach was the first of two.
+      expect([hang, injectorSessions]).toEqual([hang, hang === 'handshake' ? 1 : 2]);
+      // Back within the try's limit (3 s) and well before a client would give up on the session (5 s).
+      expect(attached[0] - t0).toBeLessThan(4500);
+    } finally { proxy.kill(); chrome.stop(true); }
+  }
+}, 30_000);
 
 test('the switch check reads the main Chromium by comm: carries them, runs without them, or none started', () => {
   const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = require('node:fs');

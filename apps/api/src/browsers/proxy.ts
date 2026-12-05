@@ -36,7 +36,7 @@ import { z } from 'zod';
 import { decryptWithAad, encryptWithAad } from '../secrets';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
-import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
+import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT, RESTART_NOW_FILE } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
@@ -251,8 +251,10 @@ for d in ${proc}/[0-9]*; do n=; read -r n <"$d/comm" 2>/dev/null; [ "$n" = chrom
 c=$(tr '\\0' ' ' <"$d/cmdline" 2>/dev/null); case "$c" in ''|*--[t]ype=*) continue;; esac
 case "$c" in *--disable-quic*) exit 0;; *) exit 1;; esac; done; i=$((i+1)); sleep 0.1; done; exit 2`;
 
-/** Kill Chromium; the supervisor starts it again within a second, reading the launch settings. */
-const RESTART_CHROMIUM = 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; true';
+/** Kill Chromium; the supervisor starts it again at once (RESTART_NOW_FILE: no pause for a
+ *  restart that was asked for), reading the launch settings. */
+export const RESTART_CHROMIUM = `: >${RESTART_NOW_FILE} 2>/dev/null; `
+  + 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; true';
 
 /** The environment Chromium starts with for this geo: its timezone, and a LANG whose language
  *  Chromium takes as its UI locale (what Intl formats with; --lang alone leaves Intl at en-US). */

@@ -40,6 +40,7 @@ import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { inFlightOnce } from './inflight';
+import { waitForCdp } from './cdpWait';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -384,17 +385,12 @@ async function proxyListening(sandboxId: string): Promise<boolean> {
   } catch { return false; }
 }
 
-// Each probe waits inside the guest (cdpProbeCmd), never past the deadline, so
-// readiness is seen within one in-guest poll and the request stays inside its
-// budget. Only an exec that failed outright is retried after a pause.
+// cdpWait.ts: each probe waits inside the guest, never past the deadline, and says why no client
+// got through; a CDP proxy that holds every client is restarted once, and a browser that will not
+// answer fails with what the guest showed instead of after the whole deadline.
 async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
-  for (;;) {
-    const waitMs = Math.min(CDP_PROBE_WAIT_MS, Math.max(1000, deadline - Date.now()));
-    try { if (cdpProbeOk(await execInvm(sandboxId, cdpProbeCmd(waitMs / 1000), waitMs + CDP_PROBE_EXEC_SLACK_MS))) return; }
-    catch { /* guest not answering yet */ }
-    if (Date.now() >= deadline) throw new Error('Chromium did not answer on its CDP endpoint in time');
-    await Bun.sleep(CDP_PROBE_INTERVAL_MS);
-  }
+  await waitForCdp((cmd, timeoutMs) => execInvm(sandboxId, cmd, timeoutMs), deadline,
+    { log: (msg) => console.warn(`[browsers] ${sandboxId}: ${msg}`) });
 }
 
 /** `p`, or a rejection once `at` passes, whichever comes first. */
@@ -522,9 +518,10 @@ type CreateInput = {
   solve_captchas?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
-  /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
+  /** Runs before the browser is handed out (a saved profile's load): once Chromium answers, or,
+   *  marked `early`, at once on a restored create (it waits for Chromium itself).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
-  prepare?: (sandboxId: string) => Promise<void>;
+  prepare?: ((sandboxId: string, opts?: { chromiumUp?: boolean }) => Promise<void>) & { early?: boolean };
 };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
@@ -714,16 +711,21 @@ async function initialize(
     // says so in `exposed`. Only a create whose hold ran out needs the call here.
     const exposed = res.status === 201 && Array.isArray(res.body?.exposed)
       && res.body.exposed.some((x: any) => x?.port === BROWSER_PORT);
-    // A browser restored from the template's image (headless, no proxy to set up, no profile to
-    // load) is handed out once its sandbox runs and its CDP proxy listens: its Chromium starts as
+    // A browser restored from the template's image (no proxy to set up, or a managed one whose
+    // switches rode the create's env) is handed out once its sandbox runs and its CDP proxy
+    // listens: its Chromium starts as
     // the restore ends, and the proxy holds a client's upgrade until Chromium answers and the
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
     // guest whose host did not write the create's env (image.ts captureHold). The CDP probe still
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
+    // A profile step marked early (the state loader: its script waits for Chromium inside the guest,
+    // profileGuest.ts connect) runs below on the restored path too, so writing the state and starting
+    // the script overlap Chromium's start; the create still answers only once loaded. Any other step
+    // still waits for Chromium first.
     const sid = sandboxId;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && !input.prepare && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
+      && (!input.prepare || input.prepare.early === true) && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
@@ -745,7 +747,8 @@ async function initialize(
     // is handed out. Settled to its error, so a step below that fails first leaves nothing unhandled.
     const solver = input.solve_captchas ? installSolver(sid).then(() => null, (e: Error) => e) : null;
     if (input.prepare) {
-      try { await input.prepare(sandboxId); }
+      // chromiumUp: off the restored path the wait above saw Chromium answer, so the step need not wait for it.
+      try { await input.prepare(sandboxId, { chromiumUp: !restored }); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
     }
     if (wbaToken) {
