@@ -325,6 +325,19 @@ class NoLane(unittest.TestCase):
         for f in (".github/workflows/tests.yml", "apps/api/.claude.ts", "x/.agents/run.sh", ".gitignore.sh", ".gitattributes"):
             self.assertIsNone(w.no_lane_reason([f]), f)
 
+    def test_a_unit_test_fix_needs_no_lane(self):
+        self.assertEqual(w.no_lane_reason(["apps/api/src/browsers/guest/cdp-proxy.test.ts"]), "1 unit test file(s)")
+        files = ["apps/api/src/vol/x.int.test.ts", "hosts/host-agent/internal/volgw/redact_test.go",
+                 "packages/sdk-py/tests/test_volumes.py", "verify/giga/test_giga_cli.py", "apps/web/test/a.test.mjs",
+                 "docs/x.md"]
+        self.assertIsNone(w.no_lane_reason(files))                     # docs/ still runs the light suite
+        self.assertEqual(w.no_lane_reason(files[:5] + ["README.md"]), "1 .md, 5 unit test file(s)")
+
+    def test_a_giga_check_or_a_test_helper_runs_the_lane(self):
+        for f in ("verify/giga/checks_browsers.py", "verify/giga/checks_test_x.py", "apps/api/src/test/fixtures.ts",
+                  "apps/api/src/testing.ts", "apps/api/src/x.test.ts.snap", "hosts/x/testdata/a.json"):
+            self.assertIsNone(w.no_lane_reason([f]), f)
+
     def test_the_websites_markdown_still_runs_the_light_suite(self):
         for f in ("docs/codex.md", "apps/web/blog/claude-code-remote.md", "apps/web/content/x.mdx"):
             self.assertIsNone(w.no_lane_reason([f]), f)

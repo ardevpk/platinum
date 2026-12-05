@@ -429,6 +429,11 @@ def needs_full(files):
 # (lane-roll.sh). Markdown under apps/web/ and docs/ still runs the light suite.
 NO_LANE_DOC = re.compile(r"^(?!apps/web/|docs/)(?:[^/]+/)*[^/]+\.mdx?$")
 NO_LANE_OTHER = re.compile(r"^(?:\.agents/|\.claude/|\.opencode/)|(?:^|/)\.gitignore$")
+# Unit tests: CI runs them (api-unit, api-int, go, sdk), the lane never does, and nothing ships them. A giga check
+# (verify/giga/checks_*.py) is lane code and runs the lane (edited checks run as named checks). Test helpers that
+# are not *.test.* files (src/test/*.ts) still run it. 2026-12-05: the fix for a unit-test flake that failed
+# api-unit on 20 of 47 PR runs (cdp-proxy.test.ts) was test-only, and would have waited ~40 heads for a slot.
+NO_LANE_TEST = re.compile(r"^(?!verify/giga/checks_)(?:.*\.test\.[cm]?[jt]sx?|.*_test\.go|(?:.*/)?test_[^/]+\.py)$")
 VERSION_FILE = re.compile(r"^packages/[^/]+/(?:package\.json|pyproject\.toml|uv\.lock)$")
 # The only line a version bump changes. A uv.lock dependency bump also changes its sdist/wheel URL and hash lines,
 # so it never passes; the package's own (editable) entry has only this line.
@@ -458,11 +463,14 @@ def no_lane_reason(files, diff=""):
         return None
     docs = [f for f in files if NO_LANE_DOC.match(f)]
     other = [f for f in files if NO_LANE_OTHER.search(f) and f not in docs]
+    tests = [f for f in files if NO_LANE_TEST.match(f) and f not in docs and f not in other]
     versions = [f for f in files if VERSION_FILE.match(f)]
-    if len(docs) + len(other) + len(versions) != len(files) or (versions and not version_only(diff, versions)):
+    if len(docs) + len(other) + len(tests) + len(versions) != len(files) or \
+            (versions and not version_only(diff, versions)):
         return None
     parts = [f"{len(docs)} .md"] if docs else []
     parts += [f"{len(other)} agent-config/.gitignore"] if other else []
+    parts += [f"{len(tests)} unit test"] if tests else []
     parts += [f"version lines in {len(versions)}"] if versions else []
     return ", ".join(parts) + " file(s)"
 
