@@ -225,6 +225,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browserLiveImage turns live browser images on or off for one org (browserLiveImageOn).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
+// captchaExitMove turns the CAPTCHA ladder's automatic exit move on or off for one org
+// (captchaExitMoveEnabled), over browsers.captcha_exit_move.
 // captchaSolving grants CAPTCHA solving to one org's browsers (captchaSolvingEnabled): off
 // for every org that has not been granted it.
 // browserAnswerAtRestore answers one org's restored managed-proxy browser creates
@@ -233,7 +235,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // camoWave4 wave 4, which includes wave 3 (browserCamoWave).
 // browserExitRace turns the exit race of a managed-proxy browser's create on or off for one org (browserExitRaceEnabled, flags.browser_exit_race).
 // browserHumanLike turns browsers that read like a person's on or off for one org (browserHumanLikeEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -299,6 +301,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'proxySaverAds',
   // Browsers: CAPTCHA solving for one org (captchaSolvingEnabled) and its daily caps (orgCaptchaCaps).
   'captchaSolving', 'captchaMaxSolvesPerDay', 'captchaMaxSpendMicrosPerDay',
+  // Browsers: the CAPTCHA ladder's automatic exit move for one org (captchaExitMoveEnabled).
+  'captchaExitMove',
   // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
   'browserLiveImage',
   // Browsers: one org's restored managed-proxy creates answered before the exit check, browserAnswerAtRestoreOn().
@@ -1139,6 +1143,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.captcha_org_max_solves_per_day': { type: 'number', default: 10000, min: 0, max: 1e7, category: 'limits', description: 'Browsers: the most CAPTCHA solves (pending and solved) one org may ask for per UTC day, across its browsers. limits.org_overrides[org].captchaMaxSolvesPerDay sets one org\'s.' },
   'browsers.captcha_org_max_spend_micros_per_day': { type: 'number', default: 20000000, min: 0, max: 1e12, category: 'limits', description: 'Browsers: the most µ$ of CAPTCHA solves one org may run up per UTC day (20000000 = $20). limits.org_overrides[org].captchaMaxSpendMicrosPerDay sets one org\'s.' },
   'browsers.captcha_wait_ms': { type: 'json', default: { turnstile: 6000, cloudflare_challenge: 10000, recaptcha_v2: 1500, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 }, validate: validateCaptchaWaits, category: 'limits', description: 'Browsers: how long the guest\'s CAPTCHA agent waits, by type, for a widget to pass by itself before it asks for a (billed) solve: the ladder\'s wait rung (docs/browsers-captcha.md). Read at each create.' },
+  'browsers.captcha_exit_move': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s automatic exit move (browsers/captcha.ts moveCaptchaExit): a managed browser that a site keeps challenging is moved to another residential exit in the same country and UTC offset. Off (the default): the ladder\'s last rung is advice only (browser.captcha_failed, captcha_repeats: start a new browser on another exit), nothing is pushed or switched. A browser created from a saved profile is never moved, on or off. Per-org: limits.org_overrides[orgId].captchaExitMove = true turns one org on while this is off, false turns one org off. Known gaps to close before turning it on anywhere: the move serves traffic through exits not yet checked for country (E1), does not change the exit of a browser with an exit-race key (E2), and a page can trigger it from iframes (E3).' },
   'browsers.captcha_max_attempts_per_browser': { type: 'number', default: 200, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves one browser may ASK for in its life, failed ones included (pending, solved and failed). Failed solves are free to the org, so without this a page that keeps showing CAPTCHAs the solver cannot solve could drive the solver without end. Over it: no solve, browser.captcha_limit_reached (limit attempts), the page left alone.' },
   'browsers.captcha_max_exit_moves_per_browser': { type: 'number', default: 3, min: 0, max: 100, category: 'limits', description: 'Browsers: how many times the CAPTCHA ladder may move one managed browser to another exit (browsers/captcha.ts moveCaptchaExit) when a site keeps challenging or rejecting it, a move tried counting whether or not an exit was kept. Each move keeps the country and the timezone\'s offset. Over it: browser.captcha_limit_reached (limit exit_moves) and the browser keeps its exit. 0 = never move.' },
   'browsers.captcha_low_balance_usd': { type: 'number', default: 10, min: 0, max: 1e6, category: 'limits', description: 'Browsers: below this solver balance (USD) the CAPTCHA balance check logs an alert and the metric platinum_captcha_solver_low_balance reads 1. Checked every 10 minutes while solving is configured.' },
@@ -1687,6 +1692,7 @@ export const K = {
   CAPTCHA_LOW_BALANCE_USD: 'browsers.captcha_low_balance_usd',
   CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER: 'browsers.captcha_max_exit_moves_per_browser',
   CAPTCHA_MAX_ATTEMPTS_PER_BROWSER: 'browsers.captcha_max_attempts_per_browser',
+  CAPTCHA_EXIT_MOVE: 'browsers.captcha_exit_move',
   BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
   BROWSER_HUMAN_LIKE: 'flags.browser_human_like',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
@@ -2578,6 +2584,19 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * Browsers: the CAPTCHA ladder's automatic exit move for one org (browsers/captcha.ts
+ * moveCaptchaExit): the org's captchaExitMove override, else browsers.captcha_exit_move (off).
+ */
+export function captchaExitMoveEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { captchaExitMove?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.captchaExitMove; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.CAPTCHA_EXIT_MOVE);
 }
 
 /**

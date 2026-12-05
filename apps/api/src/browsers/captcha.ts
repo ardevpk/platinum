@@ -40,7 +40,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { browsers, browserCaptchaSolves } from './schema';
 import {
-  billingSinks, browsersEnabled, captchaSolvingEnabled, cfgJson, cfgNumber, configLoaded, K, orgCaptchaCaps,
+  billingSinks, browsersEnabled, captchaExitMoveEnabled, captchaSolvingEnabled, cfgJson, cfgNumber, configLoaded, K, orgCaptchaCaps,
 } from '../config';
 import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
@@ -205,10 +205,17 @@ function emit(b: { orgId: string; id: string; sandboxId: string | null }, event:
 // UTC offset as the page's (the fingerprint and Chromium keep running as they are: a zone that
 // moved would contradict them), its address is new and Chromium's DNS-over-HTTPS resolvers
 // answer through it. Up to EXIT_MOVE_TRIES exits within EXIT_MOVE_DEADLINE_MS; none kept, the
-// browser goes back to the exit it had. A browser from a saved profile records the kept exit on
-// the profile, so its next browser starts there and not on the rejected one. Custom proxies and
-// browsers without a proxy have no exit Platinum can move. Each browser moves at most
-// browsers.captcha_max_exit_moves_per_browser times (a move tried counts, kept or not).
+// browser goes back to the exit it had. Custom proxies and browsers without a proxy have no exit
+// Platinum can move. Each browser moves at most browsers.captcha_max_exit_moves_per_browser times
+// (a move tried counts, kept or not).
+//
+// OFF by default (browsers.captcha_exit_move, org override captchaExitMove): off, the answer is
+// exit_move_off before anything is read, pushed or counted, and the agent gives the advice
+// instead (captcha_repeats: start a new browser on another exit). A browser created from a saved
+// profile is never moved, on or off (exit_move_profile): its exit is the account's identity.
+// Open before anyone turns it on (review of #4056): E1 the tries carry live traffic before their
+// country is checked; E2 a browser with an exit-race key (residentialExitKey) keeps its exit
+// whatever the session number; E3 a page can trigger it at once from iframes.
 
 /** Exits one move tries for one that keeps the browser's identity. Fresh US exits on Dev
  *  (2026-12-05, 20 creates) fell 7 Eastern, 6 Central, 1 Mountain, 6 Pacific: with six tries a
@@ -219,7 +226,7 @@ const EXIT_MOVE_DEADLINE_MS = 35_000;
 
 export type ExitMove =
   | { moved: true; exit_ip: string; tries: number; ms: number }
-  | { moved: false; code: 'exit_not_movable' | 'exit_move_limit' | 'no_matching_exit' | 'exit_move_failed'; error: string; tries: number; ms: number };
+  | { moved: false; code: 'exit_move_off' | 'exit_move_profile' | 'exit_not_movable' | 'exit_move_limit' | 'no_matching_exit' | 'exit_move_failed'; error: string; tries: number; ms: number };
 
 type ExitLook = { lookup: { ip: string | null; country: string | null; timezone: string | null } | null; doh: boolean };
 /** What a move touches outside this file, as functions, so its decisions can be tested alone. */
@@ -232,7 +239,6 @@ export type ExitMoveDeps = {
   restore: (sandboxId: string, n: number) => Promise<void>;
   /** The exit as the guest sees it now (proxy.ts lookAtRunningExit). */
   look: (sandboxId: string) => Promise<ExitLook>;
-  recordProfile: (orgId: string, profileId: string, country: string, n: number) => Promise<void>;
 };
 const exitDeps: ExitMoveDeps = {
   sandbox: async (sandboxId) => {
@@ -245,7 +251,6 @@ const exitDeps: ExitMoveDeps = {
   rotate: async (sid) => (await import('./exitSession')).rotateResidentialSession(sid),
   restore: async (sid, n) => (await import('./exitSession')).setResidentialSession(sid, n),
   look: async (sid) => (await lazy.proxy()).lookAtRunningExit(sid),
-  recordProfile: async (o, p, c, n) => (await import('./exitSession')).recordProfileExitSession(o, p, c, n),
 };
 let moveDeps = exitDeps;
 /** Test-only: what a move touches. */
@@ -282,13 +287,19 @@ export async function moveCaptchaExit(b: TokenBrowser, ch: { type: CaptchaType; 
     return m;
   };
   const no = (code: Extract<ExitMove, { moved: false }>['code'], error: string): ExitMove => ({ moved: false, code, error, tries, ms: Date.now() - t0 });
+  // Off: nothing read, pushed or counted; the agent advises a new browser instead.
+  if (!captchaExitMoveEnabled(b.orgId)) return no('exit_move_off', 'automatic exit moves are off: start a new browser on another exit');
   if (b.proxy?.type !== 'managed' || !b.sandboxId) {
     return end(no('exit_not_movable', 'only a browser on a managed proxy has an exit Platinum can move; start a new browser on another exit'));
   }
   if (moving.has(b.id)) return no('exit_move_failed', 'a move of this browser\'s exit is already running');
   moving.add(b.id);
   try {
-    // The count first, in one statement: two processes cannot both take the last move.
+    const sbx = await moveDeps.sandbox(b.sandboxId);
+    if (!sbx) return end(no('exit_move_failed', 'the browser\'s sandbox is gone'));
+    // A saved profile's exit is its account's network identity: never moved by a page.
+    if (sbx.profile) return no('exit_move_profile', 'a browser from a saved profile keeps its exit: start a new browser to change it');
+    // The count, in one statement: two processes cannot both take the last move.
     const cap = cfgNumber(K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER);
     const took = await db.execute(sql`
       UPDATE browsers SET captcha = captcha || jsonb_build_object('exit_moves', COALESCE((captcha ->> 'exit_moves')::int, 0) + 1)
@@ -298,19 +309,17 @@ export async function moveCaptchaExit(b: TokenBrowser, ch: { type: CaptchaType; 
       emit(b, 'browser.captcha_limit_reached', { type: ch.type, host, scope: 'browser', limit: 'exit_moves', value: cap });
       return no('exit_move_limit', `this browser's exit moves (${cap}) are used up`);
     }
-    const sbx = await moveDeps.sandbox(b.sandboxId);
-    if (!sbx) return end(no('exit_move_failed', 'the browser\'s sandbox is gone'));
     const view = b.proxy;
     const deadline = t0 + EXIT_MOVE_DEADLINE_MS;
-    let kept: { ip: string; n: number } | null = null;
+    let kept: { ip: string } | null = null;
     let moved = false;
     try {
       while (!kept && tries < EXIT_MOVE_TRIES && Date.now() < deadline) {
         tries++;
-        const n = await moveDeps.rotate(b.sandboxId);
+        await moveDeps.rotate(b.sandboxId);
         moved = true;
         const look = await moveDeps.look(b.sandboxId);
-        if (exitKeepsIdentity(look, view)) kept = { ip: look.lookup!.ip!, n };
+        if (exitKeepsIdentity(look, view)) kept = { ip: look.lookup!.ip! };
       }
     } catch (e) {
       console.warn(`[captcha] exit move of ${b.id} stopped: ${(e as Error).message}`);
@@ -326,7 +335,6 @@ export async function moveCaptchaExit(b: TokenBrowser, ch: { type: CaptchaType; 
       return end(no('no_matching_exit', `no other exit in ${view.country ?? 'the same country'} with the browser's timezone was found in ${tries} ${tries === 1 ? 'try' : 'tries'}; the browser keeps its exit`));
     }
     await db.execute(sql`UPDATE browsers SET proxy = proxy || jsonb_build_object('exit_ip', ${kept.ip}::text), updated_at = now() WHERE id = ${b.id}`);
-    if (sbx.profile && sbx.country) await moveDeps.recordProfile(sbx.profile.orgId, sbx.profile.profileId, sbx.country, kept.n).catch(() => {});
     return end({ moved: true, exit_ip: kept.ip, tries, ms: Date.now() - t0 });
   } finally {
     moving.delete(b.id);
