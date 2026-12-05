@@ -433,15 +433,14 @@ describe('the self-fence', () => {
     expect(h.held.size).toBe(0);
     expect([native.readyState, plumbing.readyState]).toEqual([1, 1]);
     expect(h.stats.fenced).toBe(2);
-    // Still failing: a reconnect to a browser known to end on idle is fenced on the next tick too;
-    // one to a sandbox no lookup has answered for is listed and left alone.
+    // Still failing: a reconnect to a browser known to end on idle is fenced on the next tick too,
+    // and so is a new one: its own lookup still runs (the request pool), so it is known.
     const kernelA2 = closable('sbx_kA', closes);
     const kernelC = closable('sbx_kC', closes);
     await h.hold(kernelA2);
     await h.hold(kernelC);
     await later(() => h.tick());
-    expect(closes.at(-1)).toEqual(['sbx_kA', HELD_FENCE_CODE]);
-    expect(kernelC.readyState).toBe(1);
+    expect(closes.slice(-2).sort()).toEqual([['sbx_kA', HELD_FENCE_CODE], ['sbx_kC', HELD_FENCE_CODE]]);
     // The beat recovers: the next socket is held and kept, tick after tick.
     failing = false;
     const kernelD = closable('sbx_kD', closes);
@@ -449,8 +448,8 @@ describe('the self-fence', () => {
     const before = closes.length;
     for (let i = 0; i < 12; i++) await later(() => h.tick());
     expect(closes.length).toBe(before);
-    expect([kernelC.readyState, kernelD.readyState]).toEqual([1, 1]);
-    expect([...h.held.keys()].sort()).toEqual(['sbx_kC', 'sbx_kD']);
+    expect(kernelD.readyState).toBe(1);
+    expect([...h.held.keys()]).toEqual(['sbx_kD']);
     expect(fences.length).toBe(2);
     h.stop();
   });
@@ -472,10 +471,10 @@ describe('the self-fence', () => {
     expect([...h.held.keys()]).toEqual(['sbx_k1']);
     failing = true;
     await later(() => h.tick());
-    // Opened after a beat failed: nothing is asked, so it is unknown: listed, never touched.
+    // Opened after a beat failed: its own lookup still answers (no browser), so not even held.
     const plainDuring = closable('sbx_plain2', closes);
     await h.hold(plainDuring);
-    expect(h.held.has('sbx_plain2')).toBe(true);
+    expect(h.held.has('sbx_plain2')).toBe(false);
     for (let t = HELD_TOUCH_MS; t <= HELD_FENCE_MS; t += HELD_TOUCH_MS) await later(() => h.tick());
     expect(h.fenced()).toBe(true);
     expect(closes).toEqual([['sbx_k1', HELD_FENCE_CODE]]);
@@ -486,6 +485,33 @@ describe('the self-fence', () => {
     expect(await fencedRefusal(data('sbx_plain2'), h)).toBeNull();
     expect(await fencedRefusal(data('sbx_plain3'), h)).toBeNull();
     expect(touched).not.toContain('sbx_plain2');
+    h.stop();
+  });
+
+  test('a Kernel socket opened while only the control pool fails (beats fail, lookups answer) is known, so fenced', async () => {
+    let failing = false;
+    let lookups = 0;
+    const closes: [string, number][] = [];
+    const { h } = make({
+      endsOnIdle: async (ids) => { lookups++; return new Set(ids.filter((s) => s.startsWith('sbx_k'))); },
+      heartbeat: async () => { if (failing) throw new Error('control pool exhausted'); },
+    }, { coalesceMs: 0 });
+    h.start();
+    failing = true;
+    await later(() => h.tick());
+    await later(() => h.tick());
+    await later(() => h.tick());
+    // The precondition: beats have failed (the control pool), so the bulk passes ask nothing.
+    expect(h.stats.beatFailures).toBeGreaterThanOrEqual(1);
+    expect(h.stats.quietPasses).toBeGreaterThanOrEqual(1);
+    const asked = lookups;
+    const kernel = closable('sbx_knew', closes);
+    await h.hold(kernel);
+    expect(lookups).toBe(asked + 1);
+    expect(h.held.get('sbx_knew')?.endsOnIdle).toBe(true);
+    for (let t = HELD_TOUCH_MS; t <= HELD_FENCE_MS; t += HELD_TOUCH_MS) await later(() => h.tick());
+    expect(h.fenced()).toBe(true);
+    expect(closes).toEqual([['sbx_knew', HELD_FENCE_CODE]]);
     h.stop();
   });
 

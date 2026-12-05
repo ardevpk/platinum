@@ -22,8 +22,9 @@
 //
 // Only a sandbox a lookup said is a browser that ends on idle is ever refreshed, closed or
 // refused. The relay tags every socket on port 3000 (BROWSER_PORT), a plain sandbox's dev server
-// too: one whose sandbox no lookup has answered for (asked while the beat failed, or the lookup
-// itself failed) is listed in the beat, so the leader ends nothing of it, and otherwise left alone.
+// too: one whose sandbox no lookup has answered for (its lookup failed or timed out) is listed in
+// the beat, so the leader ends nothing of it, and otherwise left alone. A new socket's own lookup
+// runs even while the beat fails (the request pool, not the beat's control pool).
 //
 // A NEW connection to a browser known to end on idle is answered 503 (liveRelay.ts
 // fencedRefusal) while this process could not list it: fenced, or before its first beat landed
@@ -44,7 +45,8 @@
 // browser ends on idle, cached on success only; one whose lookup failed is listed, not refreshed,
 // until a lookup answers) and one UPDATE ... FOR UPDATE SKIP LOCKED, so a row another transaction holds
 // is skipped (and written next pass) instead of delaying the rest. While the last beat failed, a
-// pass asks the database nothing: that work would only wait out its timeouts.
+// pass asks the database nothing: that work would only wait out its timeouts (a new socket's own
+// lookup is one statement, and still runs).
 
 import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -349,13 +351,15 @@ export function heldActivity(deps: HeldDeps, opts: HeldOpts = {}) {
     timer.unref?.();
   }
 
-  /** Called for each CDP or live-view socket as it opens. A plumbing socket never counts. One whose
+  /** Called for each CDP or live-view socket as it opens. A plumbing socket never counts. Its own
+   *  lookup runs even while the beat fails (one statement on the request pool, bounded; the beat
+   *  goes through the control pool): a Kernel socket opened then is known, so fenced. One whose
    *  sandbox no lookup has answered for is listed (the leader then ends nothing of it) but neither
    *  refreshed nor ever closed. */
   async function hold(ws: HeldSocket): Promise<void> {
     if (ws.data.plumbing) return;
     const sbx = ws.data.sbxId;
-    if (!beatFailing) await lookup([sbx]);
+    await lookup([sbx]);
     const said = answer(sbx);
     if (said === false) return;
     if (ws.readyState >= 2) return;
