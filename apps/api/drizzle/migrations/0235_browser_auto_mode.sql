@@ -1,13 +1,13 @@
 -- Browser mode "auto" (browsers/auto.ts).
 --
 -- browser_site_routes is GLOBAL (db/ownership.ts), written through dbGlobal like browser_profiles:
--- per org and host, the egress that loaded the host after the other one was blocked there, written
--- only when it worked, and used until expires_at. New table: its primary key is built empty.
+-- per org and host, that the host needed the residential exit (written only after a move to the exit
+-- for that host worked), used until expires_at. New table: its primary key is built empty.
 --
 -- browsers gains one nullable column with no default (catalog-only ADD COLUMN, null = not an auto
 -- browser for every existing row): the auto browser's egress state. Expand-only.
 --
--- Numbered 0235 behind the carrier's 0234 (#3923's credentials): renumber if another migration lands first.
+-- Numbered 0235 behind the carrier's 0234 (captcha solving), stamped after it: renumber and restamp if another lands first.
 CREATE TABLE IF NOT EXISTS "browser_site_routes" (
 	"org_id" text NOT NULL,
 	"host" text NOT NULL,
