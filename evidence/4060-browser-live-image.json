@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-live-image",
   "pr": 4060,
-  "commit": "a8b8a33bba5f4e68cb181c55a0651a3f2c284081",
+  "commit": "43f6da1aa738a73a9bb249a0356ce06b330d7ad0",
   "claim": "With browsers.live_image on (off by default; Intel with RDRAND only), an in-class headless create resumes a running Chromium: Dev prototype first CDP 2985 to 1509 ms.",
   "rollback": "Leave browsers.live_image off (the default) or set limits.org_overrides[org].browserLiveImage false: creates take the regular template, and the keeper deletes the live templates once an hour old and unused. Or revert this PR on main.",
   "metrics": [
@@ -50,10 +50,10 @@
     {
       "id": "apps/api/src/browsers/guest/live-image.e2e.test.ts",
       "kind": "e2e",
-      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome mise exec bun@1.4.2 -- bun test src/browsers/guest/live-image.e2e.test.ts (8 pass)",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome mise exec bun@1.4.2 -- bun test src/browsers/guest/live-image.e2e.test.ts (9 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With guest/cdp-proxy.cjs from 134570db6 (before the review): 3 pass, 4 fail (new windows and contexts kept 1920x1048; a restarted proxy closed the client's tabs; a restart-mode client was let through after 15 s; restricted CDP from live-opts ignored). With the proxy from 1a6ee588f: the first-tab wait test fails (no wait for the killed processes)."
+      "without_change": "Proxy from 134570db6: 3 pass, 4 fail (new windows and contexts kept 1920x1048; a restarted proxy closed the client's tabs; a restart-mode client let through after 15 s; restricted CDP from live-opts ignored). From 1a6ee588f: the first-tab wait test fails. From 66b01c4a9: a client from outside before the release was answered at once (503), not held."
     },
     {
       "id": "apps/api/src/api/browsers.int.test.ts",
@@ -66,26 +66,26 @@
     {
       "id": "apps/api/src/api/sandboxes.live-template.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/api/sandboxes.live-template.int.test.ts (1 pass)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/api/sandboxes.live-template.int.test.ts (3 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With api/sandboxes.ts from gh/main: 0 pass, 1 fail (a caller's own sandbox from a live template was not refused)."
+      "without_change": "With api/sandboxes.ts from gh/main: 0 pass, 1 fail (a caller's own sandbox from a live template was not refused). With sandboxes.ts and templates.ts from 66b01c4a9: 1 pass, 2 fail (an org's own live-browser- template refused; a derive from a global live template accepted)."
     },
     {
       "id": "apps/api/src/seedBaker.retention.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/seedBaker.retention.int.test.ts (5 pass)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/seedBaker.retention.int.test.ts (7 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With seedBaker.ts from gh/main: 4 pass, 1 fail (an expired live template pinned by a paused browser stayed warm on every host)."
+      "without_change": "With seedBaker.ts from gh/main: 4 pass, 1 fail (an expired live template pinned by a paused browser stayed warm). With seedBaker.ts and config.ts from 66b01c4a9: 5 pass, 2 fail (a stored 1.5 h failed the warm set of every stateful template; an org's own live-browser- template lost its warmth)."
     },
     {
       "id": "apps/api/src/browsers/liveImage.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/liveImage.test.ts (22 pass): classes, eligibility, host qualification (Intel with RDRAND), template choice by hosts holding it, bake backoff, the flag, the guest's decision (CPU, clock, age), the clock wait, the zone switch, the profile audit (network state included) and scrub",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/liveImage.test.ts (24 pass): classes, eligibility, host qualification (Intel with RDRAND), template choice by hosts holding it, bake backoff, the flag, the guest's decision (CPU, clock, age), the clock wait, the zone switch, the profile audit (network state included) and scrub",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With guest/live-profile.cjs from 134570db6: 21 pass, 1 fail (cookies, cache entries, NEL policies and Reporting endpoints not audited)."
+      "without_change": "With guest/live-profile.cjs from 134570db6: 21 pass, 1 fail (network state not audited). With image.ts from 66b01c4a9: 22 pass, 2 fail (no cold-boot scrub mark, no scrub in the regular supervisor)."
     },
     {
       "id": "apps/api/src/browsers/liveImage.int.test.ts",
@@ -112,10 +112,10 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "a8b8a33bba5f",
+      "commit": "43f6da1aa738",
       "result": "pass",
-      "detail": "Local, bun 1.4.2, CfT 159: 59 unit and guest e2e files (browsers, guest, templates, config, guestContract, cpuFeatures, openapi) one process each: 465 pass, 9 skip, 0 fail. 23 browser, sandbox, seed baker and config int files on Postgres 18 migrated with both lanes: 177 pass, 0 fail. tsc -p apps/api clean but the known fingerprint.test.ts local error. emit-openapi --check up to date. apps/web bun test test: 630 pass.",
-      "source": "apps/api/scripts/test-files.sh with 3 jobs over the file list; bun test per int file; bunx tsc --noEmit -p apps/api; bun scripts/emit-openapi.ts --check; cd apps/web && bun test test"
+      "detail": "Local, bun 1.4.2, CfT 159, this round's files and guards, one process each, all 0 fail: liveImage.test 24, image.test 23, cdp-proxy.test 16, config.validate 32, configWriters.lint 3, guest.e2e 2, pages.e2e 5, live-image.e2e 9; int (Postgres 18, both lanes): sandboxes.live-template 3, seedBaker.retention 7, liveImage 8, browsers 33, templates.capture-fields 7, templates.delete-shared-dir 3. tsc clean but the known local error; openapi up to date.",
+      "source": "bun test per file in apps/api; bunx tsc --noEmit -p apps/api; bun scripts/emit-openapi.ts --check; cd verify/giga && python3 -m unittest test_browsers_live_image"
     }
   ],
   "not_measured": [
