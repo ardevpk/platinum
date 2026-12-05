@@ -5,13 +5,13 @@ so, `persist` with an unknown profile a 404, load-profile into an unknown browse
 `profile_id` a 400, and browser reads carry `persist`, `profile_id` and `last_persist_error`.
 
 `browsers.profile_persist` makes a storage-state profile and a browser that persists into it. The
-browser is the profile's one writer: a second persist create is refused with profile_in_use naming
-it, and `persist` without `profile_id` is a 400. A page stores a cookie and localStorage in it
-(served inside the guest by CDP's Fetch domain, so no site is needed); the pause saves them into the
-profile first (last_persist_at set, the profile's cookie count and origin). A second browser, made
-without the profile, gets them with load-profile, with no Chromium restart; the persist browser
-refuses another profile with persist_profile_mismatch. Deleting it releases the profile: a new
-persist create on it succeeds.
+browser holds the profile: a second persist create, and a load-profile of the profile into another
+running browser, are refused with profile_in_use naming it, and `persist` without `profile_id` is a
+400. A page stores a cookie and localStorage in it (served inside the guest by CDP's Fetch domain, so
+no site is needed); the pause saves them into the profile first (last_persist_at set, the profile's
+cookie count and origin). The persist browser refuses another profile with persist_profile_mismatch.
+Deleting it releases the profile: the second browser, made without the profile, then gets the saved
+state with load-profile (Chromium restarts on it), and a new persist create on it succeeds.
 """
 import json
 import os
@@ -95,17 +95,6 @@ def _profile_persist(ctx):
         if code != 200 or prof.get("cookie_count", 0) < 1 or ORIGIN not in (prof.get("origins") or []):
             raise Fail(f"the pause did not save the browser into its profile: {str(prof)[:200]}")
 
-        reader, rsid, _ = _create_running(ctx)
-        made.append(reader)
-        code, loaded, _ = ctx.req("POST", f"/v1/browsers/{reader}/load-profile", {"profile_id": pid}, timeout=240)
-        if code != 200 or loaded.get("id") != pid or loaded.get("chromium_restarted") is not False:
-            raise Fail(f"load-profile -> {code}: {str(loaded)[:200]}")
-        if "s-full" in json.dumps(loaded):
-            raise Fail("a load-profile answer carries a stored value")
-        got = _drive(ctx, rsid, "get")
-        if got.get("cookie") != "giga_sid=s-full" or got.get("localStorage") != "l-full":
-            raise Fail(f"after load-profile the browser reads {got}")
-
         code, other, _ = ctx.req("POST", "/v1/browsers/profiles", {"name": f"giga-{tag}-other"})
         if code != 201:
             raise Fail(f"create a second profile -> {code}")
@@ -114,9 +103,24 @@ def _profile_persist(ctx):
         if code != 409 or not isinstance(r, dict) or r.get("code") != "persist_profile_mismatch":
             raise Fail(f"a persist browser loading another profile -> {code}: {str(r)[:160]}")
 
+        # One browser per held profile: it does not load into a second one until its holder is deleted.
+        reader, rsid, _ = _create_running(ctx)
+        made.append(reader)
+        code, r, _ = ctx.req("POST", f"/v1/browsers/{reader}/load-profile", {"profile_id": pid}, timeout=240)
+        if code != 409 or not isinstance(r, dict) or r.get("code") != "profile_in_use" or r.get("browser_id") != holder:
+            raise Fail(f"load-profile of a held profile into another browser -> {code}: {str(r)[:200]}")
+
         if ctx.req("DELETE", f"/v1/browsers/{holder}", timeout=240)[0] != 200:
             raise Fail("delete of the persist browser failed")
         made.remove(holder)
+        code, loaded, _ = ctx.req("POST", f"/v1/browsers/{reader}/load-profile", {"profile_id": pid}, timeout=240)
+        if code != 200 or loaded.get("id") != pid or loaded.get("chromium_restarted") is not True:
+            raise Fail(f"load-profile -> {code}: {str(loaded)[:200]}")
+        if "s-full" in json.dumps(loaded):
+            raise Fail("a load-profile answer carries a stored value")
+        got = _drive(ctx, rsid, "get")
+        if got.get("cookie") != "giga_sid=s-full" or got.get("localStorage") != "l-full":
+            raise Fail(f"after load-profile the browser reads {got}")
         nxt, _, _ = _create_running(ctx, {"profile_id": pid, "persist": True})
         made.append(nxt)
     finally:

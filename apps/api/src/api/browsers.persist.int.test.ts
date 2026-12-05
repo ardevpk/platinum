@@ -1,6 +1,7 @@
-// Persist profiles and load-profile through /v1/browsers against real Postgres: the writer lease
-// (concurrent creates, kept while paused, released on delete and on a failed create, a gone holder
-// cleared), the save on every stop the API makes (pause, delete, the idle timeout, max_duration
+// Persist profiles and load-profile through /v1/browsers against real Postgres: the profile's one
+// lease (browser_profiles.exclusive_browser_id, profileLease.ts: concurrent creates, kept while
+// paused, released after the last save on delete and on a failed create, a gone holder cleared, no
+// statement for a browser that does not hold), the save on every stop the API makes (pause, delete, the idle timeout, max_duration
 // pause and delete), a failed or slow save that never keeps a browser running, a resume that keeps
 // the lease, and load-profile into a running browser (state replaces, full restarts Chromium) with
 // its error codes. The sandbox layer is faked at internalRequest; the guest at its exec and file
@@ -125,6 +126,37 @@ mock.module('../invmAgent', () => ({
   procStart: async (sandboxId: string) => { log.push(`proc_start ${sandboxId}`); return { ok: true, handle: 'proc_test', pid: 4242 }; },
 }));
 
+// What a create, a stop and a delete cost the profile's global row: every statement on
+// browser_profiles through dbGlobal while `profileOps` is set. A write of the holder column reads
+// `take` or `release`; any other write (a save) reads `write`.
+let profileOps: string[] | null = null;
+const realGlobal = await import('../db/global');
+const onProfiles = (t: any) => t?.[Symbol.for('drizzle:Name')] === 'browser_profiles';
+const countedGlobal = new Proxy(realGlobal.dbGlobal as any, {
+  get(target, key) {
+    const v = target[key];
+    if (typeof v !== 'function') return v;
+    if (key === 'select') return (...a: any[]) => {
+      const q = v.apply(target, a);
+      const from = q.from.bind(q);
+      q.from = (t: any, ...r: any[]) => { if (profileOps && onProfiles(t)) profileOps.push('select'); return from(t, ...r); };
+      return q;
+    };
+    if (key === 'update') return (t: any) => {
+      const q = v.call(target, t);
+      if (!profileOps || !onProfiles(t)) return q;
+      const set = q.set.bind(q);
+      q.set = (values: Record<string, unknown>) => {
+        profileOps?.push('exclusiveBrowserId' in values ? (values.exclusiveBrowserId ? 'take' : 'release') : 'write');
+        return set(values);
+      };
+      return q;
+    };
+    return v.bind(target);
+  },
+});
+mock.module('../db/global', () => ({ ...realGlobal, dbGlobal: countedGlobal }));
+
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { K, __setConfigValueForTest } = await import('../config');
 const { setProfileArchiveStoreForTests, memoryArchiveStore } = await import('../browsers/profileArchiveStore');
@@ -133,6 +165,7 @@ const { __persistTest, startPersistStop } = await import('../browsers/persist');
 const { enforceIdleStop } = await import('../reconciler');
 const { flushAudit } = await import('../audit');
 const { sandboxesRoute } = await import('./sandboxes');
+const { STARTING_STALE_MS } = await import('../browsers/service');
 
 function appAs(orgId: string) {
   const app = new Hono<any>();
@@ -146,7 +179,7 @@ async function call(orgId: string, method: string, path: string, body?: unknown)
   const res = await appAs(orgId).request(path, { method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
   return { status: res.status, body: await res.json().catch(() => null) as any };
 }
-const holderOf = async (pid: string) => (await pg`SELECT persist_browser_id FROM browser_profiles WHERE id = ${pid}`)[0]?.persist_browser_id ?? null;
+const holderOf = async (pid: string) => (await pg`SELECT exclusive_browser_id FROM browser_profiles WHERE id = ${pid}`)[0]?.exclusive_browser_id ?? null;
 const browserRow = async (id: string) => (await pg`SELECT * FROM browsers WHERE id = ${id}`)[0];
 const sandboxOf = async (id: string) => (await pg`SELECT s.* FROM sandboxes s JOIN browsers b ON b.sandbox_id = s.id WHERE b.id = ${id}`)[0];
 const ops = (sid: string) => log.filter((l) => l.endsWith(` ${sid}`)).map((l) => l.split(' ')[0]);
@@ -178,6 +211,7 @@ beforeEach(() => {
   captureBumpsActivity = false;
   refuseCreate = false;
   duringCapture = null;
+  profileOps = null;
   capturesNow = 0; capturesMax = 0;
   __persistTest.requestBudgetMs = 45_000;
   __persistTest.sweepBudgetMs = 240_000;
@@ -203,7 +237,7 @@ afterAll(async () => {
 
 // ── persist: true ───────────────────────────────────────────────────────────
 
-dbTest('persist needs a profile; the create takes the profile\'s writer lease and reads show it', async () => {
+dbTest('persist needs a profile; the create takes the profile\'s lease, reads show it, and any other create from it is 409', async () => {
   const noProfile = await call(org, 'POST', '/v1/browsers', { persist: true });
   expect([noProfile.status, noProfile.body.code]).toEqual([400, 'bad_request']);
   expect(noProfile.body.error).toMatch(/persist: needs profile_id/);
@@ -218,9 +252,15 @@ dbTest('persist needs a profile; the create takes the profile\'s writer lease an
   expect(b.status).toBe(201);
   expect(b.body).toMatchObject({ profile_id: pid, persist: true, last_persist_at: null, last_persist_error: null });
   expect(await holderOf(pid)).toBe(b.body.id);
-  // Without persist: today's create, which records where it started and holds nothing.
-  const plain = await call(org, 'POST', '/v1/browsers', { profile_id: pid });
-  expect(plain.body).toMatchObject({ profile_id: pid, persist: false });
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body.exclusive_browser_id).toBe(b.body.id);
+  // One browser per held profile: a create without persist is refused too, naming the holder.
+  const second = await call(org, 'POST', '/v1/browsers', { profile_id: pid });
+  expect(second).toMatchObject({ status: 409, body: { code: 'profile_in_use', browser_id: b.body.id } });
+  // Without persist, from a profile nobody holds: today's create, which records where it started and holds nothing.
+  const free = await newProfile(org, 'lease-basic-free');
+  const plain = await call(org, 'POST', '/v1/browsers', { profile_id: free });
+  expect(plain.body).toMatchObject({ profile_id: free, persist: false });
+  expect(await holderOf(free)).toBeNull();
   const none = await call(org, 'POST', '/v1/browsers', {});
   expect(none.body).toMatchObject({ profile_id: null, persist: false });
   expect(await holderOf(pid)).toBe(b.body.id);
@@ -249,8 +289,8 @@ dbTest('one writer: of concurrent persist creates exactly one wins; the rest are
 dbTest('a paused holder keeps the lease; its delete releases it; a non-holder\'s save-profile is 409, the holder\'s is not', async () => {
   const pid = await newProfile(org, 'lease-life');
   const holder = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body.id;
-  const reader = (await call(org, 'POST', '/v1/browsers', { profile_id: pid })).body.id;
-  // A browser that only reads the profile may never write it.
+  const reader = (await call(org, 'POST', '/v1/browsers', {})).body.id;
+  // Another browser may never write the held profile.
   const refused = await call(org, 'POST', `/v1/browsers/${reader}/save-profile`, { profile_id: pid });
   expect(refused).toMatchObject({ status: 409, body: { code: 'profile_in_use', browser_id: holder } });
   expect(ops((await browserRow(reader)).sandbox_id)).not.toContain('capture');
@@ -290,6 +330,74 @@ dbTest('a create that fails gives the lease back; a holder that is provably gone
   // A live holder is never cleared.
   expect((await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body).toMatchObject({ code: 'profile_in_use', browser_id: fresh.body.id });
   await call(org, 'DELETE', `/v1/browsers/${fresh.body.id}`);
+});
+
+dbTest('persist and exclusive are one lease: each refuses the other, naming the holder', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserAccounts: true } });
+  try {
+    const pid = await newProfile(org, 'lease-one');
+    const ex = (await call(org, 'POST', '/v1/browsers', { profile_id: pid, exclusive: true })).body;
+    expect(await holderOf(pid)).toBe(ex.id);
+    expect((await call(org, 'POST', '/v1/browsers', { profile_id: pid, persist: true })).body).toMatchObject({ code: 'profile_in_use', browser_id: ex.id });
+    expect((await call(org, 'DELETE', `/v1/browsers/${ex.id}`)).status).toBe(200);
+    expect(await holderOf(pid)).toBeNull();
+    const p = (await call(org, 'POST', '/v1/browsers', { profile_id: pid, persist: true })).body;
+    expect((await call(org, 'POST', '/v1/browsers', { profile_id: pid, exclusive: true })).body).toMatchObject({ code: 'profile_in_use', browser_id: p.id });
+    await call(org, 'DELETE', `/v1/browsers/${p.id}`);
+    expect(await holderOf(pid)).toBeNull();
+  } finally { __setConfigValueForTest(K.ORG_OVERRIDES, undefined); }
+});
+
+dbTest('without persist or the grant a create takes no lease: its create, pause and delete cost the profile the one read it always made', async () => {
+  const pid = await newProfile(org, 'lease-none');
+  profileOps = [];
+  const b = await call(org, 'POST', '/v1/browsers', { profile_id: pid });
+  expect(b.status).toBe(201);
+  // profileLoader's read, which also carries the holder the create checks: nothing else on the profile.
+  expect(profileOps).toEqual(['select']);
+  profileOps = [];
+  expect((await call(org, 'POST', `/v1/browsers/${b.body.id}/pause`)).status).toBe(200);
+  expect((await call(org, 'DELETE', `/v1/browsers/${b.body.id}`)).status).toBe(200);
+  expect(profileOps).toEqual([]);
+  expect(await holderOf(pid)).toBeNull();
+});
+
+dbTest('delete runs save, then release; a repeated DELETE saves nothing and leaves the next holder alone', async () => {
+  const pid = await newProfile(org, 'lease-delete-order');
+  const b = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  // The lease is still this browser's while its last save runs.
+  let holderDuringSave: string | null = 'unread';
+  duringCapture = async () => { holderDuringSave = await holderOf(pid); };
+  profileOps = [];
+  expect((await call(org, 'DELETE', `/v1/browsers/${b.id}`)).status).toBe(200);
+  expect(profileOps).toEqual(['select', 'write', 'release']);
+  expect(holderDuringSave).toBe(b.id);
+  expect(await holderOf(pid)).toBeNull();
+  duringCapture = null;
+
+  const next = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  log.length = 0;
+  profileOps = [];
+  expect((await call(org, 'DELETE', `/v1/browsers/${b.id}`)).status).toBe(200);
+  expect(ops(b.sandbox_id)).not.toContain('capture');
+  // Released again by holder id, which matches nothing now: the next holder keeps the profile.
+  expect(profileOps).toEqual(['release']);
+  expect(await holderOf(pid)).toBe(next.id);
+  await call(org, 'DELETE', `/v1/browsers/${next.id}`);
+});
+
+dbTest('a holder whose create was interrupted is reclaimed once it is past STARTING_STALE_MS, and not while its create may still run', async () => {
+  const pid = await newProfile(org, 'lease-interrupted');
+  const b = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
+  // As a control plane that died mid-create leaves it: never ready, the lease still naming it. Six
+  // minutes in, its create may still be running (CREATE_DEADLINE_MS): it keeps the profile.
+  await pg`UPDATE browsers SET ready_at = NULL, created_at = now() - interval '6 minutes' WHERE id = ${b.id}`;
+  expect((await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body).toMatchObject({ code: 'profile_in_use', browser_id: b.id });
+  await pg`UPDATE browsers SET created_at = now() - make_interval(secs => ${STARTING_STALE_MS / 1000 + 60}) WHERE id = ${b.id}`;
+  const next = await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid });
+  expect(next.status).toBe(201);
+  expect(await holderOf(pid)).toBe(next.body.id);
+  for (const id of [b.id, next.body.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
 });
 
 // ── the save at every stop ──────────────────────────────────────────────────
@@ -514,7 +622,7 @@ dbTest('load-profile, full: the archive replaces the running browser\'s profile 
   await call(org, 'DELETE', `/v1/browsers/${b.id}`);
 });
 
-dbTest('load-profile refusals: unknown profile 404, a browser not running 409, a persist browser and another profile 409; its own profile loads', async () => {
+dbTest('load-profile refusals: unknown profile 404, a browser not running 409, a persist browser and another profile 409, a profile another browser holds 409; its own profile loads', async () => {
   const mine = await newProfile(org, 'load-mine');
   const other = await newProfile(org, 'load-other');
   const b = (await call(org, 'POST', '/v1/browsers', {})).body;
@@ -534,9 +642,12 @@ dbTest('load-profile refusals: unknown profile 404, a browser not running 409, a
   // Its own profile loads, and it keeps writing to it.
   expect((await call(org, 'POST', `/v1/browsers/${p.id}/load-profile`, { profile_id: mine })).status).toBe(200);
   expect(await holderOf(mine)).toBe(p.id);
-  // A profile another persist browser holds still loads into a browser that only reads it.
+  // A profile another browser holds runs in that browser only: no load into a second one, nothing wiped.
   const reader = (await call(org, 'POST', '/v1/browsers', {})).body;
-  expect((await call(org, 'POST', `/v1/browsers/${reader.id}/load-profile`, { profile_id: mine })).status).toBe(200);
+  log.length = 0;
+  const held = await call(org, 'POST', `/v1/browsers/${reader.id}/load-profile`, { profile_id: mine });
+  expect(held).toMatchObject({ status: 409, body: { code: 'profile_in_use', browser_id: p.id } });
+  expect(ops(reader.sandbox_id).filter((o) => o !== 'probe')).toEqual([]);
   expect(await holderOf(mine)).toBe(p.id);
   for (const id of [b.id, p.id, reader.id]) await call(org, 'DELETE', `/v1/browsers/${id}`);
 });
@@ -631,9 +742,9 @@ dbTest('sweep saves are fair: at most 2 at once per organization, others still s
 dbTest('the owner takes a lease back; a refused create gives its lease back before its row goes', async () => {
   const pid = await newProfile(org, 'lease-release');
   const holder = (await call(org, 'POST', '/v1/browsers', { persist: true, profile_id: pid })).body;
-  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body.persist_browser_id).toBe(holder.id);
+  expect((await call(org, 'GET', `/v1/browsers/profiles/${pid}`)).body.exclusive_browser_id).toBe(holder.id);
   const r = await call(org, 'DELETE', `/v1/browsers/profiles/${pid}/lease`);
-  expect([r.status, r.body.persist_browser_id]).toEqual([200, null]);
+  expect([r.status, r.body.exclusive_browser_id]).toEqual([200, null]);
   expect((await call(org2, 'DELETE', `/v1/browsers/profiles/${pid}/lease`)).status).toBe(404);
   // The old holder saves nothing more into it; a new persist browser takes it.
   const p = await call(org, 'POST', `/v1/browsers/${holder.id}/pause`);

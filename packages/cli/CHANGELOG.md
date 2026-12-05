@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Added
+- `pt browser create --browser-profile <id> --persist` makes the browser save itself into the profile at every stop,
+  holding the profile until it is deleted. `pt browser load-profile <id> <profile-id>` loads a profile into a running browser, replacing
+  what it stores.
 - `pt browser create --start-url <url>` opens the URL in the browser's start tab before it prints the CDP URL.
 - `pt browser save-profile <id> <profile> --require-origins o1,o2 [--min-cookies n]`: a guarded save, refused (and the
   profile kept) when the browser holds too few cookies for those origins.
@@ -12,9 +15,6 @@
 The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.2 lacked everything below.
 
 ### Added
-- `pt browser create --browser-profile <id> --persist` makes the browser save itself into the profile at every stop, as
-  the profile's one writer. `pt browser load-profile <id> <profile-id>` loads a profile into a running browser, replacing
-  what it stores.
 - Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
   --console-events` turns them on.
 - `pt browser profile create|list|get|rm|upload|download`, `pt browser save-profile <id> <profile>` and

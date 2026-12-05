@@ -782,13 +782,13 @@ type CreateInput = {
   web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
-  /** With profileId: save into the profile at every stop the API makes, as its one writer (persist.ts). */
+  /** With profileId: save into the profile at every stop the API makes (persist.ts), holding it (profileLease.ts). */
   persist?: boolean;
   /** The browser clicks Cloudflare Turnstile and challenge checkboxes itself (guest/captcha-solver.cjs). */
   solve_captchas?: boolean;
   /** Created from a sealed profile: the browser is marked (sealed_at) and saves only into sealed profiles. */
   sealed?: boolean;
-  /** A persist create's profile read, run once the lease is held: its `sealed` and `prepare` stand for the two above. */
+  /** A holding create's (persist or exclusive) profile read, run once the lease is held: its `sealed` and `prepare` stand for the two above. */
   loadProfile?: () => Promise<{ pin: Machine | null; sealed: boolean; prepare?: ProfileStep }>;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
