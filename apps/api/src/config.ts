@@ -197,10 +197,13 @@ const TIER_NUMERIC_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: the idle timeout a create gets when it names none (browserIdleTimeoutDefault).
   'browserIdleTimeoutMinutes',
-  // Spawn request rate for one org or tier (orgSpawnLimits): the org bucket, and
-  // the per-source-IP bucket.
-  'spawnRatePerS', 'spawnBurst', 'spawnIpRatePerS', 'spawnIpBurst',
+  // Spawn bursts for one org or tier (orgSpawnLimits). The two rates are in
+  // TIER_RATE_FIELDS: a fraction of a create per second is a real setting.
+  'spawnBurst', 'spawnIpBurst',
 ]);
+
+// Rates: any non-negative finite number (0.5 creates/s tightens an abusive org).
+const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS']);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
@@ -284,6 +287,10 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
  * pretend to own the field set.
  */
 function checkLimitField(at: string, field: string, raw: unknown): string | null {
+  if (TIER_RATE_FIELDS.has(field)) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
+    return `${at}.${field} must be a non-negative finite number, got ${j(raw)}`;
+  }
   if (TIER_BOOL_OR_NUMERIC_FIELDS.has(field)) {
     if (typeof raw === 'boolean') return null;
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
@@ -3008,7 +3015,9 @@ export type OrgSpawnLimits = {
  * A field counts only when it is a POSITIVE finite number. A stored 0 or a
  * garbage value inherits the next level, as orgPoolLimits does: a per-org 0
  * must not switch a limiter off. Values are clamped to the maximum of the
- * matching platform key, so a typo cannot make an org unlimited. Never throws.
+ * matching platform key, so a typo cannot make an org unlimited (the admin
+ * PATCH refuses them outright). spawnIpRatePerS / spawnIpBurst are read from
+ * the org's own override only; a tier's are ignored. Never throws.
  */
 export function orgSpawnLimits(
   orgId: string,
@@ -3021,17 +3030,26 @@ export function orgSpawnLimits(
     const base = tierBundle(o.tier);
     const rateMax = REGISTRY[K.SPAWN_ORG_RATE_PER_S].max!;
     const burstMax = REGISTRY[K.SPAWN_ORG_BURST].max!;
-    const own = (k: string, max: number): number | undefined => {
-      for (const v of [o[k], base[k]]) {
+    // The per-IP numbers come from the org's OWN override only, never its tier.
+    // An org with its own IP numbers gets its own IP bucket, so a tier carrying
+    // them would hand every org on it (t1 is $5 and a verified email away) a
+    // separate per-IP bucket: one address with K such orgs would get K bursts,
+    // which is the abuse the shared per-IP bucket exists to stop. The org-bucket
+    // numbers may come from the tier: that bucket is the org's own either way.
+    const own = (k: string, max: number, fromTier: boolean): number | undefined => {
+      for (const v of fromTier ? [o[k], base[k]] : [o[k]]) {
         if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.min(v, max);
       }
       return undefined;
     };
-    const ipRate = own('spawnIpRatePerS', rateMax);
-    const ipBurstOwn = own('spawnIpBurst', burstMax);
+    // A platform rate of 0 is an operator's "this limiter is off" (an incident
+    // dial). An org's own numbers never switch it back on for that org alone.
+    const ipOn = ipRatePerS > 0;
+    const ipRate = ipOn ? own('spawnIpRatePerS', rateMax, false) : undefined;
+    const ipBurstOwn = ipOn ? own('spawnIpBurst', burstMax, false) : undefined;
     return {
-      orgRatePerS: own('spawnRatePerS', rateMax) ?? orgRatePerS,
-      orgBurst: own('spawnBurst', burstMax) ?? orgBurst,
+      orgRatePerS: orgRatePerS > 0 ? (own('spawnRatePerS', rateMax, true) ?? orgRatePerS) : 0,
+      orgBurst: own('spawnBurst', burstMax, true) ?? orgBurst,
       ipRatePerS: ipRate ?? ipRatePerS,
       ipBurst: ipBurstOwn ?? ipBurst,
       ipOwnBucket: ipRate !== undefined || ipBurstOwn !== undefined,
@@ -3132,6 +3150,22 @@ export async function patchOrgOverride(
   // path only: the stored-map validator stays lenient (a failure there drops
   // every org's overrides, see validateOrgOverrides).
   // Past VOL_GROW_MAX_GIB only an exact class is taken, for the same reason.
+  // orgSpawnLimits reads a 0 as "inherit" and clamps a value over the platform
+  // key's maximum, so an operator would see one number stored and get another.
+  // Refused here; unset a field to inherit. (The stored-map validator stays
+  // lenient for the reason above.)
+  for (const [field, max, integer] of [
+    ['spawnRatePerS', REGISTRY[K.SPAWN_ORG_RATE_PER_S].max!, false],
+    ['spawnIpRatePerS', REGISTRY[K.SPAWN_ORG_RATE_PER_S].max!, false],
+    ['spawnBurst', REGISTRY[K.SPAWN_ORG_BURST].max!, true],
+    ['spawnIpBurst', REGISTRY[K.SPAWN_ORG_BURST].max!, true],
+  ] as const) {
+    const v = set[field];
+    if (v === undefined) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > max || (integer && !Number.isInteger(v))) {
+      throw new Error(`set.${field} must be ${integer ? 'an integer' : 'a number'} above 0 and at most ${max} (unset it to inherit the tier or platform value), got ${JSON.stringify(v)}`);
+    }
+  }
   if (typeof set.volMaxGiB === 'number' && (set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB
     || (set.volMaxGiB > VOL_GROW_MAX_GIB && !(VOL_SIZE_CLASSES_GIB as readonly number[]).includes(set.volMaxGiB)))) {
     throw new Error(`set.volMaxGiB must be at most ${VOL_GROW_MAX_GIB}, or exactly one of the size classes ${VOL_SIZE_CLASSES_GIB.filter((c) => c > VOL_GROW_MAX_GIB).join(', ')} GiB, got ${set.volMaxGiB}`);

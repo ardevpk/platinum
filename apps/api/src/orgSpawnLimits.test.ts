@@ -18,7 +18,7 @@ mock.module('./db/client', () => {
   const chain: any = { from() { return Promise.resolve(cfgRows); } };
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
-const { orgSpawnLimits, orgIsAutoManaged, validateOrgOverrides, loadConfig } = await import('./config');
+const { orgSpawnLimits, orgIsAutoManaged, validateOrgOverrides, patchOrgOverride, loadConfig } = await import('./config');
 
 const ORG = 'org_spawn_limits_test';
 // The platform defaults as spawnThrottled passes them: limits.spawn_org_* and PT_SPAWN_*.
@@ -47,13 +47,20 @@ test('an override sets each field; only per-IP fields give the org its own IP bu
   expect(limits('orgOnly')).toEqual({ orgRatePerS: 20, orgBurst: 300, ipRatePerS: 5, ipBurst: 20, ipOwnBucket: false });
 });
 
-test('a tier supplies the fields, and the override beats the tier field by field', async () => {
+test('a tier supplies the org-bucket fields; its per-IP fields are ignored (one IP, many cheap orgs)', async () => {
   await seed([
-    { key: 'limits.tiers', value: { bench: { spawnBurst: 500, spawnIpBurst: 400 } } },
+    { key: 'limits.tiers', value: { bench: { spawnBurst: 500, spawnIpBurst: 400, spawnIpRatePerS: 50 } } },
     { key: 'limits.org_overrides', value: { [ORG]: { tier: 'bench', spawnIpBurst: 150 }, plain: { tier: 'bench' } } },
   ]);
-  expect(limits('plain')).toEqual({ orgRatePerS: 20, orgBurst: 500, ipRatePerS: 5, ipBurst: 400, ipOwnBucket: true });
+  // A tier's own IP numbers would give every org on it a separate per-IP bucket.
+  expect(limits('plain')).toEqual({ orgRatePerS: 20, orgBurst: 500, ipRatePerS: 5, ipBurst: 20, ipOwnBucket: false });
+  // The org's own override still applies.
   expect(limits()).toEqual({ orgRatePerS: 20, orgBurst: 500, ipRatePerS: 5, ipBurst: 150, ipOwnBucket: true });
+});
+
+test('a platform rate of 0 (the limiter switched off) stays off for an org with its own numbers', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { spawnRatePerS: 100, spawnIpRatePerS: 50, spawnIpBurst: 200 } } }]);
+  expect(orgSpawnLimits(ORG, 0, 100, 0, 20)).toEqual({ orgRatePerS: 0, orgBurst: 100, ipRatePerS: 0, ipBurst: 20, ipOwnBucket: false });
 });
 
 test('a stored 0 never switches a limiter off: it inherits the tier, then the default', async () => {
@@ -79,11 +86,19 @@ test('a spawn-only override does not take the org off the automatic tier engine'
   expect(orgIsAutoManaged(ORG)).toBe(false);
 });
 
-test('the override validator types the new fields', () => {
-  expect(validateOrgOverrides({ [ORG]: { spawnBurst: 200, spawnIpRatePerS: 50 } })).toBeNull();
+test('the stored-map validator types the new fields: rates may be fractions, bursts are integers', () => {
+  expect(validateOrgOverrides({ [ORG]: { spawnBurst: 200, spawnIpRatePerS: 50, spawnRatePerS: 0.5 } })).toBeNull();
   expect(validateOrgOverrides({ [ORG]: { spawnBurst: '200' } })).toContain('spawnBurst');
   expect(validateOrgOverrides({ [ORG]: { spawnIpBurst: -1 } })).toContain('spawnIpBurst');
-  expect(validateOrgOverrides({ [ORG]: { spawnIpRatePerS: 2.5 } })).toContain('spawnIpRatePerS');
+  expect(validateOrgOverrides({ [ORG]: { spawnIpBurst: 2.5 } })).toContain('spawnIpBurst');
+  expect(validateOrgOverrides({ [ORG]: { spawnIpRatePerS: -0.5 } })).toContain('spawnIpRatePerS');
+});
+
+test('the admin PATCH refuses a value the resolver would read differently: 0, over the maximum, a fractional burst', async () => {
+  for (const set of [{ spawnIpBurst: 0 }, { spawnBurst: 10_001 }, { spawnRatePerS: 1001 }, { spawnIpBurst: 2.5 }, { spawnIpRatePerS: 'x' }]) {
+    const field = Object.keys(set)[0];
+    await expect(patchOrgOverride(ORG, { set }, 'test')).rejects.toThrow(`set.${field} must be`);
+  }
 });
 
 test('spawnThrottled admits on the resolved limits and audits the bucket that refused', () => {

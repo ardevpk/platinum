@@ -9,8 +9,8 @@ The check drives it on org B (meta.other_key_file), so org A's checks never see 
   - org B gets spawnIpBurst 50 / spawnIpRatePerS 1 from the operator key (meta.admin_key_file);
   - 40 creates at once from this runner are all admitted (none is 429): the platform burst of 20 refuses
     about half of them;
-  - 15 more are refused past the 50, and each 429 names bucket "ip", burst 50 and 1/s: the org's numbers,
-    not the platform's, and not unlimited;
+  - 15 more: each 429 among them names bucket "ip", burst 50 and 1/s, the org's numbers, not the
+    platform's (how many are refused depends on how many control-plane processes share the 55);
   - org B's override is put back as it was.
 Every create carries a body that fails validation. The limiter charges a create before it parses the
 body (spawnThrottled runs first), so an admitted create is a 400 and no sandbox is ever made.
@@ -91,10 +91,9 @@ def spawn_ip_burst_per_org(ctx):
                        f"{str(refused[0])[:200]}")
         admitted2, refused2 = _burst(ctx, kb, SECOND)
         ctx.metric("past50_refused", len(refused2))
-        # 55 asked of a burst of 50 at 1/s: at most a token or two refill while the bursts run.
-        if len(refused2) < 2:
-            raise Fail(f"{SECOND} more past the burst of 50 were refused only {len(refused2)} times "
-                       f"({admitted2} admitted): the org's burst did not bound them")
+        # The buckets live in each control-plane process: on a lane with more than one (or a
+        # blue-green overlap) the 55 split across them and need not pass 50 on any one, so the
+        # count is recorded, not required. Every refusal there is must name the org's numbers.
         for r in refused2:
             if not isinstance(r, dict) or (r.get("bucket"), r.get("burst"), r.get("limit_per_s")) != ("ip", 50, 1):
                 raise Fail(f"a 429 past the org's burst named {str(r)[:200]}, wanted bucket ip, burst 50, limit_per_s 1")
