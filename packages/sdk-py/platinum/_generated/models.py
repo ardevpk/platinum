@@ -272,7 +272,7 @@ class BrowserCaptcha(BaseModel):
     solve: Solve = Field(..., description='auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.')
     max_solves: int | None = Field(None, description="The most solves this browser may ask for in its life (the create's, or the platform default when lower).")
     max_spend_usd: float | None = Field(None, description='The most this browser may spend on solves, USD.')
-    share_proxy: bool | None = Field(None, description="Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs.")
+    share_custom_proxy: bool | None = Field(None, description="Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs.")
 
 
 class Type(Enum):
@@ -311,8 +311,8 @@ class BrowserCaptchaSolve(BaseModel):
     mode: Mode | None = None
     status: Status2
     method: Method | None = None
-    code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ...')
-    via_exit: bool | None = Field(None, description="Solved through the browser's own exit (IP-bound types).")
+    code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ...')
+    via_exit: bool | None = Field(None, description="Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver).")
     price_usd: float = Field(..., description='What this solve cost; 0 unless solved.')
     latency_ms: int | None = None
     created_at: str

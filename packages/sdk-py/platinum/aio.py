@@ -758,7 +758,7 @@ class _AsyncBrowsers:
 
 
         ``captcha`` (``{"solve": "auto" | "manual" | "off", "max_solves": n, "max_spend_usd": x,
-        "share_proxy": bool}``) solves CAPTCHAs, granted per organization. ``"auto"`` (recommended):
+        "share_custom_proxy": bool}``) solves CAPTCHAs, granted per organization. ``"auto"`` (recommended):
         the browser solves what it meets and puts the token in the page, so your code needs no
         CAPTCHA call. ``"manual"``: only when ``captcha_solve`` asks. Each success is billed;
         failures are free. See docs/browsers-captcha.md.

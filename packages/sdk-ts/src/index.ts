@@ -1193,7 +1193,7 @@ export interface BrowserCaptcha {
   solve: 'auto' | 'manual' | 'off';
   max_solves?: number;
   max_spend_usd?: number;
-  share_proxy?: boolean;
+  share_custom_proxy?: boolean;
 }
 
 /** `captcha` on create. */
@@ -1206,7 +1206,7 @@ export interface BrowserCaptchaOptions {
   /** At most this much spent on solves in the browser's life, USD. */
   max_spend_usd?: number;
   /** With a custom proxy: let IP-bound CAPTCHAs be solved through it (the solver gets its address and credentials). */
-  share_proxy?: boolean;
+  share_custom_proxy?: boolean;
 }
 
 /** One CAPTCHA a browser met. */

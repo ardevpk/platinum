@@ -2314,7 +2314,7 @@ export interface components {
             /** @description The most this browser may spend on solves, USD. */
             max_spend_usd?: number;
             /** @description Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs. */
-            share_proxy?: boolean;
+            share_custom_proxy?: boolean;
         };
         /** @description One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free). */
         BrowserCaptchaSolve: {
@@ -2330,9 +2330,9 @@ export interface components {
             status: "pending" | "passed" | "solved" | "failed";
             /** @enum {string} */
             method?: "waited" | "solver";
-            /** @description Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ... */
+            /** @description Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ... */
             code?: string | null;
-            /** @description Solved through the browser's own exit (IP-bound types). */
+            /** @description Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver). */
             via_exit?: boolean;
             /** @description What this solve cost; 0 unless solved. */
             price_usd: number;
@@ -6086,10 +6086,10 @@ export interface operations {
                         /** @description At most this much spent on solves in the browser's life. */
                         max_spend_usd?: number;
                         /**
-                         * @description With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. A managed proxy is used without this.
+                         * @description With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. Default false. A managed proxy's exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit).
                          * @default false
                          */
-                        share_proxy?: boolean;
+                        share_custom_proxy?: boolean;
                     };
                     /**
                      * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.

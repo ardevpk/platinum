@@ -12,7 +12,7 @@ export type CaptchaSettings = {
   max_solves?: number;
   max_spend_micros?: number;
   /** A custom proxy's address and credentials may go to the solver, for IP-bound CAPTCHAs. */
-  share_proxy?: boolean;
+  share_custom_proxy?: boolean;
   /** A POST .../captcha/solve is running until then (epoch ms): the agent's manual pass may solve. */
   manual_until?: number;
   /** Exit moves the auto ladder asked for (captcha.ts moveCaptchaExit), kept or not. */
@@ -24,7 +24,7 @@ export const CaptchaBody = z.object({
   solve: z.enum(['auto', 'manual', 'off']),
   max_solves: z.number().int().min(1).max(100_000).optional(),
   max_spend_usd: z.number().min(0.001).max(10_000).optional(),
-  share_proxy: z.boolean().optional(),
+  share_custom_proxy: z.boolean().optional(),
 }).strict();
 export type CaptchaRequest = z.infer<typeof CaptchaBody>;
 
@@ -35,7 +35,7 @@ export function captchaSettingsFrom(b: CaptchaRequest | undefined): CaptchaSetti
     solve: b.solve,
     ...(b.max_solves !== undefined ? { max_solves: b.max_solves } : {}),
     ...(b.max_spend_usd !== undefined ? { max_spend_micros: Math.round(b.max_spend_usd * 1e6) } : {}),
-    ...(b.share_proxy ? { share_proxy: true } : {}),
+    ...(b.share_custom_proxy ? { share_custom_proxy: true } : {}),
   };
 }
 

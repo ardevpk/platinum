@@ -88,8 +88,8 @@ describe('the wire', () => {
 describe('what the API takes', () => {
   test('captcha create body: modes, caps, no extras; "off" is no settings', () => {
     expect(captchaSettingsFrom(CaptchaBody.parse({ solve: 'off' }))).toBeNull();
-    expect(captchaSettingsFrom(CaptchaBody.parse({ solve: 'auto', max_solves: 5, max_spend_usd: 0.25, share_proxy: true })))
-      .toEqual({ solve: 'auto', max_solves: 5, max_spend_micros: 250_000, share_proxy: true });
+    expect(captchaSettingsFrom(CaptchaBody.parse({ solve: 'auto', max_solves: 5, max_spend_usd: 0.25, share_custom_proxy: true })))
+      .toEqual({ solve: 'auto', max_solves: 5, max_spend_micros: 250_000, share_custom_proxy: true });
     expect(CaptchaBody.safeParse({ solve: 'sometimes' }).success).toBe(false);
     expect(CaptchaBody.safeParse({ solve: 'auto', max_solves: 0 }).success).toBe(false);
     expect(CaptchaBody.safeParse({ solve: 'auto', key: 'x' }).success).toBe(false);

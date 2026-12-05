@@ -852,7 +852,7 @@
             "type": "number",
             "description": "The most this browser may spend on solves, USD."
           },
-          "share_proxy": {
+          "share_custom_proxy": {
             "type": "boolean",
             "description": "Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs."
           }
@@ -915,11 +915,11 @@
               "string",
               "null"
             ],
-            "description": "Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ..."
+            "description": "Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ..."
           },
           "via_exit": {
             "type": "boolean",
-            "description": "Solved through the browser's own exit (IP-bound types)."
+            "description": "Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver)."
           },
           "price_usd": {
             "type": "number",
@@ -9727,10 +9727,10 @@
                         "maximum": 10000,
                         "description": "At most this much spent on solves in the browser's life."
                       },
-                      "share_proxy": {
+                      "share_custom_proxy": {
                         "type": "boolean",
                         "default": false,
-                        "description": "With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. A managed proxy is used without this."
+                        "description": "With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. Default false. A managed proxy's exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit)."
                       }
                     },
                     "required": [
