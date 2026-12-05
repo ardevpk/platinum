@@ -214,7 +214,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+// browserExitRace turns the exit race of a managed-proxy browser's create on or off for
+// one org (browserExitRaceEnabled, flags.browser_exit_race).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'browserExitRace']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -256,6 +258,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialProvider',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
+  // The exit race of a managed-proxy browser for one org: flags.browser_exit_race, browserExitRaceEnabled().
+  'browserExitRace',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
@@ -1052,6 +1056,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A browser (its sandbox is a warm fork, restored from the browser template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only, so its resume restores memory (Chromium and its open tabs alive) rather than cold-booting. Browsers only: other warm forks (Kortix pool forks of up to 8 GiB) keep disk-only stops. The host still falls back to disk-only when it cannot confirm the restore finished loading memory, or the fork carries no restore marker. A stop that asks memory "discard" never keeps it. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
+  'flags.browser_exit_race': { type: 'boolean', default: false, category: 'flags', description: 'Exit race for managed-proxy browsers (browsers/exitRace.ts). On: a POST /v1/browsers with proxy {type: "managed"} and no profile_id asks the residential provider for 2 sessions (2 exits) at the start of the create, opens CONNECT + TLS to ipinfo.io:443 through each from the control plane (no request is sent), and gives the browser the exit that finished first; the other is closed and never used. It runs beside the restore; the host\'s first grant for the sandbox waits for it at most 3 s from the create\'s start, then the browser keeps its own session. Measured on Dev 2026-12-05 (managed US, emulated with two browsers per race): a new exit\'s CONNECT + TLS ranged 0.36-15.8 s and its round trip 107-512 ms, both holding for the whole session; keeping the faster of two cut the first navigation\'s commit p50 1717 -> 1165 ms headless and 2107 -> 1152 ms headful, p90 9085 -> 2153 ms headful. A browser from a saved profile keeps the profile\'s exit. Off (the default): every create keeps its own session as before. Per-org: limits.org_overrides[orgId].browserExitRace = true enables one org while this is off, false disables one org while it is on.' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
@@ -1563,6 +1568,7 @@ export const K = {
   APPS_ENABLED:     'flags.apps_enabled',
   FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
+  BROWSER_EXIT_RACE: 'flags.browser_exit_race',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
@@ -2404,6 +2410,20 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * The exit race of a managed-proxy browser's create (browsers/exitRace.ts): the org's explicit
+ * browserExitRace override, else flags.browser_exit_race (default off). `true` enables one org while
+ * the flag is off; `false` disables one org while it is on. Never throws: a broken map reads as the flag.
+ */
+export function browserExitRaceEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { browserExitRace?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserExitRace; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.BROWSER_EXIT_RACE); } catch { return false; }
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */

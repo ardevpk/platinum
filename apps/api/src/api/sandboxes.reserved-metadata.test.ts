@@ -80,3 +80,24 @@ test('wiring: the create applies the marker right after the caller\'s metadata i
   const dispatch = readFileSync(new URL('../compat/core/dispatch.ts', import.meta.url), 'utf8');
   expect(dispatch).toMatch(/dispatcher\.request\(path \+ qs, init, \{ __auth: auth, \.\.\.\(service \? \{ __serviceMetadata: service \} : \{\}\) \}\)/);
 });
+
+// residentialExitKey is the residential session an exit race gave a browser's sandbox, and every
+// grant of the sandbox carries it (residentialGrants.ts residentialGrantKey); residentialExitRaceUntil
+// makes its grants wait for that race. A caller's would put a sandbox on a session of its choosing,
+// or hold its grants. Neither is carried to a fork or a clone.
+test('a caller cannot choose the residential session or hold its grants: the exit race keys are reserved', () => {
+  expect(stripReservedMetadata({ residentialExitKey: 'a'.repeat(16), residentialExitRaceUntil: 9e12, team: 'growth' })).toEqual({ team: 'growth' });
+  expect(sandboxes.carriedMetadata({ residentialExitKey: 'a'.repeat(16), residentialExitRaceUntil: 0, team: 'growth' })).toEqual({ team: 'growth' });
+});
+
+test('the service channel carries an exit race\'s deadline for a browser without a profile, only a near one', () => {
+  const of = (sandboxes as Record<string, any>).serviceMetadataOf as (c: unknown, now?: number) => unknown;
+  const id = 'brw_01KZ00000000000000000000AA', profile = 'bpf_01KZ00000000000000000000AA', now = 1_000_000;
+  const meta = (m: Record<string, unknown>) => ({ env: { __serviceMetadata: { browser_id: id, ...m } } });
+  expect(of(meta({ residentialExitRaceUntil: now + 3_000 }), now)).toEqual({ browser_id: id, residentialExitRaceUntil: now + 3_000 });
+  for (const bad of [now, now - 1, now + 10_001, 1e15, '1003000', 1_003_000.5, null]) {
+    expect(of(meta({ residentialExitRaceUntil: bad }), now)).toEqual({ browser_id: id });
+  }
+  // A profile's browser keeps the profile's session: no race rides with it.
+  expect(of(meta({ browser_profile_id: profile, residentialExitRaceUntil: now + 3_000 }), now)).toEqual({ browser_id: id, browser_profile_id: profile });
+});

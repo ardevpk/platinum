@@ -37,6 +37,7 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { startExitRace } from './exitRace';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -602,6 +603,8 @@ async function initialize(
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
     });
+    // The exit race (exitRace.ts): beside the sandbox create, so the create waits for none of it.
+    const race = startExitRace(auth.orgId, id, proxy?.type === 'managed' ? proxy : null, input.profileId);
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,
@@ -619,8 +622,13 @@ async function initialize(
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
+    }, undefined, {
+      browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}),
+      ...(race ? { residentialExitRaceUntil: race.until } : {}),
+    });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
+    // The winner goes on the sandbox as soon as both exist; its first grant waits for it.
+    if (race && sandboxId) void race.settle(sandboxId);
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.
