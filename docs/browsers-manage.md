@@ -535,6 +535,7 @@ An idle pause, a resume on connect, and a Chromium restart send no browser event
 | `browser_not_running` | 409 | `pause` and rotate need a `running` browser. Minting fails on a `starting`, `failed` or `deleted` browser, and on a paused [restricted](browsers.md#restricted-cdp) browser created under earlier rules: resume it first. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `handoff_active` | 409 | The browser already has an active handoff. |
+| `bad_request` | 400 | For `allowed_origins`: a `view` link, a value that is not an `http` or `https` origin on the public web, more than 20, or `allow_subdomains` on a public suffix such as `github.io`. |
 | `no_active_handoff` | 409 | There is no active handoff to complete. |
 | `browser_recording_hold_failed` | 502 | A handoff with `block: "all"` on a [recorded](browsers-recordings.md) browser, and the recording could not be paused. The handoff was not started. |
 | `sandbox_deleting` | 409 | The browser is being deleted at the end of its `max_duration_minutes`. |
@@ -543,4 +544,3 @@ An idle pause, a resume on connect, and a Chromium restart send no browser event
 | `browser_restricted_stale` | 409 | The sandbox API's `/start`, `/resume` or `?resume=true` on a restricted browser created under earlier rules. Resume it through the browser instead: `POST /v1/browsers/{id}/resume`. A connection that would wake it is refused with 403 and this code. |
 | `browser_not_ready` | 500 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |
 | `browser_failed` | 500 | `resume` could not bring the browser back: it is `failed`. Delete it and create a new one. A saved profile keeps its logins. |
-| `bad_request` | 400 | For `allowed_origins`: a `view` link, a value that is not an `http` or `https` origin on the public web, more than 20, or `allow_subdomains` on a public suffix such as `github.io`. |
