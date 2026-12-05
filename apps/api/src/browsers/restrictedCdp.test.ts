@@ -105,7 +105,10 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // Generation 3 stays with #3923's filter changes merged in (its per-answer filter, private contexts, remote
 // objects): no guest was ever recorded at 3 before this merge (#4063 was unmerged), and every browser made
 // before it is recorded null, so stale, and upgraded to this filter either way.
-const PINNED = { generation: 3, filter: 'f43ca2d6e2e2295b229fb9e7609db0a857e757083e70d083192164bc0ecacde4', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+// Still 3 with #4116's action speed (passesUnread, answerPassesAsIs): a running browser need not get it. Its
+// fast path runs only when the CDP proxy passes fastAnswers, which only a browser created with the flag's
+// env does; a guest at 3 keeps a filter without it, and a new proxy's fastAnswers is ignored there.
+const PINNED = { generation: 3, filter: 'e9c696a22be643ae42c094c629d2d427f1652a3d62f131cb6b18f77e043b2931', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {
