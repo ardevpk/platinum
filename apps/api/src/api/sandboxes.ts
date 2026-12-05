@@ -84,6 +84,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
+  newBurstSpread, settleBurstSpread, lastSpreadHost,
   type CapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
@@ -100,7 +101,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -151,14 +152,16 @@ import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxI
 import { consumeSandboxListOpening } from '../sandboxListOpening';
 import { consumeSandboxGetOpening, sandboxGetAnnotations, sandboxGetMounts } from '../sandboxGetOpening';
 import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
-import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, policyFor, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { holdStream, streamsFinishing } from '../streamHolds';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
-import { err } from '../apiError';
+import { deriveErrorCode, err } from '../apiError';
+import { apiOnError } from '../apiOnError';
 import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
@@ -970,11 +973,23 @@ const SandboxKeyBody = z.object({
   expires_at: z.string().datetime({ offset: true }).optional(),
 }).strict();
 
+/**
+ * The largest timeout_ms the exec routes ACCEPT. Not what applies: every
+ * accepted value is clamped to the request budget (MAX_EXEC_TIMEOUT_MS, ~85 s)
+ * and the response says so. It used to be 300000, refused with a 400 above
+ * that, which contradicts the clamp's own rule (admit a generous timeout, shrink
+ * the deadline): a benchmark harness that passes 600000 as a safety margin for
+ * a command that finishes in seconds got a 400 on every call (a benchmark client's
+ * cpu, fs-io and dax sandbox benchmarks, Dev 2026-12-04). One hour bounds the
+ * field to a sane number without refusing such callers.
+ */
+export const EXEC_TIMEOUT_FIELD_MAX_MS = 3_600_000;
+
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
     (v) => Array.isArray(v) ? v : ['sh', '-c', v],
   ),
-  timeout_ms: z.number().int().min(100).max(300000).default(30000),
+  timeout_ms: z.number().int().min(100).max(EXEC_TIMEOUT_FIELD_MAX_MS).default(30000),
 });
 
 /**
@@ -1054,20 +1069,104 @@ const MIN_QUEUED_EXEC_MS = 1_000;
  * It is a ceiling, not the deadline: a request that has already spent part of
  * the budget gets what is left of it, which is what makes the total hold.
  *
+ * The exception is an org with long commands on (flags.exec_long_stream,
+ * execLongStreamEnabled; off by default): there an over-budget `timeout_ms`
+ * streams instead (STREAMED_EXEC_MAX_MS below), and a call at or under this is
+ * answered exactly as for every other org.
+ *
  * Work that genuinely needs longer belongs on POST /:id/processes, whose
  * deadline is enforced in the guest and needs no HTTP request held open.
  */
 export const MAX_EXEC_TIMEOUT_MS = EXEC_REQUEST_BUDGET_MS - EXEC_RPC_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
 
 /**
- * Stamp the request deadline. Called as the first thing a synchronous exec
- * handler does, because the budget is spent from the moment the request is
- * accepted — not from the moment we get around to running the command.
+ * LONG COMMANDS OVER ONE REQUEST: the longest command a streamed /exec runs.
+ * Per org, off by default: flags.exec_long_stream, or the org's own
+ * limits.org_overrides[org].execLongStream (execLongStreamEnabled). Off, a
+ * timeout_ms over MAX_EXEC_TIMEOUT_MS is clamped to it as it always was.
+ *
+ * A command asked to run longer than MAX_EXEC_TIMEOUT_MS used to be clamped to
+ * it and killed there: on Dev (2026-12-05) `sleep 100; echo done` with
+ * timeout_ms 150000 came back `timed_out` at 85.2 s. That is how a build step
+ * of a benchmark (or a customer's npm install) failed over /exec, the one call
+ * every SDK and adapter already makes, through adapters we cannot change.
+ *
+ * What binds at the edge is time to the first byte, not the length of the
+ * response: the proxy in front of the CP waits 90 s for response HEADERS
+ * (infra/caddy/Caddyfile response_header_timeout) and flushes every write
+ * (flush_interval -1); the CDN waits ~100 s between two reads. So such a call
+ * answers 200 at once, writes one space every STREAMED_EXEC_KEEPALIVE_MS until
+ * the outcome is known, then the JSON body the synchronous path would have sent
+ * (JSON allows leading whitespace). See streamExec.
+ *
+ * 290 s keeps the guest RPC (the command's deadline + EXEC_RPC_SLACK_MS) under
+ * the host-agent's backstop on the vsock connection exec travels
+ * (execVsockDeadline, 305 s, hosts/host-agent/cmd/host-agent/vsockrpc.go). A
+ * longer `timeout_ms` (the field accepts up to 3600000) is clamped to it, with the
+ * usual echo. src/exec.longstream.test.ts pins both numbers. Work that needs
+ * longer, or its output while it runs, belongs on POST /:id/processes.
  */
-function execBudget(startedAt: number = Date.now()) {
-  const deadlineAt = startedAt + EXEC_REQUEST_BUDGET_MS;
-  return { deadlineAt, remainingMs: () => deadlineAt - Date.now() };
+export const STREAMED_EXEC_MAX_MS = 290_000;
+
+/**
+ * The streamed call's own budget, for the same one-budget rule as the
+ * synchronous path (EXEC_REQUEST_BUDGET_MS): the direct attempt and a queued
+ * re-dispatch after a lost dial both spend out of it. Sized so a command handed
+ * STREAMED_EXEC_MAX_MS at the start of the budget fits with the guest RPC slack
+ * and the response reserve after it, as MAX_EXEC_TIMEOUT_MS fits the edge's.
+ */
+const STREAMED_EXEC_BUDGET_MS = STREAMED_EXEC_MAX_MS + EXEC_RPC_SLACK_MS + EXEC_RESPONSE_RESERVE_MS;
+
+/**
+ * How often a streamed exec writes its keepalive space. Far under both cuts it
+ * keeps alive (the proxy's 90 s, the CDN's ~100 s between reads) and under
+ * Bun's own idle timeout, so one late tick never costs the call.
+ * PT_EXEC_STREAM_KEEPALIVE_MS overrides it, read on every call, for tests.
+ */
+const STREAMED_EXEC_KEEPALIVE_MS = 15_000;
+function streamedExecKeepaliveMs(): number {
+  const n = Number(process.env.PT_EXEC_STREAM_KEEPALIVE_MS);
+  return Number.isFinite(n) && n > 0 ? n : STREAMED_EXEC_KEEPALIVE_MS;
 }
+
+/**
+ * How soon after dispatch a streamed call's lost connection still counts as a
+ * dial that never landed. isRetryableExecFailure reads a reset or a refused
+ * connection as "never delivered", which holds for a call that fails at once.
+ * A streamed command can fail that way 200 s into its run (a host-agent
+ * restart), and re-queueing it then runs it a second time. Within 5 s the
+ * command cannot have meaningfully run; past it the call answers exec_transport
+ * ("may still be running") instead of re-queueing. The synchronous path keeps
+ * its rule unchanged.
+ */
+const STREAMED_REQUEUE_WINDOW_MS = 5_000;
+
+/**
+ * The visibility timeout of a streamed call's queued row. sandbox.exec's own is
+ * 60 s (hostCommandPolicy.ts), after which the reaper fails an in_progress row:
+ * fine for a synchronous call, which never queues a command longer than its
+ * ~85 s budget allows, but it would fail a 240 s streamed command at 60 s. So
+ * the row is given its command's deadline, the host's dispatch slack, and this
+ * margin, never less than the op's default.
+ */
+const STREAMED_QUEUED_VISIBILITY_SLACK_S = 15;
+function streamedQueuedVisibilityS(queuedTimeoutMs: number): number {
+  return Math.max(policyFor('sandbox.exec').visibilityTimeoutS,
+    Math.ceil((queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS) / 1000) + STREAMED_QUEUED_VISIBILITY_SLACK_S);
+}
+
+/**
+ * Stamp a deadline. A synchronous exec handler calls this as the first thing it
+ * does, because the edge's budget is spent from the moment the request is
+ * accepted — not from the moment we get around to running the command. A
+ * streamed exec stamps its own (STREAMED_EXEC_BUDGET_MS) when its stream
+ * starts: from then on the edge is held by the keepalive, not by this clock.
+ */
+function execBudget(startedAt: number = Date.now(), totalMs: number = EXEC_REQUEST_BUDGET_MS) {
+  const deadlineAt = startedAt + totalMs;
+  return { deadlineAt, totalMs, remainingMs: () => deadlineAt - Date.now() };
+}
+type ExecBudget = ReturnType<typeof execBudget>;
 
 /**
  * The command deadline this request can still honour: what the caller asked
@@ -3299,6 +3398,48 @@ export function liveUtil(sbx: any): {
 // checked here: a key that may only read sandboxes (a GET /files call with
 // `sandboxes:read`) does not get to start one. Object-level confinement of a
 // `sandbox:<id>` key already passed for this id on the call itself.
+/**
+ * States a sandbox passes through on its way to `running`. A call that lands in
+ * one of them is not refused at once: it waits, bounded, for the sandbox it was
+ * aimed at.
+ *
+ * Why: POST /:id/resume and /start answer before the guest runs (without
+ * ?wait_for_state), and so does the SDK's resume(). A client that resumes and
+ * then runs a command, which is what every "pause and resume" test does, got
+ * 409 sandbox_not_running for a sandbox a few hundred ms from running.
+ * A benchmark client's pause-resume benchmark does exactly that through
+ * a published SDK adapter and scored 0 on Dev (2026-12-04).
+ *
+ * Off by default: an org opts in (execWaitComingUpEnabled, flags.exec_wait_coming_up).
+ */
+const COMING_UP_STATES = new Set(['provisioning', 'starting', 'resuming', 'restoring']);
+/** The longest one call waits for a coming-up sandbox. Read per call (tests). */
+function comingUpWaitMs(): number {
+  const n = Number(process.env.PT_EXEC_COMING_UP_WAIT_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 30_000;
+}
+/** What the call keeps of its request budget for its own work after the wait. */
+const COMING_UP_RESERVE_MS = 20_000;
+
+/**
+ * Wait until sandbox `id` leaves the coming-up states, reading the row fresh
+ * (the request cache would keep answering the state it cached). Returns the
+ * state it reached, or null once the row is gone or deleted. The caller already
+ * read this row through its org scope.
+ */
+async function waitComingUp(id: string, maxMs: number): Promise<string | null> {
+  const deadline = Date.now() + maxMs;
+  let state: string | null = null;
+  for (;;) {
+    const [r] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+      .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    if (!r || r.deletedAt) return null;
+    state = r.state;
+    if (!COMING_UP_STATES.has(state) || Date.now() >= deadline) return state;
+    await Bun.sleep(100);
+  }
+}
+
 function resumeRequested(c: any): boolean {
   const q = c.req.query('resume');
   return q === 'true' || q === '1';
@@ -3420,10 +3561,17 @@ const PROC_STREAM_MAX_FAILURES = 5;
 // Bun aborts an otherwise-idle request at 60s. Keep one blocking wait slice
 // below that edge; SDKs spend longer caller budgets as consecutive slices.
 const PROC_HTTP_WAIT_MAX_MS = 55_000;
-// How long a create waits for its inline-image build: inside the idle timeout
-// the create holds for it (DRAIN_IDLE_TIMEOUT_S, Bun's 255 s cap), so the
-// caller gets an answer instead of a closed socket.
-const INLINE_BUILD_WAIT_MS = (DRAIN_IDLE_TIMEOUT_S - 15) * 1000;
+// How long a create waits for its inline-image build. Bun's held idle timeout
+// (DRAIN_IDLE_TIMEOUT_S, 255 s) is not the binding limit for hosted callers:
+// the edge answers its own 504 page at ~90-100 s (the reason exec budgets
+// EXEC_REQUEST_BUDGET_MS = 88 s). An uncached image build runs 66 s p50 / 146 s
+// p90, so on Dev (2026-12-04) the first `{"image":"node:22"}` create came back
+// as Cloudflare's HTML 504. Wait inside the edge's budget, less the create's
+// own work after the build, and past it answer a retryable 503
+// (image_build_pending): the SDKs retry it, and the retry joins the same build.
+/** The pause a create answered image_build_pending asks for before its retry. */
+const INLINE_BUILD_RETRY_AFTER_S = 5;
+const INLINE_BUILD_WAIT_MS = Math.min((DRAIN_IDLE_TIMEOUT_S - 15) * 1000, 70_000);
 
 // Guest env is a KEY=VALUE array. NUL is rejected rather than truncated because
 // execve's environ is NUL-terminated: a value containing one would silently
@@ -3595,14 +3743,20 @@ function sseUnderHold(release: () => void, body: (stream: SSEStreamingApi) => Pr
 async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   if (auth.role !== 'org') return null;
   const { spawnAdmit, shouldAuditThrottle, clientIp, rateIpKey } = await import('../rateLimit');
-  const ip = rateIpKey(clientIp(c.req.raw.headers));
-  const r = spawnAdmit(
-    auth.orgId, ip,
+  // The org's own limits (limits.org_overrides, then its tier) over the platform
+  // defaults. An org with its own per-IP limits gets its own IP bucket.
+  const lim = orgSpawnLimits(
+    auth.orgId,
     cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),
     spawnRatePerS(), spawnBurst(),
   );
+  const ip = rateIpKey(clientIp(c.req.raw.headers));
+  const r = spawnAdmit(
+    auth.orgId, lim.ipOwnBucket ? `${ip}@${auth.orgId}` : ip,
+    lim.orgRatePerS, lim.orgBurst, lim.ipRatePerS, lim.ipBurst,
+  );
   if (r.ok) return null;
-  const auditKey = r.bucket === 'org' ? `spawn-org:${auth.orgId}` : `spawn:${ip}`;
+  const auditKey = r.key;
   if (shouldAuditThrottle(auditKey)) {
     // Audit-logged so the admin UI can build a leaderboard. Sampled to one row
     // per bucket key per 10s, so treat it as an occurrence signal, not a count.
@@ -4760,7 +4914,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
         }
       }
-      const { resolveImageSpecToTemplate, InlineBuildFailedError, InlineSpecRejectedError } = await import('./templates');
+      const { resolveImageSpecToTemplate, InlineBuildFailedError, InlineSpecRejectedError, InlineBuildPendingError } = await import('./templates');
       // A build that misses the cache (the first default create on a new
       // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
       // 60 s idleTimeout closed the connection mid-build: the caller saw a
@@ -4792,6 +4946,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (e instanceof InlineSpecRejectedError) {
           if (!defaultedImage) return c.json(e.body, e.status as any);
           return c.json({ error, code: 'image_build_unavailable', retryable: false, detail: e.body.error ?? e.message }, 503);
+        }
+        // The build is still running (or its row went away): nothing failed, and
+        // a retry joins the build or starts it again. Say so in a status whose
+        // body reaches the caller, with the pause the SDKs honour.
+        if (e instanceof InlineBuildPendingError) {
+          c.header('Retry-After', String(INLINE_BUILD_RETRY_AFTER_S));
+          return c.json({
+            error: 'the image is still building; retry the create',
+            code: 'image_build_pending', retryable: true, retry_after: INLINE_BUILD_RETRY_AFTER_S,
+            template_id: e.templateId, detail: e.message,
+          }, 503);
         }
         return c.json({ error, detail: (e as Error).message }, 502);
       } finally {
@@ -5522,6 +5687,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A placeholder-mode secret needs a host that resolves guest-written
     // placeholders (v3); any other the header-mode floor (v2).
     const minSecretPolicyV = requiredSecretsWireV(attachSet.map((r) => (r.secret.mode === 'placeholder' ? 'placeholder' : 'header')));
+    // THE BURST-SPREAD PICK (org setting schedBurstSpread, off by default;
+    // scheduler.ts reserveSpread). Decided once per create. While on, this
+    // create's placements count in each host's depth for every later pick of
+    // this process until it settles below: when its spawn transaction ends.
+    const burstSpread = schedBurstSpreadEnabled(auth.orgId) ? newBurstSpread() : null;
     // The unpinned placement request. ONE builder for the early reservation
     // below and the in-transaction schedule(), so the two can never ask for
     // different hosts.
@@ -5537,6 +5707,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ...mountNeeds,
       pool: reqPool, poolFallback: reqPoolFallback,
       deferCapacityReconcile: defer,
+      burstSpread,
       // A Worker's first cell (a later one is pinned above) sets the host
       // every later one joins: it goes to the roomiest one, not where the
       // template already is nor where the queue is shortest (dev
@@ -5578,7 +5749,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
       && ((preparedMounts.length === 0 && heldMounts.length === 0) || terminalPrivateMounts)
-      && !poolPref;
+      && !poolPref
+      // Its placement is one statement inside the transaction, chosen in SQL:
+      // the burst-spread pick chooses in this process, so it takes the ordinary path.
+      && !burstSpread;
     const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
     let early: { id: string; pool: string } | null | undefined;
     let earlyKept = false;
@@ -5693,6 +5867,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnBodyDone = true;
       return r;
     };
+    const spawnBurst = orgSpawnBurstQueue(auth.orgId);
     try { await withSpawnSlot(() => withRetry(async () => {
       // A classified admission SQL failure can fall back only after its entire
       // transaction has rolled back, never on a command/row/ambiguous COMMIT error.
@@ -6567,6 +6742,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, ...createEnvPayload(body.envVars),
               runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
+              // An org with restoreFastNet: the host skips the shell MAC stamp for
+              // a native agent (host-agent restoreCloneOpts). Sent only when on,
+              // so every other restore's payload is what it was.
+              ...(restoreFastNetEnabled(auth.orgId) ? { fastNet: true } : {}),
               // The cold-only fields of the create below, so a restore the host
               // reports broken falls back to a cold boot of this same sandbox
               // with exactly this payload (restoreColdFallback.ts). The shared
@@ -6668,7 +6847,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         terminalGates = false; early = undefined; inflightGated = false; return true;
       }
       return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e));
-    } })); } catch (e: any) {
+    } }), { burst: spawnBurst }); } catch (e: any) {
       if (!terminalGates || e?.code !== 'PTA03') throw e;
       early = undefined;
       outcome = { kind: 'no_capacity', pinnedHostId: null };
@@ -6682,6 +6861,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The early reservation became the committed sandbox's allocation; any other
     // outcome committed no sandbox, so it is returned now.
     if (terminalGates) early = undefined;
+    // The committed create's host command now counts in the depth key itself;
+    // any other outcome committed nothing for its placements.
+    settleBurstSpread(burstSpread, outcome?.kind === 'cold' ? outcome.placement.hostId : null);
     if (outcome?.kind === 'cold') earlyKept = true;
     else if (early) {
       await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
@@ -6817,6 +6999,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // this reservation is the only allocation for. Releasing it would undercount
       // the host, which admits more than fits; keeping it overcounts until the
       // reconciler's per-cycle recompute, which is the safe direction.
+      // The burst-spread notes follow the reservation: nothing committed, dropped.
+      // A transaction that may have committed settles as committed now: a later
+      // read counts that host command only if it exists.
+      settleBurstSpread(burstSpread, !spawnTxBegan || keyOnlyTransaction ? null : lastSpreadHost(burstSpread));
       if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
       else if (early && !earlyKept) console.warn(`[spawn] reservation on ${early.id} kept after a spawn transaction threw; the reconciler's recompute settles it`);
     }
@@ -7727,7 +7913,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // ONE deadline for the whole request, stamped before anything is read off
     // the wire. Every wait below — the guest RPC, the queued re-dispatch — is
     // derived from what is left of it, never from a fresh `timeout_ms + n`.
-    const { remainingMs } = execBudget();
+    const budget = execBudget();
     const body = ExecBody.parse(await c.req.json());
     let { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -7736,6 +7922,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (refused) return refused;
       ({ sbx, auth, id } = await loadSbxCached(c));
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
+    if (sbx.state !== 'running' && COMING_UP_STATES.has(sbx.state) && execWaitComingUpEnabled(auth.orgId)) {
+      const reached = await waitComingUp(id, Math.min(comingUpWaitMs(), Math.max(0, budget.remainingMs() - COMING_UP_RESERVE_MS)));
+      if (reached === null) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      if (reached === 'running') {
+        invalidateSbx(id);
+        ({ sbx, auth, id } = await loadSbxCached(c));
+        if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      }
     }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
@@ -7756,118 +7951,31 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       throw e;
     }
 
-    // Accept whatever deadline the caller asked for and bring it inside what is
-    // left of the budget, rather than refusing it. Past the budget the command
-    // is stopped by the guest and answered with the product's own timeout
-    // result; without the clamp the edge would answer instead, with an HTML
-    // page. The lookup and the guards above have already been paid for, so this
-    // is what the command can actually be given.
-    const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
-
-    // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
-    if (sbx.internalIp) {
-      // Bump activity BEFORE the call so a long-running exec (heavy CUDA
-      // init, ML inference) is treated as "user is here" by the phantom
-      // reaper even while invm-agent is too busy to answer pingInvm. Without
-      // this, a 90-s torch.cuda.init() returning slowly leads to no activity
-      // bump until completion, and the reaper kills the live sandbox mid-call.
-      bumpActivity(id);   // throttled; covers the reaper's 90s window
-      try {
-        const result = await execInvm(sbx.id, cmdToRun, timeoutMs);
-        fireForget('audit', audit(auth, 'sandbox.exec', id, c));
-        return c.json({ result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) });
-      } catch (e: any) {
-        // The command ran; its output is over the reply cap. Typed 413, never
-        // the 504 below (it did not time out) and never the queue (it would
-        // run the command a second time).
-        if (isRpcReplyTooLarge(e)) return c.json({ ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) }, 413);
-        // Fall through to the queued path ONLY on a real vsock failure (CH
-        // crash, agent restart) — i.e. one where the request provably never
-        // reached the guest. A TIMEOUT is the opposite: the command WAS
-        // delivered and may still be running, so re-dispatching it through the
-        // queue executes the payload a SECOND time. Measured in prod
-        // 2026-07-31: one `POST /exec` carrying `setsid nohup cargo test &`
-        // ran twice, 32s apart (the 30s guest deadline + 2s RPC slack), and
-        // took 67s to return a failure it already knew about at 33s. Every
-        // `op='sandbox.exec'` row in host_commands is one of these re-runs,
-        // which is why they are 100% failures.
-        if (!isRetryableExecFailure(e)) {
-          return c.json({
-            error: `exec timed out after ${timeoutMs}ms (the command may still be running in the sandbox)`,
-            code: 'exec_timeout',
-            ...clampEcho(clamped, timeoutMs),
-          }, 504);
-        }
-        // Transport failed, so the queue is about to be tried. Re-run the two
-        // front-door guards on an UNCACHED row first. The fallback is for a VM
-        // that is still alive (invm-agent's listener rebinding after a
-        // pause/resume, a host-agent restart); it must not fire for one that is
-        // gone because the sandbox's own lifecycle moved underneath this call.
-        // Prod 2026-09-19, sbx_01M2XADCCGB1EZAH73G4Y4M7F8: DELETE enqueues
-        // sandbox.delete before its transaction commits deleted_at, an exec
-        // landed in that window on a legitimately fresh 'running' row (NOT the
-        // 2026-07-30 stale-cache case), the host answered "guest vsock …
-        // unreachable after 5s: no such file or directory" because the jaildir
-        // was already torn down — and this route then queued a SECOND exec
-        // against a row that had carried deleted_at for 4s. Another 5s dial of
-        // the same missing socket, a host_commands row doomed by construction,
-        // and a cmd_failed page for a sandbox that was deleted on request. The
-        // caller waited 10s for an answer we had at 5s. loadSbx, not
-        // loadSbxCached: a cached hit here would be the very row that let us in.
-        // The narrow by-id read (id, state, internal_ip, deleted_at) under the
-        // same org scope: the guards read only state and deletedAt, and the
-        // full row carries env_vars (Kortix sandboxes: ~175 KB, billed
-        // PlanetScale egress on every fallback).
-        const fresh = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
-        if (!fresh || fresh.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-        if (fresh.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: fresh.state }, 409);
+    const run: ExecRun = { sbx, auth, id, cmd: cmdToRun, requestedMs: body.timeout_ms };
+    // A command asked to outlast the edge's budget streams when the caller's
+    // org has long commands on (off by default): 200 now, keepalive whitespace,
+    // then the same JSON body (STREAMED_EXEC_MAX_MS, streamExec). Everything up
+    // to here, refusals included, is answered as it always was. Without the
+    // guest's address there is no direct attempt to hold the connection for,
+    // so such a call stays synchronous (queued, clamped), as does every call of
+    // an org without the setting.
+    if (sbx.internalIp && body.timeout_ms > MAX_EXEC_TIMEOUT_MS && execLongStreamEnabled(auth.orgId)) {
+      // The drain is about to end every open stream (streamHolds.ts): a new
+      // one would be cut at once, so it goes to the next control plane, with
+      // the drain gate's own answer (server.ts).
+      if (streamsFinishing()) {
+        c.header('Retry-After', '5');
+        c.header('Connection', 'close');
+        return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
       }
+      // One slot of the cap on long-held guest calls, decided before the 200,
+      // so a refusal is the same 429 those calls answer.
+      const hold = await holdOr429(c, sbx.id, 'exec_stream', auth, STREAMED_EXEC_BUDGET_MS + SANDBOX_HOLD_STREAM_GRACE_MS);
+      if (hold instanceof Response) return hold;
+      return streamExec(c, run, hold);
     }
-
-    // Fallback: command-queue path (original v1 behavior).
-    //
-    // It shares the SAME budget. Whatever the vsock attempt above spent is
-    // gone, and what remains has to cover the host-agent's dispatch, the
-    // command itself and the response — so the deadline handed to the host is
-    // taken out of the remainder, not restated from the caller's `timeout_ms`.
-    // Re-dispatching a clamped 85s command and then waiting a fresh 85s + 5s
-    // for it is how this path still handed the caller an edge error page with
-    // no error code: the clamp bounded the command, nothing bounded the request.
-    //
-    // The floor is checked against the BUDGET, not the command: a 500 ms
-    // command with 80 s left is exactly what this path is for. Only a request
-    // too close to its deadline to wait for anything is refused here.
-    const queueBudgetMs = remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
-    if (queueBudgetMs < MIN_QUEUED_EXEC_MS) {
-      // Too little left to be worth a second execution of the payload nobody
-      // will be waiting for. Answer with the shape a timed-out exec has always
-      // had, while the answer is still ours to give.
-      return c.json({
-        error: `exec exhausted its ${EXEC_REQUEST_BUDGET_MS}ms request budget before the host command queue could run it`,
-        code: 'exec_timeout',
-        ...clampEcho(clamped, timeoutMs),
-      }, 504);
-    }
-    const queuedTimeoutMs = Math.min(timeoutMs, queueBudgetMs);
-    const queuedClamped = queuedTimeoutMs < body.timeout_ms;
-    const cmdId = await enqueueHostCommand({
-      hostId: sbx.hostId!,
-      sandboxId: id,
-      op: 'sandbox.exec',
-      payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: queuedTimeoutMs },
-    });
-    // The insert above is awaited and takes real time (a slow or contended
-    // pool), so the wait is sized from what is left NOW, not from the reading
-    // taken before it: whatever the enqueue cost comes out of the wait, and
-    // the wait still ends by the deadline minus the response reserve.
-    const queuedWaitMs = Math.max(0, Math.min(
-      queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS,
-      remainingMs() - EXEC_RESPONSE_RESERVE_MS,
-    ));
-    const cmd = await waitForCommand(cmdId, queuedWaitMs, 25);
-    if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
-    await audit(auth, 'sandbox.exec', id, c);
-    return c.json({ result: cmd.result, error: cmd.errorMessage, ...clampEcho(queuedClamped, queuedTimeoutMs) });
+    const outcome = await runExecUnderBudget(c, run, budget);
+    return c.json(outcome.body, outcome.status);
   })
 
   // ── guest logs ─────────────────────────────────────────────────────────
@@ -11507,7 +11615,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       diskGb: sbx.diskGb,
       newPlacement: true,
     });
-    if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
+    // NOT retryable, and said so. The snapshot is taken; a retry of POST /fork
+    // would take another one, and the SDKs retry a 503 by default: on Dev
+    // (2026-12-04) a client's fork retries stacked 64 snapshots on one source in
+    // ~90 s. The retry that costs nothing is a clone of snapshot_id.
+    if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId,
+      retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 503);
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl3) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -11544,7 +11657,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       // The snapshot stays, as on the capacity 503 above: clone it later.
-      if (error instanceof PoolRefusedError) return c.json({ ...poolExceededBody(error.refusal), snapshot_id: snapId }, 429);
+      if (error instanceof PoolRefusedError) return c.json({ ...poolExceededBody(error.refusal), snapshot_id: snapId,
+        retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 429);
       return c.json({ error: 'could not admit fork', detail: String(error?.message ?? error).slice(0, 200), snapshot_id: snapId }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -11573,7 +11687,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // payload then "ran" through python3 -c with a confusing SyntaxError.
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
-      timeout_ms: z.number().int().min(100).max(300000).default(30000),
+      timeout_ms: z.number().int().min(100).max(EXEC_TIMEOUT_FIELD_MAX_MS).default(30000),
       // A named Python interpreter that keeps its state between calls (codeContext.ts).
       context: z.string().regex(CODE_CONTEXT_RE, 'context: 1-64 of a-z, 0-9, _ and -, starting with a letter or digit').optional(),
       // Start the context's interpreter fresh before this cell.
@@ -13030,6 +13144,331 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // `sandbox:<id>` key (the credential inside the box) satisfies. Mounted at '/'
   // so the paths stay relative to /v1/sandboxes like every route above.
   .route('/', sandboxAgentRoute);
+
+// ── POST /:id/exec: one routine, two ways to answer ─────────────────────────
+//
+// Defined after the route chain (function declarations are hoisted), next to
+// the other helpers the handlers share.
+
+/**
+ * What one /exec decided: the status the synchronous route answers with, and
+ * its body. A streamed call has sent its 200 before this exists, so it writes
+ * the body alone (streamedExecOutcome).
+ */
+type ExecOutcome = { status: 200 | 404 | 409 | 413 | 502 | 504; body: Record<string, unknown> };
+
+/** The sandbox and command one /exec runs, once the route's guards have passed. */
+type ExecRun = {
+  sbx: { id: string; hostId: string | null; vsockCid: number | null; internalIp: string | null };
+  auth: AuthCtx;
+  id: string;
+  cmd: string[];
+  requestedMs: number;
+};
+
+/**
+ * What only a streamed call changes in the shared routine; the synchronous path
+ * passes none, so its run is exactly what it was.
+ */
+type StreamedExecOpts = {
+  /** Every deadline handed out and whether it moved, for an answer the routine does not give (exec_interrupted). */
+  onDeadline: (timeoutMs: number, clamped: boolean) => void;
+  /** A lost dial later than this after dispatch may have run the command: answer exec_transport, never re-queue. */
+  requeueWithinMs: number;
+  /** The queued row's visibility timeout for its command deadline. */
+  queuedVisibilityS: (queuedTimeoutMs: number) => number;
+};
+
+/**
+ * POST /:id/exec's direct-then-queued run under ONE budget (#336,
+ * src/exec.timeoutcap.test.ts). The synchronous path passes the edge's
+ * (EXEC_REQUEST_BUDGET_MS, stamped when the request was accepted); a streamed
+ * call passes its own (STREAMED_EXEC_BUDGET_MS, stamped when its stream starts).
+ * Every stage below spends what is LEFT of that one budget, whichever it is.
+ *
+ * Returns the outcome; throws only on a fault (the database), which the caller's
+ * error boundary answers.
+ */
+async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, streamed?: StreamedExecOpts): Promise<ExecOutcome> {
+  const { sbx, auth, id, cmd, requestedMs } = run;
+  const { remainingMs } = budget;
+
+  // Accept whatever deadline the caller asked for and bring it inside what is
+  // left of the budget, rather than refusing it. Past the budget the command
+  // is stopped by the guest and answered with the product's own timeout
+  // result; without the clamp the edge would answer instead, with an HTML
+  // page. The lookup and the guards before this have already been paid for, so
+  // this is what the command can actually be given.
+  const { timeoutMs, clamped } = clampExecTimeout(requestedMs, remainingMs());
+  streamed?.onDeadline(timeoutMs, clamped);
+
+  // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
+  if (sbx.internalIp) {
+    // Bump activity BEFORE the call so a long-running exec (heavy CUDA
+    // init, ML inference) is treated as "user is here" by the phantom
+    // reaper even while invm-agent is too busy to answer pingInvm. Without
+    // this, a 90-s torch.cuda.init() returning slowly leads to no activity
+    // bump until completion, and the reaper kills the live sandbox mid-call.
+    bumpActivity(id);   // throttled; covers the reaper's 90s window
+    const dispatchedAt = streamed ? Date.now() : 0;
+    try {
+      const result = await execInvm(sbx.id, cmd, timeoutMs);
+      fireForget('audit', audit(auth, 'sandbox.exec', id, c));
+      return { status: 200, body: { result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) } };
+    } catch (e: any) {
+      // The command ran; its output is over the reply cap. Typed 413, never
+      // the 504 below (it did not time out) and never the queue (it would
+      // run the command a second time).
+      if (isRpcReplyTooLarge(e)) return { status: 413, body: { ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) } };
+      // Fall through to the queued path ONLY on a real vsock failure (CH
+      // crash, agent restart) — i.e. one where the request provably never
+      // reached the guest. A TIMEOUT is the opposite: the command WAS
+      // delivered and may still be running, so re-dispatching it through the
+      // queue executes the payload a SECOND time. Measured in prod
+      // 2026-07-31: one `POST /exec` carrying `setsid nohup cargo test &`
+      // ran twice, 32s apart (the 30s guest deadline + 2s RPC slack), and
+      // took 67s to return a failure it already knew about at 33s. Every
+      // `op='sandbox.exec'` row in host_commands is one of these re-runs,
+      // which is why they are 100% failures.
+      if (!isRetryableExecFailure(e)) {
+        return { status: 504, body: {
+          error: `exec timed out after ${timeoutMs}ms (the command may still be running in the sandbox)`,
+          code: 'exec_timeout',
+          ...clampEcho(clamped, timeoutMs),
+        } };
+      }
+      // A streamed command's connection can drop long after it started (see
+      // STREAMED_REQUEUE_WINDOW_MS): past the window it may have run, so it
+      // is not sent again.
+      const lostAfterMs = streamed ? Date.now() - dispatchedAt : 0;
+      if (streamed && lostAfterMs > streamed.requeueWithinMs) {
+        return { status: 502, body: {
+          error: `exec lost its connection to the sandbox ${Math.round(lostAfterMs / 1000)}s after the command was sent; `
+            + 'the command may still be running in the sandbox, so it was not sent again',
+          code: 'exec_transport',
+          ...clampEcho(clamped, timeoutMs),
+        } };
+      }
+      // Transport failed, so the queue is about to be tried. Re-run the two
+      // front-door guards on an UNCACHED row first. The fallback is for a VM
+      // that is still alive (invm-agent's listener rebinding after a
+      // pause/resume, a host-agent restart); it must not fire for one that is
+      // gone because the sandbox's own lifecycle moved underneath this call.
+      // Prod 2026-09-19, sbx_01M2XADCCGB1EZAH73G4Y4M7F8: DELETE enqueues
+      // sandbox.delete before its transaction commits deleted_at, an exec
+      // landed in that window on a legitimately fresh 'running' row (NOT the
+      // 2026-07-30 stale-cache case), the host answered "guest vsock …
+      // unreachable after 5s: no such file or directory" because the jaildir
+      // was already torn down — and this route then queued a SECOND exec
+      // against a row that had carried deleted_at for 4s. Another 5s dial of
+      // the same missing socket, a host_commands row doomed by construction,
+      // and a cmd_failed page for a sandbox that was deleted on request. The
+      // caller waited 10s for an answer we had at 5s. loadSbx, not
+      // loadSbxCached: a cached hit here would be the very row that let us in.
+      // The narrow by-id read (id, state, internal_ip, deleted_at) under the
+      // same org scope: the guards read only state and deletedAt, and the
+      // full row carries env_vars (Kortix sandboxes: ~175 KB, billed
+      // PlanetScale egress on every fallback).
+      const fresh = await sandboxRunningRowById(auth, id);
+      if (!fresh || fresh.deletedAt) return { status: 404, body: { error: 'sandbox not found', code: 'sandbox_not_found' } };
+      if (fresh.state !== 'running') return { status: 409, body: { error: 'sandbox not running', code: 'sandbox_not_running', state: fresh.state } };
+    }
+  }
+
+  // Fallback: command-queue path (original v1 behavior).
+  //
+  // It shares the SAME budget. Whatever the vsock attempt above spent is
+  // gone, and what remains has to cover the host-agent's dispatch, the
+  // command itself and the response — so the deadline handed to the host is
+  // taken out of the remainder, not restated from the caller's `timeout_ms`.
+  // Re-dispatching a clamped 85s command and then waiting a fresh 85s + 5s
+  // for it is how this path still handed the caller an edge error page with
+  // no error code: the clamp bounded the command, nothing bounded the request.
+  //
+  // The floor is checked against the BUDGET, not the command: a 500 ms
+  // command with 80 s left is exactly what this path is for. Only a request
+  // too close to its deadline to wait for anything is refused here.
+  const queueBudgetMs = remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
+  if (queueBudgetMs < MIN_QUEUED_EXEC_MS) {
+    // Too little left to be worth a second execution of the payload nobody
+    // will be waiting for. Answer with the shape a timed-out exec has always
+    // had, while the answer is still ours to give.
+    return { status: 504, body: {
+      error: `exec exhausted its ${budget.totalMs}ms request budget before the host command queue could run it`,
+      code: 'exec_timeout',
+      ...clampEcho(clamped, timeoutMs),
+    } };
+  }
+  const queuedTimeoutMs = Math.min(timeoutMs, queueBudgetMs);
+  const queuedClamped = queuedTimeoutMs < requestedMs;
+  streamed?.onDeadline(queuedTimeoutMs, queuedClamped);
+  const cmdId = await enqueueHostCommand({
+    hostId: sbx.hostId!,
+    sandboxId: id,
+    op: 'sandbox.exec',
+    payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd, timeoutMs: queuedTimeoutMs },
+    ...(streamed ? { visibilityTimeoutS: streamed.queuedVisibilityS(queuedTimeoutMs) } : {}),
+  });
+  // The insert above is awaited and takes real time (a slow or contended
+  // pool), so the wait is sized from what is left NOW, not from the reading
+  // taken before it: whatever the enqueue cost comes out of the wait, and
+  // the wait still ends by the deadline minus the response reserve.
+  const queuedWaitMs = Math.max(0, Math.min(
+    queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS,
+    remainingMs() - EXEC_RESPONSE_RESERVE_MS,
+  ));
+  const done = await waitForCommand(cmdId, queuedWaitMs, 25);
+  if (!done) return { status: 504, body: { error: 'exec timed out (host agent not responding)' } };
+  await audit(auth, 'sandbox.exec', id, c);
+  return { status: 200, body: { result: done.result, error: done.errorMessage, ...clampEcho(queuedClamped, queuedTimeoutMs) } };
+}
+
+const EXEC_KEEPALIVE_BYTE = new Uint8Array([0x20]);
+
+/** The final body of a stream the drain ended (streamHolds.ts finishStreams). */
+const EXEC_INTERRUPTED_ERROR = 'the control plane restarted while the command ran; it may still be running in the sandbox';
+
+/**
+ * POST /:id/exec for a `timeout_ms` over MAX_EXEC_TIMEOUT_MS (see
+ * STREAMED_EXEC_MAX_MS). Answers 200 at once, then writes:
+ *
+ *   - one space straight away, so the status and headers leave now. That also
+ *     carries them through the proxy's `encode`: a first write this small is
+ *     never compressed, so the response passes through it as written;
+ *   - one space every keepalive, each also bumping the sandbox's activity (the
+ *     phantom reaper's window is 90 s, and the run may last 290 s);
+ *   - exactly one JSON body: the one the synchronous path would have sent, from
+ *     the same routine under a STREAMED_EXEC_BUDGET_MS budget, or, when the
+ *     control plane's drain ends the stream first, exec_interrupted.
+ *
+ * The caller holds the sandbox hold (`releaseHold`, kind exec_stream) taken
+ * before the 200; it is released when the run settles, since the guest RPC is
+ * held until then. The stream is registered with the drain (holdStream) for as
+ * long as the connection is open. Bun's idle timeout on the connection is held
+ * and restored. A client that goes away stops the writes, not the command: as
+ * for a dropped synchronous call, the command runs to its deadline and is
+ * audited.
+ */
+function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
+  // auditSafetyNet (audit.ts) runs when this handler returns, long before the
+  // outcome is known. The call writes its own row once it is.
+  c.set('audited', true);
+  const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+  const deadline = { timeoutMs: 0, clamped: false };
+  let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let tick: ReturnType<typeof setInterval> | undefined;
+  let open = true;
+  let answered = false;
+  let releaseStreamHold: () => void = () => {};
+  // The connection's end: the keepalive stops, the idle timeout goes back, and
+  // the drain stops waiting for it.
+  const end = (failed: boolean) => {
+    open = false;
+    clearInterval(tick);
+    restoreIdle(failed);
+    releaseStreamHold();
+  };
+  const write = (bytes: Uint8Array) => {
+    if (!open || !ctrl) return;
+    try { ctrl.enqueue(bytes); } catch { open = false; }
+  };
+  // The one JSON body this stream ends with; whichever comes first wins.
+  const answer = (out: Record<string, unknown>) => {
+    if (answered) return;
+    answered = true;
+    let json: string;
+    try { json = JSON.stringify(out); } catch { json = JSON.stringify({ error: 'the exec result could not be encoded', code: 'internal' }); }
+    write(new TextEncoder().encode(json));
+    if (open && ctrl) { try { ctrl.close(); } catch { /* the client went away */ } }
+    end(false);
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      ctrl = controller;
+      write(EXEC_KEEPALIVE_BYTE);
+      tick = setInterval(() => {
+        try { bumpActivity(run.id); } catch { /* never at the cost of the keepalive */ }
+        write(EXEC_KEEPALIVE_BYTE);
+      }, streamedExecKeepaliveMs());
+      // A deploy's drain asks for the answer now: the command may still be
+      // running, and the caller is told so, typed, before the process exits.
+      releaseStreamHold = holdStream(() => {
+        if (answered) return;
+        auditStreamedExecFailure(c, run.id, 'exec_interrupted');
+        answer({ error: EXEC_INTERRUPTED_ERROR, code: 'exec_interrupted', ...clampEcho(deadline.clamped, deadline.timeoutMs) });
+      });
+      // Not awaited: start() returns at once, so the stream is readable while
+      // the command runs, and each write above goes out as it is made.
+      const opts: StreamedExecOpts = {
+        onDeadline: (timeoutMs, clamped) => { deadline.timeoutMs = timeoutMs; deadline.clamped = clamped; },
+        requeueWithinMs: STREAMED_REQUEUE_WINDOW_MS,
+        queuedVisibilityS: streamedQueuedVisibilityS,
+      };
+      void streamedExecOutcome(c, run, opts)
+        .catch((): { status: number; body: Record<string, unknown> } => ({ status: 500, body: { error: 'internal error', code: 'internal' } }))
+        .then(({ status, body }) => {
+          if (answered) return;   // the drain answered first; the caller has its answer
+          if (status === 200) { answer(body); return; }
+          // Its status is overtaken by the stream's 200, so the body keeps its
+          // `code`: the one the route set, or the status-derived one
+          // ensureErrorCode (apiError.ts) adds to a synchronous answer that had none.
+          const code = typeof body.code === 'string' ? body.code : deriveErrorCode(status);
+          // A 409 is a refusal that changed nothing; auditSafetyNet records none for it either.
+          if (status !== 409) auditStreamedExecFailure(c, run.id, code);
+          answer({ ...body, code });
+        })
+        .finally(releaseHold);
+    },
+    cancel() { end(true); },
+  });
+  return new Response(stream, { status: 200, headers: {
+    'content-type': 'application/json',
+    // no-transform: an intermediary that compresses holds what it compresses,
+    // and a keepalive held in a compressor keeps nothing alive downstream.
+    'cache-control': 'no-store, no-transform',
+    'x-pt-exec-streamed': '1',
+  } });
+}
+
+/**
+ * The row the synchronous path gets from the safety net for a failed call,
+ * under this route's own action.
+ */
+function auditStreamedExecFailure(c: any, id: string, code: string): void {
+  fireForget('audit', writeAudit(c, 'sandbox.exec', {
+    resourceType: 'sandbox', resourceId: id, status: 'error', metadata: { code, streamed: true }, sync: false,
+  }));
+}
+
+/**
+ * A streamed exec's outcome: the routine's, under the streamed budget, or, on a
+ * fault, what apiOnError (the boundary a synchronous call would have reached)
+ * answers. Never rejects.
+ */
+async function streamedExecOutcome(c: any, run: ExecRun, opts: StreamedExecOpts): Promise<{ status: number; body: Record<string, unknown> }> {
+  try {
+    return await runExecUnderBudget(c, run, execBudget(Date.now(), STREAMED_EXEC_BUDGET_MS), opts);
+  } catch (e) {
+    let status = 500;
+    let body: Record<string, unknown> = { error: 'internal error', code: 'internal' };
+    try {
+      // The handler's context has already answered: a header set on it would
+      // re-wrap the response whose body is being sent. So the boundary gets the
+      // request and the auth, and builds its answer on a context of its own.
+      const own = {
+        req: c.req,
+        get: (k: string) => c.get(k),
+        header: () => {},
+        json: (o: unknown, s?: number) => new Response(JSON.stringify(o), { status: s ?? 200 }),
+      };
+      const res = await apiOnError(e, own);
+      const parsed = await res.json();
+      status = res.status;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
+    } catch { /* keep the generic body */ }
+    return { status, body };
+  }
+}
 
 // Thin shim over the central helper so ~28 call-sites keep their shape.
 // Hot-path events (exec/run_code/rename — the ones already fireForget'd

@@ -374,6 +374,38 @@ describe('an over-budget exec deadline is sent, not refused, and the clamp is re
   });
 });
 
+// Since 2026-12-05 the API answers an exec whose timeout_ms is over
+// MAX_EXEC_TIMEOUT_MS as a stream: 200 at once, a space every 15 s while the
+// command runs, then the JSON body (header x-pt-exec-streamed: 1). JSON allows
+// leading whitespace, so the SDK reads it like any other answer — pinned here
+// so a stricter parser cannot creep in.
+describe('a streamed exec answer (keepalive whitespace, then JSON)', () => {
+  const streamed = (...chunks: string[]) => new Response(new ReadableStream<Uint8Array>({
+    async start(c) {
+      for (const chunk of chunks) { c.enqueue(new TextEncoder().encode(chunk)); await new Promise((r) => setTimeout(r, 5)); }
+      c.close();
+    },
+  }), { status: 200, headers: { 'content-type': 'application/json', 'x-pt-exec-streamed': '1' } });
+
+  test('parses as the result', async () => {
+    const { dn, calls } = client(() => streamed(' ', ' ', ' ', JSON.stringify({ result: { ok: true, stdout: 'done\n', exit_code: 0 } })));
+    const r = await new Sandbox(dn, 'sbx_1').sh('sleep 100; echo done', { timeoutMs: 150_000 });
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(150_000);
+    expect(r.stdout).toBe('done\n');
+    expect(r.exit_code).toBe(0);
+    expect(r.timeout_ms_clamped).toBeUndefined();
+  });
+
+  test('an error in the body is thrown with the body attached', async () => {
+    const { dn } = client(() => streamed(' ', JSON.stringify({ error: 'the command ran, but its output … is larger', code: 'output_too_large', max_bytes: 16777216 })));
+    let err: unknown;
+    try { await new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'yes'], { timeoutMs: 150_000 }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect((err as PlatinumError).code).toBe('exec_failed');
+    expect(((err as PlatinumError).body as any).code).toBe('output_too_large');
+  });
+});
+
 describe('exec / runCode', () => {
   test('normalizes missing stdout/stderr and exposes check()', async () => {
     const { dn } = client(() => json(200, { result: { ok: true, exit_code: 0 } }));
