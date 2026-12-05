@@ -94,7 +94,7 @@ test('cap 0 disables the gate outright', async () => {
   expect(spawnAdmissionCounters().shed).toBe(0);
 });
 
-// ComputeSDK's daily benchmark: 100 creates at once from one runner, against one
+// A benchmark client's daily benchmark: 100 creates at once from one runner, against one
 // control plane. The cap here is whatever the test's request pool allows
 // (PT_SPAWN_TX_MAX is clamped below it; 6 slots on the default pool of 8, 22 on
 // prod's 24). With ~50 ms bodies even 6 slots drain 100 creates in under a

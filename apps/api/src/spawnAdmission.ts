@@ -46,7 +46,7 @@ const POOL_RESERVE = 2;
 /**
  * Bounded waiter queue — an unbounded one converts concurrency into memory.
  *
- * Sized for one client's burst on one control plane. ComputeSDK's daily
+ * Sized for one client's burst on one control plane. A benchmark client's daily
  * benchmark opens 100 creates at once from one runner; at the old 64, the 23rd
  * to 86th waited and the rest were shed at once (503 spawn_busy), each retried
  * by the SDK after a spread Retry-After, which is the benchmark's p95. A waiter

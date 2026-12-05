@@ -13,7 +13,7 @@
    "n_before": 1,
    "n_after": 1,
    "where": "local",
-   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) bun test ~/dev/csdk-bench/measure/spawn_measure.test.ts (drives orgSpawnLimits + spawnAdmit as spawnThrottled does, and withSpawnSlot with 50 ms bodies, PT_SPAWN_TX_MAX 22 clamped to the test pool's 6 slots; org override spawnIpBurst 50 / spawnIpRatePerS 1, burst room as spawnBurstQueue passes it): main df4edce6d refused 20 (the override is ignored), this branch ec7d7184d refused 0; an org with no override is refused 20 on both"
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) bun test ~/dev/sbx-bench/measure/spawn_measure.test.ts (drives orgSpawnLimits + spawnAdmit as spawnThrottled does, and withSpawnSlot with 50 ms bodies, PT_SPAWN_TX_MAX 22 clamped to the test pool's 6 slots; org override spawnIpBurst 50 / spawnIpRatePerS 1, burst room as spawnBurstQueue passes it): main df4edce6d refused 20 (the override is ignored), this branch ec7d7184d refused 0; an org with no override is refused 20 on both"
   },
   {
    "name": "creates shed with 503 spawn_busy at the spawn slots, of 100 sent at once, for an org with spawnBurstQueue",
@@ -23,7 +23,7 @@
    "n_before": 3,
    "n_after": 3,
    "where": "local",
-   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) bun test ~/dev/csdk-bench/measure/spawn_measure.test.ts (drives orgSpawnLimits + spawnAdmit as spawnThrottled does, and withSpawnSlot with 50 ms bodies, PT_SPAWN_TX_MAX 22 clamped to the test pool's 6 slots; org override spawnIpBurst 50 / spawnIpRatePerS 1, burst room as spawnBurstQueue passes it): main df4edce6d shed 30, 30, 30; this branch shed 0, 0, 0 with burst room and 30, 30, 30 without it (the default is unchanged)"
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) bun test ~/dev/sbx-bench/measure/spawn_measure.test.ts (drives orgSpawnLimits + spawnAdmit as spawnThrottled does, and withSpawnSlot with 50 ms bodies, PT_SPAWN_TX_MAX 22 clamped to the test pool's 6 slots; org override spawnIpBurst 50 / spawnIpRatePerS 1, burst room as spawnBurstQueue passes it): main df4edce6d shed 30, 30, 30; this branch shed 0, 0, 0 with burst room and 30, 30, 30 without it (the default is unchanged)"
   },
   {
    "name": "creates refused (429) of 40 sent at once from one IP, body failing validation",
@@ -39,7 +39,7 @@
    "before": 5476,
    "n_before": 40,
    "where": "dev",
-   "source": "computesdk/benchmarks benchmarks/sandbox/tti.bench.ts --provider platinum (@computesdk/platinum 1.0.5, image node:22) --iterations 40 --concurrency 40 --no-ingest, 2026-12-04 ~20:52Z: p50 3537, p95 5476, max 8413; CP journal 20:53:50-20:54:12 for the split-probe burst: POST /v1/sandboxes 40x201 and 22x429"
+   "source": "an external TTI benchmark harness (tti.bench.ts, image node:22) --iterations 40 --concurrency 40 --no-ingest, 2026-12-04 ~20:52Z: p50 3537, p95 5476, max 8413; CP journal 20:53:50-20:54:12 for the split-probe burst: POST /v1/sandboxes 40x201 and 22x429"
   }
  ],
  "tests": [
@@ -99,7 +99,7 @@
    "why": "the release gate runs on staging's head; this PR is not on staging yet"
   },
   {
-   "what": "TTI of a 100-sandbox burst from one IP with the ComputeSDK org's override",
+   "what": "TTI of a 100-sandbox burst from one IP with the client org's override",
    "why": "needs the change deployed and the override set; Dev's org pool (96 GB, 50 in flight) caps a burst at 40"
   }
  ],
