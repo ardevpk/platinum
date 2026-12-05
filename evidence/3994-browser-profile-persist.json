@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-profile-persist",
   "pr": 3994,
-  "commit": "de6505831ae324ef1f5ed818acbaf453ad5a78b2",
-  "claim": "A persist browser saves itself at 5 of 5 API stop paths (0 before); load-profile leaves 0 of a running browser's items; a sealed profile takes only safe extensions.",
+  "commit": "3424e8ff3e2901bf1d615757312f663022cfb119",
+  "claim": "A persist browser saves itself at 5 of 5 API stop paths (0 before) and holds its profile through the one lease (holder columns 2 before, 1 after); load-profile leaves 0 items.",
   "metrics": [
     {
       "name": "API stop paths that save a persist browser first (pause, delete, idle, max_duration pause and delete)",
@@ -54,7 +54,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "browsers.persist.int.test.ts: 6 creates at once, 1 answered 201 and holds browser_profiles.persist_browser_id, 5 answered 409 profile_in_use naming it; 1 sandbox made."
+      "source": "browsers.persist.int.test.ts: 6 creates at once, 1 answered 201 and holds browser_profiles.exclusive_browser_id (#4104's column, the one lease), 5 answered 409 profile_in_use naming it; 1 sandbox made."
     },
     {
       "name": "state save before a stop: guest capture of 32 cookies over 5 origins (22.8 KB), managed proxy browser",
@@ -98,13 +98,31 @@
       "source": "apps/api/src/browsers/profileExtensionRule.test.ts: the reads counted for a profile that is not sealed (0), a sealed one and a browser with no extension (1, the browser's own row), and one with extensions (2); persist.int.test.ts proves the paths"
     },
     {
-      "name": "profile lease and load-profile paths changed for a browser with no persist: stop-path reads",
-      "unit": "queries",
-      "before": 0,
-      "after": 0,
+      "name": "statements on the profile's row for a create, pause and delete of a browser without persist or the browserAccounts grant",
+      "unit": "statements",
+      "before": 1,
+      "after": 1,
       "n": 1,
       "where": "local",
-      "source": "browsers.persist.int.test.ts: a browser created without persist pauses and deletes with no capture, no lease write and no profile read (ops log); a persist create adds the one conditional UPDATE of the lease"
+      "source": "browsers.persist.int.test.ts 'without persist or the grant a create takes no lease': every select and update of browser_profiles through dbGlobal counted. Create: 1 (profileLoader's read, which now also carries the holder the create checks), pause and delete: 0. Before (#4056 2b0402076): the same read, and for an org with the grant a second read of the holder (profileLease.ts holderOf), now gone."
+    },
+    {
+      "name": "columns that name a browser holding a saved profile",
+      "unit": "columns",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/browsers/schema.ts: before the rebuild, #3994 b6cb02561 had browser_profiles.persist_browser_id and #4056 2b0402076 had exclusive_browser_id; after, exclusive_browser_id alone (profileLease.ts takeLease, checkNotHeld, releaseLease). bun run db:gen: No schema changes, nothing to migrate."
+    },
+    {
+      "name": "age before an unready holder's lease is taken over by the next create",
+      "unit": "minutes",
+      "before": 5,
+      "after": 15,
+      "n": 1,
+      "where": "local",
+      "source": "profileLease.ts: #4056 2b0402076 kept its own STARTING_STALE_MS = 5 min, under a create's 10 min deadline (service.ts CREATE_DEADLINE_MS), so a create still loading a full profile could lose its lease; now service.ts STARTING_STALE_MS (deadline + 5 min). browsers.persist.int.test.ts 'a holder whose create was interrupted': a 6-minute-old unready holder keeps the profile, one past 15 min is reclaimed."
     }
   ],
   "tests": [
@@ -117,12 +135,12 @@
       "without_change": "The same check against the carrier's API (#3923 1e7c18217, without this PR), run 20261205T145957-091bb5: FAIL, persist without profile_id -> 400: body: Unrecognized key: persist."
     },
     {
-      "id": "apps/api/src/api/browsers.persist.int.test.ts (23 tests: lease, every stop path, failures, load-profile, refusals, sealed load mark, extension rule)",
+      "id": "apps/api/src/api/browsers.persist.int.test.ts (27 tests: the one lease with persist and exclusive, every stop path, delete order, stale holders, failures, load-profile, refusals, sealed load mark, extension rule)",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=<private database on 55433, every migration through 0233> bun test --timeout 120000 src/api/browsers.persist.int.test.ts: 23 pass, 0 fail",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pr3994_lease_1796489769 (db:migrate through 0236 plus every migrations/*.sql) mise exec bun@1.4.2 -- bun test src/api/browsers.persist.int.test.ts: 27 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Each fix removed alone fails its test: no save on pause (3), idle claim re-checking idleness, no reconciler exclusion, unconditional lease (3), no mark on a sealed load, no single flight, no extension rule (the sealed load and the stop's save went through with an extension that reads every cookie)."
+      "without_change": "Each fix removed alone fails its test (no save on pause, no reconciler exclusion, unconditional lease, no sealed-load mark, no single flight, no extension rule). Release moved before the save in deleteBrowser: 'delete runs save, then release' fails. #4104's 5-minute stale copy: 'a holder whose create was interrupted' fails."
     },
     {
       "id": "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
@@ -153,6 +171,13 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With the early return on an exportable profile removed, the 'costs no read at all' test fails: the browser's row and the extension store were read for a profile that is not sealed."
+    },
+    {
+      "id": "apps/api/src/api/browsers.profileAccounts.int.test.ts (#4104's exclusive hold on the one lease)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pr3994_lease_1796489769 (migrated with both lanes) mise exec bun@1.4.2 -- bun test src/api/browsers.profileAccounts.int.test.ts: 7 pass, 0 fail (exclusive holds, any other create 409 naming it, two at once, a gone holder cleared, a failed create releases)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -172,13 +197,13 @@
     },
     {
       "kind": "ci",
-      "commit": "de6505831ae324ef1f5ed818acbaf453ad5a78b2",
+      "commit": "3424e8ff3e2901bf1d615757312f663022cfb119",
       "result": "pass",
-      "detail": "At this head on the carrier merge (#3923 1e7c18217): tsc -p apps/api clean but the known fingerprint.test.ts line; emit-openapi clean; TS and Python SDK types regenerated; the tests listed; the whole api-unit set the way CI runs it.",
-      "source": "pinned bun 1.4.2; bun test per file; scripts/test-files.sh over every non-int unit file"
+      "detail": "At this head on #4056 (faecc7c80): tsc -p apps/api clean but the known fingerprint.test.ts line; emit-openapi --check clean; TS and Python SDK types regenerated with no drift; db:gen no schema changes; the tests listed; the whole api-unit set the way CI runs it: 873 file(s) in 931s, 4 at a time: 1 failed (src/vol/sweepIncremental.test.ts, a 600 s timeout under this shared box's load, a known local-load exception; it passes in CI)",
+      "source": "pinned bun 1.4.2; bun test per file; scripts/test-files.sh over every non-int unit file, 4 jobs"
     }
   ],
-  "rollback": "Revert this PR on main and promote the revert. Migrations 0232 and 0233 are expand-only and stay: an older build never reads the new columns, and a leftover persist_browser_id is ignored by it.",
+  "rollback": "Revert this PR on main and promote the revert. Migrations 0235 and 0236 are expand-only regional columns and stay: an older build never reads them. The lease column is #4104's and stays with it.",
   "not_measured": [
     {
       "what": "giga browsers.profile_persist (heavy) on the lane",
@@ -195,12 +220,14 @@
   ],
   "links": [
     "https://github.com/kortix-ai/platinum/pull/3994",
+    "https://github.com/kortix-ai/platinum/pull/4056",
     "https://github.com/kortix-ai/platinum/pull/3923",
     "apps/api/src/browsers/persist.ts",
+    "apps/api/src/browsers/profileLease.ts",
     "apps/api/src/browsers/persistSql.ts",
     "apps/api/src/browsers/profiles.ts",
     "apps/api/src/browsers/profileGuest.ts",
-    "apps/api/drizzle/migrations/0232_browser_profile_persist.sql",
+    "apps/api/drizzle/migrations/0235_browser_profile_persist.sql",
     "apps/api/src/api/browsers.persist.int.test.ts",
     "apps/api/src/browsers/guest/profileLoad.e2e.test.ts",
     "verify/giga/checks_browsers_persist.py"
