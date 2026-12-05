@@ -64,6 +64,22 @@ async function open(path) {
   return { ws, send, wait, close: () => ws.close() };
 }
 
+/** Runs in the page: how many RGBA bytes differ between two base64 PNGs (-1: other sizes). */
+async function pngDiff(a, b) {
+  const px = async (d) => {
+    const bytes = Uint8Array.from(atob(d), (ch) => ch.charCodeAt(0));
+    const bm = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const cv = new OffscreenCanvas(bm.width, bm.height), g = cv.getContext('2d');
+    g.drawImage(bm, 0, 0);
+    return { w: bm.width, h: bm.height, p: g.getImageData(0, 0, bm.width, bm.height).data };
+  };
+  const [x, y] = [await px(a), await px(b)];
+  if (x.w !== y.w || x.h !== y.h) return -1;
+  let n = 0;
+  for (let i = 0; i < x.p.length; i++) if (x.p[i] !== y.p[i]) n++;
+  return n;
+}
+
 (async () => {
   const out = { port, steps: {}, errors: {} };
   const path = pub ? null : await browserPath();
@@ -116,6 +132,16 @@ async function open(path) {
   await sleep(1000);
   await step('screenshot_viewport', samples, () => c.send('Page.captureScreenshot', {}, s));
   await step('screenshot_viewport_fast', samples, () => c.send('Page.captureScreenshot', { optimizeForSpeed: true }, s));
+  // Straight to Chromium only (the proxy may add optimizeForSpeed to the first): the RGBA bytes that
+  // differ between two captures of the page, decoded in the page itself; -1 when their sizes differ.
+  // Two plain captures are the control (a page that moves differs by itself).
+  const diff = (a, b) => c.send('Runtime.evaluate', { expression: `(${pngDiff.toString()})(${JSON.stringify(a)}, ${JSON.stringify(b)})`, awaitPromise: true, returnByValue: true }, s, 60000)
+    .then((r) => { if (!r.result || typeof r.result.value !== 'number') throw new Error('no diff'); return r.result.value; });
+  const shot = (p) => c.send('Page.captureScreenshot', p, s).then((r) => r.data);
+  if (port === CHROMIUM) {
+    await step('png_diff_control', 3, async () => diff(await shot({}), await shot({})));
+    await step('png_diff_fast', 3, async () => diff(await shot({}), await shot({ optimizeForSpeed: true })));
+  }
   await step('a11y_full_tree', samples, () => c.send('Accessibility.getFullAXTree', {}, s, 60000));
   await step('new_tab', samples, async () => {
     const t0 = now();
@@ -135,6 +161,15 @@ async function open(path) {
   };
   await step('screenshot_full', fullSamples, () => full({}));
   await step('screenshot_full_fast', fullSamples, () => full({ optimizeForSpeed: true }));
+  if (port === CHROMIUM) {
+    const fullShot = async (extra) => {
+      const lm = await c.send('Page.getLayoutMetrics', {}, s);
+      const clip = { x: 0, y: 0, width: lm.cssContentSize.width, height: lm.cssContentSize.height, scale: 1 };
+      return (await c.send('Page.captureScreenshot', { clip, captureBeyondViewport: true, ...extra }, s, 180000)).data;
+    };
+    await step('png_diff_full_control', 2, async () => diff(await fullShot({}), await fullShot({})));
+    await step('png_diff_full_fast', 2, async () => diff(await fullShot({}), await fullShot({ optimizeForSpeed: true })));
+  }
   await c.send('Target.closeTarget', { targetId }).catch(() => {});
   c.close();
   process.stdout.write(JSON.stringify(out) + '\n');

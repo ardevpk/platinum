@@ -4,14 +4,24 @@
 // it back anyway; every event, and an answer the filter waits to read, are read as before, so a
 // cookie is still cut. Over real sockets: a fake Chromium on one side, a raw client on the other.
 
-import { afterEach, expect, test } from 'bun:test';
+import { afterAll, afterEach, expect, test } from 'bun:test';
 import { createServer, connect, type Socket } from 'node:net';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// A private context (the login component's, credentialGuest.ts): its id is a file in this directory.
+const privateDir = mkdtempSync(join(tmpdir(), 'pt-action-speed-private-'));
+process.env.PT_CDP_PRIVATE_DIR = privateDir;
+const PRIV = 'ABCDEF0123456789ABCDEF0123456789';
+writeFileSync(join(privateDir, PRIV), '');
+afterAll(() => rmSync(privateDir, { recursive: true, force: true }));
 
 type Target = { targetId?: string; type?: string; url?: string };
 type Watch = (port: number, onReady: () => void, onLost: (why: string) => void) => { targets: Map<string, Target>; close(): void };
 const filter = require('./cdp-filter.cjs') as {
   relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void, opts?: { watch?: Watch; prove?: () => Promise<boolean>; fastAnswers?: boolean }): void;
-  answerPassesAsIs(payload: Buffer): boolean;
+  answerPassesAsIs(payload: Buffer, hidden?: Set<string>): boolean;
   event(text: string, sessions: Map<string, Target>): string | null;
 };
 const SECRET = 'sid=s3cr3t-session-value';
@@ -107,6 +117,28 @@ test('answerPassesAsIs: a data-only answer, and nothing else', () => {
   for (const s of no) expect([s, filter.answerPassesAsIs(Buffer.from(s))]).toEqual([s, false]);
   // Every one it lets through is one event() hands back unchanged.
   for (const s of yes) expect(filter.event(s, new Map())).toBe(s);
+  // An answer on a private target's session (hidden) is read, and dropped there; another session's is not.
+  expect(filter.answerPassesAsIs(Buffer.from(yes[1]), new Set(['S1A']))).toBe(false);
+  expect(filter.answerPassesAsIs(Buffer.from(yes[1]), new Set(['S1B']))).toBe(true);
+  expect(filter.answerPassesAsIs(Buffer.from(yes[0]), new Set(['S1A']))).toBe(true);
+});
+
+test('relay with fastAnswers: a data-only answer on a private target\'s session is dropped, as it is without', async () => {
+  for (const fast of [false, true]) {
+    const r = await rig(fast);
+    // Chromium auto-attaches the connection to a private target: the filter hides it and detaches it.
+    r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'H1', targetInfo: { targetId: 'P1', type: 'page', url: 'about:blank', browserContextId: PRIV }, waitingForDebugger: false } })));
+    await until(() => r.framesAtChromium().length >= 1);
+    const own = JSON.parse(r.framesAtChromium()[0].payload.toString());
+    expect(own).toMatchObject({ method: 'Target.detachFromTarget', params: { sessionId: 'H1' } });
+    // Its own command answered (nothing of the filter's is outstanding), then two data-only answers.
+    r.chromium.write(wsFrame(1, JSON.stringify({ id: own.id, result: {} })));
+    r.chromium.write(wsFrame(1, JSON.stringify({ id: 7, result: { data: 'A'.repeat(4096) }, sessionId: 'H1' })));
+    r.chromium.write(wsFrame(1, JSON.stringify({ id: 8, result: { data: 'B'.repeat(4096) }, sessionId: 'S2' })));
+    await until(() => r.framesAtClient().length >= 1);
+    await Bun.sleep(50);
+    expect([fast, r.framesAtClient().map((f) => JSON.parse(f.payload.toString()).id)]).toEqual([fast, [8]]);
+  }
 });
 
 test('relay with fastAnswers: a large answer passes byte for byte, and a cookie event is still cut', async () => {

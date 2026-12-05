@@ -127,9 +127,11 @@
 //    then encodes the PNG with its fast zlib setting. The pixels are the same, the file is larger,
 //    and the capture takes about half as long (Dev, 2026-12-05: a 1280x720 Wikipedia viewport,
 //    336 -> 164 ms in the guest; a full page, 1499 -> 886 ms). A client that names either keeps
-//    what it asked for. Nothing a page can see changes. A console_events browser (relayed byte
-//    for byte) is left as it is. A restricted browser's filter passes Chromium's answers on
-//    without reading them (cdp-filter.cjs answerPassesAsIs): it reads every event as before.
+//    what it asked for. Nothing a page can see changes. A console_events browser's own captures
+//    are left as asked (it is relayed byte for byte, part 4). A restricted browser's filter passes
+//    a data-only answer (a screenshot's: one base64 string) on without parsing it
+//    (cdp-filter.cjs answerPassesAsIs); every other message is read as before. A live image's
+//    proxy runs with the builder's env, so it reads the create's setting at the release (liveOpts).
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -706,8 +708,10 @@ const FIRST_ID = 2e9, LAST_ID = 2 ** 31 - 1;
  *  MAX_CLIENT_MESSAGE); from Chromium, what the edge relays to a client (128 MiB), so a message the
  *  edge would refuse is not held in full first. PT_PROXY_MAX_MESSAGE_DOWN: tests set it lower. */
 const MAX_MESSAGE = 256 * 1024 * 1024;
-/** Part 8: read once, at the proxy's start (a restored guest starts it with the create's env). */
-const ACTION_SPEED = process.env.PT_BROWSER_ACTION_SPEED === '1';
+/** Part 8, read at each client: the create's env (a guest restored from the template's image exports
+ *  it before this starts: image.ts CAPTURE_HOLD), or for a live image, whose proxy runs with the
+ *  builder's env, the create's options the supervisor wrote at the release (liveOpts). */
+const actionSpeed = () => process.env.PT_BROWSER_ACTION_SPEED === '1' || (LIVE && liveOpts().PT_BROWSER_ACTION_SPEED === '1');
 /** Part 8: a PNG capture that names no optimizeForSpeed gets it; null when nothing is to change. */
 function fastShot(m) {
   if (!m || m.method !== 'Page.captureScreenshot') return null;
@@ -793,6 +797,7 @@ const FLUSH = 'function (k, n) { const q = this(k); if (Array.isArray(q)) for (c
  *  request written) and answers the client's Runtime.enable on pages, frames and workers itself
  *  (part 4). Chromium's handshake answer goes on as it is; any error closes both. */
 function hide(c, u, first) {
+  const speed = actionSpeed();
   const sessions = new Map(), mine = new Map(), worlds = new Map();
   let next = FIRST_ID, gen = 0;
   const close = (e) => { if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG); c.destroy(); u.destroy(); };
@@ -889,7 +894,7 @@ function hide(c, u, first) {
     const text = p.toString();
     let m = null;
     if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)
-      || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"')) || (ACTION_SPEED && text.includes('"Page.captureScreenshot"'))) {
+      || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"')) || (speed && text.includes('"Page.captureScreenshot"'))) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
     }
     // A mouse's pressure (part 6): a press with no force of the client's own goes on with a mouse's.
@@ -897,7 +902,7 @@ function hide(c, u, first) {
       m.params.force = MOUSE_FORCE;
       p = Buffer.from(JSON.stringify(m));
     }
-    const shot = ACTION_SPEED && fastShot(m);
+    const shot = speed && fastShot(m);
     if (shot) { const b = Buffer.from(JSON.stringify(shot)); return write(u, c, frameHead(op, b.length, true), b); }
     const s = m && sessions.get(m.sessionId), q = (m && m.params) || {};
     if (s) {
@@ -1061,13 +1066,13 @@ srv.on('upgrade', async (q, c, head) => {
     u.setNoDelay(true); c.setNoDelay(true);
     u.write(req + '\r\n');
     if (events) {
-      if (f) return f.relay(c, u, head, log, { fastAnswers: ACTION_SPEED });
+      if (f) return f.relay(c, u, head, log, { fastAnswers: actionSpeed() });
       if (head && head.length) u.write(head);
       return void (u.pipe(c), c.pipe(u));
     }
     if (!f) return hide(c, u, head);
     const [a, b] = require('stream').duplexPair();
-    f.relay(c, a, head, log, { fastAnswers: ACTION_SPEED });
+    f.relay(c, a, head, log, { fastAnswers: actionSpeed() });
     hide(b, u);
   });
 });

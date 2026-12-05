@@ -598,8 +598,9 @@ function scrub(v) {
  *  remote object (the things event() cuts or tracks): its only value is one base64 string, which
  *  has no quote in it, and nothing follows it but the session id. Any other message (an event, an
  *  answer with another key, anything off by one byte) is read as before, and so is an answer this
- *  filter waits for (historyAnswer: the relay checks that first). */
-function answerPassesAsIs(payload) {
+ *  filter waits for (historyAnswer: the relay checks that first), and an answer on a session in
+ *  `hidden` (a private target's, which privateMessage drops whatever it holds). */
+function answerPassesAsIs(payload, hidden) {
   const head = '{"id":';
   if (payload.length < 32) return false;
   for (let k = 0; k < head.length; k++) if (payload[k] !== head.charCodeAt(k)) return false;
@@ -614,7 +615,10 @@ function answerPassesAsIs(payload) {
   // One plain string up to that quote: no escape in it (a backslash could hide the quote's end).
   const bs = payload.indexOf(0x5c, from);
   if (bs >= 0 && bs < q) return false;
-  return /^\}\}$|^\},"sessionId":"[A-Za-z0-9]{1,64}"\}$/.test(payload.subarray(q + 1).toString('latin1'));
+  // What may follow the string: '}}', or '},"sessionId":"<1-64>"}' (81 bytes at most).
+  if (payload.length - q > 82) return false;
+  const t = /^\}\}$|^\},"sessionId":"([A-Za-z0-9]{1,64})"\}$/.exec(payload.subarray(q + 1).toString('latin1'));
+  return !!t && !(t[1] !== undefined && hidden && hidden.has(t[1]));
 }
 
 /** A Chromium message about a private context (header): null to drop it, a cut answer's text,
@@ -1042,7 +1046,7 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
   // With action speed (answerPassesAsIs), an answer this connection does not wait to read goes on
   // unread: event() hands every answer back as it came, so reading it only cost the time.
   const fromServer = reader(false, (kind, payload, single) => {
-    if (opts.fastAnswers && !st.asked.size && !st.own.size && !st.objectAsks.size && !st.isolatedAsks.size && answerPassesAsIs(payload)) return toClient(single ? [single] : frame(kind, payload, false));
+    if (opts.fastAnswers && !st.asked.size && !st.own.size && !st.objectAsks.size && !st.isolatedAsks.size && answerPassesAsIs(payload, st.hiddenSessions)) return toClient(single ? [single] : frame(kind, payload, false));
     const text = payload.toString('utf8');
     if (st.asked.size) historyAnswer(text, st);
     const out = event(text, st.sessions, st);

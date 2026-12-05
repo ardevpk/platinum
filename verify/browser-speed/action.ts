@@ -27,20 +27,27 @@
 //
 // and the hops each crosses: client_rtt.tcp (TCP connect to the browser's preview host), and, from an
 // exec in the guest (guest.cjs), the same CDP steps straight to Chromium (guest.direct.*) and through
-// the CDP proxy (guest.proxy.*). Writes <out>/action-<config>.json and appends to <out>/action.md.
+// the CDP proxy (guest.proxy.*). Writes <out>/action-<config>.json (stats and every sample) and
+// appends its log to <out>/action.log.
 //
-// --swap <dir> (an A/B before a deploy): the guest's CDP proxy (and a restricted browser's filter)
-// is replaced by <dir>/cdp-proxy.cjs (and <dir>/cdp-filter.cjs) with PT_BROWSER_ACTION_SPEED=1 in its
-// env, and restarted, before the steps run; --swap original puts the guest's own back. The guest's
-// own files are kept beside them the first time. Use it with --browser-id to run both arms on one
-// browser, alternately.
+// --swap <dir> (an A/B before a deploy): the guest's CDP proxy (and its stealth.cjs, and a restricted
+// browser's filter) is replaced by <dir>/cdp-proxy.cjs (<dir>/stealth.cjs when there is one, and
+// <dir>/cdp-filter.cjs) with PT_BROWSER_ACTION_SPEED=1 in its env (--swap-flag 0: without it), and
+// restarted, before the steps run; --swap original puts the guest's own back. The guest's own files
+// are kept beside them the first time.
+//
+// --ab <arm>=<dir>:<0|1>,... [--rounds 2] (the A/B this bench was written for): each config's one
+// browser runs every arm, swapped in as --swap does (<dir> may be "original"; :1 sets the flag), in
+// --rounds rounds of --samples/--rounds tries, the arms' order reversed every other round (ABC CBA),
+// so a drift of the host, the network or this machine lands on every arm alike. Writes
+// <out>/action-<config>-<arm>.json per arm with every sample kept (`samples`), and the stats over all.
 //
 // Each browser is tagged metadata.pt_action_speed=<run>, created with max_duration_minutes 120 and
 // on_expire "delete", deleted in a finally, and the tag is listed at the end to prove it empty.
 // A cdp_url or live-link URL never reaches a log.
 
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
-import { mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
@@ -156,6 +163,14 @@ async function closeBlankTabs(url: string): Promise<void> {
 
 type Steps = Record<string, Stat>;
 interface Opts { samples: number; steps: Set<string> | null; country: string; run: string; label: string }
+/** Every sample behind a Steps' stats, kept for the A/B's pooled numbers and the evidence. */
+const RAW = new WeakMap<Steps, Record<string, number[]>>();
+const rawOf = (out: Steps) => { let r = RAW.get(out); if (!r) RAW.set(out, (r = {})); return r; };
+/** One step's stats, its samples kept beside them. */
+function put(out: Steps, name: string, a: number[], errors = 0): Stat {
+  rawOf(out)[name] = [...a];
+  return (out[name] = stat(a, errors));
+}
 
 /** A step's own measure of one try (a split inside it), instead of the try's whole duration. */
 class Split { readonly ms: number; constructor(ms: number) { this.ms = ms; } }
@@ -169,7 +184,7 @@ async function sample(out: Steps, name: string, n: number, fn: (i: number) => Pr
     try { const v = await fn(i); a.push(v instanceof Split ? v.ms : now() - t0); }
     catch (e) { errors++; last = msg(e); }
   }
-  out[name] = stat(a, errors);
+  put(out, name, a, errors);
   log(`  ${name.padEnd(34)} p50 ${String(out[name].p50).padStart(7)}  p90 ${String(out[name].p90).padStart(7)}  n ${a.length}${errors ? `  errors ${errors} (${last})` : ''}`);
 }
 
@@ -197,7 +212,7 @@ export async function runConfig(api: Api, b: BrowserRow & { sandbox_id?: string 
 
   if (want('client_rtt')) {
     const r = await tcpRtt(host);
-    out['client_rtt.tcp'] = stat(r.tcp); out['client_rtt.tls'] = stat(r.tls);
+    put(out, 'client_rtt.tcp', r.tcp); put(out, 'client_rtt.tls', r.tls);
     log(`  client_rtt.tcp p50 ${out['client_rtt.tcp'].p50}  tls p50 ${out['client_rtt.tls'].p50}`);
   }
 
@@ -237,10 +252,10 @@ export async function runConfig(api: Api, b: BrowserRow & { sandbox_id?: string 
           } catch (e) { errors++; last = msg(e); }
           page.off('framenavigated', onNav);
         }
-        out[`nav.${kind}.commit`] = stat(commit.filter((x) => !Number.isNaN(x)), errors);
-        out[`nav.${kind}.load`] = stat(load, errors);
-        out[`nav.${kind}.egress_connect`] = stat(egress.connect);
-        out[`nav.${kind}.egress_ttfb`] = stat(egress.ttfb);
+        put(out, `nav.${kind}.commit`, commit.filter((x) => !Number.isNaN(x)), errors);
+        put(out, `nav.${kind}.load`, load, errors);
+        put(out, `nav.${kind}.egress_connect`, egress.connect);
+        put(out, `nav.${kind}.egress_ttfb`, egress.ttfb);
         log(`  nav.${kind}  commit p50 ${out[`nav.${kind}.commit`].p50}  load p50 ${out[`nav.${kind}.load`].p50} p90 ${out[`nav.${kind}.load`].p90}  (page: connect ${out[`nav.${kind}.egress_connect`].p50}, ttfb ${out[`nav.${kind}.egress_ttfb`].p50})${errors ? `  errors ${errors} (${last})` : ''}`);
       }
     }
@@ -277,8 +292,11 @@ export async function runConfig(api: Api, b: BrowserRow & { sandbox_id?: string 
     const heavy = want('screenshot') || want('a11y') || want('live');
     if (heavy) await page.goto(PAGES.heavy, { waitUntil: 'load', timeout: 90_000 });
     if (want('screenshot')) {
+      const bytes: number[] = [];
       await sample(out, 'screenshot.viewport.playwright', n, () => page.screenshot({ timeout: 60_000 }).then(() => {}), log);
-      await sample(out, 'screenshot.viewport.raw', n, () => raw.send('Page.captureScreenshot', {}, s), log);
+      // The PNG's size (base64 decoded): optimizeForSpeed trades it for the time.
+      await sample(out, 'screenshot.viewport.raw', n, () => raw.send('Page.captureScreenshot', {}, s).then((r: any) => { bytes.push(Math.floor(String(r.data ?? '').length * 3 / 4)); }), log);
+      put(out, 'screenshot.viewport.png_bytes', bytes);
     }
     if (want('a11y')) {
       await sample(out, 'a11y.playwright', n, () => page.locator('body').ariaSnapshot({ timeout: 60_000 }).then(() => {}), log);
@@ -286,7 +304,9 @@ export async function runConfig(api: Api, b: BrowserRow & { sandbox_id?: string 
     }
     if (want('screenshot')) {
       await page.goto(PAGES.full, { waitUntil: 'load', timeout: 90_000 });
-      await sample(out, 'screenshot.full.playwright', n, () => page.screenshot({ fullPage: true, timeout: 180_000 }).then(() => {}), log);
+      const full: number[] = [];
+      await sample(out, 'screenshot.full.playwright', n, () => page.screenshot({ fullPage: true, timeout: 180_000 }).then((b) => { full.push(b.length); }), log);
+      put(out, 'screenshot.full.png_bytes', full);
       await page.goto(PAGES.heavy, { waitUntil: 'load', timeout: 90_000 });
     }
     if (want('new_tab')) {
@@ -419,16 +439,17 @@ async function live(api: Api, browserId: string, page: Page, out: Steps, o: Opts
     const fps: number[] = [];
     for (let k = 0; k < secs; k++) fps.push(arrivals.filter((x) => x >= t0 + k * 1000 && x < t0 + (k + 1) * 1000).length);
     const gaps = arrivals.filter((x) => x >= t0).map((x, i, a) => (i ? x - a[i - 1] : NaN)).filter((x) => !Number.isNaN(x));
-    out['live.scroll_fps'] = stat(fps);
-    out['live.scroll_frame_gap'] = stat(gaps);
+    put(out, 'live.scroll_fps', fps);
+    put(out, 'live.scroll_frame_gap', gaps);
     log(`  live.scroll_fps p50 ${out['live.scroll_fps'].p50}  p90 ${out['live.scroll_fps'].p90}  frame gap p50 ${out['live.scroll_frame_gap'].p50} p90 ${out['live.scroll_frame_gap'].p90}`);
     c.fire('Page.stopScreencast', {}, s);
   } finally { c.close(); }
   await api.req('DELETE', `/v1/browsers/${browserId}/live-url/${link.body.id}`).catch(() => {});
 }
 
-/** --swap: the guest's CDP proxy (and filter) as given, or its own again; then the proxy restarted. */
-async function swapGuest(api: Api, sandboxId: string, swap: string, log: (s: string) => void): Promise<void> {
+/** --swap: the guest's CDP proxy (its stealth.cjs, and its filter) as given, or its own again; then
+ *  the proxy restarted. `flag`: PT_BROWSER_ACTION_SPEED=1 in the swapped proxy's env. */
+async function swapGuest(api: Api, sandboxId: string, swap: string, log: (s: string) => void, flag = true): Promise<void> {
   const exec = async (cmd: string, timeoutMs = 60_000) => {
     const r = await api.req('POST', `/v1/sandboxes/${sandboxId}/exec`, { cmd, timeout_ms: timeoutMs }, { timeoutMs: timeoutMs + 30_000 });
     const x = r.body?.result ?? r.body;
@@ -437,7 +458,8 @@ async function swapGuest(api: Api, sandboxId: string, swap: string, log: (s: str
   };
   const R = '/run/pt-browser', F = '/var/lib/pt-browser-launch/cdp-filter.cjs';
   // The guest's own files, kept once.
-  await exec(`[ -f ${R}/cdp-proxy.own.js ] || cp ${R}/cdp-proxy.js ${R}/cdp-proxy.own.js; [ ! -f ${F} ] || [ -f ${F}.own ] || cp ${F} ${F}.own; echo ok`);
+  await exec(`[ -f ${R}/cdp-proxy.own.js ] || cp ${R}/cdp-proxy.js ${R}/cdp-proxy.own.js; [ -f ${R}/stealth.own.cjs ] || cp ${R}/stealth.cjs ${R}/stealth.own.cjs; `
+    + `[ ! -f ${F} ] || [ -f ${F}.own ] || cp ${F} ${F}.own; echo ok`);
   const put = async (path: string, text: string) => {
     const b64 = Buffer.from(text).toString('base64');
     await exec(`: > ${path}.new`);
@@ -445,15 +467,22 @@ async function swapGuest(api: Api, sandboxId: string, swap: string, log: (s: str
     await exec(`base64 -d ${path}.b64 > ${path}.new && rm -f ${path}.b64 && chmod 644 ${path}.new && mv ${path}.new ${path} && echo ok`);
   };
   if (swap === 'original') {
-    await exec(`cp ${R}/cdp-proxy.own.js ${R}/cdp-proxy.js; [ ! -f ${F}.own ] || cp ${F}.own ${F}; echo ok`);
+    await exec(`cp ${R}/cdp-proxy.own.js ${R}/cdp-proxy.js; cp ${R}/stealth.own.cjs ${R}/stealth.cjs; [ ! -f ${F}.own ] || cp ${F}.own ${F}; echo ok`);
   } else {
-    await put(`${R}/cdp-proxy.js`, "process.env.PT_BROWSER_ACTION_SPEED = '1';\n" + readFileSync(join(swap, 'cdp-proxy.cjs'), 'utf8'));
+    // The flag goes right after the file's 'use strict' (a statement before it would turn strict mode off).
+    let proxy = readFileSync(join(swap, 'cdp-proxy.cjs'), 'utf8');
+    if (flag) {
+      if (!/^'use strict';$/m.test(proxy)) throw new Error(`${swap}/cdp-proxy.cjs has no 'use strict' line`);
+      proxy = proxy.replace(/^'use strict';$/m, "'use strict'; process.env.PT_BROWSER_ACTION_SPEED = '1';");
+    }
+    await put(`${R}/cdp-proxy.js`, proxy);
+    if (existsSync(join(swap, 'stealth.cjs'))) await put(`${R}/stealth.cjs`, readFileSync(join(swap, 'stealth.cjs'), 'utf8'));
     if ((await exec(`[ -f ${F} ] && echo yes || echo no`)).trim() === 'yes') await put(F, readFileSync(join(swap, 'cdp-filter.cjs'), 'utf8'));
   }
   // Restart: the supervisor starts the proxy again 0.5 s after it exits. Then wait for a client to get through.
   await exec(`for d in /proc/[0-9]*; do case "$(tr '\\0' ' ' < $d/cmdline 2>/dev/null)" in "node ${R}/cdp-proxy.js"*) kill "\${d#/proc/}";; esac; done; sleep 1; `
     + `for i in $(seq 1 60); do timeout 3 websocat -1 -t ws://127.0.0.1:3000/ </dev/null >/dev/null 2>&1 && break; sleep 0.25; done; echo ok`, 60_000);
-  log(`  guest CDP proxy: ${swap === 'original' ? "the guest's own" : `swapped for ${swap} (PT_BROWSER_ACTION_SPEED=1)`}, restarted`);
+  log(`  guest CDP proxy: ${swap === 'original' ? "the guest's own" : `swapped for ${swap} (${flag ? 'PT_BROWSER_ACTION_SPEED=1' : 'no flag'})`}, restarted`);
 }
 
 /** guest.cjs in the browser's own guest: once to Chromium (9222), once through the proxy (3000), and
@@ -488,10 +517,45 @@ async function guestSplit(api: Api, sandboxId: string, cdpUrl: string, out: Step
       try { j = JSON.parse(text.trim().split('\n').pop() || 'null'); } catch { /* not yet */ }
     }
     if (!j || j.fatal) { log(`  ${tag}: ${j?.fatal ? scrub(j.fatal) : 'no answer in 10 minutes'}`); continue; }
-    for (const [k, a] of Object.entries(j.steps as Record<string, number[]>)) out[`${tag}.${k}`] = stat(a, j.errors?.[k] ?? 0);
+    for (const [k, a] of Object.entries(j.steps as Record<string, number[]>)) put(out, `${tag}.${k}`, a, j.errors?.[k] ?? 0);
     if (j.why && Object.keys(j.why).length) log(`  ${tag} errors: ${scrub(JSON.stringify(j.why))}`);
     log(`  ${tag}: ${Object.keys(j.steps).map((k) => `${k} ${out[`${tag}.${k}`].p50}`).join(', ')}`);
   }
+}
+
+// ── the A/B ─────────────────────────────────────────────────────────────────
+
+interface Arm { name: string; dir: string; flag: boolean }
+/** --ab: "base=<dir>:0,on=<dir>:1" (dir "original" = the guest's own files). */
+export function parseArms(spec: string): Arm[] {
+  return spec.split(',').map((x) => {
+    const m = /^([a-z0-9_-]+)=(.+):([01])$/.exec(x.trim());
+    if (!m) throw new Error(`--ab: "${x}" is not <arm>=<dir>:<0|1>`);
+    if (m[2] !== 'original' && !existsSync(join(m[2], 'cdp-proxy.cjs'))) throw new Error(`--ab: ${m[2]}/cdp-proxy.cjs does not exist`);
+    return { name: m[1], dir: m[2], flag: m[3] === '1' };
+  });
+}
+/** Rounds of every arm on one browser, the order reversed every other round; per arm, the steps'
+ *  stats over every round's samples (errors summed) and the samples themselves. */
+async function runAb(api: Api, b: BrowserRow & { sandbox_id?: string }, id: ConfigId, arms: Arm[], rounds: number, o: Opts, log: (s: string) => void) {
+  const per = Math.max(1, Math.round(o.samples / rounds));
+  const pooled = new Map(arms.map((x) => [x.name, { raw: {} as Record<string, number[]>, errors: {} as Record<string, number> }]));
+  for (let r = 0; r < rounds; r++) {
+    for (const arm of r % 2 ? [...arms].reverse() : arms) {
+      log(`### ${id} round ${r + 1}/${rounds}: ${arm.name}`);
+      await swapGuest(api, b.sandbox_id!, arm.dir, log, arm.flag);
+      const out = await runConfig(api, b, id, { ...o, samples: per }, log);
+      const p = pooled.get(arm.name)!;
+      for (const [k, v] of Object.entries(rawOf(out))) (p.raw[k] ??= []).push(...v);
+      for (const [k, st] of Object.entries(out)) p.errors[k] = (p.errors[k] ?? 0) + st.errors;
+    }
+  }
+  return arms.map((x) => {
+    const p = pooled.get(x.name)!;
+    const steps: Steps = {};
+    for (const [k, v] of Object.entries(p.raw)) steps[k] = stat(v, p.errors[k] ?? 0);
+    return { arm: x, steps, samples: p.raw };
+  });
 }
 
 // ── main ────────────────────────────────────────────────────────────────────
@@ -525,6 +589,25 @@ async function main() {
   };
   process.on('SIGINT', () => { sweep().finally(() => process.exit(130)); });
 
+  const arms = a.ab ? parseArms(a.ab) : null;
+  const rounds = Math.max(1, Number(a.rounds ?? 2));
+  /** One config's measurement on one browser: the arms of --ab, or one run (after --swap). */
+  const measure = async (b: BrowserRow & { sandbox_id?: string }, id: ConfigId) => {
+    if (arms) {
+      for (const r of await runAb(api, b, id, arms, rounds, o, log)) {
+        writeFileSync(join(outDir, `action-${id}-${r.arm.name}.json`), JSON.stringify({
+          run, label: r.arm.name, config: id, browser: b.id, deploy: health.body?.commit,
+          arm: { dir: r.arm.dir === 'original' ? 'original' : r.arm.dir.replace(/^.*\/scratchpad\//, 'scratchpad/'), flag: r.arm.flag }, rounds,
+          steps: r.steps, samples: r.samples,
+        }, null, 2));
+      }
+      return;
+    }
+    if (a.swap) await swapGuest(api, b.sandbox_id!, a.swap, log, a['swap-flag'] !== '0');
+    const res = await runConfig(api, b, id, o, log);
+    writeFileSync(join(outDir, `action-${id}${o.label ? '-' + o.label : ''}.json`), JSON.stringify({ run, label: o.label, config: id, browser: b.id, deploy: health.body?.commit, steps: res, samples: rawOf(res) }, null, 2));
+  };
+
   let ok = true;
   try {
     if (a['browser-id']) {
@@ -532,9 +615,7 @@ async function main() {
       const g = await api.req('GET', `/v1/browsers/${a['browser-id']}`);
       const id = (`${b.headful ? 'headful' : 'headless'}-${g.body?.cdp_access ?? 'full'}`) as ConfigId;
       log(`## ${id} (existing ${b.id})`);
-      if (a.swap) await swapGuest(api, g.body?.sandbox_id, a.swap, log);
-      const res = await runConfig(api, { ...b, sandbox_id: g.body?.sandbox_id }, id, o, log);
-      writeFileSync(join(outDir, `action-${id}${o.label ? '-' + o.label : ''}.json`), JSON.stringify({ run, label: o.label, config: id, browser: b.id, deploy: health.body?.commit, steps: res }, null, 2));
+      await measure({ ...b, sandbox_id: g.body?.sandbox_id }, id);
     } else {
       for (const id of (a.configs ?? Object.keys(CONFIGS).join(',')).split(',') as ConfigId[]) {
         const cfg = CONFIGS[id];
@@ -548,9 +629,7 @@ async function main() {
         made.push(c.body.id);
         log(`  ${c.body.id} created in ${c.ms} ms`);
         try {
-          if (a.swap) await swapGuest(api, (c.body as any).sandbox_id, a.swap, log);
-          const res = await runConfig(api, c.body as any, id, o, log);
-          writeFileSync(join(outDir, `action-${id}${o.label ? '-' + o.label : ''}.json`), JSON.stringify({ run, label: o.label, config: id, browser: c.body.id, deploy: health.body?.commit, steps: res }, null, 2));
+          await measure(c.body as any, id);
         } catch (e) { log(`  ${id} failed: ${msg(e)}`); ok = false; }
         finally { await api.deleteBrowser(c.body.id); }
       }

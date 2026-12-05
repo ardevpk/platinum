@@ -1,11 +1,14 @@
-// The CDP proxy's part 6 (cdp-proxy.cjs, browser action speed): with PT_BROWSER_ACTION_SPEED=1 in
-// its env, a client's PNG Page.captureScreenshot that names no optimizeForSpeed reaches Chromium
+// The CDP proxy's part 8 (cdp-proxy.cjs, browser action speed): with PT_BROWSER_ACTION_SPEED=1 in
+// its env (or, for a live image's proxy, which keeps the builder's env, in the live-opts the release
+// writes), a client's PNG Page.captureScreenshot that names no optimizeForSpeed reaches Chromium
 // with optimizeForSpeed true; one that names it, or another format, reaches Chromium as sent, and
 // so does every other command. Without the env, every command reaches Chromium as sent. The proxy
 // runs as the guest runs it (node, its own process), between a raw WebSocket client and a
 // stand-in Chromium that records what the client's relay sends it and answers every command.
 
 import { afterAll, beforeEach, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerWebSocket } from 'bun';
 
@@ -42,7 +45,15 @@ const spawn = (port: number, env: Record<string, string>) => Bun.spawn(['node', 
 });
 const fast = spawn(PORT, { PT_BROWSER_ACTION_SPEED: '1' });
 const plain = spawn(PORT + 1, {});
-afterAll(() => { fast.kill(9); plain.kill(9); fake.stop(true); });
+// A live image's proxy (PT_BROWSER_LIVE_CLASS): the builder's env, released, its identity applied
+// before, and the create's options in live-opts (image.ts LIVE_SH).
+const liveRun = mkdtempSync(join(tmpdir(), 'pt-action-speed-live-'));
+mkdirSync(join(liveRun, 'live'));
+writeFileSync(join(liveRun, 'live', 'applied'), '');
+writeFileSync(join(liveRun, 'released'), '');
+writeFileSync(join(liveRun, 'live-opts'), 'PT_BROWSER_ACTION_SPEED=1\n');
+const live = spawn(PORT + 2, { PT_BROWSER_LIVE_CLASS: 'builder', PT_RUN_DIR: liveRun });
+afterAll(() => { fast.kill(9); plain.kill(9); live.kill(9); fake.stop(true); rmSync(liveRun, { recursive: true, force: true }); });
 beforeEach(() => { seen = []; });
 
 async function client(port: number) {
@@ -90,5 +101,13 @@ test('without action speed (the default), a capture reaches Chromium as sent', a
   await c.send('Page.captureScreenshot', {}, 'S1');
   await c.send('Page.captureScreenshot', { format: 'png' }, 'S1');
   expect(shots()).toEqual([{}, { format: 'png' }]);
+  c.close();
+});
+
+test('a live image\'s proxy takes action speed from the release\'s live-opts, not its own env', async () => {
+  const c = await client(PORT + 2);
+  await c.send('Page.captureScreenshot', {}, 'S1');
+  await c.send('Page.captureScreenshot', { optimizeForSpeed: false }, 'S1');
+  expect(shots()).toEqual([{ optimizeForSpeed: true }, { optimizeForSpeed: false }]);
   c.close();
 });
