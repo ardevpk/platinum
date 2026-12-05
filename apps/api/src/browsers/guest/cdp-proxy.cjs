@@ -168,8 +168,8 @@
 //    browserActionSpeed: image.ts ACTION_SPEED_ENV in the env). A client's Page.captureScreenshot
 //    that asks for PNG (or names no format) and does not name optimizeForSpeed gets it: Chromium
 //    then encodes the PNG with its fast zlib setting. The pixels are the same, the file is larger,
-//    and the capture takes about half as long (Dev, 2026-12-05: a 1280x720 Wikipedia viewport,
-//    336 -> 164 ms in the guest; a full page, 1499 -> 886 ms). A client that names either keeps
+//    and the capture takes about 40% less time (Dev, 2026-12-05, Chromium alone in the guest: a
+//    Wikipedia viewport 251 -> 150 ms, a full page 1380 -> 857 ms). A client that names either keeps
 //    what it asked for. Nothing a page can see changes. A console_events browser's own captures
 //    are left as asked (it is relayed byte for byte, part 4). A restricted browser's filter passes
 //    a data-only answer (a screenshot's: one base64 string) on without parsing it
