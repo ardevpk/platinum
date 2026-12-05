@@ -1,5 +1,6 @@
 ---
-icon: Laptop
+icon: FloppyDisk
+sidebarTitle: Mount on your machine
 title: Mount a volume on your machine
 description: Mount a volume as a folder on Linux or macOS. A shared volume mounts read-write and shows changes from everywhere else within seconds.
 ---
