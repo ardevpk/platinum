@@ -402,3 +402,30 @@ cannot do. The PR changed as follows.
   Shift+Escape on Chrome for Testing 159.
 - `unzoom.cjs` writes the profile's new Preferences beside it and renames it over it, keeping
   its mode.
+
+## After #4016 merged (2026-12-05)
+
+- **A drive stream's input waits for a handoff as its CDP link's does.** The RFB session marks
+  each key and pointer message it lets through (`rfbScope.ts isInput`). While a handoff on the
+  browser has not opened its input, the relay holds them in order (`liveRelay.ts
+  holdScreenInput`), beside `holdInput`, on the same timer and ack check (`watchAcks`), and sends
+  them on when the input opens. Mouse moves with the same buttons keep only the newest. If the
+  handoff ends first, or another takes its place, RFB has no error to answer with: only the key
+  releases and a pointer with no button down go on, so nothing stays pressed in the display.
+  More than 1024 held messages close the stream.
+- **A drive link's CDP keys are a control link's.** Through CDP, Chromium runs a key the page
+  does not handle as a browser shortcut (Ctrl+Shift+Q quits, Ctrl+= zooms). A drive link opens
+  and closes tabs through `Target.*`, so its `Input.dispatchKeyEvent` and
+  `Input.dispatchMouseEvent` get the control filter too (`controlKeyAllowed`,
+  `controlMouseAllowed`). #4016's drive e2e passes with it.
+- **The dashboard's own-tab view (`BrowserView.tsx`) shows the display stream** of its drive
+  link, pixels only: noVNC is view only, and the person's input goes over the drive link's CDP
+  socket (`ScreenInput`), so the drive scope, the key filter and the handoff hold judge it. The
+  stream is not shown on a tab the drive link hides or on the New Tab, and the frame takes the
+  display's 16:9 while it is shown.
+- **Open: a drive stream reaches past the drive scope.** Its keys reach the address bar, which
+  opens any address the managed policy allows, private ones included, and its pixels show a tab
+  that the drive link's CDP view hides (a private address a public page redirected to). The CDP
+  drive scope refuses both. Closing it means a drive stream carries pixels only (input over CDP,
+  as the dashboard already does) and, for the pixels, no stream on a drive link (the dashboard
+  pairs a view link).

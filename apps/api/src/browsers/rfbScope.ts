@@ -33,8 +33,9 @@
 //               and Exit stay clickable; a zoom is cleared at the next Chromium start (image.ts
 //               ZOOM_RESET). One stream of a browser owns its
 //               input at a time; the guest decides which (guest/screen.cjs), since it sees them all.
-//               While a handoff holds input (#4016's holdInput), a drive stream's input waits with
-//               its CDP link's: the rule for whichever of the two merges second.
+//               While a handoff takes control, a drive stream's input waits as its CDP link's does
+//               (liveRelay.ts holdScreenInput, beside holdInput): each message it lets through is
+//               marked (isInput).
 //   never       ClientCutText (the clipboard never enters), SetDesktopSize (the screen, and so the
 //               fingerprint, stays as it is). Any other client message type closes the stream.
 //
@@ -89,6 +90,12 @@ const ZOOM_KEYS = new Set<number>([0x2b, 0x3d, 0x2d, 0x5f, 0x30, 0x29, 0xffab, 0
 const QUIT_KEYS = new Set<number>([0x71, 0x51, 0x77, 0x57]);
 /** Mask bits 3-6: the wheel. */
 const WHEEL = 0x78;
+
+/** The KeyEvent and PointerEvent messages a session let through (drive only), as it put them in
+ *  toServer: a handoff's hold (liveRelay.ts) tells them from the rest by this. */
+const INPUT = new WeakSet<Uint8Array>();
+export const isInput = (b: Uint8Array) => INPUT.has(b);
+const input = (b: Uint8Array) => { INPUT.add(b); return b; };
 
 /** Whether a drive stream's key press goes on, with the modifiers its stream holds. */
 export function driveKeyAllowed(keysym: number, held: { ctrl: boolean; shift: boolean; alt: boolean }): 'ok' | 'zoom' | 'quit' {
@@ -361,13 +368,13 @@ export class RfbSession {
     if (!down) {
       // The release of a press that never went on goes nowhere either.
       if (!this.keysDown.delete(keysym)) { this.dropped.key++; return 'go'; }
-      out.toServer.push(b.slice());
+      out.toServer.push(input(b.slice()));
       return 'go';
     }
     const v = driveKeyAllowed(keysym, { ctrl: this.holds(CTRL), shift: this.holds(SHIFT), alt: this.holds(ALT) });
     if (v !== 'ok') { this.dropped[v]++; this.dropped.key++; return 'go'; }
     this.keysDown.add(keysym);
-    out.toServer.push(b.slice());
+    out.toServer.push(input(b.slice()));
     return 'go';
   }
 
@@ -378,10 +385,10 @@ export class RfbSession {
       const m = b.slice();
       m[1] = b[1]! & ~WHEEL;
       this.dropped.zoom++;
-      out.toServer.push(m);
+      out.toServer.push(input(m));
       return 'go';
     }
-    out.toServer.push(b.slice());
+    out.toServer.push(input(b.slice()));
     return 'go';
   }
 
