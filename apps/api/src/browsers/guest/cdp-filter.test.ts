@@ -922,6 +922,8 @@ test('relay: a context Chromium made at this client\'s ask is one its tabs may o
   r.client.write(wsFrame(1, JSON.stringify({ id: 3, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: made } }), { mask: true }));
   await until(() => r.framesAtChromium().length >= 2);
   expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([2, 3]);
+});
+
 // ── private contexts (the login component's, browsers/credentialGuest.ts) ─────
 
 const { mkdtempSync, writeFileSync, rmSync } = require('node:fs') as typeof import('node:fs');
