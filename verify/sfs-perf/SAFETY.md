@@ -30,4 +30,15 @@ Other suites, not in `safety.sh`:
 
 ## Baseline: main @ de7a4fd7e307 (2026-12-06)
 
-RESULTS_PLACEHOLDER
+Run 2026-12-06 from branch commit 1d33a0795 (its hosts/sharedfs and hosts/volfmt are identical to
+main de7a4fd7e). Logs: `jang:/srv/sfsperf/res/safety-1d33a0795043-20261205T*`.
+
+| tier | result | notes |
+|---|---|---|
+| `ci` | **PASS** (from CI, not re-run) | `go (hosts/sharedfs)` passed, 11m51s, run 47200988920 on #3988's head 085ec763. No commit since #3988's merge (0f287ea1c) touches hosts/sharedfs or hosts/volfmt. Re-run on the rig with `safety.sh ci` (one locked call per package) |
+| `fuse` | **FAIL: 20 pass, 1 fails** | `TestFUSEOpenUnderRenameStress` fails under `-race` only: a data race on the test hook `revalTestOps`, written by the test (`fuse_proof_linux_test.go:299`) while FUSE goroutines read it (`client2/reval.go:221` `revalOpen`). The race is in the test hook, not the product. Separately, the test logs (it does not assert) its open error rate: 0 of 2,000 in three subtests, but **1 ENOENT of 2,000 opens under rename in `leases=true delay=2ms`** (50 per 100k). Track that rate across changes. CI never sees it because the FUSE tests skip there. Fix: set the hook before mounting or make it an atomic pointer |
+| `fdb` metad | **FAIL: cannot run** | SIGSEGV in `fdb_database_destroy` 0.1 s in. `fdbKV` takes `dbs[0]` from `fdb.OpenDatabase(clusterFile)`, which the Go binding caches per cluster file and shares across every KV in the process (`metad/kv_fdb.go:95-102`); each test's cleanup calls `kv.Close()` (`metad_test.go:89` -> `kv_fdb.go:474-477`), which destroys that shared handle under the next test. A test-harness problem: prod metad opens one KV per process. Until fixed, the metad suite on FDB gives no signal |
+| `fdb` checker | **PASS** (387 s incl. lock wait) | history checker on real FDB |
+| `fdb` checker/acked, client2; `named` | see the end of this file | |
+| `drill` | **PASS** | `results/drill-main-de7a4fd7e-plp.log`: 5,457 acknowledged 4 KiB fsyncs; `kill -9` of A's client after 1,146 (remount on the same cache 6 ms, journal replay), metad restarted mid phase 2 (worst fsync 768 ms); B read back all 5,457 on a fresh mount, A too: **0 lost, 0 torn** |
+
