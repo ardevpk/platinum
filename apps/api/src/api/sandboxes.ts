@@ -100,7 +100,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -3311,6 +3311,48 @@ export function liveUtil(sbx: any): {
 // checked here: a key that may only read sandboxes (a GET /files call with
 // `sandboxes:read`) does not get to start one. Object-level confinement of a
 // `sandbox:<id>` key already passed for this id on the call itself.
+/**
+ * States a sandbox passes through on its way to `running`. A call that lands in
+ * one of them is not refused at once: it waits, bounded, for the sandbox it was
+ * aimed at.
+ *
+ * Why: POST /:id/resume and /start answer before the guest runs (without
+ * ?wait_for_state), and so does the SDK's resume(). A client that resumes and
+ * then runs a command, which is what every "pause and resume" test does, got
+ * 409 sandbox_not_running for a sandbox a few hundred ms from running.
+ * A benchmark client's pause-resume benchmark does exactly that through
+ * a published SDK adapter and scored 0 on Dev (2026-12-04).
+ *
+ * Off by default: an org opts in (execWaitComingUpEnabled, flags.exec_wait_coming_up).
+ */
+const COMING_UP_STATES = new Set(['provisioning', 'starting', 'resuming', 'restoring']);
+/** The longest one call waits for a coming-up sandbox. Read per call (tests). */
+function comingUpWaitMs(): number {
+  const n = Number(process.env.PT_EXEC_COMING_UP_WAIT_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 30_000;
+}
+/** What the call keeps of its request budget for its own work after the wait. */
+const COMING_UP_RESERVE_MS = 20_000;
+
+/**
+ * Wait until sandbox `id` leaves the coming-up states, reading the row fresh
+ * (the request cache would keep answering the state it cached). Returns the
+ * state it reached, or null once the row is gone or deleted. The caller already
+ * read this row through its org scope.
+ */
+async function waitComingUp(id: string, maxMs: number): Promise<string | null> {
+  const deadline = Date.now() + maxMs;
+  let state: string | null = null;
+  for (;;) {
+    const [r] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+      .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    if (!r || r.deletedAt) return null;
+    state = r.state;
+    if (!COMING_UP_STATES.has(state) || Date.now() >= deadline) return state;
+    await Bun.sleep(100);
+  }
+}
+
 function resumeRequested(c: any): boolean {
   const q = c.req.query('resume');
   return q === 'true' || q === '1';
@@ -7773,6 +7815,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (refused) return refused;
       ({ sbx, auth, id } = await loadSbxCached(c));
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
+    if (sbx.state !== 'running' && COMING_UP_STATES.has(sbx.state) && execWaitComingUpEnabled(auth.orgId)) {
+      const reached = await waitComingUp(id, Math.min(comingUpWaitMs(), Math.max(0, remainingMs() - COMING_UP_RESERVE_MS)));
+      if (reached === null) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      if (reached === 'running') {
+        invalidateSbx(id);
+        ({ sbx, auth, id } = await loadSbxCached(c));
+        if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      }
     }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
