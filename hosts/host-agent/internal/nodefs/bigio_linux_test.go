@@ -11,9 +11,10 @@ import (
 )
 
 // TestBigIOTransfers: a relay that offers FeatureBigIO gets 1 MiB transfers,
-// so 4 MiB written with one write(2) and read back with one read(2) cross in
-// four WRITEs and at most a few READs (128 KiB transfers took 32 of each),
-// and the bytes are intact both ways.
+// so 4 MiB written with one write(2) and read back with one direct read(2)
+// cross in four WRITEs and four READs (128 KiB transfers took 32 of each),
+// and the bytes are intact both ways. (A buffered read moves what the
+// guest's readahead window asks for, 128 KiB by default.)
 func TestBigIOTransfers(t *testing.T) {
 	root, a, b := pair(t, Options{})
 	if a.sess.maxIO != nodefswire.BigIO {
@@ -36,11 +37,11 @@ func TestBigIOTransfers(t *testing.T) {
 	if n := a.sess.Requests(16) - w0; n > 4 {
 		t.Errorf("4 MiB write took %d WRITEs, want 4", n)
 	}
-	rfd, err := openFd(b.path("big"), unix.O_RDONLY, 0)
+	rfd, err := openFd(b.path("big"), unix.O_RDONLY|unix.O_DIRECT, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := make([]byte, len(data)+1)
+	got := make([]byte, len(data)+1<<20) // page aligned (a large allocation), a whole number of pages
 	n := 0
 	for n < len(got) {
 		k, err := unix.Read(rfd, got[n:])
@@ -56,7 +57,7 @@ func TestBigIOTransfers(t *testing.T) {
 	if !bytes.Equal(got[:n], data) {
 		t.Fatal("guest read back differs")
 	}
-	if n := b.sess.Requests(15) - r0; n > 8 {
-		t.Errorf("4 MiB read took %d READs, want at most 8", n)
+	if n := b.sess.Requests(15) - r0; n > 5 {
+		t.Errorf("4 MiB read took %d READs, want 4 (and the one at EOF)", n)
 	}
 }
