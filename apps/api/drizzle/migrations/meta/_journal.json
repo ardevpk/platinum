@@ -1552,15 +1552,15 @@
     {
       "idx": 231,
       "version": "7",
-      "when": 1796492681244,
-      "tag": "0231_browser_credentials",
+      "when": 1796492768087,
+      "tag": "0231_browser_restricted_cdp_version",
       "breakpoints": true
     },
     {
       "idx": 232,
       "version": "7",
-      "when": 1796490100100,
-      "tag": "0232_browser_restricted_cdp_version",
+      "when": 1796492768088,
+      "tag": "0232_browser_credentials",
       "breakpoints": true
     }
   ]
