@@ -13,7 +13,7 @@
    "n_before": 10,
    "n_after": 10,
    "where": "local",
-   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) SETTING=1 bun test ~/dev/csdk-bench/measure/exec_comingup_measure.test.ts (the real /exec handler, scripted DB reads: the row is resuming when the call arrives and running 200 ms later; 10 calls): main df4edce6d answered 409 to 10 of 10; this branch 735958dd1 answered 200 to 10 of 10, and 409 to 10 of 10 without SETTING (the default is unchanged)"
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) SETTING=1 bun test ~/dev/sbx-bench/measure/exec_comingup_measure.test.ts (the real /exec handler, scripted DB reads: the row is resuming when the call arrives and running 200 ms later; 10 calls): main df4edce6d answered 409 to 10 of 10; this branch 735958dd1 answered 200 to 10 of 10, and 409 to 10 of 10 without SETTING (the default is unchanged)"
   },
   {
    "name": "exec calls sent right after POST /resume that answered 409 sandbox_not_running",
@@ -21,7 +21,7 @@
    "before": 3,
    "n_before": 3,
    "where": "dev",
-   "source": "PT_KEY=(~/.config/pt-climb/dev.key) python3 -I ~/dev/csdk-bench/bin/resume_exec.py 3 against api-dev (main, 2026-12-05 ~10:40Z): create pt-base, stop (wait stopped), POST /resume (answered state starting), POST /exec {cmd: true} at once: 409 sandbox_not_running in 0.08-0.13 s, 3 of 3"
+   "source": "PT_KEY=(~/.config/pt-climb/dev.key) python3 -I ~/dev/sbx-bench/bin/resume_exec.py 3 against api-dev (main, 2026-12-05 ~10:40Z): create pt-base, stop (wait stopped), POST /resume (answered state starting), POST /exec {cmd: true} at once: 409 sandbox_not_running in 0.08-0.13 s, 3 of 3"
   }
  ],
  "tests": [

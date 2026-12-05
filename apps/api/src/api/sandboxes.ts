@@ -3308,8 +3308,8 @@ export function liveUtil(sbx: any): {
  * ?wait_for_state), and so does the SDK's resume(). A client that resumes and
  * then runs a command, which is what every "pause and resume" test does, got
  * 409 sandbox_not_running for a sandbox a few hundred ms from running.
- * ComputeSDK's pause-resume benchmark does exactly that through
- * @computesdk/platinum 1.0.5 and scored 0 on Dev (2026-12-04).
+ * A benchmark client's pause-resume benchmark does exactly that through
+ * a published SDK adapter and scored 0 on Dev (2026-12-04).
  *
  * Off by default: an org opts in (execWaitComingUpEnabled, flags.exec_wait_coming_up).
  */

@@ -3,8 +3,8 @@
 //
 // POST /:id/resume (and the SDK's resume()) answers before the guest runs, so a
 // client that resumes and then runs a command landed in `resuming` and got 409
-// for a sandbox a few hundred ms from running: ComputeSDK's pause-resume
-// benchmark, through @computesdk/platinum 1.0.5, scored 0 on Dev (2026-12-04).
+// for a sandbox a few hundred ms from running: a benchmark client's pause-resume
+// benchmark, through a published SDK adapter, scored 0 on Dev (2026-12-04).
 // Same stub rig as exec-no-requeue.test.ts: real handler, scripted DB reads, a
 // fake in-VM agent, so no VM is needed.
 import { test, expect, mock, beforeEach } from 'bun:test';
