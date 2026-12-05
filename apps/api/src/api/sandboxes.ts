@@ -1667,6 +1667,13 @@ async function lockedPoolRecheck(
 //     unique index arbitrating as it already does for the race the probe cannot
 //     close (scheduler.ts writeWithVsockCid).
 
+/** The source template's whole row for clone and fork: the base path and the
+ *  spawnFewerRoundTrips read-ahead read it through this one site, once per
+ *  request either way (dbEgress.guard counts code sites of whole-row reads). */
+function copySourceTemplateRow(templateId: string) {
+  return db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
+}
+
 /**
  * The pre-transaction reads of a clone or fork, sent together once the source
  * row is loaded and authorised (loadSbx scopes it to the caller): a missing or
@@ -1684,7 +1691,7 @@ function copyReadsAhead(auth: AuthCtx, id: string, sbx: { orgId: string; cpu: nu
     snapshot: opts.snapshot ? quiet(Promise.resolve(opts.snapshot.id
       ? db.select().from(snapshots).where(and(eq(snapshots.id, opts.snapshot.id), eq(snapshots.sandboxId, id))).limit(1)
       : db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1))) : null,
-    template: opts.template ? quiet(Promise.resolve(db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1))) : null,
+    template: opts.template ? quiet(Promise.resolve(copySourceTemplateRow(sbx.templateId))) : null,
   };
 }
 
@@ -11633,7 +11640,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       newPlacement: true,
     });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
-    const [tpl2] = await (ahead ? ahead.template! : db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1));
+    const [tpl2] = await (ahead ? ahead.template! : copySourceTemplateRow(sbx.templateId));
     if (!tpl2) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       return c.json({ error: 'template missing' }, 500);
@@ -11828,7 +11835,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const afterWait = ahead ? {
       stillThere: Promise.resolve(db.select({ deletedAt: sandboxes.deletedAt, state: sandboxes.state })
         .from(sandboxes).where(eq(sandboxes.id, id)).limit(1)),
-      template: Promise.resolve(db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1)),
+      template: Promise.resolve(copySourceTemplateRow(sbx.templateId)),
     } : null;
     afterWait?.template.catch(() => {});
     afterWait?.stillThere.catch(() => {});
@@ -11888,7 +11895,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // ~90 s. The retry that costs nothing is a clone of snapshot_id.
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId,
       retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 503);
-    const [tpl3] = await (afterWait ? afterWait.template : db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1));
+    const [tpl3] = await (afterWait ? afterWait.template : copySourceTemplateRow(sbx.templateId));
     if (!tpl3) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       return c.json({ error: 'template missing', snapshot_id: snapId }, 500);
