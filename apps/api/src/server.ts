@@ -95,6 +95,7 @@ import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
+import { startBrowserTemplateCopies } from './browsers/regionCopies';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -3616,6 +3617,8 @@ startRecordingKeeper(() => regionLeader.isLeader());
 // only: the template catalogue is global, and a build stamps its host's region on the row,
 // which every create that names no region inherits.
 startBrowserTemplateKeeper(() => isHomeRegion() && regionLeader.isLeader());
+// Each region keeps its own copy of the current browser templates (browsers/regionCopies.ts).
+startBrowserTemplateCopies(() => regionLeader.isLeader());
 // Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.
