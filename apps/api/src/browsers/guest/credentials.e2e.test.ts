@@ -212,7 +212,15 @@ async function handle(req: Request): Promise<Response> {
 
 // ── the guest ───────────────────────────────────────────────────────────────
 
-let nextPort = 23000 + Math.floor(Math.random() * 3000) * 2;
+/** Ports the kernel hands out now (its ephemeral range), held together so they differ: not a
+ *  random pick in 21000-29000, where the other browser e2e files pick theirs (CI runs 4 files at
+ *  once; a shared range collided: EADDRINUSE in pages.e2e.test.ts). */
+function freePorts(n: number): number[] {
+  const held = Array.from({ length: n }, () => Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } }));
+  const ports = held.map((h) => h.port);
+  for (const h of held) h.stop(true);
+  return ports;
+}
 let proxyUrl = '', proxyPort = 0, devtools = 0, privateDir = '';
 const FILTER_ONLY = join(scratch(), 'filter-only.cjs');
 writeFileSync(FILTER_ONLY, `const f = require(${JSON.stringify(FILTER)});
@@ -230,9 +238,9 @@ beforeAll(async () => {
       : KEYLOG_TO(`https://${EVIL}:${site.port}/collect`), { headers: { 'content-type': 'text/javascript', 'access-control-allow-origin': '*' } }) });
   SITE = `https://${HOST}:${site.port}`;
   ORIGIN = SITE;
-  const port = (nextPort += 2);
+  const [port, chromePort] = freePorts(2);
   proxyPort = port;
-  devtools = port + 1;
+  devtools = chromePort;
   const profile = scratch();
   privateDir = join(scratch(), 'private-contexts');
   const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${HOST} 127.0.0.1, MAP ${EVIL} 127.0.0.1, MAP ${SUB} 127.0.0.1, MAP ${CDN} 127.0.0.1`, `--ignore-certificate-errors-spki-list=${spki}`]
@@ -428,7 +436,7 @@ test.skipIf(!chrome)('a filter that carries the mark but does not hide the login
   writeFileSync(wrapped, `const f = require(${JSON.stringify(broken)});
 module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: async () => true }) };
 `);
-  const port = (nextPort += 2);
+  const [port] = freePorts(1);
   const proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
     env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(devtools), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_CDP_ACCESS: 'restricted',
       PT_CDP_FILTER_FILE: wrapped, PT_CDP_PRIVATE_DIR: privateDir } as Record<string, string>,
