@@ -17,6 +17,7 @@
 //   type50.playwright / .raw       50 characters: keyboard.type (two key events each), and one Input.insertText
 //   screenshot.viewport.*          page.screenshot() / Page.captureScreenshot, on the heavy page
 //   screenshot.full.playwright     page.screenshot({fullPage: true}), on a page of a few screens (PAGES.full)
+//   screenshot.full.raw            the capture that sends (clip + captureBeyondViewport), as raw CDP
 //   a11y.playwright / .raw         locator('body').ariaSnapshot() / Accessibility.getFullAXTree
 //   new_tab.playwright / .raw      context.newPage() / Target.createTarget
 //   download_5mb.raw               a 5 MiB download, navigate to Browser.downloadProgress "completed"
@@ -307,6 +308,15 @@ export async function runConfig(api: Api, b: BrowserRow & { sandbox_id?: string 
       const full: number[] = [];
       await sample(out, 'screenshot.full.playwright', n, () => page.screenshot({ fullPage: true, timeout: 180_000 }).then((b) => { full.push(b.length); }), log);
       put(out, 'screenshot.full.png_bytes', full);
+      // The same capture as raw CDP (the clip Playwright's fullPage sends), without Playwright's own
+      // waits before it (fonts, a frame or two), which take a headful page's frame timing with them.
+      await sample(out, 'screenshot.full.raw', n, async () => {
+        const lm = await raw.send('Page.getLayoutMetrics', {}, s);
+        const clip = { x: 0, y: 0, width: lm.cssContentSize.width, height: lm.cssContentSize.height, scale: 1 };
+        const t0 = now();
+        await raw.send('Page.captureScreenshot', { clip, captureBeyondViewport: true }, s, 180_000);
+        return split(now() - t0);
+      }, log);
       await page.goto(PAGES.heavy, { waitUntil: 'load', timeout: 90_000 });
     }
     if (want('new_tab')) {
