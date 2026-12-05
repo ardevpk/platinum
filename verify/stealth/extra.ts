@@ -385,4 +385,6 @@ export const EXTRA_CHECKS: Check[] = [
   { id: 'dd_tripadvisor', label: 'DataDome: tripadvisor.com', url: 'https://www.tripadvisor.com/', minMs: 6_000, maxMs: 20_000, failIsFinal: true, extract: vendorMarks, parse: parseVendor },
   { id: 'px_zillow', label: 'HUMAN/PerimeterX: zillow.com', url: 'https://www.zillow.com/', minMs: 6_000, maxMs: 20_000, failIsFinal: true, extract: vendorMarks, parse: parseVendor },
   { id: 'px_walmart', label: 'HUMAN/PerimeterX: walmart.com', url: 'https://www.walmart.com/', minMs: 6_000, maxMs: 20_000, failIsFinal: true, extract: vendorMarks, parse: parseVendor },
+  // Kasada answers a client it does not trust with a 429 and an empty page that only runs its script.
+  { id: 'ks_kick', label: 'Kasada: kick.com', url: 'https://kick.com/', minMs: 8_000, maxMs: 25_000, failIsFinal: true, extract: vendorMarks, parse: parseVendor },
 ];
