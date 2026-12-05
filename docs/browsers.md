@@ -194,7 +194,9 @@ open" or "CDP detected". The browser answers the Runtime domain for your client 
 copying never happens.
 
 Create the browser with `console_events: true` when you need the page's console calls or errors,
-for example to debug a page. Pages can then tell that a client is attached. The setting is fixed at
+for example to debug a page. Pages can then tell that a client is attached, and a page your client
+opens with its URL in one step (CDP's `Target.createTarget` with a `url`, not `newPage()` then
+`goto()`) can run its first document before the fingerprint is in place. The setting is fixed at
 create, kept across pause and resume, and applies to every CDP client of the browser, the
 dashboard's live view included.
 

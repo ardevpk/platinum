@@ -95,7 +95,9 @@
 //    messages and uncaught exceptions. Pages can then time
 //    the client's console use, as above; the init script's console guard (stealth.cjs) keeps the
 //    page's own Error.prepareStackTrace from running and console.table from costing more than a
-//    log, which is what it can do.
+//    log, which is what it can do. Nor is a page the client creates with a URL held for its init
+//    script (part 2): its first document may run before it. As in every browser, a document with no
+//    request of its own (a data: URL, one a service worker answers) is not held either.
 //
 // 5. A page, always. A browser with no page has nothing to show or drive: a client that closed the
 //    last tab, or a Chromium that started with none, left the dashboard's live view on "no open
