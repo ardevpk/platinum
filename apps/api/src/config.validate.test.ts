@@ -164,6 +164,16 @@ describe('limits.org_overrides product grants', () => {
     expect(ORG_OVERRIDE_PATCH_FIELDS.has('residentialProxy')).toBe(true);
   });
 
+  // browserCamoWave3 reads anything but a boolean as "no override" (the flag decides).
+  test('the camouflage wave 3 grant is a boolean and nothing else, and patchable', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { camoWave3: true } });
+    ok(K.ORG_OVERRIDES, { org_a: { camoWave3: false, residentialProxy: true } });
+    for (const badValue of [1, 0, 'true', null, {}, []]) {
+      expect(bad(K.ORG_OVERRIDES, { org_a: { camoWave3: badValue } })).toContain('camoWave3 must be a boolean');
+    }
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('camoWave3')).toBe(true);
+  });
+
   // residentialGrants.ts reads a provider name; the shape only, so a name a newer
   // control plane knows never invalidates every org's overrides here.
   test('the residential provider override is a provider name, and patchable', () => {
