@@ -1013,6 +1013,8 @@ export interface Browser {
   usage?: BrowserUsage | null;
   /** Whether the browser signs its requests (Web Bot Auth). */
   web_bot_auth: boolean;
+  /** Whether the browser clicks Cloudflare Turnstile checkboxes itself (`solve_captchas` at create). Never changes. */
+  solve_captchas?: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
   /** Set when `status` is `failed` or `unresponsive`. */
@@ -1198,6 +1200,10 @@ export interface BrowserCreateOptions {
    *  and pages can tell a client is attached. Off by default: pages cannot tell, `page.on('pageerror')`
    *  never fires and `page.on('console')` hears only Chrome's own log entries. Fixed at create. */
   console_events?: boolean;
+  /** The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, for
+   *  any client. Not reCAPTCHA, hCaptcha or GeeTest. 400 with `web_bot_auth` or `fingerprint: false`;
+   *  429 `solve_captchas_rate_limited` past the organization's hourly limit of such browsers. Default false. */
+  solve_captchas?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1824,6 +1830,7 @@ export class Platinum {
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
       if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
+      if (opts?.solve_captchas !== undefined) body.solve_captchas = opts.solve_captchas;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),

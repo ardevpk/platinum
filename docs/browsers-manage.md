@@ -327,6 +327,8 @@ Live links are not held: every `control` or `drive` link can act during a handof
 
 A handoff's first moments are the exception. Each control-plane process reads a new handoff within about a second. Until every process has read it, the input of a `control` or `drive` link waits, then goes on in order. The wait is usually about a second. It ends at the handoff's `input_at` at most, 8.5 seconds after the start. If the person's control-plane process cannot reach the database, it waits up to 13.5 seconds. The screencast is not held.
 
+A browser created with [`solve_captchas`](browsers-identity.md#let-the-browser-click-turnstile) clicks nothing during a handoff. Starting a handoff resumes such a browser first if it is paused. If the browser cannot stop its solver, the start answers `503 browser_not_ready`.
+
 A handoff ends when the person presses a button, when you complete it, or when its timeout passes. `timeout_seconds` is 30 to 3600, default 600. The handoff's link stops working when it ends.
 
 ```ts
@@ -429,5 +431,5 @@ An idle pause, a resume on connect, and a Chromium restart send no browser event
 | `handoff_active` | 409 | The browser already has an active handoff. |
 | `no_active_handoff` | 409 | There is no active handoff to complete. |
 | `sandbox_deleting` | 409 | The browser is being deleted at the end of its `max_duration_minutes`. |
-| `browser_not_ready` | 503 | Chromium is not answering. Retry after the `Retry-After` seconds. |
+| `browser_not_ready` | 503 | Chromium is not answering, or a `solve_captchas` browser could not stop its solver for a handoff. Retry after the `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |

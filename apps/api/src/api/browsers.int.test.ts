@@ -82,6 +82,8 @@ let exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string; mode?: number }[] = [];
 // Whether the in-guest request signer says it intercepts (web_bot_auth creates wait for it).
 let wbaReady = true;
+// Whether the guest's CDP proxy says it loaded the CAPTCHA solver (solve_captchas creates prove it).
+let solverLoads = true;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
@@ -100,6 +102,11 @@ mock.module('../invmAgent', () => ({
       guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd, path: url });
       const answer = url === GEO_LOOKUP_URL ? proxyAnswer : exitCheckAnswer;
       return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
+    }
+    // The solver put in place and proven loaded by the CDP proxy (image.ts captchaSolverInstallCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('the CAPTCHA solver is loaded')) {
+      guestCalls.push({ op: 'solver-prove', sandboxId, argv: cmd });
+      return { ok: true, exit_code: solverLoads ? 0 : 4, stdout: '' };
     }
     // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
     if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
@@ -356,7 +363,7 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   bootState = 'failed-start';
   calls.length = 0;
   const r = await call(orgA, 'POST', '/v1/browsers', {});
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('browser_init_failed');
 
   const created = calls.find((c) => c.method === 'POST' && c.path === '/')!;
@@ -942,6 +949,112 @@ dbTest('save-profile captures a running browser; a create with the profile loads
 
 // Web Bot Auth (browsers/webBotAuth.ts): the create option, the token the guest gets, and the
 // sign route that token opens, for as long as the browser lives.
+dbTest('solve_captchas: the create writes the solver into the guest, root\'s, and says so; refused with web_bot_auth or fingerprint false', async () => {
+  const { CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS } = await import('../browsers/image');
+  await setFlag(true);
+  bootState = 'running';
+  guestCalls.length = 0;
+  const plain = await call(orgA, 'POST', '/v1/browsers', {});
+  expect(plain.status).toBe(201);
+  expect(plain.body.solve_captchas).toBe(false);
+  expect(guestCalls.some((g) => g.path?.startsWith(CAPTCHA_SOLVER_FILE))).toBe(false);
+
+  guestCalls.length = 0;
+  const made = await call(orgA, 'POST', '/v1/browsers', { solve_captchas: true });
+  expect(made.status).toBe(201);
+  expect(made.body.solve_captchas).toBe(true);
+  // Written beside the file it becomes, then moved into place: the proxy never loads half of one.
+  const write = guestCalls.find((g) => g.op === 'write' && g.path === `${CAPTCHA_SOLVER_FILE}.new`)!;
+  expect(write.sandboxId).toBe(made.body.sandbox_id);
+  expect(write.body).toBe(CAPTCHA_SOLVER_JS);
+  expect(write.mode).toBe(0o644);
+  // Then moved into place, root's, and proven: the proxy is asked to load it and must log that it did.
+  const proved = guestCalls.slice(guestCalls.indexOf(write)).find((g) => g.op === 'solver-prove')!;
+  expect(proved.argv![2]).toContain(`chown root:root ${CAPTCHA_SOLVER_FILE}.new`);
+  expect(proved.argv![2]).toContain(`mv -f ${CAPTCHA_SOLVER_FILE}.new ${CAPTCHA_SOLVER_FILE}`);
+  expect(proved.argv![2]).not.toContain('kill');
+  // Two guest calls on the create's path: no wait for the launch directory, which the supervisor made before the proxy.
+  expect(guestCalls.filter((g) => g.sandboxId === made.body.sandbox_id && (g.op === 'write' || g.op === 'solver-prove' || (g.op === 'sh' && g.argv![2].includes('until [ -d'))))
+    .map((g) => g.op)).toEqual(['write', 'solver-prove']);
+
+  // A proxy that never says it loaded the solver fails the create: no browser answers solve_captchas: true without it.
+  solverLoads = false;
+  calls.length = 0;
+  try {
+    const failed = await call(orgA, 'POST', '/v1/browsers', { solve_captchas: true });
+    expect(failed.status).toBe(500);
+    expect(failed.body.code).toBe('browser_init_failed');
+    expect(failed.body.error ?? failed.body.message).toContain('CAPTCHA solver');
+    const sid = lastSandbox;
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
+  } finally { solverLoads = true; }
+
+  for (const body of [{ solve_captchas: true, web_bot_auth: true }, { solve_captchas: true, fingerprint: false }]) {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', body);
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('bad_request');
+    expect(calls).toEqual([]);
+  }
+}, 30_000);
+
+dbTest('solve_captchas is stored: reads and the list show it; an org creates at most browsers.solve_captchas_per_hour an hour in a region, deleted ones counted; audited', async () => {
+  const { flushAudit } = await import('../audit');
+  const { __setConfigValueForTest } = await import('../config');
+  await setFlag(true);
+  bootState = 'running';
+  const org = await makeOrg(pg);
+  __setConfigValueForTest(K.BROWSERS_SOLVE_CAPTCHAS_PER_HOUR, 2);
+  try {
+    const a = await call(org, 'POST', '/v1/browsers', { solve_captchas: true });
+    const plain = await call(org, 'POST', '/v1/browsers', {});
+    expect([a.status, plain.status]).toEqual([201, 201]);
+    // Stored on the browser: GET and the list say it, not only the create's answer.
+    expect((await call(org, 'GET', `/v1/browsers/${a.body.id}`)).body.solve_captchas).toBe(true);
+    expect((await call(org, 'GET', `/v1/browsers/${plain.body.id}`)).body.solve_captchas).toBe(false);
+    const list = await call(org, 'GET', '/v1/browsers');
+    expect(Object.fromEntries(list.body.rows.map((b: any) => [b.id, b.solve_captchas]))).toEqual({ [a.body.id]: true, [plain.body.id]: false });
+    const [row] = await pg`SELECT solve_captchas FROM browsers WHERE id = ${a.body.id}`;
+    expect(row.solve_captchas).toBe(true);
+    // A deleted one still counts: making and deleting browsers does not reset the hour.
+    expect((await call(org, 'DELETE', `/v1/browsers/${a.body.id}`)).status).toBeLessThan(300);
+    const b = await call(org, 'POST', '/v1/browsers', { solve_captchas: true });
+    expect(b.status).toBe(201);
+    calls.length = 0;
+    const over = await call(org, 'POST', '/v1/browsers', { solve_captchas: true });
+    expect(over.status).toBe(429);
+    expect(over.body.code).toBe('solve_captchas_rate_limited');
+    expect(Number(over.headers.get('retry-after'))).toBeGreaterThan(0);
+    // Refused before anything was made; a browser without solve_captchas is not held by it.
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/')).toBe(false);
+    expect((await call(org, 'POST', '/v1/browsers', {})).status).toBe(201);
+    // An hour later the oldest leaves the count.
+    await pg`UPDATE browsers SET created_at = now() - interval '61 minutes' WHERE id = ${a.body.id}`;
+    expect((await call(org, 'POST', '/v1/browsers', { solve_captchas: true })).status).toBe(201);
+    // Concurrent creates cannot all pass one count: one under the cap, of three at once exactly one is made.
+    await pg`UPDATE browsers SET created_at = now() - interval '61 minutes' WHERE id = ${b.body.id}`;
+    const many = await Promise.all([0, 1, 2].map(() => call(org, 'POST', '/v1/browsers', { solve_captchas: true })));
+    expect(many.map((r) => r.status).sort()).toEqual([201, 429, 429]);
+    // 0 = none at all.
+    await pg`UPDATE browsers SET created_at = now() - interval '2 hours' WHERE org_id = ${org}`;
+    __setConfigValueForTest(K.BROWSERS_SOLVE_CAPTCHAS_PER_HOUR, 0);
+    expect((await call(org, 'POST', '/v1/browsers', { solve_captchas: true })).status).toBe(429);
+    // Each create says in the audit whether it asked for solve_captchas, the refusals with their code.
+    await flushAudit();
+    const audits = await pg`SELECT status, metadata FROM audit_events WHERE org_id = ${org} AND action = 'browser.create' ORDER BY created_at`;
+    const asked = audits.filter((r: any) => r.metadata?.solve_captchas === true);
+    expect(asked.filter((r: any) => r.status === 'ok')).toHaveLength(4);
+    expect(asked.filter((r: any) => r.status === 'error').map((r: any) => r.metadata.code)).toEqual(Array(4).fill('solve_captchas_rate_limited'));
+    expect(audits.filter((r: any) => !r.metadata?.solve_captchas)).toHaveLength(2);
+  } finally {
+    __setConfigValueForTest(K.BROWSERS_SOLVE_CAPTCHAS_PER_HOUR, undefined);
+    await pg`DELETE FROM browsers WHERE org_id = ${org}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+    await cleanupOrg(pg, org);
+  }
+}, 60_000);
+
 dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that signs until the browser is deleted', async () => {
   const { webBotAuthRoute } = await import('../browsers/webBotAuth');
   const { WBA_CONFIG } = await import('../browsers/image');

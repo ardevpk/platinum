@@ -134,6 +134,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `web_bot_auth` | `false` | Sign every request the browser sends. `true` signs under the platform's key, `{ key_id }` under one of your own. See [Fingerprint and proxies](browsers-identity.md#sign-requests-with-web-bot-auth). |
 | `cdp_access` | `full` | `restricted` keeps cookies and stored data out of reach of CDP clients. See [Restricted CDP](#restricted-cdp). |
 | `console_events` | `false` | `true` sends the page's console calls and uncaught errors to your CDP client, and lets pages tell a client is attached. See [Console events](#console-events). |
+| `solve_captchas` | `false` | `true` lets the browser click Cloudflare Turnstile checkboxes itself. See [Fingerprint and proxies](browsers-identity.md#let-the-browser-click-turnstile). |
 | `max_duration_minutes` | none | Pause the browser once it has run this long in one go, 1 to 10080. See [Manage browsers](browsers-manage.md#cap-how-long-a-browser-runs). |
 | `on_expire` | `pause` | `delete` deletes the browser at `max_duration_minutes` instead. |
 | `metadata` | none | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](browsers-manage.md#tag-browsers-and-profiles). |
@@ -296,7 +297,8 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `bad_request` | 400 | Fix the field the message names. |
 | `idempotency_key_invalid` | 400 | Use a key of 8 to 255 characters. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
-| `browser_init_failed` | 502 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
+| `solve_captchas_rate_limited` | 429 | Your organization reached its hourly limit of browsers with `solve_captchas`. Retry after the `Retry-After` seconds, or create one without it. |
+| `browser_init_failed` | 500 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. From `create`: the browser started, but its CDP URL could not be issued. The browser is kept. Retry with the same `Idempotency-Key`, or [mint a CDP URL](browsers-manage.md#mint-a-fresh-cdp-url) for the id in the message. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |

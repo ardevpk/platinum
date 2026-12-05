@@ -51,6 +51,10 @@ export const browsers = pgTable('browsers', {
   proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // solve_captchas at create (guest/captcha-solver.cjs): reads show it, the org's hourly cap counts
+  // it (deleted browsers included; index browsers_org_solve_captchas_idx, migrations/
+  // 2026-12-04-browsers-solve-captchas-index.sql), and a handoff holds the solver (live.ts).
+  solveCaptchas: boolean('solve_captchas').notNull().default(false),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)

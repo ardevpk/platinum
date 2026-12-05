@@ -42,6 +42,22 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('browser_create offers solve_captchas only with the solve group, and sends it then', async () => {
+    const created = () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } });
+    const withSolve = await server([{ method: 'POST', path: '/v1/browsers', respond: created }]);
+    const r = await withSolve.call('browser_create', { solve_captchas: true });
+    expect(r.isError).toBeFalsy();
+    expect(withSolve.m.calls[0].body).toEqual({ idle_timeout_minutes: 15, solve_captchas: true });
+    await withSolve.c.close();
+    const plain = await server([{ method: 'POST', path: '/v1/browsers', respond: created }], { permissions: ['read', 'exec', 'write', 'manage'] });
+    const tools = await plain.c.client.listTools();
+    const create = tools.tools.find((t: any) => t.name === 'browser_create')!;
+    expect(Object.keys((create.inputSchema as any).properties)).not.toContain('solve_captchas');
+    await plain.call('browser_create', { solve_captchas: true });
+    expect(plain.m.calls.at(-1)!.body.solve_captchas).toBeUndefined();
+    await plain.c.close();
+  });
+
   it('browser_create passes a proxy through and shows its exit, never its password', async () => {
     const view = { type: 'custom', server: 'socks5://p.example:1080', authenticated: true, exit_ip: '203.0.113.7', country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE' };
     const { m, c, call } = await server([

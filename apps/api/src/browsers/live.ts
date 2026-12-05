@@ -39,7 +39,9 @@ import { previewTokenSecret } from '../hmac';
 import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
-import { BrowserError, cdpUrl } from './service';
+import { BrowserError, cdpUrl, resumeBrowser } from './service';
+import { execInvm } from '../invmAgent';
+import { captchaHoldClearCmd, captchaHoldCmd } from './image';
 import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
@@ -167,6 +169,8 @@ export type HandoffStatus = 'active' | 'done' | 'failed' | 'timeout';
 export type HandoffRecord = {
   id: string; browser_id: string; org_id: string; sandbox_id: string; status: HandoffStatus; block: HandoffBlock;
   instructions: string | null; link_id: string; started_at: string; expires_at: string; ended_at: string | null; note: string | null;
+  /** The browser has solve_captchas: its solver is held for the handoff (captchaHold). */
+  captcha_hold?: boolean;
   /** When control links take input at the latest: HANDOFF_SETTLE_MS after written_at. Until
    *  openHandoffInput sets it, the handoff's expiry: input waits. */
   input_at?: string;
@@ -178,7 +182,7 @@ export type HandoffRecord = {
   previous?: { id: string; status: HandoffStatus; note: string | null; ended_at: string | null };
 };
 /** What a read shows: no link id, no org. */
-export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id'>;
+export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id' | 'captcha_hold'>;
 export const handoffView = (r: HandoffRecord): HandoffView => ({
   id: r.id, status: r.status, block: r.block, instructions: r.instructions,
   started_at: r.started_at, expires_at: r.expires_at, ended_at: r.ended_at, note: r.note,
@@ -202,6 +206,25 @@ let onEnded: ((r: HandoffRecord) => void) | undefined;
 let onRevoked: ((sandboxId: string, linkId: string) => void) | undefined;
 export function onHandoffChange(h: { started: typeof onStarted; ended: typeof onEnded; revoked: typeof onRevoked }) {
   onStarted = h.started; onEnded = h.ended; onRevoked = h.revoked;
+}
+
+/**
+ * A solve_captchas browser's solver makes no try while a person has the browser: its guest gets the
+ * handoff's end and id in image.ts CAPTCHA_HOLD_FILE at the start (`untilMs`), and loses the file at
+ * the end (`untilMs` null) if it still names that handoff, so a late clear of an earlier one leaves
+ * a newer hold. Whether the guest did it: a start that cannot hold the solver fails (startHandoff).
+ * Past the handoff's end the file holds nothing, so a timeout needs no write.
+ */
+async function captchaHold(sandboxId: string, handoffId: string, untilMs: number | null): Promise<boolean> {
+  const what = untilMs === null ? 'cleared' : 'written';
+  try {
+    const r = await execInvm(sandboxId, untilMs === null ? captchaHoldClearCmd(handoffId) : captchaHoldCmd(untilMs, handoffId), 10_000);
+    if ((r?.exit_code ?? 1) === 0) return true;
+    console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what} (exit ${r?.exit_code ?? 'none'})`);
+  } catch (e) {
+    console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what}: ${(e as Error).message}`);
+  }
+  return false;
 }
 
 export const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
@@ -230,6 +253,7 @@ export async function expireHandoffs(sandboxIds: string[], client: { execute(q: 
       actorType: 'system', status: 'ok', metadata: { handoff_id: e.id, status: 'timeout' },
     });
     onEnded?.(e);
+    if (e.captcha_hold) void captchaHold(e.sandbox_id, e.id, null);
   }
   return ended;
 }
@@ -317,6 +341,11 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   const row = await getBrowserRow(auth, id);
   const sid = row.sandboxId!;
   await expireHandoff(sid);
+  // A paused browser's guest cannot take the solver's hold, and the person's connection would wake it
+  // with none: it is resumed first (waits until Chromium answers). Any other state is left as it is.
+  if (row.solveCaptchas) {
+    try { await resumeBrowser(auth, id); } catch (e) { if (!(e instanceof BrowserError && e.code === 'browser_not_paused')) throw e; }
+  }
   const hid = `hnd_${ulid()}`;
   const started = new Date();
   const expiresAt = Math.floor(started.getTime() / 1000) + input.timeout_seconds;
@@ -328,10 +357,18 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     started_at: started.toISOString(), expires_at: new Date(expiresAt * 1000).toISOString(), ended_at: null, note: null,
     // Not yet: until the row says when (openHandoffInput), its control links' input waits for the whole handoff.
     input_at: new Date(expiresAt * 1000).toISOString(),
+    ...(row.solveCaptchas ? { captcha_hold: true } : {}),
   };
   if (!(await insertHandoff(rec))) {
     const cur = await readHandoff(sid, row.id);
     throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
+  }
+  // Before the person's input opens (openHandoffInput, below): the solver holds off from here. A guest
+  // that cannot take the hold fails the start (the handoff ends as failed, so its link opens nothing)
+  // rather than give the person a browser whose solver may click under their hands.
+  if (rec.captcha_hold && !(await captchaHold(sid, hid, expiresAt * 1000))) {
+    await endHandoff(sid, hid, 'failed', 'the browser\'s CAPTCHA solver could not be held for the handoff', { auth, via: 'api' });
+    throw new BrowserError(503, 'browser_not_ready', 'the browser could not hold its CAPTCHA solver for the handoff; retry shortly', 5);
   }
   // If input_at cannot be written the handoff ends: until it is, its input waits for good.
   let opened: { input_at: string; written_at: string } | null = null;
@@ -371,6 +408,7 @@ export async function endHandoff(
     metadata: { handoff_id: ended.id, status: result, via: actor.via },
   });
   onEnded?.(ended);
+  if (ended.captcha_hold) void captchaHold(ended.sandbox_id, ended.id, null);
   return ended;
 }
 

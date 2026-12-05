@@ -427,8 +427,8 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
           id: fid('display'), label: 'Headful', checked: form.display === 'headful', onChange: (e) => set({ display: e.target.checked ? 'headful' : 'headless' }),
           help: 'A real Chromium window on a 1920×1080 display, with desktop fonts and WebGL. Same size and price.',
         })),
-      // solve_captchas (#3996) exists only once the API takes it.
-      apiHas('solve_captchas') && sw('solveCaptchas', 'Solve CAPTCHAs', 'Clicks Cloudflare Turnstile checkboxes by itself. Best headful. Some sites’ terms forbid automated solving.'),
+      // Shown while the API's CreateBody has solve_captchas (API_CREATE_FIELDS).
+      apiHas('solve_captchas') && sw('solveCaptchas', 'Solve CAPTCHAs', 'Clicks Cloudflare Turnstile checkboxes by itself. Not with Web Bot Auth. Some sites’ terms forbid automated solving.'),
       sw('cdpRestricted', 'Restricted CDP', 'Clients drive pages but cannot read cookies or stored data. Turn it on before you hand the CDP URL to an AI agent.'),
       sw('webBotAuth', 'Web Bot Auth', 'Signs every request with Platinum’s key (RFC 9421), so sites that verify agents recognise this one.'),
       sw('consoleEvents', 'Console events', 'CDP clients get the page’s console calls and uncaught errors. Off by default: with it on, a page can tell that a client is attached.')));

@@ -5,7 +5,7 @@ sidebarTitle: Fingerprint & proxies
 description: Set the desktop a browser presents, route its traffic through a proxy, and sign its requests.
 ---
 
-Every browser presents one consistent desktop Chrome, and you choose where its traffic leaves from. This page shows how to set the fingerprint, use a proxy, and sign requests with Web Bot Auth. All three are set at create and cannot be changed later. Your organization's signing keys are managed on their own.
+Every browser presents one consistent desktop Chrome, and you choose where its traffic leaves from. This page shows how to set the fingerprint, use a proxy, sign requests with Web Bot Auth, and let the browser click Cloudflare Turnstile. All four are set at create and cannot be changed later. Your organization's signing keys are managed on their own.
 
 ## Set the fingerprint
 
@@ -228,6 +228,42 @@ pt browser signing-key rm "$KEY_ID"
 curl -X DELETE "$PT_API_URL/v1/browsers/signing-keys/$KEY_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+## Let the browser click Turnstile
+
+Create the browser with `solve_captchas: true` to have it click the checkbox of a Cloudflare Turnstile widget or challenge page by itself. It works with Playwright, Puppeteer or no client at all. Your code just waits for the page.
+
+```ts
+// POST /v1/browsers with this field in the body (see the curl tab).
+```
+```python
+# POST /v1/browsers with this field in the body (see the curl tab).
+```
+```bash
+pt api POST /v1/browsers -d '{"solve_captchas": true, "proxy": {"type": "managed", "country": "US"}}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"solve_captchas": true, "proxy": {"type": "managed", "country": "US"}}'
+```
+
+In the dashboard's **New browser**, turn on **Solve CAPTCHAs**.
+
+Cloudflare decides mostly on the IP address whether to ask for a click. From a datacenter address it asks almost every time. Through the [managed residential proxy](#use-the-managed-residential-proxy), its challenge page usually passes with no click.
+
+How the browser clicks:
+
+- It waits 3 seconds for a pass without a click. Then it moves the mouse to the checkbox the way a hand does and clicks. It tries up to three times, 8 seconds apart.
+- It never reads the token, and the page's scripts cannot see it.
+- It clicks only when the widget itself is under the pointer, so a page that covers the checkbox with something else gets no click.
+- It clicks at most 3 times a minute and 10 times an hour per browser, and 5 times an hour per site. It skips tabs in the background.
+- It waits while your client types or presses the mouse. If your client was typing just before the click, the focus goes back to its field.
+- It clicks nothing during a [handoff](browsers-manage.md#hand-off-to-a-person).
+- It does not solve reCAPTCHA, hCaptcha or GeeTest, a widget inside another site's frame, or a widget on a `cloudflare.com` page.
+
+Reads of the browser return `"solve_captchas": true`. It cannot be combined with `web_bot_auth` or `"fingerprint": false`. An organization creates at most 20 browsers with `solve_captchas` an hour in each region, deleted ones included.
+
+On Dev, headless browsers with `solve_captchas` and a client that never clicked passed the Turnstile widget 30 of 30 times and the challenge page 38 of 40 times.
+
 ## Errors
 
 A failed create leaves no browser behind.
@@ -238,6 +274,7 @@ A failed create leaves no browser behind.
 | `proxy_auth_failed` | 400 | Your proxy refused the username and password. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
 | `web_bot_auth_unavailable` | 400 | `web_bot_auth: true` on a deployment with no platform key. |
+| `bad_request` | 400 | `solve_captchas` was combined with `web_bot_auth` or `"fingerprint": false`. |
 | `unsupported_key_type` | 400 | An uploaded signing key is not Ed25519. |
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
 | `signing_key_not_found` | 404 | No such signing key in your organization. |
@@ -245,5 +282,7 @@ A failed create leaves no browser behind.
 | `signing_key_rotated` | 409 | The key was already rotated. Rotate its newest successor. |
 | `signing_key_retired` | 409 | The key's overlap ended. Create the browser with its successor. |
 | `signing_key_limit` | 409 | Your organization holds 20 signing keys. Delete a retired one first. |
+| `solve_captchas_rate_limited` | 429 | Your organization created 20 browsers with `solve_captchas` in the last hour in this region. Retry after the `Retry-After` seconds. |
+| `browser_init_failed` | 500 | The CAPTCHA solver could not be set up in the browser. Create it again. |
 | `proxy_unreachable` | 502 | Your proxy could not be reached, or refused the connection. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. Create the browser again. |

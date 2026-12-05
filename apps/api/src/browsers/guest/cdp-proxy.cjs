@@ -214,7 +214,8 @@ function startInjector() {
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
-      if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params);
+      if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params, msg.sessionId);
+      else if (solver && solver.event) solver.event(msg);
     };
     ws.onopen = async () => {
       injector.ws = ws;
@@ -230,7 +231,7 @@ function startInjector() {
 
   /** Everything for one target, sent in one go (a session runs its commands in order), the
    *  release last. A command a target type does not have answers an error, which is ignored. */
-  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }) {
+  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }, parent) {
     const q = (method, params) => send(ws, method, params, s);
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
     const all = [], { page: pageScript, worker: workerScript } = scripts[consoleEvents() ? 1 : 0];
@@ -258,8 +259,25 @@ function startInjector() {
     }
     if (waitingForDebugger) all.push(q('Runtime.runIfWaitingForDebugger'));
     Promise.all(all).catch(() => {});
+    if (t.type === 'iframe') captchaSolver()?.watch({ send: (m, p, x) => send(ws, m, p, x), page: parent, frame: s, target: t, log }).catch(() => {});
   }
 }
+
+// solve_captchas (guest/captcha-solver.cjs): the create writes the solver beside the launch
+// settings, and every out-of-process frame is offered to it, and every event of the injector's
+// session passed on (it counts the navigations of the frame it works on). Without the file, nothing. It is
+// looked for each second through the proxy's first 15 minutes too, so it loads within a second of
+// the create writing it, and the create proves it from the log line (image.ts
+// captchaSolverInstallCmd); one that does not load says so there, and the create fails.
+const SOLVER_FILE = process.env.PT_CAPTCHA_SOLVER_FILE || '/var/lib/pt-browser-launch/captcha-solver.cjs';
+let solver;
+function captchaSolver() {
+  if (!solver && require('fs').existsSync(SOLVER_FILE)) {
+    try { solver = require(SOLVER_FILE); log('the CAPTCHA solver is loaded'); } catch (e) { log('the CAPTCHA solver does not load:', e.message); solver = { watch: async () => {} }; }
+  }
+  return solver;
+}
+const solverPoll = setInterval(() => { if (captchaSolver() || process.uptime() > 900) clearInterval(solverPoll); }, 1000);
 
 // ── a page, always (part 5) ─────────────────────────────────────────────────
 

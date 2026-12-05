@@ -238,6 +238,42 @@ const STEALTH_JS = guestFile('stealth.cjs');
  *  global template's entrypoint is capped at 65536 characters (templateSpecSteps.ts
  *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL); with this file in it (61344 as base64) it would be over. */
 export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
+/** Not in the template either: the create of a browser with solve_captchas writes it here, root's,
+ *  and the CDP proxy loads it from here (guest/captcha-solver.cjs). */
+export const CAPTCHA_SOLVER_FILE = `${LAUNCH_DIR}/captcha-solver.cjs`;
+export const CAPTCHA_SOLVER_JS = guestFile('captcha-solver.cjs');
+/** While a person has the browser (a handoff, live.ts): the control plane writes the handoff's end
+ *  (epoch ms) and its id here, root's, and removes it when the handoff ends, only if it still names
+ *  that handoff (a late removal of an earlier one leaves a newer hold alone). The solver makes no
+ *  try while it holds (guest/captcha-solver.cjs HOLD_FILE). Past that end it holds nothing, so a
+ *  handoff that times out, or a guest the removal never reached, lets go by itself. */
+export const CAPTCHA_HOLD_FILE = `${LAUNCH_DIR}/captcha-hold`;
+export const captchaHoldCmd = (untilMs: number, handoffId: string, file = CAPTCHA_HOLD_FILE): string[] => ['sh', '-c',
+  'printf "%s %s\\n" "$1" "$2" >"$3.new" && chown root:root "$3.new" && chmod 644 "$3.new" && mv -f "$3.new" "$3"', 'captcha-hold', String(Math.floor(untilMs)), handoffId, file];
+/** The clear takes the file away by a rename (atomic: a write that lands after it is not touched),
+ *  deletes it if it names this handoff, and otherwise puts it back with a hard link, which fails if
+ *  a newer hold was written meanwhile (that one stays, and the older one goes). */
+export const captchaHoldClearCmd = (handoffId: string, file = CAPTCHA_HOLD_FILE): string[] => ['sh', '-c',
+  't="$2.clear.$$"; mv -f "$2" "$t" 2>/dev/null || exit 0; read -r u h <"$t"; [ "$h" = "$1" ] || ln "$t" "$2" 2>/dev/null; rm -f "$t"; exit 0',
+  'captcha-hold-clear', handoffId, file];
+/** What the CDP proxy logs once it has loaded the solver (guest/cdp-proxy.cjs captchaSolver). */
+export const CAPTCHA_SOLVER_LOADED = 'the CAPTCHA solver is loaded';
+/**
+ * Puts the solver the create wrote beside its file (`${CAPTCHA_SOLVER_FILE}.new`) in place, root's,
+ * then proves the CDP proxy runs it: the proxy looks for the file each second (guest/cdp-proxy.cjs),
+ * and the guest log must say it loaded it, and that the proxy's own CDP session (the one the
+ * solver clicks through) is attached. No signal: one that reached a proxy still starting would
+ * end it. Exit 3: not moved; 4: not proven within `waitS` seconds. The launch directory exists by
+ * then: the supervisor makes it before it starts the proxy, and the create runs this once the
+ * proxy listens or Chromium answers.
+ */
+export function captchaSolverInstallCmd(waitS: number): string[] {
+  const tmp = `${CAPTCHA_SOLVER_FILE}.new`;
+  return ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CAPTCHA_SOLVER_FILE} || exit 3
+i=0; until grep -aq '${CAPTCHA_SOLVER_LOADED}' ${APP_LOG} && grep -aq 'injector attached' ${APP_LOG}; do
+  i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
+done`];
+}
 
 /** How the watch asks: Browser.getVersion over a fresh WebSocket through BROWSER_PORT, what a
  *  client asks. websocat is in the image: a static binary, a few ms of CPU per ask. */

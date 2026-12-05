@@ -71,6 +71,7 @@ const create = defineCommand({
     'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
     'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
+    'solve-captchas': { type: 'boolean', description: 'The browser clicks Cloudflare Turnstile and challenge checkboxes itself' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
@@ -78,6 +79,7 @@ const create = defineCommand({
     if (args['web-bot-auth-key']) body.web_bot_auth = { key_id: resourceIdSegment(args['web-bot-auth-key'], 'signing key id') };
     else if (args['web-bot-auth']) body.web_bot_auth = true;
     if (args.headful) body.headful = true;
+    if (args['solve-captchas']) body.solve_captchas = true;
     const metadata = metadataPairs(args.metadata);
     if (metadata) body.metadata = metadata;
     if (args.name) body.name = args.name;

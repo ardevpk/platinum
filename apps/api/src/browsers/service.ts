@@ -26,13 +26,13 @@ import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
-import { cfgBool, K } from '../config';
+import { cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   SUM_ENV,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
@@ -70,7 +70,7 @@ export class BrowserError extends Error {
   constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
-const initFailed = (why: string) => new BrowserError(502, 'browser_init_failed', `browser failed to start: ${why}`);
+const initFailed = (why: string) => new BrowserError(500, 'browser_init_failed', `browser failed to start: ${why}`);
 // A sandbox-layer refusal (quota, credits, limits) reaches the caller with its own status and code.
 const passthrough = (res: { status: number; body: any }) =>
   new BrowserError(res.status, String(res.body?.code ?? 'sandbox_error'), String(res.body?.error ?? `sandbox request failed (${res.status})`));
@@ -114,6 +114,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     // The org's own key it signs with; null = the platform's key (or not signing).
     web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    // Whether it clicks Cloudflare Turnstile checkboxes itself (guest/captcha-solver.cjs), as created.
+    solve_captchas: b.solveCaptchas,
     metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
     // How long its create took: from the request (the row is made first) to taking CDP connections.
@@ -516,6 +518,8 @@ type CreateInput = {
   web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** The browser clicks Cloudflare Turnstile and challenge checkboxes itself (guest/captcha-solver.cjs). */
+  solve_captchas?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
@@ -541,24 +545,36 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     try { checkFingerprintInput(input.fingerprint); }
     catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
   }
+  // A browser that says it is an agent does not get past the challenges a site sets for agents;
+  // and the solver runs on the fingerprint's CDP session in the guest, which a browser without one has not.
+  if (input.solve_captchas && input.web_bot_auth) {
+    throw new BrowserError(400, 'bad_request', 'solve_captchas cannot be combined with web_bot_auth: a browser that identifies itself as an agent does not solve the CAPTCHAs sites show agents');
+  }
+  if (input.solve_captchas && input.fingerprint === false) {
+    throw new BrowserError(400, 'bad_request', 'solve_captchas needs the fingerprint: it cannot be combined with fingerprint: false');
+  }
   if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  // A proxy, request signing and restricted CDP all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
+  // A proxy, request signing, restricted CDP and the CAPTCHA solver all need the current recipe's guest.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
-  const inserted = await db.insert(browsers).values({
+  const insert = (q: Pick<typeof db, 'insert'>) => q.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    metadata: input.metadata ?? null,
+    metadata: input.metadata ?? null, solveCaptchas: !!input.solve_captchas,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
   }).onConflictDoNothing().returning({ id: browsers.id });
+  // A solve_captchas browser counts against the org's hourly cap, checked and taken in one go.
+  const inserted = input.solve_captchas
+    ? await db.transaction(async (tx) => { await solveCaptchasCap(tx, auth.orgId); return insert(tx); })
+    : await insert(db);
   if (!inserted.length) {
     // A concurrent create with the same key won the insert.
     const winner = await prior();
@@ -725,6 +741,9 @@ async function initialize(
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
     if (input.console_events) await markConsoleEvents(auth, id, sid);
+    // The solver goes in beside the steps below (two guest calls), and is proven before the browser
+    // is handed out. Settled to its error, so a step below that fails first leaves nothing unhandled.
+    const solver = input.solve_captchas ? installSolver(sid).then(() => null, (e: Error) => e) : null;
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
@@ -732,6 +751,12 @@ async function initialize(
     if (wbaToken) {
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
+    }
+    const solverError = solver && await solver;
+    if (solverError) {
+      const why = `the CAPTCHA solver could not be set up in the browser: ${solverError.message}`;
+      await failAndClean(auth, id, why);
+      throw initFailed(why);
     }
     // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
@@ -782,6 +807,44 @@ async function markConsoleEvents(auth: AuthCtx, id: string, sandboxId: string): 
   const why = 'console events could not be turned on in the browser';
   await failAndClean(auth, id, why);
   throw new BrowserError(500, 'browser_console_events_failed', why);
+}
+
+/**
+ * How many solve_captchas browsers an org may create in any hour in this region (config
+ * browsers.solve_captchas_per_hour). Browsers rows are regional (db/ownership.ts), so each region
+ * counts its own: an org that creates in several regions gets the cap in each.
+ * A browser's solver clicks at most 10 times an hour (guest/captcha-solver.cjs), so the cap bounds an
+ * org's clicks too, however many browsers it makes and deletes: the count takes in deleted browsers.
+ * Run in the create's insert transaction, under a lock per org, so concurrent creates cannot all
+ * pass one count. 429 solve_captchas_rate_limited, with the wait until the oldest of the hour leaves it.
+ */
+export const SOLVE_CAPTCHAS_PER_HOUR_DEFAULT = 20;
+async function solveCaptchasCap(tx: Pick<typeof db, 'execute' | 'select'>, orgId: string): Promise<void> {
+  const v = cfgNumber(K.BROWSERS_SOLVE_CAPTCHAS_PER_HOUR);
+  const cap = typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : SOLVE_CAPTCHAS_PER_HOUR_DEFAULT;
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`browsers.solve_captchas:${orgId}`}))`);
+  const [r] = await tx.select({ n: count(), oldestMs: sql<string | null>`(extract(epoch from min(${browsers.createdAt})) * 1000)::bigint` }).from(browsers)
+    .where(and(eq(browsers.orgId, orgId), eq(browsers.solveCaptchas, true), sql`${browsers.createdAt} > now() - interval '1 hour'`));
+  if ((r?.n ?? 0) < cap) return;
+  const waitS = r?.oldestMs ? Math.max(1, Math.ceil((Number(r.oldestMs) + 3_600_000 - Date.now()) / 1000)) : 3600;
+  throw new BrowserError(429, 'solve_captchas_rate_limited',
+    `this organization created ${r?.n ?? 0} browsers with solve_captchas in the last hour, its limit is ${cap}; create one with solve_captchas again in ${waitS} s`, waitS);
+}
+
+/** How long the create waits for the guest's CDP proxy to say it loaded the solver. */
+const SOLVER_PROVE_WAIT_S = 10;
+
+// solve_captchas: the solver goes into the guest as a temporary file moved into place (root's, in
+// the launch directory only root writes to), so the CDP proxy never loads half of one; then the
+// proxy is made to load it and must say so (image.ts captchaSolverInstallCmd), as a restricted
+// browser's filter is proven before it is handed out. On the root disk, so a browser that resumes
+// cold keeps it. Throws what failed; the create fails rather than hand out a browser without it.
+async function installSolver(sandboxId: string): Promise<void> {
+  await writeFile(sandboxId, `${CAPTCHA_SOLVER_FILE}.new`, Buffer.from(CAPTCHA_SOLVER_JS), 0o644, 15_000);
+  const r = await execInvm(sandboxId, captchaSolverInstallCmd(SOLVER_PROVE_WAIT_S), SOLVER_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+  const code = r?.exit_code ?? 1;
+  if (code === 3) throw new Error('the file was not moved into place');
+  if (code !== 0) throw new Error('the CDP proxy did not load it');
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */

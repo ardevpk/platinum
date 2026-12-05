@@ -66,11 +66,11 @@ export const METADATA_MAX_BYTES = 16 * 1024;
 /**
  * Every field of POST /v1/browsers' CreateBody on this commit (apps/api/src/api/browsers.ts; the test
  * fails when the two differ). Web and API ship from the same commit, so a control for a field an open
- * PR adds (solve_captchas, #3996; persist, #3994) shows only once that field is here.
+ * PR adds (persist, #3994) shows only once that field is here.
  */
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
-  'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events',
+  'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 
