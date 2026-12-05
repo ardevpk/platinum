@@ -99,13 +99,20 @@ fi
 // left alone, as is one whose zram0 is already in use. Sized at boot: a
 // later live resize keeps it (a swap in use cannot be resized), and the next
 // boot sizes it again.
+//
+// MemTotal is read and multiplied in the shell, never in awk: Debian's and
+// Ubuntu's default awk (mawk 1.3.4 20200120, node:22's) prints MemTotal*1024 of
+// an 8 GiB guest as 8.32865e+09, dash's $((mt / 4)) then stops the whole
+// baseline with "Illegal number" (exit 2), and such a guest got neither this
+// swap nor pt-guard (prod 2026-12-05: every node:22-based template, OOM-killed
+// builds at 8 and 16 GiB). pt-guard.sh reads it the same way.
 const guestZram = `if [ -z "$R" ] && [ -r /proc/swaps ] && [ "$(wc -l < /proc/swaps)" -le 1 ]; then
   [ -e /sys/block/zram0 ] || modprobe zram num_devices=1 2>/dev/null
   zd=$(cat /sys/block/zram0/disksize 2>/dev/null)
   if [ "$zd" = 0 ]; then
-    mt=$(awk '/^MemTotal:/{print $2 * 1024}' /proc/meminfo)
+    mt=0; while read -r k v _; do [ "$k" = MemTotal: ] && { mt=$((v * 1024)); break; }; done < /proc/meminfo
     for a in zstd lz4 lzo-rle; do echo "$a" > /sys/block/zram0/comp_algorithm 2>/dev/null && break; done
-    if [ -n "$mt" ] && echo $((mt / 4)) > /sys/block/zram0/disksize 2>/dev/null &&
+    if [ "$mt" -gt 0 ] && echo $((mt / 4)) > /sys/block/zram0/disksize 2>/dev/null &&
       mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null; then
       echo 0 > /proc/sys/vm/page-cluster 2>/dev/null
       echo "zram swap on: $((mt / 4 / 1048576)) MiB"
