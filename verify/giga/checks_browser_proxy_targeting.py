@@ -133,6 +133,52 @@ def targeting_on(ctx, probe):
         yield (code, b)
 
 
+# Each malformed field is a 400 proxy_invalid that names the field and the rule, before any sandbox exists: what a
+# connector's settings page (a state and a city) shows its user.
+MALFORMED = (({"type": "managed", "country": "US", "state": "US-ZZ"}, "state US-ZZ is not an ISO 3166-2 subdivision of US"),
+             ({"type": "managed", "country": "US", "state": "California"}, "state must be an ISO 3166-2 subdivision code"),
+             ({"type": "managed", "country": "FR", "state": "US-CA"}, "is not in country FR"),
+             ({"type": "managed", "city": "Paris"}, "city needs a country"),
+             ({"type": "managed", "country": "US", "asn": "ASX"}, "autonomous system number"),
+             ({"type": "managed", "country": "US", "strict_target": True}, "strict_target needs a state or a city"),
+             ({"type": "managed", "country": "FR", "city": "P\u0430ris"}, "mixes Latin and Cyrillic letters"))
+
+
+def _malformed(ctx):
+    made = []
+    try:
+        for bad, says in MALFORMED:
+            code, b, _ = ctx.req("POST", "/v1/browsers", {"proxy": bad}, timeout=60, retry_503=False)
+            b = b if isinstance(b, dict) else {}
+            if code in (200, 201):
+                made.append(b.get("id"))
+            if (code, b.get("code")) != (400, "proxy_invalid") or says not in str(b.get("error")):
+                raise Fail(f"malformed targeting {bad} -> {code} {b.get('code')}: {str(b.get('error'))[:160]}")
+    finally:
+        for bid in made:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", retry_503=False)
+
+
+@check("browsers.proxy_targeting_contract", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_proxy_targeting_contract(ctx):
+    """A managed proxy's targeting is validated and gated as documented, and no browser is made: every malformed state,
+    city, ASN and strict_target answers 400 proxy_invalid naming its field and rule, and where targeting is off a
+    targeted proxy answers 400 residential_targeting_unsupported naming residential.targeting_enabled."""
+    with browsers_on(ctx, template=False), failure_metric(ctx):
+        _malformed(ctx)
+        code, b, _ = ctx.req("POST", "/v1/browsers", {"proxy": {"type": "managed", "country": "US", "city": "Austin"}}, timeout=60, retry_503=False)
+        b = b if isinstance(b, dict) else {}
+        if code in (200, 201):
+            ctx.req("DELETE", f"/v1/browsers/{b.get('id')}", retry_503=False)
+            ctx.note("targeting is on for this target: the malformed fields are the contract here")
+        elif not _switched_off(code, b):
+            if (code, b.get("code")) not in REFUSED:
+                raise Fail(f"a targeted proxy with targeting on or off -> {code} {b.get('code')}: {str(b.get('error'))[:160]}")
+            ctx.note(f"the managed proxy itself is refused here ({b.get('code')}): the malformed fields are the contract")
+        else:
+            ctx.note("targeting is off for this target: refused naming residential.targeting_enabled")
+
+
 @check("browsers.proxy_targeting", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_proxy_targeting(ctx):
     """A managed proxy targeted by state, city, ASN or mobile: validated, honoured where served, refused clearly where not."""
@@ -142,14 +188,7 @@ def browsers_proxy_targeting(ctx):
 
 def _targeting(ctx):
     # Malformed targeting: 400 proxy_invalid before anything is made, naming the rule.
-    for bad, says in (({"type": "managed", "country": "US", "state": "US-ZZ"}, "ISO 3166-2"),
-                      ({"type": "managed", "city": "Paris"}, "city needs a country"),
-                      ({"type": "managed", "country": "US", "asn": "ASX"}, "autonomous system number"),
-                      ({"type": "managed", "country": "FR", "city": "P\u0430ris"}, "mixes Latin and Cyrillic letters")):
-        code, b, _ = ctx.req("POST", "/v1/browsers", {"proxy": bad}, timeout=60, retry_503=False)
-        b = b if isinstance(b, dict) else {}
-        if (code, b.get("code")) != (400, "proxy_invalid") or says not in str(b.get("error")):
-            raise Fail(f"malformed targeting {bad} -> {code} {b.get('code')}: {str(b.get('error'))[:160]}")
+    _malformed(ctx)
 
     # A state: read back, and the page runs in the state's zone from the start. Targeting waits for
     # its flag: switched on here for the check where the target allows it.

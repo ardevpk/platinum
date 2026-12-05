@@ -1120,15 +1120,14 @@ async function initializeSteps(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}), ...(machine ? { platform: machine.platform } : {}) };
     const placeNamed = !!(fpIn.country || fpIn.timezone || fpIn.locale);
     const proxyCountry = proxy?.country?.toUpperCase() ?? null;
-    // A targeted state names the zone too (residentialTargeting.ts targetZone), the zone the browser
-    // keeps when the exit's lookup gives none; a targeted city is always left to the exit (El Paso is
-    // in Texas and on Mountain time): the fingerprint follows the zone the lookup gives (proxy.ts
-    // geoLookupFor), below.
+    // A targeted state names the zone too (residentialTargeting.ts targetZone). A targeted city is
+    // always left to the exit, state or not (El Paso is in Texas and on Mountain time): the fingerprint
+    // follows the zone the lookup gives, with the state's only when it gives none (proxy.ts geoLookupFor).
     const proxyZone = proxy?.type === 'managed' ? targetZone(proxy.target) : null;
     if (!placeNamed && input.fingerprint !== false) {
       if (proxy) {
         if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry)) fpIn.country = proxyCountry;
-        if (proxyZone && fpIn.country) fpIn.timezone = proxyZone;
+        if (proxyZone && fpIn.country && !(proxy.type === 'managed' && proxy.target?.city)) fpIn.timezone = proxyZone;
       } else if (!input.profileId) {
         // The region the sandbox create lands in: the one asked for, else the template's, else this
         // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
@@ -1167,7 +1166,7 @@ async function initializeSteps(
       ? (geo, lookup) => {
         if (!geo.country || !SUPPORTED_COUNTRIES.includes(geo.country)) return null;
         const found = lookup?.country === geo.country && geo.timezone && lookup.timezone === geo.timezone ? geo.timezone : null;
-        if (found && lookup?.ip && exitKey) seen.exit = { ip: lookup.ip, tz: found };
+        if (found && lookup?.ip && exitKey && !lookup.zoneFromTarget) seen.exit = { ip: lookup.ip, tz: found };
         const zone = found ?? (keptExit && (!lookup?.ip || lookup.ip === keptExit.ip) ? keptExit.tz : null);
         const next = draw({ ...fpIn, country: geo.country, ...(zone ? { timezone: zone } : {}) });
         // Nothing changes: no redraw, and Chromium keeps the identity it started with.

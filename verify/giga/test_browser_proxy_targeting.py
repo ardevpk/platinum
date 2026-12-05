@@ -82,6 +82,12 @@ class Target:
             return 400, {"code": "proxy_invalid", "error": "proxy: state US-ZZ is not an ISO 3166-2 subdivision of US"}, 1
         if proxy.get("city") and not proxy.get("country"):
             return 400, {"code": "proxy_invalid", "error": "proxy: city needs a country (or a state)"}, 1
+        if proxy.get("state") == "California":
+            return 400, {"code": "proxy_invalid", "error": "proxy: state must be an ISO 3166-2 subdivision code such as \"US-CA\""}, 1
+        if proxy.get("state") == "US-CA" and proxy.get("country") == "FR":
+            return 400, {"code": "proxy_invalid", "error": "proxy: state US-CA is not in country FR"}, 1
+        if proxy.get("strict_target") and not (proxy.get("state") or proxy.get("city")):
+            return 400, {"code": "proxy_invalid", "error": "proxy: strict_target needs a state or a city to hold the exit to"}, 1
         if proxy.get("asn") == "ASX":
             return 400, {"code": "proxy_invalid", "error": "proxy: asn must be an autonomous system number"}, 1
         if proxy.get("city") == "P\u0430ris":
@@ -116,7 +122,7 @@ class Target:
 class ProxyTargeting(unittest.TestCase):
     def setUp(self):
         self._on, self._key = c.browsers_on, c._operator_key
-        c.browsers_on = lambda ctx: contextlib.nullcontext()
+        c.browsers_on = lambda ctx, template=True: contextlib.nullcontext()
         c._operator_key = lambda ctx: None
         self._sleep = mock.patch.object(c.time, "sleep", lambda s: None)
         self._sleep.start()
@@ -210,6 +216,53 @@ class ProxyTargeting(unittest.TestCase):
     def test_fails_when_a_city_with_no_latin_form_is_served(self):
         with self.assertRaisesRegex(Fail, "Москва was served"):
             c.browsers_proxy_targeting(Target(moscow_served=True))
+
+
+class Contract(unittest.TestCase):
+    """browsers.proxy_targeting_contract: the validation and the off refusal, no browser made."""
+    def setUp(self):
+        self._on = c.browsers_on
+        c.browsers_on = lambda ctx, template=True: contextlib.nullcontext()
+
+    def tearDown(self):
+        c.browsers_on = self._on
+
+    def test_registered_light_and_serial(self):
+        chk = REGISTRY["browsers.proxy_targeting_contract"]
+        self.assertEqual((chk.category, chk.kind, chk.cost, chk.serial), ("browsers", "correctness", "light", True))
+
+    def test_validation_and_the_off_refusal_pass_and_nothing_is_made(self):
+        t = Target(flag=False)
+        c.browsers_proxy_targeting_contract(t)
+        self.assertEqual(t.deleted, [])
+        self.assertTrue(any("targeting is off" in n for n in t.notes))
+
+    def test_targeting_on_is_noted_and_the_malformed_fields_still_hold(self):
+        t = Target(flag=True)
+        c.browsers_proxy_targeting_contract(t)
+        self.assertTrue(any("targeting is on" in n for n in t.notes))
+
+    def test_a_target_without_targeting_fails_on_the_malformed_fields(self):
+        with self.assertRaises(Fail) as e:
+            c.browsers_proxy_targeting_contract(Target(targeting=False))
+        self.assertIn("malformed targeting", str(e.exception))
+
+    def test_a_malformed_field_that_makes_a_browser_fails_and_deletes_it(self):
+        t = Target(flag=True)
+        real = t.req
+        def req(method, path, body=None, **kw):
+            if method == "POST" and path == "/v1/browsers" and body["proxy"].get("state") == "California":
+                return 201, {"id": "brw_made"}, 1
+            return real(method, path, body, **kw)
+        t.req = req
+        with self.assertRaises(Fail):
+            c.browsers_proxy_targeting_contract(t)
+        self.assertIn("/v1/browsers/brw_made", t.deleted)
+
+    def test_a_documented_refusal_of_the_managed_proxy_is_noted(self):
+        t = Target(flag=True, refusal=(402, "residential_proxy_requires_payment"))
+        c.browsers_proxy_targeting_contract(t)
+        self.assertTrue(any("managed proxy itself is refused" in n for n in t.notes))
 
 
 if __name__ == "__main__":

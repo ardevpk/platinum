@@ -605,7 +605,10 @@ function targetRefused(miss: TargetMiss, n: number, why = ''): BrowserError {
 
 /** What the exit-IP lookup through the proxy answered (geo.ts parseLookup); null when it did not
  *  answer with a 2xx. */
-export type ExitLookup = ReturnType<typeof parseLookup>;
+export type ExitLookup = ReturnType<typeof parseLookup> & {
+  /** The zone is the targeted state's, because the lookup named none (geoLookupFor): not the exit's word. */
+  zoneFromTarget?: true;
+};
 /** A fingerprint that named no place, drawn again for the exit: `geo` is where the browser is
  *  placed (launchGeo), `lookup` what the lookup said, so the caller can tell a zone the lookup
  *  found from a country's main zone. Null keeps the create's fingerprint. */
@@ -755,7 +758,12 @@ export async function applyProxy(
     const w = await execInvm(sandboxId, writeDohPolicyCmd(), 15_000);
     if ((w?.exit_code ?? 1) !== 0) throw new Error('the DNS-over-HTTPS policy could not be written into the browser');
   };
-  const geo = launchGeo(p.country, geoLookupFor(p, lookup));
+  const geoLookup = geoLookupFor(p, lookup);
+  const geo = launchGeo(p.country, geoLookup);
+  // A targeted state's zone stands in for a lookup that named none: the fingerprint follows it, and
+  // nothing remembers it as the exit's zone (service.ts follow).
+  const followLookup: ExitLookup | null = lookup && geoLookup && geoLookup.timezone !== lookup.timezone
+    ? { ...lookup, country: geoLookup.country ?? lookup.country, timezone: geoLookup.timezone, zoneFromTarget: true } : lookup;
   const place: ExitPlace | null = lookup ? { city: lookup.city ?? null, region: lookup.region ?? null, asn: lookup.asn ?? null } : null;
   // An exit outside the ASN asked for, or (strict_target) outside the state or city, is not handed
   // out. managedExit moved off such an exit (to another, up to EXIT_TRIES, inside the same cap) when
@@ -765,7 +773,7 @@ export async function applyProxy(
     const refused = exitTargetRefusal(resolvedTarget(p), place);
     if (refused) throw new BrowserError(502, refused.code, `proxy: ${refused.message}`);
   }
-  const followed = opts.follow?.(geo, lookup) ?? null;
+  const followed = opts.follow?.(geo, followLookup) ?? null;
   if (followed) {
     await writeDoh();
     const id = fingerprintLaunch(followed);
