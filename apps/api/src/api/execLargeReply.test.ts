@@ -7,7 +7,7 @@ import { expect, test } from 'bun:test';
 
 // The read-rate window, shortened for the slow-reader case (read at import).
 process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS = '300';
-const { execAnswerParts, ExecReplyInvalid, ExecReplyScanner, largeReplyBody, scanExecReply } = await import('./execLargeReply');
+const { execAnswerParts, ExecReplyInvalid, ExecReplyScanner, largeReplyBody, PartsWriter, scanExecReply } = await import('./execLargeReply');
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const spliced = (parts: Uint8Array[]) => {
@@ -33,6 +33,9 @@ const replies = [
   '{"ok":false,"error":"","exit_code":1}',
   '{"ok":false,"error":null,"exit_code":1.5e2}',
   '{"stdout":"é中😀 \\b\\f\\n\\r\\t\\/","ok":true}',
+  // An escaped member name is the name JSON.parse reads: this ok is true, so the answer has no error.
+  '{"\\u006fk":true,"error":"e","stdout":"x"}',
+  '{"ok":false,"\\u0065rror":"escaped name","exit_code":3}',
   '{}',
 ];
 
@@ -147,4 +150,43 @@ test('a client that stops reading is cut and settled after the read-rate window 
   while (!settled.length && Date.now() - t0 < 3000) await Bun.sleep(20);
   expect(settled).toEqual([true]);
   await expect(r.read()).rejects.toThrow('minimum rate');
+});
+
+test('a string that is not valid UTF-8 is refused, wherever the chunks are cut', () => {
+  const wrap = (bytes: number[]) => new Uint8Array([...enc('{"ok":true,"stdout":"ab'), ...bytes, ...enc('cd"}')]);
+  const bad: Array<[string, number[]]> = [
+    ['a lone continuation byte', [0x80]], ['a byte never in UTF-8', [0xff]], ['an overlong NUL', [0xc0, 0x80]],
+    ['an overlong 3-byte form', [0xe0, 0x80, 0x80]], ['a surrogate', [0xed, 0xa0, 0x80]], ['past U+10FFFF', [0xf4, 0x90, 0x80, 0x80]],
+    ['a sequence cut by the quote', [0xe2, 0x82]],
+  ];
+  for (const [label, bytes] of bad) {
+    for (const cut of [1, 2, 3, 64]) {
+      let caught: unknown;
+      try { scanInPieces(wrap(bytes), cut); } catch (e) { caught = e; }
+      expect([label, cut, (caught as { reason?: string })?.reason]).toEqual([label, cut, 'invalid UTF-8 in a string']);
+    }
+  }
+  // Every valid form, cut everywhere, passes.
+  const good = wrap([...enc('é中😀\u{10FFFF}\u{E000}')]);
+  for (const cut of [1, 2, 3]) expect(scanInPieces(good, cut)).toEqual({ ok: true, error: undefined });
+});
+
+test('a client reading at the floor in bursts is never cut; one at half of it is', () => {
+  const MiB = 1024 * 1024;
+  // Bun's sink pulls a few MiB at once and then waits for the socket: here a
+  // client at 1 MiB/s whose pulls arrive as 4 MiB every 4 s (30 s window).
+  const run = (burstMiB: number) => {
+    let now = 0;
+    let cut = 0;
+    const w = new PartsWriter([new Uint8Array(400 * MiB)], () => { cut++; }, { minBytesPerS: MiB, windowMs: 30_000, now: () => now, timer: false });
+    for (let t = 0; t <= 180_000 && !cut; t += 1000) {
+      now = t;
+      if (t % 4000 === 0) for (let k = 0; k < burstMiB; k++) w.next();
+      w.check();
+    }
+    w.stop();
+    return cut;
+  };
+  expect(run(4)).toBe(0);   // 1 MiB/s, bursty: some windows hold only 28 MiB
+  expect(run(2)).toBe(1);   // 0.5 MiB/s
 });

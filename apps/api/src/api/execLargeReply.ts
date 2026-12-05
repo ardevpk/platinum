@@ -22,14 +22,16 @@
 //   - not one flat object: a nested object or array, trailing bytes, a cut-off;
 //   - more than MAX_MEMBERS members (an exec reply has at most 8; 190 MiB of
 //     `,"a":1` members blocked the event loop 13.8 s through a per-member parse);
-//   - a string with a raw control byte or a malformed escape (a raw newline
-//     made an unparseable 200);
+//   - a string with a raw control byte, a malformed escape or invalid UTF-8
+//     (a raw newline made an unparseable 200; an invalid byte breaks a strict
+//     reader such as Python's json.loads on bytes);
 //   - a key, a literal or the `error` string past its small bound.
 //
-// Only `ok` and `error` are read out (the answer's `error` member). Nothing
-// larger than MAX_ERROR_BYTES is ever parsed.
+// Only `ok` and `error` are read out (the answer's `error` member), keys
+// decoded first as JSON.parse would ("\u006fk" is ok). Nothing larger than
+// MAX_ERROR_BYTES is ever parsed.
 
-import { parsePositiveInt } from '../bodyBudget';
+import { EXEC_REPLY_MIN_BYTES_PER_S, EXEC_REPLY_RATE_WINDOW_MS } from '../execReplyLimits';
 
 /** Members a reply may have. The guest's exec reply has at most 8 (main.go resp). */
 const MAX_MEMBERS = 32;
@@ -69,6 +71,10 @@ export class ExecReplyScanner {
   private members = 0;
   /** Inside a string: an escape is open (1), or this many \u hex digits are still due (2..5 = 4..1 left). */
   private esc = 0;
+  /** Inside a string: UTF-8 continuation bytes still due, and the range the next one must be in. */
+  private u8need = 0;
+  private u8lo = 0x80;
+  private u8hi = 0xbf;
   private inKey = false;
   private key: number[] = [];
   private keyName = '';
@@ -143,14 +149,32 @@ export class ExecReplyScanner {
         this.esc = this.esc === 2 ? 0 : this.esc - 1;
         i++; continue;
       }
-      // The hot loop: everything but a quote, a backslash or a control byte.
+      if (this.u8need > 0) {
+        const b = c[i];
+        if (b < this.u8lo || b > this.u8hi) { this.fail('invalid UTF-8 in a string'); return n; }
+        this.u8need--; this.u8lo = 0x80; this.u8hi = 0xbf;
+        i++; continue;
+      }
+      // The hot loop: printable ASCII but a quote or a backslash.
       let d = 0;
       while (i < n) {
         d = c[i];
-        if (d === 0x22 || d === 0x5c || d < 0x20) break;
+        if (d === 0x22 || d === 0x5c || d < 0x20 || d >= 0x80) break;
         i++;
       }
       if (i >= n) break;
+      if (d >= 0x80) {
+        // A UTF-8 lead byte (RFC 3629): no overlong forms, no surrogates, nothing past U+10FFFF.
+        if (d >= 0xc2 && d <= 0xdf) { this.u8need = 1; }
+        else if (d === 0xe0) { this.u8need = 2; this.u8lo = 0xa0; }
+        else if ((d >= 0xe1 && d <= 0xec) || d === 0xee || d === 0xef) { this.u8need = 2; }
+        else if (d === 0xed) { this.u8need = 2; this.u8hi = 0x9f; }
+        else if (d === 0xf0) { this.u8need = 3; this.u8lo = 0x90; }
+        else if (d >= 0xf1 && d <= 0xf3) { this.u8need = 3; }
+        else if (d === 0xf4) { this.u8need = 3; this.u8hi = 0x8f; }
+        else { this.fail('invalid UTF-8 in a string'); return n; }
+        i++; continue;
+      }
       if (d < 0x20) { this.fail('a raw control byte in a string'); return n; }
       if (d === 0x5c) { this.esc = 1; i++; continue; }
       this.keep(c, from, i);   // the closing quote is at i
@@ -185,7 +209,10 @@ export class ExecReplyScanner {
 
   private closeString() {
     if (this.inKey) {
-      this.keyName = String.fromCharCode(...this.key);
+      // Decoded as JSON.parse would: an escaped "\u006fk" is the key ok. At
+      // most MAX_KEY_BYTES of bytes already validated, so this cannot throw.
+      try { this.keyName = JSON.parse(`"${new TextDecoder().decode(new Uint8Array(this.key))}"`); }
+      catch { this.fail('a malformed member name'); return; }
       this.s = S.AfterKey;
       return;
     }
@@ -240,19 +267,26 @@ export function execAnswerParts(head: ExecReplyHead, json: Uint8Array, extra: Re
   return [enc.encode('{"result":'), json, enc.encode(`${tail}}`)];
 }
 
-/** The slowest a client may read a large reply. PT_EXEC_LARGE_REPLY_MIN_BPS, default 1 MiB/s. */
-export const EXEC_REPLY_MIN_BYTES_PER_S = parsePositiveInt(process.env.PT_EXEC_LARGE_REPLY_MIN_BPS, 1024 * 1024);
-/** ...measured over this window. PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS, default 30 s. */
-export const EXEC_REPLY_RATE_WINDOW_MS = parsePositiveInt(process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS, 30_000);
 const VIEW_BYTES = 1024 * 1024;
+
+/** How much a window may fall short of the floor: the bytes Bun's sink pulls ahead in one burst. */
+const RATE_SLACK_BYTES = 4 * 1024 * 1024;
+
+type WriterOpts = { minBytesPerS?: number; windowMs?: number; now?: () => number; timer?: boolean };
 
 /**
  * Hands out a reply's parts as views of at most 1 MiB of their own buffers,
  * one at a time as the client takes them; never a copy. A client that takes
- * less than EXEC_REPLY_MIN_BYTES_PER_S over EXEC_REPLY_RATE_WINDOW_MS (or
- * nothing: gone, or a response built and never sent) gets `onSlow` once: the
- * caller cuts the response and releases the reply, which would otherwise hold
- * up to 192 MiB of the budget for as long as the connection stays open.
+ * too little over EXEC_REPLY_RATE_WINDOW_MS (or nothing: gone, or a response
+ * built and never sent) gets `onSlow` once: the caller cuts the response and
+ * releases the reply, which would otherwise hold up to 192 MiB of the budget
+ * for as long as the connection stays open.
+ *
+ * "Too little" is the floor (EXEC_REPLY_MIN_BYTES_PER_S) over the window less
+ * a slack of RATE_SLACK_BYTES (at most half of it): Bun's sink pulls in bursts
+ * of a few MiB and then waits for the socket, so a window can end just before
+ * a burst. At the defaults a client is cut below 26 MiB in 30 s, about
+ * 0.87 MiB/s sustained; one reading at 1 MiB/s, in bursts, is never cut.
  */
 export class PartsWriter {
   private idx = 0;
@@ -260,21 +294,36 @@ export class PartsWriter {
   private sent = 0;
   private marks: Array<[number, number]> = [];
   private timer: ReturnType<typeof setInterval> | undefined;
+  private readonly min: number;
+  private readonly windowMs: number;
+  private readonly now: () => number;
+  private stopped = false;
 
-  constructor(private parts: Uint8Array[], onSlow: () => void) {
-    this.marks.push([Date.now(), 0]);
-    this.timer = setInterval(() => {
-      const now = Date.now();
-      this.marks.push([now, this.sent]);
-      // marks[0] becomes the newest mark at least a window old.
-      while (this.marks.length > 1 && now - this.marks[1][0] >= EXEC_REPLY_RATE_WINDOW_MS) this.marks.shift();
-      const [t0, s0] = this.marks[0];
-      if (now - t0 >= EXEC_REPLY_RATE_WINDOW_MS && (this.sent - s0) * 1000 < EXEC_REPLY_MIN_BYTES_PER_S * (now - t0)) {
-        this.stop();
-        onSlow();
-      }
-    }, Math.max(20, Math.floor(EXEC_REPLY_RATE_WINDOW_MS / 6)));
-    this.timer.unref?.();
+  constructor(private parts: Uint8Array[], private onSlow: () => void, opts: WriterOpts = {}) {
+    this.min = opts.minBytesPerS ?? EXEC_REPLY_MIN_BYTES_PER_S;
+    this.windowMs = opts.windowMs ?? EXEC_REPLY_RATE_WINDOW_MS;
+    this.now = opts.now ?? Date.now;
+    this.marks.push([this.now(), 0]);
+    if (opts.timer !== false) {
+      this.timer = setInterval(() => this.check(), Math.max(20, Math.floor(this.windowMs / 6)));
+      this.timer.unref?.();
+    }
+  }
+
+  /** One look at the rate (the timer's tick; a test calls it with its own clock). */
+  check(): void {
+    if (this.stopped) return;
+    const now = this.now();
+    this.marks.push([now, this.sent]);
+    // marks[0] becomes the newest mark at least a window old.
+    while (this.marks.length > 1 && now - this.marks[1][0] >= this.windowMs) this.marks.shift();
+    const [t0, s0] = this.marks[0];
+    if (now - t0 < this.windowMs) return;
+    const due = (this.min * (now - t0)) / 1000;
+    if (this.sent - s0 < due - Math.min(RATE_SLACK_BYTES, due / 2)) {
+      this.stop();
+      this.onSlow();
+    }
   }
 
   /** The next view, or null when everything has been handed out. */
@@ -290,6 +339,7 @@ export class PartsWriter {
 
   /** No more watching, and the parts are let go. Idempotent. */
   stop(): void {
+    this.stopped = true;
     clearInterval(this.timer);
     this.parts = [];
   }

@@ -28,6 +28,7 @@ import { capabilityLost } from './capabilityLoss';
 import { s3Cfg } from './s3';
 import { privateKeyProblem } from './github/client';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
+import { EXEC_REPLY_ORG_SHARE_BYTES } from './execReplyLimits';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -3239,7 +3240,10 @@ export function orgExecOutputMaxBytes(orgId: string | null | undefined): number 
   try {
     const v = (resolveOrgEntry(orgId) as Record<string, unknown> | undefined)?.execOutputMaxMiB;
     if (typeof v !== 'number' || !Number.isFinite(v) || v <= EXEC_OUTPUT_DEFAULT_MIB) return dflt;
-    return Math.min(Math.max(Math.floor(v), EXEC_OUTPUT_MIN_MIB), EXEC_OUTPUT_MAX_MIB) * 1024 * 1024;
+    // Never past this control plane's per-org share of the large-reply budget
+    // (execReplyLimits.ts): a reply over it could never be admitted.
+    const mib = Math.min(Math.max(Math.floor(v), EXEC_OUTPUT_MIN_MIB), EXEC_OUTPUT_MAX_MIB, Math.floor(EXEC_REPLY_ORG_SHARE_BYTES / (1024 * 1024)));
+    return mib > EXEC_OUTPUT_DEFAULT_MIB ? mib * 1024 * 1024 : dflt;
   } catch { return dflt; }
 }
 
@@ -3361,6 +3365,11 @@ export async function patchOrgOverride(
     const v = set.execOutputMaxMiB;
     if (typeof v !== 'number' || !Number.isInteger(v) || v < EXEC_OUTPUT_MIN_MIB || v > EXEC_OUTPUT_MAX_MIB) {
       throw new Error(`set.execOutputMaxMiB must be an integer from ${EXEC_OUTPUT_MIN_MIB} to ${EXEC_OUTPUT_MAX_MIB} (unset it for the default ${EXEC_OUTPUT_DEFAULT_MIB} MiB), got ${JSON.stringify(v)}`);
+    }
+    // A reply over the org's share of the large-reply budget could never be
+    // admitted: every such call would end in a 503 after running.
+    if (v * 1024 * 1024 > EXEC_REPLY_ORG_SHARE_BYTES) {
+      throw new Error(`set.execOutputMaxMiB ${v} is above this control plane's per-org share of the large-reply budget (${Math.floor(EXEC_REPLY_ORG_SHARE_BYTES / (1024 * 1024))} MiB: PT_EXEC_LARGE_REPLY_BUDGET_BYTES x PT_EXEC_LARGE_REPLY_ORG_SHARE); raise the budget or lower the cap`);
     }
   }
   if (typeof set.volMaxGiB === 'number' && (set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB

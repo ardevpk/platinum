@@ -360,6 +360,7 @@ function tinyMembers(bytes: number): Uint8Array {
 const invalidReplies: Array<[string, () => Uint8Array]> = [
   ['a nested member', () => stdoutReply(20 * MiB, ',"x":[1]')],
   ['a raw newline inside stdout', () => { const r = stdoutReply(20 * MiB); r[30] = 0x0a; return r; }],
+  ['an invalid UTF-8 byte inside stdout', () => { const r = stdoutReply(20 * MiB); r[30] = 0xff; return r; }],
   ['30 MiB of tiny members', () => tinyMembers(30 * MiB)],
 ];
 
