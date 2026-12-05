@@ -52,7 +52,10 @@
 // covers the requests Chromium's request interception sees: not WebSocket handshakes, not a value
 // in another encoding (base64, or any a script picks), not DNS lookups. A page's own scripts,
 // third-party ones it loads included, can still send what is typed there anywhere, as when a
-// person types there. A window the login's page opens is closed before its first request. Each value is typed at most
+// person types there. A window the login's page opens is caught and closed before anything is
+// typed; its first request can leave before that (Chromium runs a held page on the first release of
+// any session holding it, and the CDP proxy's fingerprint session releases every new page once it is
+// prepared), as a request of the page's own can. Each value is typed at most
 // once, in order (username, password, then a code right after the password); a code field must
 // say it is one (autocomplete one-time-code or one-time-code wording; never a zip, postal, promo or
 // coupon code). A form is typed into only when the submit Enter makes (the form's first submit
