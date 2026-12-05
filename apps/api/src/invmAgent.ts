@@ -25,6 +25,7 @@ import {
 } from "./hostAgentRestartRetry";
 import { acquireBodyBudget, BODY_BUDGET_WAIT_MS } from "./bodyBudget";
 import { acquireExecReply, ExecReplyBudgetExhausted } from "./execReplyBudget";
+import { ExecReplyScanner, type ExecReplyHead } from "./api/execLargeReply";
 
 const GUEST_PORT = 18047;
 // A local vsock session must not let Node's flowing-mode `data` listener turn
@@ -77,7 +78,11 @@ export const EXEC_REPLY_CEILING_BYTES = 192 * 1024 * 1024;
  * ~4x its size; api/sandboxes.ts streams it out spliced into the response). Its
  * bytes are held against the large-reply budget until `release`.
  */
-export type RawExecReply = { kind: 'raw-exec-reply'; json: Uint8Array; release: () => void };
+export type RawExecReply = {
+  kind: 'raw-exec-reply'; json: Uint8Array; release: () => void;
+  /** Its `ok` and `error`, read while it was validated (ExecReplyScanner) as it arrived. */
+  head: ExecReplyHead;
+};
 export function isRawExecReply(r: unknown): r is RawExecReply {
   return (r as RawExecReply | null)?.kind === 'raw-exec-reply';
 }
@@ -1873,12 +1878,16 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
       // One buffer of n and one slice at a time: readBytes(n) would gather the
       // whole frame in chunks first and then copy it, twice its size at once.
       const json = new Uint8Array(n);
+      // Validated as it arrives (ExecReplyScanner): a reply that is not a flat
+      // exec reply is refused (ExecReplyInvalid), never parsed.
+      const scan = new ExecReplyScanner();
       for (let have = 0; have < n;) {
         const part = await readBytes(Math.min(1024 * 1024, n - have));
+        scan.push(part);
         json.set(part, have);
         have += part.length;
       }
-      return { kind: 'raw-exec-reply', json, release };
+      return { kind: 'raw-exec-reply', json, release, head: scan.finish() };
     } catch (e) { release(); throw e; }
   };
 
@@ -2114,6 +2123,9 @@ export async function readRpcReplyLarge<T>(
     const json = new Uint8Array(n);
     let have = Math.min(n, head.length - 4);
     json.set(head.subarray(4, 4 + have), 0);
+    // A large reply is validated as it arrives (ExecReplyScanner), never parsed.
+    const scan = isLarge ? new ExecReplyScanner() : null;
+    scan?.push(head.subarray(4, 4 + have));
     let seen = head.length;
     head = new Uint8Array(0);
     // Read to the body's end, as readRpcReply does, so the connection goes back
@@ -2126,6 +2138,7 @@ export async function readRpcReplyLarge<T>(
       if (have < n) {
         const take = Math.min(value.length, n - have);
         json.set(value.subarray(0, take), have);
+        scan?.push(value.subarray(0, take));
         have += take;
       } else if (seen > 4 + n) {
         cancel(); break;
@@ -2133,8 +2146,9 @@ export async function readRpcReplyLarge<T>(
     }
     if (have < n) throw new Error(`truncated proxy reply ${4 + have} < 4+${n}`);
     if (!isLarge) return JSON.parse(new TextDecoder().decode(json)) as T;
+    const replyHead = scan!.finish();
     handedOff = true;
-    return { kind: 'raw-exec-reply', json, release: release! };
+    return { kind: 'raw-exec-reply', json, release: release!, head: replyHead };
   } catch (e) { cancel(); throw e; }
   finally { if (!handedOff) release?.(); }
 }

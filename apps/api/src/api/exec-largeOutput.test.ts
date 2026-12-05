@@ -187,11 +187,13 @@ test.skipIf(!canMeasure)('a 171 MiB reply costs this process about its own size,
   console.log(`[exec-large] reply ${frame.length} B (${(frame.length / MiB).toFixed(1)} MiB): peak RSS +${(peak / MiB).toFixed(0)} MiB over ${(base / MiB).toFixed(0)} MiB`);
   expect(n).toBe(frame.length + 11);
   expect(got.digest('hex')).toBe(wantSha);
-  // Measured +207..+255 MiB on bun 1.4.2; owned copies were +349. Held to the
-  // runtime the control plane runs on (bunRuntime.ts refuses to boot below
-  // MIN_BUN_VERSION): an older bun retains more garbage (+275..+324 on 1.3.14).
+  // A guard against the parse + c.json path (~4x), not a fine measure: on bun
+  // 1.4.2 it read +207..+314 MiB across runs (when garbage is collected moves
+  // it), owned 64 KiB copies +357 (responseStream.test.ts holds the views
+  // themselves). Held to the runtime the control plane runs on (bunRuntime.ts
+  // refuses to boot below MIN_BUN_VERSION): bun 1.3.14 read up to +473.
   const { MIN_BUN_VERSION } = await import('../bunRuntime');
-  if (Bun.semver.satisfies(Bun.version, `>=${MIN_BUN_VERSION}`)) expect(peak).toBeLessThan(frame.length * 1.75);
+  if (Bun.semver.satisfies(Bun.version, `>=${MIN_BUN_VERSION}`)) expect(peak).toBeLessThan(frame.length * 2);
   expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
 });
 
@@ -332,6 +334,39 @@ test('a large reply waits for room after the command; past the deadline it is a 
   expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
 });
 
+// ── a large reply that is not what the guest agent writes ─────────────────
+// An org's guest can be anything. A reply over 16 MiB is validated as it
+// arrives and refused unparsed (502 exec_reply_invalid) unless it is a flat,
+// well-formed exec reply; its lease goes with it.
+function tinyMembers(bytes: number): Uint8Array {
+  const unit = new TextEncoder().encode(',"a":1');
+  const b = new Uint8Array(bytes);
+  b.set(new TextEncoder().encode('{"ok":true'));
+  let o = 10;
+  for (; o + unit.length + 1 <= bytes; o += unit.length) b.set(unit, o);
+  b[o] = 0x7d;
+  return b.subarray(0, o + 1);
+}
+const invalidReplies: Array<[string, () => Uint8Array]> = [
+  ['a nested member', () => stdoutReply(20 * MiB, ',"x":[1]')],
+  ['a raw newline inside stdout', () => { const r = stdoutReply(20 * MiB); r[30] = 0x0a; return r; }],
+  ['30 MiB of tiny members', () => tinyMembers(30 * MiB)],
+];
+
+for (const [label, reply] of invalidReplies) {
+  test(`a large reply with ${label} is a 502, never parsed or passed on`, async () => {
+    setOrgMiB(192);
+    guestReply = reply;
+    const t0 = Date.now();
+    const { res, body } = await exec('base64 < /tmp/f');
+    expect([res.status, body.code]).toEqual([502, 'exec_reply_invalid']);
+    expect(body.error).toContain('the command ran');
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
+    expect(enqueued).toBe(0);
+  }, 30000);
+}
+
 // ── the streamed path (an org with execLongStream too, timeout_ms over 85 s) ──
 // The 200 goes out before the command ends, then keepalive spaces, then the
 // JSON body. A raw large reply is that body, written after the spaces, with no
@@ -380,6 +415,17 @@ test('streamed: a client gone before the reply arrives leaves no lease behind', 
   expect(await until(() => replyBudget.execReplyBudgetStats().admitted >= 1)).toBe(true);
   expect(await until(() => replyBudget.execReplyBudgetStats().heldBytes === 0)).toBe(true);
 }, 15000);
+
+test('streamed: a large reply that is not a flat exec reply is exec_reply_invalid in the 200 body', async () => {
+  setStreamedOrg(192);
+  guestReply = () => stdoutReply(20 * MiB, ',"x":{"y":1}');
+  const res = await execStreamed('sleep 100; base64 < /tmp/f');
+  expect(res.status).toBe(200);
+  const body = JSON.parse(await res.text());
+  expect(body.code).toBe('exec_reply_invalid');
+  expect(body.result).toBeUndefined();
+  expect(await until(() => replyBudget.execReplyBudgetStats().heldBytes === 0)).toBe(true);
+});
 
 test('streamed: no room in the budget is a 503 before the 200, and nothing ran', async () => {
   setStreamedOrg(192);

@@ -103,7 +103,7 @@ import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_M
 import type { SSEStreamingApi } from 'hono/streaming';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes } from '../config';
 import { ExecReplyBudgetExhausted, fitsBeforeRun, refusedBeforeRun } from '../execReplyBudget';
-import { execAnswerParts, partsStream } from './execLargeReply';
+import { execAnswerParts, ExecReplyInvalid, partsStream } from './execLargeReply';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -1238,19 +1238,13 @@ function execReplyBudgetBody(e: ExecReplyBudgetExhausted, extra: Record<string, 
 }
 
 /**
- * /exec's 200 for a reply over 16 MiB: the guest's JSON spliced into the answer
- * and streamed out (execLargeReply.ts), never parsed. The reply's budget lease is
- * held until the client has it all, or goes away. A reply that is not a flat
- * JSON object is parsed whole and answered as the small path does.
+ * /exec's 200 for a reply over 16 MiB: the guest's JSON, validated as it
+ * arrived (ExecReplyScanner), spliced into the answer and streamed out
+ * (execLargeReply.ts), never parsed. The reply's budget lease is held until the
+ * client has it all, or goes away.
  */
 function largeExecResponse(c: any, raw: RawExecReply, extra: Record<string, unknown>): Response {
-  const parts = execAnswerParts(raw.json, extra);
-  if (!parts) {
-    try {
-      const result = JSON.parse(new TextDecoder().decode(raw.json));
-      return c.json({ result, error: result?.ok ? undefined : result?.error, ...extra });
-    } finally { raw.release(); }
-  }
+  const parts = execAnswerParts(raw.head, raw.json, extra);
   const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
   const body = releaseOnSettle(partsStream(parts), (failed) => { try { raw.release(); } finally { restoreIdle(failed); } }, { views: 1024 * 1024 });
   return c.body(body, 200, { 'content-type': 'application/json' });
@@ -13293,6 +13287,15 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
       if (e instanceof ExecReplyBudgetExhausted) {
         return { status: 503, body: execReplyBudgetBody(e, clampEcho(clamped, timeoutMs)), retryAfterS: e.retryAfterS };
       }
+      // The guest answered, with something that is not an exec reply (an org's
+      // own guest can send anything): refused unparsed, never re-queued.
+      if (e instanceof ExecReplyInvalid) {
+        return { status: 502, body: {
+          error: `the command ran, but ${e.message}; it was not returned. Sending the call again runs the command again.`,
+          code: e.code,
+          ...clampEcho(clamped, timeoutMs),
+        } };
+      }
       // The command ran; its output is over the reply cap. Typed 413, never
       // the 504 below (it did not time out) and never the queue (it would
       // run the command a second time). An org with its own cap is told the
@@ -13497,17 +13500,7 @@ function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
     // Answered already (the drain), or the client is gone (end ran, and will
     // not run again to release it): the lease goes now, exactly once.
     if (answered || !open) { raw.reply.release(); return; }
-    const parts = execAnswerParts(raw.reply.json, raw.extra);
-    if (!parts) {
-      let out: Record<string, unknown>;
-      try {
-        const result = JSON.parse(new TextDecoder().decode(raw.reply.json));
-        out = { result, error: result?.ok ? undefined : result?.error, ...raw.extra };
-      } catch { out = { error: 'the exec result could not be decoded', code: 'internal' }; }
-      finally { raw.reply.release(); }
-      answer(out);
-      return;
-    }
+    const parts = execAnswerParts(raw.reply.head, raw.reply.json, raw.extra);
     answered = true;
     // No keepalive from here on: a space between two slices of a string would change it.
     clearInterval(tick);
