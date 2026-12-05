@@ -130,12 +130,15 @@
 // Chromium's own DevTools port, and names that context in PRIVATE_DIR (a file per context id, only
 // root writes there) before it opens the tab. For a client, such a context and everything in it
 // does not exist: no Target event about one of its targets reaches it, an attach Chromium makes
-// for it (a browser-wide setAutoAttach) is released and detached on its behalf before it hears,
-// no message of that session reaches it, Target.getTargets and getBrowserContexts answer without
-// them, and a command naming one of their targets or the context is answered as Chromium answers
-// an unknown one. Fetch.enable on the browser target is refused: it would pause every request of
-// every context (the login's included) for this client to read, rewrite or answer. The login
-// component runs only beside a filter carrying this mark.
+// for it (a browser-wide setAutoAttach) is released and detached on its behalf before it hears
+// (a window the login's page opens, a page with an opener, is only detached: Chromium runs such a
+// window on the first release of any session holding it, and only the login component may let it
+// go, once it refuses its every request; cdp-proxy.cjs part 2), no message of that session
+// reaches it, Target.getTargets and getBrowserContexts answer without them, and a command naming
+// one of their targets or the context is answered as Chromium answers an unknown one.
+// Fetch.enable on the browser target is refused: it would pause every request of every context
+// (the login's included) for this client to read, rewrite or answer. The login component runs
+// only beside a filter carrying this mark.
 //
 // What it cannot stop: Runtime.evaluate reads what the page's own script can (document.cookie
 // without httpOnly cookies, localStorage, a token in the page), and the client acts as the user
@@ -690,7 +693,8 @@ function privateMessage(m, st) {
       if (typeof t.targetId === 'string') keep(st.hidden, t.targetId);
       if (m.method === 'Target.attachedToTarget' && typeof p.sessionId === 'string') {
         st.hiddenSessions.add(p.sessionId);
-        if (p.waitingForDebugger) st.outbox.push({ method: 'Runtime.runIfWaitingForDebugger', params: {}, sessionId: p.sessionId });
+        // A window the login's page opens (a page with an opener) is only detached: the header.
+        if (p.waitingForDebugger && !(t.type === 'page' && t.openerId)) st.outbox.push({ method: 'Runtime.runIfWaitingForDebugger', params: {}, sessionId: p.sessionId });
         st.outbox.push({ method: 'Target.detachFromTarget', params: { sessionId: p.sessionId }, sessionId: m.sessionId });
       }
       return null;

@@ -52,12 +52,15 @@
 // covers the requests Chromium's request interception sees: not WebSocket handshakes, not a value
 // in another encoding (base64, or any a script picks), not DNS lookups. A page's own scripts,
 // third-party ones it loads included, can still send what is typed there anywhere, as when a
-// person types there. A window the login's page opens is closed before its first request. Each value is typed at most
-// once, in order (username, password, then a code right after the password); a code field must
-// say it is one (autocomplete one-time-code or one-time-code wording; never a zip, postal, promo or
-// coupon code). A form is typed into only when the submit Enter makes (the form's first submit
-// button in tree order, shown or not, inside it or tied to it by form=) and the button a click
-// would press both send to this origin, in this window.
+// person types there. A window the login's page opens is closed before its first request: it is
+// held from its start, and only this script lets it go (Chromium runs such a window on the first
+// release of any session holding it, so the CDP proxy's own session and the filter, for a client,
+// leave it held). Each value is typed at most once, in order (username, password, then a code
+// right after the password); a code field must say it is one (autocomplete one-time-code or
+// one-time-code wording; never a zip, postal, promo or coupon code). A form is typed into only
+// when the submit Enter makes (the form's first submit button in tree order, shown or not, inside
+// it or tied to it by form=) and the button a click would press both send to this origin, in this
+// window.
 //
 // Statuses: logged_in (typed, and no login form is left), no_login_form (nothing to type: the
 // browser is already signed in, or the page needs a click to show its form), login_failed (the

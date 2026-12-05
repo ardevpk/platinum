@@ -21,8 +21,14 @@
 //    its own on the browser, auto-attached to every target with the target paused before its
 //    first script (waitForDebuggerOnStart). Each page, frame and worker gets the fingerprint's
 //    overrides and the init script (stealth.cjs) from that session before it runs, then is let go.
-//    A target waits for every session that asked to hold it, the client's too, so the order is
-//    ours first, the page's script after, whatever the client is and whenever it attached.
+//    A hold is not always shared (CfT 159): a tab opened apart from its opener waits for every
+//    session that holds it, the client's too, but a window a page opens with its opener runs on
+//    the FIRST release of any of them, so there ours come first only when they reach it before a
+//    client's release does. A window a saved login's page opens (a page with an opener, in a
+//    private context: cdp-filter.cjs) is the login component's to let go (browsers/
+//    credentialGuest.ts), once it refuses its every request: this session detaches from it
+//    unprepared (it never gets a document) and without releasing it, as the filter does for a
+//    client.
 //    The session never enables the Runtime domain, so it adds nothing a page can see.
 //
 //    Two gaps in that hold, both seen on a loaded browser (CI 2026-12-04: a Windows fingerprint's
@@ -537,6 +543,15 @@ function unpause() {
   injector.call('Fetch.disable');
 }
 
+/** A window a saved login's page opens: a page with an opener, in a browser context the login
+ *  component named private (cdp-filter.cjs header). Only a restricted browser has such contexts
+ *  (the component runs only beside the filter), so the filter says which are. */
+function loginWindow({ type, openerId, browserContextId }) {
+  if (type !== 'page' || !openerId) return false;
+  const f = cdpFilter();
+  return !!(f && f.privateContext && f.privateContext(browserContextId));
+}
+
 function startInjector() {
   fp = released() ? loadFp() : null;
   dls.clear();
@@ -589,6 +604,8 @@ function startInjector() {
         const p = msg.params, id = p.targetInfo.targetId, t = preparation(id);
         t.seen = true;
         t.type = p.targetInfo.type;
+        // A window a saved login's page opens: the login component's alone to let go (part 2).
+        if (loginWindow(p.targetInfo)) { send(ws, 'Target.detachFromTarget', { sessionId: p.sessionId }, msg.sessionId).then(t.end, t.end); return; }
         // A tab opened apart from its opener (window.open with noopener, a target=_blank link): it
         // has no renderer until its navigation runs, and the hold keeps that from running, so
         // nothing for its renderer is answered while it is held (2 s, PREPARE_WAIT_MS, each). It
