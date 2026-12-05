@@ -59,8 +59,8 @@ let startAnswer = '{"ok":true,"ms":12}';
 // Set once the local Chromium is up: the in-guest scripts then run for real against it.
 let real: { chromiumPort: number; proxyPort: number; userDataDir: string } | null = null;
 
-async function runLocal(argv: string[]): Promise<Exec> {
-  const p = Bun.spawn(argv, { stdout: 'pipe', stderr: 'pipe' });
+async function runLocal(argv: string[], env: Record<string, string> = {}): Promise<Exec> {
+  const p = Bun.spawn(argv, { stdout: 'pipe', stderr: 'pipe', env: { ...process.env, ...env } });
   const [stdout, exit] = await Promise.all([new Response(p.stdout).text(), p.exited]);
   return { ok: true, exit_code: exit, stdout };
 }
@@ -78,8 +78,8 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'node' && cmd[3] === 'capture') {
       guestCalls.push({ op: 'capture', sandboxId, argv: cmd });
       if (!real) return { ok: true, exit_code: 0, stdout: JSON.stringify({ ok: true, state: guestState }) + '\n' };
-      const script = PROFILE_GUEST_SCRIPT.replaceAll('127.0.0.1:9222', `127.0.0.1:${real.chromiumPort}`);
-      return runLocal(['node', '-e', script, 'capture', real.userDataDir]);
+      // The profile guest reads its DevTools port from PT_PROFILE_CDP_PORT (default 9222), as in the guest.
+      return runLocal(['node', '-e', PROFILE_GUEST_SCRIPT, 'capture', real.userDataDir], { PT_PROFILE_CDP_PORT: String(real.chromiumPort) });
     }
     if (cmd[0] === 'node' && cmd[3] === 'load') {
       guestCalls.push({ op: 'load', sandboxId, argv: cmd });
