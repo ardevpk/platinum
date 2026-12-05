@@ -382,6 +382,15 @@ test('headful openbox keeps a top bar out of the maximized window: the image con
   expect(run('<openbox_config/>').xml).toBe(minimal);
 });
 
+test('neither kind turns off the Media Router, whose absence a page reads as automation', () => {
+  // guest/switches.e2e.test.ts shows what a page sees of it; this holds where no Chromium runs.
+  for (const flags of [CHROMIUM_FLAGS, HEADFUL_FLAGS]) {
+    const off = flags.filter((f) => f.startsWith('--disable-features=')).flatMap((f) => f.split('=')[1].split(','));
+    expect(off).toContain('Translate');
+    expect(off).not.toContain('MediaRouter');
+  }
+});
+
 test('a headful template never serves a headless create, nor the other way round', () => {
   expect(kindOfTemplate(HEADFUL_TEMPLATE)).toBe('headful');
   expect(kindOfTemplate(BROWSER_TEMPLATE)).toBe('headless');

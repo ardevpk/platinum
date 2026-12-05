@@ -132,6 +132,11 @@ const APP_LOG = '/var/log/pt-app.log';
  * no desktop Chrome looks like: --disable-notifications (it removes window.Notification itself),
  * and --disable-software-rasterizer without --enable-unsafe-swiftshader (together: no WebGL at
  * all; with SwiftShader allowed, WebGL renders on the CPU, and only on pages that ask for it).
+ * Nor is MediaRouter in its --disable-features: with the Media Router off, a Presentation API
+ * reconnect() rejects with "Error joining route: No matching route" where every Chrome says
+ * "Route not found", and Fingerprint's agent reads that as a bad bot, "chromium_automation"
+ * (Playwright and Puppeteer launch Chromium with it off). A stock Chrome with only that one
+ * feature off got the verdict; with it on, the guest no longer did (Dev, 2026-12-03).
  * They carry its stealth settings (no AutomationControlled, hover and pointer types of a
  * desktop) and leave out the GPU. Ours on top: the profile, the DevTools port, media that may
  * autoplay with sound (as before), and fake capture devices, so enumerateDevices lists the
@@ -140,6 +145,10 @@ const APP_LOG = '/var/log/pt-app.log';
  * (FINGERPRINT_FLAGS). IsolateSandboxedIframes is off, so a sandboxed srcdoc iframe stays in its
  * page's renderer and gets the page's init script (guest/stealth.cjs) before its own inline
  * script; in a renderer of its own, that script ran first and read Chromium's real values.
+ * And --disable-infobars: Chrome for Testing shows its "only for automated
+ * testing" bar above every page, headless too, which no Chrome a person uses has. The page read
+ * it as 56 px less viewport for the same window (outerHeight - innerHeight 143 against Chrome's
+ * 87; Dev, headless and headful, 2026-12-03).
  *
  * --no-sandbox stays: the browser runs as the image's unprivileged user, and Chromium's own
  * sandbox needs unprivileged user namespaces, which this change has not proven in our guest
@@ -158,7 +167,7 @@ export const CHROMIUM_FLAGS = [
   '--disable-features=AcceptCHFrame,AutoExpandDetailsElement,AvoidUnnecessaryBeforeUnloadCheckSync,'
     + 'CertificateTransparencyComponentUpdater,DeferRendererTasksAfterInput,DestroyProfileOnBrowserClose,'
     + 'DialMediaRouteProvider,ExtensionManifestV2Disabled,GlobalMediaControls,HttpsUpgrades,ImprovedCookieControls,'
-    + 'IsolateSandboxedIframes,LazyFrameLoading,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,Translate',
+    + 'IsolateSandboxedIframes,LazyFrameLoading,LensOverlay,PaintHolding,ThirdPartyStoragePartitioning,Translate',
   '--disable-field-trial-config', '--disable-gcm-registration', '--disable-gpu', '--disable-gpu-compositing',
   '--disable-hang-monitor', '--disable-ipc-flooding-protection', '--disable-popup-blocking',
   '--disable-prompt-on-repost', '--disable-renderer-backgrounding', '--disable-search-engine-choice-screen',
