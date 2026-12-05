@@ -4,7 +4,7 @@
 -- (browsers/service.ts solveCaptchasCap): org_id = $1 AND solve_captchas AND created_at > now() -
 -- 1 hour. browsers_org_created_idx holds only live rows, so without this the count reads the
 -- table. This index holds only the browsers created with solve_captchas (none before the column,
--- drizzle 0227_browser_solve_captchas, which the drizzle lane applies first).
+-- drizzle 0228_browser_solve_captchas, which the drizzle lane applies first).
 --
 -- `browsers` is an existing table (src/db/lint-migrations.ts): CONCURRENTLY, so it lives here,
 -- applied by psql outside any transaction, after dropping an INVALID copy an interrupted build
