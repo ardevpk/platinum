@@ -1807,9 +1807,7 @@ dbTest('a managed proxy whose lookup names no country is located by the second l
     const any = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed' } });
     expect(any.status).toBe(201);
     expect(any.body.proxy.exit_ip).toBeNull();
-    // A resolver answered through the exit and no country was asked for: the exit carries connections,
-    // so the exit check is not asked (the DNS-over-HTTPS test below, same case).
-    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path)).map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, EXIT_CHECK_URL]);
     await call(orgA, 'DELETE', `/v1/browsers/${any.body.id}`);
   } finally {
     proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
@@ -1849,8 +1847,10 @@ dbTest('a managed proxy with no country whose lookup fails starts with no exit I
     expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: null, timezone: drawnZone, locale: 'en-US' });
     // The lookup gets its 3 tries, cut off at 4, 6 and 8 s (proxy.ts LOOKUP_TRIES_S), straight out.
     const probes = guestCalls.filter((g) => g.op === 'proxy-probe' && !isDoh(g.path));
-    expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
-    expect(probes.map((g) => g.argv![2].split(' ').slice(0, 5).join(' '))).toStrictEqual(['4', '6', '8'].map((s) => `exec timeout -k 1 ${s}`));
+    // The exit check runs after the lookup's tries as for any lookup that got no answer (proxy.test.ts, same case), so a
+    // resolver's answer does not skip it: the pre-fold test asserted the lookup alone (#3956) against #4034's second step.
+    expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, GEO_LOOKUP_URL, EXIT_CHECK_URL]);
+    expect(probes.slice(0, 3).map((g) => g.argv![2].split(' ').slice(0, 5).join(' '))).toStrictEqual(['4', '6', '8'].map((s) => `exec timeout -k 1 ${s}`));
     expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
     // The proxy's switches were in the create's env; nothing is written and Chromium is not restarted.
     expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');

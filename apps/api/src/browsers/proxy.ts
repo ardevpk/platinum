@@ -401,14 +401,11 @@ type Probe = (url: string, timeoutMs: number) => Promise<any>;
  * exit from a lookup that did not answer (the first got no answer), side by side. No answer
  * from any of them is a dead exit: 502 proxy_exit_unreachable.
  */
-async function lookUpManagedExit(run: Probe, want: string | null, left: () => number = () => STEP_TIMEOUT_MS, proven?: Promise<boolean>): Promise<Lookup | null> {
+async function lookUpManagedExit(run: Probe, want: string | null, left: () => number = () => STEP_TIMEOUT_MS): Promise<Lookup | null> {
   const budget = () => Math.max(1, Math.min(STEP_TIMEOUT_MS, left()));
   const first = await run(GEO_LOOKUP_URL, budget());
   const firstLookup = lookupOf(first);
   if (firstLookup?.country || (!want && answered(first))) return firstLookup;
-  // No country asked for, and a DNS-over-HTTPS resolver answered through the exit: it carries
-  // connections, so the exit check is not needed and the lookup only left the geo unknown.
-  if (!want && proven && await proven) return firstLookup;
   const [second, check] = await Promise.all([
     want ? run(GEO_FALLBACK_URL, budget()) : null,
     answered(first) ? null : run(EXIT_CHECK_URL, budget()),
@@ -460,12 +457,12 @@ function exitUnverified(want: string, elsewhere: string[], why = ''): BrowserErr
  * refusal says what its next browser does); opts.now: the clock, for tests.
  */
 export async function managedExit(
-  run: Probe, want: string | null, rotate?: () => Promise<void>, opts: { sticky?: boolean; now?: () => number; deadlineMs?: number; proven?: Promise<boolean> } = {},
+  run: Probe, want: string | null, rotate?: () => Promise<void>, opts: { sticky?: boolean; now?: () => number; deadlineMs?: number } = {},
 ): Promise<Lookup | null> {
   const now = opts.now ?? Date.now;
   const deadline = now() + (opts.deadlineMs ?? EXIT_CHECK_DEADLINE_MS);
   const left = () => deadline - now();
-  let lookup = await lookUpManagedExit(run, want, left, opts.proven);
+  let lookup = await lookUpManagedExit(run, want, left);
   if (!want) return lookup;
   const elsewhere: string[] = [];
   const outOfTime = ', and the check ran out of time';
@@ -605,7 +602,7 @@ export async function applyProxy(
     let dohOk = false as boolean;
     const acquire = (async () => {
       const doh = dohCheck();
-      lookup = await managedExit(run, p.country?.toUpperCase() ?? null, rotate, { sticky: opts.sticky, deadlineMs: capMs, proven: doh })
+      lookup = await managedExit(run, p.country?.toUpperCase() ?? null, rotate, { sticky: opts.sticky, deadlineMs: capMs })
         .catch((e) => { lookupErr = e; return null; });
       dohOk = await doh;
       // Moved to another exit: its resolvers are asked through the exit it settled on.
