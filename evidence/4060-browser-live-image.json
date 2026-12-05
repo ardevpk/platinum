@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-live-image",
   "pr": 4060,
-  "commit": "43f6da1aa738a73a9bb249a0356ce06b330d7ad0",
+  "commit": "6c09eaff6c716ab7a97a834d315b22716b7c8509",
   "claim": "With browsers.live_image on (off by default; Intel with RDRAND only), an in-class headless create resumes a running Chromium: Dev prototype first CDP 2985 to 1509 ms.",
   "rollback": "Leave browsers.live_image off (the default) or set limits.org_overrides[org].browserLiveImage false: creates take the regular template, and the keeper deletes the live templates once an hour old and unused. Or revert this PR on main.",
   "metrics": [
@@ -90,7 +90,7 @@
     {
       "id": "apps/api/src/browsers/liveImage.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/browsers/liveImage.int.test.ts (8 pass): the keeper bakes, re-bakes, backs off, skips hosts that do not qualify, retires after an hour, looks every 6 h when off",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptliveimg_r2 bun test src/browsers/liveImage.int.test.ts (9 pass): the keeper bakes, re-bakes, backs off, skips hosts that do not qualify, retires after an hour, looks every 6 h when off",
       "result": "pass",
       "fails_without_change": false
     },
@@ -112,9 +112,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "43f6da1aa738",
+      "commit": "6c09eaff6c71",
       "result": "pass",
-      "detail": "Local, bun 1.4.2, CfT 159, this round's files and guards, one process each, all 0 fail: liveImage.test 24, image.test 23, cdp-proxy.test 16, config.validate 32, configWriters.lint 3, guest.e2e 2, pages.e2e 5, live-image.e2e 9; int (Postgres 18, both lanes): sandboxes.live-template 3, seedBaker.retention 7, liveImage 8, browsers 33, templates.capture-fields 7, templates.delete-shared-dir 3. tsc clean but the known local error; openapi up to date.",
+      "detail": "Local, bun 1.4.2, CfT 159, this round's files and guards, one process each, all 0 fail: liveImage.test 24, image.test 23, cdp-proxy.test 16, config.validate 32, configWriters.lint 3, guest.e2e 2, pages.e2e 5, live-image.e2e 9; int (Postgres 18, both lanes): sandboxes.live-template 3, seedBaker.retention 7, liveImage 9, dbEgress.guard 3, webshare.e2e 1, browsers 33, templates.capture-fields 7, templates.delete-shared-dir 3. tsc clean but the known local error; openapi up to date.",
       "source": "bun test per file in apps/api; bunx tsc --noEmit -p apps/api; bun scripts/emit-openapi.ts --check; cd verify/giga && python3 -m unittest test_browsers_live_image"
     }
   ],
