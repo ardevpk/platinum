@@ -1,27 +1,33 @@
 // Every command that brings a sandbox's VM up carries `diskLimits` when, and
 // only when, the sandbox's org has its own vmDiskMBps / vmDiskIOPS
 // (orgDiskLimits). Every other payload, and every payload of an org without
-// the setting, is what it was. While no org has the setting, nothing extra is
-// read; the org comes from the payload when it names one (create,
-// restore_clone), else from one read of the sandbox row.
+// the setting, is what it was. Nothing extra is ever read: the org is the
+// payload's (create, restore_clone) or rides on the replay row the enqueue
+// already reads (s.org_id); an org it cannot name sends no limits and never
+// fails the command.
 import { test, expect, mock } from 'bun:test';
 
 mock.module('./db/client', () => ({ db: {}, sql: {}, url: '' }));
 const { enqueueHostCommand } = await import('./hostCommandPolicy');
 const { __setConfigValueForTest } = await import('./config');
 
+// The replay read answers with the sandbox's org; a separate org lookup (the
+// review's finding: one more blocking query per boot) throws, as a transient
+// database error would.
 function fakeTx(orgOf: Record<string, string> = {}) {
   const executed: string[] = [];
   const inserted: any[] = [];
   const tx: any = {
     execute: async (q: any) => {
-      const text = (q?.queryChunks ?? []).map((c: any) => (Array.isArray(c?.value) ? c.value.join('') : '')).join(' ');
-      executed.push(text.includes('org_id') ? 'org' : 'replay');
-      if (text.includes('org_id')) {
-        const id = (q.queryChunks as any[]).find((c) => typeof c === 'string') as string | undefined;
-        return [{ orgId: (id && orgOf[id]) || null }];
+      const chunks = (q?.queryChunks ?? []) as any[];
+      const text = chunks.map((c: any) => (Array.isArray(c?.value) ? c.value.join('') : '')).join(' ');
+      const id = chunks.find((c) => typeof c === 'string' && c.startsWith('sbx_')) as string | undefined;
+      if (/^\s*SELECT org_id/.test(text)) {
+        executed.push('org');
+        throw new Error('connection reset');
       }
-      return [{ metadata: {}, secretPolicyV: 0, hasLiveSecrets: false, hasVolMounts: false }];
+      executed.push(text.includes('org_id') ? 'replay+org' : 'replay');
+      return [{ metadata: {}, secretPolicyV: 0, hasLiveSecrets: false, hasVolMounts: false, orgId: (id && orgOf[id]) || null }];
     },
     insert: () => ({ values: async (v: any) => { inserted.push(v); } }),
   };
@@ -63,22 +69,35 @@ test('an org without the setting: the payload is exactly what it was', async () 
   __setConfigValueForTest('limits.org_overrides', {});
 });
 
-test('start, resume, restore, clone, resize and restore-from-backup read the org once per sandbox', async () => {
+test('start, resume, restore, clone, resize and restore-from-backup take the org from the replay read, with no lookup of their own', async () => {
   __setConfigValueForTest('limits.org_overrides', FAST);
   for (const [i, op] of ['sandbox.start', 'sandbox.resume', 'sandbox.restore', 'sandbox.clone', 'sandbox.resize_boot', 'sandbox.restore_from_backup'].entries()) {
     const id = `sbx_boot_${i}`;
     const { tx, executed, inserted } = fakeTx({ [id]: 'org_fast' });
-    await enqueueHostCommand(cmd(op, id, {}), tx);
+    const { replayKnown: _hint, ...args } = cmd(op, id, {});
+    await enqueueHostCommand(args, tx);
     expect(inserted[0].payload.diskLimits).toEqual({ mbps: 2000, iops: 50000 });
-    expect(executed.filter((e) => e === 'org').length).toBe(1);
-    const again = fakeTx({ [id]: 'org_fast' });
-    await enqueueHostCommand(cmd(op, id, {}), again.tx);
-    expect(again.inserted[0].payload.diskLimits).toEqual({ mbps: 2000, iops: 50000 });
-    expect(again.executed.filter((e) => e === 'org').length).toBe(0);
+    expect(executed).toEqual(['replay+org']);
   }
-  const { tx, inserted } = fakeTx({ sbx_plain_start: 'org_plain' });
-  await enqueueHostCommand(cmd('sandbox.start', 'sbx_plain_start', {}), tx);
+  const { tx, executed, inserted } = fakeTx({ sbx_plain_start: 'org_plain' });
+  const { replayKnown: _h, ...plain } = cmd('sandbox.start', 'sbx_plain_start', {});
+  await enqueueHostCommand(plain, tx);
   expect('diskLimits' in inserted[0].payload).toBe(false);
+  expect(executed).toEqual(['replay+org']);
+  __setConfigValueForTest('limits.org_overrides', {});
+});
+
+test('a hint that names the org carries it; one that does not sends no limits and never fails the start', async () => {
+  __setConfigValueForTest('limits.org_overrides', FAST);
+  const named = fakeTx();
+  await enqueueHostCommand({ ...cmd('sandbox.start', 'sbx_h1', {}), replayKnown: { ...known, orgId: 'org_fast' } }, named.tx);
+  expect(named.inserted[0].payload.diskLimits).toEqual({ mbps: 2000, iops: 50000 });
+  expect(named.executed).toEqual([]);
+  const unnamed = fakeTx({ sbx_h2: 'org_fast' });
+  await enqueueHostCommand(cmd('sandbox.start', 'sbx_h2', {}), unnamed.tx);
+  expect(unnamed.inserted.length).toBe(1);
+  expect('diskLimits' in unnamed.inserted[0].payload).toBe(false);
+  expect(unnamed.executed).toEqual([]);
   __setConfigValueForTest('limits.org_overrides', {});
 });
 

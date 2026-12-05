@@ -988,7 +988,7 @@ export interface EnqueueArgs {
   // start).
   createBootSnapshot?: import('./vol/mounts').CreateBootSnapshot;
   terminalMountPlan?: import('./vol/terminalCreateMounts').TerminalCreateMountPlan;
-  replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
+  replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null; orgId?: string | null };
   // Told how long each read and the INSERT took (ms), so the create path can
   // break its enqueue down in [create-timing] (createPhaseClock charge()):
   // enq_replay, enq_vol, enq_scratch, enq_insert. Prod 2026-11-04: a create
@@ -1045,7 +1045,7 @@ type RequireDestroyProof<O extends string> =
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
  */
-async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean }> {
+async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean; orgId?: string }> {
   const payload = args.payload;
   if (!args.sandboxId) return { payload };                              // host-scoped op
   if (!isFreshTapOp(args.op)) return { payload };
@@ -1054,7 +1054,7 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { r
   // boot op learns whether to build volMounts without a query of its own. A
   // caller that holds the answers (args.replayKnown) skips the read.
   const rows = lateReplay ? (lateReplay.row ? [lateReplay.row] : []) : args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
-    SELECT s.metadata,
+    SELECT s.metadata, s.org_id AS "orgId",
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
              SELECT 1 FROM sandbox_secret_bindings b
@@ -1071,16 +1071,18 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { r
   `);
   const target = (rows as any[])[0];
   const volMounts = target?.hasVolMounts === true;
+  // The sandbox's org rides on the same row (withDiskLimits); undefined from a hint that has none.
+  const orgId = typeof target?.orgId === 'string' && target.orgId ? target.orgId as string : undefined;
   if (target?.hasLiveSecrets && Number(target.secretPolicyV ?? 0) < SECRETS_WIRE_VERSION) {
     throw new Error(
       `refusing ${args.op} for ${args.sandboxId} on host ${args.hostId}: `
       + `live org-secret bindings require secret_policy_v >= ${SECRETS_WIRE_VERSION}`,
     );
   }
-  if ((payload as Record<string, unknown>).egress != null) return { payload, volMounts }; // caller was explicit
+  if ((payload as Record<string, unknown>).egress != null) return { payload, volMounts, orgId }; // caller was explicit
   const meta = target?.metadata;
   const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx, { noLiveBindings: !target?.hasLiveSecrets });
-  return { payload: Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload, volMounts };
+  return { payload: Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload, volMounts, orgId };
 }
 
 /**
@@ -1316,7 +1318,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       undefined, ctx, plan => { heldStart = plan; });
     const replay = await withEgressReplay(db, buildArgs);
     return { id: `cmd_${ulid()}`, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
-      payload: await withDiskLimits(db, args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }),
+      payload: withDiskLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId),
       visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
       status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
   })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
@@ -1423,39 +1425,30 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
 
 type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: string; payload: unknown; status: string; visibilityTimeoutS: number; maxAttempts: number };
 
-// A sandbox's org never changes: one read per sandbox per process at most,
-// and only while some org has its own disk limits. Oldest entries go first.
-const sandboxOrgs = new Map<string, string>();
-const SANDBOX_ORGS_MAX = 50_000;
-
 /**
  * The org's own disk limits on a command that brings a VM up (DISK_LIMIT_OPS),
  * as `diskLimits: {mbps?, iops?}` (host-agent vm_disklimits.go), and on no other
  * payload. Recomputed on every enqueue, so a retry that copies an older payload
- * follows the org's current setting. While no org has the setting (the
- * default) nothing is read and every payload is unchanged. The org comes from
- * the payload when it names one (create, restore_clone), else from the
- * sandbox row.
+ * follows the org's current setting. It reads nothing: the org is the
+ * payload's (create, restore_clone) or the one the replay read already
+ * returned (withEgressReplay, the resident and mounted start rows). An org it
+ * cannot name, or any failure here, sends the command without limits (the
+ * host's), never fails it.
  */
-async function withDiskLimits(dbOrTx: any, args: EnqueueArgs, payload: unknown): Promise<unknown> {
+function withDiskLimits(args: EnqueueArgs, payload: unknown, rowOrgId: string | undefined): unknown {
   if (!args.sandboxId || !DISK_LIMIT_OPS.has(args.op)) return payload;
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
   const p = payload as Record<string, unknown>;
   const { diskLimits: _previous, ...rest } = p;
   const unchanged = 'diskLimits' in p ? rest : payload;
-  if (!anyOrgDiskLimits()) return unchanged;
-  const id = typeof p.sandboxId === 'string' && p.sandboxId ? p.sandboxId : args.sandboxId;
-  let orgId = typeof p.orgId === 'string' && p.orgId ? p.orgId : sandboxOrgs.get(id);
-  if (!orgId) {
-    const rows = await dbOrTx.execute(sql`SELECT org_id AS "orgId" FROM ${sandboxes} WHERE id = ${id} LIMIT 1`) as Array<{ orgId: string | null }>;
-    orgId = rows[0]?.orgId ?? undefined;
-    if (orgId) {
-      if (sandboxOrgs.size >= SANDBOX_ORGS_MAX) sandboxOrgs.delete(sandboxOrgs.keys().next().value!);
-      sandboxOrgs.set(id, orgId);
-    }
+  try {
+    if (!anyOrgDiskLimits()) return unchanged;
+    const orgId = typeof p.orgId === 'string' && p.orgId ? p.orgId : rowOrgId;
+    const limits = orgDiskLimits(orgId);
+    return limits ? { ...rest, diskLimits: limits } : unchanged;
+  } catch {
+    return unchanged;
   }
-  const limits = orgDiskLimits(orgId);
-  return limits ? { ...rest, diskLimits: limits } : unchanged;
 }
 
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
@@ -1557,7 +1550,7 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     }
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
-  payload = await withDiskLimits(dbOrTx, args, payload);
+  payload = withDiskLimits(args, payload, replay.orgId);
   return {
     id,
     hostId: args.hostId,
