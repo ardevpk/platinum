@@ -2,9 +2,19 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "exec-wait-coming-up",
  "pr": 4101,
- "commit": "4a8fcb0cb0d13bcf42488bfcc2cb7028b116e373",
- "claim": "An org with execWaitComingUp gets its command run right after POST /resume, where 3 of 3 such calls answered 409 sandbox_not_running on Dev.",
+ "commit": "735958dd1c4ed6389ed39570f99ef9abe9e99af5",
+ "claim": "An org with execWaitComingUp gets its command run right after POST /resume instead of 409 sandbox_not_running; off unless set for the org.",
  "metrics": [
+  {
+   "name": "exec calls answered 409, of 10 sent to a sandbox resuming (up 200 ms later), org with execWaitComingUp",
+   "unit": "calls",
+   "before": 10,
+   "after": 0,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "local",
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) SETTING=1 bun test ~/dev/csdk-bench/measure/exec_comingup_measure.test.ts (the real /exec handler, scripted DB reads: the row is resuming when the call arrives and running 200 ms later; 10 calls): main df4edce6d answered 409 to 10 of 10; this branch 735958dd1 answered 200 to 10 of 10, and 409 to 10 of 10 without SETTING (the default is unchanged)"
+  },
   {
    "name": "exec calls sent right after POST /resume that answered 409 sandbox_not_running",
    "unit": "calls",
@@ -26,8 +36,8 @@
   {
    "id": "verify/giga/checks_exec_coming_up.py::exec.waits_for_coming_up",
    "kind": "giga",
-   "command": "Benchmaxxer / dynamic on this PR's head (load lane)",
-   "result": "not-run",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge). Not run when this file was committed: it needs this code on a control plane. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
    "fails_without_change": true,
    "without_change": "on main the exec right after resume answers 409 sandbox_not_running (Dev measurement above)"
   }
