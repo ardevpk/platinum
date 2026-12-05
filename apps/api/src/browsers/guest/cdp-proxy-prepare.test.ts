@@ -23,15 +23,17 @@ const FP_HINTS = {
   'sec-ch-ua': fp.uaMetadata.brands.map((b) => `${s(b.brand)};v=${s(b.version)}`).join(', '), 'sec-ch-ua-mobile': '?0',
   'sec-ch-ua-platform': s(fp.uaMetadata.platform), 'sec-ch-ua-platform-version': s(fp.uaMetadata.platformVersion),
 };
+// The order Chrome sends those in (on the wire, HTTP/1.1 and HTTP/2).
+const CHROME_ORDER = ['sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform', 'sec-ch-ua-platform-version', 'Upgrade-Insecure-Requests', 'User-Agent', 'Accept'];
 const headersOf = (m: Msg | undefined) => Object.fromEntries((m?.params.headers ?? []).map((h: { name: string; value: string }) => [h.name, h.value]));
 
-type Opts = { scriptMs?: (sessionId: string) => number | null; startPage?: boolean; refuse?: number; fetchEnable?: boolean };
+type Opts = { scriptMs?: (sessionId: string) => number | null; startPage?: boolean; refuse?: number; fetchEnable?: boolean; apartAsks?: boolean };
 
 /** A Chromium whose injector session's init script for a session is answered scriptMs(session) late
  *  (never, when null). With `startPage`, it has a page (P0) the injector attaches with its
  *  auto-attach; it refuses the first `refuse` handshakes; with `fetchEnable` false it never answers
  *  Fetch.enable. Each injector session it sees has a number (`n`). */
-function chromium({ scriptMs = () => 400, startPage = false, refuse = 0, fetchEnable = true }: Opts = {}) {
+function chromium({ scriptMs = () => 400, startPage = false, refuse = 0, fetchEnable = true, apartAsks = true }: Opts = {}) {
   let injector: Sock | null = null, sessions = 0, upgrades = 0, made = 0;
   const got: { t: number; from: string; n: number; m: Msg }[] = [];
   const at: Record<string, number> = {};
@@ -74,6 +76,8 @@ function chromium({ scriptMs = () => 400, startPage = false, refuse = 0, fetchEn
           if (m.params.url !== 'about:blank') {
             toInjector({ method: 'Fetch.requestPaused', params: { requestId: `R${k}`, frameId: `T${k}`, resourceType: 'Document', request: { url: m.params.url, method: 'GET', headers: REQUEST_HEADERS } } });
             toInjector({ method: 'Fetch.requestPaused', params: { requestId: `S${k}`, frameId: `F${k}`, resourceType: 'Document', request: { url: `${m.params.url}frame`, method: 'GET', headers: REQUEST_HEADERS } } });
+            // The page already there navigates meanwhile, with hints of its client's own.
+            if (startPage) toInjector({ method: 'Fetch.requestPaused', params: { requestId: `P${k}`, frameId: 'P0', resourceType: 'Document', request: { url: 'https://example.org/', method: 'GET', headers: { ...REQUEST_HEADERS, 'sec-ch-ua-platform': '"Android"' } } } });
           }
           setTimeout(() => toInjector({ method: 'Target.attachedToTarget', params: { sessionId: `I-T${k}`, waitingForDebugger: true,
             targetInfo: { targetId: `T${k}`, type: 'page', url: m.params.url, attached: true } } }), 20);
@@ -98,7 +102,9 @@ function chromium({ scriptMs = () => 400, startPage = false, refuse = 0, fetchEn
         // A tab apart from its opener navigates once it is let go: its first request, then.
         if (m.method === 'Runtime.runIfWaitingForDebugger' && m.sessionId === 'I-A1') {
           at.navigated = performance.now();
-          send({ method: 'Fetch.requestPaused', params: { requestId: 'RA', frameId: 'A1', resourceType: 'Document', request: { url: 'https://example.com/a', method: 'GET', headers: REQUEST_HEADERS } } });
+          if (apartAsks) send({ method: 'Fetch.requestPaused', params: { requestId: 'RA', frameId: 'A1', resourceType: 'Document', request: { url: 'https://example.com/a', method: 'GET', headers: REQUEST_HEADERS } } });
+          // A first document with no request of its own (data:, a service worker's): it commits.
+          else send({ method: 'Page.frameNavigated', sessionId: 'I-A1', params: { frame: { id: 'A1', loaderId: 'L1', url: 'data:text/html,a', securityOrigin: '://', mimeType: 'text/html' }, type: 'Navigation' } });
         }
       },
     },
@@ -153,8 +159,8 @@ async function proxied(c: ReturnType<typeof chromium>) {
   return { w: w!, opened: performance.now(), log: () => out.join('') };
 }
 
-test('a page a client creates with a URL: its document waits for the init script and carries the fingerprint\'s hints; the page\'s own frame does not wait', async () => {
-  const c = chromium();
+test('a page a client creates with a URL: its document waits for the init script and carries the fingerprint\'s hints in Chrome\'s order; its own frame and another page\'s navigation go as they came', async () => {
+  const c = chromium({ startPage: true });
   fakes.push(c);
   const { w } = await proxied(c);
   w.send(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url: 'https://example.com/' } }));
@@ -169,8 +175,13 @@ test('a page a client creates with a URL: its document waits for the init script
   for (const t of [go('R1')!, release, c.when((m) => m.method === 'Fetch.disable')!]) expect(t).toBeGreaterThanOrEqual(script);
   // Then, not when the wait runs out (PREPARE_WAIT_MS, 2 s).
   expect(go('R1')! - c.at.created1).toBeLessThan(1600);
-  // With the fingerprint's client hints, the rest of the request as it came.
-  expect(headersOf(c.find((m) => m.method === 'Fetch.continueRequest' && m.params.requestId === 'R1')?.m)).toEqual({ ...REQUEST_HEADERS, ...FP_HINTS });
+  // With the fingerprint's client hints, the rest of the request as it came, in Chrome's order
+  // (Fetch hands the headers over sorted by name, and sends them in the order it is given).
+  const r1 = c.find((m) => m.method === 'Fetch.continueRequest' && m.params.requestId === 'R1')?.m;
+  expect(headersOf(r1)).toEqual({ ...REQUEST_HEADERS, ...FP_HINTS });
+  expect(r1!.params.headers.map((h: { name: string }) => h.name)).toEqual(CHROME_ORDER);
+  // Another page's navigation meanwhile is its client's: it goes as it came.
+  expect(c.find((m) => m.method === 'Fetch.continueRequest' && m.params.requestId === 'P1')?.m.params).toEqual({ requestId: 'P1' });
   // The page's own frame (no target of its own) goes at once, as it came.
   expect(go('S1')!).toBeLessThan(script);
   expect(c.find((m) => m.method === 'Fetch.continueRequest' && m.params.requestId === 'S1')?.m.params).toEqual({ requestId: 'S1' });
@@ -195,7 +206,17 @@ test('a tab apart from its opener (noopener, a target=_blank link) is let go at 
   expect(await until(() => c.at['I-A1'] !== undefined, 3000)).toBe(true);
   expect(go.t).toBeLessThan(c.at['I-A1']);
   expect(headersOf(go.m)).toEqual({ ...REQUEST_HEADERS, ...FP_HINTS });
+  expect(go.m.params.headers.map((h: { name: string }) => h.name)).toEqual(CHROME_ORDER);
   expect(c.when((m) => m.method === 'Fetch.disable')!).toBeGreaterThanOrEqual(go.t);
+}, 40_000);
+
+test('a tab apart whose first document has no request (data:, a service worker\'s) ends the pause when it commits, not 4 s later', async () => {
+  const c = chromium({ apartAsks: false });
+  fakes.push(c);
+  await proxied(c);
+  c.apartTab();
+  expect(await until(() => c.when((m) => m.method === 'Fetch.disable') !== undefined, 8000)).toBe(true);
+  expect(c.when((m) => m.method === 'Fetch.disable')! - c.at.navigated).toBeLessThan(500);
 }, 40_000);
 
 test('a page created on about:blank pauses no document; it is let go once the init script is in', async () => {

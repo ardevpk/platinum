@@ -45,8 +45,11 @@
 //    A new tab's first request (a page made with a URL, a tab apart) leaves before the override
 //    reaches it, with Chromium's own build's client hints: Linux, and no "Google Chrome" brand,
 //    under a Windows user agent. So such a tab's document requests are paused too (a tab apart's
-//    from its attach, before it is let go), and its first one goes on with the fingerprint's hints
-//    (admit, hinted): a tab apart's at once, as it has nothing to wait for.
+//    from its attach, before it is let go, until its first request, its first commit or after
+//    PREPARE_WAIT_MS twice), and that first request goes on with the fingerprint's hints, in the
+//    order Chrome sends its headers (admit, hinted): a tab apart's at once, as it has nothing to
+//    wait for. Any other request paused meanwhile goes on as it came: a client's own override of a
+//    tab's hints is the client's.
 //
 //    Every other first document is held by the target's own hold (a client's navigation,
 //    window.open with its opener, a new browser context), and a pause always on would send every
@@ -265,6 +268,16 @@ const HINTS = {
   'sec-ch-ua-wow64': (m) => sfBool(m.wow64),
   'sec-ch-ua-form-factors': (m) => m.formFactors.map(sfString).join(', '),
 };
+// The order Chrome 159 sends a navigation's headers in (those a paused request carries; the
+// network stack adds the rest around them), on the wire, HTTP/1.1 and HTTP/2. Fetch.requestPaused
+// gives them sorted by name and Fetch.continueRequest sends them in the order it is given: a
+// request sent as it came would reach the site in an order no Chrome sends. Others go after.
+const CHROME_ORDER = ['device-memory', 'sec-ch-device-memory', 'dpr', 'sec-ch-dpr', 'viewport-width', 'sec-ch-viewport-width',
+  'rtt', 'downlink', 'ect', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-full-version', 'sec-ch-ua-arch', 'sec-ch-ua-platform',
+  'sec-ch-ua-platform-version', 'sec-ch-ua-model', 'sec-ch-ua-bitness', 'sec-ch-ua-wow64', 'sec-ch-ua-full-version-list',
+  'sec-ch-ua-form-factors', 'sec-ch-prefers-color-scheme', 'sec-ch-prefers-reduced-motion', 'upgrade-insecure-requests',
+  'user-agent', 'accept'];
+const rank = (name) => { const i = CHROME_ORDER.indexOf(name.toLowerCase()); return i < 0 ? CHROME_ORDER.length : i; };
 function hinted(headers, m) {
   let changed = false;
   const out = Object.entries(headers || {}).map(([name, value]) => {
@@ -273,8 +286,11 @@ function hinted(headers, m) {
     if (v !== value) changed = true;
     return { name, value: v };
   });
-  return changed ? out : null;
+  return changed ? out.sort((a, b) => rank(a.name) - rank(b.name)) : null;
 }
+/** The pages a client created with a URL whose first request is still to come (part 2, the
+ *  relay's createTarget answer): only that request, and a tab apart's first, is hinted. */
+const fresh = new Set();
 /** A page a client is creating with a URL: the session pauses every document request at the
  *  browser (admit) until `end` is called, or after PREPARE_WAIT_MS twice over. `on` settles once
  *  they are paused. Null with no session. */
@@ -350,12 +366,15 @@ function startInjector() {
         // first request is paused for its client hints.
         const apart = p.waitingForDebugger && t.type === 'page' && p.targetInfo.openerId && p.targetInfo.canAccessOpener === false;
         const h = apart && holdDocuments();
-        if (h) firsts.set(id, h.end);
+        if (h) { firsts.set(id, h.end); setTimeout(() => expire(id), 2 * PREPARE_WAIT_MS); }
         (h ? h.on : Promise.resolve()).then(() => prepare(ws, f, p, apart)).then(t.end);
       } else if (msg.method === 'Target.detachedFromTarget' && msg.params.targetId) {
         injector.targets.delete(msg.params.targetId);
-        const end = firsts.get(msg.params.targetId);
-        if (end) { firsts.delete(msg.params.targetId); end(); }
+        fresh.delete(msg.params.targetId);
+        expire(msg.params.targetId);
+      } else if (msg.method === 'Page.frameNavigated' && !msg.params.frame.parentId && msg.params.frame.url !== 'about:blank') {
+        // A tab apart whose first document came with no request (data:, a service worker's).
+        expire(msg.params.frame.id);
       }
     };
     ws.onopen = async () => {
@@ -371,7 +390,9 @@ function startInjector() {
   })().catch((e) => { log('injector:', e.message); retry(); });
 
   // The tabs opened apart from their openers whose first request is still to come: its pause's end.
+  // An entry ends with that request, the tab's first commit, the tab, or after PREPARE_WAIT_MS twice.
   const firsts = new Map();
+  const expire = (id) => { const end = firsts.get(id); if (end) { firsts.delete(id); end(); } };
   // With and without the console guard (only for a browser created with console_events).
   const scripts = [false, true].map((guard) => ({ page: scriptFor(fp, false, guard), worker: scriptFor(fp, true, guard) }));
 
@@ -416,19 +437,24 @@ function startInjector() {
   }
 
   /** A document request paused at the browser (holdDocuments): it goes on once its page is
-   *  prepared, or after PREPARE_WAIT_MS, with the fingerprint's client hints. A frame the session
-   *  has not attached is a page whose attach is on its way (Chromium tells the session of a page
-   *  made with a URL after its request starts) or a page's own frame, which goes at once, as it
-   *  came. A tab apart from its opener goes at once: it is prepared only once this has gone. */
+   *  prepared, or after PREPARE_WAIT_MS. A frame the session has not attached is a page whose
+   *  attach is on its way (Chromium tells the session of a page made with a URL after its request
+   *  starts) or a page's own frame, which goes at once. A tab apart from its opener goes at once:
+   *  it is prepared only once this has gone. Only a new tab's own first request (a tab apart's, or
+   *  a page made with a URL: one paused before its page was attached, or the one the relay saw
+   *  created) gets the fingerprint's client hints; any other goes on as it came, a client's own
+   *  override of them kept. */
   async function admit(ws, { requestId, frameId, request }) {
     injector.admitting++;
     const first = firsts.get(frameId);
     if (first) firsts.delete(frameId);
-    const t = injector.targets.get(frameId);
-    const page = first ? true : t && t.seen ? t.type === 'page'
+    const t = injector.targets.get(frameId), unseen = !t || !t.seen;
+    const page = first ? true : !unseen ? t.type === 'page'
       : (await send(ws, 'Target.getTargetInfo', { targetId: frameId }))?.targetInfo?.type === 'page';
     if (page && !first) await prepared(frameId);
-    const headers = page && hinted(request && request.headers, meta);
+    const own = page && (first || unseen || fresh.has(frameId));
+    if (own) fresh.delete(frameId);
+    const headers = own && hinted(request && request.headers, meta);
     send(ws, 'Fetch.continueRequest', headers ? { requestId, headers } : { requestId });
     if (first) first();
     if (injector.ws !== ws) return;
@@ -744,7 +770,12 @@ function hide(c, u, first) {
     const made = h[1] && creating.get(id);
     if (made && made.sessionId === m.sessionId) {
       creating.delete(id);
-      if (m.result && m.result.targetId) prepared(m.result.targetId).then(made.end); else made.end();
+      const page = m.result && m.result.targetId;
+      if (page) {
+        fresh.add(page);
+        setTimeout(() => fresh.delete(page), 2 * PREPARE_WAIT_MS);
+        prepared(page).then(made.end);
+      } else made.end();
       return pass();
     }
     if (h[1] && mine.has(key(m.sessionId, id))) { mine.get(key(m.sessionId, id))(m.result || null); return mine.delete(key(m.sessionId, id)); }
