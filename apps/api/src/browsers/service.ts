@@ -18,6 +18,7 @@ import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
 import { execInvm, writeFile } from '../invmAgent';
+import { openStartUrl, startUrlProblem } from './startUrl';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
@@ -38,7 +39,6 @@ import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInput
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
-import { openStartUrl, startUrlProblem } from './startUrl';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
