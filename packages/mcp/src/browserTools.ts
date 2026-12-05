@@ -528,6 +528,8 @@ export function registerBrowserTools(
     on_expire: z.string().nullable().optional(),
     usage: z.object({
       running_seconds: z.number(), egress_bytes: z.number(), residential_bytes: z.number(), estimated_cost_usd: z.number(),
+      // With the org's browserAccounts grant: true once a deleted browser's usage no longer changes.
+      final: z.boolean().optional(),
     }).nullable().optional(),
   };
   const usageOf = (b: Browser) => {
@@ -538,12 +540,13 @@ export function registerBrowserTools(
       max_duration_minutes: typeof b.max_duration_minutes === 'number' ? b.max_duration_minutes : null,
       on_expire: b.on_expire ?? null,
       usage: u ? { running_seconds: num(u.running_seconds), egress_bytes: num(u.egress_bytes), residential_bytes: num(u.residential_bytes),
-        estimated_cost_usd: num(u.estimated_cost_usd) } : null,
+        estimated_cost_usd: num(u.estimated_cost_usd), ...(typeof u.final === 'boolean' ? { final: u.final } : {}) } : null,
     };
   };
   const usageLine = (r: ReturnType<typeof usageOf>) => [
     ...(r.usage ? [`ran ${Math.round(r.usage.running_seconds / 60)} min, sent ${(r.usage.egress_bytes / 2 ** 20).toFixed(1)} MiB `
-      + `(${(r.usage.residential_bytes / 2 ** 20).toFixed(1)} MiB residential), about $${r.usage.estimated_cost_usd.toFixed(4)} so far (an estimate)`] : []),
+      + `(${(r.usage.residential_bytes / 2 ** 20).toFixed(1)} MiB residential), about $${r.usage.estimated_cost_usd.toFixed(4)}`
+      + `${r.usage.final ? ' in all (final: it no longer changes)' : ' so far (an estimate)'}`] : []),
     ...(r.expires_at ? [`${r.on_expire === 'delete' ? 'deleted' : 'paused'} at ${r.expires_at}: it runs at most ${r.max_duration_minutes} min in one go`] : []),
   ];
 
@@ -638,19 +641,30 @@ export function registerBrowserTools(
         solve_captchas: z.boolean().optional().describe('The browser clicks Cloudflare Turnstile and challenge checkboxes itself while '
           + 'you work. Use it only when the user asked you to get past CAPTCHAs: sites\' terms may forbid automated solving. '
           + 'Not with web_bot_auth. Fixed at create; default off.'),
+        captcha: z.object({
+          solve: z.enum(['auto', 'manual', 'off']).describe('auto (recommended): the browser solves the CAPTCHAs it meets by itself, billed per success, and you make no CAPTCHA call. manual: only browser_captcha_solve_billed asks.'),
+          max_solves: z.number().int().min(1).max(100000).optional().describe('At most this many solves in the browser\'s life.'),
+          max_spend_usd: z.number().min(0.001).max(10000).optional().describe('At most this much spent on solves in the browser\'s life.'),
+        }).optional().describe('Solve CAPTCHAs with a paid solver (each success is billed; failures are free). Granted per organization. '
+          + 'Use it only when the user asked you to get past CAPTCHAs: sites\' terms may forbid automated solving. Fixed at create.'),
       } : {}),
       credentials: z.array(z.string().min(1).max(128)).min(1).max(20).optional().describe('Names of the org\'s saved logins '
         + '(browser_credential_list) this browser may sign in with through browser_login. The browser is then created with restricted CDP.'),
+      start_url: z.string().min(1).max(4096).regex(/^https?:\/\//i, 'an http or https URL').optional()
+        .describe('An http(s) URL the browser opens before it is returned, so no browser_navigate is needed first. The create returns '
+          + 'once the page committed (its response arrived); it may still be loading. A page that fails to open fails the create (start_url_failed).'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas, credentials }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas, captcha, credentials, start_url }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
         name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, credentials, ...(country ? { fingerprint: { country } } : {}),
         ...(can('solve') && solve_captchas !== undefined ? { solve_captchas } : {}),
+        ...(start_url ? { start_url } : {}),
+        ...(can('solve') && captcha !== undefined ? { captcha } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
@@ -659,7 +673,8 @@ export function registerBrowserTools(
       const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
       const via = r.proxy ? `, via ${r.proxy.type === 'managed' ? 'the residential proxy' : r.proxy.server}`
         + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}` : '';
-      return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`,
+      return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`
+        + (start_url ? `, on ${start_url}` : ''),
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
     } catch (e) {
       return fail(e);
@@ -961,6 +976,47 @@ export function registerBrowserTools(
     }
   });
 
+  // A live link: a person watches or uses the browser without its CDP URL. In manage: the link is a
+  // credential that hands a person the browser's screen (and, in control or drive, its mouse and keys).
+  if (can('manage')) server.registerTool('browser_live_url', {
+    title: 'Live link for a person',
+    description:
+      'Make a link a person opens to watch (mode view) or use (control, drive) this browser, without its CDP URL. '
+      + 'Give `url` to that person only: anyone holding it has that access until expires_at. '
+      + 'allowed_origins (control or drive): while the link is connected, every top-level page in the browser stays on these '
+      + 'http(s) origins, e.g. ["https://www.linkedin.com"] for a sign-in; clicks, redirects, form posts, scripts, new tabs and the '
+      + 'link\'s own address bar that would leave them are stopped in the browser. Your own browser tools are not limited. '
+      + 'allow_subdomains: each origin\'s site and every host under it (sign-ins that hop between hosts of one site).',
+    inputSchema: {
+      browser_id: browserId,
+      mode: z.enum(['view', 'control', 'drive']).optional().describe('view (default): watch. control: also mouse, keys and text. drive: also tabs and an address bar.'),
+      ttl_seconds: z.number().int().min(60).max(86400).optional().describe('How long the link opens new connections (default 3600).'),
+      allowed_origins: z.array(z.string().max(300)).min(1).max(20).optional().describe('control or drive only: the origins the browser\'s pages may be on while the link is connected.'),
+      allow_subdomains: z.boolean().optional().describe('With allowed_origins: allow each origin\'s site and its subdomains.'),
+    },
+    outputSchema: {
+      browser_id: z.string(), link_id: z.string(), mode: z.string(), url: z.string(), expires_at: z.string(),
+      origin_rules: z.array(z.string()).nullable(),
+    },
+    annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async ({ browser_id, mode, ttl_seconds, allowed_origins, allow_subdomains }) => {
+    try {
+      const l = await client.browsers.liveUrl(browser_id, {
+        ...(mode !== undefined ? { mode } : {}), ...(ttl_seconds !== undefined ? { ttlSeconds: ttl_seconds } : {}),
+        ...(allowed_origins !== undefined ? { allowedOrigins: allowed_origins } : {}),
+        ...(allow_subdomains !== undefined ? { allowSubdomains: allow_subdomains } : {}),
+      });
+      const rules = l.origin_rules ?? null;
+      return out(
+        ['the url is a credential for that person: share it with them only', ...(rules ? [`limited to ${rules.join(', ')}`] : [])],
+        [`${l.mode} link ${l.id} for browser ${browser_id}, until ${l.expires_at}:`, l.url],
+        { browser_id, link_id: l.id, mode: l.mode, url: l.url, expires_at: l.expires_at, origin_rules: rules },
+      );
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
   // ═══ CAPTCHAs ═════════════════════════════════════════════════════════════
   // Detect is read-only and in exec. Solve is its own opt-in group: it clicks a
   // challenge on the user's behalf. Both read the page through the DOM and Target
@@ -1125,6 +1181,31 @@ export function registerBrowserTools(
       });
     } catch (e) {
       return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  // The paid solver (docs/browsers-captcha.md): the control plane solves, the page gets the token.
+  if (can('solve')) server.registerTool('browser_captcha_solve_billed', {
+    title: 'Solve CAPTCHAs with the paid solver',
+    description: 'For a browser created with captcha {solve: "manual"} (or "auto", where it is rarely needed): solve the CAPTCHAs open in its pages now '
+      + '(reCAPTCHA v2/v3, Turnstile, Cloudflare challenge, AWS WAF, GeeTest) and put the token in the page. Each success is billed; a failure is free. '
+      + 'Use it only when the user asked you to get past CAPTCHAs on this site. reCAPTCHA v3 needs the site\'s action name. ' + capWake,
+    inputSchema: {
+      browser_id: browserId,
+      type: z.enum(['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest']).optional().describe('Only this kind.'),
+      action: z.string().min(1).max(200).optional().describe('reCAPTCHA v3: the action the site asks its token for.'),
+    },
+    outputSchema: { browser_id: z.string(), captchas: z.array(z.object({ type: z.string(), outcome: z.string(), code: z.string().optional(), ms: z.number().optional() }).passthrough()) },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ browser_id, type, action }) => {
+    try {
+      const r = await client.browsers.captcha.solve(browser_id, { type, action });
+      const lines = r.captchas.length
+        ? r.captchas.map((c) => `${c.type}: ${c.outcome}${c.code ? ` (${c.code})` : ''}`)
+        : ['no CAPTCHA was open on the browser\'s pages'];
+      return out([], lines, { browser_id, captchas: r.captchas });
+    } catch (e) {
+      return fail(e, browser_id);
     }
   });
 

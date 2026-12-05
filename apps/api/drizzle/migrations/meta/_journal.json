@@ -1555,6 +1555,27 @@
       "when": 1796476786718,
       "tag": "0231_browser_extensions",
       "breakpoints": true
+    },
+    {
+      "idx": 232,
+      "version": "7",
+      "when": 1796476787718,
+      "tag": "0232_browser_restricted_cdp_version",
+      "breakpoints": true
+    },
+    {
+      "idx": 233,
+      "version": "7",
+      "when": 1796476788718,
+      "tag": "0233_browser_profile_accounts",
+      "breakpoints": true
+    },
+    {
+      "idx": 234,
+      "version": "7",
+      "when": 1796478727937,
+      "tag": "0234_browser_captcha_solving",
+      "breakpoints": true
     }
   ]
 }

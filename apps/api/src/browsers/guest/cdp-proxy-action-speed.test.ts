@@ -1,4 +1,4 @@
-// The CDP proxy's part 8 (cdp-proxy.cjs, browser action speed): with PT_BROWSER_ACTION_SPEED=1 in
+// The CDP proxy's part 9 (cdp-proxy.cjs, browser action speed): with PT_BROWSER_ACTION_SPEED=1 in
 // its env (or, for a live image's proxy, which keeps the builder's env, in the live-opts the release
 // writes), a client's PNG Page.captureScreenshot that names no optimizeForSpeed reaches Chromium
 // with optimizeForSpeed true; one that names it, or another format, reaches Chromium as sent, and

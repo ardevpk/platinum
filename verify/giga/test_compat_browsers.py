@@ -18,8 +18,9 @@ done: 1 failed
 """
 
 
-def fake_ctx(on: dict, admin=True):
+def fake_ctx(on: dict, admin=True, probes=None):
     """A target whose compat flags start as `on`; PUTs flip them, as the admin config route does."""
+    probes = c.PROBES if probes is None else probes
     state = dict(on)
     puts = []
 
@@ -29,7 +30,7 @@ def fake_ctx(on: dict, admin=True):
             puts.append((flag, body["value"]))
             old, state[flag] = state.get(flag, False), body["value"]
             return 200, {"ok": True, "old": old}, 1
-        for flag, probe in c.PROBES.items():
+        for flag, probe in probes.items():
             if path == probe:
                 return (200, [], 1) if state.get(flag) else (404, {"code": "not_found"}, 1)
         raise AssertionError(path)
@@ -93,6 +94,32 @@ class SdkDir(unittest.TestCase):
             for p in c.PACKAGES:
                 os.makedirs(os.path.join(d, "node_modules", p.rsplit("@", 1)[0]))
             self.assertEqual(c.sdk_dir(), d)
+
+
+class MoreVendors(unittest.TestCase):
+    def test_anchor_profiles_by_name_are_parsed_for_cleanup(self):
+        r = c.parse_flow("CREATED brw_K\nANCHOR_PROFILE anchor-e2e1 x\nPASS  kernel.browsers.create\ndone: 0 failed\n")
+        self.assertEqual([r["created"], r["anchor_profiles"], len(r["passed"])], [["brw_K"], ["anchor-e2e1 x"], 1])
+
+    def test_the_four_flags_are_switched_on_and_back_by_their_own_probes(self):
+        ctx, puts, state = fake_ctx({"flags.compat_kernel_enabled": True}, probes=c.MORE_PROBES)
+        with patch.object(c, "_operator_key", return_value="op"):
+            with c.compat_on(ctx, c.MORE_PROBES):
+                self.assertTrue(all(state[f] for f in c.MORE_FLAGS))
+        self.assertEqual(sorted(f for f, v in puts if v), sorted(f for f in c.MORE_FLAGS if f != "flags.compat_kernel_enabled"))
+        self.assertEqual(sorted(f for f, v in puts if not v), sorted(f for f in c.MORE_FLAGS if f != "flags.compat_kernel_enabled"))
+
+    def test_its_own_sdk_directory(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"GIGA_COMPAT_BROWSERS_MORE_DIR": d}):
+            with self.assertRaises(Skip):
+                c.sdk_dir(c.MORE_PACKAGES, "GIGA_COMPAT_BROWSERS_MORE_DIR")
+            for p in c.MORE_PACKAGES:
+                os.makedirs(os.path.join(d, "node_modules", p.rsplit("@", 1)[0]))
+            self.assertEqual(c.sdk_dir(c.MORE_PACKAGES, "GIGA_COMPAT_BROWSERS_MORE_DIR"), d)
+
+    def test_registered(self):
+        chk = REGISTRY["compat.kernel_browseruse_hyperbrowser_anchor_sdk"]
+        self.assertEqual([chk.kind, chk.serial], ["correctness", True])
 
 
 class Registered(unittest.TestCase):
@@ -163,6 +190,67 @@ class Contract(unittest.TestCase):
 
     def test_registered_light_and_serial(self):
         chk = REGISTRY["compat.browserbase_steel_contract"]
+        self.assertEqual((chk.kind, chk.cost, chk.serial), ("correctness", "light", True))
+
+
+def more_ctx(refuse=True, check_key=True):
+    """A target whose four newer vendors answer as their SDKs do; every call is recorded."""
+    deleted = []
+
+    def req(method, path, body=None, headers=None, **kw):
+        h = {k.lower(): v for k, v in (headers or {}).items()}
+        if path == "/v1/browsers?limit=1" or (method == "GET" and path in c.MORE_PROBES.values() and set(h) == {"authorization"} and h["authorization"] == "Bearer pt_live_k"):
+            return 200, [], 1
+        if method == "DELETE" and path.startswith("/v1/browsers/"):
+            deleted.append(path.rsplit("/", 1)[1])
+            return 204, None, 1
+        key = h.get("x-browser-use-api-key") or h.get("x-api-key") or h.get("anchor-api-key") or (h.get("authorization") or "")[7:]
+        if check_key and key != "pt_live_k":
+            return 401, {"message": "invalid API key"}, 1
+        if method == "GET":
+            if path == "/compat/kernel/browsers":
+                return 200, [], 1
+            if path == "/compat/browser-use/api/v4/browsers":
+                return 200, {"items": []}, 1
+            if path == "/compat/hyperbrowser/api/sessions":
+                return 200, {"sessions": []}, 1
+            if path == "/compat/anchor/v1/sessions":
+                return 200, {"data": {"sessions": []}}, 1
+        if method == "POST":
+            if not refuse:
+                return 201, {"session_id": "brw_made"}, 1
+            words = {"/compat/kernel/browsers": (400, "viewport.refresh_rate"), "/compat/browser-use/api/v4/browsers": (422, "proxyCountryCode"),
+                     "/compat/hyperbrowser/api/session": (400, "device"), "/compat/anchor/v1/sessions": (400, "browser.adblock.active")}
+            code, word = words[path]
+            return code, {"message": f"{word} is not supported on Platinum"}, 1
+        raise AssertionError((method, path))
+    ctx = Mock()
+    ctx.req.side_effect = req
+    ctx.t.key = "pt_live_k"
+    ctx.t.meta = {}
+    return ctx, deleted
+
+
+class MoreContract(unittest.TestCase):
+    def test_four_surfaces_that_answer_as_the_sdks_expect_pass(self):
+        ctx, deleted = more_ctx()
+        c.kernel_browseruse_hyperbrowser_anchor_contract(ctx)
+        self.assertEqual(deleted, [])
+
+    def test_a_refused_field_that_makes_a_browser_fails_and_deletes_it(self):
+        ctx, deleted = more_ctx(refuse=False)
+        with self.assertRaises(Fail):
+            REGISTRY["compat.kernel_browseruse_hyperbrowser_anchor_contract"].fn(ctx)
+        self.assertEqual(deleted, ["brw_made"])
+
+    def test_a_wrong_key_that_is_accepted_fails(self):
+        ctx, _ = more_ctx(check_key=False)
+        with self.assertRaises(Fail) as e:
+            REGISTRY["compat.kernel_browseruse_hyperbrowser_anchor_contract"].fn(ctx)
+        self.assertIn("wrong key", str(e.exception))
+
+    def test_registered_light_and_serial(self):
+        chk = REGISTRY["compat.kernel_browseruse_hyperbrowser_anchor_contract"]
         self.assertEqual((chk.kind, chk.cost, chk.serial), ("correctness", "light", True))
 
 

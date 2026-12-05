@@ -45,9 +45,27 @@
 //     gave the request (a request they never named is refused), Fetch's by the paused request's;
 //     and none of a session's page reads while its main frame is navigating;
 //   - drops of URL lists naming anything but web pages (a drop navigates the tab);
+//   - turning certificate validation off: Security.setIgnoreCertificateErrors (what Playwright's
+//     ignoreHTTPSErrors and Puppeteer's acceptInsecureCerts send), setOverrideCertificateErrors
+//     and handleCertificateError. With validation off, anyone on the network path (a custom
+//     proxy's upstream, a residential exit, a hostile network) could read the browser's HTTPS
+//     traffic and the cookies in it. Refused on every connection, a live link's too (NEVER); a
+//     certificate warning page cannot be clicked or typed past either (image.ts restrictedPolicy);
+//   - an intercepted request sent on with another scheme (Fetch.continueRequest's url): Chromium
+//     loads the answer under the page's own URL, so an https page sent on as http would run what
+//     the network path served as the https origin, with its Secure cookies and storage;
 //   - downloads anywhere but one directory: Browser.setDownloadBehavior's path is replaced with
 //     DOWNLOAD_DIR (and its names are Chromium's GUIDs, which the CDP proxy renames), so a download
 //     cannot land in the profile or anywhere a page loads from;
+//   - a way around the guest's network: a browser context with a proxy of its own (proxyServer,
+//     proxyBypassList; a proxy on the guest's loopback served its page under any public URL) or
+//     with origins of universal network access (a page that reads the guest's loopback services
+//     and Chromium's /json endpoints, and opens file:// tabs through /json/new): a context takes
+//     disposeOnDetach only. A tab opens only in a context this filter saw made (or the default
+//     one), not one made elsewhere with either. The local network permissions are never granted.
+//     Where a method can change where the browser reaches (contexts, tabs, navigation, a request
+//     sent on, interception, permissions, downloads) a parameter not listed here refuses the call,
+//     so one Chromium adds later is refused until it is read;
 //   - the browser's own pages: a session on a target that is not a web page, frame or worker
 //     (chrome://newtab, the omnibox popup, an extension's worker, file://, the DevTools origin)
 //     takes no command but the release of a target paused at its start. Those pages run with
@@ -59,7 +77,9 @@
 //     page it may load.
 // Kept: what Playwright's connectOverCDP and Puppeteer's connect send for page work (measured
 // with both against Chromium 159), the dashboard's live view, and DOM, CSS, Accessibility,
-// DOMSnapshot, Input, Runtime and Emulation, which act inside the page only.
+// DOMSnapshot, Input, Runtime and Emulation, which act inside the page only. Among them
+// Page.createIsolatedWorld's grantUniveralAccess (Playwright's utility world): measured on
+// Chromium 159, its fetch and XHR read no loopback service, no /json endpoint and no file://.
 //
 // Extensions (browsers/extensions.ts): a content script runs in an isolated world of the page,
 // with its extension's powers. A client never hears of such a world (its
@@ -125,6 +145,16 @@
 // extension, so frames are never compressed; a 101 that names one closes the connection.
 
 'use strict';
+
+/** This filter's generation: raised whenever the filter or the restricted policy (image.ts
+ *  restrictedPolicy) changes in a way a browser that already runs must get. The control plane
+ *  records the generation each restricted browser's guest was last proven to run and brings an
+ *  older guest up to date in place (apps/api/src/browsers/service.ts keepRestrictedCurrent); a
+ *  guest at a higher one (a newer control plane's, during a rolling deploy) is left as it is.
+ *  A restricted client may ask for it (Platinum.restrictedGeneration, answered here), which is how
+ *  a proof knows the filter it reached is this one. restrictedCdp.test.ts pins what it stands for. */
+const GENERATION = 3;
+const GENERATION_METHOD = 'Platinum.restrictedGeneration';
 
 /** Exact methods a client may send, by domain. */
 const ALLOWED = {
@@ -282,10 +312,16 @@ const webUrl = (s) => {
 /** A history entry a client may step to: one of the above, by its exact recorded URL. */
 const historyUrl = (s) => typeof s === 'string' && s !== '' && webUrl(s);
 
+/** The browser contexts made through this filter (Target.createBrowserContext, as Chromium answered
+ *  it), across this proxy's connections: the ones a client may open a tab in besides the default.
+ *  This module lives as long as the proxy; an upgrade restarts Chromium with it, so no context made
+ *  under an older filter outlives it. */
+const CONTEXTS = new Map();
 /** What one connection has seen: its sessions (sessionId -> target as last announced, with a
  *  main-frame navigation in flight), the current state of every target (from its own discovery
  *  session, watchTargets), the history entries each session was shown, the requests Fetch paused
- *  and the requests the Network domain reported, each with its URL. */
+ *  and the requests the Network domain reported, each with its URL, and the browser contexts made
+ *  (CONTEXTS). */
 const newState = (sessions = new Map()) => ({
   sessions, targets: new Map(), history: new Map(), asked: new Map(), paused: new Map(), requests: new Map(),
   // Execution contexts a client may name (key(sessionId, id), and uniqueIds), the names of the
@@ -300,23 +336,31 @@ const newState = (sessions = new Map()) => ({
   // to on them, target queries whose answers are cut, the commands this filter sends Chromium on
   // the client's behalf (outbox, drained by the relay) and the ids they went with (own).
   hidden: new Set(), hiddenSessions: new Set(), outbox: [], own: new Set(),
+  // The browser contexts made through this filter, across connections (CONTEXTS).
+  browserContexts: CONTEXTS,
 });
 const LIMIT = 16384;
 /** Sets `key` as the newest entry of `map` (a key set again moves to the end), dropping the oldest
  *  past LIMIT: the least recently used goes first. */
 const remember = (map, key, value) => { map.delete(key); if (map.size >= LIMIT) map.delete(map.keys().next().value); map.set(key, value); };
 const keep = (set, value) => { if (set.size >= LIMIT) set.delete(set.values().next().value); set.add(value); };
+/** Answers a connection waits to read (st.asked): what each one asked for. */
+const HISTORY = 'history', CONTEXT = 'context';
 const key = (sessionId, id) => `${typeof sessionId === 'string' ? sessionId : ''} ${id}`;
 
 /** The Fetch commands that let a paused request go, after which its URL is forgotten. */
 const SETTLES = new Set(['Fetch.continueRequest', 'Fetch.failRequest', 'Fetch.fulfillRequest', 'Fetch.continueResponse']);
-/** Fetch.continueRequest: a URL it names must be public; a method, body or header change only
- *  on a request that goes to the public web (named here, or as Fetch paused it). A plain
- *  continue changes nothing and always goes on. */
+/** Fetch.continueRequest: a URL it names must be public and keep the scheme of the request Fetch
+ *  paused (one this connection never saw paused cannot be rewritten). Chromium loads a rewritten
+ *  request's answer under the page's own URL: an https page sent on as http would run what the
+ *  network path served with the https origin's Secure cookies and storage. A method, body or
+ *  header change only on a request that goes to the public web (named here, or as Fetch paused
+ *  it). A plain continue changes nothing and always goes on. */
 function continueOk(p, m, st) {
-  if (p.url !== undefined && !publicHttpUrl(p.url)) return false;
+  const was = st.paused.get(key(m.sessionId, p.requestId));
+  if (p.url !== undefined && (!publicHttpUrl(p.url) || !publicHttpUrl(was) || parse(was).protocol !== parse(p.url).protocol)) return false;
   if (p.url === undefined && p.method === undefined && p.postData === undefined && p.headers === undefined) return true;
-  return publicHttpUrl(p.url !== undefined ? p.url : st.paused.get(key(m.sessionId, p.requestId)));
+  return publicHttpUrl(p.url !== undefined ? p.url : was);
 }
 
 /** A resource whose body a client may read: one a public web page loads (http(s) on the public
@@ -344,14 +388,37 @@ function dragOk(p) {
     || String(it.data || '').split(/\r?\n/).every((l) => { const x = l.trim(); return !x || x.startsWith('#') || webUrl(x); }));
 }
 
+/** True when every parameter is one of `names`: where a method can change what the browser reaches,
+ *  a parameter Chromium adds later is refused until it is read and listed (Chromium 159's own). */
+const only = (...names) => { const known = new Set(names); return (p) => Object.keys(p).every((k) => known.has(k)); };
+const all = (...checks) => (p, m, st) => checks.every((c) => c(p, m, st));
+/** The permissions that open the guest's own network to a page (Local Network Access: localNetwork,
+ *  localNetworkAccess, loopbackNetwork, and their descriptor names), or a socket API: never granted.
+ *  By name, so one Chromium adds under a like name is refused too. */
+const NETWORK_PERMISSION = /network|loopback|socket/i;
+const permissionOk = (name) => typeof name === 'string' && !NETWORK_PERMISSION.test(name);
+/** A tab's context: the default one (none named), or one this filter saw made. */
+const contextOk = (p, _m, st) => p.browserContextId === undefined || (typeof p.browserContextId === 'string' && (st.browserContexts || CONTEXTS).has(p.browserContextId));
+
 /** Allowed methods whose parameters could reach past the page; false refuses the call. */
 const CHECKS = new Map([
-  ['Page.navigate', (p) => webUrl(p.url)],
-  ['Target.createTarget', (p) => webUrl(p.url)],
-  ['Fetch.continueRequest', continueOk],
+  ['Page.navigate', all(only('url', 'referrer', 'transitionType', 'frameId', 'referrerPolicy'), (p) => webUrl(p.url))],
+  ['Target.createTarget', all(only('url', 'left', 'top', 'width', 'height', 'windowState', 'browserContextId', 'enableBeginFrameControl',
+    'newWindow', 'background', 'forTab', 'hidden', 'focus'), (p) => webUrl(p.url), contextOk)],
+  // A context of the browser's own network and proxy: no proxyServer, proxyBypassList or
+  // originsWithUniversalNetworkAccess (Playwright's newContext sends disposeOnDetach alone,
+  // Puppeteer's createBrowserContext nothing).
+  ['Target.createBrowserContext', all(only('disposeOnDetach'), (p) => p.disposeOnDetach === undefined || typeof p.disposeOnDetach === 'boolean')],
+  ['Fetch.continueRequest', all(only('requestId', 'url', 'method', 'postData', 'headers', 'interceptResponse'), continueOk)],
   // A page's, a frame's or a worker's own requests only: on the browser target it pauses every
   // request of every context, a private one's (the header) included.
-  ['Fetch.enable', (p, m, st) => typeof m.sessionId === 'string' && !!st.sessions.get(m.sessionId) && st.sessions.get(m.sessionId).type !== 'browser'],
+  ['Fetch.enable', all(only('patterns', 'handleAuthRequests'),
+    (p, m, st) => typeof m.sessionId === 'string' && !!st.sessions.get(m.sessionId) && st.sessions.get(m.sessionId).type !== 'browser')],
+  ['Browser.setDownloadBehavior', only('behavior', 'browserContextId', 'downloadPath', 'eventsEnabled')],
+  ['Browser.grantPermissions', all(only('permissions', 'origin', 'browserContextId'), (p) => Array.isArray(p.permissions) && p.permissions.every(permissionOk))],
+  // Denying one is fine; granting it, or leaving it to a prompt, is not.
+  ['Browser.setPermission', all(only('permission', 'setting', 'origin', 'embeddedOrigin', 'browserContextId'),
+    (p) => !!p.permission && typeof p.permission === 'object' && (p.setting === 'denied' || permissionOk(p.permission.name)))],
   // Only an entry this session was shown by Page.getNavigationHistory (what Playwright's and
   // Puppeteer's goBack and goForward send first), on a page Page.navigate could go to.
   ['Page.navigateToHistoryEntry', (p, m, st) => historyUrl(st.history.get(typeof m.sessionId === 'string' ? m.sessionId : '')?.get(p.entryId))],
@@ -470,6 +537,11 @@ const REFUSED = 'this browser was created with cdp_access "restricted"';
 const answer = (id, sessionId, code, message) =>
   JSON.stringify({ id, error: { code, message }, ...(typeof sessionId === 'string' ? { sessionId } : {}) });
 
+/** Methods no policy forwards, whatever it lists, with the reason their refusal names: the ones
+ *  that turn certificate validation off for the browser or answer a certificate error. */
+const CERTS = 'certificate validation stays on, so no one on the network path can read this browser\'s HTTPS traffic or the cookies it carries';
+const NEVER = new Map(['setIgnoreCertificateErrors', 'setOverrideCertificateErrors', 'handleCertificateError'].map((x) => [`Security.${x}`, CERTS]));
+
 /** What a connection may send: exact methods, parameter checks, and the reason a refusal names.
  *  This file's own is the restricted browser's; a live link's view and control scopes are
  *  narrower ones built from the same parts (apps/api/src/browsers/liveScope.ts). */
@@ -487,6 +559,10 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
   if (id !== m.id) return { reply: answer(0, m.sessionId, -32600, "Message must have an integer 'id' property") };
   if (typeof m.method !== 'string') return { reply: answer(id, m.sessionId, -32600, "Message must have a string 'method' property") };
+  if (m.method === GENERATION_METHOD && policy === RESTRICTED) {
+    return { reply: JSON.stringify({ id, result: { generation: GENERATION }, ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}) }) };
+  }
+  if (NEVER.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${NEVER.get(m.method)}: ${policy.refused}`) };
   if (!policy.methods.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${policy.refused}`) };
   if (m.sessionId !== undefined) {
     const t = typeof m.sessionId === 'string' ? sessions.get(m.sessionId) : undefined;
@@ -531,17 +607,27 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
     // it is taken (cdp-proxy.cjs part 4): Chromium's own "allow" writes over a file of that name.
     if (p.behavior === 'allow' || p.behavior === 'allowAndName') { p.behavior = 'allowAndName'; p.downloadPath = DOWNLOAD_DIR; } else delete p.downloadPath;
     m.params = p;
-  } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), 1);
+  } else if (m.method === 'Page.getNavigationHistory') remember(st.asked, key(m.sessionId, id), HISTORY);
+  else if (m.method === 'Target.createBrowserContext') remember(st.asked, key(m.sessionId, id), CONTEXT);
   else if (SETTLES.has(m.method)) st.paused.delete(key(m.sessionId, p.requestId));
   return { forward: JSON.stringify(m) };
 }
 
-/** One Chromium answer to a Page.getNavigationHistory this connection asked for: its entries
- *  become the ones that session may step to. Any other answer is left alone. */
+/** One Chromium answer to a command whose answer this connection waits to read (st.asked): a
+ *  Page.getNavigationHistory's entries become the ones that session may step to, and a
+ *  Target.createBrowserContext's context one a tab may open in. Any other answer is left alone. */
 function historyAnswer(text, st) {
   let m;
   try { m = JSON.parse(text); } catch { return; }
-  if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.id) || !st.asked.delete(key(m.sessionId, m.id))) return;
+  if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.id)) return;
+  const k = key(m.sessionId, m.id), kind = st.asked.get(k);
+  if (kind === undefined) return;
+  st.asked.delete(k);
+  if (kind === CONTEXT) {
+    const c = m.result && m.result.browserContextId;
+    if (typeof c === 'string') remember(st.browserContexts || CONTEXTS, c, 1);
+    return;
+  }
   const entries = m.result && Array.isArray(m.result.entries) ? m.result.entries : [];
   st.history.set(typeof m.sessionId === 'string' ? m.sessionId : '', new Map(entries.map((e) => [e && e.id, e && e.url])));
 }
@@ -823,21 +909,63 @@ function browserPathOf(port) {
 const PROOF_MS = 10000;
 /** What the proof asks Chromium to open: its own DevTools port and the guest's disk. */
 const proofUrls = (port) => [`http://127.0.0.1:${port}/json/version`, 'file:///'];
+
+/** A self-signed certificate for 127.0.0.1 and its key (PEM), made here: an ECDSA P-256 key and a
+ *  minimal X.509 v3 certificate signed by it, valid for a day. What the proof's TLS server shows
+ *  Chromium, so its tab gets a certificate warning page. No openssl in the guest, no key on disk. */
+function selfSignedCert() {
+  const crypto = require('crypto');
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const der = (tag, ...parts) => {
+    const body = Buffer.concat(parts), n = body.length;
+    return Buffer.concat([Buffer.from([tag]), Buffer.from(n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 255]), body]);
+  };
+  const hex = (h) => Buffer.from(h, 'hex');
+  const ecdsaSha256 = der(0x30, hex('06082a8648ce3d040302'));
+  const name = der(0x30, der(0x31, der(0x30, hex('0603550403'), der(0x0c, Buffer.from('pt-policy-proof')))));
+  const utc = (d) => der(0x17, Buffer.from(d.toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z'));
+  const serial = crypto.randomBytes(8); serial[0] &= 0x7f;
+  const tbs = der(0x30,
+    der(0xa0, der(0x02, hex('02'))), der(0x02, serial), ecdsaSha256, name,
+    der(0x30, utc(new Date(Date.now() - 3600e3)), utc(new Date(Date.now() + 86400e3))), name,
+    publicKey.export({ type: 'spki', format: 'der' }),
+    // subjectAltName: IP 127.0.0.1, so the one thing wrong with it is who signed it.
+    der(0xa3, der(0x30, der(0x30, hex('0603551d11'), der(0x04, der(0x30, der(0x87, hex('7f000001'))))))));
+  const cert = der(0x30, tbs, ecdsaSha256, der(0x03, hex('00'), crypto.sign('sha256', tbs, privateKey)));
+  const pem = `-----BEGIN CERTIFICATE-----\n${cert.toString('base64').replace(/.{64}/g, '$&\n')}\n-----END CERTIFICATE-----\n`;
+  return { cert: pem, key: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
+}
+/** A TLS server on 127.0.0.1 with a certificate no one signed (selfSignedCert): its URL, and close. */
+function untrustedSite() {
+  return new Promise((resolve, reject) => {
+    const s = require('https').createServer(selfSignedCert(), (q, r) => r.end('untrusted'));
+    s.on('tlsClientError', () => {});
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() }));
+  });
+}
+/** On a certificate warning page: whether it offers a way past it ("true"/"false"), as its own
+ *  script was told; anything else when the page is not one. */
+const OVERRIDABLE = "typeof loadTimeData === 'object' && loadTimeData.valueExists('overridable') ? String(loadTimeData.getValue('overridable')) : 'no warning page'";
+
 /**
  * The managed policy (image.ts restrictedPolicy) is the layer that keeps every page off file://,
- * Chromium's own pages and its DevTools port; this filter is defence in depth beside it. So no
- * client gets through until this Chromium is seen to enforce it: over a connection of the proxy's
- * own, a hidden tab is sent to the DevTools port and to file://, and both must come back blocked
- * by policy. The tab is closed after. True when proven.
+ * Chromium's own pages and its DevTools port, and every certificate warning page closed; this
+ * filter is defence in depth beside it. So no client gets through until this Chromium is seen to
+ * enforce it: over a connection of the proxy's own, a hidden tab is sent to the DevTools port and
+ * to file://, and both must come back blocked by policy; then to a TLS server of the proof's own
+ * with a self-signed certificate, whose warning page must offer no way past it
+ * (SSLErrorOverrideAllowed). The tab is closed after. True when proven.
  */
 function provePolicy(port, path) {
   return new Promise((resolve) => {
-    let ws = null, done = false, id = 0, targetId = null;
+    let ws = null, done = false, id = 0, targetId = null, site = null;
     const pend = new Map();
     const finish = (ok) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      if (site) site.close();
       try { if (targetId && ws.readyState === 1) ws.send(JSON.stringify({ id: ++id, method: 'Target.closeTarget', params: { targetId } })); } catch { /* closing */ }
       setTimeout(() => { try { ws.close(); } catch { /* closing */ } }, 100);
       resolve(ok);
@@ -870,7 +998,17 @@ function provePolicy(port, path) {
           const r = await call('Page.navigate', { url }, s);
           if (!r.result || r.result.errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') return finish(false);
         }
-        finish(true);
+        site = await untrustedSite();
+        const r = await call('Page.navigate', { url: site.url }, s);
+        if (!r.result || r.result.errorText !== 'net::ERR_CERT_AUTHORITY_INVALID') return finish(false);
+        // The warning page's script has its settings once it has loaded.
+        let overridable = '';
+        for (let i = 0; i < 40 && overridable !== 'true' && overridable !== 'false'; i++) {
+          if (i) await new Promise((w) => setTimeout(w, 25));
+          const e = await call('Runtime.evaluate', { expression: OVERRIDABLE, returnByValue: true }, s);
+          overridable = e.result && e.result.result ? e.result.result.value : '';
+        }
+        finish(overridable === 'false');
       } catch { finish(false); }
     };
   });
@@ -1109,6 +1247,7 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 
 module.exports = {
   relay, command, event, answerPassesAsIs, passesUnread, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
-  privateContext, METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT, PRIVATE_DIR,
+  privateContext, METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT, PRIVATE_DIR,
+  selfSignedCert, GENERATION, GENERATION_METHOD,
   CONTEXT_PARAMS, CONTEXT_EVENTS, OBJECT_EVENTS, OBJECT_ANSWERS, objectIdsOf,
 };

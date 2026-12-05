@@ -163,6 +163,7 @@ export function nativeBackend(opts: { auth: AuthCtx; token: string; dispatch: Di
 
     async listProfiles(q) {
       const qs = new URLSearchParams({ limit: String(q.limit) });
+      if (q.offset) qs.set('offset', String(q.offset));
       for (const [k, v] of Object.entries(q.metadata ?? {})) qs.append(`metadata[${k}]`, v);
       return (await call<{ rows: NativeProfile[] }>('GET', `/profiles?${qs}`)).body.rows ?? [];
     },
@@ -173,6 +174,10 @@ export function nativeBackend(opts: { auth: AuthCtx; token: string; dispatch: Di
 
     async deleteProfile(id) {
       await call('DELETE', `/profiles/${seg(id)}`);
+    },
+
+    async updateProfile(id, patch) {
+      return (await call<NativeProfile>('PATCH', `/profiles/${seg(id)}`, patch)).body;
     },
   };
   return backend;

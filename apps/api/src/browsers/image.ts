@@ -130,7 +130,7 @@ export const CDP_ACCESS_ENV = 'PT_BROWSER_CDP_ACCESS';
  *  guest restored from the template's image exports it before the proxy starts (CAPTURE_HOLD). */
 export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
 /** Browser action speed (config.ts browserActionSpeedEnabled): '1' in a create's env turns on the CDP
- *  proxy's part 8 (guest/cdp-proxy.cjs), read at each client: from the proxy's env (a guest restored
+ *  proxy's part 9 (guest/cdp-proxy.cjs), read at each client: from the proxy's env (a guest restored
  *  from the template's image exports it before the proxy starts, CAPTURE_HOLD), or for a live image,
  *  whose proxy keeps the builder's env, from the live-opts the release writes (LIVE_SH). */
 export const ACTION_SPEED_ENV = 'PT_BROWSER_ACTION_SPEED';
@@ -141,6 +141,12 @@ export const CONSOLE_EVENTS_FILE = `${LAUNCH_DIR}/console-events`;
 /** Writes CONSOLE_EVENTS_FILE, once the supervisor has made the launch directory. */
 export const consoleEventsMarkCmd = (): string[] => ['sh', '-c',
   `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done; : >${CONSOLE_EVENTS_FILE} && chmod 644 ${CONSOLE_EVENTS_FILE}`];
+/** In the env of a browser whose org has flags.browser_agent_compat (service.ts): the CDP proxy puts a
+ *  page in front for a client's session at its first input, screenshot or screencast there, and answers
+ *  an upload naming a path missing on this machine with an error (guest/cdp-proxy.cjs AGENT_COMPAT).
+ *  A PT_BROWSER_ name, so a guest restored from the template's image exports it before the proxy
+ *  starts (CAPTURE_HOLD). */
+export const AGENT_COMPAT_ENV = 'PT_BROWSER_AGENT_COMPAT';
 /** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
 export const PROXY_FORWARDER_PORT = 18120;
 export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;
@@ -248,6 +254,11 @@ export const HEADFUL_FLAGS = [
  * page that holds the trial's token still gets them. DevToolsWebMCPSupport stays: a page sees
  * nothing of it, and the WebMCP CDP domain (which restricted CDP allows, cdp-filter.cjs) answers
  * with or without either (Chrome for Testing 155, 2026-12-04).
+ *
+ * Camouflage wave 4 (browsers.camo_wave4, off by default) is wave 3 and more: CAMO_ENV=4 starts
+ * Chromium with wave 3's switch lists, the fingerprint is wave 3's draw, and the CDP proxy
+ * (guest/cdp-proxy.cjs clientNames) and the init script (stealth.cjs, its wave-4 part) add theirs.
+ * With CAMO_ENV unset or 3, both are what they were without wave 4, byte for byte.
  */
 export const CAMO_ENV = 'PT_BROWSER_CAMO';
 const CAMO3_DROPPED = new Set(['--disable-popup-blocking', '--disable-ipc-flooding-protection', '--autoplay-policy=no-user-gesture-required', '--hide-scrollbars']);
@@ -296,10 +307,34 @@ const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
 const STEALTH_JS = guestFile('stealth.cjs');
 /** A live image's profile tool (LIVE_SH): closes the builder's tabs, audits and scrubs the profile. */
 const LIVE_PROFILE_JS = guestFile('live-profile.cjs');
+/** A live link limited to origins: the proxy's guard (guest/origin-guard.cjs), loaded from beside it. */
+const ORIGIN_GUARD_JS = guestFile('origin-guard.cjs');
 /** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). A
  *  global template's entrypoint is capped at 65536 characters (templateSpecSteps.ts
  *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL); with this file in it (61344 as base64) it would be over. */
 export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
+/** CAPTCHA solving (browsers/captcha.ts): the agent and its config, written by the create of a
+ *  browser with `captcha`, root's, beside the launch settings; not in the template. The config
+ *  holds the per-browser token and is 0600 in a directory only root lists: the supervisor runs
+ *  the agent as root (its loop below), so the browser user never reads the token. */
+export const CAPTCHA_AGENT_FILE = `${LAUNCH_DIR}/captcha-agent.cjs`;
+export const CAPTCHA_AGENT_JS = guestFile('captcha-agent.cjs');
+export const CAPTCHA_CONFIG = `${LAUNCH_DIR}/captcha.json`;
+/** What the agent logs once it runs (guest/captcha-agent.cjs main). */
+export const CAPTCHA_AGENT_READY = /\[pt-captcha\] (watching for CAPTCHAs|manual mode)/;
+/**
+ * Puts the agent the create wrote beside its file in place (root's, 0644), then proves the
+ * supervisor runs it from the log. Exit 3: not moved; 4: not running within `waitS` seconds.
+ */
+export function captchaAgentInstallCmd(waitS: number): string[] {
+  const tmp = `${CAPTCHA_AGENT_FILE}.new`;
+  return ['sh', '-c', `chown root:root ${tmp} ${CAPTCHA_CONFIG} && chmod 644 ${tmp} && chmod 600 ${CAPTCHA_CONFIG} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
+i=0; until grep -aqE '\\[pt-captcha\\] (watching for CAPTCHAs|manual mode)' ${APP_LOG}; do
+  i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
+done`];
+}
+/** One manual pass of the agent (POST /v1/browsers/:id/captcha/solve): its JSON line on stdout. */
+export const captchaOnceCmd = (opts: string): string[] => ['node', CAPTCHA_AGENT_FILE, CAPTCHA_CONFIG, '--once', opts];
 /** Not in the template either: the create of a browser with solve_captchas writes it here, root's,
  *  and the CDP proxy loads it from here (guest/captcha-solver.cjs). */
 export const CAPTCHA_SOLVER_FILE = `${LAUNCH_DIR}/captcha-solver.cjs`;
@@ -363,6 +398,7 @@ export const KILL_CHROMIUM = 'for d in /proc/[0-9]*; do read -r pc 2>/dev/null <
   + 'case $pc in chromium*|chrome*) kill -9 ${d#/proc/} 2>/dev/null;; esac; done';
 /** The supervisor's shell function running KILL_CHROMIUM, defined once at its top. */
 const KC = 'kc';
+
 
 /**
  * The watch beside one Chromium (argv: its pid; or `logs`, the app log's cap), run as root by bash: a long-lived process the
@@ -463,6 +499,11 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
   // into a "page" target that Playwright adopts, and its exposeFunction fails on it (measured,
   // Chrome for Testing 159). No page or client can open one; the CDP filter refuses its session.
   URLAllowlist: ['chrome://top-chrome'],
+  // A certificate warning page has no way past it: no Proceed link, and neither its typed bypass
+  // keyword nor its page script's proceed() loads the site. A client drives the page, so without
+  // this it could click past a man in the middle, who then reads the browser's HTTPS traffic and
+  // the cookies in it (Chrome for Testing 159, a self-signed site: 6 of 6 tries got past, 0 of 6 with it).
+  SSLErrorOverrideAllowed: false,
 });
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
 `;
@@ -667,6 +708,7 @@ const guestBundle = (flags: readonly string[], camoFlags: readonly string[], ext
   'chromium-camo3.flags': camoFlags.join(' '),
   'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
   'stealth.cjs': strictStealth(minifier.transformSync(STEALTH_JS)),
+  'origin-guard.cjs': shrinker.transformSync(ORIGIN_GUARD_JS),
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
   'watch.sh': WATCH_SH,
   'env-wait.sh': ENV_COMPLETE_WAIT,
@@ -694,7 +736,7 @@ export function expandedSupervisor(supervisorText: string): string {
   return supervisorText.replace(/^(?:\.|sh) \$R\/([\w-]+\.sh)(\n|$)/gm, (m, name: string) => (f[name] ? `${f[name].replace(/\n?$/, '\n')}` : m));
 }
 // The minifier gives a module that names __dirname or __filename an empty one of its own.
-for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS]) {
+for (const src of [CDP_PROXY_JS, STEALTH_JS, ORIGIN_GUARD_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS]) {
   if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
 }
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
@@ -1140,6 +1182,10 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
+(while :; do
+  [ -f $L/captcha.json ] && [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
+  sleep 1
+done) &
 ${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}(while :; do
   ${display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : ''}${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
@@ -1160,7 +1206,7 @@ while :; do
   x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
   u=; case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e" u="--system-font-family=${SYSTEM_FONT}";; esac
-  cf=chromium.flags; [ "$${CAMO_ENV}" = 3 ] && cf=chromium-camo3.flags
+  cf=chromium.flags; case "$${CAMO_ENV}" in 3|4) cf=chromium-camo3.flags;; esac
 ${display ? `${BEFORE_HEADFUL_START}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
@@ -1431,17 +1477,146 @@ function writePolicyCmd(label: string, file: string, policy: unknown): string[] 
  *  a second) with the policy in place. The CDP proxy proves the policy again for the new one. */
 export const RESTART_CHROMIUM_CMD: string[] = ['sh', '-c', `: >${RESTART_NOW_FILE} 2>/dev/null; ${KILL_CHROMIUM}; exit 0`];
 
+// ── restricted CDP: an existing browser's guest kept current ────────────────
+//
+// The filter and the policy go into a guest at its create, and its CDP proxy loads the filter once
+// for its life. A browser made by an older control plane keeps what that one wrote, across pauses
+// and resumes, unless it is brought up to date: service.ts keepRestrictedCurrent asks the guest
+// where it stands (restrictedStateCmd) and upgrades an older one in place (restrictedUpgradeCmd).
+
+/** The managed policy as the control plane writes it (writeRestrictedPolicyCmd). */
+export const RESTRICTED_POLICY_JSON = JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT));
+/** This control plane's filter generation (guest/cdp-filter.cjs GENERATION): an integer, so a
+ *  guest a newer control plane brought further is never taken back during a rolling deploy. */
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+export const RESTRICTED_GENERATION: number = (require('./guest/cdp-filter.cjs') as { GENERATION: number }).GENERATION;
+/** Root's record, beside the filter, of the generation a create or an upgrade wrote into this
+ *  guest and then proved. None: a guest set up before generations were recorded (generation 0). */
+export const RESTRICTED_MARK = `${LAUNCH_DIR}/restricted-cdp.version`;
+/** Held by an upgrade in the guest (flock), so two control-plane nodes never upgrade one guest at once. */
+export const RESTRICTED_LOCK = `${LAUNCH_DIR}/restricted-upgrade.lock`;
+/** restrictedStateCmd's exits. */
+export const RESTRICTED_STATE = { current: 0, older: 10, policyStale: 11 } as const;
+
+/** The guest's generation, as the mark says, in a shell (0 when there is none). */
+const GUEST_GENERATION = 'g=$(cat "$1" 2>/dev/null); case "$g" in ""|*[!0-9]*) g=0;; esac';
+/** Where this guest's restricted CDP stands; prints its generation. 0 current: this generation
+ *  with this policy file, or a higher generation (a newer control plane's, left as it is); 10 an
+ *  older generation, or none; 11 this generation but another policy file (an older template's
+ *  supervisor writes its own at a cold boot; a shell's $(cat) drops the newline its echo adds). */
+export function restrictedStateCmd(): string[] {
+  return ['sh', '-c', `${GUEST_GENERATION}; echo "$g"
+[ "$g" -gt "$2" ] && exit 0
+[ "$g" -lt "$2" ] && exit 10
+[ "$(cat "$3" 2>/dev/null)" = "$4" ] || exit 11
+exit 0`, 'restricted-state', RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON];
+}
+/** Records RESTRICTED_GENERATION as proven in this guest (a create, once its proof passed). */
+export function restrictedMarkCmd(): string[] {
+  return ['sh', '-c', 'printf %s "$2" >"$1.new" && chmod 644 "$1.new" && mv -f "$1.new" "$1"', 'restricted-mark', RESTRICTED_MARK, String(RESTRICTED_GENERATION)];
+}
+
+/** The operator's sweep (service.ts revokeStaleRestricted) on a running stale guest: its CDP
+ *  proxy killed (the supervisor starts it again in half a second), and the connections open
+ *  through it with it. Unless an upgrade holds the guest's lock (exit 75): that upgrade restarts the
+ *  proxy itself, and killing it under the upgrade's proof would fail the upgrade. Exits 1 when no
+ *  proxy ran. */
+export const RESTRICTED_SWEEP_HELD = 75;
+export function restrictedSweepRestartCmd(): string[] {
+  return ['sh', '-c', `exec 9>"$1" && flock -n 9 || exit ${RESTRICTED_SWEEP_HELD}
+${KILL_PROXY}`, 'restricted-sweep-restart', RESTRICTED_LOCK];
+}
+
+/** Takes every stored certificate decision out of a Chromium profile's Preferences (argv[1]),
+ *  the file only, written whole and renamed into place: the hosts whose warning page someone
+ *  passed. Chromium honours a stored decision whatever the policy says now (a host passed once
+ *  loads with no warning), so a policy that closes warning pages leaves them none. No file, or no
+ *  decision: nothing changes. A file that does not parse fails, rather than be left as it is. */
+export const CLEAR_CERT_DECISIONS_JS = `const fs = require('fs'), f = process.argv[1];
+let st;
+try { st = fs.lstatSync(f); } catch (e) { if (e.code === 'ENOENT') process.exit(0); throw e; }
+if (!st.isFile()) throw new Error('Preferences is not a file');
+const p = JSON.parse(fs.readFileSync(f, 'utf8'));
+const ex = p && p.profile && p.profile.content_settings && p.profile.content_settings.exceptions;
+if (!ex || !Object.prototype.hasOwnProperty.call(ex, 'ssl_cert_decisions')) process.exit(0);
+delete ex.ssl_cert_decisions;
+const t = f + '.pt-clear';
+fs.rmSync(t, { force: true });
+fs.writeFileSync(t, JSON.stringify(p), { mode: st.mode & 0o777, flag: 'wx' });
+fs.renameSync(t, f);
+`;
+
+/** How long an upgrade waits for another control plane's upgrade of the same guest. */
+export const RESTRICTED_LOCK_WAIT_S = 120;
+/** restrictedUpgradeCmd's exits besides 0, and what failed. */
+export const RESTRICTED_UPGRADE_EXIT: Record<number, string> = {
+  20: 'another upgrade held the guest too long', 21: 'the filter was not moved into place', 22: 'the policy was not written',
+  23: 'the stored certificate decisions were not cleared', 24: 'Chromium kept coming back while it was being cleared', 25: 'the generation was not recorded',
+};
+
+/**
+ * The upgrade in place, one exec under the guest's lock (RESTRICTED_LOCK, flock: released however
+ * the exec ends). The filter is already in the guest as `tmpFilter`, a name of this upgrade's own.
+ * Under the lock the guest's state is asked again: one another control plane brought up to date
+ * meanwhile (this generation or a higher one) is left as it is, and the exec prints "current <g>".
+ * Otherwise, always the whole path, whatever was stale: the mark goes first (an upgrade that stops
+ * halfway stays stale), then the filter and the policy, the CDP proxy restarted (it loads the
+ * filter once), Chromium killed and its stored certificate decisions cleared while it is down
+ * (as the browser user; the supervisor waits a second before it starts Chromium again, and the
+ * clear is done again should a Chromium be running once it ends), the proof (restrictedCdpProbeCmd:
+ * the policy in force, the cookies refused, and this generation answering), once more after a
+ * Chromium restart should the policy not be in force yet, and the mark. Prints "upgraded <g>".
+ * Exits RESTRICTED_UPGRADE_EXIT's codes, or 30 + the proof's exit. Once the mark is off, every way
+ * out but the recorded generation restarts the CDP proxy too (an EXIT trap): a failure before the
+ * proxy's own restart (the filter or the policy not written) leaves no connection open through the
+ * older filter it loaded, and one after it none opened during the failed proof.
+ */
+export function restrictedUpgradeCmd(tmpFilter: string, proveWaitS: number): string[] {
+  const chromium = (act: string) => `for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) ${act};; esac; done`;
+  return ['sh', '-c', `mark=$1 want=$2 pol=$3 polJson=$4 tmp=$5 lock=$6 filter=$7 clear=$8 prefs=$9; shift 9; prove=$1
+trap 'rm -f "$tmp"' EXIT
+exec 9>"$lock" && flock -w ${RESTRICTED_LOCK_WAIT_S} 9 || exit 20
+g=$(cat "$mark" 2>/dev/null); case "$g" in ""|*[!0-9]*) g=0;; esac
+if [ "$g" -gt "$want" ] || { [ "$g" -eq "$want" ] && [ "$(cat "$pol" 2>/dev/null)" = "$polJson" ]; }; then echo "current $g"; exit 0; fi
+rm -f "$mark"
+upgraded=
+restart_proxy() { ${KILL_PROXY}; }
+trap 'rm -f "$tmp"; [ -n "$upgraded" ] || restart_proxy' EXIT
+chown root:root "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$filter" || exit 21
+mkdir -p "$(dirname "$pol")" && printf %s "$polJson" >"$pol.new" && chown root:root "$pol.new" && chmod 644 "$pol.new" && mv -f "$pol.new" "$pol" || exit 22
+${KILL_PROXY}
+i=0
+while :; do
+  ${chromium('kill -9 "${d#/proc/}" 2>/dev/null')}
+  sleep 0.2
+  ${AS_BROWSER} node -e "$clear" "$prefs" || exit 23
+  up=; ${chromium('grep -q "^State:[[:space:]]*[ZX]" "$d/status" 2>/dev/null || up=1')}
+  [ -z "$up" ] && break
+  i=$((i + 1)); [ $i -ge 3 ] && exit 24
+done
+node -e "$prove"; r=$?
+if [ $r -eq 4 ]; then ${chromium('kill -9 "${d#/proc/}" 2>/dev/null')}; node -e "$prove"; r=$?; fi
+[ $r -eq 0 ] || exit $((30 + r))
+printf %s "$want" >"$mark.new" && chmod 644 "$mark.new" && mv -f "$mark.new" "$mark" || exit 25
+upgraded=1
+echo "upgraded $want"`, 'restricted-upgrade',
+  RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, tmpFilter, RESTRICTED_LOCK, CDP_FILTER_FILE,
+  CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(proveWaitS)[4]];
+}
+
 /** For a create with cdp_access "restricted", once the filter and the policy are written: the
  *  browser's proof, from inside the guest. First Chromium itself, on its own DevTools port: a hidden
  *  tab sent to that port and to file:// must be blocked by policy (exits 4 at once when either
  *  loads: the policy is not in force). Then a client of the proxy asks Storage.getCookies beside
  *  Browser.getVersion and must get the filter's refusal and the version (exits 3 at once when the
- *  cookies come back; the proxy answers no client before it has proven the policy itself). Exits 0
- *  when both hold, 1 when no connection is made in `waitS`. Never prints what it was sent. The
- *  ports are the script's first statement, so a test can point it elsewhere. */
+ *  cookies come back; the proxy answers no client before it has proven the policy itself), and the
+ *  filter answering must be RESTRICTED_GENERATION (exits 5 when, by the end, an older filter is
+ *  still the one loaded). Exits 0 when all hold, 1 when no connection is made in `waitS`. Never
+ *  prints what it was sent. The ports are the script's first statement, so a test can point it
+ *  elsewhere. */
 export function restrictedCdpProbeCmd(waitS: number): string[] {
   const s = Math.max(1, Math.ceil(waitS));
-  const js = `const P=${BROWSER_PORT},C=${CHROMIUM_CDP_PORT};const end=Date.now()+${s * 1000};`
+  const js = `const P=${BROWSER_PORT},C=${CHROMIUM_CDP_PORT};const G=${RESTRICTED_GENERATION};const end=Date.now()+${s * 1000};`
     + 'const sleep=(ms)=>new Promise((r)=>setTimeout(r,ms));'
     // 1. The policy, on Chromium's own port.
     + 'const policy=(url)=>new Promise((res)=>{const w=new WebSocket(url);let id=0,t=null;const pend=new Map();'
@@ -1456,19 +1631,22 @@ export function restrictedCdpProbeCmd(waitS: number): string[] {
     + 'call("Runtime.runIfWaitingForDebugger",{},s);let ok=true;'
     + 'for(const u of["http://127.0.0.1:"+C+"/json/version","file:///"]){const n=await call("Page.navigate",{url:u},s);'
     + 'if(!n.result||n.result.errorText!=="net::ERR_BLOCKED_BY_ADMINISTRATOR")ok=false}clearTimeout(k);done(ok)}});'
-    // 2. A client of the proxy: the cookies refused, the version answered.
+    // 2. A client of the proxy: the cookies refused, the version answered, and the filter that
+    //    answers is this generation (an older one, still loaded, refuses the question: 5).
     + 'const proxy=()=>new Promise((res)=>{let done=0;const w=new WebSocket("ws://127.0.0.1:"+P+"/");'
     + 'const fin=(c)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}res(c)};'
     + 'const k=setTimeout(()=>fin(1),5000);const got={};'
-    + "w.onopen=()=>{w.send(JSON.stringify({id:1,method:'Storage.getCookies'}));w.send(JSON.stringify({id:2,method:'Browser.getVersion'}))};"
-    + 'w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(!r||!r.id)return;got[r.id]=r;if(!got[1]||!got[2])return;'
+    + "w.onopen=()=>{w.send(JSON.stringify({id:1,method:'Storage.getCookies'}));w.send(JSON.stringify({id:2,method:'Browser.getVersion'}));"
+    + "w.send(JSON.stringify({id:3,method:'Platinum.restrictedGeneration'}))};"
+    + 'w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(!r||!r.id)return;got[r.id]=r;if(!got[1]||!got[2]||!got[3])return;'
     + 'const refused=!!got[1].error&&/cdp_access "restricted"/.test(String(got[1].error.message));'
-    + 'fin(refused&&got[2].result&&got[2].result.product?0:refused?1:3)};'
+    + 'const ours=!!got[3].result&&got[3].result.generation===G;'
+    + 'fin(refused&&got[2].result&&got[2].result.product?(ours?0:5):refused?1:3)};'
     + 'w.onerror=w.onclose=()=>fin(1)});'
     + '(async()=>{for(;;){let v=null;try{v=await(await fetch("http://127.0.0.1:"+C+"/json/version")).json()}catch{}'
     + 'const ok=v&&v.webSocketDebuggerUrl?await policy(v.webSocketDebuggerUrl):null;if(ok===false)process.exit(4);if(ok)break;'
     + `if(Date.now()>end)process.exit(1);await sleep(${CDP_PROBE_POLL_MS})}`
-    + `for(;;){const c=await proxy();if(c===0||c===3)process.exit(c);if(Date.now()>end)process.exit(1);await sleep(${CDP_PROBE_POLL_MS})}})()`;
+    + `for(;;){const c=await proxy();if(c===0||c===3)process.exit(c);if(Date.now()>end)process.exit(c===5?5:1);await sleep(${CDP_PROBE_POLL_MS})}})()`;
   return ['sh', '-c', 'exec node -e "$1"', 'restricted-cdp-probe', js];
 }
 
@@ -1486,15 +1664,33 @@ export const CDP_HELD_MS = 4_000;
 /** Chromium exits logged by the supervisor during one wait, with no answer between, that make a
  *  crash loop: the wait fails then instead of after CDP_READY_TIMEOUT_MS. */
 export const CDP_CRASH_EXITS = 3;
+/** No Chromium browser process for this long, the guest not waiting on its disk: none is coming.
+ *  The supervisor starts the next one about a second after an exit; the headful one first waits up to
+ *  10 s for its display (WAIT_FOR_DISPLAY), which a restored guest already has, so a cold-booted
+ *  headful guest can pass this once and is then started again (cdpWait.ts), not failed. */
+export const CDP_ABSENT_MS = 8_000;
+/** A Chromium browser process that is not waiting on I/O, in a guest not waiting on its disk, whose
+ *  DevTools port has not answered for this long is wedged. A restored guest's Chromium answers 1-8 s
+ *  after a start (Dev and the bench lane, 2026-12-03/04); a cold one reading its files waits on I/O,
+ *  which does not count. */
+export const CDP_WEDGED_MS = 15_000;
 /** How long the wait gives a guest restored from the template's memory image (Chromium's files
  *  are in its page cache: it answers 1-8 s after a start, Dev and the bench lane, 2026-12-03/04)
- *  before it fails, against CDP_READY_TIMEOUT_MS for a cold boot. */
+ *  before it fails, against CDP_READY_TIMEOUT_MS for a cold boot. Time the guest spent waiting on
+ *  its disk does not count. */
 export const CDP_RESTORED_TIMEOUT_MS = 30_000;
+/** How the browser's supervisor (supervisor()) begins: the template's entrypoint is `exec sh -c
+ *  "<script>"`, so cdpWaitCmd knows it by its command line. */
+const SUPERVISOR_HEAD = `exec >>${APP_LOG} 2>&1\nR=${RUN_DIR} `;
+/** How far the last probe's clocks got (its CDP_SEEN_MARK line), for the next probe to go on from.
+ *  `pid` is the Chromium browser process the wedged clock ran for. */
+export type CdpWaitCarry = { heldMs?: number; absentMs?: number; wedgedMs?: number; pid?: number };
 /** What cdpWaitCmd prints before it exits without a client through (cdpWait.ts reads it). */
 export const CDP_SEEN_MARK = 'PT_CDP ';
 /** cdpWaitCmd's exits: a client got through (0), the wait ran out (1), the CDP proxy holds every
- *  client while Chromium answers (3), Chromium exits as it starts (4). */
-export const CDP_WAIT_EXIT = { ok: 0, timeout: 1, held: 3, crashing: 4 } as const;
+ *  client while Chromium answers (3), Chromium exits as it starts (4), no Chromium process (5), a
+ *  Chromium that does not answer (6). */
+export const CDP_WAIT_EXIT = { ok: 0, timeout: 1, held: 3, crashing: 4, absent: 5, wedged: 6 } as const;
 
 /**
  * The create's wait for Chromium (browsers/cdpWait.ts), from inside the guest: what cdpProbeCmd
@@ -1513,18 +1709,34 @@ export const CDP_WAIT_EXIT = { ok: 0, timeout: 1, held: 3, crashing: 4 } as cons
  *   its filter holds clients while it proves the policy (up to 10 s).
  * - CDP_CRASH_EXITS "Chromium exited" lines from the supervisor since the wait began, and Chromium's
  *   own port does not answer: a crash loop. Exits 4.
+ * - No Chromium browser process for CDP_ABSENT_MS: none was started. Exits 5.
+ * - A Chromium browser process not waiting on I/O whose own port has not answered for CDP_WEDGED_MS.
+ *   Exits 6.
  * - Otherwise exits 1 when `waitS` runs out.
+ *
+ * A guest waiting on its disk is slow, not dead (Dev, 2026-12-05, a full org pool: a Chromium the
+ * create restarted waited 10-50 s on the guest's disk, its threads and the supervisor's in D, and
+ * then answered): while a thread of any process but the kernel's is in D (uninterruptible, an I/O
+ * wait; looked at every 200 ms), the held, absent and wedged clocks stand still and the time counts
+ * as stalled. The kernel's own writeback and journal threads waiting do not count: an idle guest
+ * whose Chromium is stopped shows them, and the guest's I/O pressure with them, all the time (Dev,
+ * 2026-12-05: io "full" avg10 over 10 % with only jbd2 in D).
  *
  * Before any exit but 0 it prints one CDP_SEEN_MARK line of JSON: whether Chromium's own port
  * answered, whether a Chromium browser process runs, the exits seen and the last one, the last line
  * Chromium itself logged (printable ASCII, 200 characters), whether the guest was restored from the
- * template's image (CAPTURE_READY is in its run directory) and whether it is restricted. The
- * paths and ports are the script's first statement, so a test can point them elsewhere.
+ * template's image (CAPTURE_READY is in its run directory) and whether it is restricted, whether the
+ * browser's supervisor runs, the ms the guest waited on its disk and the processes seen waiting, and
+ * how far its held, absent and wedged clocks got. The wait (cdpWait.ts) hands those clocks to its next
+ * probe (`carry`): a probe lasts CDP_PROBE_WAIT_MS, as long as CDP_WEDGED_MS, so a Chromium that stops
+ * answering mid-probe would otherwise never be called wedged. The paths and ports are the script's
+ * first statement and the limits its second, so a test can point them elsewhere.
  */
-export function cdpWaitCmd(waitS: number): string[] {
+export function cdpWaitCmd(waitS: number, carry: CdpWaitCarry = {}): string[] {
   const s = Math.max(1, Math.ceil(waitS));
+  const n = (v: number | undefined) => (Number.isFinite(v) && v! > 0 ? Math.round(v!) : 0);
   const js = `const P=${BROWSER_PORT},C=${CHROMIUM_CDP_PORT},LOG=${JSON.stringify(APP_LOG)},PROC="/proc",WARM=${JSON.stringify(CAPTURE_READY)},FILTER=${JSON.stringify(CDP_FILTER_FILE)};
-const S=${s},HELD=${CDP_HELD_MS},EXITS=${CDP_CRASH_EXITS},TRY=2000,POLL=${CDP_PROBE_POLL_MS},MARK=${JSON.stringify(CDP_SEEN_MARK)};
+const S=${s},HELD=${CDP_HELD_MS},EXITS=${CDP_CRASH_EXITS},TRY=2000,POLL=${CDP_PROBE_POLL_MS},MARK=${JSON.stringify(CDP_SEEN_MARK)},ABSENT=${CDP_ABSENT_MS},WEDGED=${CDP_WEDGED_MS},SUP=${JSON.stringify(SUPERVISOR_HEAD)},H0=${n(carry.heldMs)},A0=${n(carry.absentMs)},W0=${n(carry.wedgedMs)},WP=${n(carry.pid)};
 const fs=require("fs"),http=require("http");const end=Date.now()+S*1000;const sleep=(ms)=>new Promise((r)=>setTimeout(r,ms));
 const client=()=>new Promise((res)=>{let done=0,open=0;const w=new WebSocket("ws://127.0.0.1:"+P+"/");
 const fin=(v)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}res(v)};
@@ -1538,21 +1750,39 @@ g.on("error",()=>res(false));g.on("timeout",()=>{g.destroy();res(false)})});
 let at=-1;try{at=fs.statSync(LOG).size}catch{}
 const since=()=>{try{const z=fs.statSync(LOG).size;if(at<0||z<at)at=0;const n=Math.min(z-at,65536);if(n<=0)return "";
 const b=Buffer.alloc(n),fd=fs.openSync(LOG,"r");try{fs.readSync(fd,b,0,n,z-n)}finally{fs.closeSync(fd)}return b.toString("utf8")}catch{return ""}};
-const running=()=>{try{for(const d of fs.readdirSync(PROC)){if(!/^[0-9]+$/.test(d))continue;let n="",c="";
-try{n=fs.readFileSync(PROC+"/"+d+"/comm","utf8");c=fs.readFileSync(PROC+"/"+d+"/cmdline","utf8")}catch{continue}
-if(/^chrom/.test(n)&&c&&!c.includes("--type="))return true}}catch{}return false};
+const rd=(f)=>{let st="";try{st=fs.readFileSync(f,"utf8")}catch{return null}const i=st.indexOf(" ("),j=st.lastIndexOf(") ");if(i<0||j<i)return null;
+const x=st.slice(j+2).split(" ");return{n:st.slice(i+2,j),s:x[0],pp:x[1],k:(Number(x[6])&0x200000)!==0}};
+const look=()=>{const ps=new Map();let ds=[];try{ds=fs.readdirSync(PROC)}catch{}
+for(const d of ds){if(!/^[0-9]+$/.test(d)||d===String(process.pid))continue;const p=rd(PROC+"/"+d+"/stat");if(!p)continue;
+if(!p.k&&p.s!=="D"){let ts=[];try{ts=fs.readdirSync(PROC+"/"+d+"/task")}catch{}for(const t of ts){const q=t===d?null:rd(PROC+"/"+d+"/task/"+t+"/stat");if(q&&q.s==="D"){p.io=1;break}}}
+ps.set(d,p)}
+let main=null,sup=false,user=false;const io=[];
+for(const[d,p]of ps){const w=p.s==="D"||p.io;if(w){io.push(p.n.slice(0,32));if(!p.k)user=true}
+const up=ps.get(p.pp);if(/^chrom/.test(p.n)&&!/^chrome_crash/.test(p.n)&&p.s!=="Z"&&p.s!=="X"&&!(up&&/^chrom/.test(up.n))){let c="";if(!w)try{c=fs.readFileSync(PROC+"/"+d+"/cmdline","utf8")}catch{}
+if(!c.includes("--type="))main={pid:+d,state:w?"D":p.s}}
+if(p.n==="sh"&&!w&&!sup){let c="";try{c=fs.readFileSync(PROC+"/"+d+"/cmdline","utf8")}catch{}const a=c.split("\\0");
+if(a[1]==="-c"&&String(a[2]).startsWith(SUP))sup=true}}
+return{main,sup,io,stalled:user}};
 const plain=(t)=>String(t||"").replace(/[^ -~]/g,"").slice(0,200);
 const EXITED=/\\[pt-browser\\] Chromium exited \\([0-9]+\\)/g;
-(async()=>{let from=0,read=0,ex=[];for(;;){const t0=Date.now(),c=await client();if(c.ok){console.log(c.ok);process.exit(0)}
-const o=await own(),restricted=fs.existsSync(FILTER);from=c.held&&o&&!restricted?(from||t0):0;
-if(Date.now()-read>=500){read=Date.now();ex=since().match(EXITED)||[]}
-const out=(state,code)=>{const t=since(),x=t.match(EXITED)||[],chromium=running();
-console.log(MARK+JSON.stringify({state:state||(o?"refused":chromium?"starting":"absent"),own:o,chromium,exits:x.length,
+let g=look(),stall=g.stalled,stalledMs=0;const waited=[];
+const tick=setInterval(()=>{g=look();if(g.stalled){stall=true;for(const n of g.io)if(waited.length<8&&!waited.includes(n))waited.push(n)}},200);
+(async()=>{let read=0,ex=[],last=Date.now(),held=H0,absent=A0,wedged=W0,wpid=WP;for(;;){const c=await client();if(c.ok){console.log(c.ok);process.exit(0)}
+const o=await own(),now=Date.now(),dt=now-last,restricted=fs.existsSync(FILTER),st=stall||g.stalled;last=now;stall=false;
+if(st)stalledMs+=dt;const run=st?0:dt;
+held=c.held&&o&&!restricted?held+run:0;
+absent=g.main?0:absent+run;
+wedged=g.main&&g.main.pid===wpid&&g.main.state!=="D"&&!o?wedged+run:0;wpid=g.main?g.main.pid:0;
+if(now-read>=500){read=now;ex=since().match(EXITED)||[]}
+const out=(state,code)=>{clearInterval(tick);const t=since(),x=t.match(EXITED)||[];
+console.log(MARK+JSON.stringify({state:state||(o?"refused":g.main?"starting":"absent"),own:o,chromium:!!g.main,exits:x.length,
 exit:x.length?x[x.length-1].replace(/[^0-9]/g,""):"",said:plain(t.split("\\n").filter((l)=>l.trim()&&!/^\\[pt-/.test(l)).pop()),
-restored:fs.existsSync(WARM),restricted}));process.exit(code)};
-if(from&&Date.now()-from>=HELD)out("held",${CDP_WAIT_EXIT.held});
+restored:fs.existsSync(WARM),restricted,supervisor:g.sup,stalledMs,waited,heldMs:held,absentMs:absent,wedgedMs:wedged,pid:wpid}));process.exit(code)};
+if(held>=HELD)out("held",${CDP_WAIT_EXIT.held});
 if(!o&&ex.length>=EXITS)out("crashing",${CDP_WAIT_EXIT.crashing});
-if(Date.now()>=end)out("",${CDP_WAIT_EXIT.timeout});
+if(absent>=ABSENT)out("absent",${CDP_WAIT_EXIT.absent});
+if(wedged>=WEDGED)out("wedged",${CDP_WAIT_EXIT.wedged});
+if(now>=end)out("",${CDP_WAIT_EXIT.timeout});
 await sleep(POLL)}})();`;
   return ['sh', '-c', RELEASE_HOLD + 'exec node -e "$1"', 'cdp-wait', js];
 }

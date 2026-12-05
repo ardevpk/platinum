@@ -1,4 +1,4 @@
-// Who gets browser action speed (guest/cdp-proxy.cjs part 8, cdp-filter.cjs passesUnread):
+// Who gets browser action speed (guest/cdp-proxy.cjs part 9, cdp-filter.cjs passesUnread):
 // flags.browser_action_speed, off by default, and limits.org_overrides[org].browserActionSpeed,
 // true or false for one org either way. The operator writes the override through
 // PATCH /internal/admin/org-overrides/:orgId, which only takes fields in ORG_OVERRIDE_PATCH_FIELDS

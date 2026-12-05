@@ -564,6 +564,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles/{id}/versions": {
         parameters: {
             query?: never;
@@ -590,6 +606,22 @@ export interface paths {
         get: operations["getV1BrowsersSigningkeys"];
         put?: never;
         post: operations["postV1BrowsersSigningkeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/captcha": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdCaptcha"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1310,6 +1342,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersSigningkeysIdRotate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/captcha/solve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCaptchaSolve"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2122,6 +2170,12 @@ export interface components {
             /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization. */
             screen_url: string | null;
             expires_at: string;
+            /** @description Only on a link limited to origins: the origins as you named them, each written as its origin. */
+            allowed_origins?: string[];
+            /** @description Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+            allow_subdomains?: boolean;
+            /** @description Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it). */
+            origin_rules?: string[];
         };
         /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
         BrowserHandoff: {
@@ -2164,6 +2218,7 @@ export interface components {
             web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
+            captcha?: components["schemas"]["BrowserCaptcha"];
             /** @description Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes. */
             solve_captchas: boolean;
             /** @description The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value. */
@@ -2253,6 +2308,44 @@ export interface components {
             sha256: string;
             created_at: string;
         };
+        /** @description CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser. */
+        BrowserCaptcha: {
+            /**
+             * @description auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.
+             * @enum {string}
+             */
+            solve: "auto" | "manual" | "off";
+            /** @description The most solves this browser may ask for in its life (the create's, or the platform default when lower). */
+            max_solves?: number;
+            /** @description The most this browser may spend on solves, USD. */
+            max_spend_usd?: number;
+            /** @description Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs. */
+            share_proxy?: boolean;
+        };
+        /** @description One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free). */
+        BrowserCaptchaSolve: {
+            /** @description cap_<ulid> */
+            id: string;
+            /** @enum {string} */
+            type: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest";
+            /** @description The page's host (never its path). */
+            host?: string | null;
+            /** @enum {string} */
+            mode?: "auto" | "manual";
+            /** @enum {string} */
+            status: "pending" | "passed" | "solved" | "failed";
+            /** @enum {string} */
+            method?: "waited" | "solver";
+            /** @description Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_exit_proxy, solver_timeout, ... */
+            code?: string | null;
+            /** @description Solved through the browser's own exit (IP-bound types). */
+            via_exit?: boolean;
+            /** @description What this solve cost; 0 unless solved. */
+            price_usd: number;
+            latency_ms?: number | null;
+            created_at: string;
+            settled_at?: string | null;
+        };
         BrowserProxyView: {
             /** @enum {string} */
             type: "custom" | "managed";
@@ -2260,7 +2353,7 @@ export interface components {
             server: string | null;
             /** @description Whether a username was given. */
             authenticated: boolean;
-            /** @description The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer. */
+            /** @description The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer. */
             exit_ip: string | null;
             /** @description ISO 3166-1 alpha-2 the browser presents as. */
             country: string | null;
@@ -2334,8 +2427,34 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it. */
+            external_id: string | null;
+            /** @description The browser that holds this profile (created with exclusive: true) until it is deleted; null when none. */
+            exclusive_browser_id: string | null;
+            /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
+            created?: boolean;
             /** @description The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux. */
             fingerprint: components["schemas"]["BrowserProfileMachine"] | null;
+        };
+        /** @description The network part of the estimate, in US dollars at the list per-GiB prices. */
+        BrowserProfileCostBreakdown: {
+            egress: number;
+            residential: number;
+        };
+        /** @description What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it. */
+        BrowserProfileUsage: {
+            profile_id: string;
+            /** @description Always true: these numbers are an estimate, not the bill. */
+            estimate: boolean;
+            /** @description This region's browsers started from the profile, deleted ones included. */
+            browsers: number;
+            /** @description Bytes those browsers sent out, the residential proxy's included. */
+            egress_bytes: number;
+            /** @description Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress. */
+            residential_bytes: number;
+            /** @description The sum of breakdown_usd. */
+            estimated_cost_usd: number;
+            breakdown_usd: components["schemas"]["BrowserProfileCostBreakdown"];
         };
         /** @description One kept version of a full profile. */
         BrowserProfileArchive: {
@@ -2758,6 +2877,15 @@ export interface components {
             ts: string;
             /** @description Set on `volume.storage` events; null on the others. */
             resource: components["schemas"]["BillingEventResource"] | null;
+            /** @description Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox. */
+            browser?: {
+                id: string;
+                metadata: {
+                    [key: string]: string;
+                };
+                /** @description The saved profile (bpf_…) the browser started from; null when none. */
+                profile_id: string | null;
+            } | null;
         };
         BillingEventPage: {
             events: components["schemas"]["BillingEvent"][];
@@ -3785,6 +3913,8 @@ export interface components {
             /** @description The sum of breakdown_usd. */
             estimated_cost_usd: number;
             breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
+            /** @description Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true. */
+            final?: boolean;
         };
         /** @description Estimated dollars by what was used. */
         BrowserCostBreakdown: {
@@ -4094,6 +4224,8 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile's `profile_id`. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string | null;
                 };
             };
         };
@@ -5760,6 +5892,7 @@ export interface operations {
             query?: {
                 cursor?: string;
                 event_type?: string;
+                include?: string;
                 limit?: number;
             };
             header?: never;
@@ -5894,10 +6027,12 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
                     profile_id?: string;
                     /** @description Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world ("world": "MAIN"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one. */
                     extensions?: string[];
+                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    exclusive?: boolean;
                     /**
                      * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
                      * @default full
@@ -5929,6 +6064,8 @@ export interface operations {
                      * @default false
                      */
                     headful?: boolean;
+                    /** @description An http(s) URL the browser's start tab opens before the create answers, so the browser is handed out (a CDP URL, a live link) already on that page. The create answers once the navigation COMMITTED: the site's response headers arrived and the tab holds its document; the page may still be loading (DOMContentLoaded and load can come later). It opens last, after the proxy, the profile's cookies and the request signer are in, so its first request goes out as every later one does. An HTTP error page (404, 500) commits like any page. With cdp_access "restricted": the public web only (no loopback, private, link-local or local address, nor Chromium's DevTools port on any host), 400 otherwise. A navigation Chromium ends with an error (a name that does not resolve, a refused connection, a TLS error, a download, a 204) or that does not commit within 30 s fails the create with 422 start_url_failed and Chromium's reason (net::ERR_...), and the browser is cleaned up. Omitted: the browser starts on about:blank. */
+                    start_url?: string;
                     /**
                      * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. true signs under the platform's key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization's own keys. An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.
                      * @default false
@@ -5945,6 +6082,20 @@ export interface operations {
                     /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it. */
                     metadata?: {
                         [key: string]: string;
+                    };
+                    /** @description CAPTCHA solving (docs/browsers-captcha.md). "auto" (recommended): the browser waits for a widget to pass by itself, then solves it and puts the token in the page, so the client never sees a CAPTCHA. "manual": only when POST /v1/browsers/{id}/captcha/solve asks. Each successful solve is billed (billing event browser.captcha_solve); failures are free. 403 captcha_solving_not_enabled unless the organization has been granted it; 400 with web_bot_auth. */
+                    captcha?: {
+                        /** @enum {string} */
+                        solve: "auto" | "manual" | "off";
+                        /** @description At most this many solves in the browser's life (the platform default caps it too). */
+                        max_solves?: number;
+                        /** @description At most this much spent on solves in the browser's life. */
+                        max_spend_usd?: number;
+                        /**
+                         * @description With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. A managed proxy is used without this.
+                         * @default false
+                         */
+                        share_proxy?: boolean;
                     };
                     /**
                      * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
@@ -5987,6 +6138,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -6175,6 +6335,7 @@ export interface operations {
                 };
                 limit?: number;
                 offset?: number;
+                external_id?: string;
             };
             header?: never;
             path?: never;
@@ -6214,8 +6375,8 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description Unique in the org. */
-                    name: string;
+                    /** @description Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder's `profile_id`). Left out with an external_id: the profile is named after it. */
+                    name?: string;
                     /**
                      * @description full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload.
                      * @default state
@@ -6231,10 +6392,21 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string;
                 };
             };
         };
         responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
             /** @description OK */
             201: {
                 headers: {
@@ -6377,6 +6549,35 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersProfilesIdUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfileUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersProfilesIdVersions: {
         parameters: {
             query?: never;
@@ -6476,6 +6677,49 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdCaptcha: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        settings: components["schemas"]["BrowserCaptcha"];
+                        totals: {
+                            solved: number;
+                            passed: number;
+                            failed: number;
+                            pending: number;
+                            /** @description What the solved ones cost, USD. */
+                            spend_usd: number;
+                            /** @description Times the ladder moved (or tried to move) this browser to another exit because a site kept rejecting it. Free. */
+                            exit_moves: number;
+                        };
+                        /** @description Newest first (?limit=, at most 200). */
+                        solves: components["schemas"]["BrowserCaptchaSolve"][];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -8818,6 +9062,57 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersIdCaptchaSolve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    type?: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest";
+                    /** @description reCAPTCHA v3: the action the site asks its token for. The token is returned, for the site's own call. */
+                    action?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description One entry per CAPTCHA the pass found open: outcome solved (billed) or failed (free, with its code). */
+                        captchas: {
+                            type?: string;
+                            url?: string;
+                            /** @enum {string} */
+                            outcome?: "solved" | "passed" | "failed";
+                            code?: string;
+                            ms?: number;
+                            solve_id?: string;
+                            /** @description reCAPTCHA v3 only: the token, for the site's own call. */
+                            token?: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersIdCdpurl: {
         parameters: {
             query?: never;
@@ -9014,6 +9309,13 @@ export interface operations {
                      * @default 3600
                      */
                     ttl_seconds?: number;
+                    /** @description control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins (e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link's own address bar that would leave them is stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser's guest, not by the page. Frames inside an allowed page are not limited. The agent's own CDP connection is not limited. Omitted: no limit. */
+                    allowed_origins?: string[];
+                    /**
+                     * @description With allowed_origins: allow each origin's site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.
+                     * @default false
+                     */
+                    allow_subdomains?: boolean;
                 };
             };
         };
@@ -9154,6 +9456,10 @@ export interface operations {
                      * @default false
                      */
                     service_worker_cache?: boolean;
+                    /** @description A guarded save: http(s) origins (scheme, host and optional port, such as https://github.com) the browser's cookie jar must hold cookies for. A cookie counts for an origin when the browser would send it there: its domain is the origin's host (or a parent domain, for a domain cookie), it is not Secure on an http origin, and it has not expired. A jar short of any origin is refused with 409 profile_save_refused and the profile is left exactly as it was, so a browser that was signed out (or never signed in) cannot replace a good profile. */
+                    require_origins?: string[];
+                    /** @description With require_origins: the cookies each origin needs (default 1); a site that keeps a preference cookie after sign-out needs its signed-in count here. Alone: the cookies the whole jar needs. Short of it, 409 profile_save_refused and the profile is left as it was. */
+                    min_cookies?: number;
                 };
             };
         };
@@ -9173,6 +9479,22 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code: string;
+                        /** @description profile_save_refused: the origins of require_origins the jar is short of; empty when min_cookies alone counted the whole jar. Never a cookie's name or value. */
+                        missing_origins?: string[];
+                        /** @description profile_save_refused: the cookies the jar held. */
+                        cookie_count?: number;
+                    };
+                };
             };
         };
     };

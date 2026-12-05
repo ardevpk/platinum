@@ -1017,6 +1017,8 @@ export interface Browser {
   solve_captchas?: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
+  /** CAPTCHA solving: `{ solve: 'off' }`, or the mode and the caps in force. */
+  captcha?: BrowserCaptcha;
   /** The login credentials (`bcr_…`) it may sign in with (`browsers.login`). Ids only, never a value. */
   credential_ids?: string[];
   /** Set when `status` is `failed` or `unresponsive`. */
@@ -1058,6 +1060,9 @@ export interface BrowserUsage {
   residential_bytes: number;
   estimated_cost_usd: number;
   breakdown_usd: { compute: number; storage: number; requests: number; egress: number; residential: number };
+  /** With the organization's browserAccounts grant: true once a deleted browser's usage no longer
+   *  changes (2 minutes or more after the delete, compute closed out, proxy meter quiet). */
+  final?: boolean;
 }
 
 /** `browsers.limits()`: the organization's running browsers against how many its pool fits, in this region. */
@@ -1135,6 +1140,12 @@ export interface BrowserLiveUrl {
   screen_url: string | null;
   /** New connections are refused after this; an open one stays until closed, revoked or rotated. */
   expires_at: string;
+  /** Only on a link limited to origins: the origins as named, each written as its origin. */
+  allowed_origins?: string[];
+  /** Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+  allow_subdomains?: boolean;
+  /** Only on a link limited to origins: what the browser enforces (`https://*.example.com`: the site and every host under it). */
+  origin_rules?: string[];
 }
 
 export interface BrowserLiveUrlOptions {
@@ -1142,6 +1153,12 @@ export interface BrowserLiveUrlOptions {
   mode?: 'view' | 'control' | 'drive';
   /** 60..86400 seconds (server default 3600). */
   ttlSeconds?: number;
+  /** `control` or `drive` only: while this link is connected, every top-level page in the browser stays on these
+   *  http(s) origins (e.g. `https://www.linkedin.com`). Clicks, redirects, form posts, scripts, new tabs and the
+   *  link's own address bar that would leave them are stopped in the browser. The agent's CDP connection is not limited. */
+  allowedOrigins?: string[];
+  /** With `allowedOrigins`: allow each origin's site and every host under it (sign-ins that hop between hosts of one site). */
+  allowSubdomains?: boolean;
 }
 
 /** A person has, or had, the browser. While `active`, connections made with the browser's CDP URL
@@ -1183,6 +1200,55 @@ export interface BrowserWithCdp extends Browser {
   console_events?: boolean;
 }
 
+/** A browser's CAPTCHA solving, as reads show it. */
+export interface BrowserCaptcha {
+  solve: 'auto' | 'manual' | 'off';
+  max_solves?: number;
+  max_spend_usd?: number;
+  share_proxy?: boolean;
+}
+
+/** `captcha` on create. */
+export interface BrowserCaptchaOptions {
+  /** `'auto'` (recommended): the browser solves the CAPTCHAs it meets by itself and puts the token in the page.
+   *  `'manual'`: only when `browsers.captcha.solve(id)` asks. Each success is billed; failures are free. */
+  solve: 'auto' | 'manual' | 'off';
+  /** At most this many solves in the browser's life. */
+  max_solves?: number;
+  /** At most this much spent on solves in the browser's life, USD. */
+  max_spend_usd?: number;
+  /** With a custom proxy: let IP-bound CAPTCHAs be solved through it (the solver gets its address and credentials). */
+  share_proxy?: boolean;
+}
+
+/** One CAPTCHA a browser met. */
+export interface BrowserCaptchaSolve {
+  id: string;
+  type: 'recaptcha_v2' | 'recaptcha_v3' | 'turnstile' | 'cloudflare_challenge' | 'aws_waf' | 'geetest';
+  host: string | null;
+  mode?: 'auto' | 'manual';
+  status: 'pending' | 'passed' | 'solved' | 'failed';
+  method?: 'waited' | 'solver';
+  code?: string | null;
+  via_exit?: boolean;
+  price_usd: number;
+  latency_ms?: number | null;
+  created_at: string;
+  settled_at?: string | null;
+}
+
+/** GET /v1/browsers/:id/captcha. */
+export interface BrowserCaptchaReport {
+  settings: BrowserCaptcha;
+  totals: { solved: number; passed: number; failed: number; pending: number; spend_usd: number; /** Times the exit moved (or a move was tried) because a site kept rejecting it. Free. */ exit_moves: number };
+  solves: BrowserCaptchaSolve[];
+}
+
+/** POST /v1/browsers/:id/captcha/solve. */
+export interface BrowserCaptchaPass {
+  captchas: Array<{ type: string; url?: string; outcome: 'solved' | 'passed' | 'failed'; code?: string; ms?: number; solve_id?: string; token?: string }>;
+}
+
 export interface BrowserCreateOptions {
   name?: string;
   /** String tags returned on reads, such as your own user's id: `list({ metadata })` finds the
@@ -1199,6 +1265,10 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** With `profile_id`: this browser holds the profile until it is deleted, and every other create
+   *  from it answers 409 `profile_in_use` with the holder's `browser_id`. Needs the organization's
+   *  browserAccounts grant (403 `browser_accounts_not_enabled` without it). */
+  exclusive?: boolean;
   /** The desktop the browser presents, drawn from the profile (else the browser): the same
    *  machine every time for one profile. `country` picks languages and timezone (give your
    *  proxy's exit country). `platform` defaults to the profile's pinned one, else
@@ -1215,10 +1285,20 @@ export interface BrowserCreateOptions {
   /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
    *  set and WebGL, instead of headless. Default false. */
   headful?: boolean;
+  /** An http(s) URL the start tab opens before `create` resolves (at most 4096 characters): the
+   *  browser comes back already on that page, with no `connectOverCDP` + `goto` of your own. It
+   *  resolves once the navigation committed (the response headers arrived and the tab holds the
+   *  document); the page may still be loading. It opens after the proxy, the profile's cookies and
+   *  the request signer are in. With `cdp_access: 'restricted'`, public web addresses only (400
+   *  otherwise). A navigation that fails (net::ERR_...) or does not commit within 30 s fails the
+   *  create with 422 `start_url_failed`. */
+  start_url?: string;
   /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421), so sites that verify
    *  signed agents recognise it. `true`: under the platform's key. `{ key_id }`: under one of your
    *  organization's own keys (`browsers.signingKeys`). Off by default. */
   web_bot_auth?: boolean | { key_id: string };
+  /** Solve CAPTCHAs (granted per organization). `{ solve: 'auto' }` and the client never sees one. */
+  captcha?: BrowserCaptchaOptions;
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
@@ -1293,6 +1373,11 @@ export interface BrowserProfileCreateOptions {
   exportable?: boolean;
   /** String tags returned on reads; `profiles.list({ metadata })` finds the profiles that carry them. */
   metadata?: Record<string, string>;
+  /** Your own id for the profile (your user's account id), unique in the organization. When the
+   *  organization already has a profile with it, that profile is answered as it is (`created: false`)
+   *  and nothing else is applied, so a retried create never makes a second one. Needs the
+   *  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it). */
+  external_id?: string;
 }
 
 export interface BrowserProfileUpdate {
@@ -1300,6 +1385,13 @@ export interface BrowserProfileUpdate {
   exportable?: boolean;
   /** Replaces the profile's metadata whole. */
   metadata?: Record<string, string>;
+  /** Set or (`null`) clear your own id for the profile. One another profile has: 409 `external_id_taken`. */
+  external_id?: string | null;
+}
+
+export interface BrowserProfileListOptions extends BrowserListOptions {
+  /** Only the profile with this external_id. */
+  external_id?: string;
 }
 
 /** `{ owner: 'u1' }` as the `metadata[owner]=u1` query a browser list filters on. An empty value
@@ -1332,6 +1424,12 @@ export interface BrowserProfile {
   exportable: boolean;
   /** The profile's tags (`{}` for none). */
   metadata: Record<string, string>;
+  /** Your own id for the profile; null when none was given. */
+  external_id: string | null;
+  /** The browser holding the profile (created with `exclusive: true`); null when none. */
+  exclusive_browser_id: string | null;
+  /** Only on a create that named an external_id: whether this create made the profile. */
+  created?: boolean;
   /** The machine the profile is pinned to: the first browser saved into it sets it, and browsers
    *  started from it present it. `null` until then. */
   fingerprint: { platform: 'linux' | 'windows' | 'mac' } | null;
@@ -1358,6 +1456,12 @@ export interface BrowserSaveProfileOptions {
   format?: 'state' | 'full';
   /** Full only: keep the Cache API storage of service workers (left out by default). */
   serviceWorkerCache?: boolean;
+  /** A guarded save (a cookie save, not `'full'`): http(s) origins (`https://github.com`) the jar must hold
+   *  cookies for: cookies the browser would send there (domain, Secure only over https, not expired). 1-20 origins. */
+  requireOrigins?: string[];
+  /** With `requireOrigins`: the cookies each origin needs (default 1). Alone: the cookies the whole jar needs.
+   *  A site that keeps a preference cookie after sign-out needs its signed-in count. */
+  minCookies?: number;
 }
 
 /** One file of a browser: a page's download, or an upload. */
@@ -1397,6 +1501,22 @@ export interface BrowserUploads {
   max_total_bytes: number;
   truncated: boolean;
 }
+/** GET /v1/browsers/profiles/:id/usage: what the browsers started from a saved profile sent (browser
+ *  profile accounts). This region's browsers, deleted ones included; network only (a browser's compute
+ *  is on its own `usage`). An estimate: the newest minute or two is not in it. */
+export interface BrowserProfileUsage {
+  profile_id: string;
+  estimate: true;
+  /** This region's browsers started from the profile, deleted ones included. */
+  browsers: number;
+  /** Bytes those browsers sent out, the residential proxy's included. */
+  egress_bytes: number;
+  /** Bytes through the residential (managed) proxy, both directions: the profile's exit. */
+  residential_bytes: number;
+  estimated_cost_usd: number;
+  breakdown_usd: { egress: number; residential: number };
+}
+
 /** A CDP session on a page that you hold: Playwright's `page.context().newCDPSession(page)`,
  *  Puppeteer's `page.createCDPSession()`. */
 export interface CdpSessionLike {
@@ -2030,12 +2150,15 @@ export class Platinum {
       if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;
       if (opts?.on_expire !== undefined) body.on_expire = opts.on_expire;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.exclusive !== undefined) body.exclusive = opts.exclusive;
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
+      if (opts?.start_url !== undefined) body.start_url = opts.start_url;
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
       if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
+      if (opts?.captcha !== undefined) body.captcha = opts.captcha;
       if (opts?.solve_captchas !== undefined) body.solve_captchas = opts.solve_captchas;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       if (opts?.record !== undefined) body.record = opts.record;
@@ -2077,6 +2200,8 @@ export class Platinum {
       const body: Record<string, unknown> = {};
       if (opts?.mode !== undefined) body.mode = opts.mode;
       if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+      if (opts?.allowedOrigins !== undefined) body.allowed_origins = opts.allowedOrigins;
+      if (opts?.allowSubdomains !== undefined) body.allow_subdomains = opts.allowSubdomains;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url`, body);
     },
     /** DELETE /v1/browsers/:id/live-url/:link — new connections are refused and open ones close. */
@@ -2114,6 +2239,20 @@ export class Platinum {
       if (opts?.rotate !== undefined) body.rotate = opts.rotate;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/cdp-url`, body);
     },
+    /** CAPTCHA solving for a browser created with `captcha`. */
+    captcha: {
+      /** POST /v1/browsers/:id/captcha/solve — solve what is open in the browser's pages now
+       *  (`type` to pick one kind; `action` for reCAPTCHA v3, whose token is returned). Billed per success. */
+      solve: async (id: string, opts?: { type?: BrowserCaptchaSolve['type']; action?: string }): Promise<BrowserCaptchaPass> => {
+        const body: Record<string, unknown> = {};
+        if (opts?.type !== undefined) body.type = opts.type;
+        if (opts?.action !== undefined) body.action = opts.action;
+        return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/captcha/solve`, body, { timeoutMs: Math.max(150_000, this.timeoutMs) });
+      },
+      /** GET /v1/browsers/:id/captcha — what it solved, passed and spent, newest first. */
+      get: async (id: string, opts?: { limit?: number }): Promise<BrowserCaptchaReport> =>
+        this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/captcha`, undefined, { query: { limit: opts?.limit } }),
+    },
     /** Session recordings of a browser created with `record: true`. */
     recordings: {
       /** GET /v1/browsers/:id/recordings — newest first; `before` (a `started_at`) pages back. */
@@ -2128,11 +2267,16 @@ export class Platinum {
     },
     /** POST /v1/browsers/:id/save-profile — save this running browser into the profile: its
      *  cookies and localStorage, or (format `full`) a new version of its whole profile directory,
-     *  which restarts its Chromium (`chromium_restarted: true`). Answers with counts, not values. */
+     *  which restarts its Chromium (`chromium_restarted: true`). Answers with counts, not values.
+     *  A guarded save (`requireOrigins`, `minCookies`, a cookie save) is refused with a `ConflictError`, code
+     *  `profile_save_refused` (`missing_origins`, `cookie_count` on its `body`), when the jar is short of it, and the
+     *  profile is left as it was: a signed-out browser cannot replace a good profile. */
     saveProfile: async (id: string, profileId: string, opts?: BrowserSaveProfileOptions): Promise<BrowserProfile & { chromium_restarted?: boolean }> => {
       const body: Record<string, unknown> = { profile_id: profileId };
       if (opts?.format !== undefined) body.format = opts.format;
       if (opts?.serviceWorkerCache !== undefined) body.service_worker_cache = opts.serviceWorkerCache;
+      if (opts?.requireOrigins !== undefined) body.require_origins = opts.requireOrigins;
+      if (opts?.minCookies !== undefined) body.min_cookies = opts.minCookies;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, body,
         { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
     },
@@ -2210,17 +2354,28 @@ export class Platinum {
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {
       /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`.
-       *  `{ exportable: false }` makes it sealed: never downloaded. */
-      create: async (name: string, opts?: BrowserProfileCreateOptions): Promise<BrowserProfile> => {
-        const body: Record<string, unknown> = { name };
+       *  `{ exportable: false }` makes it sealed: never downloaded. With `{ external_id }` the create is
+       *  idempotent on your id, and `name` may be null (the profile is named after it). */
+      create: async (name: string | null, opts?: BrowserProfileCreateOptions): Promise<BrowserProfile> => {
+        const body: Record<string, unknown> = {};
+        if (name !== null && name !== undefined) body.name = name;
         if (opts?.format !== undefined) body.format = opts.format;
         if (opts?.exportable !== undefined) body.exportable = opts.exportable;
         if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+        if (opts?.external_id !== undefined) body.external_id = opts.external_id;
         return this.request('POST', '/v1/browsers/profiles', body);
       },
-      /** GET /v1/browsers/profiles — one page. `metadata` filters on tags. */
-      list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
-        this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
+      /** GET /v1/browsers/profiles — one page. `metadata` filters on tags; `external_id` finds one profile. */
+      list: async (opts?: BrowserProfileListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/profiles', undefined, {
+          query: { limit: opts?.limit, offset: opts?.offset, external_id: opts?.external_id, ...metadataQuery(opts?.metadata) },
+        }),
+      /** The profile with this external_id, or null: one `list({ external_id })` read. */
+      findByExternalId: async (externalId: string): Promise<BrowserProfile | null> => {
+        if (typeof externalId !== 'string' || externalId === '') throw new TypeError('findByExternalId: give a non-empty external_id');
+        const page: { rows: BrowserProfile[] } = await this.request('GET', '/v1/browsers/profiles', undefined, { query: { external_id: externalId, limit: 1 } });
+        return page.rows[0] ?? null;
+      },
       get: async (id: string): Promise<BrowserProfile> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
       /** PUT /v1/browsers/profiles/:id/archive — a new version of a full profile from a tar.zst of
@@ -2241,7 +2396,12 @@ export class Platinum {
       /** POST /v1/browsers/profiles/:id/rollback — make a kept version the one browsers load. */
       rollback: async (id: string, version: number): Promise<BrowserProfile> =>
         this.request('POST', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/rollback`, { version }),
-      /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good) or replace its metadata. */
+      /** GET /v1/browsers/profiles/:id/usage — what the browsers started from it sent, through the residential
+       *  proxy too: this region's, deleted ones included. Needs the organization's browserAccounts grant
+       *  (403 `browser_accounts_not_enabled` without it). */
+      usage: async (id: string): Promise<BrowserProfileUsage> =>
+        this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/usage`),
+      /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good), replace its metadata, or set or clear its external_id. */
       update: async (id: string, patch: BrowserProfileUpdate): Promise<BrowserProfile> =>
         this.request('PATCH', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`, patch),
       /** DELETE /v1/browsers/profiles/:id — browsers started from it keep what they loaded. */

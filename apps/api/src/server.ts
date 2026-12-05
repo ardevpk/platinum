@@ -89,8 +89,9 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
-import { cdpMessage, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
+import { cdpMessage, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
+import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
 import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
@@ -108,6 +109,7 @@ import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
 import { startBrowserExpirySweep } from './browsers/expiry';
+import { startCompatIdleSweep } from './compat/browsers/idleEnd';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startVolumeSourceRunLoop } from './vol/source/service';
@@ -1868,6 +1870,10 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // call a browser's in-guest signer makes with its own per-browser token, checked
 // in the handler (browsers/webBotAuth.ts).
 app.route('/', webBotAuthRoute);
+// CAPTCHA solving — the routes a browser's in-guest agent calls with its own per-browser token
+// (browsers/captcha.ts GUEST_PREFIX), checked by the route's own middleware: PUBLIC, before the
+// /v1/* authMiddleware, like the Web Bot Auth sign call.
+app.route('/', captchaGuestRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
@@ -3183,6 +3189,8 @@ app.get('/metrics', async (c) => {
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
     ...volLines,
+    // The CAPTCHA solver's balance and refusals (browsers/captcha.ts).
+    ...captchaMetricsLines(),
     ...conflictCopyMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
@@ -3641,6 +3649,12 @@ startAdminRollups(() => regionLeader.isLeader());
 // Browsers past their max_duration_minutes are paused, or deleted when they asked
 // (browsers/expiry.ts). Region leader: browsers and sandboxes are regional.
 startBrowserExpirySweep(() => regionLeader.isLeader());
+// Kernel and Anchor sessions left idle past the timeout their create asked for END (released, then
+// deleted) instead of pausing, as those vendors end them (compat/browsers/idleEnd.ts). Region leader.
+startCompatIdleSweep(() => regionLeader.isLeader());
+// Every API process beats the compat held-socket registry from boot (compat/browsers/heldActivity.ts):
+// the idle sweep ends nothing while any live process's beat is stale.
+idleEndHold.start();
 // Sandboxes past their ttl_seconds are deleted (sandboxTtl.ts). Region leader:
 // sandboxes are regional.
 startSandboxExpirySweep(() => regionLeader.isLeader());
@@ -3717,6 +3731,9 @@ startResidentialRefill(() => globalLeader.isLeader());
 // Every node: probes each residential provider once a minute while two or more
 // are configured, so this node's grants skip one that fails. See residentialHealth.ts.
 startResidentialHealthProbe();
+// Every node: settles the CAPTCHA solves nobody follows any more (billed once, or failed free),
+// and reads the solver's balance every 10 minutes (an alert below the threshold). See browsers/captcha.ts.
+startCaptchaLoops();
 // Promotion credit with a lifetime (billing_promotions.credit_ttl_seconds): take
 // back what is left unspent once it expires. Global tables, so the global leader.
 startPromotionExpiry(() => globalLeader.isLeader());
@@ -3898,7 +3915,7 @@ const server = Bun.serve(scopeServe({
           if (screen) return screen;
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
-          await tagCdpSocket(r.data);
+          const no = await tagCdpSocket(r.data); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -3940,7 +3957,7 @@ const server = Bun.serve(scopeServe({
           if (live instanceof Response) return live;
           const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer);
           if (r.kind === 'response') return r.response;
-          await tagCdpSocket(r.data, live?.link, live ?? {});
+          const no = await tagCdpSocket(r.data, live?.link, live ?? {}); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an
           // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
           const up = await prepareSandboxProxyUpstream(r.data, req.signal);
@@ -4539,6 +4556,9 @@ async function gracefulShutdown(signal: string) {
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}
+  // This process's held-socket beat goes with it (compat/browsers/heldActivity.ts): left to age, it
+  // would hold every compat idle end in the region until it expired.
+  try { await idleEndHold.drop(); } catch {}
   // Close BOTH pools. sqlControl was missed, so every blue-green swap orphaned
   // up to PT_DB_POOL_CONTROL_MAX connections — measured on prod 2026-08-05: a
   // dead CP still held 10 idle server connections five minutes after exiting.

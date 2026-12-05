@@ -14,7 +14,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { BROWSER_SUPERVISOR, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, HEADFUL_SUPERVISOR, expandedSupervisor, guestFiles, RESTART_NOW_FILE, writeDohPolicyCmd, writeRestrictedPolicyCmd } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, switchesInForceCmd, DOH_PROBE_URLS, EXIT_ACQUIRE, EXIT_CHECK_DEADLINE_MS, EXIT_CHECK_URL, EXIT_MOVE_MIN_LEFT_MS, EXIT_TRIES, fingerprintLaunch, forwarderConfig, GEO_FALLBACK_URL, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, LOOKUP_TRIES_S, managedExit, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { adHostsCmd, applyProxy, checkProxy, saverFlags, switchesInForceCmd, DOH_PROBE_URLS, EXIT_ACQUIRE, EXIT_CHECK_DEADLINE_MS, EXIT_CHECK_URL, EXIT_MOVE_MIN_LEFT_MS, EXIT_TRIES, fingerprintLaunch, forwarderConfig, GEO_FALLBACK_URL, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, LOOKUP_TRIES_S, managedExit, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { browserResidential } from '../api/network';
 import { launchGeo, parseLookup, type Geo } from './geo';
 import { fingerprintFor } from './fingerprint';
@@ -45,6 +45,7 @@ mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async (_sid: string, cmd: string[]) => {
     if ((cmd[2] ?? '').includes('kill -9')) restarts.push(cmd[2]);
+    if ((cmd[2] ?? '').includes('pt-saver-ads')) { probed.push(['hosts', cmd[2]!]); return { ok: true, exit_code: 0, stdout: '448\n' }; }
     if ((cmd[2] ?? '').includes('*--disable-quic*')) { steps.push('switch'); return { ok: true, exit_code: switchCheckExit, stdout: '' }; }
     if (cmd[3] === 'doh-policy') { steps.push('doh'); return { ok: true, exit_code: dohExit, stdout: '' }; }
     if ((cmd[2] ?? '').includes('chromium*')) steps.push('restart');
@@ -1088,4 +1089,30 @@ test('a managed exit is acquired within EXIT_ACQUIRE.capMs (10 s), however its p
       expect(rotated).toBe(0);
     }
   } finally { EXIT_ACQUIRE.capMs = was; }
+});
+
+test('a launch file the check writes for a browser with the residential bytes saver carries its switches too', async () => {
+  guestProbe = () => ({ exit_code: 0, stdout: JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.32', country: 'US', timezone: 'America/Chicago' } }) });
+  probed.length = 0; wroteFlags.length = 0; switchCheckExit = 1;
+  try {
+    // The quick path's fallback (Chromium started without the env's switches), and a geo to apply.
+    await applyProxy('sbx_t', managed(), { geo: false, launch: false, saver: true });
+    await applyProxy('sbx_t', managed(), { geo: true, saver: true });
+    await applyProxy('sbx_t', managed(), { geo: true });
+    expect(wroteFlags).toHaveLength(3);
+    expect(wroteFlags[0]).toBe(['--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-quic', ...saverFlags()].join(' '));
+    expect(wroteFlags[1]).toStartWith(['--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-quic', '--lang=en-US', '--accept-lang=en-US,en', ...saverFlags()].join(' '));
+    expect(wroteFlags[2]).not.toContain('--gcm-');
+  } finally { switchCheckExit = 0; }
+});
+
+test('the ad and tracker sub-flag writes the hosts block before the exit check, on a managed proxy only', async () => {
+  guestProbe = () => ({ exit_code: 0, stdout: JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.33', country: 'US', timezone: 'America/Chicago' } }) });
+  probed.length = 0;
+  await applyProxy('sbx_t', managed(), { geo: false, launch: false, saver: true, ads: true });
+  expect(probed[0]).toEqual(['hosts', adHostsCmd()]);
+  expect(probed[1]?.[0]).toBe('direct');
+  probed.length = 0;
+  await applyProxy('sbx_t', managed(), { geo: false, launch: false, saver: true });
+  expect(probed.some(([k]) => k === 'hosts')).toBe(false);
 });

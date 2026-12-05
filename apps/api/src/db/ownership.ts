@@ -111,6 +111,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
+  // a browser's CAPTCHA solves: with the browser, and with the billing_events they charge
+  'browser_captcha_solves',
   // a browser's lifecycle events: written with the browser row they number
   'browser_events',
   // a browser's recordings and their chunks: with the browser, in its region's bucket

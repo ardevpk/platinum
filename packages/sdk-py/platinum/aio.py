@@ -703,10 +703,16 @@ class _AsyncBrowsers:
                viewport: Optional[Dict[str, int]] = None,
                console_events: Optional[bool] = None,
                solve_captchas: Optional[bool] = None,
+               captcha: Optional[Dict[str, Any]] = None,
                extensions: Optional[List[str]] = None,
-               credentials: Optional[List[str]] = None) -> dict[str, Any]:
+               credentials: Optional[List[str]] = None,
+               exclusive: Optional[bool] = None,
+               start_url: Optional[str] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``exclusive=True`` (with ``profile_id``): this browser holds the profile until it is deleted,
+        and every other create from it answers 409 ``profile_in_use`` with the holder's
+        ``browser_id``. Needs the organization's browserAccounts grant.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
         browser presents, drawn from the profile (else the browser); ``False``: Chromium as it is.
 
@@ -751,9 +757,23 @@ class _AsyncBrowsers:
         extension's ``restricted_blockers`` say why.
 
 
+        ``captcha`` (``{"solve": "auto" | "manual" | "off", "max_solves": n, "max_spend_usd": x,
+        "share_proxy": bool}``) solves CAPTCHAs, granted per organization. ``"auto"`` (recommended):
+        the browser solves what it meets and puts the token in the page, so your code needs no
+        CAPTCHA call. ``"manual"``: only when ``captcha_solve`` asks. Each success is billed;
+        failures are free. See docs/browsers-captcha.md.
+
         ``credentials`` (names or ``bcr_`` ids, ``browsers.credentials``) are the logins the browser
         may sign in with (``browsers.login``). They need restricted CDP: left out, ``cdp_access`` is
-        ``"restricted"``."""
+        ``"restricted"``.
+
+        ``start_url`` (http or https, at most 4096 characters): the start tab opens it before the
+        create returns, so the browser comes back already on that page. It returns once the
+        navigation committed (the response headers arrived and the tab holds the document); the page
+        may still be loading. It opens after the proxy, the profile's cookies and the request signer
+        are in. With ``cdp_access="restricted"``, public web addresses only. A navigation that fails
+        (``net::ERR_...``) or does not commit within 30 s fails the create: a
+        :class:`ValidationError` with code ``start_url_failed`` (422)."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
@@ -762,8 +782,9 @@ class _AsyncBrowsers:
                            "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record,
                            "viewport": viewport,
                            "console_events": console_events,
-                           "solve_captchas": solve_captchas,
-                           "extensions": extensions, "credentials": credentials}),
+                           "solve_captchas": solve_captchas, "captcha": captcha,
+                           "extensions": extensions, "credentials": credentials, "exclusive": exclusive,
+                           "start_url": start_url}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -815,6 +836,18 @@ class _AsyncBrowsers:
             "GET", "/v1/browsers/events",
             query={"limit": limit, "cursor": cursor, "since": since.isoformat() if hasattr(since, "isoformat") else since}))
 
+    async def captcha_solve(self, browser_id: str, type: Optional[str] = None, action: Optional[str] = None) -> dict[str, Any]:
+        """Solve the CAPTCHAs open in the browser's pages now (``type`` picks one kind; ``action`` is
+        for reCAPTCHA v3, whose token comes back). Billed per success. Returns ``{"captchas": [...]}``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/captcha/solve",
+            json=_compact({"type": type, "action": action}), timeout=150.0))
+
+    async def captcha(self, browser_id: str, limit: Optional[int] = None) -> dict[str, Any]:
+        """What the browser solved, passed and spent: ``{settings, totals, solves}``, newest first."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/captcha", query={"limit": limit}))
+
     async def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
                 rotate: Optional[bool] = None) -> dict[str, Any]:
         """Mint a CDP URL (a credential). Works while paused; connecting then wakes the browser."""
@@ -843,29 +876,48 @@ class _AsyncBrowsers:
             "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials/{_resource_id_segment(credential, 'credential')}"))
 
     async def save_profile(self, browser_id: str, profile_id: str, format: Optional[str] = None,
-                     service_worker_cache: Optional[bool] = None) -> dict[str, Any]:
+                     service_worker_cache: Optional[bool] = None,
+                     require_origins: Optional[List[str]] = None,
+                     min_cookies: Optional[int] = None) -> dict[str, Any]:
         """Save this running browser into the profile: its cookies and localStorage, or
         (``format="full"``) a new version of its whole profile directory, which restarts its
         Chromium (``chromium_restarted``: open tabs close, CDP connections drop). The profile's own
         format when ``format`` is left out. ``service_worker_cache=True`` keeps the Cache API
-        storage of service workers in a full save. Answers with counts, not values."""
+        storage of service workers in a full save. Answers with counts, not values.
+
+        A guarded save (a cookie save, not ``format="full"``): ``require_origins`` (http(s) origins
+        such as ``"https://github.com"``) the browser's cookie jar must hold cookies for,
+        ``min_cookies`` of them each (default 1; alone, for the whole jar). A jar short of it is
+        refused with :class:`ConflictError`, code ``profile_save_refused`` (its body names
+        ``missing_origins`` and ``cookie_count``), and the profile is left as it was: a signed-out
+        browser cannot replace a good profile."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
-            json=_compact({"profile_id": profile_id, "format": format, "service_worker_cache": service_worker_cache}),
+            json=_compact({"profile_id": profile_id, "format": format, "service_worker_cache": service_worker_cache,
+                           "require_origins": require_origins, "min_cookies": min_cookies}),
             timeout=_browser_wait(self._c)))
 
     async def live_url(self, browser_id: str, mode: Optional[str] = None,
-                 ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+                 ttl_seconds: Optional[int] = None,
+                 allowed_origins: Optional[List[str]] = None,
+                 allow_subdomains: Optional[bool] = None) -> dict[str, Any]:
         """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
         for a viewer of your own, and for a headful browser ``screen_url``, its whole screen as
         RFB (VNC) in a WebSocket for noVNC or any RFB 3.8 client (``None`` when headless).
         ``mode="view"`` (default) watches; ``"control"`` also sends mouse, keys and text;
         ``"drive"`` also opens, closes and moves tabs on the public web. None can run script in
         the browser's existing pages or read cookies: the control plane enforces it.
+        ``allowed_origins`` (``"control"`` or ``"drive"`` only): while the link is connected,
+        every top-level page in the browser stays on these http(s) origins, e.g.
+        ``["https://www.linkedin.com"]``; clicks, redirects, form posts, scripts, new tabs and
+        the link's own address bar that would leave them are stopped in the browser. The
+        agent's CDP connection is not limited. ``allow_subdomains=True`` allows each origin's
+        site and every host under it.
         ``cdp_url(rotate=True)`` revokes every link."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
-            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds})))
+            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds,
+                           "allowed_origins": allowed_origins, "allow_subdomains": allow_subdomains})))
 
     async def revoke_live_url(self, browser_id: str, link_id: str) -> dict[str, Any]:
         """New connections on the link are refused, and open ones close."""
@@ -896,20 +948,40 @@ class _AsyncBrowserProfiles:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def create(self, name: str, exportable: Optional[bool] = None,
-               metadata: Optional[Dict[str, str]] = None, format: Optional[str] = None) -> dict[str, Any]:
+    async def create(self, name: Optional[str] = None, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None,
+               format: Optional[str] = None) -> dict[str, Any]:
         """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
         ``format="full"`` keeps the whole Chromium profile directory (``upload_archive``,
-        ``save_profile(..., format="full")``). ``exportable=False`` makes it sealed: it loads and
-        saves, and ``download`` is refused (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
+        ``save_profile(..., format="full")``).
+        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
+        (403 ``profile_sealed``) for every key. ``metadata`` tags it. ``external_id`` is your own id
+        for it (your user's account id), unique in the organization: when the organization already
+        has a profile with it, that profile is answered as it is (``created: False``), so a retried
+        create never makes a second one; ``name`` may then be left out. ``external_id`` needs the
+        organization's browserAccounts grant (403 ``browser_accounts_not_enabled`` without it)."""
+        if name is None and external_id is None:
+            raise ValueError("give a name or an external_id")
         return cast("dict[str, Any]", await self._c.request(
-            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "format": format, "exportable": exportable, "metadata": metadata})))
+            "POST", "/v1/browsers/profiles",
+            json=_compact({"name": name, "format": format, "exportable": exportable, "metadata": metadata, "external_id": external_id})))
 
     async def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
-             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
-        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair."""
+             metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair;
+        ``external_id`` keeps the one profile with it."""
         return cast("dict[str, Any]", await self._c.request(
-            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
+            "GET", "/v1/browsers/profiles",
+            query={"limit": limit, "offset": offset, "external_id": external_id, **_metadata_query(metadata)}))
+
+    async def find_by_external_id(self, external_id: str) -> Optional[dict[str, Any]]:
+        """The profile with this external_id, or None: one ``list(external_id=...)`` read."""
+        if not isinstance(external_id, str) or not external_id:
+            raise ValueError("find_by_external_id: give a non-empty external_id")
+        page = cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/profiles", query={"external_id": external_id, "limit": 1}))
+        rows = page.get("rows") or []
+        return cast("dict[str, Any]", rows[0]) if rows else None
 
     async def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
@@ -936,13 +1008,28 @@ class _AsyncBrowserProfiles:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/rollback", json={"version": version}))
 
-    async def update(self, profile_id: str, exportable: Optional[bool] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
-        """Seal the profile (``exportable=False``, for good) or replace its metadata.
-        ``exportable=True`` on a sealed profile is refused (409 ``profile_sealed``)."""
+    async def usage(self, profile_id: str) -> dict[str, Any]:
+        """What the browsers started from the profile sent, through the residential proxy too:
+        ``{browsers, egress_bytes, residential_bytes, estimated_cost_usd, breakdown_usd}`` over this
+        region's browsers, deleted ones included. Needs the organization's browserAccounts grant
+        (403 ``browser_accounts_not_enabled`` without it)."""
         return cast("dict[str, Any]", await self._c.request(
-            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}",
-            json=_compact({"exportable": exportable, "metadata": metadata})))
+            "GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/usage"))
+
+    async def update(self, profile_id: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None,
+               clear_external_id: bool = False) -> dict[str, Any]:
+        """Seal the profile (``exportable=False``, for good), replace its metadata, or set
+        ``external_id`` (``clear_external_id=True`` removes it). ``exportable=True`` on a sealed
+        profile is refused (409 ``profile_sealed``); an external_id another profile has, with 409
+        ``external_id_taken``."""
+        if clear_external_id and external_id is not None:
+            raise ValueError("give external_id or clear_external_id, not both")
+        body: dict[str, Any] = _compact({"exportable": exportable, "metadata": metadata, "external_id": external_id})
+        if clear_external_id:
+            body["external_id"] = None
+        return cast("dict[str, Any]", await self._c.request(
+            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}", json=body))
 
     async def delete(self, profile_id: str) -> dict[str, Any]:
         """Browsers started from it keep what they loaded."""

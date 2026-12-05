@@ -98,3 +98,11 @@ export function parseLookup(body: unknown): { ip: string | null; country: string
     timezone: str('timezone', 'time_zone'),
   };
 }
+
+/** Cloudflare's trace (`key=value` lines) as an exit answer's IP and country; null without an IP. */
+export function parseTrace(text: string): { ip: string; country: string | null } | null {
+  const ip = /^ip=([0-9a-fA-F:.]{2,45})\s*$/m.exec(text)?.[1];
+  if (!ip) return null;
+  const loc = /^loc=([A-Za-z]{2})\s*$/m.exec(text)?.[1];
+  return { ip, country: loc && loc.toUpperCase() !== 'XX' ? loc.toUpperCase() : null };
+}
