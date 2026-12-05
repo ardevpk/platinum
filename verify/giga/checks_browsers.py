@@ -1475,8 +1475,21 @@ FILES_SITE = f"http://{FILES_HOST}:{FILES_PORT}"
 FILES_BYTES = 300_000
 UPLOAD_DIR = "/var/lib/pt-browser-files/uploads"
 
+# The form page's read(): the chosen file's name, size and bytes (base64), for the check to hash. Not
+# crypto.subtle: FILES_SITE is a name over http, not a secure context, so the page has no crypto.subtle
+# (a digest there threw, the promise never settled, and Runtime.evaluate's awaitPromise never answered).
+# Whatever goes wrong answers {"error": ...}: a pending promise would only read as a timeout.
+_FILES_FORM_READ = (
+    'window.read = () => new Promise((res) => { const f = document.getElementById("f").files[0]; if (!f) return res(null);'
+    ' f.arrayBuffer().then((b) => { const u = new Uint8Array(b); let s = "";'
+    ' for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));'
+    ' res(JSON.stringify({ name: f.name, size: f.size, base64: btoa(s) })); })'
+    '.catch((e) => res(JSON.stringify({ error: String(e) }))); });'
+)
+_FILES_FORM_PAGE = f"<input type=file id=f><script>{_FILES_FORM_READ}</script>"
+
 # Runs in the guest as root, detached: a site with a download (deterministic bytes from a seed, as
-# _files_bytes makes them) and a form with a file input whose page reads the chosen file's sha256.
+# _files_bytes makes them) and a form with a file input whose page reads the chosen file (_FILES_FORM_READ).
 _FILES_SERVER = r"""
 const http = require('http');
 const [seed, name] = [Number(process.argv[2]), process.argv[3]];
@@ -1484,16 +1497,20 @@ const body = Buffer.alloc(%d); for (let i = 0; i < body.length; i++) body[i] = (
 http.createServer((q, r) => {
   if (q.url === '/file') { r.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="' + name + '"' }); return r.end(body); }
   if (q.url === '/again') { r.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="again.crdownload"' }); return r.end('again'); }
-  if (q.url === '/form') {
-    r.writeHead(200, { 'content-type': 'text/html' });
-    return r.end('<input type=file id=f><script>window.read = () => new Promise((res) => { const f = document.getElementById("f").files[0];'
-      + ' if (!f) return res(null); f.arrayBuffer().then((b) => crypto.subtle.digest("SHA-256", b)).then((d) => res(JSON.stringify({ name: f.name, size: f.size,'
-      + ' sha256: [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, "0")).join("") }))); });</script>');
-  }
+  if (q.url === '/form') { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(%s); }
   r.writeHead(200, { 'content-type': 'text/html' }); r.end('<a id=d href=/file>get</a><a id=a href=/again>again</a>');
 }).listen(%d, '127.0.0.1', () => require('fs').writeFileSync('/tmp/giga-files.ready', ''));
 setTimeout(() => process.exit(0), 600000);
-""" % (FILES_BYTES, FILES_PORT)
+""" % (FILES_BYTES, json.dumps(_FILES_FORM_PAGE), FILES_PORT)
+
+
+def _files_page_read(value):
+    """What the form page's read() answered (a Runtime.evaluate value), as {name, size, sha256}; or
+    the page's own answer (None, {"error": ...}) when it read no file."""
+    seen = json.loads(value or "null")
+    if not isinstance(seen, dict) or not isinstance(seen.get("base64"), str):
+        return seen
+    return {"name": seen.get("name"), "size": seen.get("size"), "sha256": hashlib.sha256(base64.b64decode(seen["base64"])).hexdigest()}
 
 
 def _files_bytes(seed):
@@ -1600,9 +1617,9 @@ def _files(ctx):
         if set_up != {}:
             raise Fail(f"DOM.setFileInputFiles with the uploaded file's path -> {set_up}")
         read = c.call("Runtime.evaluate", {"expression": "window.read()", "awaitPromise": True, "returnByValue": True}, session=s) or {}
-        seen = json.loads(((read.get("result") or {}).get("value")) or "null")
+        seen = _files_page_read((read.get("result") or {}).get("value"))
         if seen != {"name": f"giga-{tag}.txt", "size": len(up_bytes), "sha256": hashlib.sha256(up_bytes).hexdigest()}:
-            raise Fail(f"the page read {seen} from its file input")
+            raise Fail(f"the page read {str(seen)[:200]} from its file input")
         ctx.metric("page_read_upload", True)
         c.close()
         c = None
