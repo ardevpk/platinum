@@ -519,7 +519,12 @@ export const PROFILE_EXIT_ADVICE = 'Browsers from one saved profile share its ex
 
 export async function applyProxy(
   sandboxId: string, p: ResolvedProxy,
-  opts: { geo?: boolean; follow?: Follow; launch?: boolean; rotate?: () => Promise<void>; sticky?: boolean } = {},
+  opts: {
+    geo?: boolean; follow?: Follow; launch?: boolean; rotate?: () => Promise<void>; sticky?: boolean;
+    /** A managed proxy's exit as the exit race found it (exitRace.ts), in the asked country, through
+     *  the session the sandbox uses: it is the lookup, and none runs (the resolvers are still asked). */
+    exit?: { ip: string; country: string | null };
+  } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -602,7 +607,7 @@ export async function applyProxy(
     let dohOk = false as boolean;
     const acquire = (async () => {
       const doh = dohCheck();
-      lookup = await managedExit(run, p.country?.toUpperCase() ?? null, rotate, { sticky: opts.sticky, deadlineMs: capMs })
+      lookup = opts.exit ? parseLookup({ ip: opts.exit.ip, ...(opts.exit.country ? { country: opts.exit.country } : {}) }) : await managedExit(run, p.country?.toUpperCase() ?? null, rotate, { sticky: opts.sticky, deadlineMs: capMs })
         .catch((e) => { lookupErr = e; return null; });
       dohOk = await doh;
       // Moved to another exit: its resolvers are asked through the exit it settled on.
