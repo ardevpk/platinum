@@ -526,8 +526,8 @@ function pgTextArray(t: string): string[] {
 
 /**
  * Why a handoff's input waited, for one log line once it goes on or is refused (noteHeld): since when
- * this process held it, and what the last ack check said (the other processes' rows it waited on, or
- * that it failed). A person's input waits about a second when every process acks; a longer wait names
+ * this process held it, how its ack checks went (how many failed), and the other processes' rows the
+ * last check that waited on any named. A person's input waits about a second when every process acks; a longer wait names
  * the process that held it.
  */
 const holds = new Map<string, { since: number; checks: number; failed: number; due: boolean; waitingOn: string[] }>();
@@ -538,7 +538,7 @@ function noteHeld(id: string, outcome: string) {
   const how = outcome !== 'sent' ? outcome : !opened.has(id) ? 'opened on this process\'s clock (input_at + slack: no ack check answered)'
     : h.due ? 'opened at input_at, on the database\'s clock' : 'opened on every other process\'s ack';
   console.log(`[browsers] live: handoff ${id}: the person's input waited ${Date.now() - h.since} ms, ${how}; `
-    + `${h.checks} ack check(s), ${h.failed} failed; the last waited on ${h.waitingOn.length ? h.waitingOn.join('; ') : 'no other process'}`);
+    + `${h.checks} ack check(s), ${h.failed} failed; it waited on ${h.waitingOn.length ? h.waitingOn.join('; ') : 'no other process'}`);
 }
 
 let pollingOn = true;
@@ -1093,7 +1093,8 @@ function watchAcks(sbx: string, id: string) {
           if (h) h.failed++;
           if (Date.now() - ackCheckWarnedAt > 10_000) { ackCheckWarnedAt = Date.now(); console.warn('[browsers] live: ack check failed:', (e as Error).message); }
         }
-        if (h) { h.checks++; if (v) { h.due = v.due === true; h.waitingOn = v.waitingOn ?? []; } }
+        // The rows a check waited on, the last time any did: the process that held the input.
+        if (h) { h.checks++; if (v) { h.due = v.due === true; if (v.waitingOn?.length) h.waitingOn = v.waitingOn; } }
         const cur = activeGate(sbx);
         if (v?.gone && cur?.id === id) {
           // The row is another handoff's now, or this one ended: what waited for it never goes.

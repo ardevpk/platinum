@@ -890,7 +890,9 @@ test('a held handoff says, once, how long the person\'s input waited, how it ope
     await Bun.sleep(450);
     const mine = lines.filter((l) => l.includes('handoff hnd_LOGACK'));
     expect(mine).toHaveLength(1);
-    expect(mine[0]).toMatch(/^\[browsers\] live: handoff hnd_LOGACK: the person's input waited \d+ ms, opened on every other process's ack; 3 ack check\(s\), 0 failed; the last waited on no other process$/);
+    // It names the process it waited on, though the check that let it go waited on none.
+    expect(mine[0]!.replace(/waited \d+ ms/, 'waited N ms')).toBe(
+      `[browsers] live: handoff hnd_LOGACK: the person's input waited N ms, opened on every other process's ack; 3 ack check(s), 0 failed; it waited on ${lagging}`);
     // Still stuck: the line names the process, and says the database's clock opened it.
     lines.length = 0;
     _test.reset();
@@ -903,7 +905,7 @@ test('a held handoff says, once, how long the person\'s input waited, how it ope
     await Bun.sleep(250);
     const line = lines.find((l) => l.includes('handoff hnd_LOGDUE'));
     expect(line).toContain('opened at input_at, on the database\'s clock');
-    expect(line).toContain(`the last waited on ${lagging}`);
+    expect(line).toContain(`it waited on ${lagging}`);
     // A handoff that ends first: its line says the input was refused.
     lines.length = 0;
     _test.reset();
@@ -913,7 +915,7 @@ test('a held handoff says, once, how long the person\'s input waited, how it ope
     await Bun.sleep(200);
     _test.ended({ ...q.h, status: 'done' });
     expect(lines.filter((l) => l.includes('handoff hnd_LOGEND'))).toEqual([
-      expect.stringMatching(/the person's input waited \d+ ms, refused \(the handoff it waited for \(hnd_LOGEND\) ended before it took control\); \d+ ack check\(s\), 0 failed; the last waited on cp-b\.4242\.9f3e/),
+      expect.stringMatching(/the person's input waited \d+ ms, refused \(the handoff it waited for \(hnd_LOGEND\) ended before it took control\); \d+ ack check\(s\), 0 failed; it waited on cp-b\.4242\.9f3e/),
     ]);
   } finally { spy.mockRestore(); }
 });
