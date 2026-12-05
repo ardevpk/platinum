@@ -28,6 +28,27 @@ async function server(routes: Route[], opts: { permissions?: any; confinedSandbo
 }
 
 describe('browser lifecycle tools', () => {
+  it('browser_live_url: a link for a person, limited to origins when asked; the browser\'s CDP URL never in it', async () => {
+    const LINK = 'https://platinum.dev/live#wss://9222-sbx-abc.preview.example/?t=lv1.link-token';
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers/brw_1/live-url', respond: ({ body }) => ({ status: 200, json: {
+        id: 'lvl_1', mode: (body as any).mode ?? 'view', url: LINK, cdp_url: 'wss://9222-sbx-abc.preview.example/?t=lv1.link-token', expires_at: '2099-01-01T00:00:00Z',
+        ...((body as any).allowed_origins ? { allowed_origins: (body as any).allowed_origins, allow_subdomains: !!(body as any).allow_subdomains, origin_rules: ['https://*.linkedin.com'] } : {}),
+      } }) },
+    ]);
+    const r = await call('browser_live_url', { browser_id: 'brw_1', mode: 'drive', allowed_origins: ['https://www.linkedin.com'], allow_subdomains: true });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body).toEqual({ mode: 'drive', allowed_origins: ['https://www.linkedin.com'], allow_subdomains: true });
+    expect(r.structuredContent).toEqual({ browser_id: 'brw_1', link_id: 'lvl_1', mode: 'drive', url: LINK, expires_at: '2099-01-01T00:00:00Z', origin_rules: ['https://*.linkedin.com'] });
+    expect(r.text).toContain('limited to https://*.linkedin.com');
+    expect(r.text).toContain('credential');
+    const plain = await call('browser_live_url', { browser_id: 'brw_1' });
+    expect(m.calls[1].body).toEqual({});
+    expect(plain.structuredContent.origin_rules).toBeNull();
+    expect((await call('browser_live_url', { browser_id: 'brw_1', allowed_origins: [] })).isError).toBe(true);
+    await c.close();
+  });
+
   it('browser_create: no CDP URL in the result, an idempotency key, idle timeout 15 by default, billing said', async () => {
     const { m, c, call } = await server([
       { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },

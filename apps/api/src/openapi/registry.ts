@@ -167,6 +167,9 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.',
       },
       expires_at: { type: 'string' },
+      allowed_origins: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: the origins as you named them, each written as its origin.' },
+      allow_subdomains: { type: 'boolean', description: 'Only on a link limited to origins: whether each origin\'s site and its subdomains are allowed.' },
+      origin_rules: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).' },
     },
     required: ['id', 'mode', 'url', 'cdp_url', 'screen_url', 'expires_at'],
   },
@@ -2278,6 +2281,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       mode: { type: 'string', enum: ['view', 'control', 'drive'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+      allowed_origins: {
+        type: 'array', items: { type: 'string', maxLength: 300 }, minItems: 1, maxItems: 20,
+        description: 'control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins '
+          + '(e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link\'s own address bar that would leave them is '
+          + 'stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser\'s guest, not by the page. Frames inside an allowed page '
+          + 'are not limited. The agent\'s own CDP connection is not limited. Omitted: no limit.',
+      },
+      allow_subdomains: { type: 'boolean', default: false, description: 'With allowed_origins: allow each origin\'s site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.' },
     },
   },
   'POST /v1/browsers/{id}/handoff': {

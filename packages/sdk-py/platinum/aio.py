@@ -918,17 +918,26 @@ class _AsyncBrowsers:
             json={"profile_id": profile_id}, timeout=_browser_wait(self._c)))
 
     async def live_url(self, browser_id: str, mode: Optional[str] = None,
-                 ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+                 ttl_seconds: Optional[int] = None,
+                 allowed_origins: Optional[List[str]] = None,
+                 allow_subdomains: Optional[bool] = None) -> dict[str, Any]:
         """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
         for a viewer of your own, and for a headful browser ``screen_url``, its whole screen as
         RFB (VNC) in a WebSocket for noVNC or any RFB 3.8 client (``None`` when headless).
         ``mode="view"`` (default) watches; ``"control"`` also sends mouse, keys and text;
         ``"drive"`` also opens, closes and moves tabs on the public web. None can run script in
         the browser's existing pages or read cookies: the control plane enforces it.
+        ``allowed_origins`` (``"control"`` or ``"drive"`` only): while the link is connected,
+        every top-level page in the browser stays on these http(s) origins, e.g.
+        ``["https://www.linkedin.com"]``; clicks, redirects, form posts, scripts, new tabs and
+        the link's own address bar that would leave them are stopped in the browser. The
+        agent's CDP connection is not limited. ``allow_subdomains=True`` allows each origin's
+        site and every host under it.
         ``cdp_url(rotate=True)`` revokes every link."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
-            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds})))
+            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds,
+                           "allowed_origins": allowed_origins, "allow_subdomains": allow_subdomains})))
 
     async def revoke_live_url(self, browser_id: str, link_id: str) -> dict[str, Any]:
         """New connections on the link are refused, and open ones close."""

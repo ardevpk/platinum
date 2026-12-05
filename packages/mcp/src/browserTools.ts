@@ -1037,6 +1037,47 @@ export function registerBrowserTools(
     }
   });
 
+  // A live link: a person watches or uses the browser without its CDP URL. In manage: the link is a
+  // credential that hands a person the browser's screen (and, in control or drive, its mouse and keys).
+  if (can('manage')) server.registerTool('browser_live_url', {
+    title: 'Live link for a person',
+    description:
+      'Make a link a person opens to watch (mode view) or use (control, drive) this browser, without its CDP URL. '
+      + 'Give `url` to that person only: anyone holding it has that access until expires_at. '
+      + 'allowed_origins (control or drive): while the link is connected, every top-level page in the browser stays on these '
+      + 'http(s) origins, e.g. ["https://www.linkedin.com"] for a sign-in; clicks, redirects, form posts, scripts, new tabs and the '
+      + 'link\'s own address bar that would leave them are stopped in the browser. Your own browser tools are not limited. '
+      + 'allow_subdomains: each origin\'s site and every host under it (sign-ins that hop between hosts of one site).',
+    inputSchema: {
+      browser_id: browserId,
+      mode: z.enum(['view', 'control', 'drive']).optional().describe('view (default): watch. control: also mouse, keys and text. drive: also tabs and an address bar.'),
+      ttl_seconds: z.number().int().min(60).max(86400).optional().describe('How long the link opens new connections (default 3600).'),
+      allowed_origins: z.array(z.string().max(300)).min(1).max(20).optional().describe('control or drive only: the origins the browser\'s pages may be on while the link is connected.'),
+      allow_subdomains: z.boolean().optional().describe('With allowed_origins: allow each origin\'s site and its subdomains.'),
+    },
+    outputSchema: {
+      browser_id: z.string(), link_id: z.string(), mode: z.string(), url: z.string(), expires_at: z.string(),
+      origin_rules: z.array(z.string()).nullable(),
+    },
+    annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async ({ browser_id, mode, ttl_seconds, allowed_origins, allow_subdomains }) => {
+    try {
+      const l = await client.browsers.liveUrl(browser_id, {
+        ...(mode !== undefined ? { mode } : {}), ...(ttl_seconds !== undefined ? { ttlSeconds: ttl_seconds } : {}),
+        ...(allowed_origins !== undefined ? { allowedOrigins: allowed_origins } : {}),
+        ...(allow_subdomains !== undefined ? { allowSubdomains: allow_subdomains } : {}),
+      });
+      const rules = l.origin_rules ?? null;
+      return out(
+        ['the url is a credential for that person: share it with them only', ...(rules ? [`limited to ${rules.join(', ')}`] : [])],
+        [`${l.mode} link ${l.id} for browser ${browser_id}, until ${l.expires_at}:`, l.url],
+        { browser_id, link_id: l.id, mode: l.mode, url: l.url, expires_at: l.expires_at, origin_rules: rules },
+      );
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
   // ═══ CAPTCHAs ═════════════════════════════════════════════════════════════
   // Detect is read-only and in exec. Solve is its own opt-in group: it clicks a
   // challenge on the user's behalf. Both read the page through the DOM and Target
