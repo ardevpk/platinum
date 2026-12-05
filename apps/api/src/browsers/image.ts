@@ -302,6 +302,8 @@ const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
 const STEALTH_JS = guestFile('stealth.cjs');
 /** A live image's profile tool (LIVE_SH): closes the builder's tabs, audits and scrubs the profile. */
 const LIVE_PROFILE_JS = guestFile('live-profile.cjs');
+/** A live link limited to origins: the proxy's guard (guest/origin-guard.cjs), loaded from beside it. */
+const ORIGIN_GUARD_JS = guestFile('origin-guard.cjs');
 /** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). A
  *  global template's entrypoint is capped at 65536 characters (templateSpecSteps.ts
  *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL); with this file in it (61344 as base64) it would be over. */
@@ -695,6 +697,7 @@ const guestBundle = (flags: readonly string[], camoFlags: readonly string[], ext
   'chromium-camo3.flags': camoFlags.join(' '),
   'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
   'stealth.cjs': strictStealth(minifier.transformSync(STEALTH_JS)),
+  'origin-guard.cjs': shrinker.transformSync(ORIGIN_GUARD_JS),
   'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
   'watch.sh': WATCH_SH,
   'env-wait.sh': ENV_COMPLETE_WAIT,
@@ -722,7 +725,7 @@ export function expandedSupervisor(supervisorText: string): string {
   return supervisorText.replace(/^(?:\.|sh) \$R\/([\w-]+\.sh)(\n|$)/gm, (m, name: string) => (f[name] ? `${f[name].replace(/\n?$/, '\n')}` : m));
 }
 // The minifier gives a module that names __dirname or __filename an empty one of its own.
-for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS]) {
+for (const src of [CDP_PROXY_JS, STEALTH_JS, ORIGIN_GUARD_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT, LIVE_PROFILE_JS]) {
   if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
 }
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.

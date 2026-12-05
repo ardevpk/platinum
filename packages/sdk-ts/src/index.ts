@@ -1140,6 +1140,12 @@ export interface BrowserLiveUrl {
   screen_url: string | null;
   /** New connections are refused after this; an open one stays until closed, revoked or rotated. */
   expires_at: string;
+  /** Only on a link limited to origins: the origins as named, each written as its origin. */
+  allowed_origins?: string[];
+  /** Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+  allow_subdomains?: boolean;
+  /** Only on a link limited to origins: what the browser enforces (`https://*.example.com`: the site and every host under it). */
+  origin_rules?: string[];
 }
 
 export interface BrowserLiveUrlOptions {
@@ -1147,6 +1153,12 @@ export interface BrowserLiveUrlOptions {
   mode?: 'view' | 'control' | 'drive';
   /** 60..86400 seconds (server default 3600). */
   ttlSeconds?: number;
+  /** `control` or `drive` only: while this link is connected, every top-level page in the browser stays on these
+   *  http(s) origins (e.g. `https://www.linkedin.com`). Clicks, redirects, form posts, scripts, new tabs and the
+   *  link's own address bar that would leave them are stopped in the browser. The agent's CDP connection is not limited. */
+  allowedOrigins?: string[];
+  /** With `allowedOrigins`: allow each origin's site and every host under it (sign-ins that hop between hosts of one site). */
+  allowSubdomains?: boolean;
 }
 
 /** A person has, or had, the browser. While `active`, connections made with the browser's CDP URL
@@ -2188,6 +2200,8 @@ export class Platinum {
       const body: Record<string, unknown> = {};
       if (opts?.mode !== undefined) body.mode = opts.mode;
       if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+      if (opts?.allowedOrigins !== undefined) body.allowed_origins = opts.allowedOrigins;
+      if (opts?.allowSubdomains !== undefined) body.allow_subdomains = opts.allowSubdomains;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url`, body);
     },
     /** DELETE /v1/browsers/:id/live-url/:link — new connections are refused and open ones close. */

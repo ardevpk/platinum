@@ -139,10 +139,11 @@ import {
   type HandoffRecord, type HandoffResult, type LiveClaims,
 } from './live';
 import {
-  CONTROL_METHODS, evaluationAnswer, filter, gateCommand, judgeEvent, namedContext, newGateState, parseMessage, POLICIES, screencastFrame, sessionShows,
+  CONTROL_METHODS, evaluationAnswer, filter, gateCommand, judgeEvent, namedContext, newGateState, parseMessage, policyFor, POLICIES, screencastFrame, sessionShows,
   stripAnswer, thrownAnswer, VIEW_METHODS,
-  type FilterState, type Gate, type GateState, type HandoffBlock, type LiveMode, type RefusedContext,
+  type FilterState, type Gate, type GateState, type HandoffBlock, type LiveMode, type Policy, type RefusedContext,
 } from './liveScope';
+import { originGuard } from './liveOrigins';
 
 const POLL_MS = HANDOFF_POLL_MS;
 /** After a tab was last seen on a page a link does not show, how long its frames and stills stay
@@ -194,6 +195,10 @@ type Ws = import('bun').ServerWebSocket<SandboxProxyWSData>;
 type TargetInfo = { targetId: string; type?: string; url?: string; [k: string]: unknown };
 type LiveState = {
   link: LiveClaims; sessions: Map<string, { targetId?: string; type?: string; url?: string }>; st: FilterState;
+  /** The link's scope: its mode's, or, limited to origins, that with its rules on top (liveScope.ts policyFor). */
+  policy?: Policy;
+  /** A link limited to origins: its rules as the guest must name them first (limitUpstream), and whether it has. */
+  guard?: { want: string; acked: boolean };
   /** Target discovery is on for this connection (the relay's own Target.setDiscoverTargets answered). */
   ready: boolean;
   /** Client messages that came before that answer, in order. */
@@ -767,6 +772,7 @@ export async function liveUpgrade(req: Request): Promise<{ req: Request; link: L
     const g = JSON.parse(Buffer.from(inner.split('.')[0]!, 'base64url').toString('utf8')).g ?? 0;
     if (g !== link.g) return refused('rotated');
     url.searchParams.set('t', inner);
+    limitUpstream(url, link);
     const headers = new Headers(req.headers);
     for (const h of ['x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) headers.delete(h);
     return { req: new Request(url.toString(), { method: req.method, headers }), link, screen, display };
@@ -805,6 +811,7 @@ export async function tagCdpSocket(data: SandboxProxyWSData, link?: LiveClaims, 
     const sessions = new Map();
     const live: LiveState = {
       link, sessions, st: filter.newState(sessions), ready: false, held: [], infos: new Map(), clientDiscovers: false,
+      policy: policyFor(link.m, link.a), ...(link.a ? { guard: { want: link.a.join(','), acked: false } } : {}),
       stills: new Map(), heldUntil: new Map(), frameWait: new Map(), input: [], inputBytes: 0, inputMoves: 0, lastMove: false,
       screen: !!opts.display,
     };
@@ -1125,6 +1132,7 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
   return {
     data: ws.data,
     send: (m: string | Uint8Array) => {
+      if (live.guard && !live.guard.acked) return guardAck(ws, live, typeof m === 'string' ? parseMessage(m) : undefined);
       if (typeof m !== 'string') return ws.send(m);
       const o = parseMessage(m);
       const mine = ownAnswer(own, o);
@@ -1172,6 +1180,28 @@ function liveClient(ws: Ws, live: LiveState, own: Own) {
     close: (code?: number, reason?: string) => ws.close(code, reason),
     getBufferedAmount: () => ws.getBufferedAmount(),
   };
+}
+
+/** The guest's limit for a link limited to origins (guest/origin-guard.cjs), asked for in the
+ *  upstream request's query (the edge strips only the preview token): any the client put there is
+ *  dropped, and the link's own rules, from its signed token, go in their place. */
+export function limitUpstream(url: URL, link: LiveClaims): void {
+  for (const k of [...url.searchParams.keys()]) if (k.toLowerCase() === originGuard.PARAM) url.searchParams.delete(k);
+  if (link.a?.length) url.searchParams.set(originGuard.PARAM, link.a.join(','));
+}
+
+/** A limited link's first message from the guest must be its guard's `Platinum.originGuard`, naming
+ *  exactly the link's rules: until then none of the client's messages go on (they are held, as for
+ *  discovery). Anything else first is a guest whose proxy does not limit links (it predates them, or
+ *  ignored the query): the link closes, and never runs unlimited. Counts as delivered (1 byte). */
+function guardAck(ws: Ws, live: LiveState, m: any): number {
+  const got = m?.method === 'Platinum.originGuard' && Array.isArray(m.params?.origins) ? m.params.origins.join(',') : null;
+  if (got !== live.guard!.want) {
+    closeWs(ws, 1011, 'live link: this browser cannot limit a live link to origins (its CDP proxy predates allowed_origins); create a new browser');
+    return 1;
+  }
+  live.guard!.acked = true;
+  return 1;
 }
 
 /** What the edge leg delivers a display stream's guest messages to: RFB through the session (what
@@ -1237,7 +1267,7 @@ function discoveryEvent(live: LiveState, e: any): boolean | undefined {
     live.infos.set(t.targetId, t);
     live.st.targets.set(t.targetId, { type: t.type, url: t.url });
     // Seen on a page this link does not show: its pictures are held until holdMs after the last sighting.
-    const isWeb = POLICIES[live.link.m as LiveMode]?.webTarget ?? filter.webTarget;
+    const isWeb = live.policy?.webTarget ?? filter.webTarget;
     if (!isWeb({ type: t.type, url: t.url })) hide(live, t.targetId);
   } else if (e.method === 'Target.targetDestroyed' && typeof e.params?.targetId === 'string') {
     live.infos.delete(e.params.targetId);
@@ -1259,7 +1289,7 @@ function hide(live: LiveState, targetId: string) {
  *  still, a shown frame has come since it was (or FRAME_WAIT_MS passed). Best effort: it knows where
  *  a tab is from what Chromium reports. */
 function liveShows(live: LiveState, sessionId: string, still = false): boolean {
-  const policy = POLICIES[live.link.m as LiveMode];
+  const policy = live.policy;
   const tid = live.sessions.get(sessionId)?.targetId;
   if (!policy || !sessionShows(policy, live.sessions, live.st, sessionId)) {
     if (tid !== undefined) hide(live, tid);
@@ -1338,7 +1368,7 @@ export function cdpMessage(ws: Ws, message: string | Buffer | ArrayBuffer | Uint
 function liveCommand(ws: Ws, live: LiveState, t: string, m: any) {
   if (clientDiscovery(ws, live, m)) return;
   // A mode this process has no policy for takes nothing (never the restricted filter's own default).
-  const policy = POLICIES[live.link.m as LiveMode];
+  const policy = live.policy;
   if (!policy) {
     send(ws, { id: Number.isSafeInteger(m?.id) ? m.id : 0, error: { code: -32601, message: `this live link's mode (${String(live.link.m)}) takes no command here` } });
     return;
@@ -1550,7 +1580,7 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
     const gate = gates.get(link.s);
     reply({
       result: {
-        mode: link.m, link_id: link.k, browser_id: link.b, expires_at: new Date(link.x * 1000).toISOString(),
+        mode: link.m, link_id: link.k, browser_id: link.b, expires_at: new Date(link.x * 1000).toISOString(), origin_rules: link.a ?? null,
         handoff: handoffInfo(gate), own_handoff: !!link.h && gate?.id === link.h, screen: live.screen,
       },
     });
