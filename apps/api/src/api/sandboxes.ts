@@ -100,7 +100,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, execWaitComingUpEnabled, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -3310,6 +3310,8 @@ export function liveUtil(sbx: any): {
  * 409 sandbox_not_running for a sandbox a few hundred ms from running.
  * ComputeSDK's pause-resume benchmark does exactly that through
  * @computesdk/platinum 1.0.5 and scored 0 on Dev (2026-12-04).
+ *
+ * Off by default: an org opts in (execWaitComingUpEnabled, flags.exec_wait_coming_up).
  */
 const COMING_UP_STATES = new Set(['provisioning', 'starting', 'resuming', 'restoring']);
 /** The longest one call waits for a coming-up sandbox. Read per call (tests). */
@@ -7777,7 +7779,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ({ sbx, auth, id } = await loadSbxCached(c));
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
-    if (sbx.state !== 'running' && COMING_UP_STATES.has(sbx.state)) {
+    if (sbx.state !== 'running' && COMING_UP_STATES.has(sbx.state) && execWaitComingUpEnabled(auth.orgId)) {
       const reached = await waitComingUp(id, Math.min(comingUpWaitMs(), Math.max(0, remainingMs() - COMING_UP_RESERVE_MS)));
       if (reached === null) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       if (reached === 'running') {

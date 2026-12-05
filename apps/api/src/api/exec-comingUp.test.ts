@@ -35,6 +35,7 @@ mock.module('../invmAgent', () => ({
 }));
 
 const { sandboxesRoute } = await import('./sandboxes');
+const { __setConfigValueForTest, execWaitComingUpEnabled } = await import('../config');
 const ORG = 'org_comingup';
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: 'key_x', userId: 'usr_x' }); await next(); });
@@ -50,7 +51,11 @@ const exec = (id: string) => app.request(`/${id}/exec`, {
   body: JSON.stringify({ cmd: ['node', '-v'], timeout_ms: 30000 }),
 });
 
-beforeEach(() => { execs = 0; reads = 0; delete process.env.PT_EXEC_COMING_UP_WAIT_MS; });
+beforeEach(() => {
+  execs = 0; reads = 0; delete process.env.PT_EXEC_COMING_UP_WAIT_MS;
+  __setConfigValueForTest('limits.org_overrides', { [ORG]: { execWaitComingUp: true } });
+  __setConfigValueForTest('flags.exec_wait_coming_up', undefined);
+});
 
 test('a resuming sandbox that comes up during the call runs the command (was 409)', async () => {
   selectQueue = [
@@ -94,4 +99,24 @@ test('a coming-up sandbox deleted during the wait is a 404', async () => {
   const r = await exec('sbx_cu4');
   expect(r.status).toBe(404);
   expect(execs).toBe(0);
+});
+
+test('off by default: without the org setting a resuming sandbox is refused at once, as before', async () => {
+  __setConfigValueForTest('limits.org_overrides', {});
+  selectQueue = [[row('sbx_cu5', 'resuming')], [{ state: 'running', deletedAt: null }]];
+  const r = await exec('sbx_cu5');
+  expect(r.status).toBe(409);
+  expect(reads).toBe(1);
+  expect(execs).toBe(0);
+});
+
+test('the org setting wins over the global flag both ways', () => {
+  __setConfigValueForTest('limits.org_overrides', { on: { execWaitComingUp: true }, off: { execWaitComingUp: false } });
+  __setConfigValueForTest('flags.exec_wait_coming_up', false);
+  expect(execWaitComingUpEnabled('on')).toBe(true);
+  expect(execWaitComingUpEnabled('other')).toBe(false);
+  __setConfigValueForTest('flags.exec_wait_coming_up', true);
+  expect(execWaitComingUpEnabled('off')).toBe(false);
+  expect(execWaitComingUpEnabled('other')).toBe(true);
+  __setConfigValueForTest('flags.exec_wait_coming_up', undefined);
 });
