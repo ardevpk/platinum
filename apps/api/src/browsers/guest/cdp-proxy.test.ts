@@ -587,3 +587,16 @@ test('wave 4: Playwright\'s UtilityScript gets a name of the proxy\'s and Puppet
     c.close();
   }
 });
+
+// A client that writes its JSON with spaces (Python's json.dumps) gets the same: the rename keys on
+// the method, not on how the message is spaced.
+test('wave 4: a message spaced the way Python writes JSON is renamed too', async () => {
+  seen = [];
+  const c = await client(CAMO4_PORT);
+  const w = new WebSocket(`ws://127.0.0.1:${CAMO4_PORT}/devtools/browser/y`);
+  await new Promise((r) => { w.onopen = r; });
+  w.send('{"id": 901, "method": "Runtime.evaluate", "params": {"expression": "class UtilityScript {}"}}');
+  expect(await until(() => sentToChromium('Runtime.evaluate').length > 0)).toBe(true);
+  expect(sentToChromium('Runtime.evaluate')[0].params.expression).toMatch(/^class U[0-9a-f]{10} \{\}$/);
+  w.close(); c.close();
+});

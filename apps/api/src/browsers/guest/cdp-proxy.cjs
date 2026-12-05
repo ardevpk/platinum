@@ -702,7 +702,7 @@ const HIDDEN = /^(page|iframe|worker|shared_worker|service_worker)$/;
  * so the code runs as sent. Off (wave 3, none): every message as it came.
  */
 const CLIENT_NAMES = /UtilityScript|pptr:|__puppeteer_evaluation_script__|__playwright_evaluation_script__/;
-const RUNS_CODE = /"method":"(?:Runtime\.(?:evaluate|callFunctionOn|compileScript)|Page\.addScriptToEvaluateOnNewDocument)"/;
+const RUNS_CODE = /"method"\s*:\s*"(?:Runtime\.(?:evaluate|callFunctionOn|compileScript)|Page\.addScriptToEvaluateOnNewDocument)"/;
 const CLASS_NAME = 'U' + require('crypto').randomBytes(5).toString('hex');
 const camoWave4 = () => process.env.PT_BROWSER_CAMO === '4';
 /** The message with the client's names out (CLIENT_NAMES), or null when it has none. */
