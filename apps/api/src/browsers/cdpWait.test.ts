@@ -308,7 +308,9 @@ const chromiumArgv = ['/usr/bin/chromium', '--headless=new', '--remote-debugging
 
 test('the probe\'s limits are the exported ones, in its second statement', () => {
   const second = cdpWaitCmd(15)[4].split('\n')[1];
-  expect(second).toContain(`ABSENT=${CDP_ABSENT_MS},WEDGED=${CDP_WEDGED_MS},SUP="exec >>/var/log/pt-app.log 2>&1\\nR=/run/pt-browser ";`);
+  expect(second).toContain(`ABSENT=${CDP_ABSENT_MS},WEDGED=${CDP_WEDGED_MS},SUP="exec >>/var/log/pt-app.log 2>&1\\nR=/run/pt-browser ",H0=0,A0=0,W0=0,WP=0;`);
+  // The next probe goes on from the last one's clocks.
+  expect(cdpWaitCmd(15, { heldMs: 1200.4, absentMs: 0, wedgedMs: 9000, pid: 4242 })[4].split('\n')[1]).toEndWith(',H0=1200,A0=0,W0=9000,WP=4242;');
   // Gone or wedged is called only past a restored Chromium's slowest start, and never before the
   // proxy's own held call could have been made.
   expect(CDP_ABSENT_MS).toBeGreaterThan(CDP_HELD_MS);
@@ -321,7 +323,9 @@ test('no Chromium process: started again once, then the create fails in seconds,
   supervisorProc(g);
   // A kernel thread waiting on the disk is the kernel's writeback, not the guest stalled.
   fakeProc(g, 5, 'jbd2/vda-8', 'D', 2, [], true);
-  // A crash handler left behind is not Chromium, nor is a zygote whose browser process was killed.
+  // A crash handler left behind is not Chromium, nor is a zygote whose browser process was killed,
+  // nor that process itself while no one has reaped it.
+  fakeProc(g, 92, 'chromium', 'Z', 77, []);
   fakeProc(g, 90, 'chrome_crashpad', 'S', 1, ['/opt/chrome-for-testing/chrome_crashpad_handler', '--monitor-self']);
   fakeProc(g, 91, 'chromium', 'S', 1, ['/opt/chrome-for-testing/chromium', '--type=zygote', '--no-zygote-sandbox']);
   const { exec, calls } = localExec(p, g, undefined, { limits: { ABSENT: 1_500 } });
@@ -374,6 +378,25 @@ test('a Chromium that runs but never answers is started again once, and the one 
   expect(calls.probes[0].seen).toMatchObject({ state: 'wedged', own: false, chromium: true, supervisor: true });
   // Handed out with the fingerprint's session on the new Chromium.
   expect(stood!.methods).toContain('Target.setAutoAttach');
+}, 40_000);
+
+test('a Chromium that stops answering across probes is still called wedged: each probe goes on from the last one\'s clocks', async () => {
+  const p = ports();
+  const g = fakeGuest('wedged-across');
+  supervisorProc(g);
+  fakeProc(g, 88, 'chromium', 'S', 77, chromiumArgv);
+  // Probes of 2 s, a wedged limit of 3 s: no single probe sees it.
+  const { exec, calls } = localExec(p, g, undefined, { limits: { WEDGED: 3_000 } });
+  const t0 = Date.now();
+  const err = await waitForCdp(exec, t0 + 30_000, { probeWaitMs: 2_000 }).catch((e) => e as Error);
+  expect(Date.now() - t0).toBeLessThan(15_000);
+  expect(calls.chromiumRestarts).toBe(1);
+  const codes = calls.probes.map((x) => x.code);
+  expect(codes[0]).toBe(CDP_WAIT_EXIT.timeout);
+  expect(codes.filter((c) => c === CDP_WAIT_EXIT.wedged)).toHaveLength(2);
+  expect(calls.probes[0].seen).toMatchObject({ pid: 88 });
+  expect(calls.probes[0].seen!.wedgedMs!).toBeGreaterThan(0);
+  expect((err as Error).message).toStartWith('Chromium runs but its DevTools port did not answer');
 }, 40_000);
 
 test('a guest waiting on its disk is waited for: no restart, its clocks stand still, and the error says it waited', async () => {

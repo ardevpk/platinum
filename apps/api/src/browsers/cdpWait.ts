@@ -29,7 +29,7 @@
 // does, the restored deadline does not count that time, and the error says how long it waited.
 
 import {
-  cdpProbeOk, cdpWaitCmd, CDP_ABSENT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS, CDP_PROBE_WAIT_MS, CDP_RESTORED_TIMEOUT_MS,
+  type CdpWaitCarry, cdpProbeOk, cdpWaitCmd, CDP_ABSENT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS, CDP_PROBE_WAIT_MS, CDP_RESTORED_TIMEOUT_MS,
   CDP_SEEN_MARK, CDP_WAIT_EXIT, CDP_WEDGED_MS, RESTART_CDP_PROXY_CMD, RESTART_CHROMIUM_CMD,
 } from './image';
 
@@ -55,6 +55,12 @@ export type CdpSeen = {
   /** How long the guest waited on its disk during the probe, and which processes waited. */
   stalledMs?: number;
   waited?: string[];
+  /** How far the probe's held, absent and wedged clocks got, and the Chromium process the wedged one
+   *  ran for: the next probe goes on from them (image.ts CdpWaitCarry). */
+  heldMs?: number;
+  absentMs?: number;
+  wedgedMs?: number;
+  pid?: number;
 };
 
 export function parseCdpSeen(stdout: string | undefined): CdpSeen | null {
@@ -115,6 +121,8 @@ export async function waitForCdp(exec: GuestExec, deadline: number, opts: CdpWai
   let last: CdpSeen | null = null;
   const stalled = { ms: 0, waited: [] as string[] };
   const did = { proxy: false, chromium: false };
+  // The last probe's clocks, which the next one goes on from; none after the wait acted.
+  let carry: CdpWaitCarry = {};
   const fail = (seen: CdpSeen | null, why: CdpWaitWhy, waitedS = 0) => new Error(cdpWaitFailure(seen, why, waitedS, stalled));
   // The time the wait has run, less what the guest spent waiting on its disk.
   const active = () => Date.now() - t0 - stalled.ms;
@@ -123,11 +131,13 @@ export async function waitForCdp(exec: GuestExec, deadline: number, opts: CdpWai
     const until = last?.restored ? Math.min(deadline, Date.now() + restoredMs - active()) : deadline;
     const waitMs = Math.min(opts.probeWaitMs ?? CDP_PROBE_WAIT_MS, Math.max(1000, until - Date.now()));
     let r: Awaited<ReturnType<GuestExec>> = null;
-    try { r = await exec(cdpWaitCmd(waitMs / 1000), waitMs + CDP_PROBE_EXEC_SLACK_MS); } catch { /* guest not answering yet */ }
+    try { r = await exec(cdpWaitCmd(waitMs / 1000, carry), waitMs + CDP_PROBE_EXEC_SLACK_MS); } catch { /* guest not answering yet */ }
     if (cdpProbeOk(r)) return;
     const seen = parseCdpSeen(r?.stdout);
+    carry = {};
     if (seen) {
       last = seen;
+      carry = { heldMs: seen.heldMs, absentMs: seen.absentMs, wedgedMs: seen.wedgedMs, pid: seen.pid };
       stalled.ms += seen.stalledMs || 0;
       stalled.waited = [...new Set([...stalled.waited, ...(seen.waited ?? [])])].slice(0, 8);
     }
@@ -139,6 +149,7 @@ export async function waitForCdp(exec: GuestExec, deadline: number, opts: CdpWai
       opts.log?.(`Chromium answers on its own port but its CDP proxy has let no client through for ${s} s; restarting the proxy`);
       try { await exec(RESTART_CDP_PROXY_CMD, 10_000); } catch { /* the next probe says what it left */ }
       did.proxy = true;
+      carry = {};
       continue;
     }
     if (code === CDP_WAIT_EXIT.crashing) throw fail(seen, 'crashing');
@@ -149,6 +160,7 @@ export async function waitForCdp(exec: GuestExec, deadline: number, opts: CdpWai
       opts.log?.(`${why === 'absent' ? 'no Chromium process runs' : 'Chromium runs but does not answer'} (${s} s into the wait); starting Chromium again`);
       try { await exec(RESTART_CHROMIUM_CMD, 10_000); } catch { /* the next probe says what it left */ }
       did.chromium = true;
+      carry = {};
       continue;
     }
     if (last?.restored && !last.own && active() >= restoredMs) throw fail(last, 'restored', Math.round(restoredMs / 1000));

@@ -869,6 +869,9 @@ export const CDP_RESTORED_TIMEOUT_MS = 30_000;
 /** How the browser's supervisor (supervisor()) begins: the template's entrypoint is `exec sh -c
  *  "<script>"`, so cdpWaitCmd knows it by its command line. */
 const SUPERVISOR_HEAD = `exec >>${APP_LOG} 2>&1\nR=${RUN_DIR} `;
+/** How far the last probe's clocks got (its CDP_SEEN_MARK line), for the next probe to go on from.
+ *  `pid` is the Chromium browser process the wedged clock ran for. */
+export type CdpWaitCarry = { heldMs?: number; absentMs?: number; wedgedMs?: number; pid?: number };
 /** What cdpWaitCmd prints before it exits without a client through (cdpWait.ts reads it). */
 export const CDP_SEEN_MARK = 'PT_CDP ';
 /** cdpWaitCmd's exits: a client got through (0), the wait ran out (1), the CDP proxy holds every
@@ -910,14 +913,17 @@ export const CDP_WAIT_EXIT = { ok: 0, timeout: 1, held: 3, crashing: 4, absent: 
  * answered, whether a Chromium browser process runs, the exits seen and the last one, the last line
  * Chromium itself logged (printable ASCII, 200 characters), whether the guest was restored from the
  * template's image (CAPTURE_READY is in its run directory) and whether it is restricted, whether the
- * browser's supervisor runs, the ms the guest waited on its disk and the processes seen waiting. The
- * paths and ports are the script's first statement and the limits its second, so a test can point
- * them elsewhere.
+ * browser's supervisor runs, the ms the guest waited on its disk and the processes seen waiting, and
+ * how far its held, absent and wedged clocks got. The wait (cdpWait.ts) hands those clocks to its next
+ * probe (`carry`): a probe lasts CDP_PROBE_WAIT_MS, as long as CDP_WEDGED_MS, so a Chromium that stops
+ * answering mid-probe would otherwise never be called wedged. The paths and ports are the script's
+ * first statement and the limits its second, so a test can point them elsewhere.
  */
-export function cdpWaitCmd(waitS: number): string[] {
+export function cdpWaitCmd(waitS: number, carry: CdpWaitCarry = {}): string[] {
   const s = Math.max(1, Math.ceil(waitS));
+  const n = (v: number | undefined) => (Number.isFinite(v) && v! > 0 ? Math.round(v!) : 0);
   const js = `const P=${BROWSER_PORT},C=${CHROMIUM_CDP_PORT},LOG=${JSON.stringify(APP_LOG)},PROC="/proc",WARM=${JSON.stringify(CAPTURE_READY)},FILTER=${JSON.stringify(CDP_FILTER_FILE)};
-const S=${s},HELD=${CDP_HELD_MS},EXITS=${CDP_CRASH_EXITS},TRY=2000,POLL=${CDP_PROBE_POLL_MS},MARK=${JSON.stringify(CDP_SEEN_MARK)},ABSENT=${CDP_ABSENT_MS},WEDGED=${CDP_WEDGED_MS},SUP=${JSON.stringify(SUPERVISOR_HEAD)};
+const S=${s},HELD=${CDP_HELD_MS},EXITS=${CDP_CRASH_EXITS},TRY=2000,POLL=${CDP_PROBE_POLL_MS},MARK=${JSON.stringify(CDP_SEEN_MARK)},ABSENT=${CDP_ABSENT_MS},WEDGED=${CDP_WEDGED_MS},SUP=${JSON.stringify(SUPERVISOR_HEAD)},H0=${n(carry.heldMs)},A0=${n(carry.absentMs)},W0=${n(carry.wedgedMs)},WP=${n(carry.pid)};
 const fs=require("fs"),http=require("http");const end=Date.now()+S*1000;const sleep=(ms)=>new Promise((r)=>setTimeout(r,ms));
 const client=()=>new Promise((res)=>{let done=0,open=0;const w=new WebSocket("ws://127.0.0.1:"+P+"/");
 const fin=(v)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}res(v)};
@@ -939,7 +945,7 @@ if(!p.k&&p.s!=="D"){let ts=[];try{ts=fs.readdirSync(PROC+"/"+d+"/task")}catch{}f
 ps.set(d,p)}
 let main=null,sup=false,user=false;const io=[];
 for(const[d,p]of ps){const w=p.s==="D"||p.io;if(w){io.push(p.n.slice(0,32));if(!p.k)user=true}
-const up=ps.get(p.pp);if(/^chrom/.test(p.n)&&!/^chrome_crash/.test(p.n)&&!(up&&/^chrom/.test(up.n))){let c="";if(!w)try{c=fs.readFileSync(PROC+"/"+d+"/cmdline","utf8")}catch{}
+const up=ps.get(p.pp);if(/^chrom/.test(p.n)&&!/^chrome_crash/.test(p.n)&&p.s!=="Z"&&p.s!=="X"&&!(up&&/^chrom/.test(up.n))){let c="";if(!w)try{c=fs.readFileSync(PROC+"/"+d+"/cmdline","utf8")}catch{}
 if(!c.includes("--type="))main={pid:+d,state:w?"D":p.s}}
 if(p.n==="sh"&&!w&&!sup){let c="";try{c=fs.readFileSync(PROC+"/"+d+"/cmdline","utf8")}catch{}const a=c.split("\\0");
 if(a[1]==="-c"&&String(a[2]).startsWith(SUP))sup=true}}
@@ -948,7 +954,7 @@ const plain=(t)=>String(t||"").replace(/[^ -~]/g,"").slice(0,200);
 const EXITED=/\\[pt-browser\\] Chromium exited \\([0-9]+\\)/g;
 let g=look(),stall=g.stalled,stalledMs=0;const waited=[];
 const tick=setInterval(()=>{g=look();if(g.stalled){stall=true;for(const n of g.io)if(waited.length<8&&!waited.includes(n))waited.push(n)}},200);
-(async()=>{let read=0,ex=[],last=Date.now(),held=0,absent=0,wedged=0,wpid=0;for(;;){const c=await client();if(c.ok){console.log(c.ok);process.exit(0)}
+(async()=>{let read=0,ex=[],last=Date.now(),held=H0,absent=A0,wedged=W0,wpid=WP;for(;;){const c=await client();if(c.ok){console.log(c.ok);process.exit(0)}
 const o=await own(),now=Date.now(),dt=now-last,restricted=fs.existsSync(FILTER),st=stall||g.stalled;last=now;stall=false;
 if(st)stalledMs+=dt;const run=st?0:dt;
 held=c.held&&o&&!restricted?held+run:0;
@@ -958,7 +964,7 @@ if(now-read>=500){read=now;ex=since().match(EXITED)||[]}
 const out=(state,code)=>{clearInterval(tick);const t=since(),x=t.match(EXITED)||[];
 console.log(MARK+JSON.stringify({state:state||(o?"refused":g.main?"starting":"absent"),own:o,chromium:!!g.main,exits:x.length,
 exit:x.length?x[x.length-1].replace(/[^0-9]/g,""):"",said:plain(t.split("\\n").filter((l)=>l.trim()&&!/^\\[pt-/.test(l)).pop()),
-restored:fs.existsSync(WARM),restricted,supervisor:g.sup,stalledMs,waited}));process.exit(code)};
+restored:fs.existsSync(WARM),restricted,supervisor:g.sup,stalledMs,waited,heldMs:held,absentMs:absent,wedgedMs:wedged,pid:wpid}));process.exit(code)};
 if(held>=HELD)out("held",${CDP_WAIT_EXIT.held});
 if(!o&&ex.length>=EXITS)out("crashing",${CDP_WAIT_EXIT.crashing});
 if(absent>=ABSENT)out("absent",${CDP_WAIT_EXIT.absent});
