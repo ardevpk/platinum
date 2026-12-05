@@ -2,7 +2,7 @@
 // what a view and a control link's commands become, what an agent's become while a handoff is
 // active, the page's own Platinum.* calls, and the guest's events on their way to a link.
 
-import { beforeEach, expect, test } from 'bun:test';
+import { beforeEach, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { _test, cdpMessage, retireLiveRelay, tagCdpSocket } from './liveRelay';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -793,6 +793,7 @@ function fakeDb(o: {
   active?: () => HandoffRecord[]; pollRow?: () => Record<string, unknown>;
   ackBefore?: (k: AckKind) => unknown; ack?: (k: AckKind) => unknown;
   waiting?: (n: number) => number | Error | 'standby'; due?: () => boolean; times?: () => { written_at?: string; input_at?: string };
+  waitingOn?: (n: number) => string[];
   mine?: () => boolean; tidy?: (tag: string) => unknown; endedStandby?: () => unknown; hold?: Promise<void>; ms?: number; fail?: boolean;
 } = {}) {
   const log: string[] = [];
@@ -821,9 +822,11 @@ function fakeDb(o: {
           standby: false, active: o.active?.() ?? [], ...o.pollRow?.() }];
       }
       if (tag === 'acks') {
-        const w = o.waiting?.(checks++) ?? 0;
+        const n = checks++;
+        const w = o.waiting?.(n) ?? 0;
         if (w instanceof Error) throw w;
-        return [{ standby: w === 'standby', mine: o.mine?.() ?? true, ...o.times?.(), due: o.due?.() ?? false, waiting: w === 'standby' ? 0 : w }];
+        return [{ standby: w === 'standby', mine: o.mine?.() ?? true, ...o.times?.(), due: o.due?.() ?? false, waiting: w === 'standby' ? 0 : w,
+          waiting_on: o.waitingOn?.(n) ?? [] }];
       }
       const rows = await o.tidy?.(tag);
       if (tag === 'ended') return [{ standby: o.endedStandby ? o.endedStandby() : false, rows: Array.isArray(rows) ? rows : [] }];
@@ -872,6 +875,47 @@ test('early open: every other process acked a read after the write, so held inpu
   type(ws, 3, 'c');
   expect(guestMethods(s).at(-1)).toEqual([3, 'Input.insertText']);
   expect(fake.log.filter((k) => k === 'acks').length).toBe(1);
+});
+
+test('a held handoff says, once, how long the person\'s input waited, how it opened and which process it waited on', async () => {
+  // Dev 12-05 (#4097): the first input after Take control waited ~5 s, and nothing said which process held it.
+  const lines: string[] = [];
+  const spy = spyOn(console, 'log').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+  try {
+    const lagging = 'cp-b.4242.9f3e read 2026-12-05T01:00:57.100000Z, written 900 ms ago';
+    const fake = fakeDb({ active: () => [..._test.gates.values()], waiting: (n) => (n < 2 ? 1 : 0), waitingOn: (n) => (n < 2 ? [lagging] : []) });
+    const { ws } = await personOn(fake, 'hnd_LOGACK');
+    type(ws, 1, 'a');
+    type(ws, 2, 'b');
+    await Bun.sleep(450);
+    const mine = lines.filter((l) => l.includes('handoff hnd_LOGACK'));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatch(/^\[browsers\] live: handoff hnd_LOGACK: the person's input waited \d+ ms, opened on every other process's ack; 3 ack check\(s\), 0 failed; the last waited on no other process$/);
+    // Still stuck: the line names the process, and says the database's clock opened it.
+    lines.length = 0;
+    _test.reset();
+    let due = false;
+    const stuck = fakeDb({ active: () => [..._test.gates.values()], waiting: () => 1, due: () => due, waitingOn: () => [lagging] });
+    const p = await personOn(stuck, 'hnd_LOGDUE');
+    type(p.ws, 1, 'a');
+    await Bun.sleep(200);
+    due = true;
+    await Bun.sleep(250);
+    const line = lines.find((l) => l.includes('handoff hnd_LOGDUE'));
+    expect(line).toContain('opened at input_at, on the database\'s clock');
+    expect(line).toContain(`the last waited on ${lagging}`);
+    // A handoff that ends first: its line says the input was refused.
+    lines.length = 0;
+    _test.reset();
+    const never = fakeDb({ active: () => [..._test.gates.values()], waiting: () => 1, waitingOn: () => [lagging] });
+    const q = await personOn(never, 'hnd_LOGEND');
+    type(q.ws, 1, 'a');
+    await Bun.sleep(200);
+    _test.ended({ ...q.h, status: 'done' });
+    expect(lines.filter((l) => l.includes('handoff hnd_LOGEND'))).toEqual([
+      expect.stringMatching(/the person's input waited \d+ ms, refused \(the handoff it waited for \(hnd_LOGEND\) ended before it took control\); \d+ ack check\(s\), 0 failed; the last waited on cp-b\.4242\.9f3e/),
+    ]);
+  } finally { spy.mockRestore(); }
 });
 
 test('a lagging ack holds the input: the acks are read every ACK_CHECK_MS until every one is past the write, then it goes on in order', async () => {
