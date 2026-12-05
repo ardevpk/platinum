@@ -120,3 +120,13 @@ test('the org setting wins over the global flag both ways', () => {
   expect(execWaitComingUpEnabled('other')).toBe(true);
   __setConfigValueForTest('flags.exec_wait_coming_up', undefined);
 });
+
+test('the resume-on-call section header sits on its own functions, not on the coming-up wait', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./sandboxes.ts', import.meta.url), 'utf8');
+  const at = src.indexOf('// ── resume on call');
+  expect(at).toBeGreaterThan(0);
+  // The first line after the header's comment block is the section's first function.
+  const after = src.slice(at).split('\n').find((l) => !l.startsWith('//'));
+  expect(after).toBe('function resumeRequested(c: any): boolean {');
+});

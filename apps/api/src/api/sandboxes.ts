@@ -3383,21 +3383,6 @@ export function liveUtil(sbx: any): {
   };
 }
 
-// ── resume on call (`?resume=true`) ─────────────────────────────────────────
-//
-// A call that needs a running sandbox answers 409 sandbox_not_running while the
-// sandbox is stopped. With `?resume=true` it starts the sandbox first, as the
-// caller, by driving this module's own POST /:id/start?wait_for_state=running
-// in-process: the same credit gate, capacity check, archive restore, join of a
-// start already in flight and hold as the owner's own start, so nothing here
-// re-decides any of them. The preview edge already wakes a stopped sandbox for
-// an HTTP request (auto_resume); this gives API calls the same, when asked.
-// The time the start takes counts against the call's own request budget.
-//
-// The loopback skips server.ts's scope guard, so the start's own grade is
-// checked here: a key that may only read sandboxes (a GET /files call with
-// `sandboxes:read`) does not get to start one. Object-level confinement of a
-// `sandbox:<id>` key already passed for this id on the call itself.
 /**
  * States a sandbox passes through on its way to `running`. A call that lands in
  * one of them is not refused at once: it waits, bounded, for the sandbox it was
@@ -3440,6 +3425,21 @@ async function waitComingUp(id: string, maxMs: number): Promise<string | null> {
   }
 }
 
+// ── resume on call (`?resume=true`) ─────────────────────────────────────────
+//
+// A call that needs a running sandbox answers 409 sandbox_not_running while the
+// sandbox is stopped. With `?resume=true` it starts the sandbox first, as the
+// caller, by driving this module's own POST /:id/start?wait_for_state=running
+// in-process: the same credit gate, capacity check, archive restore, join of a
+// start already in flight and hold as the owner's own start, so nothing here
+// re-decides any of them. The preview edge already wakes a stopped sandbox for
+// an HTTP request (auto_resume); this gives API calls the same, when asked.
+// The time the start takes counts against the call's own request budget.
+//
+// The loopback skips server.ts's scope guard, so the start's own grade is
+// checked here: a key that may only read sandboxes (a GET /files call with
+// `sandboxes:read`) does not get to start one. Object-level confinement of a
+// `sandbox:<id>` key already passed for this id on the call itself.
 function resumeRequested(c: any): boolean {
   const q = c.req.query('resume');
   return q === 'true' || q === '1';
