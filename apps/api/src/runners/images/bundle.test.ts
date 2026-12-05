@@ -10,7 +10,8 @@ import { IMAGES } from '../labels';
 import { bundle, BUNDLE_DST, readBundle, stripShellComments, tar, unpackCmd } from './bundle';
 import { BUILDX_SHIM, recipe, RUN_JOB, TESTS_JOB_COMPLETED, TESTS_UPLOAD, WAIT_WARM_IMAGES } from './recipe';
 
-/** The most a runner template's spec may serialise to. */
+/** The most a runner template's spec may serialise to. The shell scripts ship without their comments
+ *  (bundle.ts stripShellComments), which leaves the baked action archives' script room under 100 KB again. */
 const SPEC_BUDGET = 100 * 1024;
 
 type Step = { op: string; dst?: string; cmd?: string; content_b64?: string; mode?: string };
@@ -111,6 +112,7 @@ const SCRIPTS: Record<string, string> = {
   '/opt/ci/run-job.git.sh': 'run-job.git.sh',
   '/opt/ci/run-job.actions.sh': 'run-job.actions.sh',
   '/opt/ci/run-job.eslint.sh': 'run-job.eslint.sh',
+  '/opt/ci/bake-actions.sh': 'bake-actions.sh',
   [WAIT_WARM_IMAGES]: 'wait-warm-images.sh',
   [TESTS_UPLOAD]: '../tests/vm/upload.sh',
   [TESTS_JOB_COMPLETED]: '../tests/vm/job-completed.sh',
