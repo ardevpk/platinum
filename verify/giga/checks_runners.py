@@ -421,9 +421,22 @@ ARCHIVE_PROBE = (
 )
 # actions/checkout v4 at the commit recipe.ts ACTION_SEEDS pins (the one this repository's workflows pin).
 CHECKOUT_V4 = ARCHIVE_DIR + "/actions_checkout/11d5960a326750d5838078e36cf38b85af677262.tar.gz"
+# run-job.sh's runner cache code, for a probe to run alone: from `CI_CACHE_URL=` up to (not including)
+# the line that calls ci_runner_cache, so its helpers come too, however many there are. A range ending
+# at the first `}` stopped after the first helper and left ci_runner_cache undefined
+# (test_runner_cache_probe_extract.py holds every probe that uses this to the repo's run-job.sh).
+RUN_JOB = "/opt/ci/run-job.sh"
+CACHE_CODE_SED = "/^CI_CACHE_URL=$/,/^ci_runner_cache ||/{/^ci_runner_cache ||/!p}"
+
+
+def cache_code(run_job=RUN_JOB):
+    """Shell that sets f to run-job.sh's runner cache code (CACHE_CODE_SED)."""
+    return f"f=\"$(sed -n '{CACHE_CODE_SED}' {run_job})\"; "
+
+
 # run-job.sh's runner cache probe, alone, as root, against a port nothing listens on (refused).
 REFUSED_PROBE = (
-    "f=\"$(sed -n '/^CI_CACHE_URL=$/,/^}$/p' /opt/ci/run-job.sh)\"; cd \"$(mktemp -d)\" && "
+    cache_code() + "cd \"$(mktemp -d)\" && "
     "t0=$(date +%s%N); CI_RUNNER_CACHE_URL=http://127.0.0.1:1/ bash -c \"$f\"'\nci_runner_cache' 2>&1; "
     "echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\""
 )
