@@ -249,7 +249,9 @@ export type SolveOutcome =
   | { id: string | null; status: 'failed'; type: CaptchaType; code: string; error: string };
 
 /** How long one call holds the agent's request open before it answers `pending`. */
-const HOLD_MS = 25_000;
+let HOLD_MS = 25_000;
+/** Test-only: how long a call holds the agent open. */
+export function __setCaptchaHoldForTests(ms: number | null): void { HOLD_MS = ms ?? 25_000; }
 const POLL_FIRST_MS = 1000;
 const POLL_MS = 2000;
 /** The solver keeps a result for 5 minutes: a pending row older than this has none to fetch. */
@@ -307,11 +309,13 @@ export async function settleSolved(id: string, solution: Solution, now: Date = n
   const sinks = configLoaded() ? billingSinks() : { metering: true, accumulators: false };
   const [{ debitScope, recordCharge }, { shipKeys }, { encryptWithAad }] = await Promise.all([lazy.meter(), lazy.ship(), lazy.secrets()]);
   const enforced = sinks.metering ? await debitScope([row.orgId], 'captcha-billing') : () => false;
+  let won = false;
   const keys = await db.transaction(async (tx) => {
     const moved = await tx.update(browserCaptchaSolves).set({
       status: 'solved', solutionEnc: encryptWithAad(JSON.stringify(solution), solutionAad(row.orgId, row.id)),
       latencyMs: now.getTime() - row.createdAt.getTime(), updatedAt: now, settledAt: now,
     }).where(and(eq(browserCaptchaSolves.id, id), eq(browserCaptchaSolves.status, 'pending'))).returning({ id: browserCaptchaSolves.id });
+    won = moved.length > 0;
     if (!moved.length || !sinks.metering) return [] as string[];
     return recordCharge(tx, {
       key: `captcha:${row.browserId}:${row.id}`, meter: 'captcha', kind: 'captcha',
@@ -320,6 +324,7 @@ export async function settleSolved(id: string, solution: Solution, now: Date = n
       metadata: { browser_id: row.browserId, solve_id: row.id, type: row.type, host: row.host },
     }, { enforced: enforced(row.orgId), accumulators: sinks.accumulators });
   });
+  if (!won) return false;
   if (keys.length) await shipKeys(keys).catch((e) => console.warn(`[captcha] ship ${id} deferred to the shipper: ${(e as Error).message}`));
   health.solves++;
   emit({ orgId: row.orgId, id: row.browserId, sandboxId: row.sandboxId }, 'browser.captcha_solved',
@@ -609,7 +614,8 @@ export async function captchaReport(row: { id: string; captcha: CaptchaSettings 
     },
     solves: solves.map((s) => ({
       id: s.id, type: s.type, host: s.host, mode: s.mode, status: s.status, method: s.status === 'passed' ? 'waited' : 'solver',
-      code: s.errorCode, via_exit: s.viaExit, price_usd: s.status === 'solved' ? s.priceMicros / 1e6 : 0,
+      code: s.errorCode, via_exit: s.viaExit,
+      charge_id: s.status === 'solved' ? `bill_captcha:${s.browserId}:${s.id}` : null, price_usd: s.status === 'solved' ? s.priceMicros / 1e6 : 0,
       latency_ms: s.latencyMs, created_at: s.createdAt.toISOString(), settled_at: s.settledAt?.toISOString() ?? null,
     })),
   };

@@ -1,0 +1,377 @@
+// CAPTCHA solving against a REAL Postgres, with a mock solver (the adapter's own HTTP stubbed):
+// what is billed, how often, and what is never billed (docs/browsers-captcha.md, BILLING-MODEL §8).
+//
+//   - one billing event per SUCCESSFUL solve, however often it is settled (replay, two processes,
+//     the sweep after a crash), and the org is debited once;
+//   - a failed solve, an unsolvable CAPTCHA, a solver that is down or out of balance: $0, an event,
+//     and the agent is answered (never blocked);
+//   - a Kortix-internal org gets the event at list price and no debit;
+//   - caps (per browser, per org per day) refuse BEFORE the solver is asked;
+//   - the tenant reads the charge: GET /v1/billing/events (sandbox_id = the browser's sandbox)
+//     and GET /v1/browsers/:id/captcha, in both write modes that still write rows.
+//
+// Run: `bun test src/browsers/captcha.int.test.ts` (DATABASE_URL at a migrated database)
+import { ulid } from 'ulid';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from 'bun:test';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { cleanupOrg, makeCreditAccount, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { K, loadConfig, setConfig, __resetPolicyForTest } from '../config';
+import { listBillingEvents } from '../billingEvents';
+import {
+  GUEST_PREFIX, __setCaptchaEventSinkForTests, __setCaptchaHoldForTests, __setCaptchaSleepForTests, __setExitLookupForTests, captchaGuestRoute, captchaReport,
+  checkSolverBalance, mintCaptchaToken, settleSolved, sweepCaptchaSolves, type CaptchaEvent,
+} from './captcha';
+import { __setSolverFetchForTests } from './captchaSolver';
+import type { CaptchaSettings } from './captchaBody';
+
+const ACTOR = 'captcha.int';
+const pg = intPg(2);
+const RUN = `${process.pid}_${Date.now().toString(36)}`;
+const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED, K.ENFORCE_ORG_ALLOWLIST, K.ORG_OVERRIDES, K.CAPTCHA_SOLVING_ENABLED,
+  K.BROWSERS_ENABLED, K.CAPTCHA_PRICES, K.CAPTCHA_MARKUP_PCT, K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY] as const;
+let snapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
+let templateId = '';
+const orgs: string[] = [];
+const events: Array<{ orgId: string; event: CaptchaEvent; payload: Record<string, any> }> = [];
+
+// ── the mock solver: what the adapter's HTTP sees ──
+type Mock = { creates: number; results: number; createReply: () => any; resultReply: () => any; down: boolean };
+const mock: Mock = { creates: 0, results: 0, createReply: () => ({ errorId: 0, taskId: 't1' }), resultReply: () => ({ errorId: 0, status: 'ready', solution: { token: 'TOKEN-1' } }), down: false };
+const reset = () => { Object.assign(mock, { creates: 0, results: 0, down: false,
+  createReply: () => ({ errorId: 0, taskId: `t${++seqTask}` }), resultReply: () => ({ errorId: 0, status: 'ready', solution: { token: 'TOKEN-1' } }) }); };
+let seqTask = 0;
+const fakeFetch = async (url: string): Promise<Response> => {
+  if (mock.down) throw new Error('connect ECONNREFUSED');
+  const j = (o: unknown) => new Response(JSON.stringify(o), { status: 200 });
+  if (url.endsWith('/createTask')) { mock.creates++; return j(mock.createReply()); }
+  if (url.endsWith('/getTaskResult')) { mock.results++; return j(mock.resultReply()); }
+  if (url.endsWith('/getBalance')) return j({ errorId: 0, balance: 12.5 });
+  return new Response('{}', { status: 404 });
+};
+
+let seq = 0;
+const uniq = (p: string) => `${p}_${RUN}_${seq++}`;
+
+type Fx = { orgId: string; browserId: string; sandboxId: string; token: string };
+/** An org (granted), a sandbox and a browser row with its per-browser token. */
+async function fixture(o: { internal?: boolean; captcha?: CaptchaSettings; grant?: boolean; balance?: number } = {}): Promise<Fx> {
+  const orgId = await makeOrg(pg, { internal: o.internal });
+  orgs.push(orgId);
+  await makeCreditAccount(pg, orgId, o.balance ?? 50_000_000);
+  const sandboxId = await makeSandbox(pg, { orgId, templateId });
+  const browserId = `brw_${ulid()}`;
+  const cap = mintCaptchaToken(browserId);
+  await pg`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, captcha, captcha_token_hash)
+           VALUES (${browserId}, ${orgId}, ${sandboxId}, now(), ${pg.json((o.captcha ?? { solve: 'auto' }) as any)}, ${cap.hash})`;
+  if (o.grant !== false) await grant(orgId);
+  return { orgId, browserId, sandboxId, token: cap.token };
+}
+async function grant(orgId: string, extra: Record<string, unknown> = {}) {
+  const cur = ((await pg`SELECT value FROM app_config WHERE key = ${K.ORG_OVERRIDES}`)[0]?.value ?? {}) as Record<string, unknown>;
+  await setConfig(K.ORG_OVERRIDES, { ...cur, [orgId]: { captchaSolving: true, ...extra } }, ACTOR);
+  await loadConfig();
+}
+
+const api = (fx: Fx) => (method: string, path: string, body?: unknown) => captchaGuestRoute.request(`${GUEST_PREFIX}${path}`, {
+  method, headers: { authorization: `Bearer ${fx.token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
+});
+const TURNSTILE = { type: 'turnstile', url: 'https://shop.example.com/login', sitekey: '0x4AAAAAAAkg0s2VIOD34y5h' };
+const billed = (id: string) => pg`SELECT * FROM billing_events WHERE sandbox_id = ${id} AND event_type = 'browser.captcha_solve'`;
+const rows = (browserId: string) => pg`SELECT * FROM browser_captcha_solves WHERE browser_id = ${browserId} ORDER BY created_at`;
+const balanceOf = async (orgId: string) => Number((await pg`SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}`)[0].balance_micros);
+const sbxOf = async (id: string) => (await pg`SELECT sandbox_id FROM browsers WHERE id = ${id}`)[0].sandbox_id as string;
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  snapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
+  __resetPolicyForTest();
+  process.env.PT_SECRETS_KEY ??= 'a'.repeat(64);
+  __setCaptchaHoldForTests(150);
+  process.env.PT_CAPTCHA_SOLVER_KEY = 'test-key-not-real';
+  process.env.PT_CAPTCHA_SOLVER_URL = 'https://solver.invalid';
+  await setConfig(K.BILLING_WRITE_MODE, 'events', ACTOR);
+  await setConfig(K.BILLING_ENFORCED, true, ACTOR);
+  await setConfig(K.ENFORCE_ORG_ALLOWLIST, [], ACTOR);
+  await setConfig(K.BROWSERS_ENABLED, true, ACTOR);
+  await setConfig(K.CAPTCHA_SOLVING_ENABLED, true, ACTOR);
+  await setConfig(K.CAPTCHA_PRICES, { turnstile: 1200, recaptcha_v2: 800, geetest: 1200, cloudflare_challenge: 1200 }, ACTOR);
+  await setConfig(K.CAPTCHA_MARKUP_PCT, 0, ACTOR);
+  await loadConfig();
+  templateId = await makeTemplate(pg);
+  __setSolverFetchForTests(fakeFetch as any);
+  __setCaptchaSleepForTests((ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))));
+  __setCaptchaEventSinkForTests((orgId, event, payload) => { events.push({ orgId, event, payload }); });
+  __setExitLookupForTests(async () => 'http://exit.invalid:8080');
+});
+beforeEach(() => { reset(); events.length = 0; });
+afterEach(async () => { await setConfig(K.BILLING_WRITE_MODE, 'events', ACTOR); await loadConfig(); });
+afterAll(async () => {
+  __setSolverFetchForTests(null); __setCaptchaSleepForTests(null); __setCaptchaHoldForTests(null); __setCaptchaEventSinkForTests(null);
+  if (DB_READY) {
+    for (const org of orgs) {
+      await pg`DELETE FROM browser_captcha_solves WHERE org_id = ${org}`;
+      await pg`DELETE FROM billing_settlement_outbox WHERE org_id = ${org}`;
+      await pg`DELETE FROM billing_events WHERE org_id = ${org}`;
+      await pg`DELETE FROM browsers WHERE org_id = ${org}`;
+      await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+      await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+      await cleanupOrg(pg, org);
+    }
+    if (templateId) await pg`DELETE FROM templates WHERE id = ${templateId}`;
+    for (const k of CFG_KEYS) await pg`DELETE FROM app_config WHERE key = ${k} AND updated_by = ${ACTOR}`;
+    for (const r of snapshot) await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${r.key}, ${pg.json(r.value as any)}, ${r.updated_by}, ${r.updated_at}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`;
+  }
+  await pg.end();
+});
+
+describe('a successful solve is billed once', () => {
+  dbTest('one event at the stamped price, the org debited once, the token handed to the agent', async () => {
+    const fx = await fixture();
+    const before = await balanceOf(fx.orgId);
+    const res = await api(fx)('POST', '/solves', { challenge: TURNSTILE });
+    const body = await res.json() as any;
+    expect(res.status).toBe(200);
+    expect(body).toMatchObject({ status: 'solved', type: 'turnstile', solution: { token: 'TOKEN-1' }, price_usd: 0.0012 });
+    expect(mock.creates).toBe(1);
+    const ev = await billed(fx.sandboxId);
+    expect(ev).toHaveLength(1);
+    expect(ev[0]).toMatchObject({ id: `bill_captcha:${fx.browserId}:${body.id}`, event_type: 'browser.captcha_solve', size_class: 'turnstile', org_id: fx.orgId });
+    expect(Number(ev[0].quantity)).toBe(1);
+    expect(Number(ev[0].unit_price_micros)).toBe(1200);
+    expect(before - await balanceOf(fx.orgId)).toBe(1200);
+    expect(events.map((e) => e.event)).toEqual(['browser.captcha_solved']);
+    expect(events[0].payload).toMatchObject({ browser_id: fx.browserId, type: 'turnstile', host: 'shop.example.com', price_usd: 0.0012, method: 'solver' });
+  });
+
+  dbTest('settled again (replay, a second process, the sweep): still one event and one debit', async () => {
+    const fx = await fixture();
+    const before = await balanceOf(fx.orgId);
+    const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    expect(await settleSolved(body.id, { token: 'X' })).toBe(false);
+    await Promise.all([settleSolved(body.id, { token: 'X' }), settleSolved(body.id, { token: 'X' })]);
+    await sweepCaptchaSolves(Date.now() + 3_600_000);
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+    expect(before - await balanceOf(fx.orgId)).toBe(1200);
+  });
+
+  dbTest('the same solve settled by two processes at once (a pending row both read) bills once', async () => {
+    const fx = await fixture();
+    mock.createReply = () => ({ errorId: 0, taskId: 'slow' });
+    mock.resultReply = () => ({ errorId: 0, status: 'processing' });
+    const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    expect(body.status).toBe('pending');
+    const results = await Promise.all([1, 2, 3, 4].map(() => settleSolved(body.id, { token: 'Y' })));
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+  });
+
+  dbTest('the price is config, stamped when asked: a later change does not move an earlier solve; markup applies', async () => {
+    const fx = await fixture();
+    await setConfig(K.CAPTCHA_MARKUP_PCT, 50, ACTOR); await loadConfig();
+    try {
+      const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+      expect(body.price_usd).toBe(0.0018);
+      const [r] = await rows(fx.browserId);
+      expect(Number(r.price_micros)).toBe(1800);
+      expect(Number(r.provider_micros)).toBe(1200);
+      expect(Number((await billed(fx.sandboxId))[0].unit_price_micros)).toBe(1800);
+    } finally { await setConfig(K.CAPTCHA_MARKUP_PCT, 0, ACTOR); await loadConfig(); }
+  });
+});
+
+describe('a solve that does not succeed is free', () => {
+  dbTest('the solver could not solve it: failed row, no billing event, no debit, an event, the agent answered', async () => {
+    const fx = await fixture();
+    const before = await balanceOf(fx.orgId);
+    mock.resultReply = () => ({ errorId: 1, errorCode: 'ERROR_CAPTCHA_UNSOLVABLE' });
+    const res = await api(fx)('POST', '/solves', { challenge: TURNSTILE });
+    const body = await res.json() as any;
+    expect(res.status).toBe(200);
+    expect(body).toMatchObject({ status: 'failed', code: 'captcha_unsolvable' });
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+    expect(await balanceOf(fx.orgId)).toBe(before);
+    expect((await rows(fx.browserId))[0]).toMatchObject({ status: 'failed', error_code: 'captcha_unsolvable' });
+    expect(events.map((e) => e.event)).toEqual(['browser.captcha_failed']);
+  });
+
+  dbTest('the solver is down: failed (solver_unavailable), $0, the page untouched, an event', async () => {
+    const fx = await fixture();
+    mock.down = true;
+    const res = await api(fx)('POST', '/solves', { challenge: TURNSTILE });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ status: 'failed', code: 'solver_unavailable' });
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+    expect(events.map((e) => [e.event, e.payload.code])).toEqual([['browser.captcha_failed', 'solver_unavailable']]);
+  });
+
+  dbTest('the solver is out of balance: failed (solver_out_of_balance), $0', async () => {
+    const fx = await fixture();
+    mock.createReply = () => ({ errorId: 1, errorCode: 'ERROR_ZERO_BALANCE' });
+    const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    expect(body).toMatchObject({ status: 'failed', code: 'solver_out_of_balance' });
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+    expect(events[0]).toMatchObject({ event: 'browser.captcha_failed' });
+  });
+
+  dbTest('a crash between the solver charging us and the settle: the sweep finds the pending row and bills once', async () => {
+    const fx = await fixture();
+    mock.resultReply = () => ({ errorId: 0, status: 'processing' });
+    const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    expect(body.status).toBe('pending');
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+    await pg`UPDATE browser_captcha_solves SET updated_at = now() - interval '5 minutes' WHERE id = ${body.id}`;
+    mock.resultReply = () => ({ errorId: 0, status: 'ready', solution: { token: 'LATE' } });
+    expect(await sweepCaptchaSolves()).toEqual({ settled: 1, failed: 0 });
+    expect(await sweepCaptchaSolves()).toEqual({ settled: 0, failed: 0 });
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+    // The agent that asks again gets its token; nothing more is billed.
+    const again = await (await api(fx)('GET', `/solves/${body.id}`)).json() as any;
+    expect(again).toMatchObject({ status: 'solved', solution: { token: 'LATE' } });
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+  });
+
+  dbTest('a solve the solver never took (no task id) is failed free after two minutes; one it dropped is failed free', async () => {
+    const fx = await fixture();
+    const id = `cap_test_${RUN}_${seq++}`;
+    await pg`INSERT INTO browser_captcha_solves (id, org_id, browser_id, sandbox_id, type, mode, status, price_micros, provider_micros, created_at, updated_at)
+             VALUES (${id}, ${fx.orgId}, ${fx.browserId}, ${fx.sandboxId}, 'turnstile', 'auto', 'pending', 1200, 1200, now() - interval '10 minutes', now() - interval '10 minutes')`;
+    const r = await sweepCaptchaSolves();
+    expect(r.failed).toBeGreaterThanOrEqual(1);
+    expect((await pg`SELECT status, error_code FROM browser_captcha_solves WHERE id = ${id}`)[0]).toMatchObject({ status: 'failed', error_code: 'interrupted' });
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+  });
+});
+
+describe('who is debited', () => {
+  dbTest('a Kortix-internal org: the event at list price, no debit', async () => {
+    const fx = await fixture({ internal: true });
+    const before = await balanceOf(fx.orgId);
+    const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    expect(body.status).toBe('solved');
+    const ev = await billed(fx.sandboxId);
+    expect(ev).toHaveLength(1);
+    expect(Number(ev[0].unit_price_micros)).toBe(1200);
+    expect(await balanceOf(fx.orgId)).toBe(before);
+    expect(await pg`SELECT 1 FROM billing_settlement_outbox WHERE org_id = ${fx.orgId} AND target = 'debit'`).toHaveLength(0);
+  });
+
+  dbTest('a paying org has one debit row in the settlement outbox, keyed by the solve', async () => {
+    const fx = await fixture();
+    const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    const out = await pg`SELECT key, kind, micros, metadata FROM billing_settlement_outbox WHERE org_id = ${fx.orgId} AND target = 'debit'`;
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ key: `captcha:${fx.browserId}:${body.id}`, kind: 'captcha' });
+    expect(Number(out[0].micros)).toBe(1200);
+    expect(out[0].metadata).toMatchObject({ browser_id: fx.browserId, solve_id: body.id, type: 'turnstile', host: 'shop.example.com' });
+  });
+});
+
+describe('caps refuse before the solver is asked', () => {
+  dbTest('per browser: max_solves 1: the second is refused, free, with an event, and the solver is not called', async () => {
+    const fx = await fixture({ captcha: { solve: 'auto', max_solves: 1 } });
+    expect((await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any).status).toBe('solved');
+    const second = await (await api(fx)('POST', '/solves', { challenge: { ...TURNSTILE, sitekey: '0x4BBBBBBBBBBBBBBBBBBBB' } })).json() as any;
+    expect(second).toMatchObject({ status: 'failed', code: 'captcha_limit_reached' });
+    expect(mock.creates).toBe(1);
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+    const limit = events.find((e) => e.event === 'browser.captcha_limit_reached');
+    expect(limit?.payload).toMatchObject({ browser_id: fx.browserId, scope: 'browser', limit: 'solves' });
+  });
+
+  dbTest('per browser spend: max_spend_micros below two solves counts pending ones too', async () => {
+    const fx = await fixture({ captcha: { solve: 'auto', max_spend_micros: 2000 } });
+    mock.resultReply = () => ({ errorId: 0, status: 'processing' });
+    expect((await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any).status).toBe('pending');
+    const second = await (await api(fx)('POST', '/solves', { challenge: { ...TURNSTILE, sitekey: '0x4CCCCCCCCCCCCCCCCCCCC' } })).json() as any;
+    expect(second).toMatchObject({ status: 'failed', code: 'captcha_limit_reached' });
+    expect(mock.creates).toBe(1);
+    expect(events.find((e) => e.event === 'browser.captcha_limit_reached')?.payload).toMatchObject({ scope: 'browser', limit: 'spend' });
+  });
+
+  dbTest('per org per day: the org override caps the day across its browsers', async () => {
+    const a = await fixture();
+    await grant(a.orgId, { captchaMaxSolvesPerDay: 1 });
+    expect((await (await api(a)('POST', '/solves', { challenge: TURNSTILE })).json() as any).status).toBe('solved');
+    const b = await (async () => {
+      const sandboxId = await makeSandbox(pg, { orgId: a.orgId, templateId });
+      const browserId = `brw_${ulid()}`;
+      const cap = mintCaptchaToken(browserId);
+      await pg`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, captcha, captcha_token_hash) VALUES (${browserId}, ${a.orgId}, ${sandboxId}, now(), ${pg.json({ solve: 'auto' })}, ${cap.hash})`;
+      return { ...a, browserId, sandboxId, token: cap.token };
+    })();
+    const second = await (await api(b)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    expect(second).toMatchObject({ status: 'failed', code: 'captcha_limit_reached' });
+    expect(events.find((e) => e.event === 'browser.captcha_limit_reached')?.payload).toMatchObject({ scope: 'org', limit: 'solves' });
+    expect(mock.creates).toBe(1);
+  });
+});
+
+describe('who may solve', () => {
+  dbTest('an org without the grant: refused free, the solver is never asked', async () => {
+    const fx = await fixture({ grant: false });
+    const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    expect(body).toMatchObject({ status: 'failed', code: 'solver_unavailable' });
+    expect(mock.creates).toBe(0);
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+  });
+
+  dbTest('a manual browser solves only inside a POST .../captcha/solve pass; a wrong token is 401', async () => {
+    const fx = await fixture({ captcha: { solve: 'manual' } });
+    const res = await api(fx)('POST', '/solves', { challenge: TURNSTILE });
+    expect(res.status).toBe(409);
+    expect((await res.json() as any).code).toBe('captcha_not_requested');
+    await pg`UPDATE browsers SET captcha = captcha || ${pg.json({ manual_until: Date.now() + 60_000 })} WHERE id = ${fx.browserId}`;
+    expect((await (await api(fx)('POST', '/solves', { challenge: TURNSTILE, manual: true })).json() as any).status).toBe('solved');
+    const bad = await captchaGuestRoute.request(`${GUEST_PREFIX}/solves`, { method: 'POST', headers: { authorization: `Bearer ${fx.token.slice(0, -2)}xx` }, body: '{}' });
+    expect(bad.status).toBe(401);
+  });
+
+  dbTest('an IP-bound type with no exit is refused free (needs_exit_proxy); with an exit it is asked through it', async () => {
+    const fx = await fixture();
+    __setExitLookupForTests(async () => null);
+    const refused = await (await api(fx)('POST', '/solves', { challenge: { type: 'cloudflare_challenge', url: 'https://x.example.com/', user_agent: 'UA' } })).json() as any;
+    expect(refused).toMatchObject({ status: 'failed', code: 'needs_exit_proxy' });
+    expect(mock.creates).toBe(0);
+    __setExitLookupForTests(async () => 'http://exit.invalid:8080');
+    mock.resultReply = () => ({ errorId: 0, status: 'ready', solution: { cookies: { cf_clearance: 'CLR' }, userAgent: 'UA' } });
+    const ok = await (await api(fx)('POST', '/solves', { challenge: { type: 'cloudflare_challenge', url: 'https://x.example.com/', user_agent: 'UA' } })).json() as any;
+    expect(ok).toMatchObject({ status: 'solved', solution: { cookies: [{ name: 'cf_clearance', value: 'CLR' }] } });
+    expect((await rows(fx.browserId)).find((r) => r.status === 'solved')?.via_exit).toBe(true);
+  });
+});
+
+describe('the tenant reads the charge', () => {
+  dbTest('GET /v1/browsers/:id/captcha shows the solve and its spend; GET /v1/billing/events shows the event under the browser\'s sandbox', async () => {
+    const fx = await fixture();
+    const ok = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    mock.resultReply = () => ({ errorId: 1, errorCode: 'ERROR_CAPTCHA_UNSOLVABLE' });
+    await api(fx)('POST', '/solves', { challenge: { ...TURNSTILE, sitekey: '0x4DDDDDDDDDDDDDDDDDDDD' } });
+    const rep = await captchaReport({ id: fx.browserId, captcha: { solve: 'auto' } });
+    expect(rep.totals).toMatchObject({ solved: 1, failed: 1, pending: 0, spend_usd: 0.0012 });
+    expect(rep.solves.find((s) => s.id === ok.id)).toMatchObject({ status: 'solved', price_usd: 0.0012, type: 'turnstile', host: 'shop.example.com', charge_id: `bill_captcha:${fx.browserId}:${ok.id}` });
+    // The feed holds back events younger than two minutes; age ours.
+    await pg`UPDATE billing_events SET ts = now() - interval '10 minutes' WHERE sandbox_id = ${fx.sandboxId}`;
+    const feed = await listBillingEvents(fx.orgId, { eventType: 'browser.captcha_solve', limit: 50, after: null });
+    expect(feed.events).toHaveLength(1);
+    expect(feed.events[0]).toMatchObject({ sandbox_id: fx.sandboxId, event_type: 'browser.captcha_solve', size_class: 'turnstile', quantity: 1, unit_price_micros: 1200, amount_micros: 1200 });
+    expect(await sbxOf(fx.browserId)).toBe(fx.sandboxId);
+  });
+
+  dbTest('in the dual write mode (rows and accumulators) the event and the accumulator both carry it; the report is unchanged', async () => {
+    await setConfig(K.BILLING_WRITE_MODE, 'dual', ACTOR); await loadConfig();
+    const fx = await fixture();
+    const body = await (await api(fx)('POST', '/solves', { challenge: TURNSTILE })).json() as any;
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+    const org = await pg`SELECT 1 FROM billing_settlement_outbox WHERE org_id = ${fx.orgId} AND key = ${`captcha:${fx.browserId}:${body.id}#org`}`;
+    expect(org).toHaveLength(1);
+    expect((await captchaReport({ id: fx.browserId, captcha: { solve: 'auto' } })).totals.spend_usd).toBe(0.0012);
+  });
+});
+
+describe('the solver balance', () => {
+  dbTest('is read and reported; a solver that does not answer reads as null, never throws', async () => {
+    expect(await checkSolverBalance()).toBe(12.5);
+    mock.down = true;
+    expect(await checkSolverBalance()).toBeNull();
+  });
+});
