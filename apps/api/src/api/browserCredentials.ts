@@ -3,8 +3,9 @@
 // POST /v1/browsers/:id/login. Mounted inside browsersRoute ahead of its /:id routes, so it sits
 // behind the same flags.browsers_enabled gate and `credentials` is never read as a browser id.
 //
-// Scopes come from the /v1 gate (scopes.ts requiredScope): reads need browsers:read and show no
-// secret field; writes and logins need browsers:write. Every write and every login is audited,
+// Scopes come from the /v1 gate (scopes.ts requiredScope): the store is a secrets capability
+// (reads need secrets:read and show no secret field; writes need secrets:write, and a change of
+// origins or login_url secrets:use too); attaching, detaching and logging in need browsers:write. Every write and every login is audited,
 // never with a username, a password or a TOTP secret: zod's messages for the bodies below name
 // the field, never its value, and the module's own never carry the input.
 
@@ -18,6 +19,7 @@ import {
   listCredentials, loginBrowser, MAX_FIELD_CHARS, MAX_ORIGINS, MAX_PER_BROWSER, updateCredential,
 } from '../browsers/credentials';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
+import { hasSecretsUse } from './secrets';
 
 const Totp = z.union([
   z.string().min(1).max(2048),
@@ -103,6 +105,13 @@ export const browserCredentialsRoute = new Hono<{ Variables: { auth: AuthCtx } }
     if (!parsed.success) {
       await audit(c, 'browser.credential_update', on(id, false));
       return bad(c, parsed.error);
+    }
+    // Where a password may be typed is the routing decision of a credential: changing it needs
+    // secrets:use beside secrets:write, as an org secret's allow[] does (api/secrets.ts). Keyed on
+    // presence, so the shape of the refusal does not say whether the value differed.
+    if ((parsed.data.origins !== undefined || parsed.data.login_url !== undefined) && !hasSecretsUse(c.get('auth'))) {
+      await audit(c, 'browser.credential_update', on(id, false, { fields: Object.keys(parsed.data).sort(), refused: 'secrets:use' }));
+      return c.json({ error: 'changing origins or login_url needs secrets:use, beside secrets:write', code: 'insufficient_scope', required: 'secrets:use' }, 403);
     }
     const res = await answer(c, () => updateCredential(c.get('auth'), id, parsed.data));
     const out = await body(res);

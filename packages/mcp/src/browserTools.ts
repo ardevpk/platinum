@@ -763,7 +763,7 @@ export function registerBrowserTools(
     title: 'List saved logins',
     description: "List the org's saved logins for browsers: each one's name, the exact https sites it signs in to, and whether it "
       + 'answers a TOTP code step by itself. The username, password and TOTP secret are never shown, to you or anyone: '
-      + 'browser_login has the browser type them.',
+      + 'browser_login has the browser type them. Needs a key with secrets:read; a browsers-only key gets a 403.',
     inputSchema: {
       limit: z.number().int().min(1).max(200).default(50),
       offset: z.number().int().min(0).max(1_000_000).default(0),

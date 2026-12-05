@@ -26,8 +26,8 @@
 
 import { createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
-import { and, count, desc, eq, sql } from 'drizzle-orm';
-import { dbGlobal } from '../db/global';
+import { and, count, desc, eq, inArray, sql } from 'drizzle-orm';
+import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { db } from '../db/client';
 import { isUniqueViolation } from '../db/pgErrors';
 import { decryptWithAad, encryptWithAad } from '../secrets';
@@ -309,10 +309,31 @@ export async function updateCredential(auth: AuthCtx, ref: string, input: Update
   }
 }
 
-/** Gone, sealed fields and all. A browser it was attached to can no longer log in with it. */
+/** Takes the credential off every browser of its org (browsers.credential_ids) through `h`. */
+const detachEverywhere = (h: { execute: typeof db.execute }, orgId: string, id: string) => h.execute(sql`
+  UPDATE browsers SET updated_at = now(),
+         credential_ids = (SELECT COALESCE(jsonb_agg(x), '[]'::jsonb) FROM jsonb_array_elements_text(browsers.credential_ids) AS x WHERE x <> ${id})
+   WHERE org_id = ${orgId} AND credential_ids @> ${JSON.stringify([id])}::jsonb`);
+
+/**
+ * Gone, sealed fields and all, and detached from every browser in the same transaction. With
+ * one database (single region, and the home region) the delete and the detach commit together.
+ * Where the global database is another one, the browsers rows of other regions are not this
+ * database's: the delete commits first and this region's browsers are detached after it; a
+ * browser elsewhere keeps the id until its next attach (which drops ids that no longer exist),
+ * and a login with it answers 404 credential_not_found, as the credential is gone.
+ */
 export async function deleteCredential(auth: AuthCtx, ref: string): Promise<{ id: string; deleted: true }> {
   const r = await loadRow(auth, ref);
-  await dbGlobal.delete(t).where(and(eq(t.id, r.id), eq(t.orgId, r.orgId)));
+  if (!GLOBAL_DB_IS_SEPARATE) {
+    await dbGlobal.transaction(async (tx) => {
+      await tx.delete(t).where(and(eq(t.id, r.id), eq(t.orgId, r.orgId)));
+      await detachEverywhere(tx as unknown as { execute: typeof db.execute }, r.orgId, r.id);
+    });
+  } else {
+    await dbGlobal.delete(t).where(and(eq(t.id, r.id), eq(t.orgId, r.orgId)));
+    await detachEverywhere(db, r.orgId, r.id);
+  }
   return { id: r.id, deleted: true };
 }
 
@@ -330,17 +351,36 @@ export async function credentialIdsFor(auth: AuthCtx, refs: readonly string[]): 
 }
 
 async function browserRow(auth: AuthCtx, browserId: string) {
-  const [b] = await db.select({ id: browsers.id, credentialIds: browsers.credentialIds, deletedAt: browsers.deletedAt })
-    .from(browsers).where(and(eq(browsers.id, browserId), eq(browsers.orgId, auth.orgId))).limit(1);
+  const [b] = await db.select({
+    id: browsers.id, credentialIds: browsers.credentialIds, deletedAt: browsers.deletedAt,
+    // Whether the browser records its display (#4031's browsers.record). Read off the row as JSON,
+    // so this holds before and after that column exists.
+    record: sql<string | null>`to_jsonb(browsers.*) ->> 'record'`,
+  }).from(browsers).where(and(eq(browsers.id, browserId), eq(browsers.orgId, auth.orgId))).limit(1);
   if (!b || b.deletedAt) throw new BrowserError(404, 'not_found', 'browser not found');
   return b;
+}
+
+/** Where a typed username or code could be seen outside the page: a headful browser's display (its
+ *  live view, a screen recording), or a browser that records. Credentials are refused there. */
+export const NOT_ON_HEADFUL = () => new BrowserError(409, 'credentials_not_on_headful',
+  'credentials are not offered on headful browsers yet: the display (live view, recordings) could show the username and the code while they are typed. Use a headless browser');
+export const NOT_WITH_RECORDING = () => new BrowserError(409, 'credentials_not_with_recording',
+  'credentials are not offered on a browser that records: a recording could show the username and the code while they are typed');
+async function refuseDisplayCapture(auth: AuthCtx, browserId: string, record: string | null) {
+  if (record === 'true') throw NOT_WITH_RECORDING();
+  if ((await getBrowser(auth, browserId)).headful) throw NOT_ON_HEADFUL();
 }
 
 /** Attach credentials to a browser (by name or id); returns the browser's credential ids. */
 export async function attachCredentials(auth: AuthCtx, browserId: string, refs: readonly string[]): Promise<{ id: string; credential_ids: string[] }> {
   const b = await browserRow(auth, browserId);
+  await refuseDisplayCapture(auth, browserId, b.record);
   const add = await credentialIdsFor(auth, refs);
-  const ids = Array.from(new Set([...(b.credentialIds ?? []), ...add]));
+  // Ids of credentials deleted since (in another region's database) are dropped here.
+  const wanted = Array.from(new Set([...(b.credentialIds ?? []), ...add]));
+  const live = new Set((await dbGlobal.select({ id: t.id }).from(t).where(and(eq(t.orgId, auth.orgId), inArray(t.id, wanted)))).map((x) => x.id));
+  const ids = wanted.filter((x) => live.has(x));
   if (ids.length > MAX_PER_BROWSER) throw new BrowserError(409, 'credential_limit', `a browser has at most ${MAX_PER_BROWSER} credentials attached`);
   await db.update(browsers).set({ credentialIds: ids, updatedAt: new Date() }).where(eq(browsers.id, b.id));
   return { id: b.id, credential_ids: ids };
@@ -415,8 +455,11 @@ async function spendLogin(id: string, now = new Date()): Promise<number | null> 
 export async function loginBrowser(auth: AuthCtx, browserId: string, input: { credential: string; url?: string }): Promise<LoginResult> {
   const b = await getBrowser(auth, browserId);
   if (b.status !== 'running' || !b.sandbox_id) throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a login needs a running browser`);
+  if (b.headful) throw NOT_ON_HEADFUL();
   const row = await loadRow(auth, input.credential);
-  const attached = (await browserRow(auth, browserId)).credentialIds ?? [];
+  const br = await browserRow(auth, browserId);
+  if (br.record === 'true') throw NOT_WITH_RECORDING();
+  const attached = br.credentialIds ?? [];
   if (!attached.includes(row.id)) {
     throw new BrowserError(409, 'credential_not_attached', `credential ${row.name} is not attached to this browser; attach it first (POST /v1/browsers/${browserId}/credentials)`);
   }

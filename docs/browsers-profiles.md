@@ -190,8 +190,11 @@ The browser opens the login page in a tab of its own, types the username and the
 
 - `url` starts the login elsewhere on its origins. Without it, the login starts at `login_url`, else at the first origin.
 - `POST /v1/browsers/{id}/credentials` attaches logins to a running browser. `DELETE /v1/browsers/{id}/credentials/{name}` detaches one.
-- `PATCH /v1/browsers/credentials/{name}` changes any field. `DELETE` removes the login.
+- `PATCH /v1/browsers/credentials/{name}` changes any field. `DELETE` removes the login and detaches it from every browser.
 - An agent on the [MCP server](agents.md) calls `browser_login`. `browser_credential_list` shows it the names.
+- Logins are secrets. Storing, listing, changing and deleting them needs a key with `secrets:read` or `secrets:write`. Changing `origins` or `login_url` also needs `secrets:use`. A `browsers:write` key attaches logins and signs in with them, but cannot read or change them.
+- Headful browsers and browsers that record are refused (`credentials_not_on_headful`, `credentials_not_with_recording`). Their display could show the username and the code while they are typed. Use a headless browser that does not record.
+- Deleting your organization erases its logins.
 
 | `status` | Meaning |
 | --- | --- |
@@ -203,6 +206,8 @@ The browser opens the login page in a tab of its own, types the username and the
 | `insecure` | The page is not a secure https page. Nothing was typed. |
 
 The answer also says what was typed (`typed.username`, `typed.password`, `typed.totp`), never the values.
+
+A saved login and a [profile](#save-a-login-to-a-profile) work together. Call `login` once, then `saveProfile` into a profile. Later browsers start from the profile already signed in, and call `login` again only when the session has expired. On a browser that is still signed in, `login` usually answers `no_login_form` and types nothing.
 
 ### Keep logins safe
 
@@ -218,7 +223,7 @@ The answer also says what was typed (`typed.username`, `typed.password`, `typed.
 What a login cannot do:
 
 - A page's own script still reads what the page can, and the agent acts as the signed-in user while it drives the browser.
-- Cookies are copied, `localStorage` and `sessionStorage` are not. A site that keeps its session there is signed in only in the login's own tab, which closes. Sign in through the agent's tab and [save a profile](#save-a-login-to-a-profile) instead.
+- Only cookies are copied into the browser. A site that keeps its session in `localStorage`, `sessionStorage` or IndexedDB is signed in only in the login's own tab, which closes, so the answer says `logged_in` while the agent's tabs are not signed in. For such a site, sign in once through the agent's tab (or [hand off](browsers-manage.md#hand-off-to-a-person) to a person) and [save a profile](#save-a-login-to-a-profile). Later browsers start from the profile.
 - Passkeys, SMS and email codes are not typed. Hand those steps to a person.
 
 ## Keep profiles safe
@@ -246,6 +251,9 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `browser_profile_load_failed` | 502 | The state could not be loaded into the new browser. No browser is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `credentials_need_restricted_cdp` | 400 | A browser with logins needs `cdp_access: "restricted"`. |
+| `credentials_not_on_headful` | 400, 409 | Logins are not offered on headful browsers yet. |
+| `credentials_not_with_recording` | 400, 409 | Logins are not offered on a browser that records. |
+| `insufficient_scope` | 403 | Managing logins needs `secrets:read` or `secrets:write`. Changing `origins` or `login_url` also needs `secrets:use`. Attaching and signing in need `browsers:write`. |
 | `origin_not_allowed` | 400 | The login `url` is not https on one of the login's origins. |
 | `credential_not_found` | 404 | No such saved login in your organization. |
 | `credential_exists` | 409 | A saved login with that name already exists. |

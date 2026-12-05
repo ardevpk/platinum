@@ -355,3 +355,35 @@ module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...
   expect(posts).toEqual([]);
   expect(readdirSync(privateDir)).toEqual([]);
 }, 60_000);
+
+test.skipIf(!chrome)('a screencast of the agent\'s tab (the live view\'s and a recording\'s source) never shows the login tab', async () => {
+  const c = await hostileClient();
+  await c.stop();
+  // The agent's tab: a still red page, so every frame of it is the same image.
+  const { result: { targetId } } = await c.call('Target.createTarget', { url: 'data:text/html,<body style="margin:0;background:%23f00"></body>' });
+  const { result: { sessionId } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
+  await c.call('Page.enable', {}, sessionId);
+  await c.call('Page.bringToFront', {}, sessionId);
+  const frames: { sessionId?: string; data: string }[] = [];
+  const seen = c.received.length;
+  await c.call('Page.startScreencast', { format: 'png', everyNthFrame: 1 }, sessionId);
+  const ack = setInterval(() => {
+    for (const t of c.received.splice(seen)) {
+      const m = JSON.parse(t);
+      if (m.method !== 'Page.screencastFrame') continue;
+      frames.push({ sessionId: m.sessionId, data: m.params.data });
+      c.call('Page.screencastFrameAck', { sessionId: m.params.sessionId }, m.sessionId);
+    }
+  }, 20);
+  await Bun.sleep(500);
+  const r = await runLogin();
+  await Bun.sleep(800);
+  clearInterval(ack);
+  await c.call('Page.stopScreencast', {}, sessionId);
+  expect(r.answer.status).toBe('logged_in');
+  expect(frames.length).toBeGreaterThan(0);
+  expect(new Set(frames.map((f) => f.sessionId))).toEqual(new Set([sessionId]));
+  // One image throughout: the agent's red page, never a frame of the login form.
+  expect(new Set(frames.map((f) => f.data)).size).toBe(1);
+  c.close();
+}, 60_000);

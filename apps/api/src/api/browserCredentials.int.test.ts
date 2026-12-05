@@ -14,7 +14,7 @@ import { Hono } from 'hono';
 import { randomBytes } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, LAUNCH_DIR } from '../browsers/image';
+import { BROWSER_TEMPLATE, HEADFUL_TEMPLATE, LAUNCH_DIR } from '../browsers/image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -25,6 +25,7 @@ const execs: { sandboxId: string; cmd: string[] }[] = [];
 /** What the fake guest step answers a login with. */
 let loginAnswer: (payload: any) => object = () => ({ ok: true, status: 'logged_in', typed: { username: true, password: true, totp: true }, steps: 2, origin: 'https://shop.example.com', cookies: 3 });
 let templateId = '';
+let headfulTemplateId = '';
 
 mock.module('../compat/core/dispatch', () => ({
   internalRequestRaw: async () => { throw new Error('unused'); },
@@ -73,9 +74,9 @@ const { K, loadConfig, setConfig } = await import('../config');
 const { flushAudit } = await import('../audit');
 const { LOGIN_PACE, LOGIN_REFUSALS_MAX } = await import('../browsers/credentials');
 
-function appAs(orgId: string) {
+function appAs(orgId: string, scopes?: string[]) {
   const app = new Hono<any>();
-  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, userId: null, role: 'org' }); await next(); });
+  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: scopes ? 'key_test' : null, userId: null, role: 'org', ...(scopes ? { scopes } : {}) }); await next(); });
   app.use('/v1/browsers', browsersGate);
   app.use('/v1/browsers/*', browsersGate);
   app.route('/v1/browsers', browsersRoute);
@@ -83,8 +84,8 @@ function appAs(orgId: string) {
 }
 /** Every response body any call got: what a leak would have to be in. */
 const texts: string[] = [];
-const call = async (orgId: string, method: string, path: string, body?: unknown) => {
-  const res = await appAs(orgId).request(path, {
+const call = async (orgId: string, method: string, path: string, body?: unknown, scopes?: string[]) => {
+  const res = await appAs(orgId, scopes).request(path, {
     method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const text = await res.text();
@@ -113,6 +114,8 @@ beforeAll(async () => {
   orgB = await makeOrg(pg);
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL WHERE id = ${templateId}`;
+  headfulTemplateId = await makeTemplate(pg);
+  await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE}, org_id = NULL WHERE id = ${headfulTemplateId}`;
 });
 afterAll(async () => {
   if (!DB_READY) return;
@@ -125,7 +128,7 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
-  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  await pg`DELETE FROM templates WHERE id IN (${templateId}, ${headfulTemplateId})`;
   await pg.end();
 });
 
@@ -316,4 +319,56 @@ dbTest('login: a guest refusal maps to its code, and an error the guest wrote ne
   }
   const rows = (await auditRows(orgA)).filter((x) => x.action === 'browser.login' && x.resource_id === bid);
   expect(rows.map((x) => [x.status, x.metadata.outcome])).toEqual([['error', 'credentials_need_restricted_cdp'], ['error', 'browser_login_failed']]);
+});
+
+dbTest('deleting a credential detaches it from every browser of the org in the same transaction; an attach drops ids that are gone', async () => {
+  await setFlag(true);
+  const gone = await credential(orgA, 'shop10');
+  const kept = await credential(orgA, 'shop11');
+  const b1 = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['shop10', 'shop11'] })).body.id as string;
+  const b2 = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['shop10'] })).body.id as string;
+  expect((await call(orgA, 'DELETE', '/v1/browsers/credentials/shop10')).status).toBe(200);
+  const rows = await pg`SELECT id, credential_ids FROM browsers WHERE id IN (${b1}, ${b2}) ORDER BY id` as any[];
+  expect(Object.fromEntries(rows.map((r) => [r.id, r.credential_ids]))).toEqual({ [b1]: [kept], [b2]: [] });
+  // A browser that still names a credential deleted elsewhere (another region's database) loses it at its next attach.
+  await pg`UPDATE browsers SET credential_ids = ${pg.json([gone])} WHERE id = ${b2}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${b2}/credentials`, { credentials: ['shop11'] })).body.credential_ids).toEqual([kept]);
+  expect((await call(orgA, 'POST', `/v1/browsers/${b1}/login`, { credential: gone })).body.code).toBe('credential_not_found');
+});
+
+dbTest('changing where a password may be typed (origins, login_url) needs secrets:use beside secrets:write', async () => {
+  await setFlag(true);
+  const id = await credential(orgA, 'shop12');
+  const writeOnly = ['secrets:write'];
+  for (const body of [{ origins: ['https://evil.example.com'] }, { login_url: 'https://shop.example.com/x' }, { login_url: null }]) {
+    const r = await call(orgA, 'PATCH', `/v1/browsers/credentials/${id}`, body, writeOnly);
+    expect([r.status, r.body.code, r.body.required]).toEqual([403, 'insufficient_scope', 'secrets:use']);
+  }
+  const [row] = await pg`SELECT origins, login_url FROM browser_credentials WHERE id = ${id}` as any[];
+  expect(row).toEqual({ origins: ['https://shop.example.com'], login_url: 'https://shop.example.com/signin' });
+  expect((await call(orgA, 'PATCH', `/v1/browsers/credentials/${id}`, { password: `${PASSWORD}-3` }, writeOnly)).status).toBe(200);
+  expect((await call(orgA, 'PATCH', `/v1/browsers/credentials/${id}`, { origins: ['https://shop.example.com', 'https://login.example.com'] }, ['secrets:write', 'secrets:use'])).status).toBe(200);
+});
+
+dbTest('a display that is captured gets no credentials: headful browsers and browsers that record are refused at create, attach and login', async () => {
+  await setFlag(true);
+  await credential(orgA, 'shop13');
+  calls.length = 0;
+  const headful = await call(orgA, 'POST', '/v1/browsers', { credentials: ['shop13'], headful: true });
+  expect([headful.status, headful.body.code]).toEqual([400, 'credentials_not_on_headful']);
+  expect(calls.filter((c) => c.method === 'POST' && c.path === '/')).toEqual([]);
+  // A running headful browser (its sandbox on the headful template): no attach, no login.
+  const bid = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['shop13'] })).body.id as string;
+  const [{ sandbox_id: sid }] = await pg`SELECT sandbox_id FROM browsers WHERE id = ${bid}` as any[];
+  await pg`UPDATE sandboxes SET template_id = ${headfulTemplateId} WHERE id = ${sid}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/credentials`, { credentials: ['shop13'] })).body.code).toBe('credentials_not_on_headful');
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop13' })).body.code).toBe('credentials_not_on_headful');
+  await pg`UPDATE sandboxes SET template_id = ${templateId} WHERE id = ${sid}`;
+  // A browser that records (browsers.record, #4031's column; added here when it is not there yet).
+  await pg`ALTER TABLE browsers ADD COLUMN IF NOT EXISTS record boolean`;
+  await pg`UPDATE browsers SET record = true WHERE id = ${bid}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/credentials`, { credentials: ['shop13'] })).body.code).toBe('credentials_not_with_recording');
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop13' })).body.code).toBe('credentials_not_with_recording');
+  await pg`UPDATE browsers SET record = false WHERE id = ${bid}`;
+  expect((await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'shop13' })).body.status).toBe('logged_in');
 });

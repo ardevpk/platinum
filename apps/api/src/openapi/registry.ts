@@ -388,7 +388,8 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     description: 'A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. '
       + 'Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser\'s own login step, '
-      + 'in a tab no CDP client can see (POST /v1/browsers/{id}/login).',
+      + 'in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change '
+      + 'origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser.',
     properties: {
       id: { type: 'string', description: 'bcr_<ulid>' },
       name: { type: 'string', description: 'Unique in the organization; credentials are named by it or by id.' },
@@ -1751,7 +1752,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       credentials: {
         type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20,
         description: 'Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). '
-          + 'Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. An unknown one, 404 credential_not_found.',
+          + 'Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. Not with headful: true '
+          + '(400 credentials_not_on_headful) or a recording (400 credentials_not_with_recording): the display could show the username and the code. '
+          + 'An unknown one, 404 credential_not_found.',
       },
     },
   },

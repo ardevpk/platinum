@@ -138,3 +138,14 @@ test('the guest step takes the login as a file: its argv carries a path, never a
   expect(CREDENTIAL_GUEST_SCRIPT).toContain('try { await proveHidden(tab.targetId, ctx); r = await login(tab, p); }');
   expect(readFileSync(join(import.meta.dir, 'guest/cdp-filter.cjs'), 'utf8')).toContain(RESTRICTED_MARK);
 });
+
+test('the store is a secrets capability; attaching and signing in are browsers:write', async () => {
+  const { requiredScope, scopeAllows } = await import('../scopes');
+  const grade = (m: string, p: string) => { const r = requiredScope(m, p); return `${r.resource}:${r.action}`; };
+  expect([grade('GET', '/v1/browsers/credentials'), grade('GET', '/v1/browsers/credentials/shop'), grade('POST', '/v1/browsers/credentials'),
+    grade('PATCH', '/v1/browsers/credentials/shop'), grade('DELETE', '/v1/browsers/credentials/shop')])
+    .toEqual(['secrets:read', 'secrets:read', 'secrets:write', 'secrets:write', 'secrets:write']);
+  expect([grade('POST', '/v1/browsers/brw_1/credentials'), grade('DELETE', '/v1/browsers/brw_1/credentials/shop'), grade('POST', '/v1/browsers/brw_1/login')])
+    .toEqual(['browsers:write', 'browsers:write', 'browsers:write']);
+  expect(scopeAllows(['browsers:*'], 'secrets', 'read')).toBe(false);
+});

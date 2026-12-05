@@ -140,6 +140,14 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw new BrowserError(400, 'credentials_need_restricted_cdp',
           'credentials sign in only on a browser with cdp_access "restricted": a full CDP client can read a filled field and the request that sends it. Leave cdp_access out, or set it to "restricted"');
       }
+      // Nor where the display is captured: a headful browser's live view or a recording could show
+      // the username and the code while they are typed. `record` is #4031's create field.
+      if (credentials && input.headful) {
+        throw new BrowserError(400, 'credentials_not_on_headful', 'credentials are not offered on headful browsers yet: the display (live view, recordings) could show the username and the code while they are typed');
+      }
+      if (credentials && (parsed.data as Record<string, unknown>).record === true) {
+        throw new BrowserError(400, 'credentials_not_with_recording', 'credentials are not offered on a browser that records: a recording could show the username and the code while they are typed');
+      }
       if (credentials) input.cdp_access = 'restricted';
       const credentialIds = credentials ? await credentialIdsFor(auth, credentials) : undefined;
       // An org key is checked before anything is made: another org's or a retired one is refused here.
