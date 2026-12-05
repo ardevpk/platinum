@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-answer-at-restore",
   "pr": 4072,
-  "commit": "8ec3132f5bf5",
+  "commit": "c220d2e847b2",
   "claim": "A restored managed-proxy browser create can answer before its 1.2-1.5 s exit check, its CDP held in the guest until the check passes: 0 of 50 Playwright connects got through early.",
   "rollback": "Leave browsers.answer_at_restore off (the default) and unset limits.org_overrides[org].browserAnswerAtRestore; or revert this PR. With the flag off no hold file is written and the guest proxy's hold loop is one existsSync per upgrade.",
   "metrics": [
@@ -71,15 +71,23 @@
       "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/(fresh clone of a migrated template) mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (39 pass, 0 fail, 3 runs)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With service.ts from gh/main: 30 pass, 1 fail (no answer within 5 s while the lookup was held). With each hardening reverted alone, 38 pass, 1 fail, the failing test being that fix's own: drain, stranded-start reaper, CDP URL on a held start, 25 s cap, release retry, fallback release, late audit."
+      "without_change": "With service.ts from gh/main: 30 pass, 1 fail (no answer within 5 s while the lookup was held). Each hardening reverted alone fails its own test (38 pass, 1 fail; fallback release 37/2): drain, reaper, mint on a held start, cap, release retry, fallback drop, drop retried before the probe, audit, guarded fail, skip a silent guest, release a checked-but-held start."
     },
     {
       "id": "apps/api/src/browsers/exitStep.guard.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitStep.guard.test.ts (3 pass, 0 fail)",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/exitStep.guard.test.ts (5 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the after-answer check calling applyProxy directly instead of exitStep: 2 pass, 1 fail; with gracefulShutdown not calling drainBrowserFinishes: 2 pass, 1 fail."
+      "without_change": "An alias of applyProxy, or exitOpts built twice: 4 pass, 1 fail; failNeverReady without its ready_at guard: 4 pass, 1 fail; gracefulShutdown not calling drainBrowserFinishes: a fail."
+    },
+    {
+      "id": "apps/api/src/destructivePaths.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/destructivePaths.guard.test.ts (7 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the DESTROY(browser-stranded-start) marker: 5 pass, 2 fail; with the fail done by a bare UPDATE instead of failNeverReady: 6 pass, 1 fail; without the guard's system-delete pattern: 6 pass, 1 fail (stale registry entry)."
     },
     {
       "id": "verify/giga/checks_browsers_answer.py::browsers.answer_at_restore",
