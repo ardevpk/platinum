@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"log"
+	"os"
 	"strings"
 	"testing"
 )
@@ -18,11 +22,16 @@ func TestTemplateCaptureFreezesTheGuestAcrossTheSnapshot(t *testing.T) {
 	if freeze < 0 || pause < 0 || freeze > pause {
 		t.Fatal("snapshotTemplate must freeze the guest's filesystem before it pauses the VM")
 	}
-	refuse := capture[freeze:pause]
-	if !strings.Contains(refuse, "if quiesce == stopQuiesceRefused {") || !strings.Contains(refuse, "return nil, fmt.Errorf(") {
-		t.Fatal("a freeze that does not complete must fail the capture, not save a memory image with I/O in flight")
+	quiesce := capture[freeze:pause]
+	// Review of #4066: a guest that refused the freeze failed the capture,
+	// where main (which never froze) captured it. It degrades to main's capture.
+	if strings.Contains(quiesce, "stopQuiesceRefused") || strings.Contains(quiesce, "return nil, fmt.Errorf(") {
+		t.Fatal("a refused freeze must not fail the capture: it is captured unfrozen, as on main")
 	}
-	if !strings.Contains(capture, "FsFrozen: quiesce == stopQuiesceFrozen") {
+	if !strings.Contains(capture[:pause], "fsFrozen := templateCaptureQuiesce(sandboxID, templateName,") {
+		t.Fatal("snapshotTemplate must take its freeze verdict from templateCaptureQuiesce")
+	}
+	if !strings.Contains(capture, "FsFrozen: fsFrozen,") {
 		t.Fatal("the capture's meta must record that it was taken frozen")
 	}
 	// restoreClone delegates to restoreCloneOpts (the per-call options of a
@@ -30,6 +39,35 @@ func TestTemplateCaptureFreezesTheGuestAcrossTheSnapshot(t *testing.T) {
 	restore := funcBody(t, src, "func restoreCloneOpts(")
 	if !strings.Contains(restore, "thawFS: meta.FsFrozen") {
 		t.Fatal("a clone of a frozen capture must thaw (restoreCloneFrom's thawFS)")
+	}
+}
+
+func TestTemplateCaptureQuiesceVerdicts(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	for _, tc := range []struct {
+		name       string
+		verdict    stopQuiesce
+		err        error
+		wantFrozen bool
+		wantThaw   bool
+	}{
+		{"frozen", stopQuiesceFrozen, nil, true, false},
+		{"agent without fs_freeze", stopQuiesceUnsupported, errors.New("unknown op fs_freeze"), false, false},
+		{"refused", stopQuiesceRefused, errors.New("FIFREEZE /: device or resource busy"), false, true},
+	} {
+		logged.Reset()
+		thawed := false
+		frozen := templateCaptureQuiesce("sbx_builder", "stateful-tpl_x",
+			func() (stopQuiesce, error) { return tc.verdict, tc.err },
+			func() error { thawed = true; return nil })
+		if frozen != tc.wantFrozen || thawed != tc.wantThaw {
+			t.Fatalf("%s: frozen=%v thawed=%v, want frozen=%v thawed=%v", tc.name, frozen, thawed, tc.wantFrozen, tc.wantThaw)
+		}
+		if tc.verdict == stopQuiesceRefused && !strings.Contains(logged.String(), "capturing unfrozen") {
+			t.Fatalf("a refused freeze must be logged; got %q", logged.String())
+		}
 	}
 }
 

@@ -746,6 +746,28 @@ type snapshotMeta struct {
 	FsFrozen bool `json:"fsFrozen,omitempty"`
 }
 
+// templateCaptureQuiesce freezes a template builder's root filesystem for its
+// capture and reports whether the capture is taken frozen (its clones then
+// thaw, restoreCloneOpts). A guest that refuses the freeze is captured
+// unfrozen, as every capture was before this freeze existed, rather than
+// failing the capture: a template that cannot be built is worse than one taken
+// the old way. The refused freeze is thawed best-effort first, so a freeze that
+// landed after its RPC gave up (or one another caller left behind) does not
+// ride into a capture whose meta says it is not frozen.
+func templateCaptureQuiesce(sandboxID, templateName string, freeze func() (stopQuiesce, error), thaw func() error) bool {
+	quiesce, qerr := freeze()
+	switch quiesce {
+	case stopQuiesceFrozen:
+		return true
+	case stopQuiesceRefused:
+		log.Printf("[host-agent] template capture %s (%s): guest fs would not freeze (%v); capturing unfrozen, as before the freeze existed", templateName, sandboxID, qerr)
+		if terr := thaw(); terr != nil {
+			log.Printf("[host-agent] template capture %s (%s): fs_thaw after the refused freeze failed (%v); the guest's own %dms watchdog thaws it", templateName, sandboxID, terr, stopFreezeHoldMs)
+		}
+	}
+	return false
+}
+
 // snapshotTemplate pauses a running pool VM, takes a CH snapshot under
 // /var/platinum/data/snapshot-templates/<name>/, and copies the live rootfs into
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
@@ -821,10 +843,18 @@ func snapshotTemplate(sandboxID, templateName string, densify bool) (_ any, err 
 	// file read after it was EIO, while the sandboxes read running and node -v
 	// still answered from the captured page cache. The other host's capture of
 	// the same template, the same minute, restored fine.
-	quiesce, qerr := freezeGuestForStopSnapshot(sandboxID)
-	if quiesce == stopQuiesceRefused {
-		return nil, fmt.Errorf("capture: the guest's filesystem would not freeze (%v); a memory image with block I/O in flight restores clones with a dead disk", qerr)
-	}
+	//
+	// ROLLBACK: a capture taken frozen says so in its meta.json (fsFrozen) and
+	// only an agent that reads the field thaws its clones. An agent rolled back
+	// past it restores every clone of such a capture with its root filesystem
+	// frozen: the guest's own fs_freeze watchdog, held in the captured memory,
+	// thaws each clone up to stopFreezeHoldMs (60 s) after it resumes, and until
+	// then its writes block (the old agent's clone-hygiene identity step, a
+	// write, waits out its own ~25 s budget first). Recapture those templates,
+	// or roll forward, after such a rollback.
+	fsFrozen := templateCaptureQuiesce(sandboxID, templateName,
+		func() (stopQuiesce, error) { return freezeGuestForStopSnapshot(sandboxID) },
+		func() error { return thawGuestFS(sandboxID) })
 
 	start := time.Now()
 	if out, perr := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); perr != nil {
@@ -853,7 +883,7 @@ func snapshotTemplate(sandboxID, templateName string, densify bool) (_ any, err 
 		Name: templateName, GuestIP: v.ip, GuestMac: v.mac,
 		RamMb: 0, Cpu: 0, // filled if caller passes them via cmd payload
 		BuiltAt:  time.Now().UTC().Format(time.RFC3339),
-		FsFrozen: quiesce == stopQuiesceFrozen,
+		FsFrozen: fsFrozen,
 	}
 	mb, _ := json.Marshal(meta)
 	_ = os.WriteFile(filepath.Join(snapDir, "meta.json"), mb, 0644)
