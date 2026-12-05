@@ -532,7 +532,14 @@ func (v *Volume) flushLocked(n *Node) error {
 		o.Cond = "absent"
 	}
 	size := wb.size
-	w, err := v.api.Put(v.ctx, a.Path, size, func() (io.Reader, error) { return io.NewSectionReader(wb.f, 0, size), nil }, o)
+	var w *Written
+	err := errNoMultipart
+	if size > multipartMin {
+		w, err = v.api.PutMultipart(v.ctx, a.Path, size, func(off, n int64) io.Reader { return io.NewSectionReader(wb.f, off, n) }, o)
+	}
+	if errors.Is(err, errNoMultipart) {
+		w, err = v.api.Put(v.ctx, a.Path, size, func() (io.Reader, error) { return io.NewSectionReader(wb.f, 0, size), nil }, o)
+	}
 	if err != nil {
 		backoff := 2 * time.Second
 		if !wb.retryAt.IsZero() {
@@ -917,7 +924,9 @@ func (v *Volume) SetAttr(n *Node, mode *uint32, size *int64, mtime *time.Time) e
 	if mode != nil && a.Type != "symlink" && *mode&0o7777 != a.Mode && *mode&0o7777 != 0 {
 		m = *mode & 0o7777
 	}
-	if mtime != nil {
+	// An mtime the node already has changes nothing (an NFS client sets
+	// atime and resends the mtime it holds).
+	if mtime != nil && mtime.UnixMilli() != a.Mtime.UnixMilli() {
 		ms = mtime.UnixMilli()
 	}
 	if m == 0 && ms <= 0 {

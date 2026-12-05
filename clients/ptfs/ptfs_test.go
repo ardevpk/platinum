@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/url"
 	"strings"
 	"sync"
 	"syscall"
@@ -573,5 +574,51 @@ func TestFolderMtimeMovesWhenItsEntriesChange(t *testing.T) {
 	v.Refresh()
 	if !v.tree.Attr(v.tree.Root).Mtime.After(before) {
 		t.Fatal("the root's mtime did not move when a file appeared (an NFS client would keep its old listing)")
+	}
+}
+
+func TestLargeFileGoesUpInPartsWithItsMode(t *testing.T) {
+	f := newFakeVol("sharedfs")
+	f.s3 = true
+	v, _ := mountFake(t, f, live)
+	big := bytes.Repeat([]byte("abcdefghij"), (multipartMin+3*partSize/2)/10) // 2.5 parts past the threshold
+	_, h, _ := v.Create(v.tree.Root, "big file.bin", 0o755, false)
+	h.WriteAt(big, 0)
+	if err := h.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	if got, _ := f.Get("/big file.bin"); got != string(big) {
+		t.Fatalf("volume has %d bytes, want %d", len(got), len(big))
+	}
+	if want := int64((len(big) + partSize - 1) / partSize); f.partPuts.Load() != want || f.puts.Load() != 0 {
+		t.Fatalf("%d parts and %d whole PUTs, want %d parts", f.partPuts.Load(), f.puts.Load(), want)
+	}
+	if f.Mode("/big file.bin") != 0o755 {
+		t.Fatalf("mode %o", f.Mode("/big file.bin"))
+	}
+	a := v.tree.Attr(v.tree.Lookup("/big file.bin"))
+	if a.Version == "" || a.At == "" {
+		t.Fatalf("after upload: %+v", a)
+	}
+}
+
+func TestLargeFileWithoutTheS3APIIsOnePut(t *testing.T) {
+	f := newFakeVol("sharedfs") // no S3 API: the credential call is a 404
+	v, _ := mountFake(t, f, live)
+	big := bytes.Repeat([]byte("x"), multipartMin+1)
+	write(t, v, "/big", string(big))
+	write(t, v, "/big2", string(big))
+	if got, _ := f.Get("/big"); len(got) != len(big) || f.puts.Load() != 2 {
+		t.Fatalf("%d bytes, %d PUTs", len(got), f.puts.Load())
+	}
+}
+
+func TestSigV4Encoding(t *testing.T) {
+	if got := objectPath("/v1/s3", "my-vol", "/a b/c+d(1)~.txt"); got != "/v1/s3/my-vol/a%20b/c%2Bd%281%29~.txt" {
+		t.Fatalf("path %s", got)
+	}
+	if got := canonicalQuery(url.Values{"uploadId": {"x/y"}, "partNumber": {"2"}, "uploads": {""}}); got != "partNumber=2&uploadId=x%2Fy&uploads=" {
+		t.Fatalf("query %s", got)
 	}
 }

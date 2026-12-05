@@ -10,7 +10,7 @@ SMALL=${SMALL:-500}; BIG_MB=${BIG_MB:-1024}; RUN=bench-$$
 now() { python3 -c 'import time;print(time.time())'; }
 since() { python3 -c "import sys,time;print('%.3f'%(time.time()-float(sys.argv[1])))" "$1"; }
 rate() { python3 -c "import sys;print('%.1f'%(float(sys.argv[1])/float(sys.argv[2])))" "$1" "$2"; }
-wait_for() { for _ in $(seq 1 600); do if eval "$1"; then return 0; fi; sleep 0.05; done; return 1; }
+wait_for() { for _ in $(seq 1 "${WAIT_TICKS:-600}"); do if eval "$1"; then return 0; fi; sleep 0.05; done; return 1; }
 mkdir -p "$A/$RUN/small"
 head -c 4096 /dev/urandom > /tmp/ptfs-bench-4k
 
@@ -27,7 +27,7 @@ echo "BENCH ls_l_${SMALL}_files ${s} s ($n lines)"
 
 t=$(now); dd if=/dev/zero of="$A/$RUN/big.bin" bs=1048576 count="$BIG_MB" 2>/dev/null; s=$(since "$t")
 echo "BENCH seq_write_${BIG_MB}MiB $(rate "$BIG_MB" "$s") MiB/s (dd + upload on close, ${s}s)"
-t=$(now); wait_for "python3 -c 'import os,sys;sys.exit(os.path.getsize(sys.argv[1])!=int(sys.argv[2]))' '$B/$RUN/big.bin' $((BIG_MB*1048576)) 2>/dev/null"; s=$(since "$t")
+t=$(now); WAIT_TICKS=12000 wait_for "python3 -c 'import os,sys;sys.exit(os.path.getsize(sys.argv[1])!=int(sys.argv[2]))' '$B/$RUN/big.bin' $((BIG_MB*1048576)) 2>/dev/null"; s=$(since "$t")
 echo "BENCH seq_write_until_on_B ${s} s (after A's close returned, until B lists the full size)"
 t=$(now); dd if="$B/$RUN/big.bin" of=/dev/null bs=1048576 2>/dev/null; s=$(since "$t")
 echo "BENCH seq_read_cold_${BIG_MB}MiB $(rate "$BIG_MB" "$s") MiB/s (B, empty cache, ${s}s)"

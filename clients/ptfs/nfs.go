@@ -218,6 +218,12 @@ func (b billyFS) Chtimes(p string, _ time.Time, mtime time.Time) error {
 	if err != nil {
 		return err
 	}
+	// "Set to the server's time" right after a create or write (what a
+	// macOS client sends with a mkdir or a create): the node's mtime is
+	// already now, and a call to say so again would double every create.
+	if near := func(t time.Time) bool { d := time.Since(t); return d < 2*time.Second && d > -2*time.Second }; near(mtime) && near(b.v.tree.Attr(n).Mtime) {
+		return nil
+	}
 	return pathErr("chtimes", p, b.v.SetAttr(n, nil, nil, &mtime))
 }
 

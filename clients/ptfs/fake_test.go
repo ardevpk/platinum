@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -31,6 +32,9 @@ type fakeVol struct {
 	fail429 atomic.Int64
 
 	reads, puts, lists, heads atomic.Int64
+	s3                        bool // serves the S3 API's multipart upload
+	parts                     map[string]map[int][]byte
+	partPuts                  atomic.Int64
 	calls                     []string // method + route of every write
 }
 
@@ -158,7 +162,7 @@ func (f *fakeVol) entryOut(p string, e *fent) map[string]any {
 }
 
 func (f *fakeVol) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer k" {
+	if !strings.HasPrefix(r.URL.Path, "/v1/s3/") && r.Header.Get("Authorization") != "Bearer k" {
 		writeErr(w, 401, "unauthorized")
 		return
 	}
@@ -166,6 +170,10 @@ func (f *fakeVol) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.fail429.Add(-1)
 		w.Header().Set("Retry-After", "0")
 		writeErr(w, 429, "too_many_requests")
+		return
+	}
+	if f.s3 && (r.URL.Path == "/v1/volumes/s3-credentials" || strings.HasPrefix(r.URL.Path, "/v1/s3/")) {
+		f.serveS3(w, r)
 		return
 	}
 	route := strings.TrimPrefix(r.URL.Path, "/v1/volumes/vol")
@@ -467,4 +475,58 @@ func startServer(t *testing.T, h http.Handler) string {
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+// serveS3: the multipart calls of the volume S3 API, as volumeS3.ts answers
+// them (signatures are the real API's to check: e2e covers them).
+func (f *fakeVol) serveS3(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1/volumes/s3-credentials" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_key_id": "pt_live_x", "secret_access_key": "s", "endpoint": "http://" + r.Host + "/v1/s3", "region": "auto"})
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=pt_live_x/") {
+		w.WriteHeader(403)
+		return
+	}
+	key := "/" + strings.TrimPrefix(r.URL.EscapedPath(), "/v1/s3/vol/")
+	key, _ = url.PathUnescape(key)
+	q := r.URL.Query()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.parts == nil {
+		f.parts = map[string]map[int][]byte{}
+	}
+	switch {
+	case r.Method == "POST" && q.Has("uploads"):
+		id := fmt.Sprintf("up%d", len(f.parts)+1)
+		f.parts[id] = map[int][]byte{}
+		fmt.Fprintf(w, "<InitiateMultipartUploadResult><UploadId>%s</UploadId></InitiateMultipartUploadResult>", id)
+	case r.Method == "PUT" && q.Has("uploadId"):
+		f.partPuts.Add(1)
+		n, _ := strconv.Atoi(q.Get("partNumber"))
+		b, _ := io.ReadAll(r.Body)
+		f.parts[q.Get("uploadId")][n] = b
+		w.Header().Set("ETag", fmt.Sprintf(`"etag%d-%d"`, n, len(b)))
+	case r.Method == "POST" && q.Has("uploadId"):
+		parts := f.parts[q.Get("uploadId")]
+		var all []byte
+		for i := 1; i <= len(parts); i++ {
+			all = append(all, parts[i]...)
+		}
+		var ver string
+		f.edit(func(st map[string]*fent) error {
+			f.mkdirs(st, path.Dir(key))
+			f.nextVer++
+			ver = fmt.Sprintf("v%d", f.nextVer)
+			st[key] = &fent{typ: "file", data: all, mode: 0o644, mtime: 5000, version: ver}
+			return nil
+		})
+		f.calls = append(f.calls, "S3 complete")
+		fmt.Fprintf(w, "<CompleteMultipartUploadResult><Key>%s</Key><ETag>&quot;%s&quot;</ETag></CompleteMultipartUploadResult>", key, ver)
+	case r.Method == "DELETE":
+		delete(f.parts, q.Get("uploadId"))
+		w.WriteHeader(204)
+	default:
+		w.WriteHeader(501)
+	}
 }

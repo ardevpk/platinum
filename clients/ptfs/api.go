@@ -31,6 +31,7 @@ type API struct {
 	// may start 4x as often as other calls (20/s would cap a read at 80 MiB/s).
 	bulk *time.Ticker
 	ua   string
+	s3   s3State // large files' multipart uploads (s3.go)
 }
 
 func NewAPI(base, key, volume string, concurrency int, ratePerSec float64) *API {
@@ -120,10 +121,12 @@ func retryable(resp *http.Response) bool {
 // non-nil response. attempts reports how many times it was sent, so a
 // caller can tell "removed by my earlier attempt" from "never there".
 func (a *API) do(ctx context.Context, method, u string, hdr http.Header, b body) (*http.Response, int, error) {
-	return a.doPaced(ctx, a.tick, method, u, hdr, b)
+	return a.doPaced(ctx, a.tick, method, u, hdr, b, nil)
 }
 
-func (a *API) doPaced(ctx context.Context, tick *time.Ticker, method, u string, hdr http.Header, b body) (*http.Response, int, error) {
+// doPaced is do on a given pacer; sign, when set, authorizes each attempt
+// in place of the bearer key (the S3 API's SigV4).
+func (a *API) doPaced(ctx context.Context, tick *time.Ticker, method, u string, hdr http.Header, b body, sign func(*http.Request)) (*http.Response, int, error) {
 	var last error
 	attempt := 0
 	for ; attempt < 6; attempt++ {
@@ -161,8 +164,12 @@ func (a *API) doPaced(ctx context.Context, tick *time.Ticker, method, u string, 
 		for k, v := range hdr {
 			req.Header[k] = v
 		}
-		req.Header.Set("Authorization", "Bearer "+a.key)
 		req.Header.Set("User-Agent", a.ua)
+		if sign != nil {
+			sign(req)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+a.key)
+		}
 		resp, err := a.hc.Do(req)
 		<-a.sem
 		wait := time.Duration(250<<attempt) * time.Millisecond
@@ -199,6 +206,9 @@ func readErr(resp *http.Response) error {
 		Msg   string `json:"message"`
 	}
 	_ = json.Unmarshal(b, &j)
+	if j.Code == "" {
+		j.Code, j.Msg = s3ErrCode(b)
+	}
 	msg := j.Msg
 	if msg == "" {
 		msg = j.Error
@@ -330,7 +340,7 @@ func (a *API) Read(ctx context.Context, at, path string, off, n int64) (b []byte
 		h.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+n-1))
 		tick = a.bulk
 	}
-	resp, _, err := a.doPaced(ctx, tick, "GET", a.volPath("/files/content?"+q.Encode()), h, nil)
+	resp, _, err := a.doPaced(ctx, tick, "GET", a.volPath("/files/content?"+q.Encode()), h, nil, nil)
 	if err != nil {
 		if codeOf(err) == "range_not_satisfiable" {
 			return nil, "", nil
