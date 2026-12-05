@@ -94,6 +94,21 @@ test('a sandbox that stays coming up past the wait is refused, and no command ru
   expect(execs).toBe(0);
 });
 
+test('a coming-up sandbox that stops during the wait is refused with the state it reached', async () => {
+  selectQueue = [
+    [row('sbx_cu6', 'resuming')],
+    [{ state: 'resuming', deletedAt: null }],
+    [{ state: 'stopped', deletedAt: null }],
+    [row('sbx_cu6', 'stopped')],
+  ];
+  const r = await exec('sbx_cu6');
+  const body = await r.json() as any;
+  expect(r.status).toBe(409);
+  expect(body.code).toBe('sandbox_not_running');
+  expect(body.state).toBe('stopped');                     // was "resuming": the state the call arrived in
+  expect(execs).toBe(0);
+});
+
 test('a coming-up sandbox deleted during the wait is a 404', async () => {
   selectQueue = [[row('sbx_cu4', 'resuming')], [{ state: 'resuming', deletedAt: new Date() }]];
   const r = await exec('sbx_cu4');

@@ -7926,11 +7926,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state !== 'running' && COMING_UP_STATES.has(sbx.state) && execWaitComingUpEnabled(auth.orgId)) {
       const reached = await waitComingUp(id, Math.min(comingUpWaitMs(), Math.max(0, budget.remainingMs() - COMING_UP_RESERVE_MS)));
       if (reached === null) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-      if (reached === 'running') {
-        invalidateSbx(id);
-        ({ sbx, auth, id } = await loadSbxCached(c));
-        if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-      }
+      // The cached row still says the state the call arrived in.
+      invalidateSbx(id);
+      // Any other state is the one the wait read, not the one the call came in
+      // with (a sandbox that went resuming -> stopped reported "resuming").
+      if (reached !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: reached }, 409);
+      ({ sbx, auth, id } = await loadSbxCached(c));
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
