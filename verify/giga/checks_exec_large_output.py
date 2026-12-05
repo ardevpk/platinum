@@ -2,11 +2,11 @@
 orgExecOutputMaxBytes, docs/exec.md "More output for one organization").
 
 A benchmark client reads a file with one exec, `base64 < file`: a 64 MB file is ~85 MiB of stdout, and
-every read of 16 MB or more answered 413 output_too_large. With execOutputMaxMiB 192 the control plane
+every read of 16 MB or more answered 413 output_too_large. With execOutputMaxMiB 256 the control plane
 asks the host agent (x-pt-max-reply-bytes) and the guest (max_output_bytes) for that cap, and streams the
 reply out without parsing it.
 
-The check sets the run's org to 192 with the operator key (meta.admin_key_file), waits for every control
+The check sets the run's org to 256 with the operator key (meta.admin_key_file), waits for every control
 plane to load it, writes 64 MiB of random bytes in one sandbox, reads them back with `base64 < /tmp/f`,
 and holds the decoded bytes to the guest's own sha256sum. The org's previous value is put back. Other
 checks of the org are not affected: its small commands reserve nothing. Skips without the key, and when
@@ -24,7 +24,7 @@ from core import Fail, Skip, check, request_pause
 
 SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
 FIELD = "execOutputMaxMiB"
-CAP_MIB = 192
+CAP_MIB = 256
 FILE_BYTES = 64 * 1024 * 1024
 MiB = 1024 * 1024
 
@@ -47,7 +47,7 @@ def _patch(ctx, admin, org, body):
 
 @check("exec.large_output_per_org", "exec", kind="correctness", cost="light", needs=("fleet",))
 def large_output_per_org(ctx):
-    """With execOutputMaxMiB 192 on the org, `base64 < /tmp/f` of a 64 MiB file comes back whole in one exec
+    """With execOutputMaxMiB 256 on the org, `base64 < /tmp/f` of a 64 MiB file comes back whole in one exec
     (~85 MiB of stdout) and decodes to the guest's bytes: same length, same sha256."""
     admin = _admin_key(ctx)
     if not admin:

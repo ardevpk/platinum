@@ -41,7 +41,7 @@ const (
 	// maxLargeReplyBytes is the most any call gets, whatever it asks for. The
 	// CP's EXEC_REPLY_CEILING_BYTES and the guest's execOutputCeilingBytes hold
 	// the same number.
-	maxLargeReplyBytes = 192 * 1024 * 1024
+	maxLargeReplyBytes = 256 * 1024 * 1024
 	// replyCapHeader names one call's cap, in bytes (CP: invmAgent.ts rpcJSONViaProxy).
 	replyCapHeader = "X-Pt-Max-Reply-Bytes"
 )
@@ -62,7 +62,7 @@ func newReplyBudget(limit int64) *replyBudget {
 // A large frame admitted to the budget must keep coming: a guest that sends
 // less than largeFrameMinBytesPerS once largeFrameRateWindow has passed, or
 // nothing for a whole window, is cut (502) and its budget released. Without
-// it, a guest that declares 192 MiB and trickles it pins that much of the host's
+// it, a guest that declares 256 MiB and trickles it pins that much of the host's
 // budget for the whole exec deadline (305 s). Variables so a test can shorten them.
 var (
 	largeFrameMinBytesPerS = int64(1 << 20)

@@ -279,7 +279,7 @@ type WriterOpts = { minBytesPerS?: number; windowMs?: number; now?: () => number
  * one at a time as the client takes them; never a copy. A client that takes
  * too little over EXEC_REPLY_RATE_WINDOW_MS (or nothing: gone, or a response
  * built and never sent) gets `onSlow` once: the caller cuts the response and
- * releases the reply, which would otherwise hold up to 192 MiB of the budget
+ * releases the reply, which would otherwise hold up to 256 MiB of the budget
  * for as long as the connection stays open.
  *
  * "Too little" is the floor (EXEC_REPLY_MIN_BYTES_PER_S) over the window less

@@ -70,7 +70,7 @@ const HOST_REPLY_BUDGET_NOT_RUN = /\bnot run\b/;
  * EXEC_OUTPUT_MAX_MIB, the host agent's maxLargeReplyBytes and the guest's
  * execOutputCeilingBytes hold the same number.
  */
-export const EXEC_REPLY_CEILING_BYTES = 192 * 1024 * 1024;
+export const EXEC_REPLY_CEILING_BYTES = 256 * 1024 * 1024;
 
 /**
  * An exec reply over 16 MiB, for an org allowed one (execInvmLargeReply): the

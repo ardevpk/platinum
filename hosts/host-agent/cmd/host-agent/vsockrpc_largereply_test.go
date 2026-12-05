@@ -173,3 +173,64 @@ func TestRelayFramedReplyCutsAGuestThatTricklesALargeFrame(t *testing.T) {
 		t.Fatalf("budget still holds %d (+%d waiting) after the cut", held, waiting)
 	}
 }
+
+// discardWriter keeps the status and counts the body, so a test can relay a
+// frame of hundreds of MiB without a second copy of it.
+type discardWriter struct {
+	h    http.Header
+	code int
+	n    int64
+}
+
+func (d *discardWriter) Header() http.Header {
+	if d.h == nil {
+		d.h = http.Header{}
+	}
+	return d.h
+}
+func (d *discardWriter) WriteHeader(c int) {
+	if d.code == 0 {
+		d.code = c
+	}
+}
+func (d *discardWriter) Write(p []byte) (int, error) {
+	if d.code == 0 {
+		d.code = http.StatusOK
+	}
+	d.n += int64(len(p))
+	return len(p), nil
+}
+
+// The largest read measured: `base64 < f` of a 128 MiB base64-text file is
+// 241,748,892 bytes of stdout, a 244,888,525-byte frame (~233.5 MiB) once
+// each newline is escaped. Under the 256 MiB ceiling it passes whole.
+func TestRelayFramedReplyPassesTheLargestReadMeasured(t *testing.T) {
+	const n = 244_888_525
+	relaySide, guestSide := net.Pipe()
+	defer relaySide.Close()
+	go func() {
+		defer guestSide.Close()
+		hdr := make([]byte, 4)
+		binary.BigEndian.PutUint32(hdr, n)
+		if _, err := guestSide.Write(hdr); err != nil {
+			return
+		}
+		chunk := bytes.Repeat([]byte{'A'}, 1<<20)
+		for left := n; left > 0; {
+			k := min(left, len(chunk))
+			if _, err := guestSide.Write(chunk[:k]); err != nil {
+				return
+			}
+			left -= k
+		}
+	}()
+	w := &discardWriter{}
+	budget := newReplyBudget(512 * testMiB)
+	relayFramedReply(context.Background(), w, relaySide, "sbx_x", maxLargeReplyBytes, true, budget)
+	if w.code != http.StatusOK || w.n != 4+n {
+		t.Fatalf("a %d-byte frame under the %d-byte ceiling: %d, %d bytes relayed", n, maxLargeReplyBytes, w.code, w.n)
+	}
+	if held, waiting, _ := budget.usage(); held != 0 || waiting != 0 {
+		t.Fatalf("budget still holds %d (+%d waiting)", held, waiting)
+	}
+}

@@ -2,7 +2,7 @@ package main
 
 // exec with a reply cap (req.MaxOutputBytes), for an org the control plane
 // allows more than 16 MiB of output (apps/api/src/config.ts
-// orgExecOutputMaxBytes, up to 192 MiB). Without the field exec captures and
+// orgExecOutputMaxBytes, up to 256 MiB). Without the field exec captures and
 // answers exactly as it always has.
 //
 // With it:
@@ -33,7 +33,7 @@ import (
 // execOutputCeilingBytes is the most any exec reply holds, whatever it asks
 // for. The control plane's EXEC_REPLY_CEILING_BYTES and the host agent's
 // maxLargeReplyBytes hold the same number.
-const execOutputCeilingBytes = 192 * 1024 * 1024
+const execOutputCeilingBytes = 256 * 1024 * 1024
 
 // execChunkBytes is one capture chunk. A variable so a test can make chunk
 // boundaries fall everywhere.

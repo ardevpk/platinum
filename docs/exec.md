@@ -110,11 +110,11 @@ Output over 16 MiB fails the call, but the command has already run, so sending t
 
 ### More output for one organization
 
-Platinum can raise the output cap of `exec` for one organization, up to 192 MiB. An operator sets `execOutputMaxMiB` on the organization, from 17 to 192. Every other organization keeps 16 MiB.
+Platinum can raise the output cap of `exec` for one organization, up to 256 MiB. An operator sets `execOutputMaxMiB` on the organization, from 17 to 256. Every other organization keeps 16 MiB.
 
 The higher cap applies to `exec` only. `run-code`, `files` replies and managed process logs keep their limits. Output over the organization's cap fails with `413 output_too_large`, and `max_bytes` holds that cap.
 
-Large replies share a memory budget on each control plane and host. One organization holds at most half of it, and at most two large results at once. Results of 16 MiB or less never count. When there is no room, the call fails with `503 exec_output_budget_exhausted`. `command_ran: false` means the command did not run, so send it again after `Retry-After`.
+Large replies share a memory budget on each control plane and host. One organization holds at most half of it, or its own limit when that is larger, and at most two large results at once. Results of 16 MiB or less never count. When there is no room, the call fails with `503 exec_output_budget_exhausted`. `command_ran: false` means the command did not run, so send it again after `Retry-After`.
 
 Read a large result at 1 MiB/s or faster. A client that reads less than 26 MiB in 30 s is cut off, and the result is lost.
 
@@ -204,7 +204,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 | Limit | Value |
 | --- | --- |
 | `timeout_ms` | Default 30000. Accepted 100 to 3600000, applied up to about 85 s, or 290000 with [long commands](#run-a-command-for-up-to-290-s) |
-| Output per call | 16 MiB of `stdout` and `stderr` together, or the organization's `execOutputMaxMiB` (up to 192 MiB) |
+| Output per call | 16 MiB of `stdout` and `stderr` together, or the organization's `execOutputMaxMiB` (up to 256 MiB) |
 | `run-code` code | 1 MiB |
 | Code sent to a `context` | 64 KiB |
 | Calls per sandbox | 50 per second, bursts of 100, shared with managed processes |

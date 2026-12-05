@@ -1,5 +1,5 @@
 // One org's /exec output cap (config.ts orgExecOutputMaxBytes): execOutputMaxMiB
-// in limits.org_overrides, 17..192 MiB. Every org without it gets 16 MiB, the
+// in limits.org_overrides, 17..256 MiB. Every org without it gets 16 MiB, the
 // cap /exec has always had.
 import { expect, test } from 'bun:test';
 import {
@@ -8,7 +8,7 @@ import {
 
 const MiB = 1024 * 1024;
 
-test('unset, at most 16, or not a number: 16 MiB; set: that many MiB, clamped to 192', () => {
+test('unset, at most 16, or not a number: 16 MiB; set: that many MiB, clamped to 256', () => {
   __setConfigValueForTest('limits.org_overrides', {
     big: { execOutputMaxMiB: 192 }, mid: { execOutputMaxMiB: 64 }, low: { execOutputMaxMiB: 16 }, zero: { execOutputMaxMiB: 0 },
     huge: { execOutputMaxMiB: 4096 }, other: { mutBurst: 200 },
@@ -20,7 +20,7 @@ test('unset, at most 16, or not a number: 16 MiB; set: that many MiB, clamped to
   expect(orgExecOutputMaxBytes('mid')).toBe(64 * MiB);
   expect(orgExecOutputMaxBytes('low')).toBe(16 * MiB);
   expect(orgExecOutputMaxBytes('zero')).toBe(16 * MiB);
-  expect(orgExecOutputMaxBytes('huge')).toBe(192 * MiB);
+  expect(orgExecOutputMaxBytes('huge')).toBe(256 * MiB);
   __setConfigValueForTest('limits.org_overrides', {});
 });
 
@@ -32,12 +32,12 @@ test('a tier never carries it', () => {
   __setConfigValueForTest('limits.tiers', undefined);
 });
 
-test('the stored map types it, and the admin PATCH takes only an integer from 17 to 192', async () => {
-  expect([EXEC_OUTPUT_MIN_MIB, EXEC_OUTPUT_MAX_MIB]).toEqual([17, 192]);
+test('the stored map types it, and the admin PATCH takes only an integer from 17 to 256', async () => {
+  expect([EXEC_OUTPUT_MIN_MIB, EXEC_OUTPUT_MAX_MIB]).toEqual([17, 256]);
   expect(validateOrgOverrides({ o: { execOutputMaxMiB: 192 } })).toBeNull();
   expect(validateOrgOverrides({ o: { execOutputMaxMiB: 'lots' } })).toContain('execOutputMaxMiB');
   expect(validateOrgOverrides({ o: { execOutputMaxMiB: 20.5 } })).toContain('execOutputMaxMiB');
-  for (const v of [16, 193, 20.5, 0, -1, '64', true, null]) {
-    await expect(patchOrgOverride('org_x', { set: { execOutputMaxMiB: v } }, 'test')).rejects.toThrow('set.execOutputMaxMiB must be an integer from 17 to 192');
+  for (const v of [16, 257, 20.5, 0, -1, '64', true, null]) {
+    await expect(patchOrgOverride('org_x', { set: { execOutputMaxMiB: v } }, 'test')).rejects.toThrow('set.execOutputMaxMiB must be an integer from 17 to 256');
   }
 });

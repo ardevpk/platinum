@@ -118,7 +118,7 @@ beforeAll(async () => {
       const body = guestReply();
       const asked = Number(req.headers['x-pt-max-reply-bytes']);
       const named = hostMode === 'new' && Number.isSafeInteger(asked) && asked > 16 * MiB;
-      const cap = named ? Math.min(asked, 192 * MiB) : 16 * MiB;
+      const cap = named ? Math.min(asked, 256 * MiB) : 16 * MiB; // vsockrpc_largereply.go maxLargeReplyBytes
       if (body.length > cap) {
         res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
         return res.end(`oversized framed reply ${body.length}${named ? ` > ${cap}` : ''}\n`);
@@ -162,45 +162,98 @@ const USUAL_413 = {
   max_bytes: 16 * MiB,
 };
 
-// Peak memory of one 171 MiB reply through the real path (fetch from the host,
-// the budgeted frame, the spliced answer read out by a client), Linux only: the
-// high-water mark is reset with /proc/self/clear_refs. Measured: +215 MiB.
-// Out of owned 64 KiB copies (releaseOnSettle's default) it was +363 MiB; in a
-// process holding only the frame, parsing and re-serializing it (the small
-// path's c.json) peaked at 707 MiB of RSS against 204 MiB spliced.
+// ── the largest read measured ─────────────────────────────────────────────
+// A file is read with `[ -f p ] || exit 2; base64 < p` (GNU base64, 76-column
+// lines). The largest test file is itself base64 text (178,956,972 bytes), so
+// one exec returns 241,748,892 bytes of stdout: 3,139,596 lines of 76 + "\n",
+// 244,888,488 bytes once each "\n" is escaped, a 244,888,525-byte frame
+// (~233.5 MiB). Built here, never a fixture.
+const enc8 = (t: string) => new TextEncoder().encode(t);
+/** The guest's frame for `base64 < f` with `stdoutBytes` of output: full 76-column lines, then a partial one. */
+function base64TextReply(stdoutBytes: number): Uint8Array {
+  const pre = enc8('{"ok":true,"stdout":"');
+  const post = enc8('","exit_code":0}');
+  const lines = Math.floor(stdoutBytes / 77);
+  const tail = stdoutBytes - lines * 77;               // the last line's characters, no newline
+  const body = lines * 78 + tail;                        // each "\n" is two bytes, escaped
+  const out = new Uint8Array(pre.length + body + post.length);
+  out.set(pre);
+  const o = pre.length;
+  for (let i = 0; i < 76; i++) out[o + i] = 65 + (i % 26);
+  out[o + 76] = 0x5c; out[o + 77] = 0x6e;               // \n
+  for (let filled = 78; filled < lines * 78;) {         // double the filled run
+    const n = Math.min(filled, lines * 78 - filled);
+    out.copyWithin(o + filled, o, o + n);
+    filled += n;
+  }
+  out.fill(0x51, o + lines * 78, o + body);
+  out.set(post, o + body);
+  return out;
+}
+/** A reply whose frame is exactly `frameBytes`. */
+function base64TextFrame(frameBytes: number): Uint8Array {
+  const body = frameBytes - 37;                          // the frame less its fixed JSON
+  const lines = Math.floor(body / 78);
+  return base64TextReply(lines * 77 + (body - lines * 78));
+}
+
+// Peak memory and wall time of that reply through the real path (fetch from
+// the host, the validated and budgeted frame, the spliced answer read out by a
+// client), Linux only: the high-water mark is reset with /proc/self/clear_refs.
+// First in the file, while the process has not yet held (and freed) other
+// large replies. Parse plus c.json of a 171 MiB frame, in a process holding
+// only it, peaked at 707 MiB of RSS.
 const canMeasure = (() => { try { writeFileSync('/proc/self/clear_refs', '5'); return true; } catch { return false; } })();
-// First in the file, while the process has not yet held (and freed) other large replies.
-test.skipIf(!canMeasure)('a 171 MiB reply costs this process about its own size, not ~4x', async () => {
+test('the largest read measured (241,748,892 bytes of stdout, a 233.5 MiB frame) passes whole under a 256 MiB cap', async () => {
   const { readFileSync } = await import('node:fs');
-  const kib = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(readFileSync('/proc/self/status', 'utf8'))![1]) * 1024;
-  setOrgMiB(192);
-  const frame = stdoutReply(171 * MiB);
+  const status = (k: string) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(readFileSync('/proc/self/status', 'utf8'))![1]) * 1024;
+  setOrgMiB(256);
+  const frame = base64TextReply(241_748_892);
+  expect(frame.length).toBe(244_888_525);
   guestReply = () => frame;
   const want = new Bun.CryptoHasher('sha256');
   want.update('{"result":'); want.update(frame); want.update('}');
   const wantSha = want.digest('hex');
   Bun.gc(true);
-  const base = kib('VmRSS');
-  writeFileSync('/proc/self/clear_refs', '5');
+  const base = canMeasure ? status('VmRSS') : 0;
+  if (canMeasure) writeFileSync('/proc/self/clear_refs', '5');
+  const t0 = performance.now();
   selectQueue = Array.from({ length: 8 }, () => [SBX]);
-  const res = await app.request('/sbx_big/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', 'base64 < /tmp/f'], timeout_ms: 60000 }) });
+  const res = await app.request('/sbx_big/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', '[ -f /tmp/f ] || exit 2; base64 < /tmp/f'], timeout_ms: 60000 }) });
   expect(res.status).toBe(200);
   const got = new Bun.CryptoHasher('sha256');
   let n = 0;
   for await (const c of res.body as any) { got.update(c); n += c.length; }
-  const peak = kib('VmHWM') - base;
-  console.log(`[exec-large] reply ${frame.length} B (${(frame.length / MiB).toFixed(1)} MiB): peak RSS +${(peak / MiB).toFixed(0)} MiB over ${(base / MiB).toFixed(0)} MiB`);
+  const ms = performance.now() - t0;
+  const peak = canMeasure ? status('VmHWM') - base : 0;
+  console.log(`[exec-large] reply ${frame.length} B (${(frame.length / MiB).toFixed(1)} MiB, 241748892 B stdout): ${ms.toFixed(0)} ms, peak RSS +${(peak / MiB).toFixed(0)} MiB over ${(base / MiB).toFixed(0)} MiB`);
   expect(n).toBe(frame.length + 11);
   expect(got.digest('hex')).toBe(wantSha);
-  // A guard against the parse + c.json path (~4x), not a fine measure: on bun
-  // 1.4.2 it read +207..+314 MiB across runs (when garbage is collected moves
-  // it), owned 64 KiB copies +357 (responseStream.test.ts holds the views
-  // themselves). Held to the runtime the control plane runs on (bunRuntime.ts
-  // refuses to boot below MIN_BUN_VERSION): bun 1.3.14 read up to +473.
+  expect(seen[0].cap).toBe(String(256 * MiB));
+  // A guard against the parse + c.json path (~4x), not a fine measure: when
+  // garbage is collected moves it. Held to the runtime the control plane runs
+  // on (bunRuntime.ts refuses to boot below MIN_BUN_VERSION).
   const { MIN_BUN_VERSION } = await import('../bunRuntime');
-  if (Bun.semver.satisfies(Bun.version, `>=${MIN_BUN_VERSION}`)) expect(peak).toBeLessThan(frame.length * 2);
+  if (canMeasure && Bun.semver.satisfies(Bun.version, `>=${MIN_BUN_VERSION}`)) expect(peak).toBeLessThan(frame.length * 2);
   expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
-});
+}, 60000);
+
+test('one byte over the org\'s cap is the usual 413, with that cap', async () => {
+  setOrgMiB(234);
+  const frame = base64TextFrame(234 * MiB + 1);
+  expect(frame.length).toBe(234 * MiB + 1);
+  guestReply = () => frame;
+  const { res, body } = await exec('[ -f /tmp/f ] || exit 2; base64 < /tmp/f');
+  expect(res.status).toBe(413);
+  expect(body.code).toBe('output_too_large');
+  expect(body.max_bytes).toBe(234 * MiB);
+  expect(body.error).toContain('larger than the 234 MiB one call can return');
+  // At the cap exactly, it passes.
+  guestReply = () => base64TextFrame(234 * MiB);
+  const ok = await exec('[ -f /tmp/f ] || exit 2; base64 < /tmp/f');
+  expect(ok.res.status).toBe(200);
+  expect(ok.body.result.exit_code).toBe(0);
+}, 60000);
 
 test('an org without the setting: 16 MiB, the same request on the wire and the same 413 body', async () => {
   guestReply = () => stdoutReply(17 * MiB);
@@ -322,7 +375,11 @@ test('a large reply waits for room after the command; past the deadline it is a 
   const a = await holdFor('o1', 200); // 200 of 600 in use: the command runs
   let b: (() => void) | undefined;
   // Meanwhile other orgs take 380 MiB: this 30 MiB reply no longer fits, and waits.
-  beforeAnswer = async () => { const b1 = await holdFor('o2', 280); const b2 = await holdFor('o3', 100); b = () => { b1(); b2(); }; setTimeout(() => a(), 100); };
+  beforeAnswer = async () => {
+    const b1 = await holdFor('o2', 280); const b2 = await holdFor('o3', 100); b = () => { b1(); b2(); };
+    // Room comes back only once the reply is waiting for it, however slow the box is.
+    void until(() => replyBudget.execReplyBudgetStats().waiters > 0).then(() => a());
+  };
   guestReply = () => stdoutReply(30 * MiB);
   const waited = await exec('base64 < /tmp/f');
   expect(waited.res.status).toBe(200);

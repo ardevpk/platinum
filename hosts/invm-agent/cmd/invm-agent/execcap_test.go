@@ -147,25 +147,25 @@ func allocDuring(f func()) (alloc, peakHeap uint64) {
 
 func TestExecCappedLargeReplyHoldsAboutItsSize(t *testing.T) {
 	if testing.Short() {
-		t.Skip("171 MiB of output")
+		t.Skip("233 MiB of output")
 	}
-	// base64 of 128 MiB is 181,311,670 bytes with its newlines: ~173 MiB of JSON,
-	// the reply a 128 MiB file read through `base64 < file` makes.
-	cmd := []string{"sh", "-c", "head -c 134217728 /dev/zero | base64"}
+	// The largest read measured: a 128 MiB base64-text file (178,956,972
+	// bytes, base64 -w0 of 128 MiB) read back through `base64 < f` is
+	// 241,748,892 bytes of stdout, a 244,888,525-byte reply once each newline
+	// is escaped (~233.5 MiB). Under a 256 MiB cap it is sent whole, and the
+	// agent allocates about its size (uncapped, a 175 MiB reply allocated
+	// 1251 MiB: buffer growth, the string copy, json.Marshal's buffer).
+	cmd := []string{"sh", "-c", "head -c 134217728 /dev/zero | base64 -w0 | base64"}
 	const MiB = 1 << 20
-	var plainN, cappedN int64
-	plainAlloc, plainPeak := allocDuring(func() {
-		_, plainN = execOnce(t, map[string]any{"op": "exec", "cmd": cmd, "timeout_ms": 60000}, false)
+	var n int64
+	alloc, peak := allocDuring(func() {
+		_, n = execOnce(t, map[string]any{"op": "exec", "cmd": cmd, "timeout_ms": 120000, "max_output_bytes": 256 * MiB}, false)
 	})
-	cappedAlloc, cappedPeak := allocDuring(func() {
-		_, cappedN = execOnce(t, map[string]any{"op": "exec", "cmd": cmd, "timeout_ms": 60000, "max_output_bytes": 192 * MiB}, false)
-	})
-	t.Logf("reply %d B (%.1f MiB). uncapped exec: %.0f MiB allocated, heap peak +%.0f MiB. capped: %.0f MiB allocated, heap peak +%.0f MiB",
-		cappedN, float64(cappedN)/MiB, float64(plainAlloc)/MiB, float64(plainPeak)/MiB, float64(cappedAlloc)/MiB, float64(cappedPeak)/MiB)
-	if cappedN != plainN || cappedN < 170*MiB {
-		t.Fatalf("capped reply %d B, uncapped %d B: wanted the same ~173 MiB", cappedN, plainN)
+	t.Logf("reply %d B (%.1f MiB) under a 256 MiB cap: %.0f MiB allocated, heap peak +%.0f MiB", n, float64(n)/MiB, float64(alloc)/MiB, float64(peak)/MiB)
+	if n != 244_888_525 {
+		t.Fatalf("reply %d B, wanted the whole 244888525-byte reply", n)
 	}
-	if cappedAlloc > uint64(cappedN)*3/2 {
-		t.Fatalf("a capped %d B reply allocated %d B, more than 1.5x its size", cappedN, cappedAlloc)
+	if alloc > uint64(n)*3/2 {
+		t.Fatalf("a %d B reply allocated %d B, more than 1.5x its size", n, alloc)
 	}
 }

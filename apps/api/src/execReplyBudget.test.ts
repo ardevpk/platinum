@@ -77,3 +77,16 @@ test('a full budget refuses before running; a reply larger than one org\'s share
   x(); y();
   await expect(b.acquireExecReply(256 * MiB + 1, undefined, 'A')).rejects.toThrow('larger than the budget allows one organization');
 });
+
+test('an org\'s share grows to its own cap (never past the budget): one reply of its cap always fits', async () => {
+  // Half the budget is 256 MiB here; an org allowed 300 MiB still gets one 300 MiB reply.
+  expect(b.orgShareFor(300 * MiB)).toBe(300 * MiB);
+  expect(b.orgShareFor(64 * MiB)).toBe(256 * MiB);
+  expect(b.orgShareFor(4096 * MiB)).toBe(512 * MiB);
+  const a = b.admitBeforeRun('A', 300 * MiB) as { admit: (n: number) => Promise<() => void> };
+  const rel = await a.admit(300 * MiB);
+  expect(b.execReplyBudgetStats().heldBytes).toBe(300 * MiB);
+  rel();
+  // An org with the default share is still held to half.
+  await expect(b.acquireExecReply(300 * MiB, undefined, 'B')).rejects.toThrow('larger than the budget allows one organization');
+});

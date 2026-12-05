@@ -1,7 +1,7 @@
 // ── LARGE EXEC REPLIES: ONE PROCESS-WIDE BYTE BUDGET ────────────────────────
 //
 // An org with its own execOutputMaxMiB (config.ts orgExecOutputMaxBytes) may get
-// an /exec reply past the 16 MiB every other org is held to, up to 192 MiB. Such
+// an /exec reply past the 16 MiB every other org is held to, up to 256 MiB. Such
 // a reply is held in this process as one buffer from the moment its frame is
 // read until the client has downloaded the response built over it
 // (api/execLargeReply.ts streams it out without another copy). This budget
@@ -23,14 +23,23 @@
 //     waiting, or when the budget has no room left for any large reply.
 //     Nothing is reserved.
 //   - When a frame says it is over 16 MiB (acquireExecReply): admitted when its
-//     size fits the budget, its org's share (EXEC_REPLY_ORG_SHARE_BYTES of the
-//     budget, counting the org's held bytes) and its org's count; else it waits
+//     size fits the budget, its org's share (counting the org's held bytes) and
+//     its org's count; else it waits
 //     in its org's line until the RPC's deadline. The reply waits on the host or
 //     in the guest meanwhile, never here. Each org's line is FIFO, and a reply
 //     that does not fit blocks only its own org's line: the oldest head that
 //     fits, from any org, goes first. Past the deadline the call fails with the
 //     command run (503, command_ran true); a line already as long as the org's
 //     count refuses at once.
+//
+// An org's share is EXEC_REPLY_ORG_SHARE_BYTES (half the budget), or its own
+// cap when that is larger, never more than the budget (orgShareFor): one reply
+// of the org's cap always fits on its own. At the defaults (512 MiB, a 256 MiB
+// cap at most) both are 256 MiB: two orgs' largest replies fit side by side,
+// and a 234 MiB reply (a 128 MiB base64-text file read through base64) fits
+// when nothing else of its org is held. That reply added +273..+312 MiB of RSS
+// (1.2-1.3x) and took 1.1-1.3 s end to end on bun 1.4.2 (exec-largeOutput.test.ts),
+// so two orgs' largest replies at once stay under ~0.7 GiB of RSS.
 //
 // A reply that is held is released when its response has gone out, or when
 // the client stops reading (execLargeReply.ts, a minimum read rate).
@@ -65,7 +74,7 @@ export class ExecReplyBudgetExhausted extends Error {
   }
 }
 
-type Waiter = { seq: number; bytes: number; org: string; resolve: (release: () => void) => void; reject: (e: Error) => void; cleanup: () => void };
+type Waiter = { seq: number; bytes: number; org: string; share: number; resolve: (release: () => void) => void; reject: (e: Error) => void; cleanup: () => void };
 type Org = { held: number; count: number; line: Waiter[] };
 
 let held = 0;
@@ -85,8 +94,13 @@ const forget = (id: string) => {
   const o = orgs.get(id);
   if (o && o.held === 0 && o.count === 0 && o.line.length === 0) orgs.delete(id);
 };
-const fits = (o: Org, bytes: number) =>
-  held + bytes <= EXEC_REPLY_BUDGET_BYTES && o.held + bytes <= EXEC_REPLY_ORG_SHARE_BYTES && o.count < EXEC_REPLY_ORG_MAX_LARGE;
+const fits = (o: Org, bytes: number, share: number) =>
+  held + bytes <= EXEC_REPLY_BUDGET_BYTES && o.held + bytes <= share && o.count < EXEC_REPLY_ORG_MAX_LARGE;
+
+/** One org's share: half the budget, or its own cap when larger (one reply of its cap always fits), never past the budget. */
+export function orgShareFor(maxReplyBytes: number): number {
+  return Math.min(EXEC_REPLY_BUDGET_BYTES, Math.max(EXEC_REPLY_ORG_SHARE_BYTES, maxReplyBytes));
+}
 
 /** Charge `bytes` to `id` now; the release is idempotent and a no-op after a test reset. */
 function take(id: string, bytes: number): () => void {
@@ -115,7 +129,7 @@ function drain(): void {
     let next: Waiter | null = null;
     for (const o of orgs.values()) {
       const w = o.line[0];
-      if (w && fits(o, w.bytes) && (!next || w.seq < next.seq)) next = w;
+      if (w && fits(o, w.bytes, w.share) && (!next || w.seq < next.seq)) next = w;
     }
     if (!next) return;
     orgOf(next.org).line.shift();
@@ -139,7 +153,8 @@ export type ReplyAdmission = {
  * to `maxReplyBytes` goes ahead: an admission, or the 503 to answer with.
  */
 export function admitBeforeRun(org: string, maxReplyBytes: number): ReplyAdmission | ExecReplyBudgetExhausted {
-  void maxReplyBytes; // charged when the reply's real size is known, never up front
+  // The cap is never charged up front (a reply is, at its real size); it sets the org's share.
+  const share = orgShareFor(maxReplyBytes);
   const o = orgs.get(org);
   if (o && o.count + o.line.length >= EXEC_REPLY_ORG_MAX_LARGE) {
     stats.refusedBeforeRun++;
@@ -157,7 +172,7 @@ export function admitBeforeRun(org: string, maxReplyBytes: number): ReplyAdmissi
       false, 'control_plane', EXEC_REPLY_BUDGET_BYTES, held,
     );
   }
-  return { admit: (n, signal) => acquireExecReply(n, signal, org), done: () => {} };
+  return { admit: (n, signal) => acquireExecReply(n, signal, org, share), done: () => {} };
 }
 
 /**
@@ -165,7 +180,7 @@ export function admitBeforeRun(org: string, maxReplyBytes: number): ReplyAdmissi
  * `signal` aborts. Resolves to its release (idempotent). Rejects with
  * ExecReplyBudgetExhausted (ran: true): the guest has already answered.
  */
-export function acquireExecReply(bytes: number, signal?: AbortSignal, org = ''): Promise<() => void> {
+export function acquireExecReply(bytes: number, signal?: AbortSignal, org = '', share = EXEC_REPLY_ORG_SHARE_BYTES): Promise<() => void> {
   const refuse = (why: string) => {
     stats.refusedAfterRun++;
     return new ExecReplyBudgetExhausted(
@@ -174,9 +189,9 @@ export function acquireExecReply(bytes: number, signal?: AbortSignal, org = ''):
       true, 'control_plane', EXEC_REPLY_BUDGET_BYTES, held,
     );
   };
-  if (bytes > EXEC_REPLY_BUDGET_BYTES || bytes > EXEC_REPLY_ORG_SHARE_BYTES) return Promise.reject(refuse('is larger than the budget allows one organization'));
+  if (bytes > EXEC_REPLY_BUDGET_BYTES || bytes > share) return Promise.reject(refuse('is larger than the budget allows one organization'));
   const o = orgOf(org);
-  if (o.line.length === 0 && fits(o, bytes)) return Promise.resolve(take(org, bytes));
+  if (o.line.length === 0 && fits(o, bytes, share)) return Promise.resolve(take(org, bytes));
   const refusal = signal?.aborted ? 'found no room before the call\'s deadline'
     : o.line.length >= EXEC_REPLY_ORG_MAX_LARGE ? 'found its organization\'s line full'
     : waiterCount >= MAX_WAITERS ? 'found the waiting line full' : null;
@@ -193,7 +208,7 @@ export function acquireExecReply(bytes: number, signal?: AbortSignal, org = ''):
       reject(refuse('found no room before the call\'s deadline'));
       drain(); // this org's next waiter may fit now
     };
-    const w: Waiter = { seq: ++seq, bytes, org, resolve, reject, cleanup: () => signal?.removeEventListener('abort', onAbort) };
+    const w: Waiter = { seq: ++seq, bytes, org, share, resolve, reject, cleanup: () => signal?.removeEventListener('abort', onAbort) };
     signal?.addEventListener('abort', onAbort, { once: true });
     o.line.push(w);
     waitingBytes += bytes;
