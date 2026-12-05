@@ -200,10 +200,12 @@ const TIER_NUMERIC_FIELDS = new Set([
   // Spawn bursts for one org or tier (orgSpawnLimits). The two rates are in
   // TIER_RATE_FIELDS: a fraction of a create per second is a real setting.
   'spawnBurst', 'spawnIpBurst',
+  // One org's write bucket (orgMutLimits): its burst. The rate is in TIER_RATE_FIELDS.
+  'mutBurst',
 ]);
 
 // Rates: any non-negative finite number (0.5 creates/s tightens an abusive org).
-const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS']);
+const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePerS']);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
@@ -272,6 +274,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserIdleTimeoutMinutes',
   // Spawn request rate for one org: orgSpawnLimits().
   'spawnRatePerS', 'spawnBurst', 'spawnIpRatePerS', 'spawnIpBurst',
+  // One org's write bucket: orgMutLimits().
+  'mutRatePerS', 'mutBurst',
 ]);
 
 /**
@@ -3012,6 +3016,33 @@ export function orgMaxRunners(orgId: string, def: number): number {
   } catch { return def; }
 }
 
+/**
+ * The most one org's own write bucket may be raised to (orgMutLimits), so a
+ * typo cannot make an org unlimited: 50x the platform's 20/s and burst 60.
+ */
+export const ORG_MUT_RATE_MAX = 1000;
+export const ORG_MUT_BURST_MAX = 10000;
+
+/**
+ * One org's write bucket (orgMutationLimit.ts): its own mutRatePerS / mutBurst
+ * from limits.org_overrides, else the platform's numbers it is handed
+ * (PT_ORG_MUT_RATE / PT_ORG_MUT_BURST). Only the org's own entry counts, never
+ * its tier, and values clamp to ORG_MUT_*_MAX. A platform rate of 0 (the
+ * limiter switched off) stays 0. An org with neither field is limited exactly
+ * as before. Never throws.
+ */
+export function orgMutLimits(orgId: string, ratePerS: number, burst: number): { ratePerS: number; burst: number } {
+  try {
+    const o = resolveOrgEntry(orgId) as Record<string, unknown> | undefined;
+    if (!o || typeof o !== 'object' || ratePerS <= 0) return { ratePerS, burst };
+    const own = (k: string, max: number): number | undefined => {
+      const v = o[k];
+      return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, max) : undefined;
+    };
+    return { ratePerS: own('mutRatePerS', ORG_MUT_RATE_MAX) ?? ratePerS, burst: own('mutBurst', ORG_MUT_BURST_MAX) ?? burst };
+  } catch { return { ratePerS, burst }; }
+}
+
 /** One org's spawn request limits, as spawnThrottled hands them to spawnAdmit. */
 export type OrgSpawnLimits = {
   orgRatePerS: number; orgBurst: number;
@@ -3183,6 +3214,8 @@ export async function patchOrgOverride(
     ['spawnIpRatePerS', REGISTRY[K.SPAWN_ORG_RATE_PER_S].max!, false],
     ['spawnBurst', REGISTRY[K.SPAWN_ORG_BURST].max!, true],
     ['spawnIpBurst', REGISTRY[K.SPAWN_ORG_BURST].max!, true],
+    ['mutRatePerS', ORG_MUT_RATE_MAX, false],
+    ['mutBurst', ORG_MUT_BURST_MAX, true],
   ] as const) {
     const v = set[field];
     if (v === undefined) continue;

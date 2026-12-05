@@ -100,3 +100,40 @@ def spawn_ip_burst_per_org(ctx):
     finally:
         back = {k: old[k] for k in FIELDS if k in old}
         _patch(ctx, admin, org, {**({"set": back} if back else {}), "unset": [k for k in FIELDS if k not in old]})
+
+
+MUT_FIELDS = ("mutBurst", "mutRatePerS")
+MUT_GRANT = {"mutBurst": 200, "mutRatePerS": 50}
+MUT_N = 100
+
+
+@check("limits.org_write_burst_per_org", "limits")
+def org_write_burst_per_org(ctx):
+    """An org's own mutBurst / mutRatePerS admit 100 writes at once that the platform's write bucket (burst 60)
+    refuses part of. The writes are POST /exec to a sandbox id that does not exist: the org's write bucket
+    charges them before the route runs, so each admitted one is a 404 and nothing is created."""
+    admin = _key_file(ctx, "admin_key_file")
+    kb = _key_file(ctx, "other_key_file", "GIGA_OTHER_KEY")
+    if not admin or not kb:
+        raise Skip("needs the operator key (meta.admin_key_file) and org B's key (meta.other_key_file)")
+    code, me = _as(ctx, kb, "GET", "/v1/me")
+    org = (g.jbody(me) or {}).get("orgId") if code == 200 else None
+    if not org:
+        raise Fail(f"GET /v1/me as org B -> {code}: {str(me)[:160]}")
+    old = (_patch(ctx, admin, org, {"set": MUT_GRANT}).get("old") or {})
+    body = json.dumps({"cmd": "true"}).encode()
+    try:
+        request_pause(ctx, SETTLE_S)
+        with ThreadPoolExecutor(max_workers=MUT_N) as pool:
+            answers = list(pool.map(lambda _: _as(ctx, kb, "POST", "/v1/sandboxes/sbx_00000000000000000000000000/exec", body),
+                                    range(MUT_N)))
+        refused = [g.jbody(b) for c, b in answers if c == 429]
+        other = [(c, str(b)[:120]) for c, b in answers if c not in (404, 429)]
+        ctx.metric("writes100_refused", len(refused))
+        if other:
+            raise Fail(f"POST /exec to a missing sandbox -> {other[:2]} (wanted 404 past the write bucket, or 429)")
+        if refused:
+            raise Fail(f"{len(refused)} of {MUT_N} writes at once were refused with mutBurst 200: {str(refused[0])[:200]}")
+    finally:
+        back = {k: old[k] for k in MUT_FIELDS if k in old}
+        _patch(ctx, admin, org, {**({"set": back} if back else {}), "unset": [k for k in MUT_FIELDS if k not in old]})
