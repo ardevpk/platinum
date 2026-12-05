@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 	"time"
 
@@ -317,13 +320,57 @@ func (h handler) FSStat(ctx context.Context, f billy.Filesystem, s *nfs.FSStat) 
 	return nil
 }
 
+// inodeHandles: an NFS file handle names a node by its inode number, not
+// its path, so a handle stays good across a rename (of the file or of any
+// folder above it) and goes stale only when the node is gone. The nonce
+// makes handles from an earlier ptfs process stale.
+type inodeHandles struct {
+	nfs.Handler // the caching handler, for READDIR verifiers
+	v           *Volume
+	fs          billy.Filesystem
+	nonce       uint64
+}
+
+func (h inodeHandles) ToHandle(_ billy.Filesystem, p []string) []byte {
+	var ino uint64
+	if n := h.v.tree.Lookup("/" + path.Join(p...)); n != nil {
+		ino = n.Ino
+	}
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint64(b, ino)
+	binary.BigEndian.PutUint64(b[8:], h.nonce)
+	return b
+}
+
+func (h inodeHandles) FromHandle(b []byte) (billy.Filesystem, []string, error) {
+	stale := &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
+	if len(b) != 16 || binary.BigEndian.Uint64(b[8:]) != h.nonce {
+		return nil, nil, stale
+	}
+	n := h.v.tree.ByIno(binary.BigEndian.Uint64(b))
+	if n == nil {
+		return nil, nil, stale
+	}
+	p := strings.TrimPrefix(h.v.tree.Attr(n).Path, "/")
+	if p == "" {
+		return h.fs, []string{}, nil
+	}
+	return h.fs, strings.Split(p, "/"), nil
+}
+
+func (h inodeHandles) InvalidateHandle(billy.Filesystem, []byte) error { return nil }
+func (h inodeHandles) HandleLimit() int                                  { return math.MaxInt32 }
+
 // serveNFS listens on a free loopback port and serves v until ctx ends.
 func serveNFS(ctx context.Context, v *Volume) (*net.TCPAddr, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	h := nfshelper.NewCachingHandler(handler{nfshelper.NewNullAuthHandler(billyFS{v})}, 1<<20)
+	nfs.Log.SetLevel(nfs.FatalLevel) // its per-call errors are the client's to see, not a log's
+	bfs := billyFS{v}
+	cache := nfshelper.NewCachingHandler(handler{nfshelper.NewNullAuthHandler(bfs)}, 1024)
+	h := inodeHandles{Handler: cache, v: v, fs: bfs, nonce: uint64(time.Now().UnixNano())}
 	go func() { <-ctx.Done(); ln.Close() }()
 	go func() { _ = nfs.Serve(ln, h) }()
 	return ln.Addr().(*net.TCPAddr), nil

@@ -62,6 +62,7 @@ type Tree struct {
 	Commit  string // the stamp or commit of the newest listing applied
 	Root    *Node
 	byPath  map[string]*Node
+	byIno   map[uint64]*Node
 	nextIno uint64
 	tomb    map[string]string // a path removed here -> the stamp that removed it
 	owner   *[2]uint32
@@ -69,10 +70,18 @@ type Tree struct {
 
 // NewTree is an empty tree (a volume never written).
 func NewTree() *Tree {
-	t := &Tree{byPath: map[string]*Node{}, tomb: map[string]string{}, nextIno: 1}
+	t := &Tree{byPath: map[string]*Node{}, byIno: map[uint64]*Node{}, tomb: map[string]string{}, nextIno: 1}
 	t.Root = &Node{Ino: 1, path: "/", typ: "dir", mode: 0o755, mtime: time.Now(), kids: map[string]*Node{}}
 	t.byPath["/"] = t.Root
+	t.byIno[1] = t.Root
 	return t
+}
+
+// ByIno finds a node in the tree by inode number (nil once it is gone).
+func (t *Tree) ByIno(ino uint64) *Node {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.byIno[ino]
 }
 
 // BuildTree turns a recursive listing into a tree.
@@ -174,6 +183,7 @@ func (t *Tree) newNodeLocked(parent *Node, name, typ string) *Node {
 	}
 	parent.kids[name] = n
 	t.byPath[n.path] = n
+	t.byIno[n.Ino] = n
 	touchDir(parent)
 	return n
 }
@@ -209,6 +219,7 @@ func (t *Tree) removeLocked(n *Node) {
 		t.removeLocked(c)
 	}
 	n.gone = true
+	delete(t.byIno, n.Ino)
 	if n.parent != nil && n.parent.kids[n.name] == n {
 		delete(n.parent.kids, n.name)
 		touchDir(n.parent)
