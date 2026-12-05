@@ -361,6 +361,56 @@ def test_in_budget_exec_is_unchanged_and_reports_no_clamp():
     assert bodies[1]["timeout_ms"] == 30_000
 
 
+# Since 2026-12-05 the API answers an exec whose timeout_ms is over
+# MAX_EXEC_TIMEOUT_MS as a stream: 200 at once, a space every 15 s while the
+# command runs, then the JSON body (header x-pt-exec-streamed: 1). JSON allows
+# leading whitespace, so the SDK reads it like any other answer; pinned here so
+# a stricter parser cannot creep in.
+_STREAMED_HEADERS = {"content-type": "application/json", "x-pt-exec-streamed": "1"}
+_STREAMED_BODY = json.dumps({"result": {"ok": True, "stdout": "done\n", "exit_code": 0}}).encode()
+
+
+def test_streamed_exec_answer_parses_as_the_result():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", b" ", b" ", _STREAMED_BODY]))
+
+    r = Sandbox(make_client(handler), "sbx_1").sh("sleep 100; echo done", timeout_ms=150_000)
+    assert bodies[0]["timeout_ms"] == 150_000
+    assert r.stdout == "done\n"
+    assert r.exit_code == 0
+    assert r.timeout_ms_clamped is None
+
+
+def test_streamed_exec_error_body_raises_with_the_body():
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", json.dumps(
+            {"error": "the command ran, but its output is larger", "code": "output_too_large", "max_bytes": 16777216}).encode()]))
+
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "yes"], timeout_ms=150_000)
+    assert ei.value.code == "exec_failed"
+    assert ei.value.body["code"] == "output_too_large"
+
+
+def test_async_streamed_exec_answer_parses_as_the_result():
+    async def chunks():
+        for c in (b" ", b" ", _STREAMED_BODY):
+            yield c
+
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=chunks())
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            r = await AsyncSandbox(dn, "sbx_1").exec(["sh", "-c", "sleep 100; echo done"], timeout_ms=150_000)
+            assert r.stdout == "done\n"
+            assert r.exit_code == 0
+    run(go())
+
+
 # ── waits ──────────────────────────────────────────────────────────────────
 
 def test_wait_running_polls_at_least_once():

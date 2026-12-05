@@ -222,7 +222,9 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'execWaitComingUp', 'templateDensify', 'restoreFastNet']);
+// Per-org booleans; each field's resolver (execWaitComingUpEnabled, templateDensifyEnabled,
+// restoreFastNetEnabled, execLongStreamEnabled, ...) says what it turns on.
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'execWaitComingUp', 'templateDensify', 'restoreFastNet', 'execLongStream']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -282,6 +284,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'spawnRatePerS', 'spawnBurst', 'spawnIpRatePerS', 'spawnIpBurst',
   // One org's write bucket: orgMutLimits().
   'mutRatePerS', 'mutBurst',
+  // Long commands over one /exec for one org: flags.exec_long_stream, execLongStreamEnabled().
+  'execLongStream',
 ]);
 
 /**
@@ -1099,6 +1103,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // infra/celld/README.md). Turn it on deliberately, per environment.
   'flags.signups_paused': { type: 'boolean', default: false, category: 'flags', description: 'Emergency brake for self-serve signups. ON = every new account is refused (an invited address and PT_ADMIN_EMAILS still get in) and GET /v1/auth/config reports signupsOpen:false, so the dashboard hides Sign up. Existing users sign in as before. Live within the config refresh (~20 s); the env allowlist needs a release to change.' },
   'flags.spawn_burst_queue': { type: 'boolean', default: false, category: 'flags', description: 'A create waiting for a spawn slot (spawnAdmission.ts) gets burst room: 256 waiters and a 2 s grace instead of 64 and 750 ms, so a 100-create burst on one control plane is admitted whole instead of shedding its tail with 503 spawn_busy. Per org: limits.org_overrides[org].spawnBurstQueue (true/false) wins over this. OFF = 64 / 750 ms, as before.' },
+  'flags.exec_long_stream': { type: 'boolean', default: false, category: 'flags', description: 'Long commands over one POST /v1/sandboxes/:id/exec. OFF (default) = a timeout_ms over ~85 s is lowered to ~85 s (timeout_ms_clamped), because the edge cuts a request that has sent no bytes at ~90 s. ON = such a call answers 200 at once, sends a space every 15 s while the command runs, then the same JSON body, and the command gets its timeout_ms up to 290 s (x-pt-exec-streamed: 1). Calls at or under ~85 s are unchanged either way. Per-org: limits.org_overrides[orgId].execLongStream = true enables one org while this is off, false disables one org while it is on.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host. One org: limits.org_overrides[org].cell (true or false) wins over this flag.' },
   // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
   // purpose. Capture OFF means the settlement transaction runs exactly as it
@@ -1668,6 +1673,7 @@ export const K = {
   VOL_FORK_GROW:    'flags.vol_fork_grow',
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
   SPAWN_BURST_QUEUE: 'flags.spawn_burst_queue',
+  EXEC_LONG_STREAM: 'flags.exec_long_stream',
   SIGNUPS_PAUSED:   'flags.signups_paused',
   PROMOTIONS:       'flags.promotions',
   USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
@@ -2717,6 +2723,24 @@ export function cellRuntimeEnabled(orgId: string | null | undefined): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.CELL_RUNTIME);
+}
+
+/**
+ * Long commands over one /exec for an org (sandboxes.ts streamExec): its explicit
+ * `execLongStream` override, else flags.exec_long_stream (default off). `true`
+ * enables one org while the flag is off; `false` disables one org while it is
+ * on. Off, a timeout_ms over MAX_EXEC_TIMEOUT_MS is clamped to it exactly as it
+ * always was; on, such a call streams and its command gets up to 290 s. A call
+ * at or under MAX_EXEC_TIMEOUT_MS is the same either way.
+ */
+export function execLongStreamEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { execLongStream?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.execLongStream; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.EXEC_LONG_STREAM);
 }
 
 /**

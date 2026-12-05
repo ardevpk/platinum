@@ -40,7 +40,7 @@ sbx.delete()
 
 The call waits for the command to finish, then returns `stdout`, `stderr` and `exit_code`.
 
-The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 3600000) is lowered to that, and the response carries `timeout_ms_clamped: true`.
+The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 3600000) is lowered to that, and the response carries `timeout_ms_clamped: true`. An org with [long commands](#run-a-command-for-up-to-290-s) on can wait up to 290 s.
 
 ## Pick the right call
 
@@ -91,6 +91,18 @@ Each call starts a new process in `/` as `root`. Nothing carries over between ca
 The default deadline is 30 s, and one call waits about 85 s at most. A larger `timeout_ms` is lowered to what the call can deliver.
 
 At the deadline the command is stopped and the result has `timed_out: true`. The SDKs throw a `PlatinumError` with code `exec_failed`.
+
+### Run a command for up to 290 s
+
+Long commands are an org setting, off by default. Ask support to turn them on for your org.
+
+With the setting on, an `exec` call with `timeout_ms` over 85000 runs the command for up to 290 s. A larger `timeout_ms` is lowered to 290000, and the response carries `timeout_ms_clamped: true`. Calls at or under 85000 do not change.
+
+Such a call answers `200` at once and keeps the connection open. It sends a space every 15 s while the command runs, then the JSON result. JSON allows leading whitespace, so the SDKs and JSON parsers read the result as usual. The response carries the header `x-pt-exec-streamed: 1`.
+
+The status is sent before the command ends. An error after that arrives in the `200` body, with the `code` the status would carry. For example, output over 16 MiB gives `code: "output_too_large"`.
+
+Set the timeout of your HTTP client above `timeout_ms`. The SDKs already do.
 
 ### When the output is too large
 
@@ -179,7 +191,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 
 | Limit | Value |
 | --- | --- |
-| `timeout_ms` | Default 30000. Accepted 100 to 3600000, applied up to about 85 s |
+| `timeout_ms` | Default 30000. Accepted 100 to 3600000, applied up to about 85 s, or 290000 with [long commands](#run-a-command-for-up-to-290-s) |
 | Output per call | 16 MiB of `stdout` and `stderr` together |
 | `run-code` code | 1 MiB |
 | Code sent to a `context` | 64 KiB |
@@ -195,3 +207,5 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 | `413` | `code_too_large` | The code sent to a `context` is over 64 KiB. |
 | `429` | `rate_limited` | Over 50 calls per second. Retry after `Retry-After`. |
 | `504` | `exec_timeout` | The sandbox did not answer in time. The command can still be running, so check before you send it again. |
+
+An `exec` call with [long commands](#run-a-command-for-up-to-290-s) has already sent `200`. It reports these errors in the body, with the same `code`.
