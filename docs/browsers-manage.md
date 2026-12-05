@@ -248,6 +248,44 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 
 `mode` defaults to `view`. The other modes are `control` and `drive`. `ttl_seconds` is 60 to 86400, default 3600. Mint one link per viewer.
 
+### Limit a link to origins
+
+A `control` or `drive` link can be limited to the sites a person needs, for example the sign-in page of one account. Pass `allowed_origins`. While the link is connected, every top-level page in the browser stays on those origins.
+
+```ts
+const link = await client.browsers.liveUrl(browser.id, {
+  mode: "drive",
+  allowedOrigins: ["https://www.linkedin.com"],
+  allowSubdomains: true,
+});
+```
+```python
+link = client.browsers.live_url(browser["id"], mode="drive",
+                                allowed_origins=["https://www.linkedin.com"], allow_subdomains=True)
+```
+```bash
+pt browser live-url brw_01... --mode drive --allowed-origins https://www.linkedin.com --allow-subdomains
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "drive", "allowed_origins": ["https://www.linkedin.com"], "allow_subdomains": true}'
+```
+
+- `allowed_origins` takes 1 to 20 `http` or `https` origins on the public web, with no path, such as `https://www.linkedin.com`. Each one allows that scheme, host and port.
+- `allow_subdomains: true` allows each origin's site and every host under it, with the same scheme and port. `https://www.linkedin.com` then allows `https://*.linkedin.com`. Use it for sign-ins that move between hosts of one site.
+- A sign-in that sends the person to another site needs that site listed too, for example `https://accounts.google.com` for single sign-on with Google. Listing more origins widens what the person can open.
+- The answer also carries `allowed_origins`, `allow_subdomains` and `origin_rules`. `origin_rules` is what the browser enforces.
+
+What is stopped: a link click, a form post, every hop of a redirect, a script or `meta` refresh that changes the page, `window.open` and `target="_blank"` with or without an opener, a history step, and an address typed into the live page. The tab stays where it was, and the live page says the address was blocked. A new tab that a page opened only to go elsewhere is closed.
+
+What is not limited:
+
+- Frames inside an allowed page, such as a captcha or a sign-in widget, and the requests an allowed page makes.
+- The agent. Its own CDP connection opens any page. The limited link shows a tab that is off its origins no frames and sends it no input.
+
+The limit is enforced inside the browser, not by the live page. While a limited link is connected, the browser holds each top-level page request and lets only allowed ones through. `data:`, `blob:`, `javascript:`, `file:` and `chrome:` pages cannot be opened. A browser created before limited links existed cannot enforce one. Its link closes on connect, so create a new browser.
+
 ### Embed the live page
 
 Use the `url` as an iframe's `src`. Any site may frame it.
@@ -259,7 +297,7 @@ Use the `url` as an iframe's `src`. Any site may frame it.
   allow="clipboard-read; clipboard-write"></iframe>
 ```
 
-The page shows the browser's tabs and follows the tab the agent uses. A `control` link sends your mouse and keyboard after you press **Take control**. The link rides in the URL fragment, which no server receives. Whoever holds the URL holds the link, so treat it as a secret.
+The page shows the browser's tabs and follows the tab the agent uses. A `control` link sends your mouse and keyboard after you press **Take control**. A `drive` link also has an address bar. A [limited link](#limit-a-link-to-origins) names its origins and says when a page was blocked. The link rides in the URL fragment, which no server receives. Whoever holds the URL holds the link, so treat it as a secret.
 
 The page posts `{ type: "platinum.live", event }` to its parent window. `event` is `connected`, `disconnected` or `handoff_ended`.
 
@@ -384,6 +422,7 @@ curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $
 
 | Code | Status | Meaning |
 | --- | --- | --- |
+| `bad_request` | 400 | For `allowed_origins`: a `view` link, a value that is not an `http` or `https` origin on the public web, more than 20, or `allow_subdomains` on a public suffix such as `github.io`. |
 | `browser_not_running` | 409 | `pause` and rotate need a `running` browser. Minting fails on a `starting`, `failed` or `deleted` browser. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `handoff_active` | 409 | The browser already has an active handoff. |

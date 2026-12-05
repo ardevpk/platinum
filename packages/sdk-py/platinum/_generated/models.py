@@ -151,6 +151,9 @@ class BrowserLiveUrl(BaseModel):
     url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
     cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
     expires_at: str
+    allowed_origins: list[str] | None = Field(None, description='Only on a link limited to origins: the origins as you named them, each written as its origin.')
+    allow_subdomains: bool | None = Field(None, description="Only on a link limited to origins: whether each origin's site and its subdomains are allowed.")
+    origin_rules: list[str] | None = Field(None, description='Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).')
 
 
 class BrowserHandoff(BaseModel):
