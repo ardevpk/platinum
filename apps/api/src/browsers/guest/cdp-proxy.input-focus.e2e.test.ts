@@ -1,4 +1,4 @@
-// The CDP proxy's input focus (cdp-proxy.cjs INPUT_FOCUS) against a real Chromium: a client driving
+// The CDP proxy's input focus (cdp-proxy.cjs AGENT_COMPAT) against a real Chromium: a client driving
 // a tab that is not in front (another tab was opened after it, as a popup or `tab new` does) gets its
 // mouse move answered at once, and the page reads visible, where without it Chromium holds the move
 // until its 5 s fallback (agent-browser on Dev, 2026-12-05: 5018-5034 ms per click).
@@ -64,7 +64,7 @@ test.skipIf(!chrome)('a client drives a tab behind another without the 5 s wait,
   { stdout: 'ignore', stderr: 'ignore' }));
   const env = { ...process.env, PT_CHROMIUM_PORT: String(PORT + 1), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent',
     PT_CDP_FILTER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: '/nonexistent' };
-  procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], { env: { ...env, PT_PROXY_PORT: String(PORT), PT_BROWSER_INPUT_FOCUS: '1' }, stdout: 'ignore', stderr: 'inherit' }));
+  procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], { env: { ...env, PT_PROXY_PORT: String(PORT), PT_BROWSER_AGENT_COMPAT: '1' }, stdout: 'ignore', stderr: 'inherit' }));
   procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], { env: { ...env, PT_PROXY_PORT: String(PORT + 2) }, stdout: 'ignore', stderr: 'inherit' }));
 
   const on = await moveOnTabBehind(PORT);

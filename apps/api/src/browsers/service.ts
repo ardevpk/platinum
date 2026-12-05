@@ -21,8 +21,8 @@ import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
-import { browserInputFocusEnabled } from '../config';
-import { INPUT_FOCUS_ENV } from './image';
+import { browserAgentCompatEnabled } from '../config';
+import { AGENT_COMPAT_ENV } from './image';
 import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
@@ -597,12 +597,15 @@ async function initialize(
     // Chromium start), and the browser takes the restored path. The exit is still checked before
     // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
+    // flags.browser_agent_compat, read once per create: the guest's input focus and upload paths
+    // (image.ts AGENT_COMPAT_ENV) and the restored path's wait for Chromium (below).
+    const agentCompat = browserAgentCompatEnabled(auth.orgId);
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     // console_events in the env as well, so every start and resume of the box keeps it.
     const envVars = withEnvSum({
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
-      ...(browserInputFocusEnabled(auth.orgId) ? { [INPUT_FOCUS_ENV]: '1' } : {}),
+      ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
     });
     const res = await sbxCall(auth, 'POST', '/', {
@@ -651,9 +654,18 @@ async function initialize(
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
       && !input.prepare && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
     if (restored) {
-      void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
+      // flags.browser_agent_compat: the create answers once a client's upgrade is answered at once. A
+      // client with a short connect deadline (agent-browser gives up after 5 s) otherwise met Chromium
+      // still starting behind the proxy's hold: Dev 2026-12-05, the first upgrade after a 2.6 s create
+      // took 1.6-6.5 s, later ones 0.1 s, and agent-browser's connect timed out at 5.1 s. Off: the probe
+      // runs unawaited, as before. Same total time to a working connection either way.
+      const ready: Promise<Error | null> = agentCompat
+        ? waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS).then(() => null, (e: Error) => e)
+        : (void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {}), Promise.resolve(null));
       // The exit check runs while Chromium starts; a dead exit still fails the create.
       if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
+      const notReady = await ready;
+      if (notReady) throw notReady;
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {

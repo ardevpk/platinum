@@ -1,4 +1,4 @@
-// The CDP proxy's input focus (cdp-proxy.cjs INPUT_FOCUS, image.ts INPUT_FOCUS_ENV): with it on, the
+// The CDP proxy's input focus (cdp-proxy.cjs AGENT_COMPAT, image.ts AGENT_COMPAT_ENV): with it on, the
 // first input, screenshot or screencast a client sends on a page's session goes after
 // Emulation.setFocusEmulationEnabled on that same session, once per session, and the proxy's own
 // answer never reaches the client. Off (the default), nothing of the kind is sent. The proxies run as
@@ -47,8 +47,8 @@ const spawn = (port: number, extra: Record<string, string>) => Bun.spawn(['node'
     PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: '/nonexistent', ...extra },
   stdout: 'ignore', stderr: 'inherit',
 });
-// The flag on (the create put PT_BROWSER_INPUT_FOCUS=1 in the env), and a browser without it.
-const on = spawn(PORT, { PT_BROWSER_INPUT_FOCUS: '1' });
+// The flag on (the create put PT_BROWSER_AGENT_COMPAT=1 in the env), and a browser without it.
+const on = spawn(PORT, { PT_BROWSER_AGENT_COMPAT: '1' });
 const off = spawn(PORT + 1, {});
 afterAll(() => { on.kill(9); off.kill(9); fake.stop(true); });
 beforeEach(() => { seen = []; });

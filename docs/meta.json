@@ -34,6 +34,7 @@
     "browsers-manage",
     "browsers-profiles",
     "browsers-identity",
+    "browsers-agent-browser",
     "---Runners---",
     "runners",
     "---Inference---",
