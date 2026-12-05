@@ -93,7 +93,7 @@ import {
 import { withSpawnSlot, SpawnBusyError, spawnAdmissionCap } from '../spawnAdmission';
 import { requestPoolMax } from '../db/poolSize';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
-import { effectiveOrgPool, orgPoolViolation, orgPoolUsage, orgPoolUsageOf, orgPoolUsageStatement, poolViolationForUsage, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
+import { effectiveOrgPool, orgPoolViolation, orgPoolUsageOf, orgPoolUsageStatement, poolViolationForUsage, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
 import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } from '../cpuFeatures';
 import { reserveResidentStart, startAdmissionEnabled, startAdmissionWaitMs } from '../startAdmission';
@@ -1642,12 +1642,13 @@ async function lockedPoolRecheck(
 // the request. Fork pays the same chain around its snapshot.
 //
 // WHAT CHANGES, for an org with the setting (and nothing for any other):
-//   - the reads that need only the caller and the id (the credit gate, the
-//     org's pool usage, the root-volume and mount probes, the snapshot, the
-//     template through the source row) are sent together with the source's own
-//     read, instead of one after another (copyReadsAhead). Every answer is still
-//     judged at its own place, in the original order: which refusal wins when
-//     two apply is unchanged, and a read whose turn never comes is dropped;
+//   - once the source row is loaded and authorised, the reads that follow it
+//     (the credit gate, the org pool, the root-volume and mount probes, the
+//     snapshot, the template) are sent together instead of one after another
+//     (copyReadsAhead): the same queries, each still judged at its own place, in
+//     the original order, so which refusal wins when two apply is unchanged and
+//     a read whose turn never comes is dropped. A missing or foreign source
+//     costs its one read, and a memory fork none of these;
 //   - the insert transaction sends its spawn-lock, its locked pool count and
 //     BEGIN as one flight, then the child row, its host command and its billing
 //     anchor with COMMIT as a second (copyInsertPipelined). The order on the
@@ -1660,37 +1661,24 @@ async function lockedPoolRecheck(
 //     unique index arbitrating as it already does for the race the probe cannot
 //     close (scheduler.ts writeWithVsockCid).
 
-/** The pre-transaction reads of a clone or fork, started before the source row is read. */
-function copyReadsAhead(auth: AuthCtx, id: string, opts: { snapshot?: { id: string | null } }) {
+/**
+ * The pre-transaction reads of a clone or fork, sent together once the source
+ * row is loaded and authorised (loadSbx scopes it to the caller): a missing or
+ * foreign id costs the one read it always did. The same queries the route
+ * sends one after another, each awaited at its own place.
+ */
+function copyReadsAhead(auth: AuthCtx, id: string, sbx: { orgId: string; cpu: number; ramMb: number; diskGb: number; templateId: string },
+  opts: { snapshot?: { id: string | null }; template?: boolean }) {
   const quiet = <T>(p: Promise<T>): Promise<T> => { p.catch(() => {}); return p; };
-  const credit = auth.role !== 'admin' ? quiet(creditGateCached(auth.orgId)) : null;
-  // An org caller's source is in its own org (loadSbx scopes it), so its pool
-  // is this org's. A cross-org operator's source is read the ordinary way.
-  const supply = quiet(regionSupply());
-  const usage = quiet(orgPoolUsage(db, auth.orgId));
-  const root = quiet(import('../vol/rootVolume').then((m) => m.isRootSandbox(id)));
-  const blocking = quiet(mountsBlockingMemoryClone(id));
-  const snap = opts.snapshot ? quiet(Promise.resolve(opts.snapshot.id
-    ? db.select().from(snapshots).where(and(eq(snapshots.id, opts.snapshot.id), eq(snapshots.sandboxId, id))).limit(1)
-    : db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1))) : null;
   return {
-    credit, root, blocking, snapshot: snap,
-    /** poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb), from the reads above when they are the same. */
-    pool: async (sbx: { orgId: string; cpu: number; ramMb: number; diskGb: number }) => sbx.orgId !== auth.orgId
-      ? poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb)
-      : poolViolationForUsage(effectiveOrgPool(sbx.orgId, await supply), await usage, sbx.cpu, sbx.ramMb, sbx.diskGb),
-  };
-}
-
-/** The source's template row, read beside other reads; the same row `templates.id = sbx.templateId` reads. */
-function copyTemplateAhead(id: string) {
-  const early = Promise.resolve(db.select().from(templates)
-    .where(eq(templates.id, sqlExpr`(SELECT template_id FROM ${sandboxes} WHERE id = ${id})`)).limit(1)).catch(() => null);
-  return async (templateId: string) => {
-    const rows = await early;
-    // Only the row of the template the loaded source names; anything else
-    // (a failed read, a source whose row changed since) reads it as before.
-    return rows && rows[0]?.id === templateId ? rows : db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
+    credit: auth.role !== 'admin' ? quiet(creditGateCached(auth.orgId)) : null,
+    pool: quiet(poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb)),
+    root: quiet(import('../vol/rootVolume').then((m) => m.isRootSandbox(id))),
+    blocking: quiet(mountsBlockingMemoryClone(id)),
+    snapshot: opts.snapshot ? quiet(Promise.resolve(opts.snapshot.id
+      ? db.select().from(snapshots).where(and(eq(snapshots.id, opts.snapshot.id), eq(snapshots.sandboxId, id))).limit(1)
+      : db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1))) : null,
+    template: opts.template ? quiet(Promise.resolve(db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1))) : null,
   };
 }
 
@@ -11471,11 +11459,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const rawBody = await c.req.json().catch(() => ({}));
     const body = z.object({ snapshot_id: z.string().optional() }).parse(rawBody);
-    // spawnFewerRoundTrips: the reads below go out with the source's (copyReadsAhead).
-    const ahead = spawnFewerRoundTripsEnabled(auth.orgId)
-      ? { ...copyReadsAhead(auth, id, { snapshot: { id: body.snapshot_id ?? null } }), template: copyTemplateAhead(id) } : null;
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // spawnFewerRoundTrips: the reads below go out together (copyReadsAhead).
+    const ahead = spawnFewerRoundTripsEnabled(auth.orgId)
+      ? copyReadsAhead(auth, id, sbx, { snapshot: { id: body.snapshot_id ?? null }, template: true }) : null;
     // Prepaid-credit gate — a clone is a brand-new billed VM.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
@@ -11493,7 +11481,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A clone is a new sandbox in the org's pool, for every role and both clone
     // kinds (orgPool.ts): without this a clone loop grew an org past any limit.
     {
-      const pv = await (ahead ? ahead.pool(sbx) : poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb));
+      const pv = await (ahead ? ahead.pool : poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb));
       if (pv) return c.json(poolExceededBody(pv), 429);
     }
     if (await (ahead ? ahead.root : (await import('../vol/rootVolume')).isRootSandbox(id))) {
@@ -11541,7 +11529,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       newPlacement: true,
     });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
-    const [tpl2] = await (ahead ? ahead.template(sbx.templateId) : db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1));
+    const [tpl2] = await (ahead ? ahead.template! : db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1));
     if (!tpl2) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       return c.json({ error: 'template missing' }, 500);
@@ -11617,15 +11605,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .post('/:id/fork', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    // spawnFewerRoundTrips: the reads before the snapshot go out with the source's
-    // (copyReadsAhead); the template is read after the snapshot wait, as before.
-    const ahead = spawnFewerRoundTripsEnabled(auth.orgId) ? copyReadsAhead(auth, id, {}) : null;
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // spawnFewerRoundTrips: the reads before the snapshot go out together
+    // (copyReadsAhead), unless the body asks for a memory fork, which reads
+    // none of them; the template is read after the snapshot wait, as before.
+    // The body is read here only for that question: Hono keeps it for the read below.
+    const ahead = spawnFewerRoundTripsEnabled(auth.orgId)
+      && ((await c.req.json().catch(() => ({}))) as Record<string, unknown> | null)?.memory !== true
+      ? copyReadsAhead(auth, id, sbx, {}) : null;
     // A fork is a new sandbox in the org's pool, for every role and both fork
     // kinds (orgPool.ts). Checked first, so a refusal costs no snapshot.
     {
-      const pv = await (ahead ? ahead.pool(sbx) : poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb));
+      const pv = await (ahead ? ahead.pool : poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb));
       if (pv) return c.json(poolExceededBody(pv), 429);
     }
     // {"memory": true}: new sandboxes from the memory a stop saved (forkFromStoppedMemory).
@@ -11732,8 +11724,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const afterWait = ahead ? {
       stillThere: Promise.resolve(db.select({ deletedAt: sandboxes.deletedAt, state: sandboxes.state })
         .from(sandboxes).where(eq(sandboxes.id, id)).limit(1)),
-      template: copyTemplateAhead(id),
+      template: Promise.resolve(db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1)),
     } : null;
+    afterWait?.template.catch(() => {});
     afterWait?.stillThere.catch(() => {});
     const forkSnapInserted = await db.insert(snapshots).values({
       id: snapId, sandboxId: id,
@@ -11791,7 +11784,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // ~90 s. The retry that costs nothing is a clone of snapshot_id.
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId,
       retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 503);
-    const [tpl3] = await (afterWait ? afterWait.template(sbx.templateId) : db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1));
+    const [tpl3] = await (afterWait ? afterWait.template : db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1));
     if (!tpl3) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       return c.json({ error: 'template missing', snapshot_id: snapId }, 500);

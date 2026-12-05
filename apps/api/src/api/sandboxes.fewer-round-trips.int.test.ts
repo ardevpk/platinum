@@ -341,3 +341,26 @@ dbTest('p_credit never reuses an early cached answer past CREDIT_GATE_CACHE_MS o
     } finally { slow.mockRestore(); }
   } finally { await balance(1_000_000_000_000); }
 });
+
+dbTest('clone of a missing or foreign sandbox, and a memory fork: none of the read-ahead queries go out', async () => {
+  await setting(true);
+  const credit = spyOn(gateCache, 'creditGateCached');
+  try {
+    const missing = await post(`/v1/sandboxes/sbx_frt_missing_${process.pid}/clone`, {});
+    expect(missing.status).toBe(404);
+    const otherOrg = await makeOrg(pg);
+    const foreign = `sbx_frt_foreign_${process.pid}`;
+    await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at, runtime)
+             VALUES (${foreign}, ${otherOrg}, ${coldTpl}, ${host}, 'running', 1, 512, 2, now(), 'microvm')`;
+    try {
+      expect((await post(`/v1/sandboxes/${foreign}/clone`, {})).status).toBe(404);
+      expect((await post(`/v1/sandboxes/${foreign}/fork`, {})).status).toBe(404);
+    } finally {
+      await pg`DELETE FROM sandboxes WHERE id = ${foreign}`;
+      await cleanupOrg(pg, otherOrg);
+    }
+    const src = await source();
+    await post(`/v1/sandboxes/${src}/fork`, { memory: true }); // its own path, whatever it answers
+    expect(credit).not.toHaveBeenCalled();
+  } finally { credit.mockRestore(); }
+});
