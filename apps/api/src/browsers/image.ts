@@ -855,7 +855,9 @@ export function cdpProbeOk(r: { exit_code?: number; stdout?: string } | null | u
 /** How long clients through BROWSER_PORT may go unanswered while Chromium's own port answers before
  *  the create's wait calls the CDP proxy stuck: two of the probe's 2 s clients in a row. A healthy
  *  proxy lets a client through within one poll of its fingerprint session attaching (~0.1 s after
- *  Chromium answers; 1 s more when that session reopens after a restart). */
+ *  Chromium answers, after a restart too). Longer than the proxy's own INJECTOR_TRY_MS (3 s,
+ *  guest/cdp-proxy.cjs; cdpWait.test.ts holds the two apart): a proxy the create restarted has had
+ *  its own retry before the create calls it held again and fails. */
 export const CDP_HELD_MS = 4_000;
 /** Chromium exits logged by the supervisor during one wait, with no answer between, that make a
  *  crash loop: the wait fails then instead of after CDP_READY_TIMEOUT_MS. */
@@ -877,12 +879,14 @@ export const CDP_WAIT_EXIT = { ok: 0, timeout: 1, held: 3, crashing: 4 } as cons
  * answer is told apart from one still starting:
  *
  * - Chromium's own DevTools port answers and the proxy has answered no client's upgrade for
- *   CDP_HELD_MS: the proxy holds every client (its fingerprint session never attached; Node 22's
- *   WebSocket fires only `error` for a handshake a killed Chromium cut off, and the proxy waited for
- *   a `close`). The proxy waits INJECTOR_WAIT_MS before it lets a client through without the
- *   session, and a 2 s client never sees that: the create failed after 90 s (bench lane, 11 times
- *   2026-11-30..12-04, each right after proxy.ts applyLaunch restarted Chromium). Exits 3. Not for a
- *   restricted browser: its filter holds clients while it proves the policy (up to 10 s).
+ *   CDP_HELD_MS: the proxy holds every client (its fingerprint session never attached). The proxy
+ *   waits INJECTOR_WAIT_MS before it lets a client through without the session, and a 2 s client
+ *   never sees that: the create failed after 90 s (bench lane, 11 times 2026-11-30..12-04, each
+ *   right after proxy.ts applyLaunch restarted Chromium: Node 22's WebSocket fires only `error` for
+ *   a handshake a killed Chromium cut off, and the proxy waited for a `close`). The proxy now opens
+ *   its session again on that `error` and drops a try that hangs after INJECTOR_TRY_MS; this exit
+ *   is for a proxy where that did not bring the session back (cdpWait.ts). Exits 3. Not for a restricted browser:
+ *   its filter holds clients while it proves the policy (up to 10 s).
  * - CDP_CRASH_EXITS "Chromium exited" lines from the supervisor since the wait began, and Chromium's
  *   own port does not answer: a crash loop. Exits 4.
  * - Otherwise exits 1 when `waitS` runs out.

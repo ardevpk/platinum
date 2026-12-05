@@ -12,11 +12,11 @@
 // refused connect, a reset, a FIN, a 404 and a cut-off 101).
 
 import { afterAll, afterEach, expect, test } from 'bun:test';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BROWSER_SUPERVISOR, CDP_SEEN_MARK, RESTART_CDP_PROXY_CMD, cdpWaitCmd, guestFiles } from './image';
+import { BROWSER_SUPERVISOR, CDP_HELD_MS, CDP_SEEN_MARK, RESTART_CDP_PROXY_CMD, cdpWaitCmd, guestFiles } from './image';
 import { cdpWaitFailure, parseCdpSeen, waitForCdp, type CdpSeen, type GuestExec } from './cdpWait';
 import { fingerprintEnv, fingerprintFor } from './fingerprint';
 
@@ -161,19 +161,30 @@ test('a guest CDP proxy whose fingerprint session lost its handshake lets the cr
   const t0 = Date.now();
   await waitForCdp(exec, t0 + 30_000, { log: (m) => logged.push(m) });
   const tookMs = Date.now() - t0;
-  // Was 90 s and a 502. The proxy restart is the create's (one, at most): a proxy that opens its
-  // session again by itself never needs it.
-  expect(tookMs).toBeLessThan(12_000);
-  expect(calls.restarts).toBeLessThanOrEqual(1);
-  if (calls.restarts) {
-    expect(calls.probes[0]).toMatchObject({ code: 3, seen: { state: 'held', own: true } });
-    expect(logged.join('\n')).toContain('restarting the proxy');
-  }
+  // Was 90 s and a 502. The proxy shipped here opens its session again by itself (its retry on the
+  // handshake's lone `error`), so the create's fallback, a proxy restart, is never needed: the first
+  // probe gets through. The fallback itself is the next test's.
+  expect(tookMs).toBeLessThan(CDP_HELD_MS);
+  expect(calls.restarts).toBe(0);
+  expect(calls.probes.map((x) => x.code)).toEqual([0]);
+  expect(logged).toEqual([]);
   // The browser is handed out with its fingerprint session on Chromium.
   expect(chromium.methods).toContain('Target.setAutoAttach');
   expect(chromium.methods).toContain('Browser.getVersion');
   console.log(`[cdp-wait test] through in ${tookMs} ms, ${calls.restarts} proxy restart(s), probes ${JSON.stringify(calls.probes.map((x) => x.code))}`);
 }, 40_000);
+
+test('the create calls a proxy held only after the proxy\'s own session try could have ended', () => {
+  // One mechanism in two steps (cdpWait.ts): the proxy drops a session try that hangs after
+  // INJECTOR_TRY_MS and makes it again; the create restarts a proxy held for CDP_HELD_MS, and fails
+  // when the restarted one is held that long again. The first must end before the second starts.
+  // The shipped bundle is minified: its source, guest/cdp-proxy.cjs, names them.
+  const src = readFileSync(join(import.meta.dir, 'guest', 'cdp-proxy.cjs'), 'utf8');
+  const num = (name: string) => { const m = new RegExp(`^const ${name} = (\\d+);$`, 'm').exec(src); expect(m).not.toBeNull(); return Number(m![1]); };
+  const tryMs = num('INJECTOR_TRY_MS');
+  expect(tryMs).toBeLessThan(num('INJECTOR_WAIT_MS'));
+  expect(CDP_HELD_MS).toBeGreaterThan(tryMs);
+});
 
 test('a proxy that holds every client while Chromium answers is restarted once, then the create fails at once', async () => {
   const p = ports();

@@ -3,11 +3,17 @@
 // client to get through the port clients use. When none does, the probe says why, and the wait acts
 // on it instead of waiting out CDP_READY_TIMEOUT_MS with no reason given:
 //
-// - the guest's CDP proxy holds every client while Chromium answers on its own port: the proxy is
-//   restarted once (RESTART_CDP_PROXY_CMD) and the wait goes on; held again, the create fails at once.
-//   This was the bench lane's `browsers.proxy` failure: 11 of 103 custom-proxy creates (2026-11-30..
-//   12-04) answered 502 after 94 s, each right after the create's Chromium restart (proxy.ts
-//   applyLaunch), while the same check passed in 3.5 s otherwise;
+// - the guest's CDP proxy holds every client while Chromium answers on its own port. This was the
+//   bench lane's `browsers.proxy` failure: 11 of 103 custom-proxy creates (2026-11-30..12-04)
+//   answered 502 after 94 s, each right after the create's Chromium restart (proxy.ts applyLaunch),
+//   while the same check passed in 3.5 s otherwise. One mechanism, in two steps:
+//   1. the proxy brings its fingerprint session back by itself (guest/cdp-proxy.cjs): a handshake's
+//      lone `error` is tried again at its 50 ms poll, and a try that hangs is dropped after
+//      INJECTOR_TRY_MS. A client waits for that, and the wait below never sees `held`;
+//   2. a proxy held for CDP_HELD_MS anyway (a guest on a template from before step 1, or a session
+//      that did not come back) is restarted once (RESTART_CDP_PROXY_CMD), and the wait goes on.
+//      Held again, the create fails at once: CDP_HELD_MS is longer than INJECTOR_TRY_MS, and the
+//      held time counts from a client the new proxy took, so the new proxy's own retry was spent;
 // - Chromium exits as it starts (CDP_CRASH_EXITS exits with no answer): the create fails at once,
 //   with the supervisor's last exit line and Chromium's last line;
 // - a guest restored from the template's image whose Chromium has not answered for
