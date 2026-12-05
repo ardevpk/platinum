@@ -80,7 +80,7 @@ const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
-  'record', 'viewport', 'extensions', 'credentials',
+  'record', 'viewport', 'extensions', 'credentials', 'captcha',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 
@@ -140,6 +140,8 @@ export type CreateForm = {
   extensions: string[];
   /** The browser clicks Cloudflare Turnstile checkboxes itself (solve_captchas). */
   solveCaptchas: boolean;
+  /** Solve CAPTCHAs with the paid solver, automatically (CreateBody captcha: { solve: 'auto' }). */
+  captchaAuto: boolean;
   /** Record the session as H.264 MP4 (CreateBody record). */
   record: boolean;
   /** Saved logins the browser may sign in with (credentials), as typed: names, comma or space separated. */
@@ -176,6 +178,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   webBotAuth: false,
   extensions: [],
   solveCaptchas: false,
+  captchaAuto: false,
   record: false,
   credentials: '',
 });
@@ -376,6 +379,8 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (f.solveCaptchas && f.webBotAuth) return fail('solveCaptchas', 'Solve CAPTCHAs: not with request signing, which tells sites the browser is an agent.');
   if (f.solveCaptchas && body.fingerprint === false) return fail('solveCaptchas', 'Solve CAPTCHAs: needs the identity on.');
   if (f.solveCaptchas) body.solve_captchas = true;
+  if (f.captchaAuto && f.webBotAuth) return fail('captchaAuto', 'Solve CAPTCHAs automatically: not with request signing, which tells sites the browser is an agent.');
+  if (f.captchaAuto) body.captcha = { solve: 'auto' };
 
   // Saved logins (apps/api/src/api/browsers.ts credentials): the API refuses them on a headful browser
   // and behind your own proxy, and makes the browser's CDP restricted.

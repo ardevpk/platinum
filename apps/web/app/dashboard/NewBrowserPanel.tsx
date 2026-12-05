@@ -209,6 +209,7 @@ const API_FIELD = {
   residential_proxy_requires_payment: 'location', residential_proxy_unavailable: 'location', residential_proxy_budget_exhausted: 'location',
   proxy_exit_unreachable: 'location', proxy_auth_failed: 'proxyUsername', proxy_unreachable: 'proxyServer', proxy_invalid: 'proxyServer',
   browser_profile_load_failed: 'profileId', profile_in_use: 'persist', persist_profile_mismatch: 'persist', web_bot_auth_unavailable: 'webBotAuth',
+  captcha_solving_not_enabled: 'captchaAuto', captcha_solving_unavailable: 'captchaAuto',
   browser_recording_failed: 'record', browser_recording_unavailable: 'record',
   extension_not_allowed: 'extensions', extension_not_found: 'extensions', browser_extension_load_failed: 'extensions',
   credential_not_found: 'credentials', credentials_need_restricted_cdp: 'credentials', credentials_not_on_headful: 'credentials',
@@ -219,7 +220,7 @@ const PAYMENT = 'residential_proxy_requires_payment';
  *  the exit countries belong to Location. */
 const INLINE = new Set(['location', 'name', 'profileId', 'persist', 'timeoutCustom', 'idleCustom', 'proxyServer', 'proxyUsername', 'proxyPassword',
   'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'viewportWidth', 'viewportHeight', 'metadata', 'cdpRestricted', 'consoleEvents', 'webBotAuth',
-  'solveCaptchas', 'record', 'extensions', 'credentials']);
+  'solveCaptchas', 'captchaAuto', 'record', 'extensions', 'credentials']);
 const shownAt = (field) => (field === 'managedCountry' || field === 'proxyCountry' ? 'location' : field);
 
 // ── the panel ───────────────────────────────────────────────────────────────
@@ -436,6 +437,7 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
         })),
       // Shown while the API's CreateBody has solve_captchas (API_CREATE_FIELDS).
       apiHas('solve_captchas') && sw('solveCaptchas', 'Solve CAPTCHAs', 'Clicks Cloudflare Turnstile checkboxes by itself. Not with Web Bot Auth. Some sites’ terms forbid automated solving.'),
+      apiHas('captcha') && sw('captchaAuto', 'Solve CAPTCHAs automatically', 'The browser gets past the CAPTCHAs it meets and your code makes no CAPTCHA call. Each solve that works is billed; a failed one is free. Needs a grant for your organization. Not with Web Bot Auth.'),
       sw('cdpRestricted', 'Restricted CDP', 'Clients drive pages but cannot read cookies or stored data. Turn it on before you hand the CDP URL to an AI agent.'),
       sw('webBotAuth', 'Web Bot Auth', 'Signs every request with Platinum’s key (RFC 9421), so sites that verify agents recognise this one.'),
       sw('consoleEvents', 'Console events', 'CDP clients get the page’s console calls and uncaught errors. Off by default: with it on, a page can tell that a client is attached.'),

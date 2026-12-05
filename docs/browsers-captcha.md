@@ -1,5 +1,5 @@
 ---
-icon: ShieldCheck
+icon: Wall
 title: Solve CAPTCHAs
 description: Let a browser get past the CAPTCHAs it meets, automatically or on request. Billed per solve that works, free when it does not.
 ---

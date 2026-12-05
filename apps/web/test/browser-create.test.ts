@@ -77,6 +77,8 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ idle: '15' }), { idle_timeout_minutes: 15 });
   assert.deepEqual(body({ idle: '60' }), { idle_timeout_minutes: 60 });
   assert.deepEqual(body({ solveCaptchas: true }), { solve_captchas: true });
+  assert.deepEqual(body({ captchaAuto: true }), { captcha: { solve: 'auto' } });
+  refused({ captchaAuto: true, webBotAuth: true }, 'captchaAuto', /not with request signing/);
   assert.deepEqual(body({ idle: 'custom', idleCustom: '120' }), { idle_timeout_minutes: 120 });
   assert.deepEqual(body({ idle: 'custom', idleCustom: String(IDLE_MAX) }), { idle_timeout_minutes: IDLE_MAX });
   assert.deepEqual(body({ webBotAuth: true }), { web_bot_auth: true });
@@ -209,6 +211,7 @@ test('the checks refuse what the API would, and name the field', () => {
 // commit's own CreateBody): solve_captchas (#3996) and persist (#3994). Each maps to these form fields.
 const GATED: Record<string, Partial<CreateForm>> = {
   solve_captchas: { solveCaptchas: true },
+  captcha: { captchaAuto: true },
   persist: { profileId: 'bpf_01', persist: true },
   credentials: { credentials: 'shop' },
 };

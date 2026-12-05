@@ -28,7 +28,7 @@ const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'volume_create', 'volume_delete', 'volume_restore', 'volume_fork',
   'browser_create', 'browser_delete'];
 // Opt-in like manage: solving a CAPTCHA can break a site's terms.
-const SOLVE = ['browser_captcha_solve'];
+const SOLVE = ['browser_captcha_solve', 'browser_captcha_solve_billed'];
 
 describe('T1 permission defaults', () => {
   it('T1.1 default (no opts) registers exactly read+exec+write — manage ABSENT', async () => {
