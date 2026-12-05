@@ -614,9 +614,10 @@ test('the live relay holds every CDP and live-view socket it tracks, and a fence
   const fence = src.slice(src.indexOf('onFence:'), src.indexOf('onFence:') + 500);
   expect(fence).toContain('console.warn(');
   expect(fence).toContain("captureMessage('compat held-socket beat not landing: sockets fenced'");
-  // tagCdpSocket answers the refusal before it tags anything.
-  const tag = src.slice(src.indexOf('export async function tagCdpSocket'), src.indexOf('export async function tagCdpSocket') + 600);
+  // tagCdpSocket answers the refusal before it tags anything: before the display stream's tag and the CDP link's.
+  const tag = src.slice(src.indexOf('export async function tagCdpSocket'), src.indexOf('export async function tagCdpSocket') + 1200);
   expect(tag.indexOf('fencedRefusal(data)')).toBeGreaterThan(0);
+  expect(tag.indexOf('fencedRefusal(data)')).toBeLessThan(tag.indexOf('if (link && opts.screen) {'));
   expect(tag.indexOf('fencedRefusal(data)')).toBeLessThan(tag.indexOf('if (link) {'));
   const server = await Bun.file(new URL('../../server.ts', import.meta.url)).text();
   expect(server.split('const no = await tagCdpSocket(').length - 1).toBe(2);
