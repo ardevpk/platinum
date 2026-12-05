@@ -398,7 +398,7 @@ dbTest('a capture whose exec fails lets Chromium go at once and waits for it, in
   guestSteps.length = 0;
   captureThrows = true;
   const r = await call(orgA, 'POST', `/v1/browsers/${b.body.id}/save-profile`, { profile_id: pid });
-  expect([r.status, r.body.code]).toEqual([502, 'browser_profile_save_failed']);
+  expect([r.status, r.body.code]).toEqual([500, 'browser_profile_save_failed']);
   const ops = guestSteps.filter((s) => s.sandboxId === b.body.sandbox_id).map((s) => s.op);
   // The capture, then the release (end the capture, continue the supervisor), then the CDP probe.
   expect(ops.indexOf('release')).toBeGreaterThan(ops.indexOf('capture'));
@@ -438,7 +438,7 @@ dbTest('a full-profile load has one time budget: one that runs out fails the cre
   guestSteps.length = 0;
   const t0 = Date.now();
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'slow-load', profile_id: pid });
-  expect([r.status, r.body.code]).toEqual([502, 'browser_profile_load_failed']);
+  expect([r.status, r.body.code]).toEqual([500, 'browser_profile_load_failed']);
   expect(r.body.error).toMatch(/left no time to unpack it/);
   expect(Date.now() - t0).toBeLessThan(5_000);
   expect(guestSteps.some((s) => s.op === 'load')).toBe(false);
@@ -450,6 +450,6 @@ dbTest('a full-profile load has one time budget: one that runs out fails the cre
   expect((await upload(orgA, bigPid, big)).status).toBe(200);
   writeDelayMs = 800;
   const r2 = await call(orgA, 'POST', '/v1/browsers', { name: 'slow-load-big', profile_id: bigPid });
-  expect([r2.status, r2.body.code]).toEqual([502, 'browser_profile_load_failed']);
+  expect([r2.status, r2.body.code]).toEqual([500, 'browser_profile_load_failed']);
   expect(r2.body.error).toMatch(/staging it in the browser did not finish within the 1 s a full-profile load may take \(8\.0 of 9\.\d MiB staged\)/);
 });
