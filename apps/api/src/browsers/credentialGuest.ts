@@ -45,20 +45,24 @@
 // The context starts empty: no cookie of the browser's own (which a client may set) reaches the
 // login, so nothing a client planted can steer where the login lands. While it runs, every
 // response in the tab (every frame, worker and resource type) must come over a secure https
-// connection, or nothing more is typed ("insecure"): a script that a network path served despite
-// a certificate error could read the fields. Requests other than GET and HEAD to origins the
-// credential does not name are refused. Each value is typed at most once, in order (username,
-// password, then a code right after the password); a code field must say it is one (autocomplete
-// one-time-code or one-time-code wording; never a zip, postal, promo or coupon code); a form whose
-// action or formaction is another origin gets nothing.
+// connection, or nothing more is typed ("insecure", checked again right before each value and
+// each submit): a script that a network path served despite a certificate error could read the
+// fields. Requests to origins the credential does not name are refused when they are not GET or
+// HEAD, or when their URL, headers or body carry a value typed so far (raw or URL-encoded). A
+// window the login's page opens is closed before its first request. Each value is typed at most
+// once, in order (username, password, then a code right after the password); a code field must
+// say it is one (autocomplete one-time-code or one-time-code wording; never a zip, postal, promo or
+// coupon code). A form is typed into only when the submit Enter makes (the form's first submit
+// button in tree order, shown or not, inside it or tied to it by form=) and the button a click
+// would press both send to this origin, in this window.
 //
 // Statuses: logged_in (typed, and no login form is left), no_login_form (nothing to type: the
 // browser is already signed in, or the page needs a click to show its form), login_failed (the
 // same form came back after a submit), needs_code (a code is asked for and the credential has no
-// TOTP secret), other_origin (the page is on an origin the credential does not name; nothing was
-// typed there), insecure (the page or one of its responses is not secure https), unexpected_form
+// TOTP secret), other_origin (the page is on an origin the credential does not name, before or
+// after a step: never a success; nothing was typed there), insecure (the page or one of its responses is not secure https), unexpected_form
 // (a form out of order: a second password form, a code with no password before it),
-// cross_origin_form (the form posts to another origin), navigation_failed.
+// cross_origin_form (the form posts to another origin or into another window), navigation_failed.
 
 import { BROWSER_PORT } from './image';
 
@@ -210,6 +214,49 @@ async function copyCookies(cdp, ctx) {
   return all.length;
 }
 
+// ── what leaves the tab ─────────────────────────────────────────────────────
+/** A request's URL, headers (a Referer) and body, as sent and URL-decoded (once and twice), carry
+ *  one of the values typed so far. Case-insensitive; a value's UTF-8 bytes read as Latin-1 too
+ *  (what a lenient decode of a percent-encoded value gives). */
+function decodeOnce(t) {
+  const plus = t.replace(/\+/g, ' ');
+  try { return decodeURIComponent(plus); } catch { return plus.replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))); }
+}
+function carries(r, values) {
+  if (!values.length) return false;
+  const raw = [r.url || '', ...Object.values(r.headers || {}), r.postData || ''].join('\n');
+  const once = decodeOnce(raw);
+  const hay = [raw, once, decodeOnce(once)].map((x) => x.toLowerCase());
+  return values.some((v) => [v, Buffer.from(v, 'utf8').toString('latin1')].some((n) => hay.some((h) => h.includes(n.toLowerCase()))));
+}
+
+/** The login never needs a second window: one its page opens (window.open, a form or link with a
+ *  target) is caught paused before it starts (browser-wide auto-attach, waiting for the debugger),
+ *  every request of it is refused, and it is closed. Every other new page, the agent's in its own
+ *  context, is released at once and left alone. Set once the login's tab exists, so the tab is not
+ *  taken for one. */
+async function closeNewWindows(cdp, ctx, ours, state) {
+  const caught = new Set();
+  cdp.handlers.add((m) => {
+    if (m.method === 'Fetch.requestPaused' && caught.has(m.sessionId)) {
+      cdp.send('Fetch.failRequest', { requestId: m.params.requestId, errorReason: 'BlockedByClient' }, m.sessionId).catch(() => {});
+      return;
+    }
+    if (m.method !== 'Target.attachedToTarget' || m.sessionId) return;
+    const t = m.params.targetInfo, ps = m.params.sessionId;
+    if (t.browserContextId === ctx && t.targetId !== ours) {
+      caught.add(ps); state.windows++;
+      cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, ps).catch(() => {})
+        .then(() => cdp.send('Runtime.runIfWaitingForDebugger', {}, ps).catch(() => {}))
+        .then(() => cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {}));
+      return;
+    }
+    cdp.send('Runtime.runIfWaitingForDebugger', {}, ps).catch(() => {})
+      .then(() => cdp.send('Target.detachFromTarget', { sessionId: ps }).catch(() => {}));
+  });
+  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'page' }] });
+}
+
 // ── the tab ─────────────────────────────────────────────────────────────────
 async function openTab(cdp, ctx, origins) {
   // A plain page, not a hidden target (hidden: true makes a target of type "other", which the CDP
@@ -227,7 +274,7 @@ async function openTab(cdp, ctx, origins) {
   // certificate checks did not stop could read the fields); and counters a submit's answer is read
   // from. Requests other than GET and HEAD to an origin the credential does not name are refused
   // (Fetch, on the tab and every target under it), so nothing typed is posted elsewhere.
-  const state = { secure: false, visible: 'unknown', tainted: null, blocked: 0, navs: 0, loads: 0, posts: 0, loaded: null };
+  const state = { secure: false, visible: 'unknown', tainted: null, blocked: 0, navs: 0, loads: 0, posts: 0, loaded: null, values: [], windows: 0 };
   const secureLoads = new Map();
   const sessions = new Set([s]);
   const httpsOk = (u) => { try { const x = new URL(u); return x.protocol === 'https:'; } catch { return false; } };
@@ -246,7 +293,7 @@ async function openTab(cdp, ctx, origins) {
     } else if (m.method === 'Fetch.requestPaused') {
       const r = p.request || {};
       let o = null; try { o = new URL(r.url).origin; } catch {}
-      if (r.method !== 'GET' && r.method !== 'HEAD' && !origins.includes(o)) {
+      if (!origins.includes(o) && ((r.method !== 'GET' && r.method !== 'HEAD') || carries(r, state.values))) {
         state.blocked++;
         cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }, m.sessionId).catch(() => {});
       } else cdp.send('Fetch.continueRequest', { requestId: p.requestId }, m.sessionId).catch(() => {});
@@ -273,6 +320,7 @@ async function openTab(cdp, ctx, origins) {
   await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, s);
   await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, s);
   await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, s);
+  await closeNewWindows(cdp, ctx, targetId, state);
   const call = (method, params) => cdp.send(method, params || {}, s);
   return {
     targetId, s, state, call,
@@ -313,19 +361,40 @@ function detectForm() {
   const g = globalThis.__ptLogin = {};
   const formOf = (el) => el.form || el.closest('form');
   const before = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const isSubmit = (b) => (b.tagName === 'BUTTON' && b.type === 'submit') || (b.tagName === 'INPUT' && (b.type === 'submit' || b.type === 'image'));
+  // The button Enter submits a form with, as the browser picks it: the first submit button in tree
+  // order whose form is this one, shown or not, inside the form or tied to it from outside (form=).
+  // form.elements leaves out image buttons, so those are looked up beside it.
+  const defaultButton = (f) => {
+    if (!f) return null;
+    const owned = [...f.elements].filter(isSubmit);
+    for (const i of f.getRootNode().querySelectorAll('input[type=image]')) if (i.form === f) owned.push(i);
+    owned.sort((a, b) => (before(a, b) ? -1 : 1));
+    return owned[0] || null;
+  };
   const submitOf = (el) => {
     const f = formOf(el);
+    const d = defaultButton(el.form);
+    if (d && shown(d)) return d;
     const buttons = deep(f || el.getRootNode(), 'button, input[type=submit], input[type=image], [role=button]').filter(shown);
-    return buttons.find((b) => b.type === 'submit' || (b.tagName === 'BUTTON' && !b.getAttribute('type') && f))
+    return buttons.find(isSubmit)
       || buttons.find((b) => /^(log ?in|sign ?in|continue|next|submit|verify|confirm|ok)$/i.test((b.textContent || b.value || '').trim()));
   };
-  // A form that would send what is typed to another origin (its action, or its submit button's
-  // formaction) is never typed into.
-  const elsewhere = (el, submit) => {
-    const f = formOf(el);
-    const to = [f && f.getAttribute('action') !== null ? f.action : null, submit && submit.getAttribute && submit.getAttribute('formaction') !== null ? submit.formAction : null];
-    return to.some((u) => { if (!u) return false; try { return new URL(u, location.href).origin !== location.origin; } catch (e) { return true; } });
+  // Where a submit of form f by button b goes: another origin (the button's formaction, else the
+  // form's action), or another window (the button's formtarget, else the form's target, else the
+  // document's <base target>) is "elsewhere".
+  const sendsElsewhere = (f, b) => {
+    if (!f) return false;
+    const base = f.ownerDocument.querySelector('base[target]');
+    const target = (b && b.hasAttribute('formtarget') ? b.getAttribute('formtarget') : f.hasAttribute('target') ? f.getAttribute('target') : base ? base.getAttribute('target') : '') || '';
+    if (!/^(_self)?$/i.test(target.trim())) return true;
+    const action = b && b.hasAttribute('formaction') ? b.formAction : f.action;
+    try { return new URL(action, location.href).origin !== location.origin; } catch (e) { return true; }
   };
+  // A field whose form would send what is typed elsewhere is never typed into: by Enter (the
+  // form's default button) or by a click on the button found for it.
+  const elsewhere = (el, click) => sendsElsewhere(el.form, defaultButton(el.form))
+    || !!(click && isSubmit(click) && click.form && sendsElsewhere(click.form, click));
   if (pass.length) {
     g.pass = pass[0];
     const f = formOf(g.pass);
@@ -374,6 +443,10 @@ function centerOf() {
 const DETECT = '(' + detectForm.toString() + ')()';
 const FOCUS = focusField.toString(), HOLDS = holdsField.toString(), CENTER = centerOf.toString();
 
+/** The top document came over a secure connection, no response in the tab came over anything
+ *  else, and Chromium shows the page as secure. */
+const stillSecure = (tab) => tab.state.secure && !tab.state.tainted && tab.state.visible === 'secure';
+
 /** The frames a credential may be typed into, top first: the top frame on one of its origins,
  *  over a secure connection, and below it only frames on that same origin all the way up. */
 async function eligibleFrames(tab, origins) {
@@ -381,7 +454,7 @@ async function eligibleFrames(tab, origins) {
   const top = frameTree.frame;
   const origin = httpsOrigin(top.url);
   if (!origin || !origins.includes(origin) || (top.securityOrigin && top.securityOrigin !== origin)) return { origin, frames: [], why: 'other_origin' };
-  if (!tab.state.secure || tab.state.tainted || tab.state.visible !== 'secure') return { origin, frames: [], why: 'insecure' };
+  if (!stillSecure(tab)) return { origin, frames: [], why: 'insecure' };
   const frames = [];
   const walk = (node) => {
     const f = node.frame;
@@ -424,6 +497,8 @@ async function detect(tab, origins) {
 // ── typing ──────────────────────────────────────────────────────────────────
 const KEY = (type, ch) => ({ type, key: ch, text: type === 'keyDown' ? ch : undefined, unmodifiedText: type === 'keyDown' ? ch : undefined });
 async function fill(tab, f, ref, value, keys) {
+  // From here on, a request to another origin carrying it is refused (openTab).
+  tab.state.values.push(value);
   const obj = await evaluate(tab, f.ctx, 'globalThis.__ptLogin.' + ref, false);
   if (!obj || !(await callOn(tab, obj, FOCUS))) throw new Stop('fill_failed', 'the ' + ref + ' field could not be focused');
   if (keys) for (const ch of value) { await tab.call('Input.dispatchKeyEvent', KEY('keyDown', ch)); await tab.call('Input.dispatchKeyEvent', KEY('keyUp', ch)); }
@@ -491,7 +566,9 @@ async function login(tab, p) {
   for (;;) {
     // Nothing is typed on an origin the credential does not name. After a submit, a move to one
     // is where the site sends a signed-in user.
-    if (d.kind === 'other_origin') return { status: steps ? 'logged_in' : 'other_origin', typed, steps, origin: d.origin };
+    // An origin the credential does not name, before or after a step, is never a success: a login
+    // that lands elsewhere names that origin too.
+    if (d.kind === 'other_origin') return { status: 'other_origin', typed, steps, origin: d.origin };
     if (d.kind === 'insecure') return { status: 'insecure', typed, steps, origin: d.origin };
     if (d.kind === 'none') return { status: steps ? 'logged_in' : 'no_login_form', typed, steps, origin: d.origin };
     if (last && d.kind === last.kind) return { status: 'login_failed', typed, steps, origin: d.origin, form: d.kind };
@@ -504,16 +581,24 @@ async function login(tab, p) {
     if (outOfOrder) return { status: 'unexpected_form', typed, steps, origin: d.origin, form: d.kind };
     if (d.elsewhere) return { status: 'cross_origin_form', typed, steps, origin: d.origin, form: d.kind };
     if (d.kind === 'code' && !p.totp) return { status: 'needs_code', typed, steps, origin: d.origin };
+    // The page stays secure while it is typed into: checked again right before each value and the
+    // submit (a response that arrived after the form was judged counts).
+    const insecure = () => (stillSecure(tab) ? null : { status: 'insecure', typed, steps, origin: d.origin });
+    let stop;
     if (d.kind === 'password') {
-      if (d.user && !typed.username) { await fill(tab, d, 'user', p.username, false); typed.username = true; }
+      if (d.user && !typed.username) { if ((stop = insecure())) return stop; await fill(tab, d, 'user', p.username, false); typed.username = true; }
+      if ((stop = insecure())) return stop;
       await fill(tab, d, 'pass', p.password, false); typed.password = true;
     } else if (d.kind === 'username') {
+      if ((stop = insecure())) return stop;
       await fill(tab, d, 'user', p.username, false); typed.username = true;
     } else if (d.kind === 'code') {
       const code = await codeNow(p.totp);
       if (!code) throw new Stop('totp_clock', 'no TOTP code covers the guest clock now');
+      if ((stop = insecure())) return stop;
       await fill(tab, d, 'code', code, true); typed.totp = true;
     }
+    if ((stop = insecure())) return stop;
     steps++;
     // The field just typed into still holds the focus (fill checked it): Enter submits its form.
     const mark = { navs: tab.state.navs, loads: tab.state.loads, posts: tab.state.posts };

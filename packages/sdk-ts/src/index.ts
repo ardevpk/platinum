@@ -1325,7 +1325,7 @@ export interface BrowserCredentialUpdateOptions {
 export interface BrowserLoginResult {
   /** `logged_in`, `no_login_form` (already signed in, or the form needs a click), `login_failed` (the
    *  same form came back; never retried), `needs_code` (no TOTP secret: hand off), `other_origin`
-   *  (nothing typed there), `insecure` (the page or one of its responses is not secure https),
+   *  (an origin the login does not name, before or after a step: not signed in; nothing typed there), `insecure` (the page or one of its responses is not secure https),
    *  `unexpected_form` (a form out of order: nothing more typed), `cross_origin_form`. */
   status: 'logged_in' | 'no_login_form' | 'login_failed' | 'needs_code' | 'other_origin' | 'insecure' | 'unexpected_form' | 'cross_origin_form';
   credential_id: string;

@@ -151,7 +151,7 @@ Sealing stops downloads through the API only. Code that drives a browser started
 
 A saved login lets a browser sign in to a site by itself. Saved logins are enabled per organization: until then every route answers 404 `credentials_not_enabled`. You store a username, a password and, optionally, a TOTP secret once. Your agent asks the browser to sign in and never sees any of them.
 
-A login names the exact https origins it may be typed on. `https://example.com` does not cover `https://www.example.com`, `http://example.com` or `https://example.com:8443`. The username, the password and the TOTP secret are write-only. No read returns them, and they are stored encrypted.
+A login names the exact https origins it may be typed on, and where the site sends you after signing in. `https://example.com` does not cover `https://www.example.com`, `http://example.com` or `https://example.com:8443`. The username, the password and the TOTP secret are write-only. No read returns them, and they are stored encrypted.
 
 ```ts
 await client.browsers.credentials.create({
@@ -203,10 +203,10 @@ The browser opens the login page in a tab of its own, types the username and the
 | `no_login_form` | Nothing to type. The browser is already signed in, or the page needs a click to show its form. |
 | `login_failed` | The site showed the same form after a submit, such as for a wrong password. It is never retried. |
 | `needs_code` | The site asks for a code the login cannot answer. [Hand off](browsers-manage.md#hand-off-to-a-person) to a person. |
-| `other_origin` | The page went to an origin the login does not name. Nothing was typed there. |
+| `other_origin` | The page went to an origin the login does not name, before or after a step. Nothing was typed there, and no session is copied. Add that origin if the site signs you in there. |
 | `insecure` | The page, or any response in it (a script, a frame), is not secure https. Nothing more was typed. |
 | `unexpected_form` | A form out of order, such as a second password form after the login or a code field before the password. Nothing more was typed. |
-| `cross_origin_form` | The form would send what is typed to another origin. Nothing was typed into it. |
+| `cross_origin_form` | The form would send what is typed to another origin, or into another window. Nothing was typed into it. |
 
 The answer also says what was typed (`typed.username`, `typed.password`, `typed.totp`), never the values.
 
@@ -218,8 +218,8 @@ A saved login and a [profile](#save-a-login-to-a-profile) work together. Call `l
 - **Proven before it types.** The browser first connects to its own CDP endpoint as an agent does. If that connection can list or attach to the login's tab, nothing is typed (502 `login_not_hidden`).
 - **Restricted CDP only.** A browser with logins is created with `cdp_access: "restricted"`. With `cdp_access: "full"`, a client can attach to any tab, read a filled field or the request that sends it, and read the cookie jar.
 - **Exact origins.** The browser types only on a secure https page on one of the login's origins. It types only in the top frame, or in a frame of that same origin. A lookalike host, a subdomain, an `http://` page, a redirect to another site and a cross-origin iframe get nothing.
-- **Every response checked.** Every response in the login's tab, of every frame, script and worker, must come over a secure https connection. One that does not stops the login before anything more is typed. CDP clients cannot turn certificate checks off.
-- **Nothing posted elsewhere.** The login's tab refuses requests other than `GET` and `HEAD` to origins the login does not name. A form that posts to another origin gets nothing. Name every origin your login form posts to.
+- **Every response checked.** Every response in the login's tab, of every frame, script and worker, must come over a secure https connection. This is checked again before each value and each submit. One that does not stops the login before anything more is typed. CDP clients cannot turn certificate checks off.
+- **Nothing sent elsewhere.** The login's tab refuses requests other than `GET` and `HEAD` to origins the login does not name, and any request to them whose URL, headers or body carries a typed value. A form gets nothing when its submit would go to another origin or another window, including through a hidden button or one outside the form. A window the page opens is closed before its first request. Name every origin your login form posts to.
 - **Each value once, in order.** The username, then the password, then a code right after the password. A code field must say it is one, and a zip, postal, promo or coupon code field never gets one.
 - **A clean start.** The login's context starts with no cookies, so nothing an agent set in the browser can steer where the login lands.
 - **The TOTP secret never enters the browser.** Platinum computes the codes for the minutes around the login and sends only those.

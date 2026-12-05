@@ -25,6 +25,8 @@ const execs: { sandboxId: string; cmd: string[] }[] = [];
 /** What the fake guest step answers a login with. */
 let loginAnswer: (payload: any) => object = () => ({ ok: true, status: 'logged_in', typed: { username: true, password: true, totp: true }, steps: 2, origin: 'https://shop.example.com', cookies: 3 });
 let templateId = '';
+/** How long the fake guest step takes (ms): logins in flight at once. */
+let guestDelay = 0;
 let headfulTemplateId = '';
 
 mock.module('../compat/core/dispatch', () => ({
@@ -53,6 +55,7 @@ mock.module('../invmAgent', () => ({
   // way the guest script does (the file written just before) and answers loginAnswer.
   execInvm: async (sandboxId: string, cmd: string[]) => {
     execs.push({ sandboxId, cmd });
+    if (cmd[0] === 'node' && cmd[1] === '-e' && cmd[2].includes('pt-credentials') && guestDelay) await new Promise((r) => setTimeout(r, guestDelay));
     if (cmd[0] === 'node' && cmd[1] === '-e' && cmd[2].includes('pt-credentials')) {
       const w = guestWrites.find((g) => g.path === cmd[3]);
       return { ok: true, exit_code: 0, stdout: `${JSON.stringify(loginAnswer(w ? JSON.parse(w.body) : null))}\n` };
@@ -450,4 +453,78 @@ dbTest('one login per credential at a time; a refusal counts and only a login th
   } finally {
     loginAnswer = () => ({ ok: true, status: 'logged_in', typed: { username: true, password: true, totp: true }, steps: 2, origin: 'https://shop.example.com', cookies: 3 });
   }
+});
+
+// ── review round 3 (adversarial review of 1d6a86c3e): held, kept as tests ───────────────────────
+
+dbTest('X1: POST /login takes no url', async () => {
+  await setFlag(true);
+  await credential(orgA, 'x1');
+  const bid = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['x1'] })).body.id as string;
+  guestWrites.length = 0;
+  const r = await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'x1', url: 'https://shop.example.com/settings' });
+  expect([r.status, r.body.code, guestWrites.length]).toEqual([400, 'bad_request', 0]);
+});
+
+dbTest('X2: six logins at once with one credential: one reaches the guest; refusals stop at 3 in a row', async () => {
+  await setFlag(true);
+  const cid = await credential(orgA, 'x2');
+  const bid = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['x2'] })).body.id as string;
+  loginAnswer = () => ({ ok: true, status: 'login_failed', typed: { username: true, password: true, totp: false }, steps: 1, origin: 'https://shop.example.com', form: 'password' });
+  guestDelay = 400; execs.length = 0;
+  try {
+    const rs = await Promise.all(Array.from({ length: 6 }, () => call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'x2' })));
+    const ran = execs.filter((e) => e.cmd[0] === 'node' && e.cmd[2].includes('pt-credentials')).length;
+    expect(ran).toBe(1);
+    expect(rs.map((r) => r.body.status ?? r.body.code).sort()).toEqual(['login_failed', ...Array(5).fill('login_in_progress')]);
+    guestDelay = 0;
+    const seq = [];
+    for (let i = 0; i < 4; i++) seq.push(await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'x2' }));
+    const [row] = await pg`SELECT refusals FROM browser_credentials WHERE id = ${cid}` as any[];
+    expect(seq.map((r) => r.body.status ?? r.body.code)).toEqual(['login_failed', 'login_failed', 'credential_refused', 'credential_refused']);
+    expect(row.refusals).toBe(LOGIN_REFUSALS_MAX);
+  } finally {
+    guestDelay = 0;
+    loginAnswer = () => ({ ok: true, status: 'logged_in', typed: { username: true, password: true, totp: true }, steps: 2, origin: 'https://shop.example.com', cookies: 3 });
+  }
+});
+
+dbTest('X3: the grant removed after attach: login answers credentials_not_enabled before the guest', async () => {
+  await setFlag(true);
+  await credential(orgA, 'x3');
+  const bid = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['x3'] })).body.id as string;
+  await patchOrgOverride(orgA, { unset: ['credentials'] }, 'browserCredentials.int.test');
+  await loadConfig();
+  guestWrites.length = 0;
+  const r = await call(orgA, 'POST', `/v1/browsers/${bid}/login`, { credential: 'x3' });
+  await patchOrgOverride(orgA, { set: { credentials: true } }, 'browserCredentials.int.test');
+  await loadConfig();
+  expect([r.status, r.body.code, guestWrites.length]).toEqual([404, 'credentials_not_enabled', 0]);
+});
+
+dbTest('X4: another org cannot attach or use org A credential by id or name', async () => {
+  await setFlag(true);
+  const cid = await credential(orgA, 'x4');
+  const bidB = (await call(orgB, 'POST', '/v1/browsers', {})).body.id as string;
+  await pg`UPDATE browsers SET cdp_access = 'restricted' WHERE id = ${bidB}`;
+  const a1 = await call(orgB, 'POST', `/v1/browsers/${bidB}/credentials`, { credentials: [cid] });
+  const a2 = await call(orgB, 'POST', `/v1/browsers/${bidB}/credentials`, { credentials: ['x4'] });
+  await pg`UPDATE browsers SET credential_ids = ${pg.json([cid])} WHERE id = ${bidB}`;
+  guestWrites.length = 0;
+  const l1 = await call(orgB, 'POST', `/v1/browsers/${bidB}/login`, { credential: cid });
+  const bidA = (await call(orgA, 'POST', '/v1/browsers', { credentials: ['x4'] })).body.id as string;
+  const l2 = await call(orgB, 'POST', `/v1/browsers/${bidA}/login`, { credential: cid });
+  expect([[a1.status, a1.body.code], [a2.status, a2.body.code], [l1.status, l1.body.code], [l2.status]]).toEqual([[404, 'credential_not_found'], [404, 'credential_not_found'], [404, 'credential_not_found'], [404]]);
+  expect(guestWrites.filter((g) => g.path.includes('/login-')).length).toBe(0);
+});
+
+dbTest('X5: origins/login_url move without secrets:use is refused; with browsers:write only too', async () => {
+  await setFlag(true);
+  const cid = await credential(orgA, 'x5');
+  const r1 = await call(orgA, 'PATCH', `/v1/browsers/credentials/${cid}`, { origins: ['https://evil.example'] }, ['secrets:write']);
+  const r2 = await call(orgA, 'PATCH', `/v1/browsers/credentials/${cid}`, { login_url: null }, ['secrets:write', 'browsers:write']);
+  const r3 = await call(orgA, 'PATCH', `/v1/browsers/credentials/${cid}`, { origins: ['https://evil.example'] }, ['browsers:write']);
+  const [row] = await pg`SELECT origins FROM browser_credentials WHERE id = ${cid}` as any[];
+  expect([r1.status, r2.status, r3.status]).toEqual([403, 403, 403]);
+  expect(row.origins).toEqual(['https://shop.example.com']);
 });
