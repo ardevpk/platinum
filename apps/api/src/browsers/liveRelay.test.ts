@@ -4,11 +4,12 @@
 
 import { beforeEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { _test, cdpMessage, retireLiveRelay, screenPathLike, screenRefusal, tagCdpSocket } from './liveRelay';
+import { SCREEN_MESSAGE_MAX, _test, cdpMessage, retireLiveRelay, screenPathLike, screenRefusal, tagCdpSocket } from './liveRelay';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { HANDOFF_SETTLE_MS, type HandoffRecord, type LiveClaims } from './live';
-import { RFB_VERSION } from './rfbScope';
+import { RFB_SLICE_STEPS, RFB_VERSION } from './rfbScope';
+import { K, __setConfigValueForTest } from '../config';
 
 type Sent = { toGuest: string[]; toClient: string[]; closed?: [number, string] };
 function socket(port = 3000, sbx = 'sbx_A') {
@@ -1541,6 +1542,56 @@ test('a stream opened for a drive link carries pixels only: its keys and pointer
   cdpMessage(ws, cat(key(0xffe3), key(0x74), ptr(4, 50, 50)));
   expect(s.toGuest).toEqual([fbur]);
   expect(s.closed).toBeUndefined();
+});
+
+test('a viewer\'s message over 64 KiB closes the stream and nothing of it reaches the guest; a flood of small ones closes it at the budget', async () => {
+  const { ws, s } = await openScreen('view');
+  const fbur = B(3, 1, 0, 0, 0, 0, 7, 128, 4, 56);
+  cdpMessage(ws, new Uint8Array(SCREEN_MESSAGE_MAX + 1).fill(3));
+  expect(s.toGuest).toEqual([]);
+  expect(s.closed).toEqual([1009, `display stream: a message over ${SCREEN_MESSAGE_MAX} bytes`]);
+  // 6,553 update requests in one 64 KiB message: the stream's first 2,000 messages go on (the handshake's
+  // three among them), then it closes.
+  const b = await openScreen('view', { k: 'lvl_2' });
+  const many = new Uint8Array(Math.floor(SCREEN_MESSAGE_MAX / 10) * 10);
+  for (let i = 0; i < many.length; i += 10) many.set(fbur, i);
+  cdpMessage(b.ws, many);
+  expect(b.s.toGuest.reduce((a, x) => a + x.length, 0)).toBe(1998 * 10);
+  expect(b.s.closed).toEqual([1008, 'display stream: the viewer sent more than 2000 messages in a second']);
+});
+
+test('a flood from the display is parsed a slice at a time, in order, at later turns of the event loop, and closes at the budget', async () => {
+  const { ws, s, guest } = await openScreen('view');
+  // 200,000 Bells in one guest message: one slice now, the rest in later turns, never all at once.
+  guest.send(new Uint8Array(200_000).fill(2));
+  const first = s.toClient.reduce((a, x) => a + (x as Uint8Array).length, 0);
+  expect(first).toBe(RFB_SLICE_STEPS);
+  const total = () => s.toClient.reduce((a, x) => a + (x as Uint8Array).length, 0);
+  for (let i = 0; i < 300 && total() < 200_000; i++) await Bun.sleep(10);
+  // Every Bell, once all turns ran: under the 250,000 a second.
+  expect(total()).toBe(200_000);
+  expect(s.closed).toBeUndefined();
+  // 300,000 more: over the budget in any one second, so closed.
+  guest.send(new Uint8Array(300_000).fill(2));
+  for (let i = 0; i < 300 && !s.closed; i++) await Bun.sleep(10);
+  expect(s.closed).toEqual([1008, 'display stream: the display sent more than 250000 parts in a second']);
+});
+
+test('switching display streaming off closes the open streams of that org at the next poll; another org\'s stay', async () => {
+  __setConfigValueForTest(K.BROWSER_DISPLAY_STREAM, true);
+  try {
+    const a = await openScreen('view', { o: 'org_A' });
+    const b = await openScreen('view', { o: 'org_B', k: 'lvl_B' });
+    _test.closeStreamsOff();
+    expect([a.s.closed, b.s.closed]).toEqual([undefined, undefined]);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_A: { browserDisplayStream: false } });
+    _test.closeStreamsOff();
+    expect(a.s.closed).toEqual([1008, 'display stream: display streaming is off']);
+    expect(b.s.closed).toBeUndefined();
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    __setConfigValueForTest(K.BROWSER_DISPLAY_STREAM, undefined);
+  }
 });
 
 test('the display stream\'s path opens for a live link only: a preview token there is refused, in any spelling', () => {

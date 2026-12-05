@@ -130,7 +130,6 @@ export async function getBrowserRow(auth: AuthCtx, id: string): Promise<BrowserR
   return row;
 }
 
-/** Whether a browser's sandbox runs a headful template, whose display a live link can stream. */
 /**
  * Whether a link of this mode gets the display stream. A drive link does not: it can send a tab to a
  * private address (a public page redirects there), and its CDP view then shows that tab nothing
@@ -140,6 +139,7 @@ export async function getBrowserRow(auth: AuthCtx, id: string): Promise<BrowserR
  */
 export const screenFor = (mode: LiveMode) => mode !== 'drive';
 
+/** Whether a browser's sandbox runs a headful template, whose display a live link can stream. */
 export async function isHeadful(sandboxId: string): Promise<boolean> {
   const [r] = await db.select({ name: templates.name }).from(sandboxes)
     .leftJoin(templates, eq(templates.id, sandboxes.templateId)).where(eq(sandboxes.id, sandboxId)).limit(1);

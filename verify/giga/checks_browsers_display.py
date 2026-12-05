@@ -10,8 +10,9 @@ view nor a control link's key on the stream reaches the page (the stream carries
 control link's input goes over its CDP link, which browsers.live_links checks); a fourth stream
 is refused; the browser's own CDP URL and a drive link are refused on the stream's path.
 
-The stream is behind flags.browser_display_stream (off by default). Off on the target: its operator
-credential turns it on for the check and puts it back after; without one, the check Skips.
+The stream is behind flags.browser_display_stream (off by default). The check turns it on for its own
+org only (limits.org_overrides[org].browserDisplayStream, with the target's operator credential) and
+puts the override back after; without a credential and with the stream off for its org, it Skips.
 """
 import base64
 import contextlib
@@ -147,32 +148,38 @@ def _screen_of(url):
 
 
 DISPLAY_FLAG = "flags.browser_display_stream"
+GRANT = "browserDisplayStream"
 
 
-def _set_display_flag(ctx, key, value):
-    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{DISPLAY_FLAG}", {"value": value}, retry_503=False,
+def _grant_display(ctx, key, org, body):
+    code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{urllib.parse.quote(org, safe='')}", body, retry_503=False,
                          headers={"Authorization": f"Bearer {key}"})
     if code != 200 or not isinstance(b, dict):
-        raise Fail(f"PUT /internal/admin/config/{DISPLAY_FLAG} {value} -> {code}: {str(b)[:160]}")
-    return b.get("old")
+        raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {code}: {str(b)[:160]}")
+    return b
 
 
 @contextlib.contextmanager
 def _display_on(ctx):
-    """flags.browser_display_stream on for the check, and back to how it was after; with no operator
-    credential nothing is changed (a link with no screen_url then Skips the check)."""
+    """The display stream on for the check's own org (a per-org override, never the global flag), and
+    the override put back after; with no operator credential nothing is changed (a link with no
+    screen_url then Skips the check)."""
     key = _operator_key(ctx)
     if not key:
         yield False
         return
-    old = _set_display_flag(ctx, key, True)
+    org = (ctx.req("GET", "/v1/me")[1] or {}).get("orgId")
+    if not org:
+        raise Fail("GET /v1/me named no orgId")
+    old = (_grant_display(ctx, key, org, {"set": {GRANT: True}}).get("old") or {}).get(GRANT)
     if old is not True:
-        ctx.note(f"{DISPLAY_FLAG} switched on for this check (was {old!r})")
+        ctx.note(f"{GRANT} granted to {org} for this check (was {old!r})")
     try:
         yield True
     finally:
         if old is not True:
-            _set_display_flag(ctx, key, bool(old) if isinstance(old, bool) else False)
+            back = {"set": {GRANT: old}} if isinstance(old, bool) else {"unset": [GRANT]}
+            _grant_display(ctx, key, org, back)
 
 
 def _view_link(ctx, bid, switched):
@@ -185,9 +192,9 @@ def _view_link(ctx, bid, switched):
         if view.get("screen_url"):
             return view
         if not switched:
-            raise Skip(f"{DISPLAY_FLAG} is off for this org and the target gives no operator credential to switch it on")
+            raise Skip(f"{DISPLAY_FLAG} is off for this org and the target gives no operator credential to grant it")
         if time.monotonic() > end:
-            raise Fail(f"{DISPLAY_FLAG} is on but live-url still answers screen_url null after {FLAG_OPEN_S} s")
+            raise Fail(f"{GRANT} is granted but live-url still answers screen_url null after {FLAG_OPEN_S} s")
         time.sleep(3)
 
 

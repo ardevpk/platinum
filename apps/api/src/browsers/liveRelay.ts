@@ -218,7 +218,9 @@ type LiveState = {
   lastMove: boolean;
 };
 /** A display stream's connection: its link and the session that filters it (rfbScope.ts). */
-type ScreenState = { link: LiveClaims; rfb: RfbSession; greeted: boolean; timer?: ReturnType<typeof setTimeout> };
+/** A display stream: its link, its RFB session, and the next turn of parsing the display's bytes, when
+ *  one call left some (RfbOut.more). */
+type ScreenState = { link: LiveClaims; rfb: RfbSession; greeted: boolean; timer?: ReturnType<typeof setTimeout>; later?: ReturnType<typeof setImmediate> };
 /** Commands the relay sends on a connection itself (negative ids, whose answers it keeps), and,
  *  on an agent's, the commands it let through during a block "all" handoff, sent on under ids of
  *  the relay's own (negative, from the same counter) and mapped back to the agent's on answer. */
@@ -557,9 +559,19 @@ function track(ws: Ws) {
       void step(goIdle).catch((e) => { console.warn('[browsers] live: idle note failed:', (e as Error).message); });
       return;
     }
+    closeStreamsOff();
     void pollOnce();
   }, POLL_MS);
   timer.unref?.();
+}
+
+/** Every poll: a display stream of an org whose display streaming is off now (flags.browser_display_stream,
+ *  per org browserDisplayStream) closes, as a revoked link's does. Read from the config, no database. */
+function closeStreamsOff() {
+  for (const ws of [...sockets]) {
+    const screen = tagOf(ws)?.screen;
+    if (screen && ws.readyState < 2 && !browserDisplayStreamEnabled(screen.link.o)) closeWs(ws, 1008, 'display stream: display streaming is off');
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -896,21 +908,38 @@ function screenClient(ws: Ws, screen: ScreenState) {
     send: (m: string | Uint8Array) => {
       if (typeof m === 'string') return 1;
       if (!screen.greeted) { screen.greeted = true; clearTimeout(screen.timer); }
-      const v = screen.rfb.fromServer(bytesOf(m));
-      if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));
-      const sent = v.toClient.length ? ws.send(concatBytes(v.toClient)) : 1;
-      if (v.close) closeWs(ws, v.close.code, v.close.reason);
-      return sent;
+      return screenFromGuest(ws, screen, bytesOf(m));
     },
     close: (code?: number, reason?: string) => ws.close(code, reason),
     getBufferedAmount: () => ws.getBufferedAmount(),
   };
 }
 
+const NO_BYTES = new Uint8Array(0);
+
+/** The display's bytes through the session: what it lets through goes on, and what one call left
+ *  unparsed (RfbOut.more, RFB_SLICE_STEPS) is parsed at the next turn of the event loop, before
+ *  anything the display sends later, so a flood never holds the loop for long. */
+function screenFromGuest(ws: Ws, screen: ScreenState, bytes: Uint8Array): number {
+  const v = screen.rfb.fromServer(bytes);
+  if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));
+  const sent = v.toClient.length ? ws.send(concatBytes(v.toClient)) : 1;
+  if (v.close) closeWs(ws, v.close.code, v.close.reason);
+  else if (v.more && !screen.later) {
+    screen.later = setImmediate(() => { screen.later = undefined; if (ws.readyState === 1) screenFromGuest(ws, screen, NO_BYTES); });
+  }
+  return sent;
+}
+
+/** One WebSocket message from a viewer at most: RFB client messages are a few bytes. */
+export const SCREEN_MESSAGE_MAX = 64 << 10;
+
 /** A display stream's client message: through the session; what it lets through goes on. */
 function screenMessage(ws: Ws, screen: ScreenState, message: string | Buffer | ArrayBuffer | Uint8Array) {
   if (typeof message === 'string') { closeWs(ws, 1003, 'display stream: RFB is binary'); return; }
-  const v = screen.rfb.fromClient(bytesOf(message));
+  const b = bytesOf(message);
+  if (b.length > SCREEN_MESSAGE_MAX) { closeWs(ws, 1009, `display stream: a message over ${SCREEN_MESSAGE_MAX} bytes`); return; }
+  const v = screen.rfb.fromClient(b);
   if (v.toServer.length) forwardSandboxProxyMessage(ws, concatBytes(v.toServer));
   if (v.close) closeWs(ws, v.close.code, v.close.reason);
 }
@@ -1250,7 +1279,7 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
 
 /** Tests: what this process knows, and a way to start clean. */
 export const _test = {
-  gates, sockets, pollOnce, started, ended, revoked, opened, ackKey, acksAllow,
+  gates, sockets, pollOnce, started, ended, revoked, opened, ackKey, acksAllow, closeStreamsOff,
   FENCE_AFTER_MS, ACK_GAP_MS, STALE_ACK_MS,
   /** This process has just read the handoffs. */
   markFresh() { lastReadAt = Date.now(); },

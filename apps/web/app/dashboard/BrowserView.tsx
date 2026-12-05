@@ -21,7 +21,9 @@
 // filter and a handoff's input hold judge them alike. The CDP socket stops
 // screencasting while the stream is shown, and keeps the tabs, the address bar and the activity. A
 // browser whose stream does not connect (headless, or started before display streaming) keeps the
-// screencast, and so does a tab the live view does not show (its placeholder covers the stage).
+// screencast, and so does a tab the live view does not show (its placeholder covers the stage). That is
+// best effort, not a boundary: the display shows whatever window is in front, which can change before the
+// view hears of it (an agent's switch, a popup, a closed tab); the person is an org member.
 
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';

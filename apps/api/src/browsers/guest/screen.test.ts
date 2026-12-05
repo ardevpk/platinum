@@ -3,7 +3,7 @@
 // for the display server's RFB socket. A WebSocket on /.pt/screen is bridged byte for byte; every
 // other path, and every other spelling of this one, goes to the proxy; a page of the browser
 // itself (an Origin from inside the guest) is refused; text and unmasked frames close it; a fourth
-// stream is refused; one stream owns the display's input at a time.
+// stream is refused. The bridge reads no RFB: the display takes no viewer input (image.ts).
 
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -121,38 +121,23 @@ async function stream() {
   ws.send(Uint8Array.of(1));
   return { ws, mine };
 }
-const keyMsg = (k: number, down: boolean) => { const b = new Uint8Array(8); b[0] = 4; b[1] = down ? 1 : 0; new DataView(b.buffer).setUint32(4, k); return b; };
-const seenKeys = (mine: Buffer[]) => { const all = Buffer.concat(mine); const out: number[] = []; for (let i = 14; i + 8 <= all.length; i++) if (all[i] === 4 && all[i + 2] === 0 && all[i + 3] === 0) { out.push(all.readUInt32BE(i + 4)); i += 7; } return out; };
-
-test('one stream owns the input: another stream\'s keys go nowhere until the owner leaves; pixels go to both', async () => {
+test('every stream\'s binary frames reach the display byte for byte, fragments and all; the bridge reads no RFB of its own', async () => {
   const a = await stream(), b = await stream();
-  // A takes the input with its first key; B's key, sent while A holds it, is dropped.
-  a.ws.send(keyMsg(0x61, true)); a.ws.send(keyMsg(0x61, false));
-  // Two sockets race: B's keys go after the bridge has read A's.
-  await Bun.sleep(150);
-  b.ws.send(keyMsg(0x62, true)); b.ws.send(keyMsg(0x62, false));
-  // Non-input messages of both go on (an update request).
+  // Whatever the bytes (a key, an unknown type): the bridge passes them; the control plane and the display judge.
+  a.ws.send(Uint8Array.of(4, 1, 0, 0, 0, 0, 0, 0x61));
+  b.ws.send(Uint8Array.of(255, 0, 0, 0));
   b.ws.send(Uint8Array.of(3, 1, 0, 0, 0, 0, 7, 128, 4, 56));
   await Bun.sleep(200);
-  expect(seenKeys(a.mine)).toEqual([0x61, 0x61]);
-  expect(seenKeys(b.mine)).toEqual([]);
-  expect(Buffer.concat(b.mine).includes(Buffer.from([3, 1, 0, 0, 0, 0, 7, 128, 4, 56]))).toBe(true);
-  // A leaves: B's next key takes the input.
-  a.ws.close();
+  expect(Buffer.concat(a.mine).subarray(14)).toEqual(Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x61]));
+  expect(Buffer.concat(b.mine).subarray(14)).toEqual(Buffer.from([255, 0, 0, 0, 3, 1, 0, 0, 0, 0, 7, 128, 4, 56]));
+  a.ws.close(); b.ws.close();
   await Bun.sleep(200);
-  b.ws.send(keyMsg(0x63, true)); b.ws.send(keyMsg(0x63, false));
-  await Bun.sleep(200);
-  expect(seenKeys(b.mine)).toEqual([0x63, 0x63]);
-  // An unknown message type closes the stream: its boundaries cannot be read.
-  const closed = new Promise<CloseEvent>((r) => { b.ws.onclose = r; });
-  b.ws.send(Uint8Array.of(255, 0, 0, 0));
-  expect((await closed).code).toBe(1008);
 });
 
-const stats = async () => (await fetch(`http://127.0.0.1:${port}/stats`)).json() as Promise<{ streams: number; owned: boolean }>;
+const stats = async () => (await fetch(`http://127.0.0.1:${port}/stats`)).json() as Promise<{ streams: number }>;
 
 test('at most three streams at once: a fourth answers 429, and one frees a place when it closes', async () => {
-  expect(await stats()).toEqual({ streams: 0, owned: false });
+  expect(await stats()).toEqual({ streams: 0 });
   const s = [await stream(), await stream(), await stream()];
   expect(await upgrade('/.pt/screen')).toBe('HTTP/1.1 429 Too Many Requests');
   s[0]!.ws.close();
@@ -170,7 +155,7 @@ test('a client that hangs up with its request frees its place: twelve of them, a
     + `c.on('error',()=>{});c.on('data',()=>{});await new Promise((r)=>setTimeout(r,100))}process.exit(0)})()`;
   expect(await Bun.spawn(['node', '-e', js], { stdout: 'ignore', stderr: 'inherit' }).exited).toBe(0);
   await Bun.sleep(500);
-  expect(await stats()).toEqual({ streams: 0, owned: false });
+  expect(await stats()).toEqual({ streams: 0 });
   expect(await upgrade('/.pt/screen')).toBe('HTTP/1.1 101 Switching Protocols');
   await Bun.sleep(200);
   expect((await stats()).streams).toBe(0);

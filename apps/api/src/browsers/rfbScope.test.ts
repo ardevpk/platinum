@@ -3,7 +3,7 @@
 // frames byte by byte and merged into one, lengths that lie, and the handshake.
 
 import { expect, test } from 'bun:test';
-import { ENC, RFB_VERSION, RfbSession, concatBytes, driveKeyAllowed, encodingAllowed, type RfbMode, type RfbOut } from './rfbScope';
+import { ENC, RFB_LIMITS, RFB_SLICE_STEPS, RFB_VERSION, RfbSession, concatBytes, driveKeyAllowed, encodingAllowed, type RfbMode, type RfbOut } from './rfbScope';
 
 // ── message builders ────────────────────────────────────────────────────────
 
@@ -62,8 +62,8 @@ function feed(s: RfbSession, side: 'client' | 'server', b: Uint8Array, split = f
   }
   return joined(all);
 }
-function ready(mode: RfbMode, split = false) {
-  const s = new RfbSession(mode);
+function ready(mode: RfbMode, split = false, opts?: ConstructorParameters<typeof RfbSession>[1]) {
+  const s = new RfbSession(mode, opts);
   expect(feed(s, 'server', S_VERSION, split).toClient).toEqual(S_VERSION);
   expect(feed(s, 'client', C_VERSION, split).toServer).toEqual(C_VERSION);
   // The server offers VncAuth and None: the client is shown None only.
@@ -337,4 +337,52 @@ test('Tight sends 3-byte pixels only for 8-bit channels on byte boundaries; othe
   const v = feed(s, 'server', cat(u, bytes(2)), true);
   expect(v.close).toBeUndefined();
   expect(v.toClient).toEqual(cat(u, bytes(2)));
+});
+
+// ── budgets: a flood never holds the event loop ─────────────────────────────
+
+test('a viewer\'s budget a second: over 2,000 messages, or 256 KiB, closes the stream at once; a new second starts over', () => {
+  let t = 0;
+  const s = ready('view', false, { now: () => t });
+  const many = (n: number) => cat(...Array.from({ length: n }, () => fbur()));
+  // The handshake took 3 steps: 1,997 more fit in this second.
+  expect(feed(s, 'client', many(1997)).close).toBeUndefined();
+  t = 1000;
+  expect(feed(s, 'client', many(2000)).close).toBeUndefined();
+  const over = s.fromClient(many(5000));
+  expect(over.close).toEqual({ code: 1008, reason: 'display stream: the viewer sent more than 2000 messages in a second' });
+  // It stopped there: one message past the budget at most was read, not 5,000.
+  expect(over.toServer.length).toBe(1);
+  // Bytes: 256 KiB of SetEncodings cut to nothing is still 256 KiB.
+  const b = ready('view', false, { now: () => 0 });
+  expect(b.fromClient(new Uint8Array(RFB_LIMITS.clientBytes + 1).fill(3)).close?.reason).toBe('display stream: the viewer sent more than 262144 bytes in a second');
+});
+
+test('the display\'s side is parsed RFB_SLICE_STEPS at a time (`more`), in order, and closes over its budget a second or its backlog', () => {
+  let t = 0;
+  const s = ready('view', false, { now: () => t });
+  // 10,000 Bells: two whole slices, then the rest, each call saying whether more is left.
+  const first = s.fromServer(new Uint8Array(10_000).fill(2));
+  expect([concatBytes(first.toClient).length, first.more]).toEqual([RFB_SLICE_STEPS, true]);
+  const second = s.fromServer(new Uint8Array(0));
+  expect([concatBytes(second.toClient).length, second.more]).toEqual([RFB_SLICE_STEPS, true]);
+  const third = s.fromServer(new Uint8Array(0));
+  expect([concatBytes(third.toClient).length, third.more]).toEqual([10_000 - 2 * RFB_SLICE_STEPS, undefined]);
+  // A budget of 5,000 steps a second: the next 5,000 Bells in the same second close it.
+  const small = ready('view', false, { now: () => t, limits: { serverSteps: 5000 } });
+  let out = small.fromServer(new Uint8Array(5000).fill(2));
+  while (out.more && !out.close) out = small.fromServer(new Uint8Array(0));
+  expect(out.close).toEqual({ code: 1008, reason: 'display stream: the display sent more than 5000 parts in a second' });
+  // Unparsed bytes over 8 MiB: closed.
+  const slow = ready('view', false, { now: () => t });
+  expect(slow.fromServer(new Uint8Array((8 << 20) + 1).fill(2)).close?.reason).toBe('display stream: the display sent faster than it could be read');
+  // A framebuffer update of Raw rectangles goes through whole across slices.
+  const r = ready('view', false, { now: () => t });
+  const rects = 9000;
+  const fbu = new Uint8Array(4 + rects * 16), v = new DataView(fbu.buffer);
+  v.setUint16(2, rects);
+  for (let i = 0; i < rects; i++) { v.setUint16(4 + i * 16 + 4, 1); v.setUint16(4 + i * 16 + 6, 1); v.setInt32(4 + i * 16 + 8, 0); }
+  let got = r.fromServer(fbu), total = concatBytes(got.toClient).length;
+  while (got.more) { got = r.fromServer(new Uint8Array(0)); total += concatBytes(got.toClient).length; }
+  expect([total, got.close]).toEqual([fbu.length, undefined]);
 });

@@ -270,9 +270,6 @@ const checks = (extra: [string, Check][]) => new Map<string, Check>([
 
 // A reload may carry a script to run in the page: a person's link sends none.
 const noScriptReload: [string, Check] = ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined];
-// The mouse's back and forward buttons step through the tab's history (Chromium 1255 navigates on
-// their release), into chrome://newtab too: never from a link, whatever it may do with Page.*.
-const noHistoryButtons: [string, Check] = ['Input.dispatchMouseEvent', (p) => p.button !== 'back' && p.button !== 'forward'];
 
 export const POLICIES: Record<LiveMode, Policy> = {
   view: { methods: new Set(VIEW_METHODS), checks: checks([]), refused: 'this live link is view only', webTarget: liveTarget },
@@ -281,7 +278,8 @@ export const POLICIES: Record<LiveMode, Policy> = {
     webTarget: liveTarget,
     checks: checks([
       noScriptReload,
-      // No history buttons (noHistoryButtons), and no wheel with Ctrl held, which zooms.
+      // No back or forward button (they step through the tab's history, into chrome://newtab too), and no
+      // wheel with Ctrl held, which zooms (controlMouseAllowed).
       ['Input.dispatchMouseEvent', controlMouseAllowed],
       // No browser shortcut: the keys a person edits a page with, nothing else (controlKeyAllowed).
       ['Input.dispatchKeyEvent', controlKeyAllowed],

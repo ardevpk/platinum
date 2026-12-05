@@ -278,7 +278,7 @@ A key the page does not handle would reach Chromium's own shortcuts, so a `contr
 
 ### Stream a headful browser's display
 
-A headful browser's `screen_url` streams its whole display: the window, its tabs and its address bar. It is in early access: it is `null` until display streaming is on for your organization. The live page uses it by itself, and falls back to screencast frames when it cannot connect. On a development region, a key took 31 ms to reach the screen, against 110 ms over screencast frames, at about 32 frames a second against 13.
+A headful browser's `screen_url` streams its whole display: the window, its tabs and its address bar. It is in early access: it is `null` until display streaming is on for your organization. When it goes off, open streams close. The live page uses it by itself, and falls back to screencast frames when it cannot connect. On a development region, a key took 31 ms to reach the screen, against 110 ms over screencast frames, at about 32 frames a second against 13.
 
 The stream is RFB (the VNC protocol, version 3.8) inside a WebSocket with the subprotocol `binary`. Use noVNC or any RFB 3.8 client.
 
@@ -313,6 +313,7 @@ The control plane reads every message of the stream, both ways:
 - A display stream shows the whole screen. Anyone with a `view` link sees every window. That includes a tab on a private address that a `drive` link's CDP view hides. Mint a `view` link only for people who may see everything the browser shows.
 - The clipboard never crosses, either way. The screen size never changes.
 - A message outside the protocol's allowed set closes the stream.
+- A viewer that sends more than 2,000 messages or 256 KiB in a second closes the stream. So does one WebSocket message over 64 KiB. noVNC sends tens of messages a second.
 - A browser takes three streams at a time. A fourth gets a 429.
 
 The stream closes when its link is revoked or its handoff ends, as a CDP link does. The browser's CDP URL never opens it. On a browser started before the display stream shipped, it closes within 10 seconds.
