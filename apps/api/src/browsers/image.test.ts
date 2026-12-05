@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
-import { KILL_CHROMIUM, RESTART_CHROMIUM_CMD } from './image';
+import { KILL_CHROMIUM } from './image';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,

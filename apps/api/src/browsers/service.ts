@@ -1161,7 +1161,6 @@ async function initializeSteps(
         return JSON.stringify(next) === JSON.stringify(fp) ? null : next;
       }
       : undefined;
-    exitOpts = { fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed };
     const restricted = input.cdp_access === 'restricted';
     // A managed proxy with the fingerprint on: all a proxy changes for Chromium is two constant
     // switches (proxy.ts launchFlags). They ride on the create's env (image.ts LAUNCH_FLAGS_ENV),
@@ -1182,8 +1181,12 @@ async function initializeSteps(
     const start = sticky ? await profileExitState(auth.orgId, input.profileId!, exitCountry!) : { n: 0, unverified: 0 };
     const startSession = start.n;
     let session = startSession;
-    // The exit's rotation and a profile's sticky session ride on the exit options (exitStep).
-    exitOpts = { ...exitOpts!, rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky };
+    // How the exit is checked, built once (exitStep): the fingerprint and its place, the exit's
+    // rotation and a profile's sticky session.
+    exitOpts = {
+      fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
+      rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky,
+    };
     const proxyStep = async (sid: string, launch: boolean) => {
       try {
         await setUpProxy(auth, id, sid, proxy!, exitOpts!, launch);

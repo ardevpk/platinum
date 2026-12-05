@@ -1850,8 +1850,6 @@ dbTest('a managed proxy with no country whose lookup fails starts with no exit I
   exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 }, 30_000);
 
-}, 30_000);
-
 dbTest('a managed exit that reaches neither DNS-over-HTTPS resolver fails the create, rather than hand out a browser that resolves no name', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;

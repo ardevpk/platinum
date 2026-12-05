@@ -137,6 +137,7 @@ export function nativeBackend(opts: { auth: AuthCtx; token: string; dispatch: Di
     },
 
     async delete(id) {
+      // DESTROY(compat-delete-browser): the caller's own release or delete, forwarded to the browser route.
       await call('DELETE', `/${seg(id)}`);
     },
 

@@ -617,14 +617,17 @@ export async function applyProxy(
       throw new BrowserError(500, 'proxy_exit_unreachable',
         `proxy: no residential exit was confirmed within ${capMs / 1000} s (the exit lookups, the exit check and the DNS-over-HTTPS resolvers through it). ${EXIT_ADVICE}`);
     }
-    // Without a country, an exit that answered a resolver carries connections: a lookup that found
-    // nothing only leaves the geo unknown.
-    const carried = dohOk && !p.country && lookupErr instanceof BrowserError && lookupErr.code === 'proxy_exit_unreachable';
-    if (lookupErr && !carried) throw lookupErr;
+    // A dead exit (no lookup and no exit check answered) fails as one, unless a resolver answered
+    // through it and no country was asked for: then it carries connections, and a lookup that found
+    // nothing only leaves the geo unknown. An exit that carries traffic but reaches neither resolver
+    // fails next: a browser on it would resolve no name. Then an exit elsewhere or unplaced.
+    const deadExit = lookupErr instanceof BrowserError && lookupErr.code === 'proxy_exit_unreachable';
+    if (deadExit && !(dohOk && !p.country)) throw lookupErr;
     if (!dohOk) {
       throw new BrowserError(500, 'proxy_exit_unreachable',
         `proxy: the residential exit reaches neither DNS-over-HTTPS resolver (${DOH_PROBE_URLS.map((u) => new URL(u).host).join(', ')}), and the browser resolves names only through them. ${EXIT_ADVICE}`);
     }
+    if (lookupErr && !deadExit) throw lookupErr;
   }
   // A managed proxy's Chromium resolves over HTTPS through the exit. Chromium reads the policy
   // only when it starts (image.ts DOH_POLICY), so it goes in before each restart below. A Chromium

@@ -50,9 +50,13 @@ test('the exit options are built once per create and the same object reaches bot
   expect(body(service, 'async function exitStep(')).toMatch(/opts: ExitOptions/);
   expect(body(service, 'async function setUpProxy(')).toMatch(/opts: ExitOptions/);
   expect(body(service, 'async function checkThenRelease(')).toMatch(/opts: ExitOptions/);
-  const init = body(service, 'async function initialize(');
+  // The create's steps (initialize runs them, initializeSteps holds them since #4034's abandon):
+  // the restored and the waited path both reach setUpProxy through proxyStep, which adds the
+  // profile's sticky-exit bookkeeping; the early answer reaches finishAfterAnswer.
+  const init = body(service, 'async function initializeSteps(');
   const calls = [...init.matchAll(/\b(setUpProxy|finishAfterAnswer)\(([^;]*)\)/g)];
-  expect(calls.length).toBeGreaterThanOrEqual(3);
+  expect(calls.length).toBeGreaterThanOrEqual(2);
+  expect([...init.matchAll(/\bproxyStep\(sid, /g)].length).toBeGreaterThanOrEqual(2);
   for (const c of calls) expect(c[2], c[0]).toMatch(/\bexitOpts!?\b/);
 });
 

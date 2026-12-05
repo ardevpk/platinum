@@ -232,6 +232,10 @@ export const DESTROY_SITES = {
     file: 'compat/core/sandboxService.ts', sites: 1, safety: 'user-requested',
     why: 'the compat APIs\' delete-sandbox call, forwarded to DELETE /v1/sandboxes/:id as the caller; the owner asked.',
   },
+  'compat-delete-browser': {
+    file: 'compat/browsers/core/native.ts', sites: 1, safety: 'user-requested',
+    why: 'the cloud-browser compat APIs\' release or delete call (Browserbase, Steel), forwarded to DELETE /v1/browsers/:id as the caller; the owner asked.',
+  },
   'runner-vm-delete': {
     file: 'runners/controller.ts', sites: 1, safety: 'UNSAFE',
     why: 'deleteSandboxes in the runner controller, one site for two callers. A judged runner VM is single-use: one '

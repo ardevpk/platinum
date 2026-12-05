@@ -29,7 +29,7 @@ const SECRET = 'hunter2-sekr3t';
 // The guest as applyProxy sees it: a probe answers what `guestProbe` says for its URL (an Error
 // is an exec that fails), every other step succeeds. `probed` is each probe's [conf, url].
 type Answer = { exit_code?: number; stdout?: string } | Error;
-let guestProbe: (url: string) => Answer = () => ({ exit_code: 0, stdout: '' });
+let guestProbe: (url: string) => Answer | Promise<Answer> = () => ({ exit_code: 0, stdout: '' });
 const probed: [string, string][] = [];
 const wroteFlags: string[] = [];
 // Each Chromium restart's script.
@@ -52,7 +52,7 @@ mock.module('../invmAgent', () => ({
     if (!m) return { ok: true, exit_code: 0, stdout: '' };
     probed.push([m[1], m[2]]);
     steps.push(cmd[2]);
-    const a = guestProbe(m[2]);
+    const a = await guestProbe(m[2]);
     if (a instanceof Error) throw a;
     return { ok: true, ...a };
   },
@@ -148,7 +148,14 @@ const LOOKUP = { ok: true, status: 200, body: { ip: '198.51.100.20', country: 'U
 const NO_ANSWER = { ok: true, status: 0, body: null };
 const GUEST_DNS_FAILED = { ok: false, code: 'proxy_unreachable', error: 'cannot connect (ENOTFOUND)' };
 const managed = () => resolveProxy(ProxyInput.parse({ type: 'managed', country: 'US' }));
-const guest = (f: (url: string) => Answer) => { guestProbe = f; probed.length = 0; wroteFlags.length = 0; restarts.length = 0; steps.length = 0; };
+// A managed proxy's DNS-over-HTTPS probes (proxy.ts DOH_PROBE_URLS) answer through the exit unless
+// the test says otherwise (`doh` false: `f` answers them too, as `answers` below does).
+const guest = (f: (url: string) => Answer | Promise<Answer>, doh = true) => {
+  guestProbe = doh ? (url) => (isDoh(url) ? say(OK_200) : f(url)) : f;
+  probed.length = 0; wroteFlags.length = 0; restarts.length = 0; steps.length = 0;
+};
+/** What was probed but the DNS-over-HTTPS probes, which run beside the lookups. */
+const probedNoDoh = () => probed.filter(([, u]) => !isDoh(u));
 const OK_200 = { ok: true, status: 200, body: null };
 const asked = (url: string) => probed.filter(([, u]) => u === url).length;
 const isDoh = (url: string) => DOH_PROBE_URLS.includes(url);
@@ -161,7 +168,7 @@ const answers = (a: { lookup: (n: number) => Answer; doh?: (url: string, n: numb
     if (url === GEO_LOOKUP_URL) return a.lookup(n[url]);
     if (isDoh(url)) return (a.doh ?? (() => say(OK_200)))(url, n[url]);
     return a.check ?? say(OK_200);
-  });
+  }, false);
 };
 
 test('the exit check and the second lookup leave through the residential exit: other hosts than the lookup, on no bypass entry, and a browser bypasses only the API', () => {
@@ -210,7 +217,8 @@ test('a managed lookup that names no country is followed by a second lookup thro
     const r = await applyProxy('sbx_t', managed());
     expect(r.exitIp).toBe('198.51.100.40');
     expect(r.geo).toEqual(launchGeo('US', { country: 'US', timezone: 'America/Denver' }));
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_FALLBACK_URL], ['direct', EXIT_CHECK_URL]]);
+    // The failed lookup gets its rising tries (LOOKUP_TRIES_S) first.
+    expect(probedNoDoh()).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_LOOKUP_URL], ['direct', GEO_LOOKUP_URL], ['direct', GEO_FALLBACK_URL], ['direct', EXIT_CHECK_URL]]);
     expect(wroteFlags).toHaveLength(1);
   }
   // An HTTP answer that names no country proves the exit, so only the second lookup is asked.
@@ -218,7 +226,7 @@ test('a managed lookup that names no country is followed by a second lookup thro
     guest((url) => (url === GEO_LOOKUP_URL ? say(lookup) : say(GEOJS)));
     const r = await applyProxy('sbx_t', managed());
     expect(r.exitIp).toBe('198.51.100.40');
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_FALLBACK_URL]]);
+    expect(probedNoDoh()).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_FALLBACK_URL]]);
   }
 });
 
@@ -228,13 +236,13 @@ test('a managed proxy with no country takes any exit: a failed lookup only leave
     const r = await applyProxy('sbx_t', anyCountry());
     expect(r.exitIp).toBeNull();
     expect(r.geo).toEqual(launchGeo(null));
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+    expect(probedNoDoh()).toEqual([['direct', GEO_LOOKUP_URL], ['direct', GEO_LOOKUP_URL], ['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
   }
   for (const lookup of [{ ok: true, status: 403, body: null }, { ok: true, status: 429, body: { error: 'rate limited' } }]) {
     guest(() => say(lookup));
     const r = await applyProxy('sbx_t', anyCountry());
     expect(r.exitIp).toBeNull();
-    expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
+    expect(probedNoDoh()).toEqual([['direct', GEO_LOOKUP_URL]]);
   }
   // Wherever the exit is, it is taken, and nothing is moved.
   let rotated = 0;
@@ -255,14 +263,16 @@ test('a managed exit that answers no request fails with 500 proxy_exit_unreachab
   ] as const) {
     for (const [lookup, check, why] of cases) {
       let rotated = 0;
-      guest((url) => (url === GEO_LOOKUP_URL ? lookup : check));
+      // A dead exit reaches no DNS-over-HTTPS resolver either.
+      guest((url) => (url === GEO_LOOKUP_URL ? lookup : check), false);
       const e = await applyProxy('sbx_t', proxy, { rotate: async () => { rotated++; } }).then(() => null, (x: unknown) => x);
       expect(e).toBeInstanceOf(BrowserError);
       const b = e as BrowserError;
-      expect([b.status, b.code]).toEqual([502, 'proxy_exit_unreachable']);
+      expect([b.status, b.code]).toEqual([500, 'proxy_exit_unreachable']);
       expect(b.message).toContain(named);
       expect(b.message).toContain(why);
-      expect(probed.map(([, u]) => u)).toEqual([...asked]);
+      // The failed lookup gets its rising tries (LOOKUP_TRIES_S) first.
+      expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL, ...asked]);
       expect(wroteFlags).toEqual([]);
       // A dead exit is not moved on from: it fails as it always did.
       expect(rotated).toBe(0);
@@ -296,7 +306,7 @@ test('a managed exit outside the country is moved on from, and the browser start
   expect(r.exitIp).toBe('198.51.100.50');
   // The geo is the accepted exit's, never the refused one's.
   expect(r.geo).toEqual(launchGeo('US', { country: 'US', timezone: 'America/Los_Angeles' }));
-  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
+  expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_LOOKUP_URL]);
   // Chromium was restarted once, on the accepted exit.
   expect(wroteFlags).toHaveLength(1);
   // The country compares in any case the caller gave it.
@@ -316,7 +326,7 @@ test('an exit no lookup places is asked once more, and is served once a lookup p
   });
   const r = await applyProxy('sbx_t', managed(), { rotate: async () => { moves++; }, sticky: true });
   expect([moves, r.exitIp]).toEqual([0, '198.51.100.50']);
-  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL]);
+  expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL]);
 });
 
 test('an exit no lookup places, asked twice, is neither served nor moved from: 503 proxy_exit_unverified, which passes', async () => {
@@ -330,7 +340,7 @@ test('an exit no lookup places, asked twice, is neither served nor moved from: 5
   // Not a wrong country: no other exit was asked for (a profile keeps its exit), and no advice to change country.
   expect(moves).toBe(0);
   expect(e.message).not.toContain('another country');
-  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL]);
+  expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL, GEO_FALLBACK_URL, GEO_LOOKUP_URL, GEO_FALLBACK_URL]);
   expect(wroteFlags).toEqual([]);
   // After a move, an unplaced exit names the ones before it.
   const { state, rotate } = exitsInTurn([{ [GEO_LOOKUP_URL]: say(LISBON) }, UNPLACED]);
@@ -382,7 +392,7 @@ test('a move that fails, or no way to move, fails closed on the first exit outsi
     .then(() => null, (x: unknown) => x) as BrowserError;
   expect([failed.status, failed.code]).toEqual([502, 'proxy_exit_country_mismatch']);
   expect(failed.message).toContain(', and no other exit could be set up (the host did not take the new exit in time)');
-  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL]);
+  expect(probedNoDoh().map(([, u]) => u)).toEqual([GEO_LOOKUP_URL]);
   expect(wroteFlags).toEqual([]);
 });
 
@@ -466,22 +476,24 @@ test('a managed lookup is tried with rising cut-offs: a stalled first try is cut
   expect(Date.now() - t0).toBeLessThan(3_000);
 });
 
-test('a managed lookup that fails starts with no exit IP when a DoH resolver answered through the exit, with no exit check', async () => {
+test('a managed proxy with no country whose lookup fails starts with no exit IP when a DoH resolver answered through the exit', async () => {
   // No answer from the lookup (down, slow, dropped), a guest that cannot resolve it, a failed exec,
   // a try cut off: all three tries fail, and the DoH resolver's answer has already proved the exit.
+  // (With a country the exit must be placed: an unplaced one is proxy_exit_unverified, below.)
   for (const lookup of [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), new Error('exec timed out'), { exit_code: 137, stdout: '' }, { exit_code: 124, stdout: '' }]) {
     answers({ lookup: () => lookup });
-    const r = await applyProxy('sbx_t', managed());
+    const r = await applyProxy('sbx_t', anyCountry());
     expect(r.exitIp).toBeNull();
-    expect(r.geo).toEqual(launchGeo('US'));
+    expect(r.geo).toEqual(launchGeo(null));
     expect(cmdsFor(GEO_LOOKUP_URL).map((c) => c.split(' ')[4])).toEqual(['4', '6', '8']);
-    expect(asked(EXIT_CHECK_URL)).toBe(0);
+    // The exit check runs beside the second step of the lookup, as for any lookup that got no answer.
+    expect(asked(EXIT_CHECK_URL)).toBe(1);
     expect(wroteFlags).toHaveLength(1);
   }
   // Any HTTP answer from the lookup proves the exit, whatever its status or body.
   for (const lookup of [{ ok: true, status: 403, body: null }, { ok: true, status: 429, body: { error: 'rate limited' } }, { ok: true, status: 200, body: null }, { ok: true, status: 200, body: { nope: 1 } }]) {
     answers({ lookup: () => say(lookup) });
-    const r = await applyProxy('sbx_t', managed());
+    const r = await applyProxy('sbx_t', anyCountry());
     expect(r.exitIp).toBeNull();
     expect([asked(GEO_LOOKUP_URL), asked(EXIT_CHECK_URL)]).toEqual([1, 0]);
   }
@@ -514,7 +526,8 @@ test('an exit that reaches neither DoH resolver fails with 500 proxy_exit_unreac
   e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x) as BrowserError;
   expect([e.status, e.code]).toEqual([500, 'proxy_exit_unreachable']);
   expect(e.message).toContain('reaches neither DNS-over-HTTPS resolver');
-  expect(asked(EXIT_CHECK_URL)).toBe(1);
+  // With a country the unplaced exit is asked once more (managedExit), its exit check with it.
+  expect(asked(EXIT_CHECK_URL)).toBe(2);
 });
 
 test('a managed exit that answers nothing fails with 500 proxy_exit_unreachable, before Chromium restarts', async () => {
@@ -529,7 +542,7 @@ test('a managed exit that answers nothing fails with 500 proxy_exit_unreachable,
     expect(e).toBeInstanceOf(BrowserError);
     const b = e as BrowserError;
     expect([b.status, b.code]).toEqual([500, 'proxy_exit_unreachable']);
-    expect(b.message).toContain('neither ipinfo.io nor www.cloudflare.com answered through it');
+    expect(b.message).toContain('none of ipinfo.io, get.geojs.io and www.cloudflare.com answered through it');
     expect(b.message).toContain(why);
     expect([asked(GEO_LOOKUP_URL), ...DOH_PROBE_URLS.map(asked), asked(EXIT_CHECK_URL)]).toEqual([3, 3, 3, 1]);
     // The exit check gets one full try, as before.
@@ -612,7 +625,7 @@ test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer p
 
 test('the proxy setup restarts Chromium with the shared scan, no fork per process', () => {
   // image.test.ts holds KILL_CHROMIUM to one read per /proc entry; a copy here could fork again.
-  expect(RESTART_CHROMIUM).toBe(`${KILL_CHROMIUM}; true`);
+  expect(RESTART_CHROMIUM).toBe(`: >${RESTART_NOW_FILE} 2>/dev/null; ${KILL_CHROMIUM}; true`);
 });
 
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
@@ -1050,4 +1063,29 @@ test('a quick managed check falls back to the launch file and a restart when Chr
     // The DNS-over-HTTPS policy goes in before that restart, as on every restart.
     expect(steps.filter((s) => !s.includes('fwd.js probe')).slice(-4)).toEqual(['switch', 'doh', 'flags', 'restart']);
   } finally { switchCheckExit = 0; }
+});
+
+test('a managed exit is acquired within EXIT_ACQUIRE.capMs (10 s), however its probes hang: 500 proxy_exit_unreachable, before Chromium restarts', async () => {
+  // Main's check could take two 15 s probes; Prod saw a managed create spend 29.8 s on its exit (2026-12-05).
+  expect(EXIT_ACQUIRE.capMs).toBe(10_000);
+  const was = EXIT_ACQUIRE.capMs;
+  EXIT_ACQUIRE.capMs = 300;
+  try {
+    for (const proxy of [managed(), resolveProxy(ProxyInput.parse({ type: 'managed' }))]) {
+      // Every lookup, the exit check and both DNS-over-HTTPS resolvers hang.
+      let rotated = 0;
+      guest(() => new Promise<Answer>(() => {}), false);
+      const t0 = Date.now();
+      const e = await applyProxy('sbx_t', proxy, { rotate: async () => { rotated++; } }).then(() => null, (x: unknown) => x) as BrowserError;
+      const took = Date.now() - t0;
+      expect(e).toBeInstanceOf(BrowserError);
+      expect([e.status, e.code]).toEqual([500, 'proxy_exit_unreachable']);
+      expect(e.message).toContain('no residential exit was confirmed within 0.3 s');
+      expect(took).toBeGreaterThanOrEqual(250);
+      expect(took).toBeLessThan(1_500);
+      expect(wroteFlags).toEqual([]);
+      expect(restarts).toEqual([]);
+      expect(rotated).toBe(0);
+    }
+  } finally { EXIT_ACQUIRE.capMs = was; }
 });
