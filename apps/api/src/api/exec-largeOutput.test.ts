@@ -31,9 +31,9 @@ writeFileSync(join(caDir, 'host.crt'), hostA_CERT);
 process.env.PT_VSOCK_PROXY_PORT = String(port);
 process.env.PT_VSOCK_PROXY_URL = `https://127.0.0.1:${port}`;
 process.env.PT_VSOCK_PROXY_CA = join(caDir, 'host.crt');
-// 600 MiB of large replies per process, at most 300 MiB of it one org's, a
-// call's cap reserved before it runs past 300 MiB in use (execReplyBudget.ts),
-// and a client cut after reading under 1 MiB/s for 300 ms (30 s by default).
+// 600 MiB of large replies per process, at most 300 MiB and 2 replies of it
+// one org's (execReplyBudget.ts), and a client cut after reading under its
+// floor for 300 ms (30 s by default).
 process.env.PT_EXEC_LARGE_REPLY_BUDGET_BYTES = String(600 * MiB);
 process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS = '300';
 process.env.PT_EXEC_STREAM_KEEPALIVE_MS = '40'; // the streamed path's keepalive, shortened
@@ -287,8 +287,8 @@ const holdFor = (org: string, mib: number) => replyBudget.acquireExecReply(mib *
 
 test('no room in the budget: 503 before the command runs, naming the budget; it runs again once there is room', async () => {
   setOrgMiB(192);
-  const h1 = await holdFor('o1', 250);
-  const h2 = await holdFor('o2', 200);
+  const h1 = await holdFor('o1', 300);
+  const h2 = await holdFor('o2', 290); // 590 of 600: no room for any reply over 16 MiB
   const held = () => { h1(); h2(); };
   guestReply = () => json({ ok: true, stdout: 'ran\n', exit_code: 0 });
   const { res, body } = await exec('echo ran');
@@ -319,7 +319,7 @@ test("the host's budget refuses before the guest runs: the same 503, from the ho
 
 test('a large reply waits for room after the command; past the deadline it is a 503 that says the command ran', async () => {
   setOrgMiB(40);
-  const a = await holdFor('o1', 200); // 200 in use: under the reserve threshold, and a 40 MiB cap fits
+  const a = await holdFor('o1', 200); // 200 of 600 in use: the command runs
   let b: (() => void) | undefined;
   // Meanwhile other orgs take 380 MiB: this 30 MiB reply no longer fits, and waits.
   beforeAnswer = async () => { const b1 = await holdFor('o2', 280); const b2 = await holdFor('o3', 100); b = () => { b1(); b2(); }; setTimeout(() => a(), 100); };
@@ -439,8 +439,8 @@ test('streamed: a large reply that is not a flat exec reply is exec_reply_invali
 
 test('streamed: no room in the budget is a 503 before the 200, and nothing ran', async () => {
   setStreamedOrg(192);
-  const h1 = await holdFor('o1', 250);
-  const h2 = await holdFor('o2', 200);
+  const h1 = await holdFor('o1', 300);
+  const h2 = await holdFor('o2', 290);
   const held = () => { h1(); h2(); };
   const res = await execStreamed('sleep 100; echo x');
   expect(res.status).toBe(503);
@@ -467,40 +467,53 @@ const execResponse = (cmd: string, timeout_ms = 30000) => {
   return app.request('/sbx_big/exec', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cmd: ['sh', '-c', cmd], timeout_ms }) });
 };
 
-test('one org holds at most its share: past it, its call is a 503 before running, even with the budget free', async () => {
+test('an org with 2 large replies held or waiting is refused before running', async () => {
   setOrgMiB(192);
-  const mine = await holdFor(ORG, 200); // 200 + a 192 MiB cap passes this org's 300 MiB share
+  const m1 = await holdFor(ORG, 100);
+  const m2 = await holdFor(ORG, 100);
   guestReply = () => json({ ok: true, stdout: 'ran\n', exit_code: 0 });
   const { res, body } = await exec('echo ran');
   expect(res.status).toBe(503);
   expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', command_ran: false });
-  expect(body.error).toContain('share');
+  expect(body.error).toContain('held or waiting');
   expect(seen).toHaveLength(0);
-  mine();
+  m1();
   expect((await exec('echo ran')).res.status).toBe(200);
+  m2();
 });
 
-test('past the reserve threshold a call reserves its cap before it runs, so its output is never lost to a later reply', async () => {
+test('while one of its large replies is held, the org\'s small commands still run (nothing is charged up front)', async () => {
   setOrgMiB(192);
-  const h1 = await holdFor('o1', 250);
-  const h2 = await holdFor('o2', 100); // 350 of 600 in use: past the 300 MiB threshold
-  let other: (() => void) | undefined;
-  let otherRefused = false;
-  // While the command runs, another org asks for 200 MiB. With this call's 192
-  // reserved there is no room for it; without the reservation it would get it,
-  // and this call's 64 MiB reply would find no room (503, command ran).
-  beforeAnswer = async () => {
-    await replyBudget.acquireExecReply(200 * MiB, AbortSignal.timeout(50), 'o3').then((r) => { other = r; }, () => { otherRefused = true; });
-  };
+  const mine = await holdFor(ORG, 120); // 120 + a 192 MiB cap would pass the 300 MiB share
+  guestReply = () => json({ ok: true, stdout: 'hi\n', exit_code: 0 });
+  const { res, body } = await exec('echo hi');
+  expect(res.status).toBe(200);
+  expect(body.result.stdout).toBe('hi\n');
+  mine();
+});
+
+test('another org\'s reply waiting for its share never holds up this org\'s reply', async () => {
+  setOrgMiB(192);
+  const o1 = await holdFor('o1', 250);
+  const ctl = new AbortController();
+  const o1Waits = replyBudget.acquireExecReply(100 * MiB, ctl.signal, 'o1').catch(() => null); // 350 > o1's 300: waits
   guestReply = () => stdoutReply(64 * MiB);
   const { res, body } = await exec('base64 < /tmp/f', 1000);
-  other?.();
   expect(res.status).toBe(200);
   expect(body.result.stdout.length).toBe(64 * MiB);
-  expect(otherRefused).toBe(true);
-  expect(replyBudget.execReplyBudgetStats().reserved).toBe(1);
-  expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(350 * MiB); // the reservation and the reply are back
-  h1(); h2();
+  ctl.abort(); await o1Waits; o1();
+  expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
+});
+
+test('a reply past its org\'s share waits in its own org\'s line; past the deadline, 503 with the command run', async () => {
+  setOrgMiB(192);
+  const mine = await holdFor(ORG, 250);
+  guestReply = () => stdoutReply(64 * MiB); // 250 + 64 > 300
+  const { res, body } = await exec('base64 < /tmp/f', 1000);
+  expect(res.status).toBe(503);
+  expect(body).toMatchObject({ code: 'exec_output_budget_exhausted', command_ran: true });
+  mine();
+  expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
 });
 
 test('a client that stops reading a large reply is cut after the read-rate window, and its lease released', async () => {

@@ -7990,9 +7990,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const run: ExecRun = { sbx, auth, id, cmd: cmdToRun, requestedMs: body.timeout_ms };
     // An org with execOutputMaxMiB may get up to that much back
     // (orgExecOutputMaxBytes); every other org gets 16 MiB and none of this
-    // runs. Its place in the large-reply budget is taken (admitReply) last,
-    // just before the command runs and before a streamed call's 200: no room
-    // is a 503, and nothing ran.
+    // runs. Whether it may start is decided (admitReply) last, just before the
+    // command runs and before a streamed call's 200: a 503 there ran nothing.
     const maxReplyBytes = orgExecOutputMaxBytes(sbx.orgId);
     if (maxReplyBytes > MAX_RPC_REPLY_BYTES && sbx.internalIp) run.maxReplyBytes = maxReplyBytes;
     // A command asked to outlast the edge's budget streams when the caller's
@@ -13225,14 +13224,14 @@ type ExecRun = {
   requestedMs: number;
   /** Set only for an org allowed a reply over 16 MiB (orgExecOutputMaxBytes); absent, the run is what it always was. */
   maxReplyBytes?: number;
-  /** That org's place in the large-reply budget, taken before the run (admitReply); runExecUnderBudget ends it. */
+  /** How this run's reply is admitted to the large-reply budget (admitReply); runExecUnderBudget ends it. */
   replyAdmission?: ReplyAdmission;
 };
 
 /**
- * Take a large-reply run's place in the budget (execReplyBudget.ts
- * admitBeforeRun): null when it may run, or the 503 to answer with. Called
- * last before the run, so no other refusal can leave a reservation behind.
+ * Decide whether a large-reply run may start (execReplyBudget.ts
+ * admitBeforeRun): null when it may, or the 503 to answer with. Nothing is
+ * charged: its reply is, at its real size, once the frame says how large it is.
  */
 function admitReply(c: any, run: ExecRun, orgId: string): Response | null {
   if (run.maxReplyBytes === undefined) return null;
@@ -13266,7 +13265,7 @@ type StreamedExecOpts = {
  * error boundary answers.
  */
 async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, streamed?: StreamedExecOpts): Promise<ExecOutcome> {
-  // A reservation the reply did not use goes back however the run ends.
+  // The run's admission ends however the run does.
   try { return await runExecUnderBudgetOnce(c, run, budget, streamed); }
   finally { run.replyAdmission?.done(); }
 }
