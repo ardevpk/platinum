@@ -1600,3 +1600,38 @@ def _files(ctx):
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# An id no browser has: the routes below answer for it without a browser host.
+FILES_NOBODY = "brw_01KX0000000000000000000000"
+
+
+@check("browsers.files_contract", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_files_contract(ctx):
+    """The files routes' request contract, without making a browser (browsers.files makes one): a name that
+    leaves the directory, is hidden or is a partial download is refused with 400 bad_name on every route
+    before the browser is looked up, an upload with no name with 400 bad_request, and an unknown browser's
+    downloads and uploads answer the route's own 404, not the router's "no such route"."""
+    nobody = f"/v1/browsers/{FILES_NOBODY}"
+    octets = {"Content-Type": "application/octet-stream"}
+    want = {
+        "download name leaving the directory": ("GET", f"{nobody}/downloads/..%2F..%2Fetc%2Fpasswd", None, 400, "bad_name"),
+        "hidden download name": ("GET", f"{nobody}/downloads/.bashrc", None, 400, "bad_name"),
+        "delete a partial download": ("DELETE", f"{nobody}/downloads/report.crdownload", None, 400, "bad_name"),
+        "delete a hidden upload": ("DELETE", f"{nobody}/uploads/.env", None, 400, "bad_name"),
+        "upload name leaving the directory": ("POST", f"{nobody}/uploads?name=..%2Fprofile%2Fx", b"x", 400, "bad_name"),
+        "upload with no name": ("POST", f"{nobody}/uploads", b"x", 400, "bad_request"),
+        "downloads of an unknown browser": ("GET", f"{nobody}/downloads", None, 404, "not_found"),
+        "uploads of an unknown browser": ("GET", f"{nobody}/uploads", None, 404, "not_found"),
+        "upload into an unknown browser": ("POST", f"{nobody}/uploads?name=giga.txt", b"x", 404, "not_found"),
+    }
+    # It starts no browser, so it does not wait for a browser template.
+    with browsers_on(ctx, template=False), failure_metric(ctx):
+        got = {}
+        for name, (method, path, data, status, code) in want.items():
+            st, b, _ = ctx.req(method, path, data=data, headers=octets if data is not None else None, retry_503=False)
+            got[name] = st
+            b = b if isinstance(b, dict) else {}
+            if st != status or b.get("code") != code or b.get("error") == "no such route":
+                raise Fail(f"{name}: {method} {path} -> {st}: {str(b)[:160]} (want {status} {code}, the route's own answer)")
+        ctx.metric("contract", got)

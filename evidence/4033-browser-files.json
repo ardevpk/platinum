@@ -111,12 +111,12 @@
       "without_change": "With files.ts, browserFiles.ts, service.ts and filesGuest.ts at 0450179b2: 4 of 7 fail, among them a sealed full-access browser's downloads served (200, Expected 403 profile_sealed), a browsers:read key listing downloads, and two concurrent uploads both passing the total."
     },
     {
-      "id": "verify/giga/checks_browsers.py::browsers.files",
+      "id": "verify/giga/checks_browsers.py::browsers.files_contract",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check browsers.files on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
-      "result": "not_run",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local4031 --check browsers.files_contract; API: bun src/server.ts (NODE_ENV=development, bun 1.4.2) at d986454bb447, throwaway Postgres 18: PASS, run 20261205T120759-66b2e1 (6 names refused 400 before the lookup, 3 unknown-browser 404s from the route)",
+      "result": "pass",
       "fails_without_change": true,
-      "without_change": "Against api-dev.platinum.dev at main (run 20261204T114718-7f6a5a): FAIL, GET downloads -> 404 no such route."
+      "without_change": "The same check against the API from gh/main 5cfc6826ff67's sources on its own migrated database (run 20261205T121045-10ba3f): FAIL, GET /v1/browsers/{id}/downloads/..%2F..%2Fetc%2Fpasswd -> 404 no such route where the check wants 400 bad_name."
     }
   ],
   "eval": [
@@ -131,7 +131,7 @@
   "not_measured": [
     {
       "what": "the lane run of browsers.files on this head",
-      "why": "It needs a browser host and the rebuilt templates; it runs once the lane takes the PR, and its result goes in tests[3] then."
+      "why": "It needs a browser host and the rebuilt templates: the lane runs it once it takes the PR, and the pre-prod gate runs it on every release. browsers.files_contract (no browser) ran against this head's API instead (tests)."
     },
     {
       "what": "pre-prod gate run on this head",
