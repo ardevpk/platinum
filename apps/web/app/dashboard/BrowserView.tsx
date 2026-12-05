@@ -33,6 +33,8 @@ import { fetchCall, primeFromLocation, takePrimed } from './live-prime';
 // the dashboard has rendered anything (live-prime.ts).
 if (typeof window !== 'undefined') primeFromLocation(window.location, fetchCall((...a) => window.fetch(...a)));
 
+/** How long Chromium has to answer over the live socket while a read says it does not (BrowserView effect). */
+const UNRESPONSIVE_ASK_MS = 4000;
 /** How long a person's control lasts before it times out (the handoff's timeout), if never released. */
 const HANDOFF_S = 1800;
 const PANEL_KEY = 'pt-brw-panel';
@@ -99,9 +101,9 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     return () => { cancelled = true; };
   }, [api, b?.sandbox_id, b?.status]);
 
-  // Not read yet, the browser is taken to run: the live view connects while it is read (a link for one that
-  // does not run is refused, and the read then says what it is), instead of after.
-  const live = useBrowserLive(api, b || { id, status: 'running' }, {
+  // Not read yet: no socket (one would resume a paused browser). Its link is minted beside the read (live-prime.ts),
+  // so the socket opens the moment the read says running.
+  const live = useBrowserLive(api, b || { id, status: 'starting' }, {
     // The socket's own facts: the handoff as the relay knows it, and the agent string a page reads.
     onOpen: (call) => {
       void call('Platinum.getLiveInfo').then((m) => { if (m?.result && 'handoff' in m.result) setHandoff((cur) => (m.result.handoff ? heard({ ...m.result.handoff, status: 'active' }) : cur?.status === 'active' ? null : cur)); });
@@ -160,6 +162,21 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     const t = setInterval(() => setTick((x) => x + 1), ms);
     return () => clearInterval(t);
   }, [phase]);
+
+  // ── a read says Chromium did not answer: the socket stays while Chromium answers over it ──
+  // Browser.getVersion is answered by Chromium itself (no script); none in UNRESPONSIVE_ASK_MS closes the socket,
+  // and the view shows the browser's own state. Asked again on every read while it says so (every 2 s).
+  useEffect(() => {
+    if (b?.status !== 'unresponsive' || (live.state !== 'live' && live.state !== 'empty')) return undefined;
+    let done = false;
+    const t = setTimeout(() => { if (!done) { done = true; liveRef.current.drop('Chromium does not answer'); } }, UNRESPONSIVE_ASK_MS);
+    void liveRef.current.call('Browser.getVersion').then((m) => {
+      if (done) return;
+      done = true; clearTimeout(t);
+      if (!m?.result) liveRef.current.drop('Chromium does not answer');
+    });
+    return () => { done = true; clearTimeout(t); };
+  }, [b, live.state]);
 
   // ── connection lost: reconnect by itself, 1 s, 2 s, 4 s, 8 s, then every 10 s ──
   const tries = useRef(0);
@@ -684,9 +701,10 @@ function ScreenNotice({ note, live, canFront }) {
       h('div', { className: 'bv-card-sub' }, note.sub),
       h('div', { className: 'bv-card-actions' }, h(Button, { variant: 'accent', size: 'sm', onClick: () => live.reload() }, h(Svg, { n: 'reload', s: 13 }), 'Reload'))));
   }
-  return h('div', { className: 'bv-banner', role: 'status' },
+  // Only the title is a live region: the rest ticks ("taken 12 s ago", a countdown) and must not be read every second.
+  return h('div', { className: 'bv-banner' },
     h('span', { className: 'bv-dot ' + (note.kind === 'stalled' ? 'err' : 'wait') }),
-    h('span', null, note.title + '. ', h('span', { className: 'bv-banner-why' }, note.sub)),
+    h('span', null, h('span', { role: 'status' }, note.title + '. '), h('span', { className: 'bv-banner-why' }, note.sub)),
     note.kind === 'stalled' && h(Button, { variant: 'secondary', size: 'sm', onClick: () => live.reload() }, 'Reload'),
     // Bringing the tab to the front changes the browser's own window (the agent's front tab too): only on a press.
     note.kind === 'background' && canFront && live.watched && h(Button, { variant: 'secondary', size: 'sm', onClick: () => void live.front(live.watched) }, 'Bring to front'));
@@ -741,9 +759,9 @@ function StageCard({ phase, b, live, blank, now, enteredAt, retryAt, onResume, o
           h('div', { className: 'bv-card-sub bv-card-why' }, live.note),
           h('div', { className: 'bv-card-actions' }, h(Button, { variant: 'secondary', size: 'sm', onClick: onReconnect }, 'Try again')));
       }
-      return h('div', { className: 'bv-banner', role: 'status' },
+      return h('div', { className: 'bv-banner' },
         h('span', { className: 'bv-dot wait' }),
-        h('span', null, 'Connection lost. ', retryAt > now ? `Reconnecting in ${Math.ceil((retryAt - now) / 1000)} s…` : 'Reconnecting…',
+        h('span', null, h('span', { role: 'status' }, 'Connection lost. '), retryAt > now ? `Reconnecting in ${Math.ceil((retryAt - now) / 1000)} s…` : 'Reconnecting…',
           live.note && live.note !== 'disconnected' ? h('span', { className: 'bv-banner-why' }, ' ' + live.note) : null),
         h(Button, { variant: 'secondary', size: 'sm', onClick: onReconnect }, 'Reconnect now'));
     case 'empty':

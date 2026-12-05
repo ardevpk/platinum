@@ -142,7 +142,7 @@ function Connect({ api, ui, browser, onRotated }) {
 }
 
 // ── detail drawer ───────────────────────────────────────────────────────────
-function BrowserDrawer({ api, ui, id, seed, onClose, onChanged, act, pending, onFull }) {
+function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending, onFull }) {
   const { Drawer } = ui;
   const [b, setB] = useState(null);
   const [sbx, setSbx] = useState(null);
@@ -172,8 +172,8 @@ function BrowserDrawer({ api, ui, id, seed, onClose, onChanged, act, pending, on
     return () => clearInterval(t);
   }, [b]);
 
-  // The list's row says whether it runs: the live view connects while the drawer reads the browser, not after.
-  const live = useBrowserLive(api, b || seed || { id, status: 'starting' });
+  // The socket opens once this read says running: a list row may be older than a pause, and a socket resumes it.
+  const live = useBrowserLive(api, b || { id, status: 'starting' });
   const busy = pending[id];
   const status = busy ? busy.replace('…', '') : b?.status;
   const ram = sbx ? (sbx.ramMb ?? sbx.ram_mb) : null;
@@ -417,7 +417,7 @@ export function BrowsersTab({ api, me, ui }) {
         if (b?.id && tab && !tab.closed) tab.location.replace(viewHref(b.id)); else if (open && b?.id) openView(b.id);
         reload();
       } }),
-    openId && !viewId && h(BrowserDrawer, { api, ui, id: openId, seed: rows.find((r) => r.id === openId), act, pending,
+    openId && !viewId && h(BrowserDrawer, { api, ui, id: openId, act, pending,
       onClose: () => setOpenId(null), onChanged: reload, onFull: () => openFull(openId) }),
     viewId && h(BrowserView, { api, ui, id: viewId, act, pending, onClose: closeView }),
   );

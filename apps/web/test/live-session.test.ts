@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  FIRST_SHOT, QUEUE_MAX, actionQueue, OWNER_CALL_MS, OWNER_METHODS, PROBE_MS, STALL_MS, STILL_AFTER_MS, WAIT_MS, heldButton, isPasteKey, keyParams, refusal, linkFromFragment, modifiers, mouseParams, normalizeAddress, openLiveSession, ownerChannel, toPage, wheelParams,
+  FIRST_SHOT, QUEUE_MAX, SHOT, STILLS_BEFORE_BLANK, STILL_EVERY_MS, actionQueue, OWNER_CALL_MS, OWNER_METHODS, PROBE_MS, STALL_MS, STILL_AFTER_MS, WAIT_MS, heldButton, isPasteKey, keyParams, refusal, linkFromFragment, modifiers, mouseParams, normalizeAddress, openLiveSession, ownerChannel, toPage, wheelParams,
   type LiveSnapshot, type OwnerChannel, type SocketLike,
 } from '../app/dashboard/live-session';
 import { addressTarget } from '../app/dashboard/browser-view';
@@ -793,14 +793,24 @@ test('a tab that neither draws nor says why by STILL_AFTER_MS gets one still; a 
   }
 });
 
-test('a crashed tab: the screen says so (either crash event, or a still that fails on a tab that never drew); its reload drawing ends it', async () => {
+test('a crashed tab: the screen says so (a crash event at once; a tab that never drew after Chromium failed its stills STILLS_BEFORE_BLANK times); its reload drawing ends it', async () => {
   for (const how of ['Target.targetCrashed', 'Inspector.targetCrashed', 'still'] as const) {
-    const h = harness({ reply: (m) => (how === 'still' && m.method === 'Page.captureScreenshot' ? { error: { code: -32603, message: 'Internal error' } } : browser(m)) });
+    const clock = { t: 100_000 };
+    const h = harness({ clock, reply: (m) => (how === 'still' && m.method === 'Page.captureScreenshot' ? { error: { code: -32603, message: 'Internal error' } } : browser(m)) });
     h.sock().onopen?.();
     for (let i = 0; i < 10; i++) await h.settle();
     if (how === 'Target.targetCrashed') h.sock().deliver({ method: how, params: { targetId: 'A', status: 'crashed', errorCode: 5 } });
     else if (how === 'Inspector.targetCrashed') h.sock().deliver({ method: how, sessionId: 's-A', params: {} });
-    else { h.sock().deliver({ method: 'Page.screencastVisibilityChanged', sessionId: 's-A', params: { visible: false } }); await h.settle(); }
+    else {
+      h.sock().deliver({ method: 'Page.screencastVisibilityChanged', sessionId: 's-A', params: { visible: false } });
+      for (let k = 0; k < STILLS_BEFORE_BLANK; k++) {
+        await h.settle();
+        if (k < STILLS_BEFORE_BLANK - 1) assert.notEqual(h.state.screen, 'crashed', `after ${k + 1} failed stills`);
+        clock.t += STILL_EVERY_MS; fire(h);
+      }
+      await h.settle();
+      assert.equal(h.sent.filter((m) => m.method === 'Page.captureScreenshot').length, STILLS_BEFORE_BLANK);
+    }
     assert.equal(h.state.screen, 'crashed', how);
     h.session.reload();
     assert.equal(h.sent.at(-1)!.method, 'Page.reload');
@@ -876,4 +886,109 @@ test('a navigation that fails (net::ERR_SOCKET_NOT_CONNECTED, Dev 12-05) is said
   assert.equal(h.sock().readyState, 1);
   // The tab strip still works on the same socket.
   assert.equal(h.session.current('s-A'), true);
+});
+
+
+test('a still the relay refuses (a tab just back from a page the link does not show) never reads as a crash; one that never answers is given up', async () => {
+  const clock = { t: 100_000 };
+  let stills = 0;
+  const h = harness({ clock, reply: (m) => {
+    if (m.method !== 'Page.captureScreenshot') return browser(m);
+    stills++;
+    // The relay's answer for 300 ms to 1 s after a tab left a private address (apps/api liveRelay.ts); then none.
+    return stills <= 4 ? { error: { code: -32000, message: 'the tab is on a page this live link does not show' } } : undefined;
+  } });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  h.sock().deliver({ method: 'Page.screencastVisibilityChanged', sessionId: 's-A', params: { visible: false } });
+  for (let k = 0; k < 6; k++) { await h.settle(); clock.t += STILL_EVERY_MS; fire(h); }
+  await h.settle();
+  assert.notEqual(h.state.screen, 'crashed');
+  // Refused stills are not asked again by themselves (the next move or frame asks); a still with no answer is given
+  // up after STILL_TIMEOUT_MS, so a later move takes a new one.
+  const before = h.sent.filter((m) => m.method === 'Page.captureScreenshot').length;
+  h.sock().deliver({ method: 'Target.targetInfoChanged', params: { targetInfo: page('A', 'https://a.example/moved', 'A') } });
+  await h.settle();
+  fire(h); await h.settle();
+  h.sock().deliver({ method: 'Target.targetInfoChanged', params: { targetInfo: page('A', 'https://a.example/again', 'A') } });
+  await h.settle();
+  clock.t += STILL_EVERY_MS; fire(h); await h.settle();
+  assert.ok(h.sent.filter((m) => m.method === 'Page.captureScreenshot').length >= before + 2);
+});
+
+test('a tab brought to the front while its still is taken: its frames say it is drawn, and it steps up to the asked size (review repro)', async () => {
+  const stills: Sent[] = [];
+  const h = harness({ reply: (m) => (m.method === 'Page.captureScreenshot' ? (stills.push(m), undefined) : browser(m)) });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  h.sock().deliver({ method: 'Page.screencastVisibilityChanged', sessionId: 's-A', params: { visible: false } });
+  assert.equal(h.state.screen, 'background');
+  assert.equal(stills.length, 1);
+  // Brought to the front while the still is in flight: the event is the still's to Chromium, not taken.
+  h.sock().deliver({ method: 'Page.screencastVisibilityChanged', sessionId: 's-A', params: { visible: true } });
+  h.sock().deliver({ id: stills[0]!.id, sessionId: 's-A', result: { data: 'STILL' } });
+  for (let n = 1; n <= 2; n++) h.sock().deliver({ method: 'Page.screencastFrame', sessionId: 's-A', params: { data: 'F', sessionId: n, metadata: {} } });
+  assert.equal(h.state.screen, 'ok');
+  const casts = h.sent.filter((m) => m.method === 'Page.startScreencast');
+  assert.deepEqual([casts.at(-1)!.params.maxWidth, casts.at(-1)!.params.maxHeight, casts.at(-1)!.params.quality], [SHOT.maxWidth, SHOT.maxHeight, SHOT.quality]);
+});
+
+test('a static page reaches the asked size: one step up after its first small frame, then nothing more is asked', async () => {
+  const h = harness({ reply: browser });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  h.sock().deliver({ method: 'Page.screencastVisibilityChanged', sessionId: 's-A', params: { visible: true } });
+  h.sock().deliver({ method: 'Page.screencastFrame', sessionId: 's-A', params: { data: 'SMALL', sessionId: 1, metadata: {} } });
+  h.sock().deliver({ method: 'Page.screencastFrame', sessionId: 's-A', params: { data: 'FULL', sessionId: 2, metadata: {} } });
+  const casts = h.sent.filter((m) => m.method === 'Page.startScreencast').map((m) => [m.params.maxWidth, m.params.quality]);
+  assert.deepEqual(casts, [[FIRST_SHOT.maxWidth, FIRST_SHOT.quality], [SHOT.maxWidth, SHOT.quality]]);
+  assert.deepEqual(h.frames.map(([d]) => d), ['SMALL', 'FULL']);
+});
+
+test('an address typed during a reconnect goes to the tab it was typed for, not the tab the new session shows (review repro); gone, it opens a tab of its own', async () => {
+  for (const gone of [false, true]) {
+    const q = actionQueue();
+    // Typed into tab A, follow off; the socket dropped. The new session shows the agent's newest tab, P.
+    const typed = q.run((s) => s.navigateIn('A', 'https://intended-for-a.example/'), false);
+    const h = harness({ follow: false, reply: (m) => {
+      switch (m.method) {
+        case 'Target.getTargets': return { result: { targetInfos: gone ? [page('P', 'https://p.example/')] : [page('A', 'https://a.example/'), page('P', 'https://p.example/')] } };
+        case 'Runtime.evaluate': return { result: { result: { value: m.sessionId === 's-P' ? 6000 : 5000 } } };
+        case 'Page.navigate': return { result: { frameId: 'f' } };
+        case 'Target.createTarget': return { result: { targetId: 'N' } };
+        default: return browser(m);
+      }
+    } });
+    h.sock().onopen?.();
+    for (let i = 0; i < 10; i++) await h.settle();
+    fire(h);
+    for (let i = 0; i < 10; i++) await h.settle();
+    assert.equal(h.state.watched, 'P');
+    h.session.painted('s-P');
+    q.open(h.session);
+    assert.equal(await typed, true);
+    if (gone) {
+      assert.equal(h.sent.some((m) => m.method === 'Page.navigate'), false);
+      assert.deepEqual(h.sent.find((m) => m.method === 'Target.createTarget')!.params, { url: 'https://intended-for-a.example/' });
+    } else {
+      const nav = h.sent.find((m) => m.method === 'Page.navigate')!;
+      assert.equal(nav.sessionId, 's-A');
+      assert.equal(h.state.watched, 'A');
+    }
+  }
+});
+
+test('"+" pressed twice during a reconnect opens one tab', async () => {
+  const q = actionQueue();
+  let opened = 0;
+  const session = { openTab: async () => { opened++; return 'T'; } } as any;
+  const a = q.run((s) => s.openTab(), null, 'new-tab');
+  const b = q.run((s) => s.openTab(), null, 'new-tab');
+  assert.equal(q.waiting, 1);
+  q.open(session);
+  assert.deepEqual(await Promise.all([a, b]), ['T', 'T']);
+  assert.equal(opened, 1);
+  // Up, each press is its own tab.
+  await q.run((s) => s.openTab(), null, 'new-tab');
+  assert.equal(opened, 2);
 });

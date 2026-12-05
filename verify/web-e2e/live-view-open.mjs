@@ -8,7 +8,8 @@
 //   open      the first painted frame's p50 or p90 over LIVE_E2E_OPENS opens is over its budget, or an
 //             open does not read "Live" within 15 s
 //   static    on a page that never changes (example.com), the status leaves "Live" (Connecting,
-//             Reconnecting) within LIVE_E2E_STATIC_S, or the picture goes black
+//             Reconnecting) within LIVE_E2E_STATIC_S, the picture goes black, or it stays at the first
+//             frames' size (800 px wide) instead of stepping up to the view's
 //   background the agent's tab is behind another in Chromium's window (which draws only its front tab): the
 //             view must show a picture within LIVE_E2E_CONNECTING_MAX_MS and say "background tab", never
 //             "Connecting" past that
@@ -284,10 +285,11 @@ async function main() {
       await sleep(STATIC_S * 1000);
       const m = await page.evaluate(() => window.__lv);
       const lit = await canvasLit(page);
+      const width = await page.locator('div.bv[role="dialog"] canvas.bv-canvas').evaluate((cv) => cv.width).catch(() => 0);
       const off = m.status.filter(([t, s]) => t >= from && !/^Live/.test(s)).map(([, s]) => s);
-      step('static', live && off.length === 0 && lit > 0.2,
+      step('static', live && off.length === 0 && lit > 0.2 && width > 800,
         `${STATIC_S} s on example.com after "Live" (${Math.round((m.status.find(([, s]) => /^Live/.test(s))?.[0] ?? t0) - t0)} ms): status ${off.length ? 'left Live: ' + [...new Set(off)].join(', ') : 'stayed Live'}, `
-        + `${m.frames || 0} frames on the socket, canvas ${Math.round(lit * 100)}% lit`);
+        + `${m.frames || 0} frames on the socket, canvas ${width} px wide (over 800: stepped up), ${Math.round(lit * 100)}% lit`);
       await page.close();
     });
 

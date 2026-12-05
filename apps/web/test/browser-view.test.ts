@@ -315,8 +315,14 @@ test('what the live picture needs said: a crash, input that waits for a handoff 
 
 test('the view connects while the browser is read, and its first reads may have started as the page loaded', () => {
   const src = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowserView.tsx'), 'utf8');
-  // Not `status: 'starting'` while unread, which held the link's mint until the read answered (Dev, 12-05: +~230 ms).
-  assert.match(src, /useBrowserLive\(api, b \|\| \{ id, status: 'running' \}/);
+  // Unread, no socket: a live link's socket resumes a paused browser (review of #4097). The link is minted beside
+  // the read (the prime), so the socket opens the moment the read says running.
+  assert.match(src, /useBrowserLive\(api, b \|\| \{ id, status: 'starting' \}/);
+  assert.equal(liveWanted('starting'), 'keep');
+  // The drawer has no seed from the list: a row may be older than a pause.
+  const tab = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowsersTab.tsx'), 'utf8');
+  assert.doesNotMatch(tab, /seed/);
+  assert.match(tab, /useBrowserLive\(api, b \|\| \{ id, status: 'starting' \}\)/);
   assert.match(src, /primeFromLocation\(window\.location, fetchCall\(/);
   assert.match(src, /takePrimed\(id, 'browser'\)/);
   // A drop reconnects with the link that worked (use-live.ts reconnect), at once the first time.
@@ -359,9 +365,10 @@ test('the run limit is said as what comes: a running browser "Pauses at", never 
 test('a status read that says Chromium did not answer (or is not up yet) never closes a live socket; gone or going does', () => {
   // The Dev timeline, 12-05: one slow in-guest probe read `unresponsive`, the view closed its socket (26.9 s)
   // and opened it again (29.2 s), "+" disabled between. The socket now stays (use-live.ts active).
-  for (const s of [undefined, null, 'running']) assert.equal(liveWanted(s), true, String(s));
-  // Kept, not opened: a starting browser's mint would be refused; a socket that is up stays up.
-  for (const s of ['unresponsive', 'starting', 'resuming', 'warming']) assert.equal(liveWanted(s), 'keep', s);
+  assert.equal(liveWanted('running'), true);
+  // Kept, not opened: unread (a socket would resume a paused browser), starting (its mint is refused); a socket
+  // that is up stays up.
+  for (const s of [undefined, null, 'unresponsive', 'starting', 'resuming', 'warming']) assert.equal(liveWanted(s), 'keep', String(s));
   for (const s of ['paused', 'pausing', 'deleted', 'failed', 'stopped']) assert.equal(liveWanted(s), false, s);
   const hook = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/use-live.ts'), 'utf8');
   assert.match(hook, /if \(opts\.active === false\) \{ stop\(\);/);
@@ -374,4 +381,18 @@ test('a status read that says Chromium did not answer (or is not up yet) never c
   assert.match(parts, /active: liveWanted\(browser\.status\),/);
   const view = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowserView.tsx'), 'utf8');
   assert.match(view, /const slow = slowHint\(b\?\.status, live\.state\);/);
+  // ... but not forever: while the read says so, Chromium must answer Browser.getVersion over the socket in
+  // UNRESPONSIVE_ASK_MS, or the socket closes and the view shows the browser's state (review of #4097: a wedged
+  // Chromium read "Live" for good).
+  assert.match(view, /if \(b\?\.status !== 'unresponsive' \|\| \(live\.state !== 'live' && live\.state !== 'empty'\)\) return undefined;/);
+  assert.match(view, /liveRef\.current\.call\('Browser\.getVersion'\)/);
+  assert.match(view, /liveRef\.current\.drop\('Chromium does not answer'\)/);
+  assert.equal(phaseOf({ status: 'unresponsive' }, live('closed')), 'unresponsive');
+});
+
+test('banners: only their titles are live regions; the text that ticks every second is not read out each time', () => {
+  const view = readFileSync(join(import.meta.dirname, '..', 'app/dashboard/BrowserView.tsx'), 'utf8');
+  assert.doesNotMatch(view, /className: 'bv-banner', role: 'status'/);
+  assert.match(view, /h\('span', \{ role: 'status' \}, note\.title \+ '\. '\), h\('span', \{ className: 'bv-banner-why' \}, note\.sub\)/);
+  assert.match(view, /h\('span', \{ role: 'status' \}, 'Connection lost\. '\), retryAt > now/);
 });

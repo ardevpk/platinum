@@ -56,15 +56,18 @@ export function phaseOf(b: BrowserLike, live: LiveLike, pending?: string | null,
 
 /**
  * What the live view does with its socket for a browser read with this status (use-live.ts `active`):
- *   true    connect: running, or not read yet (taken to run)
+ *   true    connect: running
  *   false   close it: Chromium is gone (paused, deleted, failed, stopped) or going (pausing)
- *   'keep'  neither: any other read (unresponsive, starting, resuming, one this view does not know) opens no
+ *   'keep'  neither: not read yet, or any other read (unresponsive, starting, resuming, one this view does not know) opens no
  *           socket and closes none. A read is one look: a single slow probe of Chromium inside the guest reads
  *           `unresponsive`, and that closed a working socket (Dev, 12-05: closed 26.9 s, open again 29.2 s, "+"
  *           disabled between). A socket that does not work closes by itself, and the view reconnects.
  */
 export function liveWanted(status: string | null | undefined): boolean | 'keep' {
-  if (!status || status === 'running') return true;
+  // Not read yet: nothing opens. A live link's socket resumes a paused browser (and bills it): the socket
+  // waits for a read that says running, while the link itself is minted beside that read (live-prime.ts).
+  if (status === 'running') return true;
+  if (!status) return 'keep';
   return ['paused', 'pausing', 'deleted', 'failed', 'stopped'].includes(status) ? false : 'keep';
 }
 

@@ -20,6 +20,8 @@ export type LiveView = LiveSnapshot & {
   /** Connect again after a drop: with the same URL while it has time left and its last socket opened (a
    *  mint saved), else a fresh one. */
   reconnect: () => void;
+  /** Close the socket and say why (`state: 'closed'`): Chromium no longer answers over it. */
+  drop: (note: string) => void;
   start: () => void;
   /** A command on the watched page (input, bring to front). */
   cmd: (method: string, params?: object) => void;
@@ -187,11 +189,18 @@ export function useLiveView(opts: {
     restart: () => { secretRef.current = null; void start(); },
     // Only a closed session: one already (re)connecting is left alone (the browser's read may have started it).
     reconnect: () => { if (!sessionRef.current || stateRef.current === 'closed') void start(); },
+    drop: (note) => { stop(); patch({ state: 'closed', note }); },
     start: () => { void start(); },
     cmd: (method, params) => sessionRef.current?.cmd(method, params),
     call: (method, params) => sessionRef.current?.call(method, params) ?? Promise.resolve({ error: { message: 'not connected' } }),
-    openTab: (url) => { followRef.current = false; setFollowState(false); return queueRef.current!.run((s) => s.openTab(url), null); },
-    navigate: (input) => { followRef.current = false; setFollowState(false); return queueRef.current!.run((s) => s.navigate(input), false); },
+    // Through a reconnect these wait (actionQueue): "+" pressed twice is one new tab, and an address goes to the
+    // tab it was typed for (the one shown now), never to whichever tab the new session shows first.
+    openTab: (url) => { followRef.current = false; setFollowState(false); return queueRef.current!.run((s) => s.openTab(url), null, url ? undefined : 'new-tab'); },
+    navigate: (input) => {
+      followRef.current = false; setFollowState(false);
+      const target = snap.watched;
+      return queueRef.current!.run((s) => s.navigateIn(target, input), false);
+    },
     history: (delta) => sessionRef.current?.history(delta),
     reload: () => sessionRef.current?.reload(),
     stop: () => sessionRef.current?.stop(),
