@@ -339,15 +339,10 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 		return s, nil
 	}
 
-	s, err := h.newSession(att, peer)
+	s, err := h.newSession(att, peer, hello.Features&nodefswire.FeatureBigIO != 0)
 	if err != nil {
 		reject(conn, nodefswire.RejectUnauthorized, err.Error())
 		return nil, err
-	}
-	// The transfer size is fixed for the session's life (INIT is answered
-	// once); a resume keeps it.
-	if hello.Features&nodefswire.FeatureBigIO != 0 && s.ch.bigOK {
-		s.maxIO = nodefswire.BigIO
 	}
 	s.setFeatures(hello.Features)
 	if err := s.attach(conn, 0, false); err != nil {
@@ -387,7 +382,8 @@ func reject(conn net.Conn, code nodefswire.RejectCode, msg string) {
 	conn.Close()
 }
 
-func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
+// newSession opens a session; bigIO: the relay offers nodefswire.FeatureBigIO.
+func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, error) {
 	opts := att.Options
 	if opts.Root == "" || !filepath.IsAbs(opts.Root) {
 		return nil, fmt.Errorf("nodefs: root %q must be an absolute path", opts.Root)
@@ -457,9 +453,13 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 	}
 	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
+	// The transfer size is fixed for the session's life (INIT is answered
+	// once, and a resume keeps it), before the channel's goroutines start.
 	s.maxIO = MaxWrite
+	if bigIO && bigOK {
+		s.maxIO = nodefswire.BigIO
+	}
 	s.ch.init(s, pair[0], pair[1])
-	s.ch.bigOK = bigOK
 	rand.Read(s.token[:])
 
 	h.mu.Lock()

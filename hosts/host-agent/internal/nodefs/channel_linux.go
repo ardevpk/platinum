@@ -48,8 +48,6 @@ type channel struct {
 
 	fuseFd int // go-fuse's end of the pair; go-fuse owns it
 	pumpFd int // ours
-	// bigOK: the pair's buffers hold big-I/O messages (growSocketBuffers)
-	bigOK bool
 
 	// cmu guards the connection state. Never held while writing.
 	cmu         sync.Mutex
