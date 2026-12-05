@@ -55,7 +55,7 @@ def _child(ctx, code, b, what):
     cid = b.get("id") if isinstance(b, dict) else None
     if cid:
         ctx.adopt(cid)
-    if code not in (200, 201) or not str(cid or "").startswith("sbx_"):
+    if code not in (200, 201, 202) or not str(cid or "").startswith("sbx_"):
         raise Fail(f"{what} -> {code}: {str(b)[:200]}")
     ctx.wait_state(cid, {"running"}, timeout=300)
     return cid
