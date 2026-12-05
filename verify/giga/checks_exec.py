@@ -33,6 +33,7 @@ def exit_code_streams(ctx):
 # limits.org_overrides[org].execLongStream). The check turns it on for its own org.
 LONG_FIELD = "execLongStream"
 CONFIG_SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
+RESTORE_SETTLE_S = 25  # after the restore, so the serial checks that follow do not run under the setting
 
 
 def _operator_key(ctx):
@@ -70,6 +71,7 @@ def long_command_streams(ctx):
         raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
     old = _org_override(ctx, admin, org, {"set": {LONG_FIELD: True}}).get("old") or {}
     ctx.note(f"{LONG_FIELD} set for {org} (was {old.get(LONG_FIELD, 'unset')!r})")
+    failed = False
     try:
         settle_until = time.monotonic() + CONFIG_SETTLE_S
         sid, _ = ctx.create()
@@ -100,9 +102,22 @@ def long_command_streams(ctx):
         if el < 99:
             raise Fail(f"answered in {el:.1f}s, before `sleep 100` could have finished")
         ctx.metric("keepalive_bytes", len(body) - len(body.lstrip()))
+    except BaseException:
+        failed = True
+        raise
     finally:
-        _org_override(ctx, admin, org, {"set": {LONG_FIELD: old[LONG_FIELD]}} if LONG_FIELD in old
-                      else {"unset": [LONG_FIELD]})
+        # A failed restore must not replace the check's own failure: it is recorded and the original
+        # propagates. With nothing else wrong, a setting left on is the failure.
+        try:
+            _org_override(ctx, admin, org, {"set": {LONG_FIELD: old[LONG_FIELD]}} if LONG_FIELD in old
+                          else {"unset": [LONG_FIELD]})
+        except Exception as e:  # noqa: BLE001
+            ctx.metric("restore_failed", str(e)[:300])
+            ctx.note(f"restoring {LONG_FIELD} for {org} failed: {e}")
+            if not failed:
+                raise
+        else:
+            request_pause(ctx, RESTORE_SETTLE_S)
 
 
 @check("exec.timeout_honoured", "exec")

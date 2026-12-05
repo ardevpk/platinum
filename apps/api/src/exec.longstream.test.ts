@@ -116,6 +116,8 @@ const actualInvm = await import('./invmAgent');
 mock.module('./invmAgent', () => ({ ...actualInvm, execInvm: stubExec, execInvmRetry: stubExec }));
 
 let queuedPayloadTimeoutMs: number | null = null;
+/** The queued row's visibility timeout as the route set it (undefined: the op's default). */
+let queuedVisibilityS: number | undefined | null = null;
 let queuedWaitMs: number | null = null;
 let queuedAtElapsedMs: number | null = null;
 let waitStartElapsedMs: number | null = null;
@@ -126,6 +128,7 @@ mock.module('./hostCommandPolicy', () => ({
   ...actualPolicy,
   enqueueHostCommand: async (row: any) => {
     queuedPayloadTimeoutMs = row?.payload?.timeoutMs ?? null;
+    queuedVisibilityS = row?.visibilityTimeoutS;
     queuedAtElapsedMs = Date.now() - requestStartedAt;
     if (enqueueBurnMs) nowSkewMs += enqueueBurnMs;
     return 'cmd_stub';
@@ -170,7 +173,7 @@ const postExec = async (timeout_ms: number, org = ORG) => {
   // (cached until the simulated clock runs past their TTLs, which the 200+ s
   // burns below do), and the UNCACHED re-read before a queued fallback.
   selectQueue = Array.from({ length: 4 }, () => [{ ...RUNNING_SBX, orgId: org }]);
-  queuedPayloadTimeoutMs = null; queuedWaitMs = null; queuedAtElapsedMs = null; waitStartElapsedMs = null;
+  queuedPayloadTimeoutMs = null; queuedVisibilityS = null; queuedWaitMs = null; queuedAtElapsedMs = null; waitStartElapsedMs = null;
   requestStartedAt = Date.now();
   return app.request(org === ORG ? '/sbx_long/exec' : '/sbx_long_off/exec', {
     method: 'POST', headers: { 'content-type': 'application/json' },
@@ -371,17 +374,29 @@ describe('POST /:id/exec over MAX_EXEC_TIMEOUT_MS, long commands on', () => {
 // A lost dial still falls back to the host_commands queue, under the streamed
 // call's own budget (STREAMED_EXEC_BUDGET_MS = STREAMED_EXEC_MAX_MS + RPC slack +
 // reserve), stamped when the stream starts. #336's rule: the queue gets what is
-// LEFT of that budget, never a fresh `timeout_ms + 5 s`, and when too little is
-// left it answers exec_timeout rather than queueing a doomed second run.
+// LEFT of that budget, never a fresh `timeout_ms + 5 s`.
+//
+// Two rules only a streamed call has (review of 2d7de857b):
+//   - it re-queues only a dial lost within STREAMED_REQUEUE_WINDOW_MS (5 s) of
+//     dispatch. isRetryableExecFailure reads a reset as "never delivered", and a
+//     host-agent restart 200 s into a run is a reset; re-queueing it then ran
+//     the command twice. Past the window: exec_transport, nothing queued. So the
+//     budget can no longer be spent before the queue (the exhausted branch is the
+//     synchronous path's; exec.timeoutcap.test.ts drives it).
+//   - its queued row's visibility timeout is its command's deadline + slack, not
+//     sandbox.exec's 60 s, after which the reaper fails an in_progress row.
 describe('#336 streamed: the queued fallback spends what is left of ITS budget', () => {
   const RESERVE = execRouteConstMs('EXEC_RESPONSE_RESERVE_MS');
   const Q_SLACK = execRouteConstMs('QUEUED_DISPATCH_SLACK_MS');
   const S_BUDGET = STREAMED_EXEC_MAX_MS + execRouteConstMs('EXEC_RPC_SLACK_MS') + RESERVE;
+  const WINDOW = execRouteConstMs('STREAMED_REQUEUE_WINDOW_MS');
+  const VIS_SLACK_S = execRouteConstMs('STREAMED_QUEUED_VISIBILITY_SLACK_S');
   // queuedAtElapsedMs is sampled a beat after the route read the clock; the
   // bound is the property, not that beat.
   const SAMPLING_SLOP_MS = 50;
   const CONNECT_FAILED = () =>
     Object.assign(new Error('connect ECONNREFUSED /var/platinum/data/vms/sbx_long/vsock.sock'), { code: 'ECONNREFUSED' });
+  const visibilityFor = (queuedMs: number) => Math.max(60, Math.ceil((queuedMs + Q_SLACK) / 1000) + VIS_SLACK_S);
 
   test('a lost dial at once: the queue runs the whole command, inside the stream', async () => {
     execBurnMs = 0;
@@ -391,24 +406,41 @@ describe('#336 streamed: the queued fallback spends what is left of ITS budget',
       expect(queuedPayloadTimeoutMs).toBe(240_000);
       expect(queuedWaitMs).toBe(240_000 + Q_SLACK);
       expect(body).toEqual({ result: { ok: true }, error: null });   // the synchronous queued body
+      // The row outlives sandbox.exec's 60 s visibility: the reaper must not
+      // fail a 240 s command at 60 s.
+      expect(queuedVisibilityS).toBe(visibilityFor(240_000));
+      expect(queuedVisibilityS!).toBeGreaterThan((240_000 + Q_SLACK) / 1000);
     } finally {
       execError = null;
     }
   });
 
-  test('a vsock attempt that burned 200 s leaves the queue what is left, not 240 s again', async () => {
+  test("the synchronous path's queued row keeps the op's default visibility", async () => {
+    execBurnMs = 0;
     execError = CONNECT_FAILED();
-    execBurnMs = 200_000;
     try {
-      const body = await readStreamed(await postExec(240_000));
-      console.log(`[long] queued after 200s spent -> payload=${queuedPayloadTimeoutMs}ms wait=${queuedWaitMs}ms`);
-      // THE REGRESSION SHAPE: a fresh 240 s (+ 5 s) after 200 s already spent.
-      expect(queuedPayloadTimeoutMs).toBeLessThan(240_000);
-      expect(Math.abs(queuedPayloadTimeoutMs! - (S_BUDGET - 200_000 - Q_SLACK - RESERVE))).toBeLessThanOrEqual(SAMPLING_SLOP_MS);
+      const res = await postExec(30_000);
+      expect(res.status).toBe(200);
+      expect(queuedPayloadTimeoutMs).toBe(30_000);
+      expect(queuedVisibilityS).toBeUndefined();
+    } finally {
+      execError = null;
+    }
+  });
+
+  test('a dial lost within the window leaves the queue what is left of the budget, not the whole deadline again', async () => {
+    execError = CONNECT_FAILED();
+    execBurnMs = WINDOW - 1_000;
+    try {
+      const body = await readStreamed(await postExec(300_000));
+      console.log(`[long] queued after ${execBurnMs}ms spent -> payload=${queuedPayloadTimeoutMs}ms wait=${queuedWaitMs}ms vis=${queuedVisibilityS}s`);
+      // The direct attempt had the streamed ceiling; the queue gets the rest.
+      expect(queuedPayloadTimeoutMs).toBeLessThan(STREAMED_EXEC_MAX_MS);
+      expect(Math.abs(queuedPayloadTimeoutMs! - (S_BUDGET - execBurnMs - Q_SLACK - RESERVE))).toBeLessThanOrEqual(SAMPLING_SLOP_MS);
       expect(Math.abs(queuedWaitMs! - (queuedPayloadTimeoutMs! + Q_SLACK))).toBeLessThanOrEqual(SAMPLING_SLOP_MS);
       const total = queuedAtElapsedMs! + queuedWaitMs! + RESERVE;
-      console.log(`[long] queued-path total = ${total} ms  (streamed budget ${S_BUDGET})`);
       expect(total).toBeLessThanOrEqual(S_BUDGET + SAMPLING_SLOP_MS);
+      expect(queuedVisibilityS).toBe(visibilityFor(queuedPayloadTimeoutMs!));
       // Shortened, so it is reported, as on the synchronous path.
       expect(body.timeout_ms).toBe(queuedPayloadTimeoutMs);
       expect(body.timeout_ms_clamped).toBe(true);
@@ -418,17 +450,16 @@ describe('#336 streamed: the queued fallback spends what is left of ITS budget',
     }
   });
 
-  test('a vsock attempt that spent the streamed budget: exec_timeout in the body, nothing queued', async () => {
+  test('a dial lost 200 s into the run is exec_transport, never re-queued (it may have run)', async () => {
     execError = CONNECT_FAILED();
-    execBurnMs = S_BUDGET - 5_000;
+    execBurnMs = 200_000;
     try {
       const body = await readStreamed(await postExec(240_000));
+      console.log(`[long] lost after 200s -> ${JSON.stringify(body).slice(0, 200)}`);
       expect(queuedPayloadTimeoutMs).toBeNull();
-      expect(queuedWaitMs).toBeNull();
-      // The synchronous path's 504, as the body: same code, same text, naming
-      // the budget it spent.
-      expect(body.code).toBe('exec_timeout');
-      expect(body.error).toBe(`exec exhausted its ${S_BUDGET}ms request budget before the host command queue could run it`);
+      expect(body.code).toBe('exec_transport');
+      expect(body.error).toContain('may still be running');
+      expect(body.timeout_ms_clamped).toBeUndefined();
     } finally {
       execBurnMs = 0;
       execError = null;
@@ -437,10 +468,11 @@ describe('#336 streamed: the queued fallback spends what is left of ITS budget',
 
   test('time spent enqueueing comes out of the streamed wait, not on top of it', async () => {
     execError = CONNECT_FAILED();
-    execBurnMs = 200_000;
+    execBurnMs = WINDOW - 1_000;
     enqueueBurnMs = 5_000;
     try {
-      await readStreamed(await postExec(240_000));
+      await readStreamed(await postExec(300_000));
+      expect(queuedWaitMs).not.toBeNull();
       const total = waitStartElapsedMs! + queuedWaitMs! + RESERVE;
       console.log(`[long] 5s enqueue -> wait=${queuedWaitMs}ms, total=${total}ms (streamed budget ${S_BUDGET})`);
       expect(total).toBeLessThanOrEqual(S_BUDGET + SAMPLING_SLOP_MS);

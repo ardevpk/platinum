@@ -151,7 +151,8 @@ import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxI
 import { consumeSandboxListOpening } from '../sandboxListOpening';
 import { consumeSandboxGetOpening, sandboxGetAnnotations, sandboxGetMounts } from '../sandboxGetOpening';
 import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
-import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, policyFor, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { holdStream, streamsFinishing } from '../streamHolds';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -1113,6 +1114,32 @@ const STREAMED_EXEC_KEEPALIVE_MS = 15_000;
 function streamedExecKeepaliveMs(): number {
   const n = Number(process.env.PT_EXEC_STREAM_KEEPALIVE_MS);
   return Number.isFinite(n) && n > 0 ? n : STREAMED_EXEC_KEEPALIVE_MS;
+}
+
+/**
+ * How soon after dispatch a streamed call's lost connection still counts as a
+ * dial that never landed. isRetryableExecFailure reads a reset or a refused
+ * connection as "never delivered", which holds for a call that fails at once.
+ * A streamed command can fail that way 200 s into its run (a host-agent
+ * restart), and re-queueing it then runs it a second time. Within 5 s the
+ * command cannot have meaningfully run; past it the call answers exec_transport
+ * ("may still be running") instead of re-queueing. The synchronous path keeps
+ * its rule unchanged.
+ */
+const STREAMED_REQUEUE_WINDOW_MS = 5_000;
+
+/**
+ * The visibility timeout of a streamed call's queued row. sandbox.exec's own is
+ * 60 s (hostCommandPolicy.ts), after which the reaper fails an in_progress row:
+ * fine for a synchronous call, which never queues a command longer than its
+ * ~85 s budget allows, but it would fail a 240 s streamed command at 60 s. So
+ * the row is given its command's deadline, the host's dispatch slack, and this
+ * margin, never less than the op's default.
+ */
+const STREAMED_QUEUED_VISIBILITY_SLACK_S = 15;
+function streamedQueuedVisibilityS(queuedTimeoutMs: number): number {
+  return Math.max(policyFor('sandbox.exec').visibilityTimeoutS,
+    Math.ceil((queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS) / 1000) + STREAMED_QUEUED_VISIBILITY_SLACK_S);
 }
 
 /**
@@ -7824,7 +7851,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // so such a call stays synchronous (queued, clamped), as does every call of
     // an org without the setting.
     if (sbx.internalIp && body.timeout_ms > MAX_EXEC_TIMEOUT_MS && execLongStreamEnabled(auth.orgId)) {
-      return streamExec(c, run);
+      // The drain is about to end every open stream (streamHolds.ts): a new
+      // one would be cut at once, so it goes to the next control plane, with
+      // the drain gate's own answer (server.ts).
+      if (streamsFinishing()) {
+        c.header('Retry-After', '5');
+        c.header('Connection', 'close');
+        return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
+      }
+      // One slot of the cap on long-held guest calls, decided before the 200,
+      // so a refusal is the same 429 those calls answer.
+      const hold = await holdOr429(c, sbx.id, 'exec_stream', auth, STREAMED_EXEC_BUDGET_MS + SANDBOX_HOLD_STREAM_GRACE_MS);
+      if (hold instanceof Response) return hold;
+      return streamExec(c, run, hold);
     }
     const outcome = await runExecUnderBudget(c, run, budget);
     return c.json(outcome.body, outcome.status);
@@ -13001,7 +13040,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
  * its body. A streamed call has sent its 200 before this exists, so it writes
  * the body alone (streamedExecOutcome).
  */
-type ExecOutcome = { status: 200 | 404 | 409 | 413 | 504; body: Record<string, unknown> };
+type ExecOutcome = { status: 200 | 404 | 409 | 413 | 502 | 504; body: Record<string, unknown> };
 
 /** The sandbox and command one /exec runs, once the route's guards have passed. */
 type ExecRun = {
@@ -13010,6 +13049,19 @@ type ExecRun = {
   id: string;
   cmd: string[];
   requestedMs: number;
+};
+
+/**
+ * What only a streamed call changes in the shared routine; the synchronous path
+ * passes none, so its run is exactly what it was.
+ */
+type StreamedExecOpts = {
+  /** Every deadline handed out and whether it moved, for an answer the routine does not give (exec_interrupted). */
+  onDeadline: (timeoutMs: number, clamped: boolean) => void;
+  /** A lost dial later than this after dispatch may have run the command: answer exec_transport, never re-queue. */
+  requeueWithinMs: number;
+  /** The queued row's visibility timeout for its command deadline. */
+  queuedVisibilityS: (queuedTimeoutMs: number) => number;
 };
 
 /**
@@ -13022,7 +13074,7 @@ type ExecRun = {
  * Returns the outcome; throws only on a fault (the database), which the caller's
  * error boundary answers.
  */
-async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget): Promise<ExecOutcome> {
+async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, streamed?: StreamedExecOpts): Promise<ExecOutcome> {
   const { sbx, auth, id, cmd, requestedMs } = run;
   const { remainingMs } = budget;
 
@@ -13033,6 +13085,7 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget): Pro
   // page. The lookup and the guards before this have already been paid for, so
   // this is what the command can actually be given.
   const { timeoutMs, clamped } = clampExecTimeout(requestedMs, remainingMs());
+  streamed?.onDeadline(timeoutMs, clamped);
 
   // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
   if (sbx.internalIp) {
@@ -13042,6 +13095,7 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget): Pro
     // this, a 90-s torch.cuda.init() returning slowly leads to no activity
     // bump until completion, and the reaper kills the live sandbox mid-call.
     bumpActivity(id);   // throttled; covers the reaper's 90s window
+    const dispatchedAt = streamed ? Date.now() : 0;
     try {
       const result = await execInvm(sbx.id, cmd, timeoutMs);
       fireForget('audit', audit(auth, 'sandbox.exec', id, c));
@@ -13065,6 +13119,18 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget): Pro
         return { status: 504, body: {
           error: `exec timed out after ${timeoutMs}ms (the command may still be running in the sandbox)`,
           code: 'exec_timeout',
+          ...clampEcho(clamped, timeoutMs),
+        } };
+      }
+      // A streamed command's connection can drop long after it started (see
+      // STREAMED_REQUEUE_WINDOW_MS): past the window it may have run, so it
+      // is not sent again.
+      const lostAfterMs = streamed ? Date.now() - dispatchedAt : 0;
+      if (streamed && lostAfterMs > streamed.requeueWithinMs) {
+        return { status: 502, body: {
+          error: `exec lost its connection to the sandbox ${Math.round(lostAfterMs / 1000)}s after the command was sent; `
+            + 'the command may still be running in the sandbox, so it was not sent again',
+          code: 'exec_transport',
           ...clampEcho(clamped, timeoutMs),
         } };
       }
@@ -13120,11 +13186,13 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget): Pro
   }
   const queuedTimeoutMs = Math.min(timeoutMs, queueBudgetMs);
   const queuedClamped = queuedTimeoutMs < requestedMs;
+  streamed?.onDeadline(queuedTimeoutMs, queuedClamped);
   const cmdId = await enqueueHostCommand({
     hostId: sbx.hostId!,
     sandboxId: id,
     op: 'sandbox.exec',
     payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd, timeoutMs: queuedTimeoutMs },
+    ...(streamed ? { visibilityTimeoutS: streamed.queuedVisibilityS(queuedTimeoutMs) } : {}),
   });
   // The insert above is awaited and takes real time (a slow or contended
   // pool), so the wait is sized from what is left NOW, not from the reading
@@ -13142,6 +13210,9 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget): Pro
 
 const EXEC_KEEPALIVE_BYTE = new Uint8Array([0x20]);
 
+/** The final body of a stream the drain ended (streamHolds.ts finishStreams). */
+const EXEC_INTERRUPTED_ERROR = 'the control plane restarted while the command ran; it may still be running in the sandbox';
+
 /**
  * POST /:id/exec for a `timeout_ms` over MAX_EXEC_TIMEOUT_MS (see
  * STREAMED_EXEC_MAX_MS). Answers 200 at once, then writes:
@@ -13151,45 +13222,89 @@ const EXEC_KEEPALIVE_BYTE = new Uint8Array([0x20]);
  *     never compressed, so the response passes through it as written;
  *   - one space every keepalive, each also bumping the sandbox's activity (the
  *     phantom reaper's window is 90 s, and the run may last 290 s);
- *   - the JSON body the synchronous path would have sent, from the same
- *     routine under a STREAMED_EXEC_BUDGET_MS budget.
+ *   - exactly one JSON body: the one the synchronous path would have sent, from
+ *     the same routine under a STREAMED_EXEC_BUDGET_MS budget, or, when the
+ *     control plane's drain ends the stream first, exec_interrupted.
  *
- * Bun's idle timeout on the connection is held for the call and restored after.
- * A client that goes away stops the writes, not the command: as for a dropped
- * synchronous call, the command runs to its deadline and is audited.
+ * The caller holds the sandbox hold (`releaseHold`, kind exec_stream) taken
+ * before the 200; it is released when the run settles, since the guest RPC is
+ * held until then. The stream is registered with the drain (holdStream) for as
+ * long as the connection is open. Bun's idle timeout on the connection is held
+ * and restored. A client that goes away stops the writes, not the command: as
+ * for a dropped synchronous call, the command runs to its deadline and is
+ * audited.
  */
-function streamExec(c: any, run: ExecRun): Response {
+function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
   // auditSafetyNet (audit.ts) runs when this handler returns, long before the
-  // outcome is known. The call writes its own row once it is (streamedExecOutcome).
+  // outcome is known. The call writes its own row once it is.
   c.set('audited', true);
   const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+  const deadline = { timeoutMs: 0, clamped: false };
+  let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
   let tick: ReturnType<typeof setInterval> | undefined;
   let open = true;
-  const settle = (failed: boolean) => { clearInterval(tick); restoreIdle(failed); };
+  let answered = false;
+  let releaseStreamHold: () => void = () => {};
+  // The connection's end: the keepalive stops, the idle timeout goes back, and
+  // the drain stops waiting for it.
+  const end = (failed: boolean) => {
+    open = false;
+    clearInterval(tick);
+    restoreIdle(failed);
+    releaseStreamHold();
+  };
+  const write = (bytes: Uint8Array) => {
+    if (!open || !ctrl) return;
+    try { ctrl.enqueue(bytes); } catch { open = false; }
+  };
+  // The one JSON body this stream ends with; whichever comes first wins.
+  const answer = (out: Record<string, unknown>) => {
+    if (answered) return;
+    answered = true;
+    let json: string;
+    try { json = JSON.stringify(out); } catch { json = JSON.stringify({ error: 'the exec result could not be encoded', code: 'internal' }); }
+    write(new TextEncoder().encode(json));
+    if (open && ctrl) { try { ctrl.close(); } catch { /* the client went away */ } }
+    end(false);
+  };
   const stream = new ReadableStream<Uint8Array>({
-    start(ctrl) {
-      const write = (bytes: Uint8Array) => {
-        if (!open) return;
-        try { ctrl.enqueue(bytes); } catch { open = false; }
-      };
+    start(controller) {
+      ctrl = controller;
       write(EXEC_KEEPALIVE_BYTE);
       tick = setInterval(() => {
         try { bumpActivity(run.id); } catch { /* never at the cost of the keepalive */ }
         write(EXEC_KEEPALIVE_BYTE);
       }, streamedExecKeepaliveMs());
+      // A deploy's drain asks for the answer now: the command may still be
+      // running, and the caller is told so, typed, before the process exits.
+      releaseStreamHold = holdStream(() => {
+        if (answered) return;
+        auditStreamedExecFailure(c, run.id, 'exec_interrupted');
+        answer({ error: EXEC_INTERRUPTED_ERROR, code: 'exec_interrupted', ...clampEcho(deadline.clamped, deadline.timeoutMs) });
+      });
       // Not awaited: start() returns at once, so the stream is readable while
       // the command runs, and each write above goes out as it is made.
-      void streamedExecOutcome(c, run).catch((): Record<string, unknown> => (
-        { error: 'internal error', code: 'internal' }
-      )).then((out) => {
-        settle(false);
-        let json: string;
-        try { json = JSON.stringify(out); } catch { json = JSON.stringify({ error: 'the exec result could not be encoded', code: 'internal' }); }
-        write(new TextEncoder().encode(json));
-        if (open) { try { ctrl.close(); } catch { /* the client went away */ } }
-      });
+      const opts: StreamedExecOpts = {
+        onDeadline: (timeoutMs, clamped) => { deadline.timeoutMs = timeoutMs; deadline.clamped = clamped; },
+        requeueWithinMs: STREAMED_REQUEUE_WINDOW_MS,
+        queuedVisibilityS: streamedQueuedVisibilityS,
+      };
+      void streamedExecOutcome(c, run, opts)
+        .catch((): { status: number; body: Record<string, unknown> } => ({ status: 500, body: { error: 'internal error', code: 'internal' } }))
+        .then(({ status, body }) => {
+          if (answered) return;   // the drain answered first; the caller has its answer
+          if (status === 200) { answer(body); return; }
+          // Its status is overtaken by the stream's 200, so the body keeps its
+          // `code`: the one the route set, or the status-derived one
+          // ensureErrorCode (apiError.ts) adds to a synchronous answer that had none.
+          const code = typeof body.code === 'string' ? body.code : deriveErrorCode(status);
+          // A 409 is a refusal that changed nothing; auditSafetyNet records none for it either.
+          if (status !== 409) auditStreamedExecFailure(c, run.id, code);
+          answer({ ...body, code });
+        })
+        .finally(releaseHold);
     },
-    cancel() { open = false; settle(true); },
+    cancel() { end(true); },
   });
   return new Response(stream, { status: 200, headers: {
     'content-type': 'application/json',
@@ -13201,23 +13316,26 @@ function streamExec(c: any, run: ExecRun): Response {
 }
 
 /**
- * The JSON a streamed exec ends with. Never rejects.
- *
- * An outcome the synchronous path answers with 200 is that body, byte for
- * byte. Any other has its status already overtaken by the stream's 200, so its
- * body is kept with its `code`: the one the route set, or the status-derived one
- * ensureErrorCode (apiError.ts) adds to a synchronous answer that had none. A
- * fault is answered by apiOnError, the error boundary a synchronous call would
- * have reached, and its body is kept the same way.
+ * The row the synchronous path gets from the safety net for a failed call,
+ * under this route's own action.
  */
-async function streamedExecOutcome(c: any, run: ExecRun): Promise<Record<string, unknown>> {
-  let status: number;
-  let body: Record<string, unknown>;
+function auditStreamedExecFailure(c: any, id: string, code: string): void {
+  fireForget('audit', writeAudit(c, 'sandbox.exec', {
+    resourceType: 'sandbox', resourceId: id, status: 'error', metadata: { code, streamed: true }, sync: false,
+  }));
+}
+
+/**
+ * A streamed exec's outcome: the routine's, under the streamed budget, or, on a
+ * fault, what apiOnError (the boundary a synchronous call would have reached)
+ * answers. Never rejects.
+ */
+async function streamedExecOutcome(c: any, run: ExecRun, opts: StreamedExecOpts): Promise<{ status: number; body: Record<string, unknown> }> {
   try {
-    ({ status, body } = await runExecUnderBudget(c, run, execBudget(Date.now(), STREAMED_EXEC_BUDGET_MS)));
+    return await runExecUnderBudget(c, run, execBudget(Date.now(), STREAMED_EXEC_BUDGET_MS), opts);
   } catch (e) {
-    status = 500;
-    body = { error: 'internal error', code: 'internal' };
+    let status = 500;
+    let body: Record<string, unknown> = { error: 'internal error', code: 'internal' };
     try {
       // The handler's context has already answered: a header set on it would
       // re-wrap the response whose body is being sent. So the boundary gets the
@@ -13233,18 +13351,8 @@ async function streamedExecOutcome(c: any, run: ExecRun): Promise<Record<string,
       status = res.status;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
     } catch { /* keep the generic body */ }
+    return { status, body };
   }
-  if (status === 200) return body;
-  const code = typeof body.code === 'string' ? body.code : deriveErrorCode(status);
-  // The row the synchronous path gets from the safety net for the same outcome,
-  // under this route's own action: an error, except a 409, which is a refusal
-  // that changed nothing (auditSafetyNet records none for it either).
-  if (status !== 409) {
-    fireForget('audit', writeAudit(c, 'sandbox.exec', {
-      resourceType: 'sandbox', resourceId: run.id, status: 'error', metadata: { code, streamed: true }, sync: false,
-    }));
-  }
-  return { ...body, code };
 }
 
 // Thin shim over the central helper so ~28 call-sites keep their shape.

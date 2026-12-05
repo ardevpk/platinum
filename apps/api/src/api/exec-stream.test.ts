@@ -15,7 +15,7 @@
 // a streamed body can be compared with the synchronous answer it stands for.
 // The keepalive is shortened through PT_EXEC_STREAM_KEEPALIVE_MS. The setting is
 // on for this file's org; the last block pins how the route resolves it.
-import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { Hono } from 'hono';
 
 const KEEPALIVE_MS = 40;
@@ -100,6 +100,8 @@ const { apiOnError } = await import('../apiOnError');
 const { ensureErrorCode } = await import('../apiError');
 const { auditSafetyNet, _test: auditBuffer } = await import('../audit');
 const { K, __setConfigValueForTest } = await import('../config');
+const { finishStreams, streamHolds, _resetStreamHoldsForTests } = await import('../streamHolds');
+const { sandboxHoldsOpen, sandboxHoldRefusalBody, _resetSandboxHoldsForTests } = await import('../sandboxHolds');
 const LONG_ON = { [ORG]: { execLongStream: true } };
 __setConfigValueForTest(K.ORG_OVERRIDES, LONG_ON);
 
@@ -445,5 +447,120 @@ describe('the setting decides, per org', () => {
     const r = await streamedFor({ [ORG]: { execLongStream: false } }, true);
     expect(r.streamed).toBe(false);
     expect(JSON.parse(r.text).timeout_ms_clamped).toBe(true);
+  });
+});
+
+const decoder = new TextDecoder();
+async function readAll(reader: { read(): Promise<{ value?: Uint8Array; done: boolean }> }, first = "") {
+  let text = first;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return text;
+    text += decoder.decode(value);
+  }
+}
+
+// A deploy's drain (server.ts gracefulShutdown) used to count a streamed exec as
+// done once its handler returned the 200, and exit under the open body: the
+// client read 200, spaces and EOF. The stream now holds the drain open
+// (streamHolds.ts) and, asked to finish before the drain deadline, ends with a
+// typed answer and its audit row.
+describe('a deploy drain ends an open stream with a typed answer', () => {
+  afterEach(() => { _resetStreamHoldsForTests(); });
+
+  test('the open stream holds the drain; asked to finish, it answers exec_interrupted with the clamp echo', async () => {
+    execDelayMs = KEEPALIVE_MS * 15;
+    const res = await post(300_000);
+    expect(res.headers.get('x-pt-exec-streamed')).toBe('1');
+    const reader = res.body!.getReader();
+    const first = decoder.decode((await reader.read()).value);
+    expect(streamHolds()).toBe(1);
+    finishStreams();
+    const text = await readAll(reader, first);
+    expect(text).toMatch(/^ +\{/);
+    expect(JSON.parse(text)).toEqual({
+      error: 'the control plane restarted while the command ran; it may still be running in the sandbox',
+      code: 'exec_interrupted',
+      timeout_ms: execTimeoutSeen,
+      timeout_ms_clamped: true,
+    });
+    expect(execTimeoutSeen!).toBeLessThanOrEqual(STREAMED_EXEC_MAX_MS);
+    expect(streamHolds()).toBe(0);   // the drain may exit now
+    expect(auditBuffer.drain().map((r: any) => [r.action, r.status, r.metadata?.code]))
+      .toEqual([['sandbox.exec', 'error', 'exec_interrupted']]);
+    // The command still ends in the guest; it writes its own row and no second body.
+    await execDone;
+    await Bun.sleep(KEEPALIVE_MS);
+    expect(auditBuffer.drain().map((r: any) => `${r.action}:${r.status}`)).toEqual(['sandbox.exec:ok']);
+  });
+
+  test('a command that ends before the ask answers normally and releases the drain', async () => {
+    const res = await post(LONG);
+    const { body } = await readStreamed(res);
+    expect(body).toEqual({ result: OK });
+    expect(streamHolds()).toBe(0);
+  });
+
+  test('a client that goes away releases the drain at once', async () => {
+    execDelayMs = KEEPALIVE_MS * 6;
+    const res = await post(LONG);
+    const reader = res.body!.getReader();
+    await reader.read();
+    expect(streamHolds()).toBe(1);
+    await reader.cancel();
+    expect(streamHolds()).toBe(0);
+    await execDone;
+  });
+
+  test('once the drain is finishing streams, a new long call is refused before the 200 and nothing runs', async () => {
+    finishStreams();
+    const res = await post(LONG);
+    expect(res.status).toBe(503);
+    expect(res.headers.get('x-pt-exec-streamed')).toBeNull();
+    expect(res.headers.get('retry-after')).toBe('5');
+    expect(await res.json()).toEqual({ error: 'shutting down', code: 'shutting_down' });
+    expect(execCalls).toBe(0);
+    // A synchronous call is the drain gate's business (server.ts), not this route's.
+    expect((await post(30_000)).status).toBe(200);
+  });
+});
+
+// A streamed exec holds one guest RPC for up to 290 s, so it takes one slot of
+// the per-sandbox / per-org cap on long-held guest calls (sandboxHolds.ts),
+// decided before the 200: a refusal is the same 429 the other long-held calls
+// answer, and the slot is back when the run settles.
+describe('a streamed exec holds one slot of the long-held-call cap', () => {
+  const prevCap = process.env.PT_SBX_HOLDS_PER_SANDBOX_MAX;
+  afterEach(() => {
+    if (prevCap === undefined) delete process.env.PT_SBX_HOLDS_PER_SANDBOX_MAX;
+    else process.env.PT_SBX_HOLDS_PER_SANDBOX_MAX = prevCap;
+    _resetSandboxHoldsForTests();
+  });
+
+  test('held for the run, refused past the cap with the same 429 before any 200, released after', async () => {
+    process.env.PT_SBX_HOLDS_PER_SANDBOX_MAX = '1';
+    execDelayMs = KEEPALIVE_MS * 6;
+    const first = await post(LONG);
+    expect(first.headers.get('x-pt-exec-streamed')).toBe('1');
+    expect(sandboxHoldsOpen(SBX.id)).toBe(1);
+    const second = await post(LONG);
+    expect(second.status).toBe(429);
+    expect(second.headers.get('x-pt-exec-streamed')).toBeNull();
+    expect(second.headers.get('retry-after')).toBeTruthy();
+    expect(await second.json()).toEqual(sandboxHoldRefusalBody({ ok: false, scope: 'sandbox', limit: 1 }));
+    expect(execCalls).toBe(1);   // the refused call ran nothing
+    await readStreamed(first);
+    await Bun.sleep(5);
+    expect(sandboxHoldsOpen(SBX.id)).toBe(0);
+  });
+
+  test('a synchronous call takes no slot', async () => {
+    process.env.PT_SBX_HOLDS_PER_SANDBOX_MAX = '1';
+    execDelayMs = KEEPALIVE_MS * 4;
+    const long = await post(LONG);
+    expect(sandboxHoldsOpen(SBX.id)).toBe(1);
+    const short = await post(30_000);
+    expect(short.status).toBe(200);
+    await readStreamed(long);
   });
 });
