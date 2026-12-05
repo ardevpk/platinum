@@ -1050,6 +1050,7 @@ class FileEntry(BaseModel):
     type: Type5
     size: int
     mtime: int = Field(..., description='Unix milliseconds.')
+    version: str | None = Field(None, description="Shared volumes: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes.")
 
 
 class VolumeStat(FileEntry):
@@ -1142,11 +1143,12 @@ class Outcome1(Enum):
     created = 'created'
     moved = 'moved'
     removed = 'removed'
+    updated = 'updated'
 
 
 class SharedfsFileWrite(BaseModel):
     """
-    A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it.
+    A shared volume's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume's version that holds it.
     """
     outcome: Outcome1
     commit_id: str = Field(..., description='The same value as stamp.')
