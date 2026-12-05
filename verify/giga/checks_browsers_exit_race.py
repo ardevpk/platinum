@@ -7,13 +7,20 @@ records the winner (metadata.residentialExitKey, 16 hex) and the race's end, its
 create's check (proxy.exit_ip), and a TLS handshake through it from the guest succeeds (timed as
 exit_race_first_tls). A browser from a saved profile is never raced: the profile keeps its exit.
 A target with no residential provider, or an org that may not use it, skips.
+
+`browsers.exit_race_switch` makes no sandbox: it is the per-org switch an operator turns the race on
+with for one org (the Kortix enable call). With the target's operator credential it sets
+limits.org_overrides[org].browserExitRace to true and reads it back from the answer's entry, sees a
+value that is not a boolean refused with 400 (the field is a validated switch, not free JSON), and
+puts the org's value back as it was. Before this feature the field was not patchable: the first
+PATCH answered 400. No operator credential: Skip.
 """
 import re
 import time
 
 import gutil as g
 from core import Fail, Skip, check
-from checks_browsers import browsers_on, failure_metric
+from checks_browsers import _operator_key, browsers_on, failure_metric
 
 _KEY = re.compile(r"^[0-9a-f]{16}$")
 # From the guest: CONNECT + TLS through its exit, as Chromium's first connection, then nothing.
@@ -109,3 +116,38 @@ def browsers_exit_race(ctx):
             back = admin_req(ctx, "PATCH", f"/internal/admin/org-overrides/{g.q(org)}", patch)
             if not isinstance(back, dict) or not back.get("ok"):
                 ctx.note(f"the org override browserExitRace was not restored: {str(back)[:200]}")
+
+
+def _patch(ctx, admin, org, body):
+    code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", body, retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    return code, b if isinstance(b, dict) else {"raw": str(b)[:200]}
+
+
+@check("browsers.exit_race_switch", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_exit_race_switch(ctx):
+    """The exit race's per-org switch: browserExitRace is set and read back, a non-boolean is refused, the old value comes back."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target: the exit race is turned on per org by an override")
+    code, me, _ = ctx.req("GET", "/v1/me")
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
+    code, r = _patch(ctx, admin, org, {"set": {"browserExitRace": True}})
+    if code != 200 or not r.get("ok"):
+        raise Fail(f"PATCH org-overrides {{set: {{browserExitRace: true}}}} -> {code}: {str(r)[:200]}")
+    old = (r.get("old") or {}).get("browserExitRace")
+    try:
+        if (r.get("entry") or {}).get("browserExitRace") is not True:
+            raise Fail(f"the org's override entry does not read browserExitRace true after the PATCH: {str(r.get('entry'))[:200]}")
+        code, bad = _patch(ctx, admin, org, {"set": {"browserExitRace": "yes"}})
+        if code != 400:
+            raise Fail(f"a non-boolean browserExitRace was not refused: {code} {str(bad)[:200]}")
+    finally:
+        patch = {"set": {"browserExitRace": old}} if isinstance(old, bool) else {"unset": ["browserExitRace"]}
+        code, back = _patch(ctx, admin, org, patch)
+        if code != 200 or not back.get("ok"):
+            raise Fail(f"the org override browserExitRace was not restored: {code} {str(back)[:200]}")
+        if (back.get("entry") or {}).get("browserExitRace") != (old if isinstance(old, bool) else None):
+            raise Fail(f"after the restore the org reads browserExitRace={(back.get('entry') or {}).get('browserExitRace')!r}, not {old!r}")
