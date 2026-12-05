@@ -339,35 +339,55 @@ describe('in-flight disk-queue depth in placement', () => {
 
   // OFF IS MAIN. A create of an org without the setting takes allocationStatement's
   // path, and with the same seeded random() it makes that statement's pick, whatever
-  // notes another org's creates have left. Each draw runs in a
-  // transaction that is rolled back, so every seed sees the identical fleet.
+  // notes another org's creates have left.
+  //
+  // EVERY DRAW OF BOTH SIDES IN ONE TRANSACTION ON ONE CONNECTION, each in a
+  // savepoint rolled back after it. A seeded random() is only comparable inside
+  // one backend: when each draw took its own transaction, the two sides of a seed
+  // ran on whichever pooled connection was free, and CI (run 47519870204) saw
+  // 7 of 40 seeds apart, every 4th seed, the rotation of two transactions per seed
+  // over the pool, while the two sides sent the same statement byte for byte. In
+  // one transaction they share the backend, its seeded generator, its prepared
+  // plans and the fleet's tuples, which are locked first so nothing else moves
+  // them. The plan is pinned too (re-planned on every draw, sequential scan), so
+  // a statistics change between two draws cannot reorder the candidates.
   dbTest('OFF IS MAIN: with the setting off, seeded draws pick exactly what allocationStatement picks', async () => {
     freshFleet();
     const [a1, a2, a3] = await fleet();
     // Another org's spread placements are outstanding: the off path must not see them.
     const other = newBurstSpread();
     await reserveHost({ ...REQ, minSecretPolicyV: policyV, burstSpread: other });
-    class RolledBack { constructor(readonly id: string | null) {} }
-    const draw = async (seed: number, run: (tx: any) => Promise<string | null>) => {
-      try {
-        await db.transaction(async (tx) => {
-          await tx.execute(sql`SELECT setseed(${seed})`);
-          throw new RolledBack(await run(tx));
-        });
-      } catch (e) { if (e instanceof RolledBack) return e.id; throw e; }
-      throw new Error('unreachable');
-    };
     const req = { ...REQ, minSecretPolicyV: policyV };
     const off: Array<string | null> = []; const main: Array<string | null> = [];
-    for (let i = 0; i < 40; i++) {
-      const seed = (i + 1) / 41;
-      off.push(await draw(seed, async (tx) => (await reserveHost({ ...req, burstSpread: null }, tx))?.id ?? null));
-      main.push(await draw(seed, async (tx) => {
-        const [r] = await tx.execute(reserveHostStatements(req)[0]!.statement) as any[];
-        return r?.id ?? null;
-      }));
-    }
+    const backends = new Set<number>();
+    class Done {}
+    await db.transaction(async (tx) => {
+      for (const set of ['plan_cache_mode = force_custom_plan', 'enable_indexscan = off', 'enable_bitmapscan = off', 'enable_indexonlyscan = off']) {
+        await tx.execute(sql.raw(`SET LOCAL ${set}`));
+      }
+      await tx.execute(sql`SELECT id FROM hosts WHERE id IN (${a1}, ${a2}, ${a3}) FOR UPDATE`);
+      const draw = async (seed: number, run: () => Promise<string | null>) => {
+        await tx.execute(sql`SAVEPOINT off_is_main`);
+        try {
+          const [b] = await tx.execute(sql`SELECT pg_backend_pid() AS pid, setseed(${seed})`) as any[];
+          backends.add(Number(b.pid));
+          return await run();
+        } finally {
+          await tx.execute(sql`ROLLBACK TO SAVEPOINT off_is_main`);
+        }
+      };
+      for (let i = 0; i < 40; i++) {
+        const seed = (i + 1) / 41;
+        off.push(await draw(seed, async () => (await reserveHost({ ...req, burstSpread: null }, tx))?.id ?? null));
+        main.push(await draw(seed, async () => {
+          const [r] = await tx.execute(reserveHostStatements(req)[0]!.statement) as any[];
+          return r?.id ?? null;
+        }));
+      }
+      throw new Done();
+    }).catch((e) => { if (!(e instanceof Done)) throw e; });
     settleBurstSpread(other, null);
+    expect(backends.size, `draws ran on backends ${[...backends].join(', ')}`).toBe(1);
     expect(off).toEqual(main);
     // A live lottery, not one host every time: the seeds reach every host.
     expect(new Set(off)).toEqual(new Set([a1, a2, a3]));

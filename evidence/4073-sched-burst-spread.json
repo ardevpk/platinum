@@ -61,7 +61,7 @@
     {
       "id": "apps/api/src/scheduler.inflight.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=<local Postgres 18, bun run db:migrate + migrations/*.sql> bun test src/scheduler.inflight.int.test.ts: 12 pass (4 new: the simultaneous burst, the host that fills up, OFF IS MAIN on seeded random(), a note lapses)",
+      "command": "cd apps/api && DATABASE_URL=<Postgres 16 as CI, migrated> bash scripts/test-files.sh (a fresh clone per file): 12 pass, 20 runs in a row and 25 under 4-way parallel load (4 new: the simultaneous burst, the host that fills up, OFF IS MAIN on seeded random() in one transaction, a note lapses)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "old head 2856e6e31: 30 creates sent at once, none committed, the busiest host took 16, 18, 20, 19, 16 in 5 of 5 runs (want 10/10/10); the full host got 0 of its 2. Gate removed: OFF IS MAIN and 6 existing depth tests fail. Lost race not retried: the fills-up test fails"

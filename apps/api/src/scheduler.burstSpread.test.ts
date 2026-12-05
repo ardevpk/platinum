@@ -311,7 +311,7 @@ describe('OFF IS MAIN: with the setting off, reserveHost takes main\'s path', ()
       }
     }
     for (const s of other) settleBurstSpread(s, null);
-  });
+  }, 60_000);  // 40 seeds x 3 variants x 24 requests, rendered: seconds, more on a loaded runner
 });
 
 // The ranking read carries allocationStatement's ORDER BY keys as columns. Both
