@@ -48,6 +48,7 @@ import {
   EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
   resolvedTarget, type Follow, type ProxyRequest, type ResolvedProxy,
 } from './proxy';
+import { EXIT_RACE_BUDGET_MS, startExitRace, type ExitRaceSettled } from './exitRace';
 import { attachedView, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
 import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
@@ -909,6 +910,8 @@ type ExitOptions = {
   readonly rotate?: (sandboxId: string) => Promise<void>;
   /** The exit is a saved profile's sticky session (exitSession.ts): kept unless it is elsewhere. */
   readonly sticky?: boolean;
+  /** The exit race of this create (exitRace.ts), set once the sandbox exists; null without one. */
+  readonly race?: { settled: Promise<ExitRaceSettled> | null };
 };
 
 /**
@@ -920,8 +923,19 @@ type ExitOptions = {
  */
 async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, launch: boolean): Promise<void> {
   const rotate = opts.rotate;
+  // With the exit race on (exitRace.ts), its answer is the exit lookup: the winner's IP and country,
+  // through the session the sandbox now uses. No exit in the asked country within its budget fails
+  // the create at once, with what each try saw. A winner the sandbox could not keep (a grant took
+  // its own session first) leaves the lookup to the guest, as with the race off.
+  const r = opts.race?.settled ? await opts.race.settled : null;
+  if (r && !r.win && r.tried > 0) {
+    throw new BrowserError(502, 'proxy_exit_unreachable',
+      `proxy: no residential exit${r.country ? ` in ${r.country}` : ''} answered within ${EXIT_RACE_BUDGET_MS} ms (${r.tried} tried: `
+      + `${r.seen.filter(Boolean).join('; ').slice(0, 400)}). ${EXIT_ADVICE}${r.country ? ', or pick another country' : ''}`);
+  }
+  const exit = r?.win && r.kept ? { ip: r.win.ip, country: r.win.country } : undefined;
   const applied = await applyProxy(sandboxId, proxy, {
-    geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false,
+    geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false, exit,
   });
   // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
   // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
@@ -1198,7 +1212,10 @@ async function initializeSteps(
     exitOpts = {
       fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed,
       rotate: async (sid: string) => { session = await rotateResidentialSession(sid); }, sticky,
+      race: { settled: null },
     };
+    // The exit race (exitRace.ts): beside the sandbox create, so the create waits for none of it.
+    const race = startExitRace(auth.orgId, id, proxy?.type === 'managed' ? proxy : null, input.profileId);
     const proxyStep = async (sid: string, launch: boolean) => {
       try {
         await setUpProxy(auth, id, sid, proxy!, exitOpts!, launch);
@@ -1259,7 +1276,9 @@ async function initializeSteps(
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}), ...(startSession ? { residentialSession: startSession } : {}) });
+    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}), ...(startSession ? { residentialSession: startSession } : {}),
+      ...(race ? { residentialExitRaceUntil: race.until } : {}),
+    });
     let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
     // The live template went between the lookup and the create (the keeper retired it, or it is no
     // longer ready): the regular template, with the env a create without live images sends.
@@ -1268,6 +1287,13 @@ async function initializeSteps(
       res = await createOn(template, withEnvSum(baseEnv));
     }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
+    // The winner goes on the sandbox as soon as both exist (its first grant waits for it); the exit
+    // step reads the outcome.
+    if (race && sandboxId) {
+      const settled = race.settle(sandboxId);
+      settled.catch(() => {});
+      exitOpts.race!.settled = settled;
+    }
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.

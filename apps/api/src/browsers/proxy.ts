@@ -474,6 +474,13 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
 const lookupOf = (a: any) => (a?.ok === true && a.status >= 200 && a.status < 300 ? parseLookup(a.body) : null);
 
 type Lookup = ReturnType<typeof parseLookup>;
+/** An exit the race found (exitRace.ts ExitAnswer without its time). */
+export type RacedExit = { ip: string; country: string | null; timezone?: string | null; city?: string; region?: string; asn?: number };
+/** The raced exit as the lookup the guest would have made: what it knows, nothing it does not. */
+const racedLookup = (e: RacedExit): Lookup => ({
+  ip: e.ip, country: e.country, timezone: e.timezone ?? null,
+  ...(e.city ? { city: e.city } : {}), ...(e.region ? { region: e.region } : {}), ...(e.asn != null ? { asn: e.asn } : {}),
+});
 /** One probe through the exit, given at most `timeoutMs` (its exec is cut there). */
 type Probe = (url: string, timeoutMs: number) => Promise<any>;
 
@@ -633,7 +640,15 @@ export const PROFILE_EXIT_ADVICE = 'Browsers from one saved profile share its ex
 
 export async function applyProxy(
   sandboxId: string, p: ResolvedProxy,
-  opts: { geo?: boolean; follow?: Follow; launch?: boolean; rotate?: () => Promise<void>; sticky?: boolean } = {},
+  opts: {
+    geo?: boolean; follow?: Follow; launch?: boolean; rotate?: () => Promise<void>; sticky?: boolean;
+    /** A managed proxy's exit as the exit race found it (exitRace.ts), in the asked country (and, for
+     *  a targeted proxy, inside its ASN and, with strict_target, its state or city), through the
+     *  session the sandbox uses: it is the lookup, and none runs (the resolvers are still asked). A
+     *  targeted race looked the exit up in full (city, region, AS number, zone); an untargeted one
+     *  knows its IP and country. */
+    exit?: RacedExit;
+  } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; place: ExitPlace | null; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -716,7 +731,7 @@ export async function applyProxy(
     let dohOk = false as boolean;
     const acquire = (async () => {
       const doh = dohCheck();
-      lookup = await managedExit(run, p.country?.toUpperCase() ?? null, rotate, {
+      lookup = opts.exit ? racedLookup(opts.exit) : await managedExit(run, p.country?.toUpperCase() ?? null, rotate, {
         sticky: opts.sticky, deadlineMs: capMs,
         // A targeted exit is judged by the lookup that placed it, the one request the country needed: it costs no request
         // and no time of its own, and a move to another exit rides on the same cap (EXIT_ACQUIRE).
