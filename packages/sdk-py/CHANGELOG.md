@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+### Added
 - `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
   pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
   `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you
@@ -10,6 +11,8 @@
   `browsers.recordings.list|get|delete` list a browser's recordings, give one with its MP4 `url`, and delete one.
   `browsers.create(viewport={"width": ..., "height": ...})` sets a headless browser's page viewport. The async client has
   the same.
+- `browsers.extensions.upload|list|get|delete` manage your organization's Chrome extensions (a CRX or a zip, manifest_version 3,
+  at most 10 MiB), and `browsers.create(extensions=[id])` loads up to 5 into a browser. The async client has the same.
 
 ## 0.9.0
 

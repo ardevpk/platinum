@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  API_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, PLATFORMS,
+  API_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, MAX_EXTENSIONS, PLATFORMS,
   PROXY_COUNTRIES, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
   countryName, durationLabel, fieldCount, flagOf, money, noLocaleNote, regionChoices, residentialCostLine, residentialNote,
   runCost, startSeconds, timeoutMinutes, type CreateForm,
@@ -39,7 +39,7 @@ const FULL: Partial<CreateForm> = {
   name: 'checkout-bot', profileId: 'bpf_01', display: 'headful',
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
-  region: 'eu-west', idle: '15', webBotAuth: true, record: true,
+  region: 'eu-west', idle: '15', webBotAuth: true, record: true, extensions: ['bex_01KZ00000000000000000000AA'],
   timeout: 'custom', timeoutCustom: '90', onExpire: 'delete', cdpRestricted: true, consoleEvents: true,
   metadata: [{ key: 'user.id', value: 'u_1' }, { key: '', value: '  ' }, { key: 'tier', value: 'pro' }],
 };
@@ -144,9 +144,9 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
     region: 'eu-west', idle_timeout_minutes: 15, max_duration_minutes: 90, on_expire: 'delete', cdp_access: 'restricted',
-    console_events: true, metadata: { 'user.id': 'u_1', tier: 'pro' }, web_bot_auth: true, record: true,
+    console_events: true, metadata: { 'user.id': 'u_1', tier: 'pro' }, web_bot_auth: true, record: true, extensions: ['bex_01KZ00000000000000000000AA'],
   });
-  assert.equal(fieldCount(all), 14);
+  assert.equal(fieldCount(all), 15);
   const { headful: _, ...headless } = all;
   assert.deepEqual(full(FULL_HEADLESS), { ...headless, viewport: { width: 1280, height: 720 } });
 });
@@ -468,6 +468,18 @@ test('a start reads in tenths of a second', () => {
   assert.equal(startSeconds(0), '0.0 s');
   assert.equal(startSeconds(1260), '1.3 s');
   assert.equal(startSeconds(-5), '0.0 s');
+});
+
+test('extensions: the panel sends the ids picked, each once, and refuses more than the API takes', () => {
+  assert.deepEqual(body({ extensions: ['bex_A', ' bex_B ', 'bex_A'] }), { extensions: ['bex_A', 'bex_B'] });
+  assert.deepEqual(body({ extensions: [] }), {});
+  refused({ extensions: ['a', 'b', 'c', 'd', 'e', 'f'] }, 'extensions', /at most 5/);
+  // The cap is the API's (apps/api/src/browsers/extensions.ts EXTENSIONS_PER_BROWSER).
+  const api = read('../../api/src/browsers/extensions.ts');
+  assert.match(api, new RegExp(`export const EXTENSIONS_PER_BROWSER = ${MAX_EXTENSIONS};`));
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /useGet\(api, '\/v1\/browsers\/extensions\?limit=200'/);
+  assert.match(src, /form\.extensions\.length >= MAX_EXTENSIONS/);
 });
 
 // Region works as a sandbox template's does (#3952): the organization's own regions, and a choice only

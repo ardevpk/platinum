@@ -232,6 +232,30 @@ class BrowserRecording(BaseModel):
     expires_at: str | None = Field(..., description='When it is erased (its retention after it ended). null while recording.')
 
 
+class BrowserAttachedExtension(BaseModel):
+    id: str = Field(..., description='bex_… in your extension store.')
+    name: str
+    version: str
+    chrome_id: str = Field(..., description='The ID Chromium gives it: chrome-extension://<chrome_id>/.')
+
+
+class BrowserExtension(BaseModel):
+    id: str = Field(..., description='bex_<ulid>.')
+    name: str = Field(..., description="The upload's `name`, else the manifest's (localized from its default locale).")
+    version: str
+    description: str | None
+    chrome_id: str = Field(..., description="The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser.")
+    permissions: list[str] = Field(..., description='API permissions it asks for, optional ones included.')
+    host_permissions: list[str] = Field(..., description='Host patterns it asks for, optional ones and content script matches included.')
+    allowed_permissions: list[str] = Field(..., description='The dangerous permissions the upload allowed by name (allow_permissions).')
+    restricted_blockers: list[str] = Field(..., description='Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today\'s rules on every read and create. Empty: any browser takes it.')
+    size_bytes: int = Field(..., description="The upload's size.")
+    unpacked_bytes: int
+    files: int
+    sha256: str = Field(..., description='SHA-256 of the upload, hex.')
+    created_at: str
+
+
 class Type(Enum):
     custom = 'custom'
     managed = 'managed'
@@ -1811,6 +1835,7 @@ class Browser(BaseModel):
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
     record: bool = Field(..., description='Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.')
     viewport: Viewport | None = Field(..., description='The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.')
+    extensions: list[BrowserAttachedExtension] | None = Field(None, description='The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none.')
 
 
 class BrowserWithCdpUrl(Browser):

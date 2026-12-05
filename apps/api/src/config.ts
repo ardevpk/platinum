@@ -219,9 +219,10 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // see the org still refused with no feedback.
 // cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
+// browserLiveImage turns live browser images on or off for one org (browserLiveImageOn).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -271,6 +272,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
+  'browserLiveImage',
 ]);
 
 /**
@@ -1074,6 +1077,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.recording_max_minutes': { type: 'number', default: 240, min: 5, max: 1440, category: 'limits', description: 'Browsers: the longest one session recording runs. At it the recording ends (end_reason "limit") and the next one starts at once. Applies to browsers created after the change.' },
   'browsers.recording_max_org_gb': { type: 'number', default: 100, min: 1, max: 100000, category: 'limits', description: 'Browsers: the most session recordings (browsers/recordings.ts) one organization keeps stored, in GiB of sealed bytes. Past it the control plane stops reading recordings out of that org\'s browsers (they wait in the guest, which stops recording once 512 MiB wait) until recordings are deleted or expire.' },
   'browsers.recording_max_mb': { type: 'number', default: 1024, min: 16, max: 8192, category: 'limits', description: 'Browsers: the largest one session recording grows, in MiB. At it the recording ends (end_reason "limit") and the next one starts at once. Applies to browsers created after the change.' },
+  'browsers.live_image': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: live images (browsers/liveImage.ts). On: a headless create whose launch identity is a live class\'s (the default fingerprint\'s Linux UA, en-US and en-US,en, the managed proxy\'s two switches or none; no saved profile, restricted CDP, request signing, console events, extensions or custom proxy) starts from a template whose memory image holds a running Chromium and CDP proxy, so the create resumes them instead of starting them (Dev prototype 2026-12-04, managed US, renderers and network service killed at the restore as here: first CDP 2.99 s to 1.51 s, DOMContentLoaded 4.82 s to 3.03 s). Every other create, and every create while it is off, takes the regular template as before. It takes effect only where every ready host is Intel with RDRAND (any other CPU is refused outright: BoringSSL mixes no fresh input into the browser process\'s random state there, which a live image hands every clone alike), and only from a live template no older than browsers.live_image_max_age_hours that a ready host has captured. Only the browsers service may create from a live template. Off by default everywhere. Per-org: limits.org_overrides[orgId].browserLiveImage = true turns one org on while this is off, false turns one org off. While on for any org the home region keeps one live template per class (derived from the current headless template, re-baked before it ages out) and retires the old ones.' },
+  'browsers.live_image_max_age_hours': { type: 'number', default: 24, min: 1, max: 168, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of hours, got ${j(v)}`), category: 'limits', description: 'Browsers: the oldest a live template may be and still serve creates (browsers.live_image), from its bake: a running Chromium resumed from it sees a wall clock that jumped by this much at most, and the identifiers its profile made at the bake (browsers/liveImage.ts) are shared by its clones for at most this long. The home region bakes the next one an hour before the current one reaches it. A create finding none younger takes the regular template.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1600,6 +1605,8 @@ export const K = {
   BROWSERS_RECORDING_MAX_MB: 'browsers.recording_max_mb',
   BROWSERS_RECORDING_MAX_ORG_GB: 'browsers.recording_max_org_gb',
   BROWSERS_DEFAULT_PLATFORM: 'browsers.default_platform',
+  BROWSERS_LIVE_IMAGE: 'browsers.live_image',
+  BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS: 'browsers.live_image_max_age_hours',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -2456,6 +2463,29 @@ export function browserDisplayStreamEnabled(orgId: string | null | undefined): b
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.BROWSER_DISPLAY_STREAM);
+}
+
+/**
+ * Live browser images (browsers.live_image) for one org: its browserLiveImage override, else the
+ * flag. Off by default everywhere. Whether a create then uses one is browsers/liveImage.ts's
+ * (its class, its template's age, the hosts' CPU vendors). Never throws.
+ */
+export function browserLiveImageOn(orgId: string): boolean {
+  try {
+    const o = (cfgJson<Record<string, { browserLiveImage?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserLiveImage;
+    if (o === true || o === false) return o;
+  } catch { /* the flag */ }
+  return cfgBool(K.BROWSERS_LIVE_IMAGE);
+}
+
+/** Whether any org may use a live browser image: the flag, or one org's browserLiveImage = true.
+ *  The home region keeps live templates only while this holds (browsers/liveImage.ts). */
+export function browserLiveImageAnywhere(): boolean {
+  if (cfgBool(K.BROWSERS_LIVE_IMAGE)) return true;
+  try {
+    const map = cfgJson<Record<string, { browserLiveImage?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return Object.values(map).some((e) => e?.browserLiveImage === true);
+  } catch { return false; }
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */

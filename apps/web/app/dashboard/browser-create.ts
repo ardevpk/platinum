@@ -51,6 +51,8 @@ export const PROXY_COUNTRIES = [
 /** apps/api/src/browsers/fingerprint.ts VIEWPORT_LIMITS: the CSS-pixel viewport a headless browser
  *  may be given. A headful browser's window fills its display, so it takes none. */
 export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;
+/** apps/api/src/browsers/extensions.ts EXTENSIONS_PER_BROWSER: the most extensions one browser loads. */
+export const MAX_EXTENSIONS = 5;
 
 /** CreateBody idle_timeout_minutes: 0 (never pause, the default) to 43200 (30 days). */
 export const IDLE_MAX = 43200;
@@ -75,7 +77,7 @@ export const METADATA_MAX_BYTES = 16 * 1024;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
-  'record', 'viewport',
+  'record', 'viewport', 'extensions',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 
@@ -131,6 +133,8 @@ export type CreateForm = {
   consoleEvents: boolean;
   metadata: MetaRow[];
   webBotAuth: boolean;
+  /** Extensions from the organization's store (bex_…) to load, at most MAX_EXTENSIONS. */
+  extensions: string[];
   /** The browser clicks Cloudflare Turnstile checkboxes itself (solve_captchas). */
   solveCaptchas: boolean;
   /** Record the session as H.264 MP4 (CreateBody record). */
@@ -165,6 +169,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   consoleEvents: false,
   metadata: Object.freeze([]) as unknown as MetaRow[],
   webBotAuth: false,
+  extensions: [],
   solveCaptchas: false,
   record: false,
 });
@@ -191,6 +196,7 @@ export type CreateBody = {
   console_events?: boolean;
   metadata?: Record<string, string>;
   web_bot_auth?: boolean;
+  extensions?: string[];
   solve_captchas?: boolean;
   record?: boolean;
 };
@@ -356,6 +362,9 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (f.webBotAuth) body.web_bot_auth = true;
   if (f.record) body.record = true;
 
+  const extensions = [...new Set((f.extensions ?? []).map((x) => x.trim()).filter(Boolean))];
+  if (extensions.length > MAX_EXTENSIONS) return fail('extensions', `Extensions: at most ${MAX_EXTENSIONS} per browser.`);
+  if (extensions.length) body.extensions = extensions;
   // The API refuses both pairs (a signed agent does not solve; the solver needs the fingerprint's session).
   if (f.solveCaptchas && f.webBotAuth) return fail('solveCaptchas', 'Solve CAPTCHAs: not with request signing, which tells sites the browser is an agent.');
   if (f.solveCaptchas && body.fingerprint === false) return fail('solveCaptchas', 'Solve CAPTCHAs: needs the identity on.');

@@ -236,6 +236,10 @@ export const COMPONENTS: Record<string, JSON> = {
         type: ['object', 'null'], description: 'The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.',
         properties: { width: { type: 'integer' }, height: { type: 'integer' } }, required: ['width', 'height'],
       },
+      extensions: {
+        type: 'array', items: ref('BrowserAttachedExtension'),
+        description: 'The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none.',
+      },
     },
     required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'solve_captchas', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata', 'record', 'viewport'],
   },
@@ -262,6 +266,42 @@ export const COMPONENTS: Record<string, JSON> = {
       expires_at: { type: ['string', 'null'], description: 'When it is erased (its retention after it ended). null while recording.' },
     },
     required: ['id', 'browser_id', 'status', 'started_at', 'ended_at', 'end_reason', 'duration_ms', 'size_bytes', 'width', 'height', 'content_type', 'expires_at'],
+  },
+  BrowserAttachedExtension: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'bex_… in your extension store.' },
+      name: { type: 'string' },
+      version: { type: 'string' },
+      chrome_id: { type: 'string', description: 'The ID Chromium gives it: chrome-extension://<chrome_id>/.' },
+    },
+    required: ['id', 'name', 'version', 'chrome_id'],
+  },
+  BrowserExtension: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'bex_<ulid>.' },
+      name: { type: 'string', description: 'The upload\'s `name`, else the manifest\'s (localized from its default locale).' },
+      version: { type: 'string' },
+      description: { type: ['string', 'null'] },
+      chrome_id: {
+        type: 'string',
+        description: 'The ID Chromium gives it in every browser: its manifest `key`\'s (a CRX\'s key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser.',
+      },
+      permissions: { type: 'array', items: { type: 'string' }, description: 'API permissions it asks for, optional ones included.' },
+      host_permissions: { type: 'array', items: { type: 'string' }, description: 'Host patterns it asks for, optional ones and content script matches included.' },
+      allowed_permissions: { type: 'array', items: { type: 'string' }, description: 'The dangerous permissions the upload allowed by name (allow_permissions).' },
+      restricted_blockers: {
+        type: 'array', items: { type: 'string' },
+        description: 'Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today\'s rules on every read and create. Empty: any browser takes it.',
+      },
+      size_bytes: { type: 'integer', description: 'The upload\'s size.' },
+      unpacked_bytes: { type: 'integer' },
+      files: { type: 'integer' },
+      sha256: { type: 'string', description: 'SHA-256 of the upload, hex.' },
+      created_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'version', 'description', 'chrome_id', 'permissions', 'host_permissions', 'allowed_permissions', 'restricted_blockers', 'size_bytes', 'unpacked_bytes', 'files', 'sha256', 'created_at'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -1836,6 +1876,12 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint).' },
+      extensions: {
+        type: 'array', maxItems: 5, items: { type: 'string' },
+        description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
+          + 'An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page\'s own world ("world": "MAIN"); an extension\'s restricted_blockers say why not: 400 extension_not_allowed. '
+          + '502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
+      },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
@@ -1976,6 +2022,13 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
       },
     },
+  },
+  'POST /v1/browsers/extensions': {
+    type: 'string', format: 'binary',
+    description: 'The extension: a CRX (version 2 or 3) or a zip of an unpacked extension, at most 10 MiB (40 MiB unpacked, 3000 files). '
+      + 'Send it raw (application/zip, application/x-chrome-extension or application/octet-stream), or as multipart/form-data with a `file` part and `name` and `allow_permissions` fields. '
+      + 'manifest_version 3 only. 400 extension_invalid names what is wrong; 413 payload_too_large past the size. '
+      + 'debugger, nativeMessaging, proxy and privacy are refused (400 extension_permission_refused) unless named in allow_permissions. At most 50 per organization (409 extension_limit); one upload at a time per organization (429 extension_upload_busy, Retry-After).',
   },
   'POST /v1/browsers/signing-keys/{id}/rotate': {
     type: 'object', additionalProperties: false,
@@ -2363,6 +2416,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
   'POST /v1/browsers/{id}/uploads': 'application/octet-stream',
+  'POST /v1/browsers/extensions': 'application/octet-stream',
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{v}/files/content': 'application/octet-stream',
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': 'application/octet-stream',
@@ -2518,6 +2572,22 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'GET /v1/browsers/signing-keys/{id}': { '200': ref('BrowserSigningKey') },
   'POST /v1/browsers/signing-keys/{id}/rotate': { '201': ref('BrowserSigningKey') },
+  'POST /v1/browsers/extensions': { '201': ref('BrowserExtension') },
+  'GET /v1/browsers/extensions': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserExtension') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/extensions/{id}': { '200': ref('BrowserExtension') },
+  'DELETE /v1/browsers/extensions/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
+    },
+  },
   'DELETE /v1/browsers/signing-keys/{id}': {
     '200': {
       type: 'object',
@@ -3059,6 +3129,11 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'POST /v1/browsers/{id}/uploads': [q('name', 'string', false, { minLength: 1, maxLength: 255, description: 'The file\'s name in the browser. Required for a raw body; for multipart, it replaces the part\'s filename.' })],
+  'GET /v1/browsers/extensions': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'POST /v1/browsers/extensions': [
+    q('name', 'string', false, { minLength: 1, maxLength: 64, description: 'A name of your own; default: the manifest\'s.' }),
+    q('allow_permissions', 'string', false, { description: 'Comma-separated dangerous permissions you allow it: debugger, nativeMessaging, proxy, privacy.' }),
+  ],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),

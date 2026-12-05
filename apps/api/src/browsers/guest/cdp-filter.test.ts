@@ -349,14 +349,17 @@ test('cookie-bearing fields are cut from Network, Fetch and Audits events', () =
 });
 
 test('every other message passes as Chromium sent it, the same text', () => {
+  // A console call is passed from a context the connection was told of (cdp-filter.extensions.test.ts).
+  const st = filter.newState(new Map());
+  filter.event(JSON.stringify({ method: 'Runtime.executionContextCreated', params: { context: { id: 1, origin: 'https://a.example', name: '' } } }), st.sessions, st);
   for (const m of [
     { method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1, metadata: {} } },
     { id: 4, result: { result: { type: 'string', value: 'a=1; b=2' } } },
-    { method: 'Runtime.consoleAPICalled', params: { type: 'log', args: [{ type: 'string', value: 'Network.x {"cookie":1}' }] } },
+    { method: 'Runtime.consoleAPICalled', params: { type: 'log', executionContextId: 1, args: [{ type: 'string', value: 'Network.x {"cookie":1}' }] } },
     { method: 'Network.loadingFinished', params: { requestId: '1', timestamp: 1, encodedDataLength: 2 } },
   ]) {
     const text = JSON.stringify(m);
-    expect(ev(text)).toBe(text);
+    expect(filter.event(text, st.sessions, st)).toBe(text);
   }
   expect(ev('not json')).toBe('not json');
 });

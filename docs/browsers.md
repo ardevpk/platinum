@@ -67,7 +67,7 @@ A browser runs headless unless you ask for headful. Both have the same size and 
 | | Headless (default) | Headful |
 | --- | --- | --- |
 | Window | None | A real Chromium window, maximized on a virtual 1920x1080 screen |
-| Fonts | A small set | A desktop font set |
+| Fonts | A desktop font set | The same |
 | What a page sees | The fingerprint's screen size, or the [viewport](#set-the-viewport) you set | A 1920x1080 screen |
 | Live view | The page, as screencast frames | The whole window, streamed from its display |
 | Create with | Nothing | `headful: true` |
@@ -126,7 +126,7 @@ If your client sets a viewport itself, such as Playwright's default 1280x720 for
 Create a browser and get back its CDP URL.
 
 1. In **Browsers**, click **New browser**.
-2. Set a **Name**, a **Profile**, the **Display**, the **Network** and the **Idle timeout**. Every option has a default.
+2. Set a **Name**, a **Profile**, the **Display**, the **Network**, the **Extensions** and the **Idle timeout**. Every option has a default.
 3. Click **Create**.
 
 ```ts
@@ -162,6 +162,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `viewport` | the fingerprint's | `{ "width", "height" }`: a headless browser's page viewport, in CSS pixels. See [Set the viewport](#set-the-viewport). |
 | `region` | the platform's choice | The [region](regions.md) to run in. |
 | `profile_id` | none | A [saved profile](browsers-profiles.md) to start from, already signed in. |
+| `extensions` | none | Up to 5 Chrome extensions from your organization's store, loaded before `create` returns. See [Extensions](browsers-extensions.md). |
 | `fingerprint` | on | The desktop the browser presents. See [Fingerprint and proxies](browsers-identity.md). |
 | `proxy` | none | A proxy for the browser's traffic. See [Fingerprint and proxies](browsers-identity.md#route-through-your-own-proxy). |
 | `web_bot_auth` | `false` | Sign every request the browser sends. `true` signs under the platform's key, `{ key_id }` under one of your own. See [Fingerprint and proxies](browsers-identity.md#sign-requests-with-web-bot-auth). |
@@ -280,6 +281,8 @@ A refused call answers a CDP error that names the method. The connection stays o
 
 Restricted CDP does not stop a page's own script. `document.cookie` still returns the cookies that are not httpOnly. And while the agent holds the URL, it acts as the signed-in user.
 
+A restricted browser takes only [extensions](browsers-extensions.md#restricted-cdp-and-sealed-profiles) that read no cookie or stored data and run no code of their own inside a page.
+
 ### When a browser runs out of memory
 
 A browser short of memory closes its tabs one at a time, heaviest first, until it has room again. CDP reports each closed tab as crashed (`Target.targetCrashed`). The other tabs and the connections stay. While memory is short, its status can show `unresponsive`. In our tests it showed `running` again within 40 seconds.
@@ -323,6 +326,7 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Full profile versions kept | 3, the current one included |
 | Full profile uploads and saves at once | 2 per organization on each API node |
 | [Downloads and uploads](browsers-files.md#limits) | Downloads 256 MiB a file, 1 GiB and 1000 files per browser. Uploads 100 MiB a file, 1 GiB per browser. |
+| Extensions | 5 per browser, 50 per organization; 10 MiB each uploaded, 40 MiB and 3000 files unpacked |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Signing keys per organization | 20, retired keys included |

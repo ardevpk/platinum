@@ -18,6 +18,7 @@
 //     console use (guest/cdp-proxy.cjs part 4), unless the browser was created with console_events.
 
 import { createHash } from 'node:crypto';
+import { FONTS_ENV, fontSetFor } from './fontPersona';
 
 /** Bump on any change to the tables or the draw: fingerprints drawn before it change. */
 export const FINGERPRINT_VERSION = 1;
@@ -603,5 +604,8 @@ export function fingerprintEnv(fp: Fingerprint): Record<string, string> {
     // Where a maximized window sits: the left edge, below the work area's top (a taskbar or menu bar).
     PT_BROWSER_WINDOW_POS: `0,${fp.workArea.top}`,
     PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'),
+    // A Windows fingerprint's font set (fontPersona.ts): Chromium starts with it, so a page finds
+    // Windows' families by name and none of Linux's. Not drawn, so no fingerprint moves with it.
+    ...(fontSetFor(fp) ? { [FONTS_ENV]: fontSetFor(fp)! } : {}),
   };
 }

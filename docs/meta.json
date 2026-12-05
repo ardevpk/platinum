@@ -36,6 +36,7 @@
     "browsers-profiles",
     "browsers-files",
     "browsers-identity",
+    "browsers-extensions",
     "---Runners---",
     "runners",
     "---Inference---",

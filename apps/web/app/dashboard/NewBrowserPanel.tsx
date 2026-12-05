@@ -19,13 +19,13 @@ import {
 import { BusyLabel } from '@/components/busy-label';
 import { InlineError } from '@/components/inline-error';
 import { Button, Segmented } from '@/components/ui/button';
-import { Switch } from '@/components/ui/choice';
+import { Checkbox, Switch } from '@/components/ui/choice';
 import { CodeTabs } from '@/components/ui/code-tabs';
 import { Alert } from '@/components/ui/feedback';
 import { Field, Input, InputGroup, NativeSelect } from '@/components/ui/field';
 import { API_ORIGIN, SITE_ORIGIN } from '@/lib/site';
 import {
-  DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_DURATION_MAX, PASSWORD_ENV, PLATFORMS, PROXY_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS,
+  DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_DURATION_MAX, MAX_EXTENSIONS, PASSWORD_ENV, PLATFORMS, PROXY_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS,
   apiHas, buildCreateBody, costLine, countriesByName, countryLabel, countryName, durationLabel, flagOf, regionChoices,
   noLocaleNote, residentialCostLine, residentialNote, startSeconds, timeoutMinutes,
 } from './browser-create';
@@ -210,13 +210,14 @@ const API_FIELD = {
   proxy_exit_unreachable: 'location', proxy_auth_failed: 'proxyUsername', proxy_unreachable: 'proxyServer', proxy_invalid: 'proxyServer',
   browser_profile_load_failed: 'profileId', profile_in_use: 'persist', persist_profile_mismatch: 'persist', web_bot_auth_unavailable: 'webBotAuth',
   browser_recording_failed: 'record', browser_recording_unavailable: 'record',
+  extension_not_allowed: 'extensions', extension_not_found: 'extensions', browser_extension_load_failed: 'extensions',
 };
 const PAYMENT = 'residential_proxy_requires_payment';
 /** The fields that show their own refusal next to them. Any other refusal shows above the footer, so none is lost;
  *  the exit countries belong to Location. */
 const INLINE = new Set(['location', 'name', 'profileId', 'persist', 'timeoutCustom', 'idleCustom', 'proxyServer', 'proxyUsername', 'proxyPassword',
   'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'viewportWidth', 'viewportHeight', 'metadata', 'cdpRestricted', 'consoleEvents', 'webBotAuth',
-  'solveCaptchas', 'record']);
+  'solveCaptchas', 'record', 'extensions']);
 const shownAt = (field) => (field === 'managedCountry' || field === 'proxyCountry' ? 'location' : field);
 
 // ── the panel ───────────────────────────────────────────────────────────────
@@ -225,6 +226,7 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
   const { Drawer, toast } = ui;
   const uid = 'nb' + useId().replace(/[^A-Za-z0-9_-]/g, '');
   const profiles = useGet(api, '/v1/browsers/profiles?limit=200', (r) => r?.rows || [], []);
+  const storeExtensions = useGet(api, '/v1/browsers/extensions?limit=200', (r) => r?.rows || [], []);
   const regions = useGet(api, '/v1/regions', (r) => (Array.isArray(r) ? r : []), []);
   const prices = useGet(api, '/v1/browsers/limits', (r) => r?.prices ?? null, null);
   const residential = me?.features?.residentialProxyEnabled !== false;
@@ -450,6 +452,23 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
       field('proxyPassword', 'Password', text('proxyPassword', { type: 'password', autoComplete: 'new-password', maxLength: 255 }),
         `Stored encrypted and never shown again. Code reads it from $${PASSWORD_ENV}.`, { optional: true })));
 
+  // ── extensions: the organization's store, at most MAX_EXTENSIONS, loaded before the browser is handed over ──
+  const extensionsSec = h(Section, { title: 'Extensions', id: `${uid}-ext` },
+    storeExtensions.length > 0 && h('div', { id: fid('extensions'), tabIndex: -1, className: 'nb-switches', 'aria-labelledby': `${uid}-ext` },
+      storeExtensions.map((e) => {
+        const on = form.extensions.includes(e.id);
+        return h(Checkbox, {
+          key: e.id, label: `${e.name} ${e.version}`, checked: on, disabled: busy || (!on && form.extensions.length >= MAX_EXTENSIONS),
+          onChange: (ev) => set({ extensions: ev.target.checked ? [...form.extensions, e.id] : form.extensions.filter((x) => x !== e.id) }),
+          help: e.restricted_blockers?.length ? 'Not for a browser with restricted CDP or a sealed profile.' : undefined,
+        });
+      })),
+    h(FieldError, { msg: fieldErr('extensions') }),
+    h('p', { className: 'ui-help nb-help' }, storeExtensions.length
+      ? `Loaded before the browser is handed over. At most ${MAX_EXTENSIONS}. `
+      : 'No extensions yet. Upload a CRX or zip to your organization’s store to start browsers with one. ',
+    h('a', { href: '/docs/browsers-extensions', target: '_blank', rel: 'noreferrer', className: 'nb-link' }, 'Extensions')));
+
   // ── region (#3952): only the organization's own regions, only when it has more than one ──
   const region = regionList.length > 1 && h(Section, { title: 'Region', id: `${uid}-reg` },
     h(NativeSelect, { id: fid('region'), 'aria-labelledby': `${uid}-reg`, className: 'w-full', value: form.region, onChange: (e) => set({ region: e.target.value }) },
@@ -606,6 +625,6 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
   return h(Drawer, { title: 'New browser', onClose, width: 'min(1180px, 100vw)', flush: true, footer },
     h('div', { className: 'nb' },
       h('fieldset', { disabled: busy, className: 'nb-config', 'aria-label': 'Browser settings' },
-        location, region, profile, timeout, switches, proxy, advancedSec),
+        location, region, profile, timeout, switches, proxy, extensionsSec, advancedSec),
       connect));
 }

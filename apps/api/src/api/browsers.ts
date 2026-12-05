@@ -7,6 +7,8 @@ import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
 import { browserFilesRoute } from './browserFiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
+import { browserExtensionsRoute } from './browserExtensions';
+import { EXTENSIONS_PER_BROWSER, extensionsForCreate } from '../browsers/extensions';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
@@ -67,13 +69,18 @@ const CreateFields = z.object({
   // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
   // withViewport); bounds are checked by the create, which words them.
   viewport: z.object({ width: z.number().int(), height: z.number().int() }).strict().optional(),
+  // Chrome extensions from the org's store (browsers/extensions.ts), loaded at Chromium's start.
+  extensions: z.array(z.string().min(1).max(64)).max(EXTENSIONS_PER_BROWSER).optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
 // (browsers/signingKeys.ts). Still strict: extend keeps the object's unknown-key refusal.
 const CreateBody = CreateFields.extend({ web_bot_auth: WebBotAuthBody.optional() });
 
-const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
+// `live`: the live template of that class (browsers/liveImage.ts), baked now when it has none,
+// whatever browsers.live_image says: the giga check browsers.live_image_randomness proves a host's
+// CPU vendor on it before the flag may take effect there.
+const TemplateBody = z.object({ headful: z.boolean().default(false), live: z.enum(['us-en-managed', 'us-en-bare']).optional() }).strict();
 
 const CdpBody = z.object({
   ttl_seconds: z.number().int().min(60).max(86400).default(DEFAULT_CDP_TTL_S),
@@ -117,6 +124,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
   .route('/signing-keys', browserSigningKeysRoute)
+  .route('/extensions', browserExtensionsRoute)
   // A browser's downloads and uploads (browsers/files.ts).
   .route('/', browserFilesRoute)
 
@@ -143,15 +151,20 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, extensions: extensionIds, ...input } = parsed.data;
       // An org key is checked before anything is made: another org's or a retired one is refused here.
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
+      // Extensions are the org's own, and none that could export cookies goes into a browser with
+      // restricted CDP or a sealed profile: refused here, before anything is made.
+      const extensions = extensionIds?.length
+        ? await extensionsForCreate(auth, extensionIds, { restricted: input.cdp_access === 'restricted', profileId: profile_id })
+        : undefined;
       // Its pinned machine (fingerprint.ts Machine) comes from the same read: the create's own
       // fingerprint.platform still wins over it for this browser.
       const { pin, prepare } = profile_id ? await profileLoader(auth, profile_id) : { pin: null, prepare: undefined };
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions }, idemKey));
       await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
     } catch (e) {
@@ -218,7 +231,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = TemplateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
-    const out = await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
+    const out = parsed.data.live
+      ? await (await import('../browsers/liveImage')).liveTemplateNow(parsed.data.live, auth)
+      : await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })

@@ -584,6 +584,13 @@
               "width",
               "height"
             ]
+          },
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserAttachedExtension"
+            },
+            "description": "The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none."
           }
         },
         "required": [
@@ -700,6 +707,118 @@
           "height",
           "content_type",
           "expires_at"
+        ]
+      },
+      "BrowserAttachedExtension": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bex_… in your extension store."
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "chrome_id": {
+            "type": "string",
+            "description": "The ID Chromium gives it: chrome-extension://<chrome_id>/."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "chrome_id"
+        ]
+      },
+      "BrowserExtension": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bex_<ulid>."
+          },
+          "name": {
+            "type": "string",
+            "description": "The upload's `name`, else the manifest's (localized from its default locale)."
+          },
+          "version": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chrome_id": {
+            "type": "string",
+            "description": "The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser."
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "API permissions it asks for, optional ones included."
+          },
+          "host_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns it asks for, optional ones and content script matches included."
+          },
+          "allowed_permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The dangerous permissions the upload allowed by name (allow_permissions)."
+          },
+          "restricted_blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why a browser with cdp_access \"restricted\" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without \"world\": \"MAIN\"). Computed from today's rules on every read and create. Empty: any browser takes it."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "description": "The upload's size."
+          },
+          "unpacked_bytes": {
+            "type": "integer"
+          },
+          "files": {
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 of the upload, hex."
+          },
+          "created_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "description",
+          "chrome_id",
+          "permissions",
+          "host_permissions",
+          "allowed_permissions",
+          "restricted_blockers",
+          "size_bytes",
+          "unpacked_bytes",
+          "files",
+          "sha256",
+          "created_at"
         ]
       },
       "BrowserProxyView": {
@@ -5770,6 +5889,89 @@
     }
   },
   "paths": {
+    "/v1/browsers/extensions/{id}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersExtensionsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersExtensionsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserExtension"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/profiles/{id}": {
       "delete": {
         "operationId": "deleteV1BrowsersProfilesId",
@@ -8693,6 +8895,14 @@
                     "type": "string",
                     "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint)."
                   },
+                  "extensions": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access \"restricted\" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world (\"world\": \"MAIN\"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one."
+                  },
                   "cdp_access": {
                     "type": "string",
                     "enum": [
@@ -8905,6 +9115,128 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserEventPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/extensions": {
+      "get": {
+        "operationId": "getV1BrowsersExtensions",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserExtension"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total",
+                    "has_more"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1BrowsersExtensions",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "A name of your own; default: the manifest's."
+            }
+          },
+          {
+            "name": "allow_permissions",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Comma-separated dangerous permissions you allow it: debugger, nativeMessaging, proxy, privacy."
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "The extension: a CRX (version 2 or 3) or a zip of an unpacked extension, at most 10 MiB (40 MiB unpacked, 3000 files). Send it raw (application/zip, application/x-chrome-extension or application/octet-stream), or as multipart/form-data with a `file` part and `name` and `allow_permissions` fields. manifest_version 3 only. 400 extension_invalid names what is wrong; 413 payload_too_large past the size. debugger, nativeMessaging, proxy and privacy are refused (400 extension_permission_refused) unless named in allow_permissions. At most 50 per organization (409 extension_limit); one upload at a time per organization (429 extension_upload_busy, Retry-After)."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserExtension"
                 }
               }
             }

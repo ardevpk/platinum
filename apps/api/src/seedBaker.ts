@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { orgGrantedPools, orgSpecLimits } from "./config";
+import { K, cfgNumber, orgGrantedPools, orgSpecLimits } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 
 import { resolveRegionToDatacenters } from "./regions";
@@ -312,12 +312,19 @@ function statefulCfgFor(tpl: { id: string; name: string; orgId?: string | null; 
 // not a cold boot (60 s on a host's first, 2026-12-03).
 async function statefulWarmEligible() {
   const always = await warmBrowserTemplates();
-  return sql`(
+  // A global live browser template (browsers/liveImage.ts) serves creates only while it is no older
+  // than browsers.live_image_max_age_hours; past that its image is captured nowhere again, whatever
+  // sandboxes it has: a paused browser resumes from its own memory image, not the template's. The age
+  // goes in as seconds with a type: an untyped "1.5" cast to int failed this whole query, and with it
+  // every stateful template's warm image.
+  const liveSecs = Math.round(Math.max(1, cfgNumber(K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS) || 24) * 3600);
+  return sql`((
   COALESCE(${templates.lastUsedAt}, ${templates.createdAt}) >= NOW() - INTERVAL '7 days'
   OR EXISTS (SELECT 1 FROM sandboxes
               WHERE template_id = ${templates.id} AND ${SANDBOX_PINS_TEMPLATE})
   ${always.length ? sql`OR (${templates.orgId} IS NULL AND ${inArray(templates.name, always)})` : sql``}
-)`;
+) AND (${templates.orgId} IS NOT NULL OR ${templates.name} NOT LIKE 'live-browser-%'
+      OR ${templates.createdAt} >= NOW() - make_interval(secs => ${liveSecs}::double precision)))`;
 }
 
 export async function refreshStatefulTemplates(): Promise<void> {

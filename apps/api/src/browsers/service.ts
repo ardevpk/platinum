@@ -30,7 +30,7 @@ import { recordBrowserEvent } from './events';
 import { browserDefaultPlatform, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
-  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
+  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
@@ -42,12 +42,15 @@ import {
 } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { attachedView, type AttachedExtension } from './extensions';
+import { installExtensions } from './extensionsGuest';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { inFlightOnce } from './inflight';
 import { waitForCdp } from './cdpWait';
 import { finishRecording, reassertHandoffHold, recorderSettings, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
 import type { RecorderSettings } from './recordingGuest';
 import { recordingStore } from './recordingStore';
+import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -129,6 +132,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     record: b.record,
     // The page's viewport the create asked for; null: the fingerprint's drawn window.
     viewport: b.viewport ?? null,
+    // The extensions it was created with (extensions.ts); left out when none.
+    ...(b.extensions?.length ? { extensions: b.extensions } : {}),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
     // How long its create took: from the request (the row is made first) to taking CDP connections.
     started_in_ms: b.readyAt ? Math.max(0, b.readyAt.getTime() - b.createdAt.getTime()) : null,
@@ -281,6 +286,9 @@ export async function buildBrowserTemplates(as?: AuthCtx): Promise<void> {
 export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<boolean> {
   if (!isHomeRegion() || !isLeader() || !cfgBool(K.BROWSERS_ENABLED)) return false;
   await buildBrowserTemplates();
+  // Live images (liveImage.ts): baked and retired here; nothing while browsers.live_image is off
+  // everywhere and none exists.
+  await keepLiveTemplates().catch((e) => console.warn(`[browsers] live template keeper failed: ${(e as Error).message}`));
   return true;
 }
 
@@ -538,6 +546,9 @@ type CreateInput = {
   viewport?: Viewport;
   /** Set by the create for a recorded browser: the recorder's settings, taken once (recordings.ts). */
   recorder?: RecorderSettings;
+  /** Chrome extensions from the org's store (extensions.ts extensionsForCreate, checked by the
+   *  route): loaded at Chromium's start, before the browser is handed out (extensionsGuest.ts). */
+  extensions?: AttachedExtension[];
   /** Runs before the browser is handed out (a saved profile's load): once Chromium answers, or,
    *  marked `early`, at once on a restored create (it waits for Chromium itself).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
@@ -586,9 +597,9 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   // The recorder's settings, taken once: the guest gets them and the browser's row keeps the limits
   // the control plane holds its recordings to, whatever the config says later.
   if (input.record) input = { ...input, recorder: recorderSettings() };
-  // A proxy, request signing, restricted CDP, the CAPTCHA solver, recording and a viewport all need the current recipe's guest.
+  // A proxy, request signing, restricted CDP, the CAPTCHA solver, recording, a viewport and extensions all need the current recipe's guest.
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas
-    || !!input.record || !!input.viewport);
+    || !!input.record || !!input.viewport || !!input.extensions?.length);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
@@ -604,6 +615,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     metadata: input.metadata ?? null, solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? null,
     fingerprint: machine ?? { platform: 'linux' },
     ...(input.recorder ? { recordingLimits: { maxSegmentMs: input.recorder.maxSegmentMs, maxSegmentBytes: input.recorder.maxSegmentBytes } } : {}),
+    ...(input.extensions?.length ? { extensions: input.extensions.map(attachedView) } : {}),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -638,6 +650,18 @@ async function setUpProxy(
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
+// The extensions go in once the sandbox runs and before Chromium is handed out: their files, the
+// policy that allows them and the switch that loads them, then one Chromium restart. A failure
+// fails the create with browser_extension_load_failed; the browser is cleaned up either way.
+async function setUpExtensions(auth: AuthCtx, id: string, sandboxId: string, exts: AttachedExtension[], baseFlags: string[], restricted: boolean): Promise<void> {
+  try { await installExtensions(sandboxId, exts, baseFlags, { restricted }); }
+  catch (e) {
+    const why = `the extensions could not be put into the browser: ${String((e as Error).message).slice(0, 300)}`;
+    await failAndClean(auth, id, why);
+    throw new BrowserError(502, 'browser_extension_load_failed', why);
+  }
+}
+
 /**
  * START=2 and SUM for an env that releases a restored guest (it carries PT_BROWSER_START): the
  * guest exports it only once the file it reads holds exactly these lines (image.ts
@@ -654,6 +678,26 @@ export function withEnvSum(env: Record<string, string>): Record<string, string> 
   return out;
 }
 const START_ENV_KEY = 'PT_BROWSER_START';
+
+/**
+ * The fingerprint a browser of this kind starts with. Headful: the screen is the virtual display's
+ * (image.ts HEADFUL_SCREEN) and the window is maximized in its work area, so the fingerprint says
+ * what the page will read rather than a drawn size. The work area keeps the drawn OS bars
+ * (fingerprint.ts WORK_AREA: a Windows taskbar at the bottom, a GNOME or macOS bar at the top),
+ * which the display keeps free once the env names them (image.ts HEADFUL_WORK_AREA_FROM_ENV); the
+ * window is the display less those bars. With the display's own top bar for every OS, a Windows
+ * fingerprint's env named the GNOME bar and its window sat below it.
+ */
+export function drawFingerprint(seed: string, kind: BrowserKind, fin: FingerprintInput): Fingerprint {
+  const drawn = fingerprintFor(seed, fin);
+  if (kind !== 'headful') return drawn;
+  const { top, bottom } = drawn.workArea;
+  return {
+    ...drawn,
+    screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
+    window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height - top - bottom },
+  };
+}
 
 async function initialize(
   auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
@@ -676,17 +720,11 @@ async function initialize(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}), ...(machine ? { platform: machine.platform } : {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
     if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
-    // Headful: the screen is the virtual display's and the window is maximized in its work area,
-    // so the fingerprint says what the page will read (image.ts HEADFUL_SCREEN, HEADFUL_WORK_AREA)
-    // rather than a drawn size.
+    // Headful: the screen is the virtual display's and the window is maximized in its work area
+    // (drawFingerprint); headless with a viewport: the page's viewport the create asked for.
     const draw = (fin: FingerprintInput): Fingerprint => {
-      const drawn = fingerprintFor(machine?.seed ?? id, fin);
-      return kind === 'headful' ? {
-        ...drawn,
-        screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
-        workArea: { ...HEADFUL_WORK_AREA },
-        window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height - HEADFUL_WORK_AREA.top - HEADFUL_WORK_AREA.bottom },
-      } : input.viewport ? withViewport(drawn, input.viewport) : drawn;
+      const drawn = drawFingerprint(machine?.seed ?? id, kind, fin);
+      return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : drawn;
     };
     const fp = machine ? draw(fpIn) : null;
     // No place named by the caller or known from the proxy: the exit's, once the check finds it.
@@ -705,15 +743,25 @@ async function initialize(
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
     // console_events in the env as well, so every start and resume of the box keeps it.
-    const envVars = withEnvSum({
+    const baseEnv: Record<string, string> = {
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
-    });
-    const res = await sbxCall(auth, 'POST', '/', {
-      template: template.id,
-      envVars: Object.keys(envVars).length ? envVars : undefined,
+    };
+    // A live image (liveImage.ts): the same browser from a template whose image holds Chromium
+    // already running, for a create in a live class while browsers.live_image is on for the org.
+    // Its env adds what the guest checks at the restore; anything else is the regular template.
+    const live = await liveTemplateFor(auth.orgId, baseEnv, liveEligible({
+      kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
+      restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
+      extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy,
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport,
+    }));
+    if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
+    const createOn = (tpl: { id: string }, env: Record<string, string>) => sbxCall(auth, 'POST', '/', {
+      template: tpl.id,
+      envVars: Object.keys(env).length ? env : undefined,
       // A restricted browser's CDP port is exposed only once its filter is in and proven (the
       // mint at the end exposes it): a guest restored without the create's env serves full CDP
       // until the filter is written, and no URL can reach it before then.
@@ -729,6 +777,13 @@ async function initialize(
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
     }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
+    let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
+    // The live template went between the lookup and the create (the keeper retired it, or it is no
+    // longer ready): the regular template, with the env a create without live images sends.
+    if (live && !(res.body?.id ?? res.body?.sandbox_id) && (res.status === 404 || res.status === 409)) {
+      console.log(`[browsers] ${id}: live image ${live.name} gone (${res.status} ${res.body?.code ?? res.body?.error ?? ''}); the regular template`);
+      res = await createOn(template, withEnvSum(baseEnv));
+    }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
@@ -767,8 +822,9 @@ async function initialize(
     // the script overlap Chromium's start; the create still answers only once loaded. Any other step
     // still waits for Chromium first.
     const sid = sandboxId;
+    // Extensions restart Chromium on them (extensionsGuest.ts), so such a create waits for it too.
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && (!input.prepare || input.prepare.early === true) && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
+      && (!input.prepare || input.prepare.early === true) && (!proxy || quickProxy) && !restricted && !input.extensions?.length && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
@@ -781,6 +837,9 @@ async function initialize(
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
         if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
+        // After the proxy's step, which may have written the launch flags: the extensions' switch
+        // joins them. Without a flags file, Chromium's are the env's (a quick proxy's switches).
+        if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed') : [], restricted);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.

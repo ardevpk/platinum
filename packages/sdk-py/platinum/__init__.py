@@ -1436,6 +1436,7 @@ class _Browsers:
         self.signing_keys = _BrowserSigningKeys(client)
         self.downloads = _BrowserDownloads(client)
         self.uploads = _BrowserUploads(client)
+        self.extensions = _BrowserExtensions(client)
 
     def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
@@ -1451,7 +1452,8 @@ class _Browsers:
                record: Optional[bool] = None,
                viewport: Optional[Dict[str, int]] = None,
                console_events: Optional[bool] = None,
-               solve_captchas: Optional[bool] = None) -> dict[str, Any]:
+               solve_captchas: Optional[bool] = None,
+               extensions: Optional[List[str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -1489,7 +1491,13 @@ class _Browsers:
         it, nothing is emulated, and every tab opens at it. Omitted: the fingerprint's window.
         ``solve_captchas=True``: the browser clicks the checkbox of a Cloudflare Turnstile widget or
         challenge page itself, for any client (not reCAPTCHA, hCaptcha or GeeTest); refused with
-        ``web_bot_auth`` or ``fingerprint=False``."""
+        ``web_bot_auth`` or ``fingerprint=False``.
+
+        ``extensions`` (at most 5 ``bex_…`` ids from ``browsers.extensions.upload``) are loaded
+        when Chromium starts. A browser with ``cdp_access="restricted"`` or a sealed profile refuses
+        one whose permissions are not all on its allowlist, or whose content scripts do not all run
+        in the page's own world (``"world": "MAIN"``): 400 ``extension_not_allowed``; an
+        extension's ``restricted_blockers`` say why."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
@@ -1498,7 +1506,8 @@ class _Browsers:
                            "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record,
                            "viewport": viewport,
                            "console_events": console_events,
-                           "solve_captchas": solve_captchas}),
+                           "solve_captchas": solve_captchas,
+                           "extensions": extensions}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -1672,6 +1681,36 @@ class _BrowserProfiles:
         """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
         (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
+
+
+class _BrowserExtensions:
+    """Your organization's Chrome extensions. Load them into a browser:
+    ``browsers.create(extensions=[ext["id"]])``."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def upload(self, data: bytes, name: Optional[str] = None,
+               allow_permissions: Optional[List[str]] = None) -> dict[str, Any]:
+        """A CRX or a zip of an unpacked extension (manifest_version 3), at most 10 MiB.
+        ``allow_permissions`` names the dangerous permissions you allow it (``debugger``,
+        ``nativeMessaging``, ``proxy``, ``privacy``); one asked for and not allowed refuses the
+        upload (400 ``extension_permission_refused``)."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", "/v1/browsers/extensions", content=bytes(data),
+            headers={"content-type": "application/octet-stream"},
+            query={"name": name, "allow_permissions": ",".join(allow_permissions) if allow_permissions else None}))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page, newest first: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/extensions", query={"limit": limit, "offset": offset}))
+
+    def get(self, extension_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/extensions/{_resource_id_segment(extension_id, 'extension id')}"))
+
+    def delete(self, extension_id: str) -> dict[str, Any]:
+        """Browsers created with it keep their copy."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/extensions/{_resource_id_segment(extension_id, 'extension id')}"))
 
 
 class _BrowserSigningKeys:
