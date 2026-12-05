@@ -160,6 +160,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `idle_timeout_minutes` | `0` (never) | Pause after this many idle minutes, at most 43200. See [Manage browsers](browsers-manage.md#set-an-idle-timeout). |
 | `headful` | `false` | Run a real Chromium window instead of headless. |
 | `viewport` | the fingerprint's | `{ "width", "height" }`: a headless browser's page viewport, in CSS pixels. See [Set the viewport](#set-the-viewport). |
+| `start_url` | none | An http(s) URL the start tab opens before `create` returns. See [Open a page at create](#open-a-page-at-create). |
 | `region` | the platform's choice | The [region](regions.md) to run in. |
 | `profile_id` | none | A [saved profile](browsers-profiles.md) to start from, already signed in. |
 | `exclusive` | `false` | With `profile_id`: this browser holds the profile until it is deleted, and any other create from it answers 409 `profile_in_use`. Enabled per organization. See [Run one profile per user account](browsers-profiles.md#run-one-profile-per-user-account). |
@@ -226,6 +227,33 @@ With it on, a page sees what it would see in Chrome, so some things wait for a u
 - Pages get the WebMCP interfaces (`ModelContext`, `WebMCPEvent`) only with Chrome's origin trial token. The `WebMCP` CDP domain still answers your client.
 
 Some things stay the guest's own, whatever the [fingerprint](browsers-identity.md): `navigator.gpu.requestAdapter()` resolves `null`, and with a `windows` or `mac` fingerprint the CSS system colors are Linux's (`ActiveText` is red, where Windows uses its link color).
+### Open a page at create
+
+Pass `start_url` to `create` to get the browser back already on a page. You skip the `connectOverCDP` and `goto` you would run before handing the browser to an agent or a person, for example a sign-in page behind a [live link](browsers-manage.md#share-a-live-view).
+
+```ts
+const browser = await client.browsers.create({
+  profile_id: "bpf_01...",
+  start_url: "https://accounts.example.com/login",
+});
+```
+```python
+browser = client.browsers.create(profile_id="bpf_01...", start_url="https://accounts.example.com/login")
+```
+```bash
+pt browser create --browser-profile bpf_01... --start-url https://accounts.example.com/login
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "bpf_01...", "start_url": "https://accounts.example.com/login"}'
+```
+
+- `create` returns once the navigation has **committed**: the site's response headers arrived and the start tab holds its document. The page can still be loading. Wait for `load` in your client if you need it.
+- The URL opens last, after the proxy, the profile's cookies and request signing are set up. Its first request goes out like every later one.
+- The start tab is the browser's first page, the one that was `about:blank`. A 404 or 500 page commits like any page.
+- `start_url` takes `http` and `https` URLs of up to 4096 characters. With `cdp_access: "restricted"` it takes public web addresses only: not a loopback, private, link-local or `localhost` address, and not Chromium's DevTools port. Anything else is a 400 before any browser is made.
+- A navigation that fails (a name that does not resolve, a refused connection, a TLS error, a download) or does not commit within 30 seconds fails the create with `start_url_failed` and Chromium's reason, such as `net::ERR_NAME_NOT_RESOLVED`. No browser is left behind.
 
 ### Console events
 
@@ -346,6 +374,7 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Viewport | 500 to 1920 wide, 300 to 1080 high, headless only |
 | Recordings | 240 minutes or 1 GiB each, kept 7 days, 100 GiB per organization. See [Record sessions](browsers-recordings.md#limits). |
 | Name | 1 to 64 characters |
+| `start_url` | 4096 characters, committed within 30 seconds |
 | Saved profile state | 4 MiB of JSON |
 | Full profile archive | 256 MiB compressed, 1 GiB unpacked, 200,000 files; 100 MiB per upload through `api.platinum.dev` |
 | Full profile versions kept | 3, the current one included |
@@ -373,6 +402,7 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `browser_recording_unavailable` | 503 | `record: true`, and the region cannot reach the object storage that recordings are kept in. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. From `create`: the browser started, but its CDP URL could not be issued. The browser is kept. Retry with the same `Idempotency-Key`, or [mint a CDP URL](browsers-manage.md#mint-a-fresh-cdp-url) for the id in the message. |
 | `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |
+| `start_url_failed` | 422 | The start tab could not open `start_url`. The message names Chromium's reason. No browser is left behind. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 

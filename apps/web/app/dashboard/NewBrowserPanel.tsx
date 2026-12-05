@@ -202,13 +202,14 @@ function CopyAction({ text, label, icon, variant = 'secondary', className, bare,
 const PLATFORM_LABEL = { linux: 'Linux (the browser’s real OS)', windows: 'Windows', mac: 'macOS' };
 const TIMEOUT_LABEL = { 5: '5m', 15: '15m', 30: '30m', 60: '1h' };
 /** Form fields that live under Advanced: a refusal about one opens it. */
-const ADVANCED = new Set(['name', 'idle', 'idleCustom', 'onExpire', 'identity', 'fpCountry', 'fpTimezone', 'fpLocale', 'fpPlatform', 'viewportWidth',
+const ADVANCED = new Set(['name', 'startUrl', 'idle', 'idleCustom', 'onExpire', 'identity', 'fpCountry', 'fpTimezone', 'fpLocale', 'fpPlatform', 'viewportWidth',
   'viewportHeight', 'metadata']);
 /** API refusals that belong to a control, by code. The rest show above the footer. */
 const API_FIELD = {
   residential_proxy_requires_payment: 'location', residential_proxy_unavailable: 'location', residential_proxy_budget_exhausted: 'location',
   proxy_exit_unreachable: 'location', proxy_auth_failed: 'proxyUsername', proxy_unreachable: 'proxyServer', proxy_invalid: 'proxyServer',
   browser_profile_load_failed: 'profileId', profile_in_use: 'persist', persist_profile_mismatch: 'persist', web_bot_auth_unavailable: 'webBotAuth',
+  start_url_failed: 'startUrl',
   browser_recording_failed: 'record', browser_recording_unavailable: 'record',
   extension_not_allowed: 'extensions', extension_not_found: 'extensions', browser_extension_load_failed: 'extensions',
   credential_not_found: 'credentials', credentials_need_restricted_cdp: 'credentials', credentials_not_on_headful: 'credentials',
@@ -217,7 +218,7 @@ const API_FIELD = {
 const PAYMENT = 'residential_proxy_requires_payment';
 /** The fields that show their own refusal next to them. Any other refusal shows above the footer, so none is lost;
  *  the exit countries belong to Location. */
-const INLINE = new Set(['location', 'name', 'profileId', 'persist', 'timeoutCustom', 'idleCustom', 'proxyServer', 'proxyUsername', 'proxyPassword',
+const INLINE = new Set(['location', 'name', 'startUrl', 'profileId', 'persist', 'timeoutCustom', 'idleCustom', 'proxyServer', 'proxyUsername', 'proxyPassword',
   'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'viewportWidth', 'viewportHeight', 'metadata', 'cdpRestricted', 'consoleEvents', 'webBotAuth',
   'solveCaptchas', 'record', 'extensions', 'credentials']);
 const shownAt = (field) => (field === 'managedCountry' || field === 'proxyCountry' ? 'location' : field);
@@ -487,10 +488,13 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
   const meta = form.metadata;
   const setMeta = (rows) => set({ metadata: rows });
   const headless = form.display !== 'headful';
-  const advancedCount = [form.name.trim(), form.idle !== 'never', form.onExpire !== 'pause', form.identity !== 'auto',
+  const advancedCount = [form.name.trim(), form.startUrl.trim(), form.idle !== 'never', form.onExpire !== 'pause', form.identity !== 'auto',
     headless && (form.viewportWidth.trim() || form.viewportHeight.trim()), meta.some((r) => r.key.trim() || r.value.trim())].filter(Boolean).length;
   const advancedBody = h('div', { id: `${uid}-adv`, className: 'nb-adv-body' },
     field('name', 'Name', text('name', { maxLength: 64, placeholder: 'checkout-bot' }), 'Shown in the list instead of the id.', { optional: true }),
+    // POST /v1/browsers start_url: the first tab holds this page when the browser is handed out.
+    field('startUrl', 'Start page', text('startUrl', { type: 'url', inputMode: 'url', placeholder: 'https://example.com/login' }),
+      'The first tab opens it before the browser is ready. With Restricted CDP, only the public web.', { optional: true }),
     h('div', { className: 'nb-field' },
       h('div', { className: 'ui-label', id: `${uid}-idle` }, 'Pause when idle'),
       h(Segmented, {
@@ -564,7 +568,7 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
     h('button', { type: 'button', className: 'nb-adv-toggle ui-focus', 'aria-expanded': advanced, 'aria-controls': `${uid}-adv`, onClick: () => setAdvanced(!advanced) },
       h('span', { className: 'ui-label' }, 'Advanced'),
       advancedCount > 0 && h('span', { className: 'nb-adv-count' }, `${advancedCount} set`),
-      h('span', { className: 'nb-adv-what' }, 'Name, idle timeout, fingerprint, viewport, metadata'),
+      h('span', { className: 'nb-adv-what' }, 'Name, start page, idle timeout, fingerprint, viewport, metadata'),
       h(CaretDown, { size: 15, className: 'nb-caret', 'aria-hidden': true })),
     advanced && advancedBody);
 

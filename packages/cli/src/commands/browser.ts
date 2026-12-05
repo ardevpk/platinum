@@ -78,6 +78,7 @@ const create = defineCommand({
     'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
     'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
+    'start-url': { type: 'string', description: 'An http(s) URL the browser opens before it is returned (committed; it may still be loading)' },
     'solve-captchas': { type: 'boolean', description: 'The browser clicks Cloudflare Turnstile and challenge checkboxes itself' },
     record: { type: 'boolean', description: 'Record every running period as an H.264 MP4 (pt browser recording list)' },
     viewport: { type: 'string', description: 'The page viewport of a headless browser, WIDTHxHEIGHT (e.g. 1280x720)' },
@@ -85,6 +86,10 @@ const create = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    if (args['start-url'] !== undefined) {
+      if (!/^https?:\/\//i.test(args['start-url'])) throw new CliError('--start-url must be an http or https URL');
+      body.start_url = args['start-url'];
+    }
     if (args.record) body.record = true;
     if (args.viewport !== undefined) body.viewport = viewportArg(args.viewport);
     if (args['web-bot-auth-key']) body.web_bot_auth = { key_id: resourceIdSegment(args['web-bot-auth-key'], 'signing key id') };
@@ -464,10 +469,18 @@ const saveProfile = defineCommand({
     ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID,
     full: { type: 'boolean', description: 'Save the whole profile directory as a new version. Restarts the browser\'s Chromium: open tabs close' },
     'service-worker-cache': { type: 'boolean', description: 'With --full: keep the Cache API storage of service workers' },
+    'require-origins': { type: 'string', description: 'Comma-separated origins (https://example.com) the jar must hold cookies for, or the save is refused and the profile kept' },
+    'min-cookies': { type: 'string', description: 'Cookies each --require-origins origin needs (default 1); alone, the whole jar' },
   },
   run: handler(async (ctx, args) => {
     const profileId = resourceIdSegment(args['profile-id'], 'profile id');
     const body: Record<string, unknown> = { profile_id: profileId };
+    if (args['require-origins'] !== undefined) body.require_origins = String(args['require-origins']).split(',').map((o) => o.trim()).filter(Boolean);
+    if (args['min-cookies'] !== undefined) {
+      const n = Number(args['min-cookies']);
+      if (!Number.isInteger(n) || n < 1) throw new CliError('--min-cookies must be a whole number from 1');
+      body.min_cookies = n;
+    }
     if (args.full) body.format = 'full';
     if (args['service-worker-cache']) body.service_worker_cache = true;
     printStored(ctx, await ctx.client.post(`/v1/browsers/${args.id}/save-profile`, body));

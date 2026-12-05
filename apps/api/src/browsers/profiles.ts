@@ -355,6 +355,61 @@ function guestAnswer(r: { ok?: boolean; exit_code?: number; stdout?: string; err
   return { ok: false, error: r.error ? `the browser could not run the step (${r.error})` : `the step exited ${r.exit_code ?? 'without a status'}` };
 }
 
+// ── guarded save ────────────────────────────────────────────────────────────
+
+/** The code a guarded save answers when the browser's cookie jar does not meet its guard. */
+export const PROFILE_SAVE_REFUSED = 'profile_save_refused';
+
+/**
+ * What a save must find in the browser's cookie jar before it may replace the profile, so a
+ * browser that was signed out (or never signed in) cannot overwrite a good profile.
+ *   require_origins: each origin needs at least `min_cookies` (default 1) cookies the browser
+ *     would send to it.
+ *   min_cookies alone: the whole jar needs at least that many cookies.
+ */
+export type SaveGuard = { require_origins?: string[]; min_cookies?: number };
+
+/** A refused guarded save: the profile was not written. `missing` names each origin short of the
+ *  guard (empty when the guard was min_cookies over the whole jar), never a cookie's name or value. */
+export class ProfileSaveRefused extends BrowserError {
+  constructor(message: string, public missing: string[], public cookieCount: number) { super(409, PROFILE_SAVE_REFUSED, message); }
+}
+
+const hostOf = (origin: string) => new URL(origin).hostname.toLowerCase().replace(/\.+$/, '');
+
+/** A cookie the browser would send to this origin, by the cookie rules that do not depend on the
+ *  request: its domain (host-only, or the domain and its subdomains), Secure only over https, not
+ *  expired. Its path is not asked: a cookie of /app is still the origin's. */
+export function cookieFor(c: StorageState['cookies'][number], origin: string, nowS = Date.now() / 1000): boolean {
+  if (c.expires !== -1 && c.expires > 0 && c.expires <= nowS) return false;
+  const u = new URL(origin);
+  if (c.secure && u.protocol !== 'https:') return false;
+  const host = hostOf(origin);
+  const domain = c.domain.toLowerCase().replace(/\.+$/, '');
+  if (!domain.startsWith('.')) return host === domain;
+  const bare = domain.slice(1);
+  return host === bare || host.endsWith(domain);
+}
+
+/** Whether the state meets the guard, and the origins of the guard it falls short of. An empty
+ *  guard always passes. */
+export function checkSaveGuard(state: StorageState, guard: SaveGuard, nowS = Date.now() / 1000): { ok: boolean; missing: string[] } {
+  const min = guard.min_cookies ?? 1;
+  const origins = guard.require_origins ?? [];
+  if (!origins.length) return { ok: guard.min_cookies === undefined || state.cookies.length >= min, missing: [] };
+  const missing = origins.filter((o) => state.cookies.filter((c) => cookieFor(c, o, nowS)).length < min);
+  return { ok: !missing.length, missing };
+}
+
+function refuseSave(state: StorageState, guard: SaveGuard, missing: string[]): ProfileSaveRefused {
+  const min = guard.min_cookies ?? 1;
+  const what = missing.length
+    ? `holds ${min === 1 ? 'no cookie' : `fewer than ${min} cookies`} for ${missing.join(', ')} (require_origins${guard.min_cookies !== undefined ? ', min_cookies' : ''})`
+    : `holds ${state.cookies.length} cookies, fewer than min_cookies ${min}`;
+  return new ProfileSaveRefused(`save refused: the browser's cookie jar ${what}, so the profile was left as it was. `
+    + 'Sign in again in this browser, then save.', missing, state.cookies.length);
+}
+
 // ── the seal, carried by a browser ──────────────────────────────────────────
 
 /** The code save-profile answers when a browser that holds a sealed profile's state saves into an exportable one. */
@@ -386,7 +441,7 @@ async function markBrowsersOf(row: Row): Promise<void> {
   for (const r of rows) noteSealedSandbox(r.sandbox_id);
 }
 
-export type SaveOptions = {
+export type SaveOptions = SaveGuard & {
   /** 'state' (cookies and localStorage) or 'full' (the whole profile directory); the profile's own when left out. */
   format?: 'state' | 'full';
   /** Full only: keep the Cache API storage of service workers, dropped by default. */
@@ -401,7 +456,12 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   // A browser that holds a sealed profile's state saves only into a sealed one: refused before the
   // browser is touched. A save into a sealed profile marks the browser.
   if (row.exportable && await browserSealed(browserId)) throw sealedBrowser();
-  if ((opts.format ?? row.format) === 'full') return saveFullProfile(auth, row, browserId, opts);
+  if ((opts.format ?? row.format) === 'full') {
+    if (opts.require_origins || opts.min_cookies !== undefined) {
+      throw new BrowserError(400, 'bad_request', 'require_origins and min_cookies guard a state save: a full profile is the whole directory, not a cookie jar');
+    }
+    return saveFullProfile(auth, row, browserId, opts);
+  }
   if (row.format === 'full' && !isEmpty(row)) throw formatMismatch('full');
   const [b, machine] = await Promise.all([getBrowser(auth, browserId), browserMachine(auth, browserId)]);
   if (b.status !== 'running' || !b.sandbox_id) {
@@ -418,6 +478,9 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   }
   if (!answer.ok) throw new BrowserError(500, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
+  const guard: SaveGuard = { ...(opts.require_origins ? { require_origins: opts.require_origins } : {}), ...(opts.min_cookies !== undefined ? { min_cookies: opts.min_cookies } : {}) };
+  const verdict = checkSaveGuard(state, guard);
+  if (!verdict.ok) throw refuseSave(state, guard, verdict.missing);
   return store(row, state, json, machine);
 }
 

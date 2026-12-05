@@ -705,7 +705,8 @@ class _AsyncBrowsers:
                solve_captchas: Optional[bool] = None,
                extensions: Optional[List[str]] = None,
                credentials: Optional[List[str]] = None,
-               exclusive: Optional[bool] = None) -> dict[str, Any]:
+               exclusive: Optional[bool] = None,
+               start_url: Optional[str] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``exclusive=True`` (with ``profile_id``): this browser holds the profile until it is deleted,
@@ -757,7 +758,15 @@ class _AsyncBrowsers:
 
         ``credentials`` (names or ``bcr_`` ids, ``browsers.credentials``) are the logins the browser
         may sign in with (``browsers.login``). They need restricted CDP: left out, ``cdp_access`` is
-        ``"restricted"``."""
+        ``"restricted"``.
+
+        ``start_url`` (http or https, at most 4096 characters): the start tab opens it before the
+        create returns, so the browser comes back already on that page. It returns once the
+        navigation committed (the response headers arrived and the tab holds the document); the page
+        may still be loading. It opens after the proxy, the profile's cookies and the request signer
+        are in. With ``cdp_access="restricted"``, public web addresses only. A navigation that fails
+        (``net::ERR_...``) or does not commit within 30 s fails the create: a
+        :class:`ValidationError` with code ``start_url_failed`` (422)."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
@@ -767,7 +776,8 @@ class _AsyncBrowsers:
                            "viewport": viewport,
                            "console_events": console_events,
                            "solve_captchas": solve_captchas,
-                           "extensions": extensions, "credentials": credentials, "exclusive": exclusive}),
+                           "extensions": extensions, "credentials": credentials, "exclusive": exclusive,
+                           "start_url": start_url}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -847,15 +857,25 @@ class _AsyncBrowsers:
             "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials/{_resource_id_segment(credential, 'credential')}"))
 
     async def save_profile(self, browser_id: str, profile_id: str, format: Optional[str] = None,
-                     service_worker_cache: Optional[bool] = None) -> dict[str, Any]:
+                     service_worker_cache: Optional[bool] = None,
+                     require_origins: Optional[List[str]] = None,
+                     min_cookies: Optional[int] = None) -> dict[str, Any]:
         """Save this running browser into the profile: its cookies and localStorage, or
         (``format="full"``) a new version of its whole profile directory, which restarts its
         Chromium (``chromium_restarted``: open tabs close, CDP connections drop). The profile's own
         format when ``format`` is left out. ``service_worker_cache=True`` keeps the Cache API
-        storage of service workers in a full save. Answers with counts, not values."""
+        storage of service workers in a full save. Answers with counts, not values.
+
+        A guarded save (a cookie save, not ``format="full"``): ``require_origins`` (http(s) origins
+        such as ``"https://github.com"``) the browser's cookie jar must hold cookies for,
+        ``min_cookies`` of them each (default 1; alone, for the whole jar). A jar short of it is
+        refused with :class:`ConflictError`, code ``profile_save_refused`` (its body names
+        ``missing_origins`` and ``cookie_count``), and the profile is left as it was: a signed-out
+        browser cannot replace a good profile."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
-            json=_compact({"profile_id": profile_id, "format": format, "service_worker_cache": service_worker_cache}),
+            json=_compact({"profile_id": profile_id, "format": format, "service_worker_cache": service_worker_cache,
+                           "require_origins": require_origins, "min_cookies": min_cookies}),
             timeout=_browser_wait(self._c)))
 
     async def live_url(self, browser_id: str, mode: Optional[str] = None,

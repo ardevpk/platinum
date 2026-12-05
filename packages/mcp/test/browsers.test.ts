@@ -86,6 +86,20 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('browser_create start_url: the browser comes back on the page, and a non-http URL is refused before any call', async () => {
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const r = await call('browser_create', { name: 'b', start_url: 'https://example.com/login' });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body).toEqual({ name: 'b', idle_timeout_minutes: 15, start_url: 'https://example.com/login' });
+    expect(r.text).toContain('on https://example.com/login');
+    const bad = await call('browser_create', { start_url: 'file:///etc/passwd' });
+    expect(bad.isError).toBe(true);
+    expect(m.calls).toHaveLength(1);
+    await c.close();
+  });
+
   it('browser_create description warns about billing; delete is destructive and idempotent; page reads are read-only', async () => {
     const { c } = await server([]);
     const tools = Object.fromEntries((await c.client.listTools()).tools.map((t) => [t.name, t]));

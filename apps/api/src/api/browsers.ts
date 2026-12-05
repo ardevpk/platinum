@@ -25,6 +25,7 @@ import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
 import { MetadataBody, metadataFilter, reservedMetadataKeys, reservedMetadataRefusal } from '../browsers/metadata';
+import { START_URL_MAX_LENGTH } from '../browsers/startUrl';
 import { deleteRecording, getRecording, listRecordings } from '../browsers/recordings';
 import { internalAuth } from '../internalRequest';
 import {
@@ -64,6 +65,9 @@ const CreateFields = z.object({
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
   headful: z.boolean().optional(),
+  // The start tab opens it before the create answers (browsers/startUrl.ts): http(s), at most
+  // START_URL_MAX_LENGTH characters; with restricted CDP, the public web only (checked in createBrowser).
+  start_url: z.string().min(1).max(START_URL_MAX_LENGTH).refine((u) => /^https?:\/\//i.test(u), { message: 'must be an http or https URL' }).optional(),
   // Sign every request the browser sends (browsers/webBotAuth.ts); widened below to take an org key.
   web_bot_auth: z.boolean().optional(),
   // The browser clicks Cloudflare Turnstile and challenge checkboxes itself (browsers/guest/captcha-solver.cjs).

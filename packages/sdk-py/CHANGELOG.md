@@ -13,6 +13,12 @@
   a deleted browser's `usage` reads `final`. Same grant; the async client has it too.
 - `browsers.profiles.usage(profile_id)`: what the browsers started from a profile sent (`browsers`, `egress_bytes`,
   `residential_bytes`, `estimated_cost_usd`), this region's, deleted ones included. Same grant; the async client has it too.
+- `browsers.create(start_url=...)`: the start tab opens an http(s) URL before `create` returns, which it does once the
+  navigation committed. A navigation that fails fails the create (422 `start_url_failed`).
+- `browsers.save_profile(browser_id, profile_id, require_origins=[...], min_cookies=n)`: a guarded save. A browser whose
+  cookie jar is short of them is refused with `ConflictError` (`profile_save_refused`) and the profile keeps what it had.
+- `platinum.browser_use.PlatinumBrowser(save_profile=True, save_require_origins=[...], save_min_cookies=n)` guards the
+  save it makes on exit the same way. The async client takes all of these too.
 - `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
   pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
   `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you

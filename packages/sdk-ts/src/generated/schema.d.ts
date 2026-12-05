@@ -5975,6 +5975,8 @@ export interface operations {
                      * @default false
                      */
                     headful?: boolean;
+                    /** @description An http(s) URL the browser's start tab opens before the create answers, so the browser is handed out (a CDP URL, a live link) already on that page. The create answers once the navigation COMMITTED: the site's response headers arrived and the tab holds its document; the page may still be loading (DOMContentLoaded and load can come later). It opens last, after the proxy, the profile's cookies and the request signer are in, so its first request goes out as every later one does. An HTTP error page (404, 500) commits like any page. With cdp_access "restricted": the public web only (no loopback, private, link-local or local address, nor Chromium's DevTools port on any host), 400 otherwise. A navigation Chromium ends with an error (a name that does not resolve, a refused connection, a TLS error, a download, a 204) or that does not commit within 30 s fails the create with 422 start_url_failed and Chromium's reason (net::ERR_...), and the browser is cleaned up. Omitted: the browser starts on about:blank. */
+                    start_url?: string;
                     /**
                      * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. true signs under the platform's key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization's own keys. An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.
                      * @default false
@@ -6033,6 +6035,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -9239,6 +9250,10 @@ export interface operations {
                      * @default false
                      */
                     service_worker_cache?: boolean;
+                    /** @description A guarded save: http(s) origins (scheme, host and optional port, such as https://github.com) the browser's cookie jar must hold cookies for. A cookie counts for an origin when the browser would send it there: its domain is the origin's host (or a parent domain, for a domain cookie), it is not Secure on an http origin, and it has not expired. A jar short of any origin is refused with 409 profile_save_refused and the profile is left exactly as it was, so a browser that was signed out (or never signed in) cannot replace a good profile. */
+                    require_origins?: string[];
+                    /** @description With require_origins: the cookies each origin needs (default 1); a site that keeps a preference cookie after sign-out needs its signed-in count here. Alone: the cookies the whole jar needs. Short of it, 409 profile_save_refused and the profile is left as it was. */
+                    min_cookies?: number;
                 };
             };
         };
@@ -9258,6 +9273,22 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code: string;
+                        /** @description profile_save_refused: the origins of require_origins the jar is short of; empty when min_cookies alone counted the whole jar. Never a cookie's name or value. */
+                        missing_origins?: string[];
+                        /** @description profile_save_refused: the cookies the jar held. */
+                        cookie_count?: number;
+                    };
+                };
             };
         };
     };
