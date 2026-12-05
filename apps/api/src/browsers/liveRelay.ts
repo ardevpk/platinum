@@ -310,6 +310,10 @@ function sideDb(): Exec {
 
 const send = (ws: Ws, m: object) => { try { ws.send(JSON.stringify(m)); } catch { /* closed */ } };
 const closeWs = (ws: Ws, code: number, reason: string) => { sockets.delete(ws); try { ws.close(code, reason); } catch { /* closed */ } };
+/** Handoff links whose own Platinum.completeHandoff is being answered. endHandoff tells this
+ *  process the handoff ended (ended()) before it resolves; closing the link there would send the
+ *  answer to a closed socket, so a viewer awaiting it would never get one. */
+const answering = new WeakSet<Ws>();
 const handoffInfo = (r: HandoffRecord | undefined) => r ? {
   id: r.id, block: r.block, instructions: r.instructions, started_at: r.started_at, expires_at: r.expires_at,
   input_at: new Date(handoffInputAt(r)).toISOString(),
@@ -349,8 +353,9 @@ function ended(r: HandoffRecord) {
     if (ws.data.sbxId !== r.sandbox_id || !live) continue;
     if (live.input.length && live.inputFor === r.id) refuseInput(ws, live, `the handoff it waited for (${r.id}) ended before it took control`);
     send(ws, { method: 'Platinum.handoffEnded', params: { id: r.id, status: r.status, note: r.note } });
-    // The handoff's own link controlled the browser for the handoff only.
-    if (live.link.h === r.id) closeWs(ws, 1000, `handoff ${r.status}`);
+    // The handoff's own link controlled the browser for the handoff only. One answering its own
+    // Platinum.completeHandoff closes once that answer is sent (platinumMethod).
+    if (live.link.h === r.id && !answering.has(ws)) closeWs(ws, 1000, `handoff ${r.status}`);
   }
 }
 
@@ -1347,10 +1352,17 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
     const result: HandoffResult = m.params?.result === 'failed' ? 'failed' : 'done';
     const note = typeof m.params?.note === 'string' ? m.params.note : undefined;
     if (!link.h) { reply({ error: { code: -32601, message: 'Platinum.completeHandoff needs a handoff\'s live link' } }); return true; }
-    void endHandoff(link.s, link.h, result, note, { via: 'live_link' }).then(
-      (r) => reply(r ? { result: { id: r.id, status: r.status } } : { error: { code: -32000, message: 'this handoff has already ended' } }),
+    const own = link.h;
+    let status = 'ended';
+    answering.add(ws);
+    void endHandoff(link.s, own, result, note, { via: 'live_link' }).then(
+      (r) => { if (r) status = r.status; reply(r ? { result: { id: r.id, status: r.status } } : { error: { code: -32000, message: 'this handoff has already ended' } }); },
       (e) => reply({ error: { code: -32000, message: `the handoff could not be completed: ${(e as Error).message}` } }),
-    );
+    ).finally(() => {
+      answering.delete(ws);
+      // The answer is out: a link whose handoff is over closes now (ended() left it open for this).
+      if (gates.get(link.s)?.id !== own) closeWs(ws, 1000, `handoff ${status}`);
+    });
     return true;
   }
   reply({ error: { code: -32601, message: `${m.method} is not a Platinum method` } });
