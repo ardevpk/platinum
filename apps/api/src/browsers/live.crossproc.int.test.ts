@@ -300,10 +300,14 @@ test.skipIf(!hasDb)('the ack verdict on real rows: a read that began at or after
     await put(_test.ackKey, { read_at: t.old, idle: false });
     expect(await allow()).toBe(true);
     // The row's own times come back with the verdict.
-    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: true, writtenAt: t.w, inputAt: t.later });
+    expect(await _test.acksAllow(sbx, hid)).toEqual({ allow: true, writtenAt: t.w, inputAt: t.later, due: false, waitingOn: [] });
     // Another process whose last read began a microsecond before the write: held; at the write: open.
     await put(`${ACK}xp.a`, { read_at: t.before, idle: false });
     expect(await allow()).toBe(false);
+    // The rows the check waits on are named, with their read and their age, for the hold's log line.
+    const named = (await _test.acksAllow(sbx, hid)).waitingOn ?? [];
+    expect(named).toHaveLength(1);
+    expect(named[0]).toMatch(new RegExp(`^xp\\.a read ${t.before.replace(/[.+]/g, '\\$&')}, written \\d+ ms ago$`));
     await put(`${ACK}xp.a`, { read_at: t.w, idle: false });
     expect(await allow()).toBe(true);
     // A row written just now whose read is a minute old (written before a read, after a pause): held.
