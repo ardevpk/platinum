@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   API_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, PLATFORMS,
-  PROXY_COUNTRIES, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
+  PROXY_COUNTRIES, START_URL_MAX, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
   countryName, durationLabel, fieldCount, flagOf, money, noLocaleNote, regionChoices, residentialCostLine, residentialNote,
   runCost, startSeconds, timeoutMinutes, type CreateForm,
 } from '../app/dashboard/browser-create';
@@ -36,7 +36,7 @@ const refused = (form: Partial<CreateForm>, field: keyof CreateForm, says: RegEx
 
 // Every option set, the way a user who opened every section would leave the panel.
 const FULL: Partial<CreateForm> = {
-  name: 'checkout-bot', profileId: 'bpf_01', display: 'headful',
+  name: 'checkout-bot', profileId: 'bpf_01', display: 'headful', startUrl: ' https://example.com/login?next=%2Fcart ',
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
   region: 'eu-west', idle: '15', webBotAuth: true,
@@ -59,6 +59,9 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ profileId: 'bpf_01JABC' }), { profile_id: 'bpf_01JABC' });
   assert.deepEqual(body({ display: 'headful' }), { headful: true });
   assert.deepEqual(body({ display: 'headless' }), {});
+  assert.deepEqual(body({ startUrl: ' https://example.com/login ' }), { start_url: 'https://example.com/login' });
+  assert.deepEqual(body({ startUrl: 'HTTP://intranet.example:8080/a?b=c#d' }), { start_url: 'HTTP://intranet.example:8080/a?b=c#d' });
+  assert.deepEqual(body({ startUrl: '   ' }), {});
   assert.deepEqual(body({ network: 'managed' }), { proxy: { type: 'managed' } });
   assert.deepEqual(body({ network: 'managed', managedCountry: 'us' }), { proxy: { type: 'managed', country: 'US' } });
   // An exit country the identity has no table for is still an exit country (proxy.ts takes every ISO code).
@@ -127,17 +130,23 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
     { proxy: { type: 'custom', server: 'http://p.example:8080' }, fingerprint: false, headful: true });
   const all = full(FULL);
   assert.deepEqual(all, {
-    name: 'checkout-bot', profile_id: 'bpf_01', headful: true,
+    name: 'checkout-bot', profile_id: 'bpf_01', headful: true, start_url: 'https://example.com/login?next=%2Fcart',
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
     region: 'eu-west', idle_timeout_minutes: 15, max_duration_minutes: 90, on_expire: 'delete', cdp_access: 'restricted',
     console_events: true, metadata: { 'user.id': 'u_1', tier: 'pro' }, web_bot_auth: true,
   });
-  assert.equal(fieldCount(all), 13);
+  assert.equal(fieldCount(all), 14);
 });
 
 test('the checks refuse what the API would, and name the field', () => {
   refused({ name: 'x'.repeat(65) }, 'name', /at most 64/);
+  // CreateBody start_url: an http(s) URL of at most START_URL_MAX characters (startUrl.ts).
+  for (const bad of ['example.com/login', 'ftp://example.com/', 'javascript:alert(1)', 'file:///etc/passwd', 'https://', 'http://exa mple.com/']) {
+    refused({ startUrl: bad }, 'startUrl', /http or https address/);
+  }
+  refused({ startUrl: `https://example.com/${'a'.repeat(START_URL_MAX)}` }, 'startUrl', new RegExp(`at most ${START_URL_MAX} characters`));
+  assert.equal(body({ startUrl: `https://example.com/${'a'.repeat(START_URL_MAX - 20)}` }).start_url!.length, START_URL_MAX);
   refused({ network: 'managed', managedCountry: 'USA' }, 'managedCountry', /2-letter/);
   refused({ network: 'managed', managedCountry: 'U1' }, 'managedCountry', /2-letter/);
   refused({ network: 'managed', managedCountry: 'uk' }, 'managedCountry', new RegExp(`UK is not one of the ${PROXY_COUNTRIES.length} countries`));
@@ -231,6 +240,7 @@ test('the panel follows the API contract on main', () => {
   assert.match(create, new RegExp(`max_duration_minutes: z\\.number\\(\\)\\.int\\(\\)\\.min\\(1\\)\\.max\\(${MAX_DURATION_MAX}\\)`));
   assert.match(create, /on_expire: z\.enum\(\['pause', 'delete'\]\)/);
   assert.match(create, /cdp_access: z\.enum\(\['full', 'restricted'\]\)/);
+  assert.match(read('../../api/src/browsers/startUrl.ts'), new RegExp(`export const START_URL_MAX_LENGTH = ${START_URL_MAX};`));
   const meta = read('../../api/src/browsers/metadata.ts');
   assert.match(meta, /export const METADATA_MAX_KEYS = 50;/);
   assert.match(meta, /export const METADATA_KEY_MAX = 64;/);

@@ -48,6 +48,9 @@ export const PROXY_COUNTRIES = [
   'UZ', 'VA', 'VC', 'VE', 'VG', 'VI', 'VN', 'VU', 'WF', 'WS', 'YE', 'YT', 'ZA', 'ZM', 'ZW',
 ] as const;
 
+/** apps/api/src/browsers/startUrl.ts START_URL_MAX_LENGTH: the longest start_url a create takes. */
+export const START_URL_MAX = 4096;
+
 /** CreateBody idle_timeout_minutes: 0 (never pause, the default) to 43200 (30 days). */
 export const IDLE_MAX = 43200;
 export const IDLE_PRESETS = ['5', '15', '60'] as const;
@@ -71,6 +74,7 @@ export const METADATA_MAX_BYTES = 16 * 1024;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events',
+  'start_url',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 
@@ -91,6 +95,8 @@ export type CreateForm = {
   /** Save the browser back into profileId at every stop (persist). Needs the API's persist field. */
   persist: boolean;
   display: Display;
+  /** A page the first tab opens before the browser is handed out (start_url), or '' for the blank tab. */
+  startUrl: string;
   network: Network;
   /** The managed proxy's exit country, one of PROXY_COUNTRIES; '' lets the provider choose. */
   managedCountry: string;
@@ -132,6 +138,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   profileId: '',
   persist: false,
   display: 'headless',
+  startUrl: '',
   network: 'direct',
   managedCountry: '',
   proxyServer: '',
@@ -171,6 +178,7 @@ export type CreateBody = {
   fingerprint?: FingerprintBody;
   proxy?: ProxyBody;
   headful?: boolean;
+  start_url?: string;
   max_duration_minutes?: number;
   on_expire?: OnExpire;
   cdp_access?: 'restricted';
@@ -235,6 +243,17 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (f.persist) body.persist = true;
 
   if (f.display === 'headful') body.headful = true;
+
+  // CreateBody start_url: http or https, at most START_URL_MAX characters. With restricted CDP the API
+  // also refuses a loopback or private address (the restricted filter's rule), naming it.
+  const start = f.startUrl.trim();
+  if (start) {
+    if (start.length > START_URL_MAX) return fail('startUrl', `Start page: at most ${START_URL_MAX} characters.`);
+    let ok = /^https?:\/\//i.test(start);
+    try { new URL(start); } catch { ok = false; }
+    if (!ok) return fail('startUrl', 'Start page: an http or https address, such as https://example.com/login.');
+    body.start_url = start;
+  }
 
   if (f.network === 'managed') {
     const country = f.managedCountry.trim();
