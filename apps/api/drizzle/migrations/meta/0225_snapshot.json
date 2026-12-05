@@ -1,6 +1,6 @@
 {
-  "id": "55f79800-3d7b-432e-9271-4058f8130256",
-  "prevId": "0518624e-a324-47e6-924d-86be159ca046",
+  "id": "abf7db90-67e1-4189-8f36-2ff06dd785d8",
+  "prevId": "55f79800-3d7b-432e-9271-4058f8130256",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4257,6 +4257,33 @@
           "primaryKey": false,
           "notNull": false
         },
+        "format": {
+          "name": "format",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'state'"
+        },
+        "archive_seq": {
+          "name": "archive_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "archive_version": {
+          "name": "archive_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "archives": {
+          "name": "archives",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -4594,18 +4621,6 @@
         "metadata": {
           "name": "metadata",
           "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "sealed_at": {
-          "name": "sealed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "sandbox_touched_at": {
-          "name": "sandbox_touched_at",
-          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         }
