@@ -1,6 +1,6 @@
 {
-  "id": "0518624e-a324-47e6-924d-86be159ca046",
-  "prevId": "f64f0dc7-b3b3-4f59-a551-0361d85fdd59",
+  "id": "f64f0dc7-b3b3-4f59-a551-0361d85fdd59",
+  "prevId": "fead761f-3573-434c-8dd4-3756885575ee",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4253,12 +4253,6 @@
         },
         "metadata": {
           "name": "metadata",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "exit_zones": {
-          "name": "exit_zones",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
@@ -19521,6 +19515,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -19793,6 +19793,22 @@
           ],
           "isUnique": false,
           "where": "\"sandboxes\".\"deleted_at\" is null and \"sandboxes\".\"state\" = 'running' and \"sandboxes\".\"runtime\" = 'cell'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sandboxes_expires_at_idx": {
+          "name": "sandboxes_expires_at_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"sandboxes\".\"expires_at\" is not null and \"sandboxes\".\"deleted_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
