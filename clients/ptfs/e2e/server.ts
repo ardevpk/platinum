@@ -35,7 +35,7 @@ const orgId = await makeOrg(pg);
 const hostId = await makeHost(pg);
 const beat = () => pg`UPDATE hosts SET metadata = jsonb_build_object('sharedfsV', 1), last_heartbeat = now() WHERE id = ${hostId}`;
 await beat();
-setInterval(beat, 30_000);
+setInterval(() => { beat().then(() => {}, (e: unknown) => console.error("heartbeat", e)); }, 30_000);
 const metad = await startTestMetad();
 
 const app = new Hono();

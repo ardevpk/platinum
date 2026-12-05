@@ -9,12 +9,13 @@ mkdir -p "$state"
 umask 077
 [ -s "$state/token" ] || openssl rand -hex 16 > "$state/token"
 [ -s "$state/rotoken" ] || openssl rand -hex 16 > "$state/rotoken"
+rm -f "$state/server.log" "$state/server.json"
 cd "$here/../../../apps/api"
 PTFS_E2E_TOKEN=$(cat "$state/token") PTFS_E2E_RO_TOKEN=$(cat "$state/rotoken") DATABASE_URL=${DB:?set DB} \
   nohup bun "$here/server.ts" > "$state/server.log" 2>&1 &
 echo $! > "$state/server.pid"
 for _ in $(seq 1 120); do
-  if grep -q '^{"url"' "$state/server.log" 2>/dev/null; then grep '^{"url"' "$state/server.log" > "$state/server.json"; cat "$state/server.json"; exit 0; fi
+  if grep '^{"url".*}$' "$state/server.log" > "$state/server.json" 2>/dev/null && [ -s "$state/server.json" ]; then cat "$state/server.json"; exit 0; fi
   kill -0 "$(cat "$state/server.pid")" 2>/dev/null || { cat "$state/server.log"; exit 1; }
   sleep 0.5
 done
