@@ -942,6 +942,5 @@ async function main(argv) {
   process.exit(0);
 }
 
-module.exports = { DETECT, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
-module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, Agent, controlPlane, connect, scanTarget, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
+module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

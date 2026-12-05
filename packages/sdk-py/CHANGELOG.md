@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `browsers.create(profile_id=..., persist=True)` makes the browser save itself into the profile at every stop (pause,
+  delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. `browsers.load_profile(browser_id,
+  profile_id)` loads a profile into a running browser, replacing what it stores. `browsers.delete` waits as long as
+  `pause`, since a persist browser saves first. The async client has the same.
 - `browsers.profiles.create(external_id=...)`: your own id for a profile, unique in the organization. A create that names
   one the organization already has returns that profile as it is (`created: False`), so a retry never makes a second one;
   `name` is then optional. `profiles.list(external_id=...)`, `profiles.find_by_external_id(id)` and
@@ -52,6 +56,12 @@ The async client (`platinum.aio`) has each of these too.
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on("console")` and `page.on("pageerror")`.
   `browsers.create(console_events=True)` turns them on; pages can then tell a client is attached. The async client takes it
   too.
+- `browsers.create(proxy={"type": "managed", "state": ..., "city": ..., "asn": ..., "network": "mobile"})` targets the
+  residential exit by ISO 3166-2 state, city, autonomous system number, or the mobile pool, where the deployment's
+  providers serve it (400 `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`,
+  `exit_region`, `exit_asn` and `exit_in_target`. An exit in another network than `asn` fails the create (502
+  `proxy_exit_asn_mismatch`); `"strict_target": True` fails one outside the state or city (502
+  `proxy_exit_outside_target`). The async client takes it too.
 - `browsers.create(fingerprint=..., proxy=...)`: `fingerprint` sets `country`, `timezone`, `locale` and `platform` (or
   `False` for none); `proxy` is your own (`{"server": ..., "username": ..., "password": ...}`) or the managed residential
   one (`{"type": "managed", "country": "US"}`). A browser carries `proxy` (exit IP, country, timezone, locale; never the

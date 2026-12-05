@@ -184,6 +184,19 @@ test('Chromium gets the message as checked: a duplicate key or an escape cannot 
   expect(refusal(cmd({ id: 1, method: '__proto__' })).error.code).toBe(-32601);
 });
 
+test('params nested too deeply to serialize are refused with -32600, never thrown (adversarial review of #4063)', () => {
+  const deep = (n: number) => '['.repeat(n) + ']'.repeat(n);
+  for (const method of ['Runtime.evaluate', 'Runtime.releaseObject']) {
+    // JSON.parse takes the depth; JSON.stringify of the same object throws a RangeError.
+    const text = `{"id":7,"method":"${method}","sessionId":"S","params":{"expression":"1","deep":${deep(200_000)}}}`;
+    let v: Verdict | undefined;
+    expect(() => { v = filter.command(text, web); }).not.toThrow();
+    expect([method, v?.forward, refusal(v!)?.id, refusal(v!)?.error.code, refusal(v!)?.sessionId]).toEqual([method, undefined, 7, -32600, 'S']);
+  }
+  // An ordinary message of the same method still goes through.
+  expect(cmd({ id: 8, method: 'Runtime.evaluate', params: { expression: '1' } }).forward).toBeDefined();
+});
+
 test('a session on one of Chromium\'s own pages takes no command but its release', () => {
   const sessions: Sessions = new Map();
   const attach = (sessionId: string, type: string, url: string) =>
@@ -957,6 +970,10 @@ test('private contexts: a client hears of none of their targets, and an auto-att
   // A page's own child (an iframe auto-attached on the client's session) is judged the same way.
   expect(e({ method: 'Target.attachedToTarget', sessionId: 'S', params: { sessionId: 'HS2', targetInfo: info('P3', PRIV, 'iframe'), waitingForDebugger: false } })).toBeNull();
   expect(st.outbox.at(-1)).toEqual({ method: 'Target.detachFromTarget', params: { sessionId: 'HS2' }, sessionId: 'S' });
+  // A window the login's page opens (a page with an opener) is only detached: the login component alone lets it go.
+  const n = st.outbox.length;
+  expect(e({ method: 'Target.attachedToTarget', params: { sessionId: 'HS3', targetInfo: { ...info('P4', PRIV), openerId: 'P2' }, waitingForDebugger: true } })).toBeNull();
+  expect(st.outbox.slice(n)).toEqual([{ method: 'Target.detachFromTarget', params: { sessionId: 'HS3' }, sessionId: undefined }]);
 });
 
 test('private contexts: a command naming one of their targets or the context is answered as Chromium answers an unknown one', () => {

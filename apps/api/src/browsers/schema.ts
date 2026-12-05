@@ -60,6 +60,19 @@ export const browsers = pgTable('browsers', {
   proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
   // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
   metadata: jsonb('metadata').$type<Record<string, string>>(),
+  // The saved profile the create started from (browser_profiles.id), null without one. With
+  // `persist`, the browser holds the profile (browser_profiles.exclusive_browser_id, profileLease.ts)
+  // until it is deleted, and every stop the API makes saves it into the profile first
+  // (browsers/persist.ts). The outcome of the last such save: `last_persist_at` when one succeeded,
+  // `last_persist_error` ({ code, message, at }) when the latest one failed, cleared by the next success.
+  profileId: text('profile_id'),
+  persist: boolean('persist').notNull().default(false),
+  lastPersistAt: timestamp('last_persist_at', { withTimezone: true }),
+  lastPersistError: jsonb('last_persist_error').$type<{ code: string; message: string; at: string }>(),
+  // The one save-before-stop running for this browser (persist.ts): a token and when it was taken.
+  // A pause, a delete and a sweep that find it held wait for it instead of saving again.
+  persistClaim: text('persist_claim'),
+  persistClaimAt: timestamp('persist_claim_at', { withTimezone: true }),
   // CAPTCHA solving (browsers/captcha.ts): the create's `captcha` ({ solve, max_solves,
   // max_spend_micros }), null = off. The guest's agent presents a per-browser token whose sha256
   // hex is kept here (the token itself only ever reaches the guest, as a root-owned 0600 file).
@@ -110,6 +123,11 @@ export const browsers = pgTable('browsers', {
   // an exposure of another port...: browsers/sealedSandbox.ts). What it did may outlive a later mark,
   // so a sealed profile never loads into a touched browser.
   sandboxTouchedAt: timestamp('sandbox_touched_at', { withTimezone: true }),
+  // Set by the create at row insert, from the release that records sandbox_touched_at on every gate
+  // pass, and never after: a row without it may have been reached before touches were recorded (made
+  // earlier, or touched through a control plane without the gate during a deploy), so a sealed profile
+  // never loads into it (browsers/profiles.ts markSealedForLoad).
+  pristineAt: timestamp('pristine_at', { withTimezone: true }),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -165,8 +183,9 @@ export const browserProfiles = pgTable('browser_profiles', {
   // The caller's own id for the profile (a platform customer's account id), unique in the org:
   // a create that names one already there answers that profile (profiles.ts createProfile). Null = none.
   externalId: text('external_id'),
-  // The browser that holds the profile (a create with exclusive: true, profileLease.ts) until it is
-  // deleted: any other create from the profile is refused with 409 profile_in_use. Null = none.
+  // The browser that holds the profile (profileLease.ts) until it is deleted: a create with
+  // persist: true always, one with exclusive: true under the org's grant. Any other create from the
+  // profile is refused with 409 profile_in_use, and only the holder saves into it. Null = none.
   exclusiveBrowserId: text('exclusive_browser_id'),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),

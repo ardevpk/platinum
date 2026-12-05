@@ -7,7 +7,7 @@
 -- browsers gains one nullable column with no default (catalog-only ADD COLUMN, null = not an auto
 -- browser for every existing row): the auto browser's egress state. Expand-only.
 --
--- Numbered 0235 behind the carrier's 0234 (captcha solving), stamped after it: renumber and restamp if another lands first.
+-- Numbered 0237 behind wave 3's 0236 (pristine), stamped after it: renumber and restamp if another lands first.
 CREATE TABLE IF NOT EXISTS "browser_site_routes" (
 	"org_id" text NOT NULL,
 	"host" text NOT NULL,
