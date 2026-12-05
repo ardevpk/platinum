@@ -84,20 +84,6 @@ test('an enqueued chunk never shares a backing store with a large source chunk',
   expect(concat(parts)).toEqual(concat([big, view, owned]));
 });
 
-// views (exec's large reply): the source's buffer is held until the stream
-// settles anyway, so slices go out as views of it, never copies (a copy only
-// adds its size in garbage: +357 MiB of RSS for a 171 MiB reply against
-// +207..+314 MiB with views, exec-largeOutput.test.ts).
-test('with views, every chunk is a view of the source buffer of at most that size, and release runs once', async () => {
-  const big = pattern(5 * 1024 * KiB + 7);
-  let released = 0;
-  const parts = await readAll(releaseOnSettle(recordingSource([big]).stream, () => { released++; }, { views: 1024 * KiB }));
-  expect(parts.length).toBe(6);
-  for (const p of parts) { expect(p.buffer).toBe(big.buffer); expect(p.byteLength).toBeLessThanOrEqual(1024 * KiB); }
-  expect(concat(parts)).toEqual(big);
-  expect(released).toBe(1);
-});
-
 test('a zero-byte source closes and releases', async () => {
   let released = 0;
   expect(await readAll(releaseOnSettle(recordingSource([]).stream, () => { released++; }))).toEqual([]);

@@ -86,8 +86,12 @@ export type RawExecReply = {
 export function isRawExecReply(r: unknown): r is RawExecReply {
   return (r as RawExecReply | null)?.kind === 'raw-exec-reply';
 }
-/** Per call: the reply cap the host and guest are asked to hold this RPC to (over 16 MiB). */
-type LargeRpc = { maxBytes: number };
+/**
+ * Per call: the reply cap the host and guest are asked to hold this RPC to
+ * (over 16 MiB), and how a frame over 16 MiB is admitted (the call's
+ * ReplyAdmission; acquireExecReply when none).
+ */
+type LargeRpc = { maxBytes: number; admit?: (n: number, signal?: AbortSignal) => Promise<() => void> };
 
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
@@ -290,13 +294,16 @@ export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 300
  * Throws RpcReplyTooLarge with `maxBytes` the cap that refused the reply, and
  * ExecReplyBudgetExhausted when a budget (here or on the host) refused the call.
  */
-export async function execInvmLargeReply(sandboxId: string, cmd: string[], timeoutMs: number, maxReplyBytes: number): Promise<ExecResult | RawExecReply> {
+export async function execInvmLargeReply(
+  sandboxId: string, cmd: string[], timeoutMs: number, maxReplyBytes: number,
+  admit?: (n: number, signal?: AbortSignal) => Promise<() => void>,
+): Promise<ExecResult | RawExecReply> {
   const cap = Math.min(maxReplyBytes, EXEC_REPLY_CEILING_BYTES);
   if (cap <= MAX_RPC_REPLY_BYTES) return execInvm(sandboxId, cmd, timeoutMs);
   const end = beginExec(sandboxId);
   try {
     const r = await rpcJSON<ExecResult | RawExecReply>(
-      sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: cap }, timeoutMs + 2000, { maxBytes: cap });
+      sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: cap }, timeoutMs + 2000, { maxBytes: cap, admit });
     if (!isRawExecReply(r) && r?.output_too_large === true) {
       const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
       throw new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
@@ -2090,7 +2097,7 @@ export async function readRpcReplyLarge<T>(
   opts: { signal?: AbortSignal; admit?: AdmitBytes; admitLarge?: AdmitBytes } = {},
 ): Promise<T | RawExecReply> {
   const admit: AdmitBytes = opts.admit ?? ((n) => acquireBodyBudget(n, BODY_BUDGET_WAIT_MS, opts.signal));
-  const admitLarge: AdmitBytes = opts.admitLarge ?? ((n) => acquireExecReply(n, opts.signal));
+  const admitLarge: AdmitBytes = opts.admitLarge ?? (large.admit ? (n) => large.admit!(n, opts.signal) : (n) => acquireExecReply(n, opts.signal));
   const declared = declaredLength(r.headers.get('content-length'));
   if (declared !== null && declared > 4 + large.maxBytes) {
     r.body?.cancel().catch(() => {});
@@ -2379,7 +2386,7 @@ async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large
       const signal = AbortSignal.timeout(Math.max(1, timeoutMs));
       return await sess.readFrameLarge<T>(large.maxBytes,
         (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)),
-        (n) => acquireExecReply(n, signal)) as T;
+        (n) => (large.admit ? large.admit(n, signal) : acquireExecReply(n, signal))) as T;
     }
     // Same budget as the proxy path (readRpcReply), its wait bounded by this RPC's deadline.
     return await sess.readJSON<T>(undefined, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)));

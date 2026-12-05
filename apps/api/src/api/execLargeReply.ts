@@ -29,6 +29,8 @@
 // Only `ok` and `error` are read out (the answer's `error` member). Nothing
 // larger than MAX_ERROR_BYTES is ever parsed.
 
+import { parsePositiveInt } from '../bodyBudget';
+
 /** Members a reply may have. The guest's exec reply has at most 8 (main.go resp). */
 const MAX_MEMBERS = 32;
 const MAX_KEY_BYTES = 64;
@@ -238,14 +240,87 @@ export function execAnswerParts(head: ExecReplyHead, json: Uint8Array, extra: Re
   return [enc.encode('{"result":'), json, enc.encode(`${tail}}`)];
 }
 
-/** A stream of `parts` in order, one per pull, never copied here. */
-export function partsStream(parts: Uint8Array[]): ReadableStream<Uint8Array> {
-  let next = 0;
+/** The slowest a client may read a large reply. PT_EXEC_LARGE_REPLY_MIN_BPS, default 1 MiB/s. */
+export const EXEC_REPLY_MIN_BYTES_PER_S = parsePositiveInt(process.env.PT_EXEC_LARGE_REPLY_MIN_BPS, 1024 * 1024);
+/** ...measured over this window. PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS, default 30 s. */
+export const EXEC_REPLY_RATE_WINDOW_MS = parsePositiveInt(process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS, 30_000);
+const VIEW_BYTES = 1024 * 1024;
+
+/**
+ * Hands out a reply's parts as views of at most 1 MiB of their own buffers,
+ * one at a time as the client takes them; never a copy. A client that takes
+ * less than EXEC_REPLY_MIN_BYTES_PER_S over EXEC_REPLY_RATE_WINDOW_MS (or
+ * nothing: gone, or a response built and never sent) gets `onSlow` once: the
+ * caller cuts the response and releases the reply, which would otherwise hold
+ * up to 192 MiB of the budget for as long as the connection stays open.
+ */
+export class PartsWriter {
+  private idx = 0;
+  private off = 0;
+  private sent = 0;
+  private marks: Array<[number, number]> = [];
+  private timer: ReturnType<typeof setInterval> | undefined;
+
+  constructor(private parts: Uint8Array[], onSlow: () => void) {
+    this.marks.push([Date.now(), 0]);
+    this.timer = setInterval(() => {
+      const now = Date.now();
+      this.marks.push([now, this.sent]);
+      // marks[0] becomes the newest mark at least a window old.
+      while (this.marks.length > 1 && now - this.marks[1][0] >= EXEC_REPLY_RATE_WINDOW_MS) this.marks.shift();
+      const [t0, s0] = this.marks[0];
+      if (now - t0 >= EXEC_REPLY_RATE_WINDOW_MS && (this.sent - s0) * 1000 < EXEC_REPLY_MIN_BYTES_PER_S * (now - t0)) {
+        this.stop();
+        onSlow();
+      }
+    }, Math.max(20, Math.floor(EXEC_REPLY_RATE_WINDOW_MS / 6)));
+    this.timer.unref?.();
+  }
+
+  /** The next view, or null when everything has been handed out. */
+  next(): Uint8Array | null {
+    while (this.idx < this.parts.length && this.off >= this.parts[this.idx].length) { this.idx++; this.off = 0; }
+    if (this.idx >= this.parts.length) return null;
+    const part = this.parts[this.idx];
+    const from = this.off;
+    this.off = Math.min(part.length, from + VIEW_BYTES);
+    this.sent += this.off - from;
+    return part.subarray(from, this.off);
+  }
+
+  /** No more watching, and the parts are let go. Idempotent. */
+  stop(): void {
+    clearInterval(this.timer);
+    this.parts = [];
+  }
+}
+
+/**
+ * The response body of a large reply on the synchronous path: `parts` as
+ * views, one per pull. `settle` runs exactly once: false once the last byte is
+ * taken, true when the client cancels or reads too slowly (the stream is then
+ * errored, which ends the response).
+ */
+export function largeReplyBody(parts: Uint8Array[], settle: (failed: boolean) => void): ReadableStream<Uint8Array> {
+  let settled = false;
+  let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const finish = (failed: boolean) => {
+    if (settled) return;
+    settled = true;
+    writer.stop();
+    try { settle(failed); } catch (e) { console.error('[exec] large reply settle threw:', (e as Error)?.stack ?? e); }
+  };
+  const writer = new PartsWriter(parts, () => {
+    try { ctrl?.error(new Error('the client read the exec reply below the minimum rate')); } catch { /* already over */ }
+    finish(true);
+  });
   return new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (next < parts.length) controller.enqueue(parts[next++]);
-      else controller.close();
+    start(c) { ctrl = c; },
+    pull(c) {
+      const v = writer.next();
+      if (v) c.enqueue(v);
+      else { c.close(); finish(false); }
     },
-    cancel() { next = parts.length; parts.length = 0; },
+    cancel() { finish(true); },
   }, { highWaterMark: 0 });
 }

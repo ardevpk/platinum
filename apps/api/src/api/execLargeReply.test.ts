@@ -4,7 +4,10 @@
 // writes; and anything else must be refused before a byte of it is passed on,
 // in time linear in its size (ExecReplyScanner).
 import { expect, test } from 'bun:test';
-import { execAnswerParts, ExecReplyInvalid, ExecReplyScanner, partsStream, scanExecReply } from './execLargeReply';
+
+// The read-rate window, shortened for the slow-reader case (read at import).
+process.env.PT_EXEC_LARGE_REPLY_RATE_WINDOW_MS = '300';
+const { execAnswerParts, ExecReplyInvalid, ExecReplyScanner, largeReplyBody, scanExecReply } = await import('./execLargeReply');
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const spliced = (parts: Uint8Array[]) => {
@@ -73,7 +76,7 @@ test('anything but a flat, well-formed reply is refused, never parsed', () => {
     let caught: unknown;
     try { scanExecReply(enc(reply)); } catch (e) { caught = e; }
     expect([reply.slice(0, 40), caught instanceof ExecReplyInvalid]).toEqual([reply.slice(0, 40), true]);
-    expect([reply.slice(0, 40), (caught as ExecReplyInvalid).reason]).toEqual([reply.slice(0, 40), expect.stringContaining(why)]);
+    expect([reply.slice(0, 40), (caught as InstanceType<typeof ExecReplyInvalid>).reason]).toEqual([reply.slice(0, 40), expect.stringContaining(why)]);
   }
 });
 
@@ -106,12 +109,42 @@ test('a 171 MiB stdout is validated in one linear pass, in 64 KiB pushes as it a
   expect(ms).toBeLessThan(3000);
 });
 
-test('the parts stream out uncopied', async () => {
-  const json = enc('{"ok":true,"stdout":"AAAA","exit_code":0}');
+test('the answer goes out as views of the reply, at most 1 MiB each, settled once when it is all taken', async () => {
+  const json = new Uint8Array(5 * 1024 * 1024 + 9);
+  json.set(enc('{"ok":true,"stdout":"'));
+  json.fill(0x41, 21, json.length - 2);
+  json.set(enc('"}'), json.length - 2);
   const parts = execAnswerParts(scanExecReply(json), json, {});
-  expect(parts[1]).toBe(json);
+  const settled: boolean[] = [];
   const seen: Uint8Array[] = [];
-  for await (const c of partsStream(parts) as any) seen.push(c);
-  expect(seen.map((c) => c.length)).toEqual([10, json.length, 1]);
-  expect(seen[1]).toBe(json);
+  for await (const c of largeReplyBody(parts, (f) => settled.push(f)) as any) seen.push(c);
+  expect(seen.filter((c) => c.buffer === json.buffer).length).toBe(6);
+  for (const c of seen) expect(c.byteLength).toBeLessThanOrEqual(1024 * 1024);
+  expect(spliced(seen)).toBe(spliced(parts));
+  expect(settled).toEqual([false]);
+});
+
+test('a client that cancels settles it once, as failed', async () => {
+  const json = enc('{"ok":true,"stdout":"AAAA"}');
+  const settled: boolean[] = [];
+  const body = largeReplyBody(execAnswerParts(scanExecReply(json), json, {}), (f) => settled.push(f));
+  const r = body.getReader();
+  await r.read();
+  await r.cancel();
+  await r.cancel().catch(() => {});
+  expect(settled).toEqual([true]);
+});
+
+test('a client that stops reading is cut and settled after the read-rate window (300 ms here, 30 s by default)', async () => {
+  const json = new Uint8Array(8 * 1024 * 1024);
+  json.set(enc('{"ok":true,"stdout":"'));
+  json.fill(0x41, 21, json.length - 2);
+  json.set(enc('"}'), json.length - 2);
+  const settled: boolean[] = [];
+  const r = largeReplyBody(execAnswerParts(scanExecReply(json), json, {}), (f) => settled.push(f)).getReader();
+  await r.read();   // one slice, then nothing
+  const t0 = Date.now();
+  while (!settled.length && Date.now() - t0 < 3000) await Bun.sleep(20);
+  expect(settled).toEqual([true]);
+  await expect(r.read()).rejects.toThrow('minimum rate');
 });

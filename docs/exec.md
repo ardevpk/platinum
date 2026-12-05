@@ -114,7 +114,9 @@ Platinum can raise the output cap of `exec` for one organization, up to 192 MiB.
 
 The higher cap applies to `exec` only. `run-code`, `files` replies and managed process logs keep their limits. Output over the organization's cap fails with `413 output_too_large`, and `max_bytes` holds that cap.
 
-Large replies share a memory budget on each control plane and host. When the budget is full, the call fails with `503 exec_output_budget_exhausted`. `command_ran: false` means the command did not run, so send it again after `Retry-After`.
+Large replies share a memory budget on each control plane and host. One organization holds at most half of it. When there is no room, the call fails with `503 exec_output_budget_exhausted`. `command_ran: false` means the command did not run, so send it again after `Retry-After`.
+
+Read a large result at 1 MiB/s or faster. A client that reads slower for 30 s is cut off, and the result is lost.
 
 A [long command](#run-a-command-for-up-to-290-s) gets this `503` before its `200`. A large result follows the keepalive spaces as usual.
 
