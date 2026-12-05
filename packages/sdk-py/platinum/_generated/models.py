@@ -498,6 +498,78 @@ class BrowserSigningKey(BaseModel):
     created_at: AwareDatetime
 
 
+class BrowserCredential(BaseModel):
+    """
+    A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser's own login step, in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. Enabled per organization: without the grant every route answers 404 credentials_not_enabled.
+    """
+    id: str = Field(..., description='bcr_<ulid>')
+    name: str = Field(..., description='Unique in the organization; credentials are named by it or by id.')
+    origins: list[str] = Field(..., description='The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted.')
+    login_url: str | None = Field(..., description='Where a login starts when the call names no url; on one of the origins.')
+    has_totp: bool = Field(..., description='Whether it holds a TOTP secret, so a login answers a code step by itself.')
+    last_used_at: AwareDatetime | None
+    last_outcome: str | None = Field(..., description="The last login's status (BrowserLogin.status), or error:<code>.")
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class Algorithm(Enum):
+    SHA1 = 'SHA1'
+    SHA256 = 'SHA256'
+    SHA512 = 'SHA512'
+
+
+class BrowserCredentialTotp1(BaseModel):
+    """
+    A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    secret: constr(max_length=512)
+    digits: int | None = 6
+    period: int | None = 30
+    algorithm: Algorithm | None = 'SHA1'
+
+
+class BrowserCredentialTotp(RootModel[constr(max_length=2048) | BrowserCredentialTotp1]):
+    root: constr(max_length=2048) | BrowserCredentialTotp1 = Field(..., description='A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login.')
+
+
+class BrowserLoginStatus(Enum):
+    """
+    logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. cross_origin_form: the form would post to another origin or into another window; nothing was typed into it.
+    """
+    logged_in = 'logged_in'
+    no_login_form = 'no_login_form'
+    login_failed = 'login_failed'
+    needs_code = 'needs_code'
+    other_origin = 'other_origin'
+    insecure = 'insecure'
+    unexpected_form = 'unexpected_form'
+    cross_origin_form = 'cross_origin_form'
+
+
+class Typed(BaseModel):
+    """
+    What was typed (never the values).
+    """
+    username: bool
+    password: bool
+    totp: bool
+
+
+class BrowserLogin(BaseModel):
+    status: BrowserLoginStatus
+    credential_id: str
+    credential: str = Field(..., description="The credential's name.")
+    origin: str | None = Field(..., description='The origin the login tab ended on.')
+    typed: Typed = Field(..., description='What was typed (never the values).')
+    steps: int = Field(..., description='Forms submitted (a username page, a password page and a code page are three).')
+    cookies: int = Field(..., description="Cookies copied into the browser's own context on logged_in.")
+    duration_ms: int
+
+
 class Object(Enum):
     model = 'model'
 
@@ -1827,6 +1899,7 @@ class Browser(BaseModel):
     web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
     solve_captchas: bool = Field(..., description='Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.')
+    credential_ids: list[str] | None = Field(None, description="The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.")
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
     created_at: str

@@ -746,3 +746,123 @@ test('relay: Chromium messages are judged parsed, so an escaped method or key is
   expect(toClient.find((m) => m.id === 1)?.error?.message).toContain('file:///etc/passwd, which is not a web page');
   expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([2, 3]);
 });
+
+// ── private contexts (the login component's, browsers/credentialGuest.ts) ─────
+
+const { mkdtempSync, writeFileSync, rmSync } = require('node:fs') as typeof import('node:fs');
+const privateDir = mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'pt-private-ctx-'));
+process.env.PT_CDP_PRIVATE_DIR = privateDir;
+const PRIV = 'AB12CD34EF56AB12CD34EF56AB12CD34', DEFAULT_CTX = '0011223344556677889900AABBCCDDEE';
+writeFileSync(`${privateDir}/${PRIV}`, '');
+require('bun:test').afterAll(() => rmSync(privateDir, { recursive: true, force: true }));
+type PState = State & { hidden: Set<string>; hiddenSessions: Set<string>; outbox: { method: string; params: any; sessionId?: string }[] };
+const info = (targetId: string, ctx: string, type = 'page') => ({ targetId, type, url: 'https://login.example/', browserContextId: ctx, attached: false });
+
+test('private contexts: a client hears of none of their targets, and an auto-attach to one is released and detached for it', () => {
+  const st = filter.newState(new Map()) as PState;
+  const e = (m: object) => filter.event(JSON.stringify(m), st.sessions, st);
+  // Its own targets pass as Chromium sent them.
+  const mine = JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo: info('T1', DEFAULT_CTX) } });
+  expect(filter.event(mine, st.sessions, st)).toBe(mine);
+  for (const method of ['Target.targetCreated', 'Target.targetInfoChanged']) expect(e({ method, params: { targetInfo: info('P1', PRIV) } })).toBeNull();
+  expect(e({ method: 'Target.targetDestroyed', params: { targetId: 'P1' } })).toBeNull();
+  // A browser-wide auto-attach: dropped, released (it waits for this connection) and detached.
+  expect(e({ method: 'Target.attachedToTarget', params: { sessionId: 'HS', targetInfo: info('P2', PRIV), waitingForDebugger: true } })).toBeNull();
+  expect(st.outbox).toEqual([
+    { method: 'Runtime.runIfWaitingForDebugger', params: {}, sessionId: 'HS' },
+    { method: 'Target.detachFromTarget', params: { sessionId: 'HS' }, sessionId: undefined },
+  ]);
+  expect(st.sessions.has('HS')).toBe(false);
+  // Nothing of that session reaches the client: no event, no answer, not its detach.
+  expect(e({ method: 'Network.requestWillBeSent', sessionId: 'HS', params: { request: { url: 'https://login.example/', method: 'POST' } } })).toBeNull();
+  expect(e({ id: 7, sessionId: 'HS', result: {} })).toBeNull();
+  expect(e({ method: 'Target.detachedFromTarget', params: { sessionId: 'HS', targetId: 'P2' } })).toBeNull();
+  // A page's own child (an iframe auto-attached on the client's session) is judged the same way.
+  expect(e({ method: 'Target.attachedToTarget', sessionId: 'S', params: { sessionId: 'HS2', targetInfo: info('P3', PRIV, 'iframe'), waitingForDebugger: false } })).toBeNull();
+  expect(st.outbox.at(-1)).toEqual({ method: 'Target.detachFromTarget', params: { sessionId: 'HS2' }, sessionId: 'S' });
+});
+
+test('private contexts: a command naming one of their targets or the context is answered as Chromium answers an unknown one', () => {
+  const st = filter.newState(new Map()) as PState;
+  filter.event(JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo: info('P1', PRIV) } }), st.sessions, st);
+  for (const m of [
+    { id: 1, method: 'Target.attachToTarget', params: { targetId: 'P1', flatten: true } },
+    { id: 2, method: 'Target.activateTarget', params: { targetId: 'P1' } },
+    { id: 3, method: 'Target.closeTarget', params: { targetId: 'P1' } },
+    { id: 4, method: 'Target.getTargetInfo', params: { targetId: 'P1' } },
+    { id: 5, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: PRIV } },
+    { id: 6, method: 'Target.disposeBrowserContext', params: { browserContextId: PRIV } },
+    { id: 7, method: 'Storage.setCookies', params: { cookies: [], browserContextId: PRIV } },
+  ]) {
+    const v = filter.command(JSON.stringify(m), st.sessions, st);
+    expect(v.forward).toBeUndefined();
+    expect(JSON.parse(v.reply!).error.code).toBe(-32602);
+  }
+  expect(filter.command(JSON.stringify({ id: 8, method: 'Target.createTarget', params: { url: 'about:blank', browserContextId: DEFAULT_CTX } }), st.sessions, st).forward).toBeString();
+});
+
+test('private contexts: Target.getTargets and getBrowserContexts answer without them, whatever id they came under', () => {
+  const st = filter.newState(new Map()) as PState;
+  const ask = (id: number, method: string) => filter.command(JSON.stringify({ id, method, params: {} }), st.sessions, st);
+  expect(ask(1, 'Target.getTargets').forward).toBeString();
+  expect(ask(2, 'Target.getBrowserContexts').forward).toBeString();
+  const targets = filter.event(JSON.stringify({ id: 1, result: { targetInfos: [info('T1', DEFAULT_CTX), info('P1', PRIV), info('W1', PRIV, 'service_worker')] } }), st.sessions, st)!;
+  expect(JSON.parse(targets).result.targetInfos.map((t: Target) => t.targetId)).toEqual(['T1']);
+  expect(st.hidden.has('P1') && st.hidden.has('W1')).toBe(true);
+  const contexts = filter.event(JSON.stringify({ id: 2, result: { browserContextIds: [PRIV, 'C2'], defaultBrowserContextId: DEFAULT_CTX } }), st.sessions, st)!;
+  expect(JSON.parse(contexts).result).toEqual({ browserContextIds: ['C2'], defaultBrowserContextId: DEFAULT_CTX });
+  // Cut by its shape, not by the id it came under: a client that sent two commands with one id
+  // (Browser.getVersion and Target.getTargets) gets no uncut list (the 12-05 review's leak).
+  const reused = filter.event(JSON.stringify({ id: 7, result: { targetInfos: [info('T1', DEFAULT_CTX), info('P9', PRIV)] } }), st.sessions, st)!;
+  expect(JSON.parse(reused).result.targetInfos.map((t: Target) => t.targetId)).toEqual(['T1']);
+  expect(JSON.parse(filter.event(JSON.stringify({ id: 7, result: { browserContextIds: [PRIV] } }), st.sessions, st)!).result.browserContextIds).toEqual([]);
+  // One private target's info, or a private context named alone, answers as an unknown one.
+  expect(JSON.parse(filter.event(JSON.stringify({ id: 8, result: { targetInfo: info('P9', PRIV) } }), st.sessions, st)!).error.code).toBe(-32602);
+  expect(JSON.parse(filter.event(JSON.stringify({ id: 9, result: { browserContextId: PRIV } }), st.sessions, st)!).error.code).toBe(-32602);
+  // An answer with nothing private goes on as Chromium sent it.
+  const other = JSON.stringify({ id: 3, result: { targetInfos: [info('T2', DEFAULT_CTX)] } });
+  expect(filter.event(other, st.sessions, st)).toBe(other);
+});
+
+test('certificate validation is never turned off: the three Security certificate methods are refused, with any parameters', () => {
+  for (const method of ['Security.setIgnoreCertificateErrors', 'Security.setOverrideCertificateErrors', 'Security.handleCertificateError']) {
+    expect(filter.METHODS.has(method)).toBe(false);
+    for (const params of [{ ignore: true }, { override: true }, { eventId: 1, action: 'continue' }, {}]) {
+      for (const sessionId of [undefined, 'S']) {
+        const v = filter.command(JSON.stringify({ id: 1, method, params, ...(sessionId ? { sessionId } : {}) }), web);
+        expect(v.forward).toBeUndefined();
+        expect(refusal(v).error.message).toContain(`${method} is refused`);
+      }
+    }
+  }
+});
+
+test('Fetch.enable only on a page, frame or worker session: never browser-wide', () => {
+  const sessions: Sessions = new Map([['S', { targetId: 'T', type: 'page', url: 'https://a.example/' }], ['B', { targetId: 'X', type: 'browser', url: '' }]]);
+  const st = filter.newState(sessions);
+  const go = (m: object) => filter.command(JSON.stringify(m), sessions, st);
+  expect(go({ id: 1, method: 'Fetch.enable', params: { patterns: [{ urlPattern: '*' }] }, sessionId: 'S' }).forward).toBeString();
+  for (const m of [{ id: 2, method: 'Fetch.enable', params: {} }, { id: 3, method: 'Fetch.enable', params: {}, sessionId: 'B' }]) {
+    expect(refusal(go(m)).error.message).toContain('Fetch.enable with these parameters is refused');
+  }
+});
+
+test('relay: an auto-attach to a private target is released and detached through the relay, and the client hears nothing of it', async () => {
+  const r = await rig();
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'HS', targetInfo: info('P1', PRIV), waitingForDebugger: true } })));
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo: info('T1', DEFAULT_CTX) } })));
+  await until(() => r.framesAtChromium().length >= 2 && r.framesAtClient().length >= 1);
+  const up = r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()));
+  expect(up.map((m) => [m.method, m.sessionId, m.params])).toEqual([
+    ['Runtime.runIfWaitingForDebugger', 'HS', {}], ['Target.detachFromTarget', undefined, { sessionId: 'HS' }],
+  ]);
+  expect(up.every((m) => m.id >= 1.9e9 && m.id < 2e9)).toBe(true);
+  expect(r.framesAtChromium().every((f) => f.masked)).toBe(true);
+  // Chromium's answers to them are the relay's own: the client gets only its own target's event.
+  r.chromium.write(wsFrame(1, JSON.stringify({ id: up[0].id, sessionId: 'HS', result: {} })));
+  r.chromium.write(wsFrame(1, JSON.stringify({ id: up[1].id, result: {} })));
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.detachedFromTarget', params: { sessionId: 'HS', targetId: 'P1' } })));
+  await Bun.sleep(80);
+  const back = r.framesAtClient().map((f) => JSON.parse(f.payload.toString()));
+  expect(back).toEqual([{ method: 'Target.targetCreated', params: { targetInfo: info('T1', DEFAULT_CTX) } }]);
+});

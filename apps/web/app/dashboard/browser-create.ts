@@ -68,6 +68,9 @@ export const METADATA_MAX_KEYS = 50;
 export const METADATA_KEY_MAX = 64;
 export const METADATA_VALUE_MAX = 512;
 export const METADATA_MAX_BYTES = 16 * 1024;
+/** apps/api/src/browsers/credentials.ts: logins one browser may have, and what names one. */
+export const CREDENTIALS_MAX = 20;
+const CREDENTIAL_REF = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 /**
  * Every field of POST /v1/browsers' CreateBody on this commit (apps/api/src/api/browsers.ts; the test
@@ -77,7 +80,7 @@ export const METADATA_MAX_BYTES = 16 * 1024;
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
   'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events', 'solve_captchas',
-  'record', 'viewport', 'extensions',
+  'record', 'viewport', 'extensions', 'credentials',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 
@@ -139,6 +142,8 @@ export type CreateForm = {
   solveCaptchas: boolean;
   /** Record the session as H.264 MP4 (CreateBody record). */
   record: boolean;
+  /** Saved logins the browser may sign in with (credentials), as typed: names, comma or space separated. */
+  credentials: string;
 };
 
 export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
@@ -172,6 +177,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   extensions: [],
   solveCaptchas: false,
   record: false,
+  credentials: '',
 });
 
 export type FingerprintBody = false | { country?: string; timezone?: string; locale?: string; platform?: Platform };
@@ -192,6 +198,7 @@ export type CreateBody = {
   viewport?: { width: number; height: number };
   max_duration_minutes?: number;
   on_expire?: OnExpire;
+  credentials?: string[];
   cdp_access?: 'restricted';
   console_events?: boolean;
   metadata?: Record<string, string>;
@@ -369,6 +376,17 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (f.solveCaptchas && f.webBotAuth) return fail('solveCaptchas', 'Solve CAPTCHAs: not with request signing, which tells sites the browser is an agent.');
   if (f.solveCaptchas && body.fingerprint === false) return fail('solveCaptchas', 'Solve CAPTCHAs: needs the identity on.');
   if (f.solveCaptchas) body.solve_captchas = true;
+
+  // Saved logins (apps/api/src/api/browsers.ts credentials): the API refuses them on a headful browser
+  // and behind your own proxy, and makes the browser's CDP restricted.
+  const logins = Array.from(new Set((f.credentials ?? '').split(/[\s,]+/).filter(Boolean)));
+  if (logins.length) {
+    if (logins.length > CREDENTIALS_MAX) return fail('credentials', `Saved logins: at most ${CREDENTIALS_MAX}.`);
+    if (logins.some((n) => n.length > 128 || !CREDENTIAL_REF.test(n))) return fail('credentials', 'Saved logins: names of letters, digits, _ and -.');
+    if (body.headful) return fail('credentials', 'Saved logins: not on a headful browser yet (the display could show what is typed).');
+    if (body.proxy && body.proxy.type === 'custom') return fail('credentials', 'Saved logins: not behind your own proxy; use no proxy or the managed one.');
+    body.credentials = logins;
+  }
 
   return { body };
 }

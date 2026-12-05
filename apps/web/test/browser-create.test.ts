@@ -210,7 +210,17 @@ test('the checks refuse what the API would, and name the field', () => {
 const GATED: Record<string, Partial<CreateForm>> = {
   solve_captchas: { solveCaptchas: true },
   persist: { profileId: 'bpf_01', persist: true },
+  credentials: { credentials: 'shop' },
 };
+
+test('saved logins: names, deduplicated; refused on a headful browser and behind your own proxy, as the API refuses them', () => {
+  assert.deepEqual(body({ credentials: ' shop, mail  shop ' }), { credentials: ['shop', 'mail'] });
+  assert.deepEqual(body({ credentials: 'shop', network: 'managed' }), { credentials: ['shop'], proxy: { type: 'managed' } });
+  refused({ credentials: 'shop', display: 'headful' }, 'credentials', /not on a headful/);
+  refused({ credentials: 'shop', network: 'custom', proxyServer: 'http://p.example.com:8080' }, 'credentials', /own proxy/);
+  refused({ credentials: 'shop/../x' }, 'credentials', /letters, digits/);
+  refused({ credentials: Array.from({ length: 21 }, (_, i) => `c${i}`).join(',') }, 'credentials', /at most 20/);
+});
 
 // The copies of the API's lists and limits must agree with apps/api. The panel never offers what the
 // API refuses (a field, platform or country it does not have), and every create field the API has is

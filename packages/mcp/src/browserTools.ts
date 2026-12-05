@@ -639,15 +639,17 @@ export function registerBrowserTools(
           + 'you work. Use it only when the user asked you to get past CAPTCHAs: sites\' terms may forbid automated solving. '
           + 'Not with web_bot_auth. Fixed at create; default off.'),
       } : {}),
+      credentials: z.array(z.string().min(1).max(128)).min(1).max(20).optional().describe('Names of the org\'s saved logins '
+        + '(browser_credential_list) this browser may sign in with through browser_login. The browser is then created with restricted CDP.'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas, credentials }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, credentials, ...(country ? { fingerprint: { country } } : {}),
         ...(can('solve') && solve_captchas !== undefined ? { solve_captchas } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
@@ -758,6 +760,66 @@ export function registerBrowserTools(
           if (r.status === 'running') return out(['already running'], [rowLine(r)], r);
         } catch { /* fall through */ }
       }
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  // ═══ Logins (saved credentials, typed by the browser itself) ═════════════
+
+  if (can('read')) server.registerTool('browser_credential_list', {
+    title: 'List saved logins',
+    description: "List the org's saved logins for browsers: each one's name, the exact https sites it signs in to, and whether it "
+      + 'answers a TOTP code step by itself. The username, password and TOTP secret are never shown, to you or anyone: '
+      + 'browser_login has the browser type them. Needs a key with secrets:read; a browsers-only key gets a 403.',
+    inputSchema: {
+      limit: z.number().int().min(1).max(200).default(50),
+      offset: z.number().int().min(0).max(1_000_000).default(0),
+    },
+    outputSchema: {
+      credentials: z.array(z.object({ id: z.string(), name: z.string(), origins: z.array(z.string()), login_url: z.string().nullable(), has_totp: z.boolean() })),
+      total: z.number().int(), has_more: z.boolean(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ limit, offset }) => {
+    try {
+      const page = await client.browsers.credentials.list({ limit, offset });
+      const rows = page.rows.map((c) => ({ id: c.id, name: c.name, origins: c.origins, login_url: c.login_url, has_totp: c.has_totp }));
+      return out(page.has_more ? [`showing ${rows.length} of ${page.total}; re-call with offset=${offset + rows.length} for more`] : [],
+        rows.length ? rows.map((c) => `${c.name}  ${c.origins.join(' ')}${c.has_totp ? '  (TOTP)' : ''}`) : ['(no saved logins)'],
+        { credentials: rows, total: page.total, has_more: page.has_more });
+    } catch (e) {
+      return fail(e);
+    }
+  });
+
+  if (can('exec')) server.registerTool('browser_login', {
+    title: 'Sign in with a saved login',
+    description: 'Sign the browser in to a site with one of its saved logins (browser_create credentials, or attached later). '
+      + 'The browser itself opens the login page in a tab no CDP client can see, types the username, the password and a TOTP '
+      + 'code where asked, only on the login\'s exact https origins, and its cookies become the browser\'s: every tab is signed in. '
+      + 'You never see or type the password. status: logged_in; no_login_form (already signed in, or the page needs a click to show '
+      + 'its form); login_failed (the site refused it; do NOT retry: after 3 refusals in a row the login stops until a person updates '
+      + 'it); needs_code (a code the login cannot answer: hand off to the user); other_origin (the page went to a site the login does not name); '
+      + 'insecure, unexpected_form or cross_origin_form (the login stopped for safety: tell the user).',
+    inputSchema: {
+      browser_id: browserId,
+      credential: z.string().min(1).max(128).describe('The saved login\'s name (browser_credential_list).'),
+    },
+    outputSchema: {
+      status: z.string(), credential: z.string(), origin: z.string().nullable(),
+      typed: z.object({ username: z.boolean(), password: z.boolean(), totp: z.boolean() }), steps: z.number().int(), duration_ms: z.number().int(),
+    },
+    annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async ({ browser_id, credential }) => {
+    try {
+      const r = await client.browsers.login(browser_id, { credential });
+      const typed = Object.entries(r.typed).filter(([, v]) => v).map(([k]) => k);
+      const next = r.status === 'logged_in' ? ['[the browser is signed in: browser_navigate to the site]']
+        : r.status === 'login_failed' ? ['[the site refused the login; do not retry it, tell the user]']
+          : r.status === 'needs_code' ? ['[the site asks for a code this login cannot answer: hand off to the user]'] : [];
+      return out([], [`${r.status} with ${r.credential}${r.origin ? ` on ${r.origin}` : ''}; typed ${typed.length ? typed.join(', ') : 'nothing'} in ${r.duration_ms} ms`, ...next],
+        { status: r.status, credential: r.credential, origin: r.origin, typed: r.typed, steps: r.steps, duration_ms: r.duration_ms });
+    } catch (e) {
       return failWithOffCheck(e, browser_id);
     }
   });

@@ -224,7 +224,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
 // browserAnswerAtRestore answers one org's restored managed-proxy browser creates
 // before their exit check, or never does (browserAnswerAtRestoreOn).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore']);
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -244,6 +244,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inference',
   // The private inference models one org may list and call (orgMayUseInferenceModel).
   'inferenceModels',
+  // Browser saved logins, off unless granted (credentialsEnabled).
+  'credentials',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
@@ -2491,6 +2493,20 @@ export function browserLiveImageAnywhere(): boolean {
   try {
     const map = cfgJson<Record<string, { browserLiveImage?: unknown }>>(K.ORG_OVERRIDES) || {};
     return Object.values(map).some((e) => e?.browserLiveImage === true);
+  } catch { return false; }
+}
+
+/**
+ * Browser saved logins (browsers/credentials.ts: /v1/browsers/credentials, credentials on a create,
+ * attach, detach, POST /v1/browsers/:id/login). Off unless the org is granted
+ * limits.org_overrides[orgId].credentials = true (PATCH /internal/admin/org-overrides/:orgId
+ * {"set":{"credentials":true}}); admins always. Off on any read error.
+ */
+export function credentialsEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { credentials?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.credentials === true;
   } catch { return false; }
 }
 

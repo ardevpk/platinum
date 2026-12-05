@@ -254,6 +254,94 @@ Reads show a sealed profile with `exportable: false`. A download fails, and the 
 
 Sealing stops downloads through the API only. Code that drives a browser started from the profile can still read its cookies over CDP, unless the browser uses [restricted CDP](browsers.md#restricted-cdp).
 
+## Sign in with a saved login
+
+A saved login lets a browser sign in to a site by itself. Saved logins are enabled per organization: until then every route answers 404 `credentials_not_enabled`. You store a username, a password and, optionally, a TOTP secret once. Your agent asks the browser to sign in and never sees any of them.
+
+A login names the exact https origins it may be typed on, and where the site sends you after signing in. `https://example.com` does not cover `https://www.example.com`, `http://example.com` or `https://example.com:8443`. The username, the password and the TOTP secret are write-only. No read returns them, and they are stored encrypted.
+
+```ts
+await client.browsers.credentials.create({
+  name: "shop",
+  origins: ["https://shop.example.com"],
+  login_url: "https://shop.example.com/signin",
+  username: process.env.SHOP_USER!,
+  password: process.env.SHOP_PASSWORD!,
+  totp_secret: process.env.SHOP_TOTP, // optional: base32, or an otpauth:// URI
+});
+const browser = await client.browsers.create({ credentials: ["shop"] });
+const r = await client.browsers.login(browser.id, { credential: "shop" });
+console.log(r.status); // "logged_in": every tab is signed in. Give browser.cdp_url to the agent.
+```
+```python
+client.browsers.credentials.create(
+    "shop", ["https://shop.example.com"], os.environ["SHOP_USER"], os.environ["SHOP_PASSWORD"],
+    totp_secret=os.environ.get("SHOP_TOTP"), login_url="https://shop.example.com/signin",
+)
+browser = client.browsers.create(credentials=["shop"])
+r = client.browsers.login(browser["id"], "shop")
+print(r["status"])  # logged_in
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/credentials" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "shop", "origins": ["https://shop.example.com"], "login_url": "https://shop.example.com/signin",
+       "username": "'"$SHOP_USER"'", "password": "'"$SHOP_PASSWORD"'", "totp_secret": "'"$SHOP_TOTP"'"}'
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"credentials": ["shop"]}'
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/login" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"credential": "shop"}'
+```
+
+The browser opens the login page in a tab of its own, types the username and the password, and submits. It answers a TOTP step with the current code, and handles a username page followed by a password page. Then it copies the session's cookies into the browser.
+
+- The login always starts at the login's `login_url`, else at its first origin. The caller cannot name another page.
+- `POST /v1/browsers/{id}/credentials` attaches logins to a running browser. `DELETE /v1/browsers/{id}/credentials/{name}` detaches one.
+- `PATCH /v1/browsers/credentials/{name}` changes any field. `DELETE` removes the login and detaches it from every browser.
+- An agent on the [MCP server](agents.md) calls `browser_login`. `browser_credential_list` shows it the names.
+- Logins are secrets. Storing, listing, changing and deleting them needs a key with `secrets:read` or `secrets:write`. Changing `origins` or `login_url` also needs `secrets:use`. A `browsers:write` key attaches logins and signs in with them, but cannot read or change them.
+- Headful browsers and browsers that record are refused (`credentials_not_on_headful`, `credentials_not_with_recording`). Their display could show the username and the code while they are typed. Use a headless browser that does not record.
+- A browser with logins runs behind no proxy or the [managed proxy](browsers-identity.md#use-the-managed-residential-proxy). A proxy you run sits on the path the password travels (`credentials_need_managed_proxy`).
+- Deleting your organization erases its logins.
+
+| `status` | Meaning |
+| --- | --- |
+| `logged_in` | Typed, and no login form is left. The browser carries the session. |
+| `no_login_form` | Nothing to type. The browser is already signed in, or the page needs a click to show its form. |
+| `login_failed` | The site showed the same form after a submit, such as for a wrong password. It is never retried. |
+| `needs_code` | The site asks for a code the login cannot answer. [Hand off](browsers-manage.md#hand-off-to-a-person) to a person. |
+| `other_origin` | The page went to an origin the login does not name, before or after a step. Nothing was typed there, and no session is copied. Add that origin if the site signs you in there. |
+| `insecure` | The page, or any response in it (a script, a frame), is not secure https. Nothing more was typed. |
+| `unexpected_form` | A form out of order, such as a second password form after the login or a code field before the password. Nothing more was typed. |
+| `cross_origin_form` | The form would send what is typed to another origin, or into another window. Nothing was typed into it. |
+
+The answer also says what was typed (`typed.username`, `typed.password`, `typed.totp`), never the values.
+
+A saved login and a [profile](#save-a-login-to-a-profile) work together. Call `login` once, then `saveProfile` into a profile. Later browsers start from the profile already signed in, and call `login` again only when the session has expired. On a browser that is still signed in, `login` usually answers `no_login_form` and types nothing.
+
+### Keep logins safe
+
+- **No CDP client sees the login.** The browser signs in inside a browser context of its own, with its own cookie jar and storage. The [restricted CDP](browsers.md#restricted-cdp) filter hides that context. No client hears of its tab, attaches to it or intercepts its requests, Playwright and the live view included.
+- **Proven before it types.** The browser first connects to its own CDP endpoint as an agent does. If that connection can list or attach to the login's tab, nothing is typed (502 `login_not_hidden`).
+- **Restricted CDP only.** A browser with logins is created with `cdp_access: "restricted"`. With `cdp_access: "full"`, a client can attach to any tab, read a filled field or the request that sends it, and read the cookie jar.
+- **Exact origins.** The browser types only on a secure https page on one of the login's origins. It types only in the top frame, or in a frame of that same origin. A lookalike host, a subdomain, an `http://` page, a redirect to another site and a cross-origin iframe get nothing.
+- **Every response checked.** Every response in the login's tab, of every frame, script and worker, must come over a secure https connection. This is checked again before each value and each submit. One that does not stops the login before anything more is typed. CDP clients cannot turn certificate checks off.
+- **Nothing sent elsewhere.** The login's tab refuses requests other than `GET` and `HEAD` to origins the login does not name, and any request to them whose URL, headers or body carries a typed value as typed or URL-encoded. This covers the requests the browser's request interception sees. It does not cover WebSocket connections, values in another encoding such as base64, or DNS lookups. A form gets nothing when its submit would go to another origin or another window, including through a hidden button or one outside the form. A window the page opens is closed before its first request. Name every origin your login form posts to.
+- **Each value once, in order.** The username, then the password, then a code right after the password. A code field must say it is one, and a zip, postal, promo or coupon code field never gets one.
+- **A clean start.** The login's context starts with no cookies, so nothing an agent set in the browser can steer where the login lands.
+- **The TOTP secret never enters the browser.** Platinum computes the codes for the minutes around the login and sends only those.
+- **A login cannot be moved.** Its encryption covers its origins. A database write that adds an origin leaves the login unreadable.
+- **Every login is recorded** in the [audit log](audit.md) as `browser.login`, with the login, the browser and the outcome. Writes, attaches and deletes are recorded too, never with a value.
+- **Paced.** One login per saved login at a time (`login_in_progress`), at most 10 in 10 minutes. After 3 refusals in a row it stops until you update it, so an agent that retries cannot lock the account.
+
+What a login cannot do:
+
+- A login page's own scripts, including third-party scripts it loads, can still read what is typed and send it anywhere, as they can when a person types there. Use saved logins only on sites you trust.
+- The agent acts as the signed-in user while it drives the browser.
+- Only cookies are copied into the browser. A site that keeps its session in `localStorage`, `sessionStorage` or IndexedDB is signed in only in the login's own tab, which closes, so the answer says `logged_in` while the agent's tabs are not signed in. For such a site, sign in once through the agent's tab (or [hand off](browsers-manage.md#hand-off-to-a-person) to a person) and [save a profile](#save-a-login-to-a-profile). Later browsers start from the profile.
+- Passkeys, SMS and email codes are not typed. Hand those steps to a person.
+- Pausing a browser saves its memory. A pause right after a login can keep pieces of the closed login tab's memory, the password among them, in the saved state. Wait a minute after a login before you pause, or delete the browser instead.
+
 ## Keep profiles safe
 
 A saved profile is a credential. Its session cookies can sign in without a password or a second factor.
@@ -284,3 +372,19 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `browser_profile_load_failed` | 502 | The state could not be loaded into the new browser. No browser is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `profile_storage_unavailable` | 503 | Full profiles need object storage, which cannot be reached. Storage-state profiles still work. |
+| `credentials_need_restricted_cdp` | 400 | A browser with logins needs `cdp_access: "restricted"`. |
+| `credentials_not_on_headful` | 400, 409 | Logins are not offered on headful browsers yet. |
+| `credentials_need_managed_proxy` | 400, 409 | A browser with logins runs behind no proxy or the managed proxy. |
+| `login_in_progress` | 409 | Another login with this saved login is running. |
+| `credentials_not_with_recording` | 400, 409 | Logins are not offered on a browser that records. |
+| `insufficient_scope` | 403 | Managing logins needs `secrets:read` or `secrets:write`. Changing `origins` or `login_url` also needs `secrets:use`. Attaching and signing in need `browsers:write`. |
+| `origin_not_allowed` | 400 | The login `url` is not https on one of the login's origins. |
+| `credentials_not_enabled` | 403, 404 | Saved logins are not enabled for your organization. |
+| `credential_not_found` | 404 | No such saved login in your organization. |
+| `credential_exists` | 409 | A saved login with that name already exists. |
+| `credential_not_attached` | 409 | Attach the login to the browser first. |
+| `credential_refused` | 409 | The site refused the last 3 logins. Update the login to try again. |
+| `rate_limited` | 429 | Over 10 logins in 10 minutes with one login. Wait `Retry-After` seconds. |
+| `credential_unreadable` | 500 | The stored login does not match its origins. Set its password again. |
+| `login_not_hidden` | 502 | The browser could not prove the login hidden from CDP clients. Nothing was typed. |
+| `browser_login_failed` | 502 | The login step failed in the browser. |

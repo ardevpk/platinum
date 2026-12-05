@@ -9,6 +9,8 @@ import { browserFilesRoute } from './browserFiles';
 import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { browserExtensionsRoute } from './browserExtensions';
 import { EXTENSIONS_PER_BROWSER, extensionsForCreate } from '../browsers/extensions';
+import { CredentialRefs, NOT_ENABLED, browserCredentialUseRoute, browserCredentialsRoute, credentialsOn } from './browserCredentials';
+import { credentialIdsFor } from '../browsers/credentials';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
@@ -71,6 +73,9 @@ const CreateFields = z.object({
   viewport: z.object({ width: z.number().int(), height: z.number().int() }).strict().optional(),
   // Chrome extensions from the org's store (browsers/extensions.ts), loaded at Chromium's start.
   extensions: z.array(z.string().min(1).max(64)).max(EXTENSIONS_PER_BROWSER).optional(),
+  // The org's login credentials it may sign in with (browsers/credentials.ts), by name or id.
+  // Restricted CDP only: left out, cdp_access is "restricted"; "full" with credentials is refused.
+  credentials: CredentialRefs.optional(),
 }).strict();
 
 // web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
@@ -125,8 +130,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .route('/', browserProfilesRoute)
   .route('/signing-keys', browserSigningKeysRoute)
   .route('/extensions', browserExtensionsRoute)
+  .route('/credentials', browserCredentialsRoute)
   // A browser's downloads and uploads (browsers/files.ts).
   .route('/', browserFilesRoute)
+  .route('/', browserCredentialUseRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');
@@ -151,7 +158,30 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, web_bot_auth, extensions: extensionIds, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, extensions: extensionIds, credentials, ...input } = parsed.data;
+      // Saved logins ship off: an org without the grant may not name any.
+      if (credentials && !credentialsOn(auth)) throw new BrowserError(403, NOT_ENABLED.code, NOT_ENABLED.error);
+      // Credentials sign in where no CDP client can see (browsers/credentialGuest.ts), which only a
+      // restricted browser's filter guarantees. Checked, like a key, before anything is made.
+      if (credentials && input.cdp_access === 'full') {
+        throw new BrowserError(400, 'credentials_need_restricted_cdp',
+          'credentials sign in only on a browser with cdp_access "restricted": a full CDP client can read a filled field and the request that sends it. Leave cdp_access out, or set it to "restricted"');
+      }
+      // Nor where the display is captured: a headful browser's live view or a recording could show
+      // the username and the code while they are typed. `record` is #4031's create field.
+      if (credentials && input.headful) {
+        throw new BrowserError(400, 'credentials_not_on_headful', 'credentials are not offered on headful browsers yet: the display (live view, recordings) could show the username and the code while they are typed');
+      }
+      if (credentials && (parsed.data as Record<string, unknown>).record === true) {
+        throw new BrowserError(400, 'credentials_not_with_recording', 'credentials are not offered on a browser that records: a recording could show the username and the code while they are typed');
+      }
+      // Nor through a proxy the caller runs: a network path it controls is where a certificate check
+      // would be the only defence. The managed proxy only.
+      if (credentials && input.proxy && input.proxy.type !== 'managed') {
+        throw new BrowserError(400, 'credentials_need_managed_proxy', 'credentials sign in only without a proxy or through the managed proxy (type "managed"): a proxy you run sits on the path the password travels');
+      }
+      if (credentials) input.cdp_access = 'restricted';
+      const credentialIds = credentials ? await credentialIdsFor(auth, credentials) : undefined;
       // An org key is checked before anything is made: another org's or a retired one is refused here.
       const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
@@ -164,7 +194,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Its pinned machine (fingerprint.ts Machine) comes from the same read: the create's own
       // fingerprint.platform still wins over it for this browser.
       const { pin, prepare } = profile_id ? await profileLoader(auth, profile_id) : { pin: null, prepare: undefined };
-      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: pin, prepare, extensions, credentialIds }, idemKey));
       await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
     } catch (e) {

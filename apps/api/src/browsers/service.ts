@@ -128,6 +128,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     web_bot_auth: b.webBotAuthTokenHash !== null,
     // Whether it clicks Cloudflare Turnstile checkboxes itself (guest/captcha-solver.cjs), as created.
     solve_captchas: b.solveCaptchas,
+    // The org's login credentials it may sign in with (credentials.ts): ids, never a value.
+    credential_ids: b.credentialIds ?? [],
     metadata: metadataView(b.metadata),
     // Created with record: true: its running periods are recorded (recordings.ts).
     record: b.record,
@@ -673,6 +675,8 @@ type CreateInput = {
   /** Chrome extensions from the org's store (extensions.ts extensionsForCreate, checked by the
    *  route): loaded at Chromium's start, before the browser is handed out (extensionsGuest.ts). */
   extensions?: AttachedExtension[];
+  /** The org's login credentials the browser may sign in with (credentials.ts), checked by the route. */
+  credentialIds?: string[];
   /** Runs before the browser is handed out (a saved profile's load): once Chromium answers, or,
    *  marked `early`, at once on a restored create (it waits for Chromium itself).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
@@ -740,6 +744,8 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     fingerprint: machine ?? { platform: 'linux' },
     ...(input.recorder ? { recordingLimits: { maxSegmentMs: input.recorder.maxSegmentMs, maxSegmentBytes: input.recorder.maxSegmentBytes } } : {}),
     ...(input.extensions?.length ? { extensions: input.extensions.map(attachedView) } : {}),
+    ...(input.credentialIds?.length ? { credentialIds: input.credentialIds } : {}),
+    cdpAccess: input.cdp_access ?? 'full',
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,

@@ -1480,44 +1480,51 @@
       "breakpoints": true
     },
     {
+      "idx": 221,
+      "version": "7",
+      "when": 1796430343336,
+      "tag": "0221_browser_credentials",
+      "breakpoints": true
+    },
+    {
       "idx": 225,
       "version": "7",
-      "when": 1796379700000,
+      "when": 1796430344336,
       "tag": "0225_browser_full_profiles",
       "breakpoints": true
     },
     {
       "idx": 226,
       "version": "7",
-      "when": 1796379750000,
+      "when": 1796430345336,
       "tag": "0226_browser_events",
       "breakpoints": true
     },
     {
       "idx": 228,
       "version": "7",
-      "when": 1796384085958,
+      "when": 1796430346336,
       "tag": "0228_browser_solve_captchas",
       "breakpoints": true
     },
     {
       "idx": 229,
       "version": "7",
-      "when": 1796388654767,
+      "when": 1796430347336,
       "tag": "0229_browser_pinned_machine",
       "breakpoints": true
     },
     {
       "idx": 230,
       "version": "7",
-      "when": 1796388655767,
+      "when": 1796430348336,
       "tag": "0230_browser_recordings",
       "breakpoints": true
     },
     {
       "idx": 231,
       "version": "7",
-      "when": 1796411862505,
+      "when": 1796430349336,
       "tag": "0231_browser_extensions",
       "breakpoints": true
     }

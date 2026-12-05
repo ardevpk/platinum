@@ -521,6 +521,13 @@
             "type": "boolean",
             "description": "Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes."
           },
+          "credential_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value."
+          },
           "last_error": {
             "type": [
               "string",
@@ -1531,6 +1538,187 @@
           "replaced_by",
           "retires_at",
           "created_at"
+        ]
+      },
+      "BrowserCredential": {
+        "type": "object",
+        "description": "A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser's own login step, in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. Enabled per organization: without the grant every route answers 404 credentials_not_enabled.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bcr_<ulid>"
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique in the organization; credentials are named by it or by id."
+          },
+          "origins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted."
+          },
+          "login_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where a login starts when the call names no url; on one of the origins."
+          },
+          "has_totp": {
+            "type": "boolean",
+            "description": "Whether it holds a TOTP secret, so a login answers a code step by itself."
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last login's status (BrowserLogin.status), or error:<code>."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "origins",
+          "login_url",
+          "has_totp",
+          "last_used_at",
+          "last_outcome",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      "BrowserCredentialTotp": {
+        "description": "A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login.",
+        "oneOf": [
+          {
+            "type": "string",
+            "maxLength": 2048
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "secret": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "digits": {
+                "type": "integer",
+                "default": 6
+              },
+              "period": {
+                "type": "integer",
+                "default": 30
+              },
+              "algorithm": {
+                "type": "string",
+                "enum": [
+                  "SHA1",
+                  "SHA256",
+                  "SHA512"
+                ],
+                "default": "SHA1"
+              }
+            },
+            "required": [
+              "secret"
+            ]
+          }
+        ]
+      },
+      "BrowserLoginStatus": {
+        "type": "string",
+        "enum": [
+          "logged_in",
+          "no_login_form",
+          "login_failed",
+          "needs_code",
+          "other_origin",
+          "insecure",
+          "unexpected_form",
+          "cross_origin_form"
+        ],
+        "description": "logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. cross_origin_form: the form would post to another origin or into another window; nothing was typed into it."
+      },
+      "BrowserLogin": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/BrowserLoginStatus"
+          },
+          "credential_id": {
+            "type": "string"
+          },
+          "credential": {
+            "type": "string",
+            "description": "The credential's name."
+          },
+          "origin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The origin the login tab ended on."
+          },
+          "typed": {
+            "type": "object",
+            "description": "What was typed (never the values).",
+            "properties": {
+              "username": {
+                "type": "boolean"
+              },
+              "password": {
+                "type": "boolean"
+              },
+              "totp": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "username",
+              "password",
+              "totp"
+            ]
+          },
+          "steps": {
+            "type": "integer",
+            "description": "Forms submitted (a username page, a password page and a code page are three)."
+          },
+          "cookies": {
+            "type": "integer",
+            "description": "Cookies copied into the browser's own context on logged_in."
+          },
+          "duration_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "credential_id",
+          "credential",
+          "origin",
+          "typed",
+          "steps",
+          "cookies",
+          "duration_ms"
         ]
       },
       "InferenceModel": {
@@ -5889,6 +6077,175 @@
     }
   },
   "paths": {
+    "/v1/browsers/credentials/{id}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersCredentialsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersCredentialsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserCredential"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1BrowsersCredentialsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Give at least one field. Resets the stop after refused logins.",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "origins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 10
+                  },
+                  "login_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "null removes it."
+                  },
+                  "username": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "totp_secret": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/BrowserCredentialTotp"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "null removes it."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserCredential"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/extensions/{id}": {
       "delete": {
         "operationId": "deleteV1BrowsersExtensionsId",
@@ -6292,6 +6649,64 @@
                         "handoff"
                       ]
                     }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/credentials/{credential}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersIdCredentialsCredential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "credential",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "credential_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "credential_ids"
                   ]
                 }
               }
@@ -9030,6 +9445,15 @@
                       "width",
                       "height"
                     ]
+                  },
+                  "credentials": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). Needs restricted CDP: left out, cdp_access is \"restricted\"; with cdp_access \"full\", 400 credentials_need_restricted_cdp. Not with headful: true (400 credentials_not_on_headful) or a recording (400 credentials_not_with_recording): the display could show the username and the code. Not with a proxy of your own (400 credentials_need_managed_proxy): no proxy, or the managed one. An unknown one, 404 credential_not_found."
                   }
                 }
               }
@@ -9058,6 +9482,146 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserWithCdpUrl"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/credentials": {
+      "get": {
+        "operationId": "getV1BrowsersCredentials",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BrowserCredential"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total",
+                    "has_more"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1BrowsersCredentials",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Unique in the organization: 1-64 letters, digits, \"_\" and \"-\"."
+                  },
+                  "origins": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "description": "Exact https origins the password may be typed on: https://host[:port], no path, no wildcard. https://example.com does not cover https://www.example.com."
+                  },
+                  "login_url": {
+                    "type": "string",
+                    "description": "Where a login starts by default: https, on one of the origins. Omitted: the first origin."
+                  },
+                  "username": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "Write-only."
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "Write-only."
+                  },
+                  "totp_secret": {
+                    "$ref": "#/components/schemas/BrowserCredentialTotp"
+                  }
+                },
+                "required": [
+                  "name",
+                  "origins",
+                  "username",
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserCredential"
                 }
               }
             }
@@ -13874,6 +14438,80 @@
         }
       }
     },
+    "/v1/browsers/{id}/credentials": {
+      "post": {
+        "operationId": "postV1BrowsersIdCredentials",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "credentials": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "Names or bcr_ ids."
+                  }
+                },
+                "required": [
+                  "credentials"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "credential_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "credential_ids"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/browsers/{id}/handoff": {
       "post": {
         "operationId": "postV1BrowsersIdHandoff",
@@ -14083,6 +14721,61 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BrowserLiveUrl"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/login": {
+      "post": {
+        "operationId": "postV1BrowsersIdLogin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "The login starts at the credential's login_url (else its first origin): the caller names no URL.",
+                "properties": {
+                  "credential": {
+                    "type": "string",
+                    "description": "An attached credential, by name or bcr_ id."
+                  }
+                },
+                "required": [
+                  "credential"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserLogin"
                 }
               }
             }

@@ -211,13 +211,15 @@ const API_FIELD = {
   browser_profile_load_failed: 'profileId', profile_in_use: 'persist', persist_profile_mismatch: 'persist', web_bot_auth_unavailable: 'webBotAuth',
   browser_recording_failed: 'record', browser_recording_unavailable: 'record',
   extension_not_allowed: 'extensions', extension_not_found: 'extensions', browser_extension_load_failed: 'extensions',
+  credential_not_found: 'credentials', credentials_need_restricted_cdp: 'credentials', credentials_not_on_headful: 'credentials',
+  credentials_need_managed_proxy: 'credentials', credentials_not_with_recording: 'credentials',
 };
 const PAYMENT = 'residential_proxy_requires_payment';
 /** The fields that show their own refusal next to them. Any other refusal shows above the footer, so none is lost;
  *  the exit countries belong to Location. */
 const INLINE = new Set(['location', 'name', 'profileId', 'persist', 'timeoutCustom', 'idleCustom', 'proxyServer', 'proxyUsername', 'proxyPassword',
   'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'viewportWidth', 'viewportHeight', 'metadata', 'cdpRestricted', 'consoleEvents', 'webBotAuth',
-  'solveCaptchas', 'record', 'extensions']);
+  'solveCaptchas', 'record', 'extensions', 'credentials']);
 const shownAt = (field) => (field === 'managedCountry' || field === 'proxyCountry' ? 'location' : field);
 
 // ── the panel ───────────────────────────────────────────────────────────────
@@ -437,7 +439,13 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
       sw('cdpRestricted', 'Restricted CDP', 'Clients drive pages but cannot read cookies or stored data. Turn it on before you hand the CDP URL to an AI agent.'),
       sw('webBotAuth', 'Web Bot Auth', 'Signs every request with Platinum’s key (RFC 9421), so sites that verify agents recognise this one.'),
       sw('consoleEvents', 'Console events', 'CDP clients get the page’s console calls and uncaught errors. Off by default: with it on, a page can tell that a client is attached.'),
-      sw('record', 'Record session', 'Records the tab the agent is on as an MP4 while the browser runs, from outside every page, so no page can tell. Each recording is kept 7 days.')));
+      sw('record', 'Record session', 'Records the tab the agent is on as an MP4 while the browser runs, from outside every page, so no page can tell. Each recording is kept 7 days.')),
+    // credentials exists only once the API takes it.
+    apiHas('credentials') && h('div', { className: 'nb-sub' },
+      field('credentials', 'Saved logins', h(InputGroup, {
+        id: fid('credentials'), value: form.credentials, placeholder: 'shop, mail', autoComplete: 'off',
+        onChange: (e) => set({ credentials: e.target.value }), invalid: bad === 'credentials',
+      }), 'Names of saved logins the browser may sign itself in with. Its CDP becomes restricted; not headful, not behind your own proxy.')));
 
   // ── custom proxy ──
   const proxy = h(Section, { title: 'Proxy', id: `${uid}-px` },

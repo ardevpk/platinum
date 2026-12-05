@@ -1437,6 +1437,7 @@ class _Browsers:
         self.downloads = _BrowserDownloads(client)
         self.uploads = _BrowserUploads(client)
         self.extensions = _BrowserExtensions(client)
+        self.credentials = _BrowserCredentials(client)
 
     def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
@@ -1453,7 +1454,8 @@ class _Browsers:
                viewport: Optional[Dict[str, int]] = None,
                console_events: Optional[bool] = None,
                solve_captchas: Optional[bool] = None,
-               extensions: Optional[List[str]] = None) -> dict[str, Any]:
+               extensions: Optional[List[str]] = None,
+               credentials: Optional[List[str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -1497,7 +1499,12 @@ class _Browsers:
         when Chromium starts. A browser with ``cdp_access="restricted"`` or a sealed profile refuses
         one whose permissions are not all on its allowlist, or whose content scripts do not all run
         in the page's own world (``"world": "MAIN"``): 400 ``extension_not_allowed``; an
-        extension's ``restricted_blockers`` say why."""
+        extension's ``restricted_blockers`` say why.
+
+
+        ``credentials`` (names or ``bcr_`` ids, ``browsers.credentials``) are the logins the browser
+        may sign in with (``browsers.login``). They need restricted CDP: left out, ``cdp_access`` is
+        ``"restricted"``."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
@@ -1507,7 +1514,7 @@ class _Browsers:
                            "viewport": viewport,
                            "console_events": console_events,
                            "solve_captchas": solve_captchas,
-                           "extensions": extensions}),
+                           "extensions": extensions, "credentials": credentials}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -1565,6 +1572,26 @@ class _Browsers:
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
             json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
+
+    def login(self, browser_id: str, credential: str) -> dict[str, Any]:
+        """Sign the browser in with one of its credentials (by name or id). The browser types the
+        username, the password and a TOTP code in a tab no CDP client can see, starting at the
+        credential's own login_url, on its exact origins only, and the session's cookies become the browser's. Answers
+        ``{status, credential_id, origin, typed, steps, cookies, duration_ms}``; ``status`` is
+        ``logged_in``, ``no_login_form``, ``login_failed``, ``needs_code``, ``other_origin``, ``insecure``,
+        ``unexpected_form`` or ``cross_origin_form``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/login",
+            json={"credential": credential}, timeout=_browser_wait(self._c)))
+
+    def attach_credentials(self, browser_id: str, credentials: List[str]) -> dict[str, Any]:
+        """Let the browser sign in with more credentials (names or ids)."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials", json={"credentials": credentials}))
+
+    def detach_credential(self, browser_id: str, credential: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials/{_resource_id_segment(credential, 'credential')}"))
 
     def save_profile(self, browser_id: str, profile_id: str, format: Optional[str] = None,
                      service_worker_cache: Optional[bool] = None) -> dict[str, Any]:
@@ -1711,6 +1738,47 @@ class _BrowserExtensions:
     def delete(self, extension_id: str) -> dict[str, Any]:
         """Browsers created with it keep their copy."""
         return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/extensions/{_resource_id_segment(extension_id, 'extension id')}"))
+
+
+class _BrowserCredentials:
+    """Logins your browsers sign in with (``browsers.login``): a username, a password and an
+    optional TOTP secret for exact https origins. They are write-only: reads show the name,
+    the origins, the login URL and ``has_totp``, never a value."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: str, origins: List[str], username: str, password: str,
+               totp_secret: Union[str, dict[str, Any], None] = None, login_url: Optional[str] = None) -> dict[str, Any]:
+        """``origins`` are exact https origins (``https://host[:port]``, no wildcard). ``totp_secret``
+        is the base32 secret shown beside a QR code, an ``otpauth://totp/`` URI, or
+        ``{"secret", "digits", "period", "algorithm"}``."""
+        return cast("dict[str, Any]", self._c.request("POST", "/v1/browsers/credentials", json=_compact({
+            "name": name, "origins": origins, "login_url": login_url, "username": username, "password": password, "totp_secret": totp_secret})))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers/credentials", query={"limit": limit, "offset": offset}))
+
+    def get(self, credential: str) -> dict[str, Any]:
+        """By name or id."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}"))
+
+    def update(self, credential: str, *, name: Optional[str] = None, origins: Optional[List[str]] = None,
+               login_url: Optional[str] = None, username: Optional[str] = None, password: Optional[str] = None,
+               totp_secret: Union[str, dict[str, Any], None] = None, remove_totp: bool = False,
+               remove_login_url: bool = False) -> dict[str, Any]:
+        """Any field. A new password also lifts the stop after refused logins."""
+        body: dict[str, Any] = _compact({"name": name, "origins": origins, "login_url": login_url, "username": username,
+                                          "password": password, "totp_secret": totp_secret})
+        if remove_totp:
+            body["totp_secret"] = None
+        if remove_login_url:
+            body["login_url"] = None
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}", json=body))
+
+    def delete(self, credential: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}"))
 
 
 class _BrowserSigningKeys:

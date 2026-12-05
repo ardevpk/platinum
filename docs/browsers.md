@@ -276,6 +276,8 @@ A restricted browser refuses:
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
 - The browser's own files, file uploads by path, and `file://` pages. A page can still take [files you uploaded](browsers-files.md#upload-a-file-to-a-page).
 - `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL.
+- Intercepting requests for the whole browser (`Fetch.enable` on the browser target). Intercept per page, as Playwright's and Puppeteer's routes do.
+- The tab a [saved login](browsers-profiles.md#sign-in-with-a-saved-login) signs in with. A client never sees it.
 
 A refused call answers a CDP error that names the method. The connection stays open. Playwright and Puppeteer drive pages as usual.
 
