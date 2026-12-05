@@ -75,6 +75,7 @@ mock.module('../compat/core/dispatch', () => ({
 // `guestState`, the load script with `loadAnswer`; every other exec is the CDP probe.
 let guestState: unknown = { cookies: [], origins: [] };
 let loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
+let loadExit: number | undefined;   // overrides the load's exit code (3: Chromium never answered)
 // What the in-guest proxy check answers: the exit-IP lookup through the proxy.
 let proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
 // What a managed proxy's second check answers (proxy.ts EXIT_CHECK_URL): any probe of another URL than the lookup.
@@ -92,7 +93,7 @@ mock.module('../invmAgent', () => ({
     }
     if (cmd[0] === 'node' && cmd[3] === 'load') {
       guestCalls.push({ op: 'load', sandboxId, argv: cmd });
-      return { ok: true, exit_code: loadAnswer.includes('"ok":true') ? 0 : 1, stdout: loadAnswer + '\n' };
+      return { ok: true, exit_code: loadExit ?? (loadAnswer.includes('"ok":true') ? 0 : 1), stdout: loadAnswer + '\n' };
     }
     // The proxy check through the in-guest forwarder (browsers/proxy.ts applyProxy).
     if (cmd[0] === 'sh' && cmd[2]?.includes('fwd.js probe')) {
@@ -934,6 +935,44 @@ dbTest('save-profile captures a running browser; a create with the profile loads
   const [b] = await pg`SELECT failed_at FROM browsers WHERE sandbox_id = ${sid}`;
   expect(b.failed_at).not.toBeNull();
   loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
+
+  // Restored from the template image, a create with a profile does not wait for Chromium first:
+  // the load (whose script waits for Chromium in the guest) runs at once, and the create answers
+  // once it is in.
+  via = 'restore'; cdpUp = false; listening = true; probes = 0; guestCalls.length = 0;
+  loadAnswer = '{"ok":true,"cookies":2,"origins":1}';
+  try {
+    const t0 = Date.now();
+    const warm = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-signed-in', profile_id: pid });
+    expect(warm.status).toBe(201);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(guestCalls.map((g) => g.op)).toEqual(['write', 'load']);
+    // The load waits for Chromium as long as a create does, and its exec outlives that wait.
+    expect(guestCalls[1].argv![5]).toBe('90000');
+    await call(orgA, 'DELETE', `/v1/browsers/${warm.body.id}`);
+
+    // A load that fails on the restored path fails the create and cleans up.
+    loadAnswer = '{"ok":false,"error":"could not open a page of https://app.example.com"}'; calls.length = 0;
+    const bad = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-load-fails', profile_id: pid });
+    expect([bad.status, bad.body.code]).toEqual([502, 'browser_profile_load_failed']);
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${lastSandbox}`)).toBe(true);
+    // Chromium never answered (the script exits 3): a start that failed, not the profile.
+    loadAnswer = '{"ok":false,"error":"Chromium is not answering on its DevTools endpoint"}'; loadExit = 3;
+    const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-no-chromium', profile_id: pid });
+    expect([dead.status, dead.body.code]).toEqual([502, 'browser_init_failed']);
+    loadExit = undefined; loadAnswer = '{"ok":true,"cookies":2,"origins":1}';
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name IN ('warm-load-fails', 'warm-no-chromium')`;
+
+    // Restored, but its proxy never listens: the create waits for Chromium first, as before.
+    listening = false; cdpUp = true; probes = 0; guestCalls.length = 0;
+    const slow = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-slow', profile_id: pid });
+    expect(slow.status).toBe(201);
+    expect(probes).toBeGreaterThanOrEqual(1);
+    expect(guestCalls.map((g) => g.op)).toEqual(['write', 'load']);
+    // Chromium already answered: the load waits for nothing and keeps the load's own time.
+    expect(guestCalls[1].argv![5]).toBe('0');
+    await call(orgA, 'DELETE', `/v1/browsers/${slow.body.id}`);
+  } finally { via = 'cold-boot'; cdpUp = true; listening = true; loadExit = undefined; loadAnswer = '{"ok":true,"cookies":0,"origins":0}'; }
 
   // Deleting the profile leaves the browsers started from it alone.
   expect((await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`)).status).toBe(200);
