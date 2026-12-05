@@ -16,9 +16,10 @@ answer for each. The browser is deleted and the org's grant put back as it was.
 """
 import contextlib
 import os
+import time
 import urllib.parse
 
-from checks_browsers import _Cdp, _operator_key, _resolves, browsers_on, failure_metric
+from checks_browsers import FLAG_OPEN_S, _Cdp, _operator_key, _resolves, browsers_on, failure_metric
 from core import Fail, Skip, check
 
 GRANT = "camoWave3"
@@ -50,6 +51,8 @@ window.__pt = (async () => {
 </script>""")
 # The guest of a template from before this change has no wave-3 switch list (image.ts chromium-camo3.flags).
 _OLD_GUEST = "test -f /run/pt-browser/chromium-camo3.flags && echo 0 || echo 1"
+# Whether the create passed the grant to the guest (browsers/image.ts CAMO_ENV).
+_CAMO_ENV = "grep -c '^PT_BROWSER_CAMO=3$' /etc/pt-env 2>/dev/null; true"
 # What Chrome answers: native toString frames, no lie, a blocked popup and autoplay, a 15 px headless
 # scrollbar, no WebMCP globals, a real GPU's limit and precision, the drawn 4 cores (Linux default).
 WANT = {"toStringFrame": "at Function.toString (<anonymous>)", "proxyFrame": "at Object.toString (<anonymous>)", "lies": 0,
@@ -131,18 +134,31 @@ def browsers_camouflage_page(ctx):
     limits and precision, 4 cores; an evaluate with userGesture (Playwright's) still opens a popup."""
     with browsers_on(ctx), failure_metric(ctx), wave3_granted(ctx):
         ctx.reserve()
-        code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-camo-{os.urandom(4).hex()}"}, timeout=240, retry_503=False)
-        if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
-            raise Skip("the browser template is not built on this target")
-        sid = made.get("sandbox_id") if isinstance(made, dict) else None
-        if sid:
-            ctx.adopt(sid)
+        made = []
         try:
-            if code != 201 or not isinstance(made, dict) or made.get("status") != "running" or not sid:
-                raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:160]}")
-            if ctx.exec(sid, _OLD_GUEST)[0].strip() not in ("", "0"):
-                raise Skip("the browser runs a template from before camouflage wave 3 (the current one is building)")
-            url = made.get("cdp_url") or ""
+            # A control plane reads the grant at its next config refresh (~20 s): a create it took before
+            # that has no PT_BROWSER_CAMO, so it is deleted and made again.
+            end = time.monotonic() + FLAG_OPEN_S
+            while True:
+                code, m, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-camo-{os.urandom(4).hex()}"}, timeout=240, retry_503=False)
+                if code == 503 and isinstance(m, dict) and m.get("code") == "browser_template_unavailable":
+                    raise Skip("the browser template is not built on this target")
+                sid = m.get("sandbox_id") if isinstance(m, dict) else None
+                if sid:
+                    ctx.adopt(sid)
+                if isinstance(m, dict) and m.get("id"):
+                    made.append(m)
+                if code != 201 or not isinstance(m, dict) or m.get("status") != "running" or not sid:
+                    raise Fail(f"create -> {code}: {str(m.get('code') if isinstance(m, dict) else m)[:160]}")
+                if ctx.exec(sid, _OLD_GUEST)[0].strip() not in ("", "0"):
+                    raise Skip("the browser runs a template from before camouflage wave 3 (the current one is building)")
+                if ctx.exec(sid, _CAMO_ENV)[0].strip() not in ("", "0"):
+                    break
+                if time.monotonic() > end:
+                    raise Fail(f"{GRANT} granted but a create's env still has no PT_BROWSER_CAMO=3 after {FLAG_OPEN_S} s")
+                _delete(ctx, made.pop())
+                time.sleep(3)
+            url = m.get("cdp_url") or ""
             if not url.startswith(("wss://", "ws://")):
                 raise Fail(f"create returned cdp_url={url[:24]!r}")
             if not _resolves(url):
@@ -153,7 +169,11 @@ def browsers_camouflage_page(ctx):
             if why:
                 raise Fail(why)
         finally:
-            if isinstance(made, dict) and made.get("id"):
-                code, b, _ = ctx.req("DELETE", f"/v1/browsers/{made['id']}", timeout=120)
-                if code not in (200, 404):
-                    raise Fail(f"delete -> {code}: {str(b)[:160]}")
+            for m in made:
+                _delete(ctx, m)
+
+
+def _delete(ctx, m):
+    code, b, _ = ctx.req("DELETE", f"/v1/browsers/{m['id']}", timeout=120)
+    if code not in (200, 404):
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")
