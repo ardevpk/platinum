@@ -194,6 +194,22 @@ class LastPersistError(BaseModel):
     at: str
 
 
+class Egress(Enum):
+    direct = 'direct'
+    residential = 'residential'
+    fixed = 'fixed'
+
+
+class Auto(BaseModel):
+    """
+    mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made.
+    """
+    egress: Egress | None = None
+    country: str | None = None
+    direct: list[str] | None = None
+    changes: conint(ge=0) | None = None
+
+
 class Viewport(BaseModel):
     """
     The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.
@@ -2046,6 +2062,8 @@ class Browser(BaseModel):
     last_persist_at: str | None = Field(None, description='When the last save at a stop succeeded; null before the first.')
     last_persist_error: LastPersistError | None = Field(None, description='Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.')
     captcha: BrowserCaptcha | None = None
+    mode: str | None = Field(None, description='"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.')
+    auto: Auto | None = Field(None, description='mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.')
     solve_captchas: bool = Field(..., description='Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.')
     credential_ids: list[str] | None = Field(None, description="The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.")
     last_error: str | None

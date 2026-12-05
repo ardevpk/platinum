@@ -81,6 +81,10 @@ const CreateFields = z.object({
   // CAPTCHA solving (browsers/captcha.ts): "auto" (the browser solves what it meets), "manual"
   // (POST /:id/captcha/solve), "off". Granted per org (limits.org_overrides[org].captchaSolving).
   captcha: CaptchaBody.optional(),
+  // "auto" (browsers/auto.ts): the browser chooses what the create leaves out (its egress, CAPTCHA
+  // solving) and moves to the residential exit when a site blocks it. Granted per org
+  // (limits.org_overrides[org].browserAuto); anything else given is an override it keeps.
+  mode: z.enum(['auto']).optional(),
   // Record every running period as video (browsers/recordings.ts): GET /:id/recordings.
   record: z.boolean().optional(),
   // The page's viewport (window.innerWidth x innerHeight) in a headless browser (fingerprint.ts
@@ -230,7 +234,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // before it answers is stopped and leaves nothing behind (browsers/service.ts abandon).
       const out = await held(c, () => createBrowser(auth, {
         ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: loaded?.pin,
-        prepare: loaded?.prepare, extensions, credentialIds, sealed: loaded?.sealed, exclusive, captcha: captchaSettingsFrom(captcha),
+        prepare: loaded?.prepare, extensions, credentialIds, sealed: loaded?.sealed, exclusive, captcha: captcha === undefined ? undefined : captchaSettingsFrom(captcha),
         loadProfile: holds ? loadProfile : undefined,
       }, idemKey, c.req.raw.signal));
       await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });

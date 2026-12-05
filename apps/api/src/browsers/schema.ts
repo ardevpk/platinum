@@ -14,6 +14,7 @@ import { bauthOrganization } from '../auth/schema';
 import type { ProxyView } from './proxy';
 import type { CaptchaSettings } from './captchaBody';
 import type { Machine } from './fingerprint';
+import type { AutoState } from './auto';
 
 const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({ dataType: () => 'bytea' });
 
@@ -84,6 +85,11 @@ export const browsers = pgTable('browsers', {
   restrictedCdpVersion: integer('restricted_cdp_version'),
   restrictedUpgradeFailures: integer('restricted_upgrade_failures').notNull().default(0),
   restrictedUpgradeFailedAt: timestamp('restricted_upgrade_failed_at', { withTimezone: true }),
+  // mode "auto" (browsers/auto.ts): the browser's egress as it is now (direct, or residential once
+  // a site blocked the datacenter address), its country, the hosts it reaches directly while on
+  // the exit, and how many egress changes it made. Null = not an auto browser. The guest's agent
+  // presents the captcha token above for auto's routes too.
+  auto: jsonb('auto').$type<AutoState>(),
   // solve_captchas at create (guest/captcha-solver.cjs): reads show it, the org's hourly cap counts
   // it (deleted browsers included; index browsers_org_solve_captchas_idx, migrations/
   // 2026-12-04-browsers-solve-captchas-index.sql), and a handoff holds the solver (live.ts).
@@ -305,6 +311,30 @@ export const browserCaptchaSolves = pgTable('browser_captcha_solves', {
   browserCreated: index('browser_captcha_solves_browser_created_idx').on(t.browserId, t.createdAt),
   orgCreated: index('browser_captcha_solves_org_created_idx').on(t.orgId, t.createdAt),
   pending: index('browser_captcha_solves_pending_idx').on(t.updatedAt).where(sql`${t.status} = 'pending'`),
+}));
+
+// What an org's auto browsers learned per site (browsers/auto.ts): the egress that loaded a host
+// after the other one was blocked there. Written only when the change worked (the page after it
+// passed the agent's verdict); read when a browser starts from a profile (a remembered residential
+// site starts it on the exit) and when an auto browser changes egress (remembered direct hosts stay
+// direct). Org-owned and used by browsers in every region, so a global table through dbGlobal,
+// like browser_profiles. Keyed by the exact host the top document came from: the host egress
+// policy matches exact hosts too, and no public-suffix list is needed to get it right.
+export const browserSiteRoutes = pgTable('browser_site_routes', {
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  host: text('host').notNull(),
+  // direct | residential
+  egress: text('egress').notNull(),
+  // ISO 3166-1 alpha-2 of the exit for residential, null for direct.
+  country: text('country'),
+  // What the agent saw on the other egress (auto.ts BLOCK_SIGNALS), e.g. aws_waf_challenge.
+  signal: text('signal'),
+  okCount: integer('ok_count').notNull().default(1),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  // After it the cheaper route is tried again (auto.ts MEMORY_TTL_DAYS).
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.host] }),
 }));
 
 // A session recording (browsers/recordings.ts): one running period of a browser created with

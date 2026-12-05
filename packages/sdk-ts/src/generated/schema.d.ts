@@ -2263,6 +2263,16 @@ export interface components {
                 at: string;
             } | null;
             captcha?: components["schemas"]["BrowserCaptcha"];
+            /** @description "auto" for a browser created with mode auto (docs/browsers-auto.md), else null. */
+            mode?: string | null;
+            /** @description mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made. */
+            auto?: {
+                /** @enum {string} */
+                egress?: "direct" | "residential" | "fixed";
+                country?: string;
+                direct?: string[];
+                changes?: number;
+            } | null;
             /** @description Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes. */
             solve_captchas: boolean;
             /** @description The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value. */
@@ -6212,6 +6222,11 @@ export interface operations {
                          */
                         share_custom_proxy?: boolean;
                     };
+                    /**
+                     * @description auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it (a bot manager's block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. 403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life).
+                     * @enum {string}
+                     */
+                    mode?: "auto";
                     /**
                      * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
                      * @default false

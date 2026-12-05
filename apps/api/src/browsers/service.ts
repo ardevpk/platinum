@@ -33,7 +33,7 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, cfgBool, cfgNumber, K } from '../config';
+import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -60,6 +60,8 @@ import { targetFields, targetZone, type ResidentialTarget } from '../residential
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
+import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
+import { solverConfigured } from './captchaSolver';
 import { inFlightOnce } from './inflight';
 import { waitForCdp } from './cdpWait';
 import { finishRecording, reassertHandoffHold, recorderSettings, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
@@ -165,6 +167,9 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     web_bot_auth: b.webBotAuthTokenHash !== null,
     // CAPTCHA solving (captcha.ts): off, or the mode and the caps in force.
     captcha: captchaView(b.captcha),
+    // mode "auto" (auto.ts): the browser picks its egress and moves when a site blocks it.
+    mode: b.auto ? 'auto' as const : null,
+    auto: autoView(b.auto),
     // Whether it clicks Cloudflare Turnstile checkboxes itself (guest/captcha-solver.cjs), as created.
     solve_captchas: b.solveCaptchas,
     // The org's login credentials it may sign in with (credentials.ts): ids, never a value.
@@ -799,8 +804,14 @@ type CreateInput = {
   loadProfile?: () => Promise<{ pin: Machine | null; sealed: boolean; prepare?: ProfileStep }>;
   /** The caller's owner tags (metadata.ts), checked by the route. */
   metadata?: Metadata;
-  /** CAPTCHA solving (captcha.ts), checked by the route; null or absent = off. */
+  /** CAPTCHA solving (captcha.ts), checked by the route; null = off, absent = not given (mode
+   *  "auto" may then turn it on). */
   captcha?: CaptchaSettings | null;
+  /** "auto" (auto.ts): what the caller left out is chosen by the browser, and its egress changes
+   *  when a site blocks it. Resolved by the create into `auto`. */
+  mode?: 'auto';
+  /** Set by the create for mode "auto": the browser's egress state (auto.ts autoAtCreate). */
+  auto?: AutoState;
   /** Record every running period as video (recordings.ts). */
   record?: boolean;
   /** The page's viewport, headless only (fingerprint.ts withViewport). */
@@ -821,6 +832,13 @@ type CreateInput = {
   exclusive?: boolean;
 };
 
+/** mode "auto" at create (auto.ts autoCreateFields): fills only what the caller left out. */
+async function withAuto(auth: AuthCtx, input: CreateInput): Promise<CreateInput> {
+  try {
+    return { ...input, ...await autoCreateFields(auth.orgId, input, captchaSolvingEnabled(auth.orgId) && solverConfigured()) };
+  } catch (e) { if (e instanceof AutoError) throw new BrowserError(e.status, e.code, e.message); throw e; }
+}
+
 /** `clientSignal`: the create request's own (the route passes it), aborted when the client
  *  disconnects. A create without an Idempotency-Key whose client is gone before the browser is
  *  handed out stops and deletes what it made (abandon). */
@@ -838,6 +856,7 @@ export async function createBrowser(
     : undefined;
   const replayed = await prior();
   if (replayed) return { status: 200, body: await replay(auth, replayed) };
+  if (input.mode === 'auto') input = await withAuto(auth, input);
 
   // Checked before anything exists, so a bad zone or locale is a 400, not a failed browser.
   if (input.fingerprint) {
@@ -876,12 +895,13 @@ export async function createBrowser(
   // the control plane holds its recordings to, whatever the config says later.
   if (input.record) input = { ...input, recorder: recorderSettings() };
   // A proxy, request signing, restricted CDP, the CAPTCHA solver, recording, a viewport and extensions all need the current recipe's guest.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha || !!input.auto
     || !!input.record || !!input.viewport || !!input.extensions?.length);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy, auth.orgId) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
-  const cap = input.captcha ? mintCaptchaToken(id) : null;
+  // The guest's agent presents this token for the CAPTCHA routes and for auto's (captcha.ts).
+  const cap = input.captcha || input.auto ? mintCaptchaToken(id) : null;
   // The machine it presents (fingerprint.ts machineFor), drawn only for the current recipe's
   // guest. It goes on the row for a save to pin; a browser without one presents Chromium as it
   // is, on the guest's own OS.
@@ -892,6 +912,7 @@ export async function createBrowser(
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     ...(cap ? { captcha: input.captcha!, captchaTokenHash: cap.hash } : {}),
+    ...(input.auto ? { auto: input.auto } : {}),
     metadata: input.metadata ?? null, profileId: input.profileId ?? null, persist: !!input.persist,
     solveCaptchas: !!input.solve_captchas, record: !!input.record, viewport: input.viewport ?? null,
     fingerprint: machine ?? { platform: 'linux' },
@@ -1529,8 +1550,9 @@ async function initializeSteps(
       throw initFailed(why);
     }
     // The CAPTCHA agent goes in once the page's identity and proxy are settled, and is proven to run.
-    if (captchaToken && input.captcha) {
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha); }
+    // An auto browser runs it too: its verdict on each page is what moves the egress (auto.ts).
+    if (captchaToken && (input.captcha || input.auto)) {
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;

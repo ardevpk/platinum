@@ -228,6 +228,17 @@ export const COMPONENTS: Record<string, JSON> = {
         oneOf: [{ type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' }, at: { type: 'string' } }, required: ['code', 'message', 'at'] }, { type: 'null' }],
       },
       captcha: ref('BrowserCaptcha'),
+      mode: { type: ['string', 'null'], description: '"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.' },
+      auto: {
+        type: ['object', 'null'],
+        description: 'mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.',
+        properties: {
+          egress: { type: 'string', enum: ['direct', 'residential', 'fixed'] },
+          country: { type: 'string' },
+          direct: { type: 'array', items: { type: 'string' } },
+          changes: { type: 'integer', minimum: 0 },
+        },
+      },
       solve_captchas: { type: 'boolean', description: 'Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.' },
       credential_ids: {
         type: 'array', items: { type: 'string' },
@@ -2138,6 +2149,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           share_custom_proxy: { type: 'boolean', default: false, description: 'With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy\'s address and credentials for the solve. Default false. A managed proxy\'s exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit).' },
         },
         required: ['solve'],
+      },
+      mode: {
+        type: 'string', enum: ['auto'],
+        description: 'auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it '
+          + '(a bot manager\'s block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. '
+          + 'It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, '
+          + 'and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. '
+          + '403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life).',
       },
       record: {
         type: 'boolean', default: false,

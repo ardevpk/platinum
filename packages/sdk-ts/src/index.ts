@@ -1037,6 +1037,12 @@ export interface Browser {
   last_persist_error?: { code: string; message: string; at: string } | null;
   /** CAPTCHA solving: `{ solve: 'off' }`, or the mode and the caps in force. */
   captcha?: BrowserCaptcha;
+  /** `'auto'` for a browser created with `mode: 'auto'`, else null. */
+  mode?: 'auto' | null;
+  /** `mode: 'auto'` only: its egress now (`residential` once a site moved it to the exit; `fixed` when
+   *  created with `proxy`), the exit's country, the hosts it reaches directly while on the exit, and
+   *  the egress changes it made. */
+  auto?: { egress: 'direct' | 'residential' | 'fixed'; country: string; direct: string[]; changes: number } | null;
   /** The login credentials (`bcr_…`) it may sign in with (`browsers.login`). Ids only, never a value. */
   credential_ids?: string[];
   /** Set when `status` is `failed` or `unresponsive`. */
@@ -1353,6 +1359,12 @@ export interface BrowserCreateOptions {
   web_bot_auth?: boolean | { key_id: string };
   /** Solve CAPTCHAs (granted per organization). `{ solve: 'auto' }` and the client never sees one. */
   captcha?: BrowserCaptchaOptions;
+  /** `'auto'` (granted per organization), for a browser without `profile_id`: the browser chooses
+   *  what you leave out. It starts on its datacenter address, moves to a checked residential exit in
+   *  `fingerprint.country` (US when none) when a site blocks it, keeps hosts that load directly off the
+   *  exit, goes back after clean loads, solves CAPTCHAs when your organization may, and remembers per
+   *  host what worked. `proxy`, `captcha` and `headful` given beside it are kept as given. */
+  mode?: 'auto';
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
