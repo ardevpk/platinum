@@ -70,6 +70,10 @@ mock.module('../invmAgent', () => ({
 
 const { browsersRoute } = await import('../api/browsers');
 const { K, __setConfigValueForTest } = await import('../config');
+const { internalAuth } = await import('../internalRequest');
+const { nativeBackend } = await import('../compat/browsers/core/native');
+const { browserbaseRoutes } = await import('../compat/browsers/browserbase/router');
+const { steelRoutes } = await import('../compat/browsers/steel/router');
 
 function app(orgId: string) {
   const a = new Hono<any>();
@@ -105,7 +109,7 @@ const setDefault = (v: string | undefined) => __setConfigValueForTest(K.BROWSERS
 const orgs: string[] = [];
 beforeAll(async () => {
   if (!DB_READY) return;
-  for (let i = 0; i < 4; i++) orgs.push(await makeOrg(pg));
+  for (let i = 0; i < 5; i++) orgs.push(await makeOrg(pg));
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL, state = 'ready' WHERE id = ${templateId}`;
   hostId = await makeHost(pg);
@@ -250,4 +254,54 @@ dbTest('what a save pins: no fingerprint pins linux, an upload pins nothing, a b
   expect((await call(org, 'GET', `/v1/browsers/profiles/${sealed}/state`)).status).toBe(403);
   setDefault('linux');
   expect((await create(org, { profile_id: sealed })).fp).toEqual(signIn.fp);
+}, 60_000);
+
+// The vendor compatibility layer (compat/browsers) creates through the native POST /v1/browsers,
+// in-process: a Browserbase context or a Steel profileId is the native profile_id, so the pin applies.
+dbTest('a Browserbase session with a context and a Steel session with a profileId start as the pinned machine', async () => {
+  const org = orgs[4];
+  const auth = { orgId: org, apiKeyId: null, role: 'org' } as any;
+  const native = new Hono<any>();
+  native.use('*', async (c, next) => { c.set('auth', internalAuth(c.req.raw)); await next(); });
+  native.route('/v1/browsers', browsersRoute);
+  // A Steel create also mints its live view links (api/browserLive.ts, not under test here).
+  native.post('/v1/browsers/:id/live-url', async (c) => {
+    const { mode } = await c.req.json() as { mode: string };
+    return c.json({ id: 'blv_test', mode, url: `https://live.test/${mode}`, cdp_url: 'wss://cdp.test/', expires_at: new Date(Date.now() + 60_000).toISOString() }, 201);
+  });
+  const deps = {
+    authenticate: async () => auth,
+    backend: (a: any, token: string, req: Request) => nativeBackend({ auth: a, token, dispatch: (r: Request) => native.fetch(r), from: req }),
+  };
+  const vendors = new Hono();
+  vendors.route('/compat/browserbase', browserbaseRoutes(deps as any));
+  vendors.route('/compat/steel', steelRoutes(deps as any));
+  const vendor = async (path: string, body: unknown) => {
+    calls.length = 0;
+    const r = await vendors.request(path, {
+      method: 'POST', headers: { 'x-bb-api-key': 'pt_live_x', 'steel-api-key': 'pt_live_x', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const env = calls.find((c) => c.method === 'POST' && c.path === '/')?.body.envVars ?? {};
+    return { status: r.status, body: await r.json() as any, fp: env.PT_BROWSER_FP ? JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString()) as Fingerprint : null };
+  };
+
+  // Pinned to Windows by its first save; the default stays linux.
+  const pid = await newProfile(org, 'compat-pinned');
+  const signIn = await create(org, { fingerprint: { platform: 'windows' } });
+  expect((await save(org, signIn.id, pid)).body.fingerprint).toEqual({ platform: 'windows' });
+
+  const bb = await vendor('/compat/browserbase/v1/sessions', { browserSettings: { context: { id: pid } } });
+  expect(bb.status).toBe(201);
+  expect(bb.fp).toEqual(signIn.fp);
+  expect(await machineOf(bb.body.id)).toEqual({ seed: signIn.id, platform: 'windows' });
+  const steel = await vendor('/compat/steel/v1/sessions', { profileId: pid });
+  expect([200, 201]).toContain(steel.status);
+  expect(steel.fp).toEqual(signIn.fp);
+  // The vendor's own OS choice is an explicit platform: it wins for that session, on the pinned seed.
+  const asMac = await vendor('/compat/browserbase/v1/sessions', { browserSettings: { context: { id: pid }, fingerprint: { operatingSystems: ['macos'] } } });
+  expect(asMac.fp).toEqual(fingerprintFor(signIn.id, { platform: 'mac' }));
+  // And a session without a context draws the default, linux.
+  expect((await vendor('/compat/browserbase/v1/sessions', {})).fp!.platform).toBe('linux');
+  expect(await pinOf(pid)).toEqual({ seed: signIn.id, platform: 'windows' });
 }, 60_000);
