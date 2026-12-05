@@ -14,7 +14,8 @@
 // directory (PT_TEST_POLICY_DIR), as CI does (.github/workflows/tests.yml):
 //   unshare -Urmn sh -c 'ip link set lo up && mount -t tmpfs tmpfs /etc/opt && mkdir -p
 //     /etc/opt/chrome_for_testing/policies/managed && PT_TEST_NETNS=1 PT_TEST_POLICY_DIR=... bun test <this file>'
-// PT_TEST_NET_RULES=off leaves the rules out: the tests that must fail before the fix.
+// PT_TEST_NET_RULES=off leaves the rules out, and the network step out of the proxy's own policy
+// proof (which would otherwise refuse every client): the tests that must fail before the fix.
 //
 // In the guest the rules are for the browser user; here Chromium, the proxy and the test are one
 // user (root of the namespace), so the loopback ports the test itself needs (the proxy's, Chromium's
@@ -51,6 +52,8 @@ const procs: { kill: (s?: number) => void }[] = [];
 const dirs: string[] = [];
 const scratch = () => { const d = mkdtempSync(join(tmpdir(), 'pt-restricted-net-')); dirs.push(d); return d; };
 const proxyPort = 21000 + Math.floor(Math.random() * 4000) * 2, devtools = proxyPort + 1, proofPort = proxyPort + 2;
+/** A second CDP proxy in front of the same Chromium, started by a test of its own. */
+const secondProxy = proxyPort + 3;
 let lootHits: string[] = [];
 const loot = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => { lootHits.push(new URL(req.url).pathname); return new Response(`<title>loot</title>${LOOT}`, { headers: { 'content-type': 'text/html' } }); } });
 const site = Bun.serve({
@@ -64,12 +67,27 @@ const site = Bun.serve({
 const SITE = `http://pt-site.test:${site.port}`;
 const REBIND = `http://rebind.test:${loot.port}`;
 const PROXY = `ws://127.0.0.1:${proxyPort}/`;
+/** The rules as the guest installs them, for this namespace's one user and the ports the test needs. */
+const installRules = () => Bun.spawnSync(['sh', '-c', restrictedNetScript('0', [proxyPort, devtools, proofPort, site.port!, secondProxy])]);
+/** Without the rules the proxy's own policy proof refuses every client; with PT_TEST_NET_RULES=off,
+ *  its network step is left out (as no production proxy can), so the routes show what gets through. */
+const NO_NET_FILTER = join(mkdtempSync(join(tmpdir(), 'pt-restricted-net-f-')), 'filter-no-net.cjs');
+dirs.push(join(NO_NET_FILTER, '..'));
+writeFileSync(NO_NET_FILTER, `const f = require(${JSON.stringify(FILTER)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: (port) => f.policyProven(port, { net: false }) }) };
+`);
+const startProxy = (port: number) => procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(devtools), PT_PROXY_HOST: '127.0.0.1',
+    PT_CDP_FILTER_FILE: RULES ? FILTER : NO_NET_FILTER, PT_PROOF_PORT: String(proofPort), PT_BROWSER_CDP_ACCESS: 'restricted',
+    PT_CDP_DOWNLOAD_DIR: join(scratch(), 'dl') } as Record<string, string>,
+  stdout: 'ignore', stderr: 'inherit',
+}));
 
 beforeAll(async () => {
   if (!run) return;
   writeFileSync(join(POLICY_DIR!, 'pt-restricted-cdp.json'), JSON.stringify(restrictedPolicy(devtools)));
   if (RULES) {
-    const r = Bun.spawnSync(['sh', '-c', restrictedNetScript('0', [proxyPort, devtools, proofPort, site.port!])]);
+    const r = installRules();
     if (r.exitCode !== 0) throw new Error(`the network rules did not go in: ${r.stderr.toString()}`);
   }
   const prof = scratch();
@@ -79,11 +97,7 @@ beforeAll(async () => {
   const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=${rules}`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${devtools}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${prof}` : f).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS} about:blank`], { stdout: 'ignore', stderr: 'ignore' }));
-  procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-    env: { ...process.env, PT_PROXY_PORT: String(proxyPort), PT_CHROMIUM_PORT: String(devtools), PT_PROXY_HOST: '127.0.0.1',
-      PT_CDP_FILTER_FILE: FILTER, PT_PROOF_PORT: String(proofPort), PT_BROWSER_CDP_ACCESS: 'restricted', PT_CDP_DOWNLOAD_DIR: join(prof, 'dl') } as Record<string, string>,
-    stdout: 'ignore', stderr: 'inherit',
-  }));
+  startProxy(proxyPort);
   for (let i = 0; i < 100; i++) {
     await Bun.sleep(100);
     if (await fetch(`http://127.0.0.1:${devtools}/json/version`).then((r) => r.ok, () => false)) break;
@@ -97,10 +111,10 @@ afterAll(() => {
 });
 
 type Msg = { id?: number; result?: any; error?: any };
-async function client() {
+async function client(url = PROXY) {
   let w: WebSocket | null = null;
   for (let i = 0; i < 60 && !w; i++) {
-    w = await new Promise<WebSocket | null>((r) => { const x = new WebSocket(PROXY); x.onopen = () => r(x); x.onerror = () => r(null); });
+    w = await new Promise<WebSocket | null>((r) => { const x = new WebSocket(url); x.onopen = () => r(x); x.onerror = () => r(null); });
     if (!w) await Bun.sleep(250);
   }
   if (!w) throw new Error('no connection to the proxy');
@@ -170,4 +184,70 @@ test.skipIf(!run)('the create\'s proof sees the rules: 0 with them, 6 without', 
   const code = await p.exited;
   expect(await new Response(p.stdout).text()).toBe('');
   expect(code).toBe(RULES ? 0 : 6);
+}, 60_000);
+
+/** The first line of the proxy's answer to a WebSocket upgrade (a 503: its policy proof failed). */
+async function upgradeStatus(port: number): Promise<string> {
+  const sock = (await import('node:net')).connect(port, '127.0.0.1');
+  return new Promise((resolve) => {
+    let got = '';
+    sock.on('connect', () => sock.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'));
+    sock.on('data', (d) => { got += d.toString('latin1'); if (got.includes('\r\n')) { sock.destroy(); resolve(got.split('\r\n')[0]); } });
+    sock.on('error', () => resolve('no answer'));
+    sock.on('close', () => resolve(got.split('\r\n')[0] || 'closed'));
+    setTimeout(() => { sock.destroy(); resolve(got.split('\r\n')[0] || 'no answer in 20 s'); }, 20_000);
+  });
+}
+
+// Adversarial review of #4115 (3): the rules flushed and refilled one command at a time left the
+// chain empty under a live jump for about 16 ms; a page connecting every millisecond got through in
+// 19 of 20 reinstalls on Dev. Each family is now one iptables-restore commit.
+test.skipIf(!run || !RULES)('a reinstall of the rules while a page connects to the guest\'s loopback all the time lets no connection through', async () => {
+  lootHits = [];
+  const c = await client();
+  const s = await c.fresh();
+  await c.call('Page.navigate', { url: `${SITE}/` }, s);
+  await Bun.sleep(300);
+  // Eight connection attempts every tick, each refused at once while the rules hold.
+  await c.call('Runtime.evaluate', { expression: `window.__tries=0;setInterval(()=>{for(let i=0;i<8;i++){window.__tries++;`
+    + `fetch('http://127.0.0.1:${loot.port}/window',{mode:'no-cors',cache:'no-store'}).catch(()=>{})}},1);1` }, s);
+  await Bun.sleep(300);
+  let reinstalls = 0;
+  for (let i = 0; i < 20; i++) { if (installRules().exitCode === 0) reinstalls++; await Bun.sleep(50); }
+  await Bun.sleep(300);
+  const tries = (await c.call('Runtime.evaluate', { expression: 'window.__tries', returnByValue: true }, s)).result?.result?.value as number;
+  const through = lootHits.filter((p) => p === '/window').length;
+  console.log('[restricted-net] reinstalls under load:', JSON.stringify({ reinstalls, tries, through }));
+  expect([reinstalls, through]).toEqual([20, 0]);
+  expect(tries).toBeGreaterThan(500);
+  c.close();
+}, 60_000);
+
+// Adversarial review of #4115 (1): a guest that lost its rules (a cold boot from a template whose
+// supervisor installs none, then woken by a client) was served, as no step but the upgrade's state
+// check looked at them. The proxy's own policy proof now needs them too.
+test.skipIf(!run || !RULES)('the proxy\'s own policy proof needs the rules: without them a fresh proxy serves no client; with them back, it does', async () => {
+  const jump = 'OUTPUT -m owner --uid-owner 0 -j PT_RESTRICTED';
+  const drop = Bun.spawnSync(['sh', '-c', `iptables -w -D ${jump} && ip6tables -w -D ${jump}`]);
+  expect(drop.exitCode).toBe(0);
+  let refused = '';
+  try {
+    startProxy(secondProxy);
+    for (let i = 0; i < 50; i++) {
+      await Bun.sleep(100);
+      if (await fetch(`http://127.0.0.1:${secondProxy}/`).then(() => true, () => false)) break;
+    }
+    refused = await upgradeStatus(secondProxy);
+  } finally {
+    expect(installRules().exitCode).toBe(0);
+  }
+  expect(refused).toBe('HTTP/1.1 503 Service Unavailable');
+  // The failed proof is forgotten: the next client proves again, with the rules in, and is served.
+  const c = await client(`ws://127.0.0.1:${secondProxy}/`);
+  const s = await c.fresh();
+  await c.call('Page.navigate', { url: `${SITE}/` }, s);
+  await Bun.sleep(500);
+  expect(await c.text(s)).toBe('a public site');
+  c.close();
 }, 60_000);

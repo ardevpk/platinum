@@ -365,13 +365,24 @@ export const restrictedPolicy = (devtoolsPort: number) => ({
  * the browser user; for that user's OUTPUT, one new TCP connection (SYN) or UDP packet to an
  * address of the guest itself (127.0.0.0/8, ::1 and the guest's own address: iptables addrtype
  * LOCAL) or to link-local (169.254.0.0/16, fe80::/10) is rejected, except to the three loopback
- * ports Chromium legitimately uses: its own DevTools port (the CDP proxy is the same user; a
- * page is kept off it by the policy's URLBlocklist), the proxy forwarder's, and the TLS server of
- * the filter's own policy proof (RESTRICTED_PROOF_PORT). Replies of a
- * server the browser user owns (the CDP proxy answering the watch on loopback) are not new
- * connections and pass. Public and private addresses elsewhere are the host's egress policy's.
- * Idempotent: one chain, flushed and refilled, jumped to once. Exits non-zero when a rule did
- * not go in, which ends the supervisor, or fails the create or the upgrade.
+ * ports Chromium legitimately uses: its own DevTools port (the CDP proxy is the same user and
+ * dials it), the proxy forwarder's, and the TLS server of the filter's own policy proof
+ * (RESTRICTED_PROOF_PORT). The DevTools port stays reachable to page script too: the policy's
+ * URLBlocklist stops only navigations and frames to it, so a page's fetch, img or WebSocket gets
+ * there (a no-cors fetch of /json/version from about:blank: 200, measured on Dev). What keeps page
+ * script from using it is DevTools' own checks and Chromium's: a WebSocket to a DevTools endpoint
+ * is refused for a page's Origin (DevTools' Origin check), a CORS read of /json/version and the
+ * preflight of PUT /json/new fail (CORS), and Local Network Access keeps a public page off loopback.
+ * Replies of a server the browser user owns (the CDP proxy answering the watch on loopback) are not
+ * new connections and pass. Public and private addresses elsewhere are the host's egress policy's.
+ *
+ * One iptables-restore --noflush per family, so each family's rules change in one commit: the
+ * chain is declared (made, or emptied when it is there) and refilled, and the OUTPUT jump added
+ * when it is missing, all in one table replace (legacy) or one transaction (nft). A reinstall on a
+ * guest that has the rules never leaves the chain empty under a live jump (flushed and refilled
+ * one command at a time, a page's connection got through in 19 of 20 reinstalls on Dev).
+ * Idempotent. Exits non-zero when the rules did not go in, which ends the supervisor (after
+ * RESTRICTED_NET_TRIES), or fails the create or the upgrade.
  */
 export const RESTRICTED_NET_CHAIN = 'PT_RESTRICTED';
 export const RESTRICTED_NET_USER = 'kernel';
@@ -381,12 +392,17 @@ export const RESTRICTED_PROOF_PORT: number = (require('./guest/cdp-filter.cjs') 
 const LOOPBACK_PORT_EXEMPT = [CHROMIUM_CDP_PORT, PROXY_FORWARDER_PORT, RESTRICTED_PROOF_PORT];
 export function restrictedNetScript(user: string = RESTRICTED_NET_USER, exempt: readonly number[] = LOOPBACK_PORT_EXEMPT): string {
   const c = RESTRICTED_NET_CHAIN;
-  const rules = (t: string, loop: string, linkLocal: string, ports: readonly number[]) => `${t} -w -N ${c} 2>/dev/null; ${t} -w -F ${c} || exit 1
-${ports.map((p) => `${t} -w -A ${c} -p tcp --syn -d ${loop} --dport ${p} -j RETURN || exit 1\n`).join('')}${t} -w -A ${c} -p tcp --syn -m addrtype --dst-type LOCAL -j REJECT --reject-with tcp-reset || exit 1
-${t} -w -A ${c} -p udp -m addrtype --dst-type LOCAL -j REJECT || exit 1
-${t} -w -A ${c} -p tcp --syn -d ${linkLocal} -j REJECT --reject-with tcp-reset || exit 1
-${t} -w -A ${c} -p udp -d ${linkLocal} -j REJECT || exit 1
-${t} -w -C OUTPUT -m owner --uid-owner ${user} -j ${c} 2>/dev/null || ${t} -w -I OUTPUT 1 -m owner --uid-owner ${user} -j ${c} || exit 1`;
+  const jump = `-m owner --uid-owner ${user} -j ${c}`;
+  const rules = (t: string, loop: string, linkLocal: string, ports: readonly number[]) => {
+    const commit = ['*filter', `:${c} -`,
+      ...ports.map((p) => `-A ${c} -p tcp --syn -d ${loop} --dport ${p} -j RETURN`),
+      `-A ${c} -p tcp --syn -m addrtype --dst-type LOCAL -j REJECT --reject-with tcp-reset`,
+      `-A ${c} -p udp -m addrtype --dst-type LOCAL -j REJECT`,
+      `-A ${c} -p tcp --syn -d ${linkLocal} -j REJECT --reject-with tcp-reset`,
+      `-A ${c} -p udp -d ${linkLocal} -j REJECT`];
+    return `j=; ${t} -w -C OUTPUT ${jump} 2>/dev/null || j='-I OUTPUT 1 ${jump}'
+printf '%s\\n' ${commit.map((l) => `'${l}'`).join(' ')} \${j:+"$j"} COMMIT | ${t}-restore -w --noflush || exit 1`;
+  };
   return `${rules('iptables', '127.0.0.0/8', '169.254.0.0/16', exempt)}\n${rules('ip6tables', '::1/128', 'fe80::/10', [])}\n`;
 }
 /** Succeeds when the rules are in this guest (a reboot from an older template empties them). */
@@ -394,9 +410,14 @@ export const RESTRICTED_NET_CHECK = `iptables -w -C OUTPUT -m owner --uid-owner 
 /** The create's own install, as root, for a guest restored without the create's env (as the policy's). */
 export const restrictedNetCmd = (): string[] => ['sh', '-c', restrictedNetScript(), 'restricted-net'];
 const RESTRICTED_NET_FILE = 'restricted-net.sh';
+/** How many times, half a second apart, the supervisor tries the rules before it gives up. At a cold
+ *  boot their kernel modules (owner, addrtype) load from the pt-kmod disk, which pt-init waits at
+ *  most 3 s for; a slower one would otherwise end the supervisor for good. 15 s, then it ends,
+ *  saying so: no Chromium starts without the rules. */
+export const RESTRICTED_NET_TRIES = 30;
 
 const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
-[ -z "$${CDP_ACCESS_ENV}" ] || sh $R/${RESTRICTED_NET_FILE} || exit 1
+[ -z "$${CDP_ACCESS_ENV}" ] || { t=0; until sh $R/${RESTRICTED_NET_FILE}; do t=$((t + 1)); [ $t -lt ${RESTRICTED_NET_TRIES} ] || { echo "[pt-browser] the restricted network rules did not go in after $t tries; Chromium is not started"; exit 1; }; sleep 0.5; done; }
 `;
 
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
@@ -932,15 +953,20 @@ export const RESTRICTED_UPGRADE_EXIT: Record<number, string> = {
 /**
  * The upgrade in place, one exec under the guest's lock (RESTRICTED_LOCK, flock: released however
  * the exec ends). The filter is already in the guest as `tmpFilter`, a name of this upgrade's own.
- * Under the lock the guest's state is asked again: one another control plane brought up to date
- * meanwhile (this generation or a higher one) is left as it is, and the exec prints "current <g>".
+ * Under the lock the guest's state is asked again, as restrictedStateCmd asks it: one another
+ * control plane brought up to date meanwhile (a higher generation, or this one with this policy
+ * and the network rules in) is left as it is, and the exec prints "current <g>". A guest at this
+ * generation and policy whose rules are gone (a cold boot from a template whose supervisor does
+ * not install them) is stale here too, so the rules go back in (adversarial review of #4115: it
+ * printed "current", was recorded current, and never got them back).
  * Otherwise, always the whole path, whatever was stale: the mark goes first (an upgrade that stops
  * halfway stays stale), then the filter and the policy, the CDP proxy restarted (it loads the
  * filter once), Chromium killed and its stored certificate decisions cleared while it is down
  * (as the browser user; the supervisor waits a second before it starts Chromium again, and the
  * clear is done again should a Chromium be running once it ends), the proof (restrictedCdpProbeCmd:
- * the policy in force, the cookies refused, and this generation answering), once more after a
- * Chromium restart should the policy not be in force yet, and the mark. Prints "upgraded <g>".
+ * the policy in force, the network rules too, the cookies refused, and this generation answering),
+ * once more after a Chromium restart should the policy not be in force yet, and the mark. Prints
+ * "upgraded <g>".
  * Exits RESTRICTED_UPGRADE_EXIT's codes, or 30 + the proof's exit. Once the mark is off, every way
  * out but the recorded generation restarts the CDP proxy too (an EXIT trap): a failure before the
  * proxy's own restart (the filter or the policy not written) leaves no connection open through the
@@ -948,11 +974,11 @@ export const RESTRICTED_UPGRADE_EXIT: Record<number, string> = {
  */
 export function restrictedUpgradeCmd(tmpFilter: string, proveWaitS: number): string[] {
   const chromium = (act: string) => `for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) ${act};; esac; done`;
-  return ['sh', '-c', `mark=$1 want=$2 pol=$3 polJson=$4 tmp=$5 lock=$6 filter=$7 clear=$8 prefs=$9; shift 9; prove=$1 net=$2
+  return ['sh', '-c', `mark=$1 want=$2 pol=$3 polJson=$4 tmp=$5 lock=$6 filter=$7 clear=$8 prefs=$9; shift 9; prove=$1 net=$2 netCheck=$3
 trap 'rm -f "$tmp"' EXIT
 exec 9>"$lock" && flock -w ${RESTRICTED_LOCK_WAIT_S} 9 || exit 20
 g=$(cat "$mark" 2>/dev/null); case "$g" in ""|*[!0-9]*) g=0;; esac
-if [ "$g" -gt "$want" ] || { [ "$g" -eq "$want" ] && [ "$(cat "$pol" 2>/dev/null)" = "$polJson" ]; }; then echo "current $g"; exit 0; fi
+if [ "$g" -gt "$want" ] || { [ "$g" -eq "$want" ] && [ "$(cat "$pol" 2>/dev/null)" = "$polJson" ] && sh -c "$netCheck"; }; then echo "current $g"; exit 0; fi
 rm -f "$mark"
 upgraded=
 restart_proxy() { ${KILL_PROXY}; }
@@ -977,7 +1003,7 @@ printf %s "$want" >"$mark.new" && chmod 644 "$mark.new" && mv -f "$mark.new" "$m
 upgraded=1
 echo "upgraded $want"`, 'restricted-upgrade',
   RESTRICTED_MARK, String(RESTRICTED_GENERATION), RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, tmpFilter, RESTRICTED_LOCK, CDP_FILTER_FILE,
-  CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(proveWaitS)[4], restrictedNetScript()];
+  CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(proveWaitS)[4], restrictedNetScript(), RESTRICTED_NET_CHECK];
 }
 
 /** For a create with cdp_access "restricted", once the filter and the policy are written: the

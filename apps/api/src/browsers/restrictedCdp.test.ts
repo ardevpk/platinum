@@ -7,10 +7,10 @@ import {
   BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, CHROMIUM_START_URL, FINGERPRINT_FLAGS,
   HEADFUL_FINGERPRINT_FLAGS, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, PROFILE_DIR, RESTRICTED_POLICY_FILE, guestFiles,
   restrictedCdpProbeCmd, restrictedPolicy, CLEAR_CERT_DECISIONS_JS, RESTRICTED_GENERATION, RESTRICTED_LOCK, RESTRICTED_MARK, RESTRICTED_POLICY_JSON,
-  RESTRICTED_STATE, RESTRICTED_SWEEP_HELD, RESTRICTED_UPGRADE_EXIT, RESTRICTED_NET_CHECK, RESTRICTED_NET_CHAIN, RESTRICTED_PROOF_PORT, restrictedNetScript, restrictedNetCmd, restrictedMarkCmd, restrictedStateCmd, restrictedSweepRestartCmd, restrictedUpgradeCmd,
+  RESTRICTED_STATE, RESTRICTED_SWEEP_HELD, RESTRICTED_UPGRADE_EXIT, RESTRICTED_NET_CHECK, RESTRICTED_NET_CHAIN, RESTRICTED_NET_TRIES, RESTRICTED_PROOF_PORT, restrictedNetScript, restrictedNetCmd, restrictedMarkCmd, restrictedStateCmd, restrictedSweepRestartCmd, restrictedUpgradeCmd,
 } from './image';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchFlags } from './proxy';
@@ -102,7 +102,7 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
  *  pair here; a change it need not get (a comment, a test seam) only pins the new pair. Either way
  *  it is a decision, not an accident: existing restricted browsers are upgraded in place (a CDP
  *  proxy and Chromium restart) only when the generation moves. */
-const PINNED = { generation: 4, filter: '62f7459c46d9a5417964ce8e07f0d9e256bd196bf17aeb35eb6df2f8911cb104', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+const PINNED = { generation: 4, filter: '4b4c534ab9b7d2ac7e2bf24920f0dd7c5480c3da2eb0ccdb97a19850819c2511', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {
@@ -158,7 +158,9 @@ test('the upgrade asks again under the guest lock: a guest another control plane
     const cmd = restrictedUpgradeCmd(p.tmp, 20);
     expect([cmd[3], cmd[4], cmd[5], cmd[6], cmd[7], cmd[8], cmd[9], cmd[10]]).toEqual(['restricted-upgrade', RESTRICTED_MARK, String(RESTRICTED_GENERATION),
       RESTRICTED_POLICY_FILE, RESTRICTED_POLICY_JSON, p.tmp, RESTRICTED_LOCK, CDP_FILTER_FILE]);
-    const at = cmd.map((a, i) => ({ 4: p.mark, 6: p.policy, 9: p.lock, 10: p.filter } as Record<number, string>)[i] ?? a);
+    // The network rules' check (argv 15) is stood in for: they are in (this machine has none).
+    expect(cmd[15]).toBe(RESTRICTED_NET_CHECK);
+    const at = cmd.map((a, i) => ({ 4: p.mark, 6: p.policy, 9: p.lock, 10: p.filter, 15: 'true' } as Record<number, string>)[i] ?? a);
     const run = () => Bun.spawn(at, { stdout: 'pipe' });
     const g = RESTRICTED_GENERATION;
     writeFileSync(p.filter, 'the guest\'s filter');
@@ -236,7 +238,9 @@ test('the upgrade\'s stale path: mark off, filter and policy in, the proxy and C
   expect(at.every((i) => i >= 0)).toBe(true);
   expect([...at].sort((a, b) => a - b)).toEqual(at);
   // The clear's code and Preferences, then the proof: the in-guest one, which also needs this generation answering.
-  expect([cmd[11], cmd[12], cmd[13], cmd[14]]).toEqual([CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(20)[4], restrictedNetScript()]);
+  expect([cmd[11], cmd[12], cmd[13], cmd[14], cmd[15]]).toEqual([CLEAR_CERT_DECISIONS_JS, `${PROFILE_DIR}/Default/Preferences`, restrictedCdpProbeCmd(20)[4], restrictedNetScript(), RESTRICTED_NET_CHECK]);
+  // Under the lock, "current" needs the rules in too (adversarial review of #4115).
+  expect(script).toContain('[ "$g" -eq "$want" ] && [ "$(cat "$pol" 2>/dev/null)" = "$polJson" ] && sh -c "$netCheck"; }; then echo "current $g"; exit 0; fi');
   expect(cmd[13]).toContain(`const G=${RESTRICTED_GENERATION};`);
   expect(cmd[13]).toContain("method:'Platinum.restrictedGeneration'");
 });
@@ -256,7 +260,7 @@ test('a failed upgrade restarts the CDP proxy once the mark is off: no connectio
     const p = { mark: join(d, 'mark'), policy: join(d, 'policy'), tmp: join(d, 'cdp-filter.cjs.01TEST.new'), lock: join(d, 'lock'), filter: join(d, 'cdp-filter.cjs') };
     const g = RESTRICTED_GENERATION;
     const run = (over: Record<number, string> = {}, env: Record<string, string> = {}) => {
-      const at = restrictedUpgradeCmd(p.tmp, 20).map((a, i) => ({ 4: p.mark, 6: p.policy, 9: p.lock, 10: p.filter, ...over } as Record<number, string>)[i] ?? a);
+      const at = restrictedUpgradeCmd(p.tmp, 20).map((a, i) => ({ 4: p.mark, 6: p.policy, 9: p.lock, 10: p.filter, 15: 'true', ...over } as Record<number, string>)[i] ?? a);
       rmSync(killed, { force: true });
       const r = Bun.spawnSync(at, { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env } });
       return { exit: r.exitCode, killed: existsSync(killed) ? readFileSync(killed, 'utf8').trim().split('\n') : [], mark: existsSync(p.mark) };
@@ -304,57 +308,176 @@ test('the operator\'s sweep restarts a guest\'s CDP proxy only when no upgrade h
 
 // ── the network layer (adversarial review of #4063: a loopback service read by navigating to it) ──
 
-test('the network rules: the browser user, new connections only, to the guest itself and link-local, but its three loopback ports', () => {
-  const script = restrictedNetScript();
+/** iptables, ip6tables and their -restore stood in for, in `d`/bin. A -C of the OUTPUT jump succeeds
+ *  once a restore of that family put the jump in; each restore's input is kept (`commits`); while
+ *  `d`/fail.<tool> exists a restore of that family fails, every time when the file is empty, else
+ *  the number of times it says. Every call is logged (`calls`), and so is `sleep`, which sleeps not. */
+function fakeNetfilter(d: string) {
+  const bin = join(d, 'bin'), log = join(d, 'calls');
+  mkdirSync(bin, { recursive: true });
+  for (const t of ['iptables', 'ip6tables']) {
+    writeFileSync(join(bin, t), `#!/bin/sh
+printf '%s %s\\n' ${t} "$*" >>'${log}'
+case "$*" in *' -C OUTPUT '*) [ -f '${d}/jump.${t}' ]; exit $?;; esac
+exit 0
+`);
+    writeFileSync(join(bin, `${t}-restore`), `#!/bin/sh
+printf '%s-restore %s\\n' ${t} "$*" >>'${log}'
+n=$(ls '${d}' | grep -c '^commit\\.${t}\\.'); f='${d}/commit.${t}.'$n
+cat >"$f"
+if [ -f '${d}/fail.${t}' ]; then
+  left=$(cat '${d}/fail.${t}'); [ -z "$left" ] && exit 4
+  [ "$left" -gt 0 ] && { echo $((left - 1)) >'${d}/fail.${t}'; exit 4; }
+fi
+grep -q '^-I OUTPUT 1 ' "$f" && : >'${d}/jump.${t}'
+exit 0
+`);
+  }
+  writeFileSync(join(bin, 'sleep'), `#!/bin/sh\nprintf 'sleep %s\\n' "$*" >>'${log}'\n`);
+  for (const f of ['iptables', 'ip6tables', 'iptables-restore', 'ip6tables-restore', 'sleep']) chmodSync(join(bin, f), 0o755);
+  return {
+    bin,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } as Record<string, string>,
+    calls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []),
+    commits: (t: string) => readdirSync(d).filter((f) => f.startsWith(`commit.${t}.`)).sort((a, b) => Number(a.split('.').pop()) - Number(b.split('.').pop()))
+      .map((f) => readFileSync(join(d, f), 'utf8').trim().split('\n')),
+  };
+}
+/** What one family's restore commits: the chain declared (made, or emptied when it is there) and filled. */
+const chainCommit = (loop: string, linkLocal: string, ports: number[]) => ['*filter', ':PT_RESTRICTED -',
+  ...ports.map((p) => `-A PT_RESTRICTED -p tcp --syn -d ${loop} --dport ${p} -j RETURN`),
+  '-A PT_RESTRICTED -p tcp --syn -m addrtype --dst-type LOCAL -j REJECT --reject-with tcp-reset',
+  '-A PT_RESTRICTED -p udp -m addrtype --dst-type LOCAL -j REJECT',
+  `-A PT_RESTRICTED -p tcp --syn -d ${linkLocal} -j REJECT --reject-with tcp-reset`,
+  `-A PT_RESTRICTED -p udp -d ${linkLocal} -j REJECT`];
+const V4 = chainCommit('127.0.0.0/8', '169.254.0.0/16', [9222, 18120, 18121]), V6 = chainCommit('::1/128', 'fe80::/10', []);
+const JUMP = '-I OUTPUT 1 -m owner --uid-owner kernel -j PT_RESTRICTED';
+
+test('the network rules: the browser user, new connections only, to the guest itself and link-local, but its three loopback ports; each family in one commit', () => {
   // The exempt ports: Chromium's DevTools port, the proxy forwarder's, the filter's policy proof's.
   expect(RESTRICTED_PROOF_PORT).toBe(18121);
-  for (const p of [9222, 18120, 18121]) expect(script).toContain(`-p tcp --syn -d 127.0.0.0/8 --dport ${p} -j RETURN`);
-  // Nothing else on loopback, and no exemption in v6 (Chromium listens on 127.0.0.1 only).
-  expect([...script.matchAll(/--dport (\d+)/g)].map((m) => m[1])).toEqual(['9222', '18120', '18121']);
-  expect(script).toContain('ip6tables -w -A PT_RESTRICTED -p tcp --syn -m addrtype --dst-type LOCAL -j REJECT --reject-with tcp-reset');
-  expect(script).toContain('-p udp -m addrtype --dst-type LOCAL -j REJECT');
-  expect(script).toContain('-d 169.254.0.0/16');
-  expect(script).toContain('-d fe80::/10');
-  // Only SYN, so a reply of a server the browser user owns (the CDP proxy answering a probe on loopback) passes.
-  expect(script).not.toMatch(/-A PT_RESTRICTED -p tcp -m addrtype/);
-  // For the browser user's OUTPUT, once, and every rule must go in or the script fails.
-  expect(script).toContain('-C OUTPUT -m owner --uid-owner kernel -j PT_RESTRICTED');
-  for (const l of script.trim().split('\n')) expect(l).toMatch(/\|\| exit 1$/);
   expect(RESTRICTED_NET_CHAIN).toBe('PT_RESTRICTED');
-  expect(RESTRICTED_NET_CHECK).toContain('--uid-owner kernel -j PT_RESTRICTED');
-  expect(restrictedNetCmd().slice(0, 2)).toEqual(['sh', '-c']);
+  expect(RESTRICTED_NET_CHECK).toBe('iptables -w -C OUTPUT -m owner --uid-owner kernel -j PT_RESTRICTED 2>/dev/null && ip6tables -w -C OUTPUT -m owner --uid-owner kernel -j PT_RESTRICTED 2>/dev/null');
+  expect(restrictedNetCmd()).toEqual(['sh', '-c', restrictedNetScript(), 'restricted-net']);
+  const d = tmp();
+  try {
+    const nf = fakeNetfilter(d);
+    const run = () => Bun.spawnSync(['sh', '-c', restrictedNetScript()], { env: nf.env }).exitCode;
+    // First install: the chain made and filled and the jump put in, one commit per family. Only SYN,
+    // so a reply of a server the browser user owns (the CDP proxy answering on loopback) passes; no
+    // exemption in v6 (Chromium listens on 127.0.0.1 only).
+    expect(run()).toBe(0);
+    expect([nf.commits('iptables'), nf.commits('ip6tables')]).toEqual([[[...V4, JUMP, 'COMMIT']], [[...V6, JUMP, 'COMMIT']]]);
+    // Again (the create's exec after the supervisor's, an upgrade): emptied and refilled in the same
+    // commit, so the live jump never leads to an empty chain (adversarial review of #4115: flushed
+    // and refilled a rule at a time, 19 of 20 reinstalls let a connection through); no second jump.
+    expect(run()).toBe(0);
+    expect([nf.commits('iptables')[1], nf.commits('ip6tables')[1]]).toEqual([[...V4, 'COMMIT'], [...V6, 'COMMIT']]);
+    // iptables itself is only asked whether the jump is there; every change is a restore that keeps
+    // the rest of the table and waits for the xtables lock.
+    const calls = nf.calls();
+    expect(calls.filter((c) => /^ip6?tables /.test(c)).every((c) => c.endsWith(' -w -C OUTPUT -m owner --uid-owner kernel -j PT_RESTRICTED'))).toBe(true);
+    expect(calls.filter((c) => c.includes('-restore ')).map((c) => c.split(' ').slice(1).join(' '))).toEqual(Array(4).fill('-w --noflush'));
+    // A commit that does not go in fails the script, before the next family is tried.
+    writeFileSync(join(d, 'fail.iptables'), '');
+    expect(run()).toBe(1);
+    expect(nf.commits('ip6tables')).toHaveLength(2);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('a restricted browser\'s supervisor installs the rules before Chromium and the proxy start, and a browser that is not restricted gets none', () => {
+test('a restricted browser\'s supervisor installs the rules before Chromium and the proxy start, tries again for 15 s, and a browser that is not restricted gets none', () => {
+  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('restricted-net.sh'))!;
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
     const f = guestFiles(sup);
     expect(f['restricted-net.sh']).toBe(restrictedNetScript());
     const lines = sup.replace('. $R/display.sh\n', f['display.sh'] ?? '').replace('. $R/hold.sh\n', f['hold.sh']).split('\n');
     const at = lines.findIndex((l) => l.includes('restricted-net.sh'));
-    expect(lines[at]).toBe(`[ -z "$${CDP_ACCESS_ENV}" ] || sh $R/restricted-net.sh || exit 1`);
+    expect(lines[at]).toBe(line);
     expect(at).toBeGreaterThan(lines.findIndex((l) => l.includes('restored from the template image')));
     expect(at).toBeLessThan(lines.findIndex((l) => l.includes('cdp-proxy.js')));
     expect(at).toBeLessThan(lines.findIndex((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile')));
   }
-  // The guest's script, run with iptables and ip6tables stood in for, only for a named restricted env.
+  expect(line.startsWith(`[ -z "$${CDP_ACCESS_ENV}" ] || `)).toBe(true);
+  expect(RESTRICTED_NET_TRIES).toBe(30);
+  // The supervisor's own line, with the guest's script and netfilter stood in for.
   const d = tmp();
   try {
-    const bin = join(d, 'bin'), log = join(d, 'log');
-    mkdirSync(bin);
-    for (const t of ['iptables', 'ip6tables']) { writeFileSync(join(bin, t), `#!/bin/sh\nprintf '%s %s\\n' ${t} "$*" >>'${log}'\n[ "$2" = -C ] && exit 1\nexit 0\n`); chmodSync(join(bin, t), 0o755); }
-    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
-    const file = join(d, 'net.sh');
-    writeFileSync(file, restrictedNetScript());
-    const line = `[ -z "$${CDP_ACCESS_ENV}" ] || sh ${file} || exit 1`;
-    expect(Bun.spawnSync(['sh', '-c', line], { env }).exitCode).toBe(0);
-    expect(existsSync(log)).toBe(false);
-    expect(Bun.spawnSync(['sh', '-c', line], { env: { ...env, [CDP_ACCESS_ENV]: 'restricted' } }).exitCode).toBe(0);
-    const calls = readFileSync(log, 'utf8').trim().split('\n');
-    expect(calls.filter((c) => c.startsWith('iptables ')).length).toBe(11);
-    expect(calls.filter((c) => c.startsWith('ip6tables ')).length).toBe(8);
-    // A rule that does not go in ends the supervisor before Chromium starts.
-    writeFileSync(join(bin, 'iptables'), '#!/bin/sh\n[ "$2" = -A ] && exit 4\nexit 0\n');
-    expect(Bun.spawnSync(['sh', '-c', line], { env: { ...env, [CDP_ACCESS_ENV]: 'restricted' } }).exitCode).toBe(1);
+    const nf = fakeNetfilter(d);
+    const R = join(d, 'run');
+    mkdirSync(R);
+    writeFileSync(join(R, 'restricted-net.sh'), restrictedNetScript());
+    const sup = (env: Record<string, string> = {}) => {
+      const r = Bun.spawnSync(['sh', '-c', line], { env: { ...nf.env, R, ...env } });
+      return { exit: r.exitCode, out: r.stdout.toString().trim() };
+    };
+    const restricted = { [CDP_ACCESS_ENV]: 'restricted' };
+    const count = (what: string) => nf.calls().filter((c) => c.startsWith(what)).length;
+    // Not restricted: nothing.
+    expect(sup()).toEqual({ exit: 0, out: '' });
+    expect(nf.calls()).toEqual([]);
+    // Restricted: in at the first try.
+    expect(sup(restricted)).toEqual({ exit: 0, out: '' });
+    expect([count('iptables-restore'), count('ip6tables-restore'), count('sleep')]).toEqual([1, 1, 0]);
+    // The kernel modules not up yet at a cold boot (the first three tries fail): tried again every half second until in.
+    writeFileSync(join(d, 'fail.iptables'), '3');
+    expect(sup(restricted)).toEqual({ exit: 0, out: '' });
+    expect([count('iptables-restore'), count('ip6tables-restore'), count('sleep 0.5')]).toEqual([5, 2, 3]);
+    // Never in: after RESTRICTED_NET_TRIES the supervisor ends, saying so, before the proxy and Chromium.
+    writeFileSync(join(d, 'fail.iptables'), '');
+    expect(sup(restricted)).toEqual({ exit: 1, out: '[pt-browser] the restricted network rules did not go in after 30 tries; Chromium is not started' });
+    expect([count('iptables-restore'), count('ip6tables-restore'), count('sleep 0.5')]).toEqual([5 + RESTRICTED_NET_TRIES, 2, 3 + RESTRICTED_NET_TRIES - 1]);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// Adversarial review of #4115: under the lock the upgrade looked at the mark and the policy only. A
+// guest at this generation and policy with no rules (a cold boot from a template whose supervisor
+// installs none) printed "current", was recorded current, and never got them back.
+test('the upgrade: this generation and this policy but the rules gone takes the whole path; the rules go back in, and the state check passes after', () => {
+  const d = tmp();
+  try {
+    const nf = fakeNetfilter(d);
+    // The guest's root and browser-user steps do nothing here: pkill, chown, setpriv (the clear),
+    // node (the proof passes).
+    for (const [f, body] of [['pkill', 'exit 1'], ['chown', 'exit 0'], ['setpriv', 'exit 0'], ['node', 'exit 0']]) {
+      writeFileSync(join(nf.bin, f), `#!/bin/sh\nprintf '%s\\n' '${f}' >>'${join(d, 'calls')}'\n${body}\n`);
+      chmodSync(join(nf.bin, f), 0o755);
+    }
+    const procs = join(d, 'procs');
+    mkdirSync(procs);
+    const p = { mark: join(d, 'mark'), policy: join(d, 'policy'), tmp: join(d, 'cdp-filter.cjs.01TEST.new'), lock: join(d, 'lock'), filter: join(d, 'cdp-filter.cjs') };
+    const g = RESTRICTED_GENERATION;
+    const cmd = restrictedUpgradeCmd(p.tmp, 20);
+    // Chromium's processes are looked for in a directory of this test's own, never this machine's /proc.
+    const script = cmd[2].replaceAll('/proc/[0-9]*', `${procs}/[0-9]*`);
+    expect(cmd[2].split('/proc/[0-9]*').length).toBe(4);
+    expect(script).not.toContain(' /proc/');
+    const upgrade = () => {
+      const r = Bun.spawnSync(cmd.map((a, i) => (i === 2 ? script : ({ 4: p.mark, 6: p.policy, 9: p.lock, 10: p.filter } as Record<number, string>)[i] ?? a)), { env: nf.env });
+      return { exit: r.exitCode, out: r.stdout.toString().trim() };
+    };
+    const state = () => {
+      const r = Bun.spawnSync(restrictedStateCmd().map((a, i) => (i === 4 ? p.mark : i === 6 ? p.policy : a)), { env: nf.env });
+      return [r.exitCode, r.stdout.toString().trim()];
+    };
+    writeFileSync(p.mark, String(g)); writeFileSync(p.policy, RESTRICTED_POLICY_JSON);
+    writeFileSync(p.filter, 'this generation\'s filter'); writeFileSync(p.tmp, 'this generation\'s filter');
+    expect(state()).toEqual([RESTRICTED_STATE.policyStale, String(g)]);
+    // A rules commit that fails: exit 26, the mark off (still stale), the proxy restarted.
+    writeFileSync(join(d, 'fail.iptables'), '');
+    expect(upgrade()).toEqual({ exit: 26, out: '' });
+    expect([existsSync(p.mark), nf.calls().filter((c) => c === 'pkill').length]).toEqual([false, 1]);
+    // It goes in: the whole path, the rules in (one commit per family, the jump with them), proven, marked.
+    rmSync(join(d, 'fail.iptables'));
+    writeFileSync(p.mark, String(g)); writeFileSync(p.tmp, 'this generation\'s filter');
+    expect(upgrade()).toEqual({ exit: 0, out: `upgraded ${g}` });
+    expect([nf.commits('iptables').at(-1), nf.commits('ip6tables').at(-1)]).toEqual([[...V4, JUMP, 'COMMIT'], [...V6, JUMP, 'COMMIT']]);
+    expect(readFileSync(p.mark, 'utf8')).toBe(String(g));
+    expect(state()).toEqual([RESTRICTED_STATE.current, String(g)]);
+    // Now current under the lock too: nothing is done.
+    const before = nf.calls().length;
+    writeFileSync(p.tmp, 'this generation\'s filter');
+    expect(upgrade()).toEqual({ exit: 0, out: `current ${g}` });
+    expect(nf.calls().slice(before).filter((c) => !/ -w -C OUTPUT /.test(c))).toEqual([]);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
