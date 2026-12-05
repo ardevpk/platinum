@@ -93,7 +93,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"proxy": {"type": "managed", "country": "US"}}'
 ```
 
-In the dashboard, pick **Residential** under **Network**, and set an **Exit country**.
+In the dashboard's **New browser**, pick a country under **Location**, or **Any country**.
 
 With a `country`, the browser starts only on an exit that is in that country:
 
@@ -132,7 +132,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"web_bot_auth": true}'
 ```
 
-In the dashboard, tick **Sign requests (Web Bot Auth)**.
+In the dashboard's **New browser**, turn on **Web Bot Auth**.
 
 ### Create a signing key
 
