@@ -16,7 +16,7 @@ head -c 4096 /dev/urandom > /tmp/ptfs-bench-4k
 
 t=$(now); for i in $(seq 1 "$SMALL"); do cp /tmp/ptfs-bench-4k "$A/$RUN/small/f$i"; done; s=$(since "$t")
 echo "BENCH small_create_4KiB $(rate "$SMALL" "$s") files/s ($SMALL files in ${s}s as the writer sees it)"
-wait_for "[ -f '$B/$RUN/small/f$SMALL' ]"; s=$(since "$t")
+WAIT_TICKS=12000 wait_for "[ \"\$(ls '$B/$RUN/small' 2>/dev/null | wc -l | tr -d ' ')\" = $SMALL ]"; s=$(since "$t")
 echo "BENCH small_create_until_on_B $(rate "$SMALL" "$s") files/s (from the first create on A until B lists the last, ${s}s)"
 t=$(now); cat "$B/$RUN/small/"* > /dev/null; s=$(since "$t")
 echo "BENCH small_read_cold_4KiB $(rate "$SMALL" "$s") files/s (B, empty cache)"

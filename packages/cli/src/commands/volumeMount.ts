@@ -198,9 +198,11 @@ const unmount = defineCommand({
     const dir = resolve(String(args.dir));
     const state = mountState(dir);
     const pid = readPid(state);
-    const r = process.platform === 'linux' && onPath('fusermount3')
+    let r = process.platform === 'linux' && onPath('fusermount3')
       ? spawnSync('fusermount3', ['-u', dir], { encoding: 'utf8' })
       : spawnSync('umount', [dir], { encoding: 'utf8' });
+    // an NFS mount on Linux (--nfs) is not FUSE's to unmount
+    if (r.status !== 0 && process.platform === 'linux') r = spawnSync('umount', [dir], { encoding: 'utf8' });
     if (r.status !== 0 && !(pid && !alive(pid))) {
       throw new CliError(`could not unmount ${dir}: ${(r.stderr || r.stdout || '').trim()}`, 'close programs using it (lsof +D DIR) and try again');
     }

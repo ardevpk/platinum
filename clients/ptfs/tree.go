@@ -268,6 +268,8 @@ func (t *Tree) repathLocked(n *Node, p, stamp string) {
 	if stamp != pendingStamp {
 		n.at = stamp // its bytes are at the new path from the move on
 	}
+	// a listing older than the move must not drop it from its new path
+	n.local = maxStamp(n.local, stamp)
 	for _, c := range n.kids {
 		t.repathLocked(c, path.Join(p, c.name), stamp)
 	}

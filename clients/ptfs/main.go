@@ -208,8 +208,15 @@ func mountCmd(args []string) {
 	}
 	cancel()
 	if writable {
-		// Whatever is still pending is saved before exiting.
-		if n := v.FlushAll(); n > 0 {
+		// Whatever is still pending is saved before exiting, retried for
+		// up to two minutes (a rate limit or a network blip passes).
+		n := v.FlushAll()
+		for wait, deadline := time.Second, time.Now().Add(2*time.Minute); n > 0 && time.Now().Before(deadline); wait = min(2*wait, 15*time.Second) {
+			logf("%d file(s) not saved yet; retrying in %s", n, wait)
+			time.Sleep(wait)
+			n = v.FlushAll()
+		}
+		if n > 0 {
 			logf("%d file(s) could not be saved; their bytes were not uploaded", n)
 			os.Exit(1)
 		}
@@ -267,10 +274,20 @@ func mountNFS(ctx context.Context, v *Volume, dir, label string, started func())
 	logf("mounted %s on %s (NFS loopback on port %s, %s)", label, dir, p, modeWord(v))
 	started()
 	done := make(chan struct{})
-	onSignal(func() {
-		_ = exec.Command("umount", dir).Run()
-		close(done)
-	})
+	// Exit only once the unmount took: a ptfs that exits under a busy mount
+	// leaves a dead NFS mount that hangs whatever touches it.
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		for range ch {
+			if out, err := exec.Command("umount", dir).CombinedOutput(); err != nil {
+				logf("cannot unmount %s yet (%s); close what uses it and signal again", dir, strings.TrimSpace(string(out)))
+				continue
+			}
+			close(done)
+			return
+		}
+	}()
 	// An outside `umount` ends the mount too.
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()

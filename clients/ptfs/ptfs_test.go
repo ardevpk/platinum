@@ -622,3 +622,40 @@ func TestSigV4Encoding(t *testing.T) {
 		t.Fatalf("query %s", got)
 	}
 }
+
+func TestFolderRenameSurvivesAnOlderListing(t *testing.T) {
+	f := newFakeVol("sharedfs")
+	f.Set("/d/a.txt", "a")
+	v, a := mountFake(t, f, live)
+	stale, entries, _ := a.List(t.Context(), "") // before the rename
+	if err := v.Rename(v.tree.Root, "d", v.tree.Root, "e", false); err != nil {
+		t.Fatal(err)
+	}
+	v.tree.Apply(stale, entries)
+	if v.tree.Lookup("/e/a.txt") == nil {
+		t.Fatal("an older listing dropped a renamed folder's file")
+	}
+	if got := readAll(t, v, "/e/a.txt"); got != "a" {
+		t.Fatalf("read %q", got)
+	}
+}
+
+func TestFailedUnlinkKeepsPendingWrites(t *testing.T) {
+	f := newFakeVol("sharedfs")
+	f.Set("/a.txt", "old")
+	v, _ := mountFake(t, f, Options{Live: true, Writable: true}) // NFS-style: uploads when idle
+	h, _ := v.Open(v.tree.Lookup("/a.txt"), true, true)
+	h.WriteAt([]byte("new"), 0)
+	h.Release()
+	f.roKey = true // the remove is refused
+	if err := v.Unlink(v.tree.Root, "a.txt"); err == nil {
+		t.Fatal("unlink succeeded with the remove refused")
+	}
+	f.roKey = false
+	if v.FlushAll() != 0 {
+		t.Fatal("flush failed")
+	}
+	if got, _ := f.Get("/a.txt"); got != "new" {
+		t.Fatalf("the write was dropped: volume has %q", got)
+	}
+}

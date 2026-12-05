@@ -68,7 +68,7 @@ type Volume struct {
 	kickCh    chan struct{}
 	onChange  func([]Change) // a front end's cache invalidation
 
-	lastBlk atomic.Int64 // the block last read, to spot a sequential reader
+	lastBlk sync.Map // a large file's cache key -> *atomic.Int64, the block last read (a sequential reader reads ahead further)
 
 	Fetches   atomic.Int64 // requests for content
 	FetchedB  atomic.Int64
@@ -94,7 +94,8 @@ type wbuf struct {
 	excl    bool      // created with O_EXCL: the upload must not replace
 	mtimeMs int64     // an mtime set here, carried by the upload
 	retryAt time.Time
-	err     error // the last upload's failure, reported once by flush
+	err     error  // the last upload's failure, reported once by flush
+	version string // the version its bytes started from or were uploaded as
 }
 
 // Options configure a Volume.
@@ -241,7 +242,8 @@ func (v *Volume) readClean(a Attr, dest []byte, off int64) (int, error) {
 		}
 		// read ahead: one block, or four while the reads are sequential
 		ahead := int64(1)
-		if v.lastBlk.Swap(blk) == blk-1 {
+		last, _ := v.lastBlk.LoadOrStore(key, new(atomic.Int64))
+		if prev := last.(*atomic.Int64).Swap(blk); prev == blk-1 || prev == blk {
 			ahead = 4
 		}
 		for nb := blk + 1; nb <= blk+ahead && nb*blockSize < a.Size; nb++ {
@@ -272,7 +274,7 @@ func (v *Volume) fetch(a Attr, off, n int64) ([]byte, error) {
 	if err != nil && a.Version != "" && codeOf(err) == "read_point_gone" {
 		var etag string
 		b, etag, err = v.api.Read(v.ctx, "", a.Path, off, n)
-		if err == nil && etag != "" && etag != a.Version {
+		if err == nil && etag != a.Version { // no ETag: the bytes cannot be told to be that version
 			v.kick()
 			return nil, syscall.ESTALE
 		}
@@ -364,6 +366,11 @@ func (v *Volume) Open(n *Node, write, trunc bool) (*Handle, error) {
 	}
 	n.wmu.Lock()
 	defer n.wmu.Unlock()
+	// read again under the lock: an upload that just finished moved the
+	// version, and the write-back must start from the bytes it uploaded
+	if a = v.tree.Attr(n); a.Gone {
+		return nil, syscall.ENOENT
+	}
 	if err := v.writeBackLocked(n, a, trunc); err != nil {
 		return nil, err
 	}
@@ -379,7 +386,7 @@ func (v *Volume) writeBackLocked(n *Node, a Attr, trunc bool) error {
 			return err
 		}
 		os.Remove(f.Name()) // nothing outside this process needs its name
-		wb := &wbuf{f: f}
+		wb := &wbuf{f: f, version: a.Version}
 		if !trunc && a.Size > 0 {
 			if err := v.copyInto(f, a); err != nil {
 				f.Close()
@@ -534,7 +541,7 @@ func (v *Volume) flushLocked(n *Node) error {
 	size := wb.size
 	var w *Written
 	err := errNoMultipart
-	if size > multipartMin {
+	if size > multipartMin && o.Cond == "" { // an exclusive create needs the PUT's condition
 		w, err = v.api.PutMultipart(v.ctx, a.Path, size, func(off, n int64) io.Reader { return io.NewSectionReader(wb.f, off, n) }, o)
 	}
 	if errors.Is(err, errNoMultipart) {
@@ -553,6 +560,7 @@ func (v *Volume) flushLocked(n *Node) error {
 	v.Uploads.Add(1)
 	v.UploadedB.Add(size)
 	wb.dirty, wb.newFile, wb.excl, wb.mtimeMs, wb.retryAt, wb.err = false, false, false, 0, time.Time{}, nil
+	wb.version = w.Version
 	v.tree.Update(n, func(n *Node) {
 		n.version, n.at, n.local = w.Version, w.Stamp, w.Stamp
 		if n.size != size {
@@ -574,7 +582,9 @@ func (v *Volume) dropLocked(n *Node) {
 	delete(v.dirty, n)
 	v.dmu.Unlock()
 	a := v.tree.Attr(n)
-	if !a.Gone && a.Version != "" && a.Size == wb.size && a.Size <= wholeFileMax {
+	// only as the version these bytes are: a refresh may have moved the
+	// node to another machine's write since
+	if !a.Gone && a.Version != "" && a.Version == wb.version && a.Size == wb.size && a.Size <= wholeFileMax {
 		b := make([]byte, wb.size)
 		if k, _ := wb.f.ReadAt(b, 0); int64(k) == wb.size {
 			_ = writeAtomic(v.keyOf(a), b)
@@ -765,18 +775,19 @@ func (v *Volume) Unlink(parent *Node, name string) error {
 		return syscall.EISDIR
 	}
 	n.wmu.Lock()
-	neverSaved := discardLocked(n)
-	n.wmu.Unlock()
+	defer n.wmu.Unlock()
+	neverSaved := n.localOnly || (n.wb != nil && n.wb.newFile)
 	stamp := ""
 	if !neverSaved {
 		w, err := v.api.Remove(v.ctx, a.Path, false)
 		if err != nil && errnoOf(err) != syscall.ENOENT {
-			return err
+			return err // its unsaved changes stay pending
 		}
 		if w != nil {
 			stamp = w.Stamp
 		}
 	}
+	discardLocked(n)
 	v.tree.Remove(n, stamp)
 	return nil
 }
@@ -875,17 +886,33 @@ func (v *Volume) Rename(oldParent *Node, oldName string, newParent *Node, newNam
 		v.tree.Move(n, newParent, newName, pendingStamp)
 		return nil
 	}
+	// A file is held from its last upload to its move in the tree, so no
+	// upload can land at the old path after the server moved it.
+	if !a.IsDir() {
+		n.wmu.Lock()
+		err := v.flushLocked(n)
+		if err == nil {
+			err = v.moveLocked(n, a, newParent, np, newName, noReplace)
+		}
+		n.wmu.Unlock()
+		if err == nil && dst != nil {
+			dst.wmu.Lock()
+			discardLocked(dst)
+			dst.wmu.Unlock()
+		}
+		return err
+	}
 	if err := v.flushTree(n); err != nil {
 		return err
 	}
+	return v.moveLocked(n, a, newParent, np, newName, noReplace)
+}
+
+// moveLocked moves n on the volume, then in the tree.
+func (v *Volume) moveLocked(n *Node, a Attr, newParent *Node, np Attr, newName string, noReplace bool) error {
 	w, err := v.api.Move(v.ctx, a.Path, path.Join(np.Path, newName), !noReplace)
 	if err != nil {
 		return err
-	}
-	if dst != nil {
-		dst.wmu.Lock()
-		discardLocked(dst)
-		dst.wmu.Unlock()
 	}
 	v.tree.Move(n, newParent, newName, w.Stamp)
 	return nil
