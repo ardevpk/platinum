@@ -30,7 +30,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `country` | the proxy's country, else the exit IP's country, else `US` | ISO 3166-1 alpha-2. Picks the languages and the timezone. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. |
+| `country` | [where the address is](#match-the-place-to-the-address), else `US` | ISO 3166-1 alpha-2. Picks the languages and the timezone. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. |
 | `timezone` | the country's | IANA timezone, such as `Europe/Berlin`. |
 | `locale` | the country's first language | BCP 47 locale, such as `de-DE`. |
 | `platform` | the profile's pinned platform, else `linux` | `linux` (the browser's real OS), `windows` or `mac`. See [Pick a platform](#pick-a-platform). |
@@ -65,6 +65,17 @@ The user agent, client hints, screen, GPU and speech voices match the platform y
 
 A create without `platform` presents the profile's pinned platform, else the default. `GET /v1/browsers/limits` returns the default as `default_platform`.
 
+### Match the place to the address
+
+Sites compare the browser's timezone and languages with where its IP address is. Unless you name a `country`, `timezone` or `locale`, the fingerprint is placed where the address is.
+
+- Behind a proxy, the country is the proxy's `country`, else the exit IP's. The timezone is the exit's zone in that country, as the exit-IP lookup finds it: a `US` exit in New York presents `America/New_York`. The create answer's `proxy.timezone` is the zone the page runs in.
+- When the lookup finds no zone in that country, the timezone does not move. A browser from a saved profile keeps the zone that proxy's exit last had for the profile. Any other browser keeps the zone it was drawn in.
+- With no proxy, only the timezone moves, to the main zone of the country the region's hosts are in, such as `America/New_York` for `us-east`. The languages stay US English. Hosts in more than one country leave a US desktop.
+- A browser from a saved profile with no proxy is a US desktop in every region, so the profile is the same machine wherever it runs.
+
+A fingerprint that names a place keeps it. With `"fingerprint": false`, the timezone and languages follow the proxy's exit.
+
 ## Route through your own proxy
 
 Route a browser through your own HTTP, HTTPS or SOCKS5 proxy by passing `proxy` with a `server`.
@@ -94,7 +105,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | --- | --- |
 | `server` | `http://`, `https://` or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`. |
 | `username`, `password` | At most 255 bytes each. |
-| `country` | ISO 3166-1 alpha-2. Sets only the timezone and languages; your proxy picks the exit. Without it, they follow the country of the exit IP. |
+| `country` | ISO 3166-1 alpha-2. Sets only the languages and the country the timezone is in; your proxy picks the exit. Without it, they follow the country of the exit IP. The timezone is the exit's zone in that country. |
 
 - Your proxy is reached from inside the browser's sandbox, so it must be reachable from the internet.
 - The proxy resolves hostnames. Chromium resolves none itself.
@@ -127,13 +138,18 @@ With a `country`, the browser starts only on an exit that is in that country:
 - An exit in another country is dropped. The browser moves to a new exit and checks again, up to three exits. If none is in the country, the create fails with `proxy_exit_country_mismatch`.
 - An exit no lookup can place is asked once more. If it is still unplaced, the create fails with `proxy_exit_unverified`. Retry after the `Retry-After` seconds.
 - An exit that answers no request fails the create with `proxy_exit_unreachable`. Create the browser again to get a new exit.
-- Each new exit adds about a second. The whole check takes at most 40 seconds.
+- Each new exit adds about a second. The whole check, DNS over HTTPS included, takes at most 10 seconds; past that the create fails with `proxy_exit_unreachable`.
 
 Without a `country`, any exit is accepted.
 
 Browsers started from one [saved profile](browsers-profiles.md) share one exit in each country, so sites see the same machine arrive from the same address. They keep it while the provider does and while it is in the `country`. A browser that finds the profile's exit elsewhere moves to a new one, and the profile's next browsers start on that new exit. If it finds none in the country, the profile's next browser starts on exits it did not try. An exit the lookups cannot place is kept once, so a short lookup outage does not move the profile's address.
 
-The managed proxy is billed per GiB, like [the residential proxy for sandboxes](billing.md). It needs an organization that has bought credits. It carries ports 80 and 443. Hosts on its default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
+The managed proxy is billed per GiB, like [the residential proxy for sandboxes](billing.md). It needs an organization that has bought credits.
+
+- It carries ports 80 and 443. The browser's sandbox sends nothing else but DNS queries to `1.1.1.1` and `8.8.8.8`, so a page on another port, such as `http://example.com:8080`, does not load.
+- It has no bypass list: `github.com` and `*.platinum.dev` go through the exit too. Only requests to the Platinum API connect directly.
+- Chromium resolves hostnames over DNS over HTTPS through the exit, with Cloudflare's and Google's resolvers. It works while the exit reaches either one. A DNS leak test sees those resolvers at the exit's address.
+- Platinum is rolling the port and DNS rules out host by host. A browser on a host that runs an older host agent can still reach other ports and resolvers from the sandbox's own address.
 
 > **Tip:** Name the [region](regions.md) nearest your proxy's exit country with `region`, if your organization has one. Every page request travels from the browser to the exit and back, so a browser far from its exit pays the distance on each round trip. Measured on Dev: from eu-west, the first navigation took 1.9 s through a US exit and 0.55 s through a French one.
 
@@ -324,7 +340,7 @@ A failed create leaves no browser behind.
 | `signing_key_limit` | 409 | Your organization holds 20 signing keys. Delete a retired one first. |
 | `solve_captchas_rate_limited` | 429 | Your organization created 20 browsers with `solve_captchas` in the last hour in this region. Retry after the `Retry-After` seconds. |
 | `browser_init_failed` | 500 | The CAPTCHA solver could not be set up in the browser. Create it again. |
-| `proxy_unreachable` | 502 | Your proxy could not be reached, or refused the connection. |
-| `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. Create the browser again. |
+| `proxy_unreachable` | 500 | Your proxy could not be reached, or refused the connection. |
+| `proxy_exit_unreachable` | 500 | The managed proxy's exit answers no request, reaches neither DNS over HTTPS resolver, or was not confirmed within 10 seconds. Create the browser again. Browsers from one saved profile share its exit until the provider replaces it: create one again later, or without `profile_id`. |
 | `proxy_exit_country_mismatch` | 502 | The managed proxy found no exit in the requested `country` after three exits. Create the browser again, or ask for another country. |
 | `proxy_exit_unverified` | 503 | The lookups could not place the managed proxy's exit, asked twice. Retry after the `Retry-After` seconds. |

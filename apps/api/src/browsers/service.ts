@@ -12,7 +12,7 @@ import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, asc, count, desc, eq, inArray, isNotNull, isNull, like, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes, templates } from '../db/schema';
+import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
@@ -24,7 +24,9 @@ import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
 import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
 import { browserUsage, usageWanted } from './usage';
-import { publicRegionForDatacenter } from '../regions';
+import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter, resolveRegionToDatacenters } from '../regions';
+import { GENERAL_POOL } from '../hostPools';
+import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
@@ -35,14 +37,17 @@ import {
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
-  SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
+  DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
 } from './image';
 import {
-  checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, withViewport,
+  checkFingerprintInput, countryPlace, countryZones, fingerprintEnv, fingerprintFor, FingerprintInputError, machineFor, parseMachine, SUPPORTED_COUNTRIES, viewportEnv, viewportError, withViewport,
   type Fingerprint, type FingerprintInput, type Machine, type Viewport,
 } from './fingerprint';
 import type { Geo } from './geo';
-import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import {
+  EXIT_ADVICE, PROFILE_EXIT_ADVICE, applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream,
+  type Follow, type ProxyRequest, type ResolvedProxy,
+} from './proxy';
 import { attachedView, type AttachedExtension } from './extensions';
 import { installExtensions } from './extensionsGuest';
 import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
@@ -83,16 +88,25 @@ export class BrowserError extends Error {
   constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
+// The browser API never answers 502 or 504: the edge in front of the API (Cloudflare) swaps those
+// bodies for its own page, so a client read 'error code: 502' instead of the code and the reason
+// (Dev 2026-12-03, a create with an unreachable proxy). A failure on our side is a 500 with its code.
 const initFailed = (why: string) => new BrowserError(500, 'browser_init_failed', `browser failed to start: ${why}`);
 // A sandbox-layer refusal (quota, credits, limits) reaches the caller with its own status and code.
 const passthrough = (res: { status: number; body: any }) =>
-  new BrowserError(res.status, String(res.body?.code ?? 'sandbox_error'), String(res.body?.error ?? `sandbox request failed (${res.status})`));
+  new BrowserError(res.status === 502 || res.status === 504 ? 500 : res.status, String(res.body?.code ?? 'sandbox_error'),
+    String(res.body?.error ?? `sandbox request failed (${res.status})`));
 
 /** Why a browser is `unresponsive`: its sandbox runs, Chromium does not answer. */
 const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browser restarts by itself '
   + 'within a minute, and the tabs that were open may be lost; retry shortly.';
 /** How long a caller waits before asking again after NOT_ANSWERING. */
 const NOT_ANSWERING_RETRY_S = 5;
+
+/** A browser handed out before Chromium first answered (a restored create) whose Chromium has
+ *  not answered yet: inside the create's own Chromium wait it is still starting, not stuck. */
+const stillStarting = (b: Row, now: number) =>
+  !b.chromiumAnsweredAt && !!b.readyAt && now - b.readyAt.getTime() < CDP_READY_TIMEOUT_MS;
 
 /** The one place status is decided: the browser's own markers first, then its sandbox's
  *  state, then (when the caller asked the guest) whether Chromium answers. A failed create is
@@ -108,7 +122,11 @@ function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { 
   // The sandbox deleted behind the browser's back takes the profile with it.
   if (!sbx || sbx.deletedAt || sbx.state === 'deleted') return { status: 'deleted', lastError: b.lastError };
   switch (sbx.state) {
-    case 'running': return cdpAnswers ? { status: 'running', lastError: null } : { status: 'unresponsive', lastError: NOT_ANSWERING };
+    case 'running':
+      if (cdpAnswers) return { status: 'running', lastError: null };
+      // Nothing restarted: Chromium is still coming up. Once it has answered, or the wait is
+      // over, a Chromium that does not answer is unresponsive.
+      return stillStarting(b, now) ? { status: 'starting', lastError: null } : { status: 'unresponsive', lastError: NOT_ANSWERING };
     case 'stopping': case 'archiving': return { status: 'pausing', lastError: null };
     case 'stopped': case 'archived': return { status: 'paused', lastError: null };
     case 'failed-start': return { status: 'failed', lastError: b.lastError ?? 'the browser sandbox failed to start' };
@@ -121,8 +139,9 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId, headful: kindOfTemplate(sbx?.template) === 'headful',
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
-    // Its maximum run time (limits.ts): when a running browser is paused, or deleted, by it.
-    ...lifetimeView(sbx, status),
+    // Its maximum run time (limits.ts): when a running browser is paused, or deleted, by it. A
+    // handed-out browser whose Chromium is still starting runs, so its clock does too.
+    ...lifetimeView(sbx, status === 'starting' && b.readyAt ? 'running' : status),
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
     // The org's own key it signs with; null = the platform's key (or not signing).
@@ -160,13 +179,23 @@ function cdpAnswering(sandboxId: string): Promise<boolean> {
   });
 }
 
+/** Chromium answered: from now on a probe that gets no answer means `unresponsive` (deriveStatus).
+ *  Written once per browser; a later answer finds it set. */
+async function markAnswered(id: string): Promise<void> {
+  await db.update(browsers).set({ chromiumAnsweredAt: new Date() })
+    .where(and(eq(browsers.id, id), isNull(browsers.chromiumAnsweredAt)));
+}
+
 /** The view a single read returns: a browser whose sandbox runs is asked whether Chromium
  *  answers (one exec into the guest), so a dead server shows as `unresponsive`, not `running`.
  *  A list never asks: one exec per row would make it slow. */
 async function checkedView(b: Row, sbx: Sbx) {
   const v = view(b, sbx);
   if (v.status !== 'running' || !b.sandboxId) return v;
-  return await cdpAnswering(b.sandboxId) ? v : view(b, sbx, false);
+  if (!await cdpAnswering(b.sandboxId)) return view(b, sbx, false);
+  // Best effort: a read is never failed by it.
+  if (!b.chromiumAnsweredAt) await markAnswered(b.id).catch(() => {});
+  return v;
 }
 
 async function load(auth: AuthCtx, id: string): Promise<{ row: Row; sbx: Sbx }> {
@@ -189,10 +218,13 @@ const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, qu
 
 // ── template ────────────────────────────────────────────────────────────────
 
+/** The template a create runs on. Its region is the one a create that names none inherits. */
+type BrowserTemplate = { id: string; name: string; region: string | null };
+
 // Each kind (image.ts BROWSER_KINDS) has its own template and its own earlier recipes; the
 // prefixes do not overlap, so one kind's template never serves the other's create.
 async function currentTemplate(kind: BrowserKind) {
-  const [t] = await db.select({ id: templates.id, state: templates.state }).from(templates)
+  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -201,8 +233,8 @@ async function currentTemplate(kind: BrowserKind) {
 // The newest ready template of an earlier recipe of this kind (the name carries the recipe,
 // image.ts), the image before this one included. The current one is not ready
 // when this is asked, so any ready browser template of the kind is an older one.
-async function previousTemplate(kind: BrowserKind): Promise<{ id: string; name: string } | null> {
-  const [t] = await db.select({ id: templates.id, name: templates.name }).from(templates)
+async function previousTemplate(kind: BrowserKind): Promise<BrowserTemplate | null> {
+  const [t] = await db.select({ id: templates.id, name: templates.name, region: templates.region }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.state, 'ready'), or(...BROWSER_KINDS[kind].prefixes.map((p) => like(templates.name, `${p}%`)))))
     .orderBy(desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -352,10 +384,10 @@ function templateUnavailable(auth: AuthCtx, kind: BrowserKind, failure: { id: st
 // the home region (its leader normally started it at boot), and a create nothing serves waits.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
-async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<{ id: string; name: string }> {
+async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<BrowserTemplate> {
   const name = BROWSER_KINDS[kind].template;
   const t = await currentTemplate(kind);
-  if (t?.state === 'ready') return { id: t.id, name };
+  if (t?.state === 'ready') return { id: t.id, name, region: t.region };
   if (!t) void startUpgradeBuild(kind);
   const previous = await previousTemplate(kind);
   if (previous && !needsCurrent) return previous;
@@ -410,6 +442,10 @@ async function proxyListening(sandboxId: string, exitHold = false): Promise<bool
     return (r?.exit_code ?? 1) === 0;
   } catch { return false; }
 }
+
+const SANDBOX_GONE = 'the browser sandbox was deleted';
+const browserMarkedDeleted = async (id: string): Promise<boolean> =>
+  Boolean((await db.select({ d: browsers.deletedAt }).from(browsers).where(eq(browsers.id, id)).limit(1))[0]?.d);
 
 /** The CDP proxy lets clients through: no exit hold remains (image.ts exitReleaseCmd, idempotent). */
 async function releaseExitHold(sandboxId: string): Promise<void> {
@@ -490,7 +526,7 @@ async function checkThenRelease(
     await Promise.race([
       exitStep(id, sandboxId, proxy, opts, false),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new BrowserError(502, 'proxy_exit_unreachable',
+        timer = setTimeout(() => reject(new BrowserError(500, 'proxy_exit_unreachable',
           `proxy: the residential exit was not checked within ${capS} s. Create the browser again for a new exit`)), EARLY_CHECK.capMs);
       }),
     ]);
@@ -540,13 +576,28 @@ async function waitCdp(sandboxId: string, deadline: number, stop?: AbortSignal):
   if (stop?.aborted) throw new Error(ABANDONED);
   const wait = waitForCdp((cmd, timeoutMs) => execInvm(sandboxId, cmd, timeoutMs), deadline,
     { log: (msg) => console.warn(`[browsers] ${sandboxId}: ${msg}`) });
-  if (!stop) return wait;
-  // Its client left (initialize): the wait stops now; the probe in flight ends by its own deadline.
   wait.catch(() => {});
-  let onAbort = () => {};
+  // A sandbox that is gone or no longer running will not answer: say so now, not after the whole
+  // wait (a browser deleted mid-create held its create 90 s, then the edge cut it: e2e 2026-12-03,
+  // 3 of 3). Its client gone (initialize): the wait stops now too. The probe in flight ends by its
+  // own deadline.
+  let done = false, onAbort = () => {};
   const aborted = new Promise<never>((_, reject) => { onAbort = () => reject(new Error(ABANDONED)); });
-  stop.addEventListener('abort', onAbort, { once: true });
-  try { await Promise.race([wait, aborted]); } finally { stop.removeEventListener('abort', onAbort); }
+  stop?.addEventListener('abort', onAbort, { once: true });
+  const watched = (async (): Promise<never> => {
+    for (;;) {
+      await Bun.sleep(Math.max(1000, CDP_PROBE_INTERVAL_MS));
+      if (done) return new Promise<never>(() => {});
+      const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes)
+        .where(eq(sandboxes.id, sandboxId)).limit(1);
+      if (done) return new Promise<never>(() => {});
+      if (!s || s.deletedAt || s.state === 'deleted') throw new Error(SANDBOX_GONE);
+      if (s.state !== 'running') throw new Error(`the browser sandbox is ${s.state}`);
+    }
+  })();
+  watched.catch(() => {});
+  try { await Promise.race([wait, aborted, watched]); }
+  finally { done = true; stop?.removeEventListener('abort', onAbort); }
 }
 
 /** `p`, or a rejection once `at` passes, whichever comes first. */
@@ -812,15 +863,28 @@ export async function createBrowser(
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
-// of Chromium on it (none for a quick managed proxy whose switches came with the env). Its refusal (a bad password, an unreachable proxy) fails the create
+// of Chromium on it (none for a managed proxy whose switches came with the env, unless the exit's
+// zone moves the identity). Its refusal (a bad password, an unreachable proxy) fails the create
 // with its own code; the browser is cleaned up either way.
 // With a fingerprint the timezone and languages are the fingerprint's (every layer of it agrees),
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
-// that named no place, on a proxy whose country was not known before the check, is drawn again
-// for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
+// that named no place is drawn again for the exit's country and timezone (`follow`), so the whole
+// identity says where the exit is: the proxy's country when it gives one, the lookup's zone in it.
+/** Whether the browser's sandbox was made from a saved profile (the browser_profile_id its create
+ *  wrote), so it shares that profile's residential exit (residentialGrants.ts browserProfileOf). */
+async function startedFromProfile(sandboxId: string): Promise<boolean> {
+  const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  const m = r?.metadata as { browser_profile_id?: unknown } | null | undefined;
+  return typeof m?.browser_profile_id === 'string' && m.browser_profile_id !== '';
+}
+
 async function setUpProxy(auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, opts: ExitOptions, launch: boolean): Promise<void> {
   try { await exitStep(id, sandboxId, proxy, opts, launch); }
-  catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
+  catch (e) {
+    const err = e instanceof BrowserError && e.code === 'proxy_exit_unreachable' && await startedFromProfile(sandboxId)
+      ? new BrowserError(e.status, e.code, e.message.replace(EXIT_ADVICE, PROFILE_EXIT_ADVICE)) : e;
+    await failAndClean(auth, id, (err as Error).message); throw err instanceof BrowserError ? err : initFailed((err as Error).message);
+  }
 }
 
 /**
@@ -834,7 +898,11 @@ type ExitOptions = {
   /** The fingerprint owns the timezone and languages (proxy.ts applyProxy opts.geo false). */
   readonly fingerprinted: boolean;
   /** A fingerprint with no place, drawn again for the exit's (proxy.ts applyProxy opts.follow). */
-  readonly follow: ((geo: Geo) => Fingerprint | null) | undefined;
+  readonly follow: Follow | undefined;
+  /** The fingerprint as drawn, and whether the caller named its place: with a fingerprint and no
+   *  place of the caller's, the page runs the fingerprint's zone, which reads show (exitStep). */
+  readonly fp?: Fingerprint | null;
+  readonly ownPlace?: boolean;
   /** A managed proxy with a country: moves the sandbox to another exit when the check finds it
    *  elsewhere (proxy.ts managedExit, exitSession.ts rotateResidentialSession). */
   readonly rotate?: (sandboxId: string) => Promise<void>;
@@ -854,7 +922,96 @@ async function exitStep(id: string, sandboxId: string, proxy: ResolvedProxy, opt
   const applied = await applyProxy(sandboxId, proxy, {
     geo: !opts.fingerprinted, follow: opts.follow, launch, rotate: rotate && (() => rotate(sandboxId)), sticky: opts.sticky ?? false,
   });
-  await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
+  // With the fingerprint on and no place of the caller's, the page runs the fingerprint's zone,
+  // redrawn at the exit or as drawn: the answer's timezone is that zone, never a country's main
+  // zone the lookup did not name.
+  const pageZone = opts.fp && !opts.ownPlace ? (applied.fingerprint ?? opts.fp).timezone : null;
+  const shown = pageZone ? { ...applied, geo: { ...applied.geo, timezone: pageZone } } : applied;
+  await db.update(browsers).set({ proxy: proxyView(proxy, shown), updatedAt: new Date() }).where(eq(browsers.id, id));
+}
+
+/** One proxy session's remembered exit: its IP, its zone, and when it was last written (epoch seconds). */
+type ExitZone = { ip: string; tz: string; at?: number };
+/** Sessions a profile remembers at most. Each custom host:port is its own session, so without a cap
+ *  a profile rotating through a proxy list would grow the row (and its replication, and every read
+ *  of it) without end. */
+const EXIT_ZONES_MAX = 16;
+/** A session whose zone is unchanged is written again only this often, to keep its `at` fresh for
+ *  eviction without a global write on every create. */
+const EXIT_ZONE_REFRESH_S = 24 * 3600;
+const validZone = (tz: unknown): tz is string => {
+  if (typeof tz !== 'string') return false;
+  try { checkFingerprintInput({ timezone: tz }); return true; } catch { return false; }
+};
+
+/** The proxy session a profile's exit belongs to, which keys its remembered zone. A managed exit
+ *  is kept per (org, profile, requested country) (residentialGrants.ts); a custom proxy is its type,
+ *  host and port (hashed, never its credentials) and requested country. Not the country the exit
+ *  lands in: a run that names no country, or another proxy, exiting in the same country would
+ *  otherwise overwrite this session's zone. */
+function exitSessionKey(proxy: ResolvedProxy, country: string): string {
+  if (proxy.type === 'managed') return `managed:${country}`;
+  const where = createHash('sha256').update(`${proxy.upstream.host.toLowerCase()}:${proxy.upstream.port}`).digest('hex').slice(0, 16);
+  return `custom:${where}:${country}`;
+}
+
+/** The zone one proxy session's exit last had for a profile's browsers (browser_profiles
+ *  exit_zones, keyed by exitSessionKey). Only that entry is read (`exit_zones -> key`), so a map of
+ *  any size costs one entry. Null when there is none, it is not a zone, or the read fails. */
+async function profileExitZone(auth: AuthCtx, profileId: string, session: string): Promise<ExitZone | null> {
+  try {
+    const [r] = await dbGlobal.select({ z: sql<unknown>`${browserProfiles.exitZones} -> ${session}::text` }).from(browserProfiles)
+      .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId))).limit(1);
+    const z = r?.z as { ip?: unknown; tz?: unknown; at?: unknown } | null | undefined;
+    if (!z || typeof z !== 'object' || typeof z.ip !== 'string' || !validZone(z.tz)) return null;
+    return { ip: z.ip, tz: z.tz, ...(typeof z.at === 'number' && Number.isFinite(z.at) ? { at: z.at } : {}) };
+  } catch (e) {
+    console.warn('[browsers] reading a profile\'s exit zone:', (e as Error).message);
+    return null;
+  }
+}
+
+/** Remembers the zone a profile's exit had, for its next browser whose lookup fails, and keeps the
+ *  map at EXIT_ZONES_MAX sessions in the same statement: this session, then the managed ones, then
+ *  the custom ones, each newest first by `at`. So a custom session is evicted before a managed one,
+ *  and the oldest first. A map already over the cap is trimmed by its next write. A failed write
+ *  costs only that memory, never the create. */
+async function rememberExitZone(auth: AuthCtx, profileId: string, session: string, exit: ExitZone): Promise<void> {
+  const entry = JSON.stringify({ [session]: { ip: exit.ip, tz: exit.tz, at: Math.floor(Date.now() / 1000) } });
+  try {
+    await dbGlobal.update(browserProfiles)
+      .set({
+        exitZones: sql`(
+          SELECT coalesce(jsonb_object_agg(kept.k, kept.v), '{}'::jsonb) FROM (
+            SELECT e.k, e.v FROM jsonb_each(coalesce(${browserProfiles.exitZones}, '{}'::jsonb) || ${entry}::jsonb) AS e(k, v)
+            ORDER BY (e.k = ${session}::text) DESC, (e.k LIKE 'managed:%') DESC,
+              (CASE WHEN e.v->>'at' ~ '^[0-9]{1,12}$' THEN (e.v->>'at')::bigint ELSE 0 END) DESC, e.k
+            LIMIT ${EXIT_ZONES_MAX}
+          ) AS kept
+        )`,
+      })
+      .where(and(eq(browserProfiles.id, profileId), eq(browserProfiles.orgId, auth.orgId)));
+  } catch (e) {
+    console.warn('[browsers] remembering a profile\'s exit zone:', (e as Error).message);
+  }
+}
+
+/** The country a browser with no proxy appears to be in: its region's (regions.ts
+ *  egressCountryForRegion), from the ready general-pool hosts of the region's datacenters, the ones
+ *  its sandbox create may land on (a browser names no dedicated pool). One small read of the hosts
+ *  table; a failed read leaves only the region's override and its listed datacenters to go on. */
+async function regionEgressCountry(publicRegion: string | null): Promise<string | null> {
+  if (!publicRegion) return null;
+  const dcs = resolveRegionToDatacenters(publicRegion);
+  if (!dcs?.length) return egressCountryForRegion(publicRegion);
+  try {
+    const rows = await db.select({ region: hosts.region, zone: hosts.zone }).from(hosts)
+      .where(and(inArray(hosts.region, dcs), eq(hosts.state, 'ready'), eq(hosts.pool, GENERAL_POOL)));
+    return egressCountryForRegion(publicRegion, rows);
+  } catch (e) {
+    console.warn('[browsers] reading the hosts for the egress country:', (e as Error).message);
+    return egressCountryForRegion(publicRegion);
+  }
 }
 
 // The extensions go in once the sandbox runs and before Chromium is handed out: their files, the
@@ -907,7 +1064,7 @@ export function drawFingerprint(seed: string, kind: BrowserKind, fin: Fingerprin
 }
 
 async function initialize(
-  auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
+  auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null, machine: Required<Machine> | null = null, gone?: AbortSignal,
 ) {
   // Its client left (createBrowser): the browser is deleted at once, and the waits below stop.
@@ -927,7 +1084,7 @@ async function initialize(
 }
 
 async function initializeSteps(
-  auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
+  auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null, wbaToken: string | null, machine: Required<Machine> | null, gone: AbortSignal | undefined,
 ) {
   let sandboxId: string | null = null;
@@ -946,10 +1103,28 @@ async function initializeSteps(
     // default platform, so every browser started from it is the same machine; a browser without
     // one is its own (createBrowser, fingerprint.ts machineFor). Only the current recipe's guest
     // reads the fingerprint's env: no machine, no fingerprint.
-    // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
+    // A fingerprint that names no place (no country, timezone or locale) is put where the page
+    // will see its address. Behind a proxy: in the proxy's country, then redrawn at the exit's zone
+    // once the check finds it (`follow`, below). With no proxy, only the timezone moves, to the
+    // zone of the country its region's hosts are in (regionEgressCountry); the languages stay US
+    // English, which agents want and which is common with a European zone. A profile's browser
+    // with no proxy keeps the US default: a profile stores no country, and the machine it signed
+    // in as must not change with the region a browser of it lands in.
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}), ...(machine ? { platform: machine.platform } : {}) };
-    const proxyCountry = proxy?.country?.toUpperCase();
-    if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
+    const placeNamed = !!(fpIn.country || fpIn.timezone || fpIn.locale);
+    const proxyCountry = proxy?.country?.toUpperCase() ?? null;
+    if (!placeNamed && input.fingerprint !== false) {
+      if (proxy) {
+        if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry)) fpIn.country = proxyCountry;
+      } else if (!input.profileId) {
+        // The region the sandbox create lands in: the one asked for, else the template's, else this
+        // control plane's (sandboxes.ts effectiveRegion and landingRegion, which this mirrors).
+        const egress = await regionEgressCountry(landingRegionFor(
+          normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION));
+        const zone = egress ? countryPlace(egress)?.timezone : undefined;
+        if (zone) fpIn.timezone = zone;
+      }
+    }
     // Camouflage wave 3 (browsers.camo_wave3, per org): the draw, Chromium's switches and the init
     // script of a browser created with it on (image.ts CAMO_ENV); off, all three as they always were.
     const camo = browserCamoWave3(auth.orgId);
@@ -962,21 +1137,40 @@ async function initializeSteps(
       return kind !== 'headful' && input.viewport ? withViewport(drawn, input.viewport) : drawn;
     };
     const fp = machine ? draw(fpIn) : null;
-    // No place named by the caller or known from the proxy: the exit's, once the check finds it.
-    const follow = fp && !fpIn.country && !fpIn.timezone && !fpIn.locale
-      ? (geo: Geo) => geo.country && SUPPORTED_COUNTRIES.includes(geo.country)
-        ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
-        : null
+    // No place named by the caller: the exit's, once the check finds it. A proxy's country picks
+    // the country (geo.ts launchGeo keeps it over the lookup's), and the lookup the zone inside it,
+    // so a US proxy whose exit is in New York presents America/New_York, not a zone drawn for the US.
+    // The zone moves only on the lookup's word: with none (a failed lookup, or a zone outside the
+    // country), a profile keeps the zone its exit last had (exit_zones; the same IP when the lookup
+    // gave one), anyone else the zone it was drawn with. Same IP, cookies and a new zone is a strong
+    // bot signal. The memory is per proxy session (exitSessionKey), so only a proxy that names a
+    // country has one. No follow where nothing can move: a proxy country of one zone (or one the
+    // fingerprint does not know) settles the identity at create.
+    const canMove = !proxyCountry || countryZones(proxyCountry).length > 1;
+    const exitKey = proxy && proxyCountry ? exitSessionKey(proxy, proxyCountry) : null;
+    const keptExit = fp && !placeNamed && canMove && input.profileId && exitKey ? await profileExitZone(auth, input.profileId, exitKey) : null;
+    const seen: { exit?: ExitZone } = {};
+    const follow: Follow | undefined = fp && !placeNamed && canMove
+      ? (geo, lookup) => {
+        if (!geo.country || !SUPPORTED_COUNTRIES.includes(geo.country)) return null;
+        const found = lookup?.country === geo.country && geo.timezone && lookup.timezone === geo.timezone ? geo.timezone : null;
+        if (found && lookup?.ip && exitKey) seen.exit = { ip: lookup.ip, tz: found };
+        const zone = found ?? (keptExit && (!lookup?.ip || lookup.ip === keptExit.ip) ? keptExit.tz : null);
+        const next = draw({ ...fpIn, country: geo.country, ...(zone ? { timezone: zone } : {}) });
+        // Nothing changes: no redraw, and Chromium keeps the identity it started with.
+        return JSON.stringify(next) === JSON.stringify(fp) ? null : next;
+      }
       : undefined;
-    exitOpts = { fingerprinted: fp !== null, follow };
+    exitOpts = { fingerprinted: fp !== null, follow, fp, ownPlace: placeNamed };
     const restricted = input.cdp_access === 'restricted';
-    // A managed proxy with the fingerprint on and the place known (no follow): the identity is
-    // settled before the browser starts, and all a proxy changes for Chromium is two constant
+    // A managed proxy with the fingerprint on: all a proxy changes for Chromium is two constant
     // switches (proxy.ts launchFlags). They ride on the create's env (image.ts LAUNCH_FLAGS_ENV),
     // so Chromium starts with them: no launch file, no restart (1 s of the supervisor's loop plus a
     // Chromium start), and the browser takes the restored path. The exit is still checked before
-    // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
-    const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
+    // the create answers. Chromium restarts only when the exit's zone moves the identity (`follow`
+    // redraws it); a place known at create, a country of one zone, or an exit in the zone drawn
+    // keeps it as it started. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
+    const quickProxy = proxy?.type === 'managed' && fp !== null;
     // A managed exit outside the country asked for is moved on from (exitSession.ts). A browser from
     // a profile starts on the exit its profile last kept in this country, and the exit it ends on
     // is the profile's from then on. One that found no exit in the country leaves the profile past
@@ -1002,8 +1196,15 @@ async function initializeSteps(
         throw e;
       }
       if (sticky && (session !== startSession || start.unverified > 0)) await recordProfileExitSession(auth.orgId, input.profileId!, exitCountry!, session);
+      // The zone the exit had into the profile's memory when it is new (exit_zones).
+      const exit = seen.exit;
+      const same = keptExit && exit && keptExit.ip === exit.ip && keptExit.tz === exit.tz
+        && (keptExit.at ?? 0) > Date.now() / 1000 - EXIT_ZONE_REFRESH_S;
+      if (exit && exitKey && input.profileId && !same) await rememberExitZone(auth, input.profileId, exitKey, exit);
     };
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
+    // A managed proxy's DNS-over-HTTPS policy is written by the supervisor before Chromium first
+    // starts when the env names it (image.ts DOH_ENV), and by the proxy step before its restart.
     // console_events in the env as well, so every start and resume of the box keeps it.
     const baseEnv: Record<string, string> = {
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
@@ -1014,6 +1215,7 @@ async function initializeSteps(
       // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
       // the guest focuses the start page, presses like a mouse and starts headful Chromium sooner.
       ...(human ? { [HUMAN_ENV]: '1' } : {}),
+      ...(proxy?.type === 'managed' ? { [DOH_ENV]: '1' } : {}),
     };
     // A live image (liveImage.ts): the same browser from a template whose image holds Chromium
     // already running, for a create in a live class while browsers.live_image is on for the org.
@@ -1021,7 +1223,7 @@ async function initializeSteps(
     const live = await liveTemplateFor(auth.orgId, baseEnv, liveEligible({
       kind, current: template.name === BROWSER_KINDS[kind].template, fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
-      extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy,
+      extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
       guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo || human,
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
@@ -1080,9 +1282,13 @@ async function initializeSteps(
     // listens: its Chromium starts as
     // the restore ends, and the proxy holds a client's upgrade until Chromium answers and the
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
-    // guest whose host did not write the create's env (image.ts captureHold). The CDP probe still
-    // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
-    // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
+    // guest whose host did not write the create's env (image.ts captureHold). No CDP probe runs
+    // beside it: its answer was never read, and a second node in the guest, holding an upgrade on
+    // the proxy, took CPU from the Chromium that is starting (its first answer 48-73 ms later, p50,
+    // Dev guests with a warm page cache, 2026-12-03). Until a read's own probe gets an answer
+    // (checkedView marks Chromium answered), a read shows such a browser `starting` (deriveStatus).
+    // Anything else, or a restored guest whose proxy does not listen in time, waits for Chromium as
+    // before. A restricted browser waits too: its filter goes in first.
     // A profile step marked early (the state loader: its script waits for Chromium inside the guest,
     // profileGuest.ts connect) runs below on the restored path too, so writing the state and starting
     // the script overlap Chromium's start; the create still answers only once loaded. Any other step
@@ -1095,10 +1301,9 @@ async function initializeSteps(
     // one with no proxy does, and its exit check finishes after the answer (finishAfterAnswer). The
     // proxy holds every client from before the answer until the check releases it. Not with a
     // profile to load: that create answers after its exit check, as with the flag off.
-    answerEarly = restorable && !input.prepare && !input.profileId && proxy?.type === 'managed' && browserAnswerAtRestoreOn(auth.orgId);
+    answerEarly = restorable && !input.prepare && !input.profileId && !follow && proxy?.type === 'managed' && browserAnswerAtRestoreOn(auth.orgId);
     const restored = restorable && await proxyListening(sid, answerEarly);
     if (restored) {
-      void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
       // The exit check runs while Chromium starts; a dead exit still fails the create.
       if (proxy && !answerEarly) await proxyStep(sid, false);
     } else {
@@ -1155,9 +1360,11 @@ async function initializeSteps(
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
     // Answered before the exit check: ready (readyAt) once finishAfterAnswer has released the hold.
+    // Every create but a restored one has seen Chromium answer by now (chromiumAnsweredAt); a
+    // restored one's mark is a read's probe's (checkedView), never overwritten here.
     if (!answerEarly) {
       const now = new Date();
-      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
+      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored ? {} : { chromiumAnsweredAt: now }) })
         .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
       if (readied.length) await recordBrowserEvent(id, 'browser.ready', 'running');
     }
@@ -1169,6 +1376,12 @@ async function initializeSteps(
     // Its client left: initialize deletes it (abandon), not as a failure.
     if (gone?.aborted) throw e;
     if (e instanceof BrowserError) throw e;
+    // A sandbox deleted under the create (the CDP wait saw it gone) is a DELETE in flight: it
+    // removes the sandbox, then marks the browser. Wait for that mark briefly, so the create
+    // answers 404 'deleted while it was starting' rather than a failed start.
+    if ((e as Error).message === SANDBOX_GONE) {
+      for (let i = 0; i < 20 && !(await browserMarkedDeleted(id)); i++) await Bun.sleep(150);
+    }
     if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
     const why = (e as Error).message;
     if (await failAndClean(auth, id, why)) throw initFailed(why);
@@ -1303,7 +1516,7 @@ async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: '
   const why = step === 'write' ? 'the restricted CDP filter could not be written into the browser'
     : 'the browser\'s CDP could not be proven restricted';
   await failAndClean(auth, id, why);
-  throw new BrowserError(502, 'browser_cdp_restrict_failed', why);
+  throw new BrowserError(500, 'browser_cdp_restrict_failed', why);
 }
 
 /** A ready browser the create could not hand out this time; it stays, and a retry gets it. */
@@ -1326,7 +1539,7 @@ async function startSigner(sandboxId: string, token: string): Promise<void> {
     const r = await execInvm(sandboxId, wbaReadyCmd(WBA_READY_WAIT_S), WBA_READY_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
     ok = (r?.exit_code ?? 1) === 0;
   } catch { /* reported below */ }
-  if (!ok) throw new BrowserError(502, 'browser_web_bot_auth_failed', 'request signing could not be started in the browser');
+  if (!ok) throw new BrowserError(500, 'browser_web_bot_auth_failed', 'request signing could not be started in the browser');
 }
 
 // Same key again: the same browser with a fresh URL, the same failure, or
@@ -1334,7 +1547,8 @@ async function startSigner(sandboxId: string, token: string): Promise<void> {
 async function replay(auth: AuthCtx, b: Row) {
   const { row, sbx } = await load(auth, b.id);
   const v = await checkedView(row, sbx);
-  if (v.status === 'starting') throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is still running; retry shortly');
+  // Starting after it was handed out (Chromium not answering yet) is a made browser: a URL works.
+  if (v.status === 'starting' && !row.readyAt) throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is still running; retry shortly');
   if (!row.readyAt && v.status === 'failed') {
     await failAndClean(auth, row.id, v.last_error ?? INTERRUPTED);
     throw initFailed(v.last_error ?? INTERRUPTED);
@@ -1446,7 +1660,14 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   try {
     await waitReady(sid, res.status === 200 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS);
   } catch (e) {
-    throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
+    // Its machine did not come back (failed-start): the browser is failed, not 'still running'.
+    const now = await loadView(auth, id).catch(() => null);
+    if (now?.status === 'failed') {
+      throw new BrowserError(500, 'browser_failed', `the browser failed while resuming (${(e as Error).message}). `
+        + 'Delete it and create a new one; a saved profile keeps its logins.');
+    }
+    throw new BrowserError(500, 'browser_not_ready', `browser resumed but is not ready yet: ${(e as Error).message}. `
+      + 'It stays running; call get and connect when it is running.');
   }
   // A pause that kept memory resumes the recorder under the pause's hold: it records again at once.
   // An active handoff with block "all" is held first, so nothing it covers is recorded in between;
@@ -1458,6 +1679,8 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   // A maximum run time counts from here, as on a create, not from the resume call: the start
   // claim restarted it (lifetimeKey.ts clockRestartSql), but the wait for Chromium is no time to use.
   if (sbx?.lifetime) await restartClock(sid);
+  // Chromium answered: a browser paused before its first answer has one now.
+  if (!row.chromiumAnsweredAt) await markAnswered(id).catch(() => {});
   const v = await loadView(auth, id);
   await recordBrowserEvent(id, 'browser.resumed', v.status);
   return withCdp(v, await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
@@ -1481,7 +1704,10 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   // has no hold, and a client could reach it before its create is done: still refused.
   if (status === 'starting' && sid && sbx?.state === 'running' && await exitState(sid) === 'held') return mintCdp(auth, sid, ttlS);
   if (status === 'unresponsive') throw new BrowserError(503, 'browser_not_ready', last_error!, NOT_ANSWERING_RETRY_S);
-  if (!['running', 'paused', 'pausing', 'resuming'].includes(status)) {
+  // Starting after the create handed it out: Chromium is still coming up, and the guest's CDP
+  // proxy holds a client's upgrade until it answers (guest/cdp-proxy.cjs), so the URL works.
+  const handedOut = status === 'starting' && !!row.readyAt;
+  if (!handedOut && !['running', 'paused', 'pausing', 'resuming'].includes(status)) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${status}`);
   }
   return mintCdp(auth, sid, ttlS);
@@ -1496,7 +1722,8 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
     if (s?.state === 'running') await finishRecording(row, 'deleted');
   }
   // Always sweep the sandboxes, even for a browser already marked deleted: a
-  // repeated DELETE is how a leftover sandbox gets removed.
+  // repeated DELETE is how a leftover sandbox gets removed. Swept first, so a sweep that
+  // fails leaves the browser undeleted for the expiry sweep's next pass to retry.
   await deleteSandboxes(auth, row);
   if (!row.deletedAt) {
     const now = new Date();

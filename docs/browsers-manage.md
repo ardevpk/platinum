@@ -35,7 +35,7 @@ Each browser carries `started_in_ms`: how long its create took, from the request
 
 | Status | Meaning |
 | --- | --- |
-| `starting` | Being created. |
+| `starting` | Being created, or created and Chromium has not answered yet. |
 | `running` | Ready for connections. |
 | `unresponsive` | Running, but Chromium does not answer. It restarts by itself within about a minute. |
 | `pausing` | Pause in progress. |
@@ -45,6 +45,8 @@ Each browser carries `started_in_ms`: how long its create took, from the request
 | `deleted` | Deleted. |
 
 A create that fails leaves nothing behind. Its sandbox is deleted, and the browser is not in `list` or its `total`. `get` by id still reads it as `failed`, with `last_error`. If that cleanup itself fails, the `failed` browser stays in `list`. Delete it to finish the cleanup.
+
+A create can return a browser before its Chromium answers. Until Chromium first answers, for up to 90 seconds, `get` shows `starting`. Connect anyway: `cdp-url` works, and a connection waits for Chromium. Once Chromium has answered, or after those 90 seconds, a browser that does not answer shows as `unresponsive`.
 
 A browser whose sandbox is deleted through the sandbox API shows as `deleted`.
 
@@ -497,4 +499,5 @@ An idle pause, a resume on connect, and a Chromium restart send no browser event
 | `browser_recording_hold_failed` | 502 | A handoff with `block: "all"` on a [recorded](browsers-recordings.md) browser, and the recording could not be paused. The handoff was not started. |
 | `sandbox_deleting` | 409 | The browser is being deleted at the end of its `max_duration_minutes`. |
 | `browser_not_ready` | 503 | Chromium is not answering, or a `solve_captchas` browser could not stop its solver for a handoff. Retry after the `Retry-After` seconds. |
-| `browser_not_ready` | 504 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |
+| `browser_not_ready` | 500 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |
+| `browser_failed` | 500 | `resume` could not bring the browser back: it is `failed`. Delete it and create a new one. A saved profile keeps its logins. |

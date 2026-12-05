@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import {
-  CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, effectiveTypeOf, fingerprintEnv, fingerprintFor, heapLimitFor, siteFigures,
+  CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, countryZones, effectiveTypeOf, fingerprintEnv, fingerprintFor, heapLimitFor, siteFigures,
   HEADLESS_FRAME_HEIGHT, VIEWPORT_LIMITS, viewportEnv, viewportError, withViewport,
 } from './fingerprint';
 import { GL } from './webglProfile';
@@ -195,6 +195,15 @@ test('a viewport outside what headless Chromium draws is refused, and said why',
   expect(viewportError({ width: 390, height: 844 })).toContain('viewport.width');
   expect(viewportError({ width: 1280, height: 4000 })).toContain('viewport.height');
   expect(viewportError({ width: 1280.5, height: 720 })).toContain('integer');
+});
+
+test('countryZones: the zones a country is drawn from; one zone settles every fingerprint of it', () => {
+  expect(countryZones('de')).toEqual(['Europe/Berlin']);
+  expect(countryZones('US')).toEqual(['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles']);
+  expect(countryZones('XX')).toEqual([]);
+  // A browser behind a proxy of a one-zone country needs no redraw at the exit (browsers/service.ts):
+  // every seed draws that zone.
+  for (const seed of ['brw_a', 'brw_b', 'bpf_c']) expect(fingerprintFor(seed, { country: 'FR' }).timezone).toBe('Europe/Paris');
 });
 
 test("navigator.connection: Chromium's effective type for the RTT, and its figures per site, the profile's own", () => {

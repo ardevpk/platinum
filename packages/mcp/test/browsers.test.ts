@@ -177,6 +177,29 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('a starting browser (created, Chromium not answering yet) connects without saying it restarted', async () => {
+    // The API mints for a browser a create handed out before its Chromium answered; the guest
+    // holds the connection until Chromium does.
+    const cdp = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('no', { status: 400 }); },
+      websocket: { message(ws, m) { const { id } = JSON.parse(String(m)); ws.send(JSON.stringify({ id, result: {} })); } },
+    });
+    const m = routeMock([
+      { method: 'GET', path: '/v1/browsers/brw_s', respond: () => ({ json: row({ id: 'brw_s', status: 'starting' }) }) },
+      { method: 'POST', path: '/v1/browsers/brw_s/cdp-url', respond: () => ({ json: { cdp_url: `ws://127.0.0.1:${cdp.port}/?t=SECRET-cdp-token-123`, expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000 });
+    try {
+      const notes: string[] = [];
+      const link = await pool.link(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }), 'brw_s', notes);
+      expect(link.conn.closed).toBe(false);
+      expect(m.countPath('POST', '/cdp-url')).toBe(1);
+      expect(notes).toEqual(['browser brw_s was still starting; connected once Chromium answered']);
+      expect(notes.join(' ')).not.toMatch(/restart|tabs/);
+    } finally { pool.closeAll(); cdp.stop(true); }
+  });
+
   it('pause and resume answer "already" instead of a bare 409; delete of a missing browser is success', async () => {
     const { c, call } = await server([
       { method: 'POST', path: '/v1/browsers/brw_1/pause', respond: () => ({ status: 409, json: { error: 'browser is not running', code: 'browser_not_running' } }) },

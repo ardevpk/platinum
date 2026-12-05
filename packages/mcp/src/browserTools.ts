@@ -128,7 +128,7 @@ function browserErrorText(e: unknown, browserId?: string): string {
       return `The browser image is still being built on this server (503). Wait a minute and create again. ${e.message}`;
     }
     if (e.code === 'browser_init_failed') {
-      return `Chromium did not become ready, and Platinum cleaned the browser up (502). Create it again; `
+      return `Chromium did not become ready, and Platinum cleaned the browser up (500). Create it again; `
         + `if it keeps failing, the browser service is degraded. ${e.message}`;
     }
     if (e instanceof PlatinumTimeoutError) {
@@ -606,7 +606,7 @@ export function registerBrowserTools(
           + 'Driving it again wakes it.'),
       region: z.string().min(1).max(64).optional().describe("Region, e.g. 'fr-par'. Omit for the default."),
       country: z.string().length(2).optional()
-        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else the exit's, else US."),
+        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else the exit's (with the exit's timezone); with no proxy, US English in the timezone of the browser's region."),
       proxy: z.union([
         z.object({
           type: z.literal('managed'),

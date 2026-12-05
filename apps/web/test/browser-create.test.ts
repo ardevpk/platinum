@@ -459,7 +459,10 @@ test('the location warns when the exit has no fingerprint locale data, naming th
   assert.equal(noLocaleNote({ network: 'direct', managedCountry: exit }), '');
   // The API's own default and order (apps/api/src/browsers/fingerprint.ts and service.ts initialize).
   assert.match(read('../../api/src/browsers/fingerprint.ts'), new RegExp(`const DEFAULT_COUNTRY = '${FINGERPRINT_DEFAULT_COUNTRY}';`));
-  assert.match(read('../../api/src/browsers/service.ts'), /if \(proxyCountry && SUPPORTED_COUNTRIES\.includes\(proxyCountry\) && !fpIn\.country && /);
+  // The proxy's country goes into the fingerprint only when the caller named no place of its own.
+  const svc = read('../../api/src/browsers/service.ts');
+  assert.match(svc, /const placeNamed = !!\(fpIn\.country \|\| fpIn\.timezone \|\| fpIn\.locale\);/);
+  assert.match(svc, /if \(!placeNamed && input\.fingerprint !== false\) \{\s*if \(proxy\) \{\s*if \(proxyCountry && SUPPORTED_COUNTRIES\.includes\(proxyCountry\)\) fpIn\.country = proxyCountry;/);
   const src = read('../app/dashboard/NewBrowserPanel.tsx');
   assert.match(src, /const noTable = noLocaleNote\(form\);/);
   assert.doesNotMatch(src, /presents a US desktop/);

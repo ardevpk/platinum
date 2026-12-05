@@ -345,8 +345,8 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
       + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
       + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. '
-      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
-      + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable. '
+      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. '
+      + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. '
       + 'A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, '
       + 'up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
       + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.',
@@ -1776,12 +1776,14 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   BrowserLimits: {
     type: 'object',
-    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, in this region. A browser is a sandbox '
-      + 'of browser_size, so its limit is the pool every sandbox create is checked against.',
+    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, and how many more a create '
+      + 'would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.',
     properties: {
       running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
-      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running.' },
-      available: { type: 'integer', description: 'Browsers that fit now, beside everything the organization runs (its sandboxes included).' },
+      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running: the organization\'s ceiling, not a promise that the region has room for them.' },
+      available: { type: 'integer', description: 'Browsers a create would place now: what the pool has room for beside everything the organization runs '
+        + '(its sandboxes included), and no more than the region\'s machines can take, each browser whole on one machine. 0 while no machine has room '
+        + 'for one browser, however much room the pool or the region has in total.' },
       browser_size: ref('BrowserSize'),
       pool: ref('BrowserPoolUse'),
       default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
@@ -1955,7 +1957,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
           + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
           + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
-          + '502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
+          + '500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
       },
       console_events: {
         type: 'boolean', default: false,
@@ -1974,7 +1976,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           {
             type: 'object', additionalProperties: false,
             properties: {
-              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: the proxy\'s country, else the exit country a lookup through the proxy finds; else US.' },
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit\'s timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser\'s region reaches the internet from (us-east: America/New_York).' },
               timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
               locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
               platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'The operating system the browser presents. Default: the profile\'s pinned platform (BrowserProfile.fingerprint), else the installation\'s default (GET /v1/browsers/limits default_platform, linux). Given here, it wins for this browser and does not change the profile\'s pin. With windows or mac the fonts and text rendering stay Linux\'s, which fingerprint checkers that compare them with the OS flag.' },

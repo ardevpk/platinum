@@ -2269,7 +2269,7 @@ export interface components {
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -3786,13 +3786,13 @@ export interface components {
             egress: number;
             residential: number;
         };
-        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
+        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, and how many more a create would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
         BrowserLimits: {
             /** @description Browsers whose sandbox runs now; the same count as the list's X-Total-Running header. */
             running: number;
-            /** @description Browsers the pool fits with nothing else running. */
+            /** @description Browsers the pool fits with nothing else running: the organization's ceiling, not a promise that the region has room for them. */
             max_running: number;
-            /** @description Browsers that fit now, beside everything the organization runs (its sandboxes included). */
+            /** @description Browsers a create would place now: what the pool has room for beside everything the organization runs (its sandboxes included), and no more than the region's machines can take, each browser whole on one machine. 0 while no machine has room for one browser, however much room the pool or the region has in total. */
             available: number;
             browser_size: components["schemas"]["BrowserSize"];
             pool: components["schemas"]["BrowserPoolUse"];
@@ -5887,7 +5887,7 @@ export interface operations {
                     /** @description Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world ("world": "MAIN"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one. */
                     extensions?: string[];
                     /**
-                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
+                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
                      * @default full
                      * @enum {string}
                      */
@@ -5899,7 +5899,7 @@ export interface operations {
                     console_events?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
-                        /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */
+                        /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit's timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser's region reaches the internet from (us-east: America/New_York). */
                         country?: string;
                         /** @description IANA timezone, over the country's. */
                         timezone?: string;

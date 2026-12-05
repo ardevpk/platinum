@@ -516,7 +516,7 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
       }),
       h('p', { className: 'ui-help' }, form.identity === 'off'
         ? 'Plain Chromium, for a client that applies a fingerprint of its own.'
-        : 'One consistent desktop Chrome, the same machine for every browser from one profile. Its country follows Location.'),
+        : 'One consistent desktop Chrome, the same machine for every browser from one profile. Its country follows Location and its timezone the exit’s; with no proxy, US English in the timezone of where the browser runs.'),
       form.identity === 'custom' && h('div', { className: 'nb-grid nb-sub' },
         field('fpCountry', 'Country', h(NativeSelect, { id: fid('fpCountry'), className: 'w-full', value: form.fpCountry, onChange: (e) => set({ fpCountry: e.target.value }) },
           [['', 'Follow Location'], ...countriesByName().map((c) => [c, countryLabel(c)])].map(([v, l]) => h('option', { key: v, value: v }, l)))),

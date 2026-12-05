@@ -133,8 +133,12 @@ curl -s -X PUT https://api.example.com/internal/admin/config/overcommit.ram_allo
 curl -s -X PUT https://api.example.com/internal/admin/config/placement.regions \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"value":{"eu-west":{"label":"EU West","datacenters":["eu-west"]},
-                 "lab":{"label":"Lab","datacenters":["lab"]}}}'
+                 "lab":{"label":"Lab","datacenters":["lab"],"egress_country":"DE"}}}'
 ```
+
+A [browser](../browsers-identity.md#match-the-place-to-the-address) with no proxy takes the main timezone of the country its region's hosts are in. Each ready host of the general pool is placed by its zone, else by its datacenter tag: `fr-par` is `FR`, `nl-ams` is `NL`, `pl-waw` is `PL` and `us-east` is `US`, zones such as `nl-ams-2` included. Hosts in more than one country, or a host neither places, leave the browser a US desktop.
+
+`egress_country` is optional. It names the region's country yourself, for hosts whose zone is a name of your own. It must be a country the browser fingerprint supports (ISO 3166-1 alpha-2); a write naming another, such as `UK`, is refused.
 
 A host registers with the region from its install command. That region must be a datacenter in this map.
 

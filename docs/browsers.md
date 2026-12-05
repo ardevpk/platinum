@@ -351,6 +351,7 @@ To show the screen in your own app, or to hand the browser to a person, mint a [
 | Full profile uploads and saves at once | 2 per organization on each API node |
 | [Downloads and uploads](browsers-files.md#limits) | Downloads 256 MiB a file, 1 GiB and 1000 files per browser. Uploads 100 MiB a file, 1 GiB per browser. |
 | Extensions | 5 per browser, 50 per organization; 10 MiB each uploaded, 40 MiB and 3000 files unpacked |
+| Sites with `localStorage` in a saved profile | 400 |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
 | Signing keys per organization | 20, retired keys included |
@@ -366,7 +367,7 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `solve_captchas_rate_limited` | 429 | Your organization reached its hourly limit of browsers with `solve_captchas`. Retry after the `Retry-After` seconds, or create one without it. |
 | `browser_init_failed` | 500 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
-| `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
+| `browser_cdp_restrict_failed` | 500 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
 | `browser_recording_failed` | 502 | `record: true`, and the recorder did not start in the new browser. Create it again. No browser is left behind. |
 | `browser_recording_unavailable` | 503 | `record: true`, and the region cannot reach the object storage that recordings are kept in. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. From `create`: the browser started, but its CDP URL could not be issued. The browser is kept. Retry with the same `Idempotency-Key`, or [mint a CDP URL](browsers-manage.md#mint-a-fresh-cdp-url) for the id in the message. |

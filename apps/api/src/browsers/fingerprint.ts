@@ -514,7 +514,16 @@ export function countryPlace(country: string): { timezone: string; locale: strin
   return { timezone, locale: COUNTRIES[cc].languages[0] };
 }
 
-/** Without a country: a US desktop, the most common one there is. */
+/** The zones a country's fingerprints are drawn from; empty for a country with no row. A country
+ *  with one zone gives every fingerprint drawn for it that zone. */
+export function countryZones(country: string): string[] {
+  const cc = country.toUpperCase();
+  return Object.hasOwn(COUNTRIES, cc) ? COUNTRIES[cc].zones.map(([zone]) => zone) : [];
+}
+
+/** Without a country: a US desktop, the most common one there is. A create that names no place
+ *  passes the proxy's country, or with no proxy its region's (service.ts); a profile's browser
+ *  with no proxy keeps this one. */
 const DEFAULT_COUNTRY = 'US';
 
 // Intl knows every IANA zone and link (UTC, Asia/Calcutta); the charset keeps the value a plain word.

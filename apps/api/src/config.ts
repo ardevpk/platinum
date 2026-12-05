@@ -21,6 +21,7 @@ import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
+import { SUPPORTED_COUNTRIES } from './browsers/fingerprint';
 import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
@@ -1518,7 +1519,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else config.ts STORED_BYTES_FACTOR (4).', internal: true },
   'flags.vol_fork_grow':      { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. A fork is made at the org\'s current volMaxGiB (vol/grow.ts).', internal: true },
   'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/service.ts MAX_TAGS (100).', internal: true },
-  'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
+  'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region. Optional egress_country (ISO 3166-1 alpha-2, a country the browser fingerprint supports; any other is refused) overrides the country whose timezone a browser with no proxy takes in the region; leave it unset and it comes from the zones of the region\'s ready hosts, else their datacenter tags (fr-par FR, nl-ams NL, pl-waw PL, us-east US; regionsDefault.ts DATACENTER_COUNTRIES).' },
   'placement.warm_spare_hosts': { type: 'number', default: 0, min: 0, max: 1000, category: 'placement', description: 'Warm spares (P4, docs/internal/volume-node-share-plan.md): how many healthy hosts with nothing allocated the fleet should keep, because a new bare-metal node takes 3-45 min to join. Below it the admin capacity recommendation says consider. Advisory only: nothing is bought or provisioned. 0 = off.' },
   'placement.resume_flap_host_cap': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'A stopped box whose resume keeps being REFUSED for a guest-IP conflict is re-placed onto another host each retry. When the conflict is a stale/leaked host-agent reservation (no live neighbour actually holds the IP) relocating does not help: the reservation follows the box, and each hop tears down its process and leaks the reservation onto one more host (prod 2026-10-13: ~1,003 boxes walking all 5 hosts, 30+ hops). Once a box has (re)started across this many DISTINCT hosts in the last 10 minutes, a further relocate for a stale-IP conflict is suppressed and it is held on its source to settle. A live IP neighbour or a dead/unreachable source still relocates. Read per-call; set very high to disable the guard.' },
   'placement.unarchive_home_spill_max': { type: 'number', default: 3, min: 1, max: 1000, category: 'placement', description: 'Max in-flight (pending + in_progress) sandbox.unarchive commands a /start restore lets pile on the archived box ORIGINAL host before spilling to the scheduler, which spreads the overflow across same-CPU-family hosts that can fetch from S3. /start re-homes an archived box to its prior host for CPUID and local-snap reasons, but a burst serializes behind that host 2-wide heavyOpsGate (prod 2026-10-13: 18 unarchives piled on one host, ~9-min tail while peers were idle). Spilling trades a one-time S3 refetch on another host for parallelism. Set very high to disable (pure affinity). Only applies when the archive has an S3 key and a target host can fetch it; read per-call so it retunes live like ram_alloc_ratio.' },
@@ -3704,6 +3705,26 @@ function refuseFreeformCutover(key: string, updatedBy: string): void {
 /** Only a caller that identifies itself this way may move the boundary. */
 export const CUTOVER_ACTOR_PREFIX = 'cutover:';
 
+/** placement.regions: a region's egress_country, when it names one, must be a country the browser
+ *  fingerprint knows (browsers/fingerprint.ts SUPPORTED_COUNTRIES). Anything else would quietly
+ *  give its browsers the US default, so the write is refused instead. The rest of the map is not
+ *  judged here. Checked on WRITE only (setConfig), never at load: a stored value that later stops
+ *  being supported must not throw the whole region map back to its default for every placement,
+ *  and the read side (regions.ts egressCountryForRegion) already ignores a value it cannot use. */
+export function validatePlacementRegions(v: unknown): string | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  for (const [region, def] of Object.entries(v as Record<string, unknown>)) {
+    if (!def || typeof def !== 'object') continue;
+    const cc = (def as Record<string, unknown>).egress_country;
+    if (cc === undefined || cc === null) continue;
+    if (typeof cc !== 'string' || !SUPPORTED_COUNTRIES.includes(cc.trim().toUpperCase())) {
+      return `${region}.egress_country: ${JSON.stringify(cc)} is not a country the browser fingerprint supports `
+        + '(ISO 3166-1 alpha-2, such as NL; the United Kingdom is GB)';
+    }
+  }
+  return null;
+}
+
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
@@ -3714,6 +3735,10 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
       const unlimited = unlimitedPoolWriteError(`tiers[${JSON.stringify(name)}]`, bundle);
       if (unlimited) throw new Error(`invalid value for ${key}: ${unlimited}`);
     }
+  }
+  if (key === K.REGIONS) {
+    const egress = validatePlacementRegions(value);
+    if (egress) throw new Error(`invalid value for ${key}: ${egress}`);
   }
   if (key === K.BILLING_MODE) {
     const r = await setBillingMode(value as BillingMode, updatedBy);

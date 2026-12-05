@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A browser a create returned before its Chromium answered reads `starting` from the API, not `unresponsive`. A page
+  tool on it connects and says it was still starting, not that its browser server restarted and its tabs are gone.
 - Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
   `console_events: true` to turn them on.
 - `browser_downloads` and `browser_download_read` (exec) list and read the files a browser's pages downloaded (text, or

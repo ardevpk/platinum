@@ -11,7 +11,7 @@ A profile uses Playwright's [`storageState`](https://playwright.dev/docs/auth) f
 | A profile holds | A profile does not hold |
 | --- | --- |
 | Cookies, including `httpOnly` and session cookies | `sessionStorage`, IndexedDB, service workers, cache, history |
-| `localStorage` for each site that has any | |
+| `localStorage` for up to 400 sites that have any | |
 
 A [full profile](#save-a-whole-profile-directory) keeps Chromium's whole profile directory instead, IndexedDB and service workers included.
 
@@ -45,6 +45,8 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/save-profile" -H "Authorizatio
 ```
 
 Saving needs a `running` browser. It replaces what the profile held. The answer shows the cookie count and the origins, never the values.
+
+A save keeps the `localStorage` of up to 400 sites. It picks first the sites open in a tab, in a tab's history or in the browser's storage on disk, then the sites the browser has cookies for. A site whose tab closed in the few seconds before the save can be missed, so wait a few seconds after closing it.
 
 ## Start a browser from a profile
 
@@ -108,7 +110,7 @@ curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorizati
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
 ```
 
-An upload replaces what the profile held.
+An upload replaces what the profile held. It can hold `localStorage` for up to 400 sites.
 
 ## Save a whole profile directory
 
@@ -364,7 +366,7 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 
 | Code | Status | Meaning |
 | --- | --- | --- |
-| `bad_request` | 400 | The uploaded state is not a valid `storageState`. |
+| `bad_request` | 400 | The uploaded state is not a valid `storageState`, or has `localStorage` for more than 400 sites. |
 | `archive_invalid` | 400 | The archive is not a usable profile archive. The message says why. |
 | `forbidden` | 403 | Downloading the state needs `browsers:write`. |
 | `profile_sealed` | 403 | The profile is sealed. No key can download its state, or read it through the sandbox of a browser that holds it. |
@@ -376,8 +378,8 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `profile_sealed` | 409 | A sealed profile cannot be made exportable again, and a browser that holds a sealed profile's state cannot save into an exportable one. |
 | `payload_too_large` | 413 | The state is over 4 MiB, or a full profile's archive is over its limit. |
 | `profile_archive_busy` | 429 | Your organization already runs 2 archive uploads or full saves on this API node. Retry after `Retry-After` seconds. |
-| `browser_profile_load_failed` | 502 | The state could not be loaded into the new browser. No browser is left behind. |
-| `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
+| `browser_profile_load_failed` | 500 | The state could not be loaded into the new browser. No browser is left behind. |
+| `browser_profile_save_failed` | 500 | The browser's state could not be read. The profile is unchanged. |
 | `profile_storage_unavailable` | 503 | Full profiles need object storage, which cannot be reached. Storage-state profiles still work. |
 | `credentials_need_restricted_cdp` | 400 | A browser with logins needs `cdp_access: "restricted"`. |
 | `credentials_not_on_headful` | 400, 409 | Logins are not offered on headful browsers yet. |

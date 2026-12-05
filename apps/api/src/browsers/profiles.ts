@@ -60,6 +60,7 @@ import { BrowserError, browserMachine, getBrowser } from './service';
 import { CDP_READY_TIMEOUT_MS, PROFILE_DIR } from './image';
 import { browserSandboxSealed, noteSealedSandbox } from './sealedSandbox';
 import { captureCmd, loadCmd } from './profileGuest';
+import { MAX_PROFILE_ORIGINS } from './profileGuest';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
 export const MAX_PROFILE_STATE_BYTES = 4 * 1024 * 1024;
@@ -113,6 +114,11 @@ function normalize(input: unknown): { state: StorageState; json: string } {
       .map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
   }
   const state = { ...parsed.data, origins: parsed.data.origins.filter((o) => o.localStorage.length) };
+  // A load opens one page per origin inside its step time; a capture never keeps more than this.
+  if (state.origins.length > MAX_PROFILE_ORIGINS) {
+    throw new BrowserError(400, 'bad_request',
+      `the profile state has localStorage for ${state.origins.length} origins, over the ${MAX_PROFILE_ORIGINS} a profile holds`);
+  }
   const json = JSON.stringify(state);
   const bytes = Buffer.byteLength(json);
   if (bytes > MAX_PROFILE_STATE_BYTES) throw tooLarge(bytes);
@@ -354,7 +360,7 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
     // An unreachable guest or a reply over the RPC frame cap: the profile is left as it was.
     answer = { ok: false, error: (e as Error).message };
   }
-  if (!answer.ok) throw new BrowserError(502, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
+  if (!answer.ok) throw new BrowserError(500, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
   return store(row, state, json, machine);
 }
@@ -395,8 +401,8 @@ export async function profileLoader(auth: AuthCtx, profileId: string): Promise<{
     if (!answer.ok) {
       await deletePath(sandboxId, path).catch(() => {});
       // Chromium never answered: the browser failed to start, not the profile to load.
-      if (exitCode === 3) throw new BrowserError(502, 'browser_init_failed', `browser failed to start: ${answer.error}`);
-      throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
+      if (exitCode === 3) throw new BrowserError(500, 'browser_init_failed', `browser failed to start: ${answer.error}`);
+      throw new BrowserError(500, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
     }
   };
   return { pin, sealed, prepare: Object.assign(step, { early: true as const }) };
@@ -645,15 +651,15 @@ async function captureInto(auth: AuthCtx, row: Row, browserId: string, sid: stri
   try {
     if (!answer.ok) {
       if (answer.code === 'payload_too_large') throw new BrowserError(413, 'payload_too_large', String(answer.error));
-      throw new BrowserError(502, 'browser_profile_save_failed', `the browser's profile could not be copied: ${answer.error}`);
+      throw new BrowserError(500, 'browser_profile_save_failed', `the browser's profile could not be copied: ${answer.error}`);
     }
     const size = Number(answer.bytes);
-    if (!Number.isSafeInteger(size) || size <= 0) throw new BrowserError(502, 'browser_profile_save_failed', 'the browser did not say how large its profile archive is');
+    if (!Number.isSafeInteger(size) || size <= 0) throw new BrowserError(500, 'browser_profile_save_failed', 'the browser did not say how large its profile archive is');
     let saved: Row;
     try { saved = await ingest(row, guestFile(sid, out, size), { source: 'capture', browserId, savedBy: auth.userId ?? null, machine }); }
     catch (e) {
       if (e instanceof BrowserError) throw e;
-      throw new BrowserError(502, 'browser_profile_save_failed', `the browser's profile could not be stored: ${(e as Error).message}`);
+      throw new BrowserError(500, 'browser_profile_save_failed', `the browser's profile could not be stored: ${(e as Error).message}`);
     }
     return { ...view(saved), chromium_restarted: true };
   } finally {
@@ -732,10 +738,10 @@ function fullLoader(row: Row): ProfileStep | undefined {
     if (!answer.ok) {
       await deletePath(sandboxId, stage, true).catch(() => {});
       if (answer.code === PROFILE_CHROMIUM_NEWER) throw new BrowserError(409, PROFILE_CHROMIUM_NEWER, String(answer.error));
-      throw new BrowserError(502, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
+      throw new BrowserError(500, 'browser_profile_load_failed', `the profile could not be loaded into the browser: ${answer.error}`);
     }
     if (!(await chromiumBack(sandboxId, Math.max(5_000, Math.min(CHROMIUM_BACK_MS, left()))))) {
-      throw new BrowserError(502, 'browser_profile_load_failed', 'Chromium did not answer again after the profile was loaded');
+      throw new BrowserError(500, 'browser_profile_load_failed', 'Chromium did not answer again after the profile was loaded');
     }
   };
 }

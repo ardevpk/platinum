@@ -348,6 +348,16 @@ const LOG_CAP_BYTES = 16 * 1024 * 1024;
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
 /** The proxy, by its command line and the browser user only: no other process can be named. */
 const KILL_PROXY = `pkill -9 -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'`;
+/** Every Chromium process, by its name: before each Chromium start (the supervisor's `kc`, also its
+ *  capture hold's), and in the control plane's restarts (RESTART_CHROMIUM_CMD, proxy.ts). Each name is
+ *  read with the shell's own `read`, never `$(cat ...)`: that forked a `cat` per process, about 90 in a
+ *  restored guest, and the restored browser's Chromium started 320 ms (p50, Dev 2026-12-03) after its
+ *  CDP proxy for nothing but that scan. stderr goes before the input, so a process that exits mid-scan
+ *  leaves no message and an empty name. Unquoted: a /proc entry is digits, and `case` does not split. */
+export const KILL_CHROMIUM = 'for d in /proc/[0-9]*; do read -r pc 2>/dev/null <$d/comm || pc=; '
+  + 'case $pc in chromium*|chrome*) kill -9 ${d#/proc/} 2>/dev/null;; esac; done';
+/** The supervisor's shell function running KILL_CHROMIUM, defined once at its top. */
+const KC = 'kc';
 
 /**
  * The watch beside one Chromium (argv: its pid; or `logs`, the app log's cap), run as root by bash: a long-lived process the
@@ -501,6 +511,36 @@ export const screenPolicy = (devtoolsPort: number) => {
 export const DOWNLOADS_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-downloads.json';
 export const downloadsPolicy = () => ({ DownloadDirectory: '/var/lib/platinum-browser/downloads', PromptForDownloadLocation: false });
 const WRITE_DOWNLOADS_POLICY = `mkdir -p ${DOWNLOADS_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(downloadsPolicy())}' >${DOWNLOADS_POLICY_FILE}`;
+/**
+ * A managed-proxy browser resolves names over HTTPS, in Chromium's secure mode (no fallback to
+ * the system resolver), so its lookups leave through the residential exit with its pages. With
+ * the system resolver Chromium asked 1.1.1.1 and 8.8.8.8 from the host's address, and DNS-leak
+ * pages (bash.ws, browserleaks, ip-api's edns) showed Paris resolvers beside a US exit (Dev,
+ * 2026-12-03). Measured on a Dev browser with this policy and the guest's resolver set to Google
+ * alone: bash.ws saw Cloudflare's resolvers only, against 28 Google lookups without it; Chromium
+ * still asks the system resolver once, for the DoH server's own name (with no system resolver
+ * at all no name resolved). Two resolvers of two operators, each the template Chrome's own
+ * settings offer for it: in secure mode there is no fallback to the system resolver, so an exit
+ * that cannot reach one of them would otherwise hand out a browser that resolves no name (the
+ * create also proves one of them answers through the exit, proxy.ts DOH_PROBE_URLS).
+ *
+ * Chromium reads managed policy only when it starts (RESTART_CHROMIUM_CMD), so it is written
+ * twice, like the restricted policy: by the supervisor before the first start, when the create's
+ * env names it (DOH_ENV; a guest file, so the entrypoint stays under its cap), and by the create
+ * before the Chromium restart that puts the proxy's switches in (proxy.ts applyProxy), for a
+ * guest restored before the host wrote that env.
+ */
+export const DOH_ENV = 'PT_BROWSER_DOH';
+export const DOH_TEMPLATES = ['https://chrome.cloudflare-dns.com/dns-query', 'https://dns.google/dns-query{?dns}'] as const;
+export const DOH_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-doh.json';
+/** DnsOverHttpsTemplates takes several templates separated by spaces. */
+export const DOH_POLICY = { DnsOverHttpsMode: 'secure', DnsOverHttpsTemplates: DOH_TEMPLATES.join(' ') } as const;
+const dohPolicySh = () => {
+  const dir = DOH_POLICY_FILE.replace(/\/[^/]+$/, '');
+  return `mkdir -p ${dir} && printf %s '${JSON.stringify(DOH_POLICY)}' >${DOH_POLICY_FILE}.new && mv -f ${DOH_POLICY_FILE}.new ${DOH_POLICY_FILE}`;
+};
+const WRITE_DOH_POLICY = `[ -z "$${DOH_ENV}" ] || sh $R/doh.sh || exit 1
+`;
 
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
@@ -632,6 +672,8 @@ const guestBundle = (flags: readonly string[], camoFlags: readonly string[], ext
   // A Windows fingerprint's fonts (fontPersona.ts), one fontconfig file per set: Chromium starts
   // with the one its create env names (FONTS_ENV).
   ...Object.fromEntries(FONT_SETS.map((set) => [`fontconfig-${set}.conf`, windowsFontConfig(set === 'windows-11')])),
+  // A managed-proxy browser's DNS-over-HTTPS policy (DOH_POLICY), run when the env names it.
+  'doh.sh': dohPolicySh(),
   ...extra,
 }), { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }).toString('base64');
 /** The files a supervisor writes into the run directory, by name, as the guest unpacks them. */
@@ -675,6 +717,17 @@ const CAPTURE_GO = `${RUN_DIR}/go`;
 const RELEASE_HOLD = `[ -p ${CAPTURE_GO} ] && timeout 1 sh -c 'echo >${CAPTURE_GO}'; `;
 /** A throwaway Chromium's profile in the builder, never the customer's (the later switch wins). */
 const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
+/** After the warm-up, the builder reads the rest of Chromium's install, so a restored browser's
+ *  first start and first page load read none of it from its own disk: the host keeps a browser
+ *  template's page cache in its image (seedBaker.ts keepsPageCache, host-agent
+ *  prepTemplateGuest). Both pinned images unpack Chrome for Testing into /opt/chrome-for-testing
+ *  and link /usr/bin/chromium to its binary (their build history). The top-level files only: the
+ *  binary (299 MB), its paks, ICU data and GPU libraries, 346 MB in all for 155.0.8059.84; not
+ *  locales/ (50 MB, one pak per language) or WidevineCdm/. It runs once the warm-up's Chromium
+ *  is dead and its memory is free again. */
+// node too (118 MB): the guest's CDP proxy is node, and a create waits for it to listen; cold, that
+// took 718 ms p50 of a 1.2 s create (Dev 2026-12-03, waterfall in #3965).
+const READ_CHROMIUM = 'cat /opt/chrome-for-testing/* /usr/local/bin/node >/dev/null 2>&1';
 
 /**
  * The capture builder never hands out its Chromium. A memory image is restored into every
@@ -738,10 +791,9 @@ ${display ? `${HOLD_WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROW
   c=$! i=0
   until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 ${display ? '|| ! kill -0 $c 2>/dev/null ' : ''}|| [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
 ${display ? WARM_ANSWERED : ''}  kill -9 $c
-  for d in /proc/[0-9]*; do
-    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
-  done
+  ${KC}
   rm -rf ${WARM_PROFILE}
+  ${READ_CHROMIUM}
   mkfifo ${CAPTURE_GO}
 ${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
   rm -f ${CAPTURE_GO}
@@ -1048,8 +1100,9 @@ done) &
  *
  * Every Chromium starts on CHROMIUM_START_URL (about:blank), never its New Tab page. A restricted
  * browser's managed policy (RESTRICTED_POLICY_FILE) is written before Chromium first starts, once
- * the env is known (after the capture hold for a guest restored from the template's image). The CDP
- * proxy keeps a page open from then on (guest/cdp-proxy.cjs, part 5).
+ * the env is known (after the capture hold for a guest restored from the template's image). So is a
+ * managed-proxy browser's DNS-over-HTTPS policy (DOH_ENV, DOH_POLICY). The CDP proxy keeps a page
+ * open from then on (guest/cdp-proxy.cjs, part 5).
  *
  * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
  * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
@@ -1065,6 +1118,7 @@ done) &
 function supervisor(flags: readonly string[], camoFlags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
   return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR} L=${LAUNCH_DIR}
+${KC}(){ ${KILL_CHROMIUM}; }
 ${DROP_IMAGE_CA}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 [ -L ${WBA_DIR} ] && rm -f ${WBA_DIR}
@@ -1081,15 +1135,13 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${RECORDER_LOOP}(while :; do
+${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}(while :; do
   ${display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : ''}${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
 done) &
 while :; do
-  for d in /proc/[0-9]*; do
-    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
-  done
+  ${KC}
   rm -f ${PROFILE_DIR}/Singleton*
   [ -f ${LIVE_MARK} ] && [ -f $R/live-profile.js ] && ${AS_BROWSER} sh -c 'node $0/live-profile.js scrub $1 && rm -f $2' $R ${PROFILE_DIR} ${LIVE_MARK}
   if [ -f $L/upstream.json ] && ! kill -0 "$fw" 2>/dev/null; then
@@ -1353,16 +1405,26 @@ export function wbaReadyCmd(waitS: number): string[] {
  *  its supervisor wrote none. One argv, no shell parsing of the policy: a temporary file moved into
  *  place, root's and 0644. */
 export function writeRestrictedPolicyCmd(): string[] {
+  return writePolicyCmd('restricted-policy', RESTRICTED_POLICY_FILE, restrictedPolicy(CHROMIUM_CDP_PORT));
+}
+
+/** For a create with a managed proxy: its DNS-over-HTTPS policy (DOH_POLICY), written by the
+ *  create as root before Chromium restarts on the proxy (proxy.ts applyProxy), as well as by the
+ *  supervisor when the create's env names it. The same one-argv write as the restricted policy. */
+export function writeDohPolicyCmd(): string[] {
+  return writePolicyCmd('doh-policy', DOH_POLICY_FILE, DOH_POLICY);
+}
+
+function writePolicyCmd(label: string, file: string, policy: unknown): string[] {
   return ['sh', '-c', 'mkdir -p "$1" && printf %s "$2" >"$3.new" && chown root:root "$3.new" && chmod 644 "$3.new" && mv -f "$3.new" "$3"',
-    'restricted-policy', RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, ''), JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT)), RESTRICTED_POLICY_FILE];
+    label, file.replace(/\/[^/]+$/, ''), JSON.stringify(policy), file];
 }
 
 /** Chromium reads its managed policy only when it starts (measured, Chrome for Testing 159: a
  *  policy written 2 s or 8 s after the start was not applied within 60 s). A restricted create whose
  *  proof finds the policy not in force kills Chromium, and the supervisor starts it again (within
  *  a second) with the policy in place. The CDP proxy proves the policy again for the new one. */
-export const RESTART_CHROMIUM_CMD: string[] = ['sh', '-c',
-  `: >${RESTART_NOW_FILE} 2>/dev/null; ` + 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; exit 0'];
+export const RESTART_CHROMIUM_CMD: string[] = ['sh', '-c', `: >${RESTART_NOW_FILE} 2>/dev/null; ${KILL_CHROMIUM}; exit 0`];
 
 /** For a create with cdp_access "restricted", once the filter and the policy are written: the
  *  browser's proof, from inside the guest. First Chromium itself, on its own DevTools port: a hidden

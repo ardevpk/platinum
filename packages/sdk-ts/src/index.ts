@@ -1063,9 +1063,10 @@ export interface BrowserUsage {
 /** `browsers.limits()`: the organization's running browsers against how many its pool fits, in this region. */
 export interface BrowserLimits {
   running: number;
-  /** Browsers the pool fits with nothing else running. */
+  /** Browsers the pool fits with nothing else running: the organization's ceiling, not a promise of room. */
   max_running: number;
-  /** Browsers that fit now, beside everything else the organization runs. */
+  /** Browsers a create would start now: the pool's room beside everything else the organization runs,
+   *  and no more than the region's machines can take, each browser whole on one machine. */
   available: number;
   browser_size: { cpu: number; ram_mb: number; disk_gb: number };
   pool: Record<'cpu' | 'ram_mb' | 'disk_gb', { used: number; cap: number }>;

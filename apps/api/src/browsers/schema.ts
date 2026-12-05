@@ -30,8 +30,12 @@ export const browsers = pgTable('browsers', {
   // Per actor, like POST /v1/sandboxes: two keys of one org never collide.
   idempotencyKey: text('idempotency_key'),
   actorKey: text('actor_key'),
-  // Set once CDP first answered. Null with no failure = still starting.
+  // Set once the create handed the browser out. Null with no failure = still starting.
   readyAt: timestamp('ready_at', { withTimezone: true }),
+  // Set once Chromium answered on its CDP endpoint. A create that waits for Chromium sets it with
+  // ready_at; a restored create hands the browser out first (browsers/service.ts), and a probe
+  // that gets an answer sets it later. Until then the browser reads `starting`, not `unresponsive`.
+  chromiumAnsweredAt: timestamp('chromium_answered_at', { withTimezone: true }),
   failedAt: timestamp('failed_at', { withTimezone: true }),
   lastError: text('last_error'),
   // Web Bot Auth (browsers/webBotAuth.ts): sha256 hex of the token the guest's
@@ -130,6 +134,15 @@ export const browserProfiles = pgTable('browser_profiles', {
   // platform. Null until then (a create draws browsers.default_platform). Migration 0229 pinned
   // every profile that existed before it to { platform: 'linux' }, the default it was saved under.
   fingerprint: jsonb('fingerprint').$type<Machine>(),
+  // The zone each proxy session's exit last had for this profile's browsers, as the exit-IP lookup
+  // through the proxy found it, keyed by the session (browsers/service.ts exitSessionKey: the proxy
+  // type and requested country, plus a hash of a custom proxy's host and port):
+  // {"managed:US":{"ip":"198.51.100.21","tz":"America/Chicago","at":1796300000}}. A browser whose
+  // lookup fails keeps that zone, so the profile does not change timezone with the lookup. At most
+  // 16 sessions, custom ones evicted before managed ones, oldest `at` first; a create reads only
+  // its own session's entry. Not on reads. Null until a browser of it first follows an exit behind
+  // a proxy that names a country.
+  exitZones: jsonb('exit_zones').$type<Record<string, { ip: string; tz: string; at?: number }>>(),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
