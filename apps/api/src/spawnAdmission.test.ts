@@ -9,7 +9,7 @@
 import { expect, test, beforeEach, afterEach } from 'bun:test';
 import { requestPoolMax } from './db/poolSize';
 import {
-  spawnAdmissionCap, spawnAdmissionCounters, withSpawnSlot, SpawnBusyError,
+  spawnAdmissionCap, spawnAdmissionCounters, withSpawnSlot, SpawnBusyError, spawnWaiterCap, spawnWaitGraceMs,
   __resetSpawnAdmissionForTest,
 } from './spawnAdmission';
 
@@ -92,4 +92,56 @@ test('cap 0 disables the gate outright', async () => {
   );
   expect(results.every((r) => r === 'ok')).toBe(true);
   expect(spawnAdmissionCounters().shed).toBe(0);
+});
+
+// ComputeSDK's daily benchmark: 100 creates at once from one runner, against one
+// control plane. At the old 64 waiters and 750 ms grace, the tail of such a burst
+// was shed (503 spawn_busy) and retried by the SDK. The cap here is whatever
+// the test's request pool allows (PT_SPAWN_TX_MAX is clamped below it; 6 slots
+// on the default pool of 8, 22 on prod's 24); with ~50 ms bodies even 6 slots
+// drain 100 creates in under a second, inside the 2 s grace.
+test('a 100-create burst is admitted whole at the defaults (the old 64/750 shed its tail)', async () => {
+  delete process.env.PT_SPAWN_TX_WAITERS;
+  delete process.env.PT_SPAWN_TX_GRACE_MS;
+  process.env.PT_SPAWN_TX_MAX = '22';
+  const outcomes = await Promise.all(Array.from({ length: 100 }, () =>
+    withSpawnSlot(async () => { await Bun.sleep(50); return 'admitted'; }).catch((e) => e)));
+  expect(outcomes.filter((o) => o instanceof SpawnBusyError).length).toBe(0);
+  expect(spawnAdmissionCounters().peak).toBeLessThanOrEqual(spawnAdmissionCap());
+  expect(spawnAdmissionCounters().inFlight).toBe(0);
+}, 20_000);
+
+test('the waiter bound and the grace are per-call knobs, bounded', () => {
+  delete process.env.PT_SPAWN_TX_WAITERS;
+  delete process.env.PT_SPAWN_TX_GRACE_MS;
+  expect(spawnWaiterCap()).toBe(256);
+  expect(spawnWaitGraceMs()).toBe(2_000);
+  process.env.PT_SPAWN_TX_WAITERS = '10';
+  process.env.PT_SPAWN_TX_GRACE_MS = '400';
+  expect(spawnWaiterCap()).toBe(10);
+  expect(spawnWaitGraceMs()).toBe(400);
+  process.env.PT_SPAWN_TX_GRACE_MS = '999999';
+  expect(spawnWaitGraceMs()).toBe(10_000);           // capped: a typo cannot park spawns for ever
+  process.env.PT_SPAWN_TX_WAITERS = 'garbage';
+  process.env.PT_SPAWN_TX_GRACE_MS = '-5';
+  expect(spawnWaiterCap()).toBe(256);
+  expect(spawnWaitGraceMs()).toBe(2_000);
+  delete process.env.PT_SPAWN_TX_WAITERS;
+  delete process.env.PT_SPAWN_TX_GRACE_MS;
+});
+
+test('with no waiter room the excess is refused at once', async () => {
+  process.env.PT_SPAWN_TX_MAX = '1';
+  process.env.PT_SPAWN_TX_WAITERS = '0';
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const inside = withSpawnSlot(async () => { await held; });
+  await Bun.sleep(5);
+  const t0 = Date.now();
+  const refused = await withSpawnSlot(async () => 'admitted').catch((e) => e);
+  expect(refused).toBeInstanceOf(SpawnBusyError);
+  expect(Date.now() - t0).toBeLessThan(100);
+  release();
+  await inside;
+  delete process.env.PT_SPAWN_TX_WAITERS;
 });

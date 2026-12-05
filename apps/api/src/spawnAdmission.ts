@@ -43,17 +43,36 @@ import { requestPoolMax } from './db/poolSize';
  */
 const POOL_RESERVE = 2;
 
-/** Bounded waiter queue — an unbounded one converts concurrency into memory. */
-const MAX_WAITERS = 64;
+/**
+ * Bounded waiter queue — an unbounded one converts concurrency into memory.
+ *
+ * Sized for one client's burst on one control plane. ComputeSDK's daily
+ * benchmark opens 100 creates at once from one runner; at the old 64, the 23rd
+ * to 86th waited and the rest were shed at once (503 spawn_busy), each retried
+ * by the SDK after a spread Retry-After, which is the benchmark's p95. A waiter
+ * is a pending promise, so 256 costs nothing; PT_SPAWN_TX_WAITERS overrides it,
+ * read per call like PT_SPAWN_TX_MAX.
+ */
+export function spawnWaiterCap(): number {
+  const n = parseInt(process.env.PT_SPAWN_TX_WAITERS ?? '', 10);
+  return Number.isFinite(n) && n >= 0 ? n : 256;
+}
 
 /**
  * How long a spawn may wait for a slot before it is shed.
  *
- * Long enough that an ordinary burst rides through (a spawn transaction is ~10
- * sequential round trips; at an EU CP's 13.75 ms that is ~167 ms) and short
- * enough that the client is still there.
+ * Long enough that a burst rides through and short enough that the client is
+ * still there. A spawn transaction is ~10 sequential round trips (~167 ms at an
+ * EU CP's 13.75 ms); prod's create-timing total was 231 ms on average (6 h,
+ * n=3,487), so a pool of 24 (22 slots) drains ~95 spawns a second and a
+ * 100-create burst clears in about a second. At the old 750 ms its tail was
+ * shed; 2 s rides it through and is still bounded. PT_SPAWN_TX_GRACE_MS
+ * overrides it per call, capped at 10 s.
  */
-const WAIT_GRACE_MS = 750;
+export function spawnWaitGraceMs(): number {
+  const n = parseInt(process.env.PT_SPAWN_TX_GRACE_MS ?? '', 10);
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, 10_000) : 2_000;
+}
 
 export class SpawnBusyError extends Error {
   readonly code = 'spawn_busy';
@@ -110,7 +129,7 @@ function release(): void {
 
 function acquire(cap: number): Promise<void> | null {
   if (inFlight < cap) { inFlight += 1; if (inFlight > peak) peak = inFlight; return null; }
-  if (waiters.length >= MAX_WAITERS) { shed += 1; throw new SpawnBusyError(cap); }
+  if (waiters.length >= spawnWaiterCap()) { shed += 1; throw new SpawnBusyError(cap); }
   waited += 1;
   return new Promise<void>((resolve, reject) => {
     const w: Waiter = {
@@ -120,7 +139,7 @@ function acquire(cap: number): Promise<void> | null {
         w.done = true;
         shed += 1;
         reject(new SpawnBusyError(cap));
-      }, WAIT_GRACE_MS),
+      }, spawnWaitGraceMs()),
     };
     waiters.push(w);
   });
