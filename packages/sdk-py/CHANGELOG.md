@@ -7,6 +7,10 @@
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on("console")` and `page.on("pageerror")`.
   `browsers.create(console_events=True)` turns them on; pages can then tell a client is attached. The async client takes it
   too.
+- `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
+  pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
+  `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you
+  hold. The async client has the same methods.
 
 ## 0.9.0
 
@@ -37,10 +41,6 @@ The async client (`platinum.aio`) has each of these too.
 - `client.health.check()` reports the API's `version` and `commit`.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it
   starts, or when it never became ready).
-- `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
-  pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
-  `path` there; `browsers.set_file_input(cdp, selector, paths)` sets those paths on a file input over a CDP session you
-  hold. The async client has the same methods.
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.
