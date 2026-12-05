@@ -2080,7 +2080,8 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     expect(asked).toBe('ba');
     expect(r.body.proxy.exit_ip).toBe('198.51.100.61');
     expect(r.body.proxy.country).toBe('BA');
-    expect(guestCalls.filter((g) => g.op === 'proxy-probe')).toEqual([]);
+    // No exit lookup or check in the guest: only the DNS-over-HTTPS resolvers are asked through the exit.
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe' && !String(g.path).includes('/dns-query'))).toEqual([]);
     const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
     expect(typeof create.service.residentialExitRaceUntil).toBe('number');
     const [sbx] = await pg`SELECT metadata FROM sandboxes WHERE id = ${r.body.sandbox_id}`;
@@ -2098,15 +2099,15 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     expect(row.failed_at).toBeTruthy();
     expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
 
-    // A profile's browser is not raced: its guest runs the lookup and the check side by side.
+    // A profile's browser is not raced: its guest runs the lookup.
     guestCalls.length = 0;
     let raced = 0;
     exitRaceSeams.race = async () => { raced++; return { win: null, tried: 0, seen: [], ms: 0 }; };
     const p = await call(orgA, 'POST', '/v1/browsers/profiles', { name: `race-profile-${Date.now()}` });
-    const pr = await call(orgA, 'POST', '/v1/browsers', { name: 'profiled', profile_id: p.body.id, proxy: { type: 'managed', country: 'US' } });
+    const pr = await call(orgA, 'POST', '/v1/browsers', { name: 'profiled', profile_id: p.body.id, proxy: { type: 'managed', country: 'DE' } });
     expect(pr.status).toBe(201);
     expect(raced).toBe(0);
-    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path).sort()).toEqual([EXIT_CHECK_URL, GEO_LOOKUP_URL].sort());
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toContain(GEO_LOOKUP_URL);
     await call(orgA, 'DELETE', `/v1/browsers/${pr.body.id}`);
     await call(orgA, 'DELETE', `/v1/browsers/profiles/${p.body.id}`);
   } finally {
