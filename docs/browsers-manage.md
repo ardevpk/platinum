@@ -282,7 +282,9 @@ What is stopped: a link click, a form post, every hop of a redirect, a script or
 What is not limited:
 
 - Frames inside an allowed page, such as a captcha or a sign-in widget, and the requests an allowed page makes.
-- The agent. Its own CDP connection opens any page. The limited link shows a tab that is off its origins no frames and sends it no input.
+- The agent's own page opens. A `Page.navigate`, a new tab with a URL, a reload or a history step sent on the agent's CDP connection goes anywhere, as Playwright's `goto` and `newPage` do. The limited link shows a tab that is off its origins no frames and sends it no input.
+
+While a limited link is connected, a navigation that a page starts, such as a link click, a form or a script, is held to the link's origins whoever caused it, the agent's clicks included. The browser cannot tell which connection's input started it. Navigate the agent with `goto`, or close the link first.
 
 The limit is enforced inside the browser, not by the live page. While a limited link is connected, the browser holds each top-level page request and lets only allowed ones through. `data:`, `blob:`, `javascript:`, `file:` and `chrome:` pages cannot be opened. A browser created before limited links existed cannot enforce one. Its link closes on connect, so create a new browser.
 

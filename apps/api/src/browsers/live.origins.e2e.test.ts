@@ -369,6 +369,41 @@ test.skipIf(!chrome)('history.pushState to another origin is impossible; the pag
   drive.close(); agent.close();
 });
 
+test.skipIf(!chrome)('the agent\'s history step or reload lets only its own navigation go: never the person\'s click after it', async () => {
+  const agent = await cdp('agent');
+  const drive = await cdp('drive', { origins: GOOD_ONLY() });
+  const { result: { targetId } } = await agent.call('Target.createTarget', { url: at(GOOD, '/link') });
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/link'))).toBe(true);
+  const a = await attach(agent, targetId);
+  const s = await attach(drive, targetId);
+  await drive.call('Target.setDiscoverTargets', { discover: true });
+  // A step within one document (an entry the page pushed): no request, so its ticket must not wait
+  // for the next navigation of the tab, which is the person's.
+  const href = async () => (await agent.call('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.href' }, a)).result?.result?.value;
+  expect(await until(async () => (await href()) === at(GOOD, '/link'))).toBe(true);
+  await agent.call('Runtime.evaluate', { expression: "history.pushState(null, '', '/link?step=1')" }, a);
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/link?step=1'))).toBe(true);
+  const hist = (await agent.call('Page.getNavigationHistory', {}, a)).result;
+  const back = hist.entries[hist.currentIndex - 1];
+  expect(back.url).toBe(at(GOOD, '/link'));
+  expect((await agent.call('Page.navigateToHistoryEntry', { entryId: back.id }, a)).error).toBeUndefined();
+  expect(await until(async () => (await urlOf(agent, targetId)) === at(GOOD, '/link'))).toBe(true);
+  const n = otherHits().length;
+  await click(drive, s);
+  expect(await until(() => blockedUrls(drive).includes(at(OTHER, '/clicked')))).toBe(true);
+  expect(otherHits().length).toBe(n);
+  expect(await urlOf(agent, targetId)).toBe(at(GOOD, '/link'));
+  // A reload's ticket is for the tab's own URL: the reload goes, the person's click after it does not.
+  expect((await agent.call('Page.reload', {}, a)).error).toBeUndefined();
+  await Bun.sleep(400);
+  const before = blockedUrls(drive).length;
+  await click(drive, s);
+  expect(await until(() => blockedUrls(drive).length > before)).toBe(true);
+  expect(otherHits().length).toBe(n);
+  await agent.call('Target.closeTarget', { targetId });
+  drive.close(); agent.close();
+});
+
 /** Live-view latency with and without the limit, same browser, same page: the link's open (until it
  *  answers its first command), input round trips, the first screencast frame, and a navigation. */
 test.skipIf(!chrome)('live-view latency with the limit stays within that of an unlimited link', async () => {

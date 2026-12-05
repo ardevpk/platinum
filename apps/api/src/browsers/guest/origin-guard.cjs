@@ -30,10 +30,11 @@
 //
 // The agent is not limited by default: a Page.navigate, Target.createTarget with a URL, history
 // step or reload sent through any other connection (the agent's CDP URL, an unlimited link) leaves
-// a ticket here, and the next top-level request it starts (its URL for a navigate or a new tab;
-// the next one of that tab for a history step or reload, within TICKET_MS) goes, with every hop of
-// its redirects. Navigations a page starts are judged whoever caused them: Chromium does not say
-// which connection's click or script it was. A connection relayed byte for byte (a browser created
+// a ticket here, and the next top-level request it starts (its URL for a navigate or a new tab; the
+// tab's own URL for a reload; the tab's next document for a history step, until the tab's URL
+// changes, within TICKET_MS) goes, with every hop of its redirects. Navigations a page starts are
+// judged whoever caused them, the agent's clicks and scripts included, while a limited link is
+// connected: Chromium does not say which connection's input or script it was. A connection relayed byte for byte (a browser created
 // with console_events, cdp-proxy.cjs part 4) leaves no tickets: its navigations are judged too.
 //
 // A document with no network request of its own (a page restored from the back/forward cache, a
@@ -180,7 +181,10 @@ function createGuard({ browserPath, port, log = () => {} }) {
           const pg = { ...(was || { at: Date.now(), reverts: [] }), url: t.url, title: t.title, opener: t.openerId };
           if (links.size && [...links].every((l) => shows(l.rules, t.url))) pg.last = t.url;
           pages.set(t.targetId, pg);
-          if (was && msg.method === 'Target.targetInfoChanged') committed(s, t.targetId, was.url, pg);
+          if (was && msg.method === 'Target.targetInfoChanged') {
+            committed(s, t.targetId, was.url, pg);
+            if (t.url !== was.url) tickets = tickets.filter((k) => k.target !== t.targetId || k.url !== null);
+          }
         } else if (msg.method === 'Target.targetDestroyed') { pages.delete(p.targetId); agentAt.delete(p.targetId); }
       };
       if (!(await opened)) return false;
@@ -332,6 +336,11 @@ function createGuard({ browserPath, port, log = () => {} }) {
     if (m.method === 'Target.createTarget') { if (typeof p.url === 'string' && norm(p.url)) tickets.push({ target: null, url: norm(p.url), until }); }
     else if (p.frameId !== undefined && p.frameId !== target) return false;
     else if (m.method === 'Page.navigate') { if (target && norm(p.url)) tickets.push({ target, url: norm(p.url), until }); }
+    // A reload asks again for the page the tab is on: its ticket is for that URL only.
+    else if (m.method === 'Page.reload') { const at = target && pages.get(target); if (target) tickets.push({ target, url: at && norm(at.url) || null, until }); }
+    // A history step's entry is not known here: its ticket is for the tab's next document only, and is
+    // gone once the tab's URL changes without a request (a step within one document), so it never
+    // lets a later navigation of that tab go.
     else if (target) tickets.push({ target, url: null, until });
     if (tickets.length > KEEP) tickets = tickets.slice(-KEEP);
     return false;
