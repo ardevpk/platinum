@@ -70,7 +70,8 @@ function ScreenLayer({ screen, live, drive, onPress, onEscape }) {
   const boxRef = useRef(null);
   return h(React.Fragment, null,
     h(ScreenView, { url: screen.url, onState: screen.onState, boxRef,
-      style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, background: shown ? '#000' : 'transparent' } }),
+      // Until it is live the canvas under it takes the clicks (a press there takes control).
+      style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, pointerEvents: shown ? 'auto' : 'none', background: shown ? '#000' : 'transparent' } }),
     shown && (drive ? h(ScreenInput, { live, boxRef, onEscape })
       : h('div', { style: { position: 'absolute', inset: 0 }, onMouseDown: (e) => { if (e.button === 0) onPress(); } })));
 }
