@@ -362,6 +362,25 @@ test('streamed: a 64 MiB reply follows the keepalive spaces whole, as the synchr
   expect(replyBudget.execReplyBudgetStats().heldBytes).toBe(0);
 });
 
+/** Until `cond` holds or `ms` pass; the last reading either way. */
+async function until(cond: () => boolean, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await Bun.sleep(20);
+  return cond();
+}
+
+test('streamed: a client gone before the reply arrives leaves no lease behind', async () => {
+  setStreamedOrg(192);
+  beforeAnswer = () => Bun.sleep(300);
+  guestReply = () => stdoutReply(64 * MiB);
+  const res = await execStreamed('sleep 100; base64 < /tmp/f');
+  expect(res.status).toBe(200);
+  await res.body!.cancel(); // the client goes away while the command still runs
+  // The reply still arrives, is admitted, and must be let go.
+  expect(await until(() => replyBudget.execReplyBudgetStats().admitted >= 1)).toBe(true);
+  expect(await until(() => replyBudget.execReplyBudgetStats().heldBytes === 0)).toBe(true);
+}, 15000);
+
 test('streamed: no room in the budget is a 503 before the 200, and nothing ran', async () => {
   setStreamedOrg(192);
   const held = await replyBudget.acquireExecReply(200 * MiB);

@@ -13494,7 +13494,9 @@ function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
   // The answer for a reply over 16 MiB (execLargeReply.ts): the same JSON the
   // synchronous path sends, after the keepalive spaces already written.
   const answerRaw = (raw: NonNullable<ExecOutcome['raw']>) => {
-    if (answered) { raw.reply.release(); return; }
+    // Answered already (the drain), or the client is gone (end ran, and will
+    // not run again to release it): the lease goes now, exactly once.
+    if (answered || !open) { raw.reply.release(); return; }
     const parts = execAnswerParts(raw.reply.json, raw.extra);
     if (!parts) {
       let out: Record<string, unknown>;
