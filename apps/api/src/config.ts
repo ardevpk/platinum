@@ -214,7 +214,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+// browserHumanLike turns on browsers that read like a person's for one org (browserHumanLikeEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'browserHumanLike']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -262,6 +263,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
   'browserIdleTimeoutMinutes',
+  // Browsers that read like a person's for one org (start-tab focus, mouse pressure, headful boot):
+  // browserHumanLikeEnabled().
+  'browserHumanLike',
 ]);
 
 /**
@@ -2404,6 +2408,18 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/**
+ * Browsers that read like a person's (#4094), per org: on only when the org's override says
+ * browserHumanLike: true. A create then passes HUMAN_ENV (browsers/image.ts), and its guest gives the
+ * start tab's page the keyboard focus, gives a client's CDP mouse press a mouse's pressure, and starts a
+ * headful Chromium with no fork on its display wait. Off, the guest behaves as before. Enable for an org:
+ * PUT /internal/config/limits.org_overrides with that org's entry plus "browserHumanLike": true.
+ */
+export function browserHumanLikeEnabled(orgId: string): boolean {
+  try { return (cfgJson<Record<string, { browserHumanLike?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserHumanLike === true; }
+  catch { return false; }
 }
 
 /** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */
