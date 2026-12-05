@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "exec-large-output",
  "pr": 4066,
- "commit": "6f080f319f707e7d8702ab430cbac0b251097155",
+ "commit": "9eeb64ab105bafcb728383a65395f50e6deb3ba6",
  "claim": "An org with execOutputMaxMiB (17 to 256) gets /exec output past 16 MiB, passed through end to end, never held whole; every other org keeps the 16 MiB 413.",
  "metrics": [
   {
@@ -19,11 +19,11 @@
    "name": "control-plane peak RSS added by one 233.5 MiB exec reply: held whole vs passed through",
    "unit": "MiB",
    "before": 276,
-   "after": 49,
+   "after": 35,
    "n_before": 1,
-   "n_after": 4,
+   "n_after": 3,
    "where": "local",
-   "source": "cd apps/api && bun test src/api/exec-largeOutput.memory.test.ts (bun 1.4.2; the stand-in host in its own process, this process the control plane and a client hashing the answer; VmHWM after clear_refs): at 6f080f319f70 +47, +48, +49, +49 MiB in 526..540 ms; the same test at f366716bc (whole-reply budget) +276 MiB in 713 ms"
+   "source": "cd apps/api && bun test src/api/exec-largeOutput.memory.test.ts (bun 1.4.2; the stand-in host in its own process, this process the control plane and a client hashing the answer; VmHWM after clear_refs): at 9eeb64ab105b +35 MiB in 561..568 ms (3 runs); at 6f080f319 +47..+49 MiB; the same test at f366716bc (whole-reply budget) +276 MiB in 713 ms"
   },
   {
    "name": "host agent bytes allocated relaying one 233.5 MiB exec frame",
@@ -43,7 +43,7 @@
    "n_before": 1,
    "n_after": 2,
    "where": "local",
-   "source": "cd apps/api && bun test src/api/exec-largeOutput.test.ts -t '16 parallel': at 6f080f319f70 16 of 16 200 and byte-exact in 2966..3070 ms (8 at once: 8 of 8 in 1562..1617 ms); the same test at f366716bc: 12 of 16 answered 503"
+   "source": "cd apps/api && bun test src/api/exec-largeOutput.test.ts -t '16 parallel': at 9eeb64ab105b 16 of 16 200 and byte-exact in ~2.8..3.0 s; and -t 'past the bound': 30 at once with a bound of 20, all 200, peak 20, the rest waited; the same 16-read test at f366716bc: 12 of 16 answered 503"
   },
   {
    "name": "invm-agent bytes allocated to answer one exec reply: 175.2 MiB uncapped vs 233.5 MiB capped",
@@ -54,24 +54,52 @@
    "n_after": 1,
    "where": "local",
    "source": "cd hosts/invm-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/invm-agent/ -run TestExecCappedLargeReplyHoldsAboutItsSize -v: runtime TotalAlloc around one exec through handle(); uncapped (every org) a 175.2 MiB reply allocated 1251 MiB (measured at 1babeb4d9); with max_output_bytes 256 MiB the 244,888,525-byte reply allocated 233 MiB, the capture of the command's own output"
+  },
+  {
+   "name": "large replies streaming at once, of 64 slow 64 MiB reads started together (bound 24)",
+   "unit": "count",
+   "before": 64,
+   "after": 24,
+   "n_before": 1,
+   "n_after": 2,
+   "where": "local",
+   "source": "cd apps/api && bun test src/api/exec-largeOutput.memory.test.ts -t '64 slow' (out-of-process host, ~2 MiB/s readers): at 9eeb64ab105b peak 24 of 24, 40 waited, all 64 answered 200 byte-exact, +200..+246 MiB of RSS, worst event-loop lag 8.7..10.7 ms; before (check before running, count after) a burst all passed: bound 4 gave 20 at once, the default 64 let 128 stream (+710 MiB), measured by the fourth review"
+  },
+  {
+   "name": "worst event-loop lag while 16 large replies of 64 MiB stream",
+   "unit": "ms",
+   "before": 64.3,
+   "after": 15.3,
+   "n_before": 2,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && bun test src/api/exec-largeOutput.memory.test.ts -t '16 parallel' (a 1 ms timer's worst lateness, host out of process): at 9eeb64ab105b 15.1..16.1 ms with validation in 256 KiB slices and a setImmediate between; the same 16 replies read by plain fetch and hashed, no validation, no yields: 64.3 and 64.6 ms; the fourth review measured 138 ms at d68d01f55"
   }
  ],
  "tests": [
   {
-   "id": "apps/api/src/api/exec-largeOutput.test.ts (28 tests)",
+   "id": "apps/api/src/api/exec-largeOutput.test.ts (30 tests)",
    "kind": "integration",
-   "command": "cd apps/api && bun test src/api/exec-largeOutput.test.ts: 28 pass (bun 1.4.2)",
+   "command": "cd apps/api && bun test src/api/exec-largeOutput.test.ts: 30 pass (bun 1.4.2, 3 runs)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "at f366716bc (whole-reply budget) the 8 and 16 parallel reads (12 of 16 answered 503), the 100 small execs during two downloads, another org beside stalled downloads, the host cut, and both slow-reader cases fail (7 of 7 run); the largest-read and cap+1 cases fail at dab5f20ea (413 at 192 MiB)"
+   "without_change": "at d68d01f55 the slot, deadline-500, host-500, streamed-wait, drain and 500-status cases fail (10 of 10 run); at f366716bc the parallel reads (12 of 16 answered 503), small calls during downloads, stalled-download, host-cut and slow-reader cases fail; the largest-read and cap+1 cases fail at dab5f20ea"
   },
   {
-   "id": "apps/api/src/api/exec-largeOutput.memory.test.ts (1 test)",
+   "id": "apps/api/src/api/exec-largeOutput.memory.test.ts (3 tests)",
    "kind": "integration",
-   "command": "cd apps/api && bun test src/api/exec-largeOutput.memory.test.ts: 1 pass, +47..+49 MiB (bun 1.4.2)",
+   "command": "cd apps/api && bun test src/api/exec-largeOutput.memory.test.ts: 3 pass (bun 1.4.2): +35 MiB for one 233.5 MiB reply; 16 x 64 MiB +102..+117 MiB; 64 slow, peak 24 of 24 streaming",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "at f366716bc (whole-reply budget): +276 MiB, over its 64 MiB bound"
+  },
+  {
+   "id": "apps/api/src/api/exec-largeOutput.session.test.ts (3 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/exec-largeOutput.session.test.ts: 3 pass (the direct vsock path: whole, stalled before the 200, stalled after)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "at d68d01f55 a guest that sends the length and stalls leaves the call pending: still open at the test's 30 s timeout (timeout_ms 2000), its slot held"
   },
   {
    "id": "apps/api/src/orgExecOutputMax.test.ts (3 tests)",
@@ -87,7 +115,7 @@
    "command": "cd apps/api && bun test src/execReplyBudget.test.ts: 3 pass",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "at f366716bc the module has no stream bound (beginLargeStream does not exist): the file fails"
+   "without_change": "at d68d01f55 (no slot wait, no share) 0 of 3 pass"
   },
   {
    "id": "apps/api/src/api/execLargeReply.test.ts (11 tests)",
@@ -106,12 +134,12 @@
    "without_change": "at be63fb59a under go1.26.10 (the toolchain CI runs) TestWriteExecReplyIsJSONMarshalBytes and TestExecCappedUnderTheCapIsTheUncappedReply fail (raw U+FFFD); at dab5f20ea TestExecCappedLargeReplyHoldsAboutItsSize gets a 102-byte output_too_large reply (192 MiB ceiling); with main's main.go and no execcap.go the over-cap reply is 18874423 B"
   },
   {
-   "id": "hosts/host-agent/cmd/host-agent/vsockrpc_largereply_test.go (9 tests)",
+   "id": "hosts/host-agent/cmd/host-agent/vsockrpc_largereply_test.go (10 tests)",
    "kind": "unit",
-   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent/ -run '^(TestRequestedReplyCap|TestRelayFramedReply.*|TestLargeStreamsAreBoundedBeforeTheRunNeverAfter|TestTwoLargeStreamsOnOneHostAreIndependent)$': ok",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent/ -run '^(TestRequestedReplyCap|TestRelayFramedReply.*|TestLargeStreamsWaitForASlotAndNeverPassTheBound|TestAWaitForAStreamSlotEndsWithItsRequest|TestTwoLargeStreamsOnOneHostAreIndependent)$': ok",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "the streaming cases do not compile against the relay at f366716bc, which read the whole frame (make([]byte, 4+n)) and held a 512 MiB budget; the trickle test still holds the relay after 3 s with io.ReadFull; the 256 MiB frame got 502 at dab5f20ea"
+   "without_change": "the slot cases do not compile against d68d01f55 (its bound was a check before the guest ran, counted after); the streaming cases do not compile against f366716bc, which read the whole frame; with io.ReadFull the trickle test still holds the relay after 3 s"
   },
   {
    "id": "verify/giga/checks_exec_large_output.py::exec.large_output_per_org",
@@ -125,9 +153,9 @@
  "eval": [
   {
    "kind": "ci",
-   "commit": "6f080f319f707e7d8702ab430cbac0b251097155",
+   "commit": "9eeb64ab105bafcb728383a65395f50e6deb3ba6",
    "result": "pass",
-   "detail": "22 exec-related files, one process per file, bun 1.4.2: all pass (exec-largeOutput 28, its memory test 1, execLargeReply 11, execReplyBudget 3, exec-stream 29, exec.longstream 17, exec.timeoutcap 28, invmAgent replyTooLarge/rpcreply/session 5/16/17, ...); tsc --noEmit clean (bun 1.3.14); invm-agent go test ./... and 24 host-agent vsock-rpc and large-reply tests ok under GOTOOLCHAIN=go1.26.10",
+   "detail": "23 exec-related files, one process per file, bun 1.4.2: all pass (exec-largeOutput 30, its memory 3 and session 3 tests, execLargeReply 11, execReplyBudget 3, exec-stream 29, exec.longstream 17, exec.timeoutcap 28, invmAgent replyTooLarge/rpcreply/session 5/16/17, ...); tsc --noEmit clean (bun 1.3.14); invm-agent go test ./... and 25 host-agent vsock-rpc and large-reply tests ok under GOTOOLCHAIN=go1.26.10",
    "source": "the commands in tests[], on the PTXP box"
   }
  ],
