@@ -28,6 +28,7 @@ import { dbGlobal } from '../db/global';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { orgScope } from '../api/_helpers';
 import { decryptWithAad, encryptWithAad } from '../secrets';
+import { browserAccountsEnabled } from '../config';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import type { AuthCtx } from '../auth';
 import { browserProfiles } from './schema';
@@ -186,7 +187,13 @@ export async function createProfile(auth: AuthCtx, input: ProfileCreate): Promis
       const found = await byExternalId(auth.orgId, xid);
       if (found) return { ...view(found), created: false };
     }
-    throw new BrowserError(409, 'name_taken', `a browser profile named "${name}" already exists`);
+    // With the browserAccounts grant the refusal names the profile that holds the name, so a create
+    // retried after a lost answer finds its profile without a list scan.
+    const [held] = browserAccountsEnabled(auth.orgId, auth.role === 'admin')
+      ? await dbGlobal.select({ id: browserProfiles.id }).from(browserProfiles)
+        .where(and(eq(browserProfiles.orgId, auth.orgId), eq(browserProfiles.name, name))).limit(1)
+      : [];
+    throw new BrowserError(409, 'name_taken', `a browser profile named "${name}" already exists`, undefined, held ? { profile_id: held.id } : undefined);
   }
 }
 

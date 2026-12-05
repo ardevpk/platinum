@@ -219,7 +219,7 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
 | `browser_not_running` | 409 | `save-profile` needs a `running` browser. |
 | `browser_accounts_not_enabled` | 403 | `external_id` or `exclusive` is not enabled for your organization. |
-| `name_taken` | 409 | A profile with that name already exists in your organization. |
+| `name_taken` | 409 | A profile with that name already exists in your organization. With `external_id` enabled, `profile_id` names it. |
 | `external_id_taken` | 409 | Another profile has that `external_id`. `profile_id` names it. |
 | `profile_in_use` | 409 | Another browser holds the profile (`exclusive: true`). `browser_id` names it. |
 | `profile_sealed` | 409 | A sealed profile cannot be made exportable again. |

@@ -76,6 +76,9 @@ dbTest('off by default: every external_id input is refused and nothing is made; 
   expect(plain.status).toBe(201);
   expect(plain.body).toMatchObject({ name: `plain-${tag}`, external_id: null });
   expect(plain.body.created).toBeUndefined();
+  // Without the grant a taken name's refusal is as before.
+  const taken = await call(orgA, 'POST', '/v1/browsers/profiles', { name: `plain-${tag}` });
+  expect([taken.status, taken.body.code, taken.body.profile_id]).toEqual([409, 'name_taken', undefined]);
   const noName = await call(orgA, 'POST', '/v1/browsers/profiles', {});
   expect([noName.status, noName.body.code]).toEqual([400, 'bad_request']);
   expect(noName.body.error).toContain('name: give a name');
@@ -163,4 +166,6 @@ dbTest('PATCH sets, refuses another profile\'s id naming it, and clears; bad ids
   // A fresh external_id whose name is taken is still name_taken.
   const dupName = await call(orgA, 'POST', '/v1/browsers/profiles', { name: `long-${tag}`, external_id: `fresh-${tag}` });
   expect([dupName.status, dupName.body.code]).toEqual([409, 'name_taken']);
+  // The refusal names the profile that holds the name.
+  expect(dupName.body.profile_id).toBe(named.body.id);
 });

@@ -5118,7 +5118,7 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description Unique in the org. Left out with an external_id: the profile is named after it. */
+                    /** @description Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder's `profile_id`). Left out with an external_id: the profile is named after it. */
                     name?: string;
                     /**
                      * @description false makes a sealed profile: it loads and saves, and its state is never downloaded.

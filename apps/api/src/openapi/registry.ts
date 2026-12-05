@@ -1727,7 +1727,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     description: 'Give a name, an external_id, or both.',
     properties: {
-      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org. Left out with an external_id: the profile is named after it.' },
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder\'s `profile_id`). Left out with an external_id: the profile is named after it.' },
       exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
       metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
       external_id: {
