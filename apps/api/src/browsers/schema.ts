@@ -64,6 +64,13 @@ export const browsers = pgTable('browsers', {
   // hex is kept here (the token itself only ever reaches the guest, as a root-owned 0600 file).
   captcha: jsonb('captcha').$type<CaptchaSettings>(),
   captchaTokenHash: text('captcha_token_hash'),
+  // Restricted CDP (service.ts keepRestrictedCurrent): the filter generation its guest was last
+  // proven to run (guest/cdp-filter.cjs GENERATION; null = full access, or set up before it was
+  // recorded), how many upgrades in place have failed in a row since, and when the last one did
+  // (an hour later the count starts over).
+  restrictedCdpVersion: integer('restricted_cdp_version'),
+  restrictedUpgradeFailures: integer('restricted_upgrade_failures').notNull().default(0),
+  restrictedUpgradeFailedAt: timestamp('restricted_upgrade_failed_at', { withTimezone: true }),
   // solve_captchas at create (guest/captcha-solver.cjs): reads show it, the org's hourly cap counts
   // it (deleted browsers included; index browsers_org_solve_captchas_idx, migrations/
   // 2026-12-04-browsers-solve-captchas-index.sql), and a handoff holds the solver (live.ts).

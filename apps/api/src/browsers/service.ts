@@ -18,7 +18,7 @@ import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
-import { execInvm, writeFile } from '../invmAgent';
+import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { openStartUrl, startUrlProblem } from './startUrl';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
@@ -40,6 +40,7 @@ import {
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd,
 } from './image';
 import {
@@ -57,6 +58,7 @@ import { installExtensions } from './extensionsGuest';
 import { profileExitState, recordProfileExitSession, recordProfileExitUnverified, rotateResidentialSession } from './exitSession';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, type CaptchaSettings } from './captcha';
+import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { inFlightOnce } from './inflight';
 import { waitForCdp } from './cdpWait';
 import { finishRecording, reassertHandoffHold, recorderSettings, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
@@ -1600,22 +1602,13 @@ async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: '
   let ok = false;
   try {
     if (step === 'write') {
-      const tmp = `${CDP_FILTER_FILE}.new`;
-      const r0 = await execInvm(sandboxId, ['sh', '-c', `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`], 15_000);
-      if ((r0?.exit_code ?? 1) !== 0) throw new Error('no launch directory');
-      await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
-      const r = await execInvm(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CDP_FILTER_FILE}`], 15_000);
-      if ((r?.exit_code ?? 1) !== 0) throw new Error('the filter was not moved into place');
-      const p = await execInvm(sandboxId, writeRestrictedPolicyCmd(), 15_000);
-      ok = (p?.exit_code ?? 1) === 0;
+      await writeFilter(sandboxId);
+      ok = await execOk(sandboxId, writeRestrictedPolicyCmd());
     } else {
-      const prove = () => execInvm(sandboxId, restrictedCdpProbeCmd(RESTRICT_PROVE_WAIT_S), RESTRICT_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
-      let r = await prove();
-      if ((r?.exit_code ?? 1) === RESTRICT_POLICY_NOT_IN_FORCE) {
-        await execInvm(sandboxId, RESTART_CHROMIUM_CMD, 15_000);
-        r = await prove();
-      }
-      ok = (r?.exit_code ?? 1) === 0;
+      // Proven, then recorded as this control plane's generation, in the guest and here
+      // (keepRestrictedCurrent and restrictedGate.ts read them).
+      ok = await proveRestricted(sandboxId) && await execOk(sandboxId, restrictedMarkCmd());
+      if (ok) await recordGeneration(id, RESTRICTED_GENERATION);
     }
   } catch { /* reported below */ }
   if (ok) return;
@@ -1625,6 +1618,194 @@ async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: '
   throw new BrowserError(500, 'browser_cdp_restrict_failed', why);
 }
 
+const execOk = async (sandboxId: string, cmd: string[], timeoutMs = 15_000) => ((await execInvm(sandboxId, cmd, timeoutMs))?.exit_code ?? 1) === 0;
+
+/** The filter into the guest as a temporary file moved into place, root's and 0644, so the proxy
+ *  never loads half of one (the launch directory is the supervisor's, made at boot). Throws when
+ *  it is not in place. */
+async function writeFilter(sandboxId: string): Promise<void> {
+  const tmp = `${CDP_FILTER_FILE}.new`;
+  if (!await execOk(sandboxId, ['sh', '-c', `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`])) throw new Error('no launch directory');
+  await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
+  if (!await execOk(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CDP_FILTER_FILE}`])) throw new Error('the filter was not moved into place');
+}
+
+/** The proof from inside the guest (image.ts restrictedCdpProbeCmd); Chromium reads the policy
+ *  only when it starts, so a proof that finds it not in force restarts Chromium once and asks
+ *  again. True when proven. */
+async function proveRestricted(sandboxId: string): Promise<boolean> {
+  const prove = () => execInvm(sandboxId, restrictedCdpProbeCmd(RESTRICT_PROVE_WAIT_S), RESTRICT_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+  let r = await prove();
+  if ((r?.exit_code ?? 1) === RESTRICT_POLICY_NOT_IN_FORCE) {
+    await execInvm(sandboxId, RESTART_CHROMIUM_CMD, 15_000);
+    r = await prove();
+  }
+  return (r?.exit_code ?? 1) === 0;
+}
+
+/** The generation a browser's guest was proven to run, recorded (never lowered: a newer control
+ *  plane's record stands), and its failed upgrades cleared. */
+async function recordGeneration(id: string, generation: number): Promise<void> {
+  await db.update(browsers).set({
+    restrictedCdpVersion: sql`greatest(coalesce(${browsers.restrictedCdpVersion}, 0), ${generation})`, restrictedUpgradeFailures: 0, restrictedUpgradeFailedAt: null,
+  }).where(eq(browsers.id, id));
+}
+
+/** Every CDP URL minted for a browser stops working: unexposing moves the port's generation (as a
+ *  rotate does), and nothing reaches the guest until a mint exposes it again. */
+async function revokeUrls(auth: AuthCtx, sandboxId: string): Promise<number | null> {
+  const del = await sbxCall(auth, 'DELETE', `/${sandboxId}/expose/${BROWSER_PORT}`).catch(() => null);
+  return del?.status ?? null;
+}
+
+const STALE_RESTRICTED = 'this restricted browser was set up under earlier restricted CDP rules and could not be brought '
+  + 'up to date in place; its CDP URLs no longer work. Create a new browser (from the same profile to keep its sign-ins).';
+/** Failed upgrades in a row after which a browser is given up on (409, recreate): before it, a
+ *  failure is a 503 to retry. Only an upgrade that ran and failed counts: not one that waited too
+ *  long for the guest's lock (exit 20), nor one whose exec never answered. */
+export const RESTRICTED_UPGRADE_GIVE_UP = 3;
+/** An hour after the last counted failure, the count starts over. */
+const RESTRICTED_FAILURE_DECAY_MS = 60 * 60 * 1000;
+/** The lock-wait exit of image.ts restrictedUpgradeCmd: another upgrade held the guest. */
+const LOCK_TIMEOUT_EXIT = 20;
+const givenUp = (rec: { failures: number; failedAt: Date | null }) =>
+  rec.failures >= RESTRICTED_UPGRADE_GIVE_UP && !!rec.failedAt && Date.now() - rec.failedAt.getTime() < RESTRICTED_FAILURE_DECAY_MS;
+/** How long the upgrade exec may take: the guest lock's wait, a restart, and two proofs. */
+const UPGRADE_EXEC_MS = (RESTRICTED_LOCK_WAIT_S + 2 * RESTRICT_PROVE_WAIT_S + 30) * 1000;
+
+/**
+ * Before a restricted browser's CDP URL or live link is handed out, and once it resumes. Its guest
+ * holds this control plane's filter generation and policy, or one a newer control plane brought it
+ * to (image.ts restrictedStateCmd), or it is upgraded in place first. The filter and policy go in
+ * only at a create and the CDP proxy keeps the filter it loaded for its life, so a browser an
+ * older control plane set up keeps the older rules otherwise.
+ *
+ * A browser that is not running is not woken here. Recorded current (browsers.restricted_cdp_version),
+ * its URL is minted as it is, and a connection may wake it (its guest's proof then holds it to the
+ * rules it was proven with). Recorded stale, its URLs are revoked and the mint is refused: the edge
+ * does not wake it either (restrictedGate.ts wakeRefused); its resume brings it up to date.
+ *
+ * Never fails open: a guest that cannot be checked is not handed out; an upgrade that fails revokes
+ * every URL and answers 503 to retry, and after RESTRICTED_UPGRADE_GIVE_UP failures in a row, 409:
+ * recreate it.
+ */
+async function keepRestrictedCurrent(auth: AuthCtx, id: string, sandboxId: string, status: BrowserStatus = 'running'): Promise<void> {
+  const rec = await restrictedRecord(sandboxId);
+  if (!rec.restricted) return;
+  if (status !== 'running') {
+    if (isCurrent(rec.version)) return;
+    await revokeUrls(auth, sandboxId);
+    throw new BrowserError(409, 'browser_not_running', 'this restricted browser was set up under earlier restricted CDP rules, and is brought up to date '
+      + 'when it resumes: resume it (POST /v1/browsers/{id}/resume), then ask for its CDP URL. Its earlier URLs no longer work.');
+  }
+  if (givenUp(rec)) { await revokeUrls(auth, sandboxId); throw new BrowserError(409, 'browser_cdp_restrict_stale', STALE_RESTRICTED); }
+  let state = -1, guest = 0;
+  try {
+    const r = await execInvm(sandboxId, restrictedStateCmd(), 15_000);
+    state = r?.exit_code ?? -1;
+    guest = Number.parseInt(String(r?.stdout ?? '').trim(), 10) || 0;
+  } catch { /* not answered */ }
+  if (state === RESTRICTED_STATE.current) {
+    if ((rec.version ?? 0) < guest) await recordGeneration(id, guest);
+    return;
+  }
+  if (state !== RESTRICTED_STATE.older && state !== RESTRICTED_STATE.policyStale) {
+    throw new BrowserError(503, 'browser_not_ready', 'the browser\'s restricted CDP could not be checked; retry shortly', NOT_ANSWERING_RETRY_S);
+  }
+  // One upgrade per guest at a time in this process; across control planes, the guest's own lock.
+  let run = restrictedUpgrades.get(sandboxId);
+  if (!run) {
+    run = upgradeRestricted(auth, id, sandboxId).finally(() => restrictedUpgrades.delete(sandboxId));
+    restrictedUpgrades.set(sandboxId, run);
+  }
+  await run;
+}
+const restrictedUpgrades = new Map<string, Promise<void>>();
+
+/** keepRestrictedCurrent's upgrade of a stale guest (image.ts restrictedUpgradeCmd): the filter goes
+ *  in under a name of this upgrade's own, then one exec under the guest's lock asks again and does
+ *  the rest. Recorded on success; on failure every URL is revoked, the guest's CDP proxy restarted
+ *  (the WebSockets already open through an older filter close with it), the failure counted, and
+ *  the caller told to retry, or after RESTRICTED_UPGRADE_GIVE_UP in a row, to recreate. */
+async function upgradeRestricted(auth: AuthCtx, id: string, sandboxId: string): Promise<void> {
+  const tmp = `${CDP_FILTER_FILE}.${ulid()}.new`;
+  let r: Awaited<ReturnType<typeof execInvm>> | null = null;
+  let why = '';
+  try {
+    await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
+    r = await execInvm(sandboxId, restrictedUpgradeCmd(tmp, RESTRICT_PROVE_WAIT_S), UPGRADE_EXEC_MS);
+  } catch (e) {
+    why = (e as Error).message;
+    // The exec never answered (or never ran): its temporary filter goes, as its own exit would remove it.
+    await deletePath(sandboxId, tmp).catch(() => {});
+  }
+  const done = r?.exit_code === 0 ? /^(current|upgraded) (\d+)$/m.exec(String(r.stdout ?? '')) : null;
+  if (done) {
+    await recordGeneration(id, Number(done[2]));
+    console.log(`[browsers] restricted CDP: ${id} ${done[1] === 'upgraded' ? 'brought up to date in place' : 'found up to date'} (generation ${done[2]})`);
+    return;
+  }
+  const code = r?.exit_code;
+  why ||= code === undefined ? 'the upgrade did not answer' : RESTRICTED_UPGRADE_EXIT[code] ?? (code >= 30 ? `its proof exited ${code - 30}` : `it exited ${code}`);
+  // Counted only when the upgrade ran and failed; an hour after the last counted one, from 1 again.
+  const counted = code !== undefined && code !== LOCK_TIMEOUT_EXIT;
+  const [n] = counted
+    ? await db.update(browsers).set({
+      restrictedUpgradeFailures: sql`CASE WHEN ${browsers.restrictedUpgradeFailedAt} > now() - make_interval(secs => ${RESTRICTED_FAILURE_DECAY_MS / 1000})
+        THEN ${browsers.restrictedUpgradeFailures} + 1 ELSE 1 END`,
+      restrictedUpgradeFailedAt: sql`now()`,
+    }).where(eq(browsers.id, id)).returning({ failures: browsers.restrictedUpgradeFailures })
+    : [];
+  const revoked = await revokeUrls(auth, sandboxId);
+  // The upgrade restarts the proxy on every way out once it has taken the mark off; this covers the
+  // rest (an exec that never ran or never answered, a lock wait). Under an upgrade that holds the
+  // guest's lock (RESTRICTED_SWEEP_HELD), that upgrade restarts it.
+  const restart = await execInvm(sandboxId, restrictedSweepRestartCmd(), 15_000).then((x) => x?.exit_code ?? null, () => null);
+  const failures = n?.failures ?? 0;
+  console.warn(`[browsers] restricted CDP: ${id} could not be brought up to date (${why}; ${counted ? `${failures} in a row` : 'not counted'}; `
+    + `unexpose answered ${revoked ?? 'nothing'}; proxy restart exited ${restart ?? 'nothing'})`);
+  if (failures >= RESTRICTED_UPGRADE_GIVE_UP) throw new BrowserError(409, 'browser_cdp_restrict_stale', STALE_RESTRICTED);
+  throw new BrowserError(503, 'browser_not_ready', `this restricted browser is being brought up to date to the current restricted CDP rules, and that `
+    + `failed (${why}); its CDP URLs are off until it succeeds. Ask for its CDP URL again shortly.`, RESTRICTED_RETRY_S);
+}
+/** How long a caller waits before asking again after a failed upgrade. */
+const RESTRICTED_RETRY_S = 10;
+
+/**
+ * The operator's sweep right after a deploy that raised the filter generation (OPS.md): every live
+ * restricted browser not recorded current loses every CDP URL minted for it (the port unexposed;
+ * nothing is resumed, so nothing is billed), and a running one's CDP proxy restarts, so the
+ * WebSockets already open through it drop too. Each comes back through a mint or a resume, which
+ * brings it up to date first; one an upgrade holds right now is left to it (proxies_upgrading).
+ * `dryRun` (the default) only counts.
+ */
+export async function revokeStaleRestricted(auth: AuthCtx, dryRun = true): Promise<{
+  dry_run: boolean; generation: number; stale: number; running: number; not_running: number; revoked: number; proxies_restarted: number;
+  proxies_upgrading: number; failed: string[];
+}> {
+  const rows = await db.select({ id: browsers.id, sandboxId: browsers.sandboxId, state: sandboxes.state }).from(browsers)
+    .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .where(and(isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(sandboxes.deletedAt), sql`${sandboxes.state} <> 'deleted'`, RESTRICTED_ENV_SQL,
+      sql`coalesce(${browsers.restrictedCdpVersion}, 0) < ${RESTRICTED_GENERATION}`));
+  const out = { dry_run: dryRun, generation: RESTRICTED_GENERATION, stale: rows.length, running: 0, not_running: 0, revoked: 0, proxies_restarted: 0, proxies_upgrading: 0, failed: [] as string[] };
+  for (const b of rows) {
+    const running = b.state === 'running';
+    if (running) out.running++; else out.not_running++;
+    if (dryRun) continue;
+    const status = await revokeUrls(auth, b.sandboxId!);
+    if (status !== null && status < 400 || status === 404) out.revoked++; else { out.failed.push(`${b.id}: unexpose answered ${status ?? 'nothing'}`); continue; }
+    if (!running) continue;
+    try {
+      // Not under an upgrade that holds the guest's lock: it restarts the proxy itself.
+      const exit = (await execInvm(b.sandboxId!, restrictedSweepRestartCmd(), 15_000))?.exit_code ?? 1;
+      if (exit === RESTRICTED_SWEEP_HELD) out.proxies_upgrading++;
+      else if (exit <= 1) out.proxies_restarted++;
+      else out.failed.push(`${b.id}: the CDP proxy restart failed`);
+    } catch (e) { out.failed.push(`${b.id}: ${(e as Error).message}`); }
+  }
+  console.log(`[browsers] restricted CDP revoke (${dryRun ? 'dry run' : 'done'}): ${JSON.stringify({ ...out, failed: out.failed.length })}`);
+  return out;
+}
 /** A ready browser the create could not hand out this time; it stays, and a retry gets it. */
 const notHandedOut = (id: string, why: string) => new BrowserError(503, 'browser_not_ready',
   `browser ${id} started, but its CDP URL could not be issued (${why}); retry with the same Idempotency-Key, `
@@ -1660,6 +1841,7 @@ async function replay(auth: AuthCtx, b: Row) {
     throw initFailed(v.last_error ?? INTERRUPTED);
   }
   if (v.status === 'deleted' || v.status === 'failed' || v.status === 'unresponsive' || !row.sandboxId) return v;
+  await keepRestrictedCurrent(auth, row.id, row.sandboxId, v.status);
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
 
@@ -1764,8 +1946,44 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   const { row, sbx } = await load(auth, id);
   if (deriveStatus(row, sbx).status !== 'paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
   const sid = row.sandboxId!;
+  // A restricted browser recorded stale wakes with no URL that reaches it, until it is up to date.
+  const rec = await restrictedRecord(sid);
+  if (rec.restricted && !isCurrent(rec.version)) await revokeUrls(auth, sid);
+  await resumeSandbox(auth, id, sid);
+  // A pause that kept memory resumes the recorder under the pause's hold: it records again at once.
+  // An active handoff with block "all" is held first, so nothing it covers is recorded in between;
+  // if that hold is not acknowledged, the pause's stays and runs out by itself.
+  if (row.record) {
+    try { await reassertHandoffHold(sid); await releasePauseHold(sid); }
+    catch (e) { console.warn(`[browsers] recording of ${id} after a resume: ${(e as Error).message}; the pause's hold runs out by itself`); }
+  }
+  // A maximum run time counts from here, as on a create, not from the resume call: the start
+  // claim restarted it (lifetimeKey.ts clockRestartSql), but the wait for Chromium is no time to use.
+  if (sbx?.lifetime) await restartClock(sid);
+  // Chromium answered: a browser paused before its first answer has one now.
+  if (!row.chromiumAnsweredAt) await markAnswered(id).catch(() => {});
+  const v = await loadView(auth, id);
+  await recordBrowserEvent(id, 'browser.resumed', v.status);
+  try {
+    await keepRestrictedCurrent(auth, id, sid);
+  } catch (e) {
+    // It runs now: a second /resume would answer browser_not_paused. The CDP URL is what to ask for.
+    if (e instanceof BrowserError && e.status === 503) {
+      const why = e.message.replace(/[;.]?\s*(retry shortly|Ask for its CDP URL again shortly)\.?$/i, '');
+      throw new BrowserError(503, e.code, `the browser resumed and is running, but ${why}. Ask for its CDP URL `
+        + '(POST /v1/browsers/{id}/cdp-url) shortly; do not resume it again.', e.retryAfterS);
+    }
+    throw e;
+  }
+  return withCdp(v, await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
+}
+
+/** Resumes a paused browser's sandbox and waits until Chromium answers. */
+async function resumeSandbox(auth: AuthCtx, id: string, sid: string): Promise<void> {
   const t0 = Date.now();
-  const res = await sbxCall(auth, 'POST', `/${sid}/resume`, {}, { wait_for_state: 'running', wait_timeout_ms: 60_000 });
+  // Marked as this browser's own resume (service metadata), the one start a restricted browser
+  // recorded stale may have (api/sandboxes.ts restrictedStartRefusal): its URLs are revoked first.
+  const res = await sbxCall(auth, 'POST', `/${sid}/resume`, {}, { wait_for_state: 'running', wait_timeout_ms: 60_000 }, { browser_id: id });
   if (res.status === 409 && res.body?.code === 'sandbox_not_paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
   if (res.status >= 400) throw passthrough(res);
   await touch(id);
@@ -1783,21 +2001,6 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
     throw new BrowserError(500, 'browser_not_ready', `browser resumed but is not ready yet: ${(e as Error).message}. `
       + 'It stays running; call get and connect when it is running.');
   }
-  // A pause that kept memory resumes the recorder under the pause's hold: it records again at once.
-  // An active handoff with block "all" is held first, so nothing it covers is recorded in between;
-  // if that hold is not acknowledged, the pause's stays and runs out by itself.
-  if (row.record) {
-    try { await reassertHandoffHold(sid); await releasePauseHold(sid); }
-    catch (e) { console.warn(`[browsers] recording of ${id} after a resume: ${(e as Error).message}; the pause's hold runs out by itself`); }
-  }
-  // A maximum run time counts from here, as on a create, not from the resume call: the start
-  // claim restarted it (lifetimeKey.ts clockRestartSql), but the wait for Chromium is no time to use.
-  if (sbx?.lifetime) await restartClock(sid);
-  // Chromium answered: a browser paused before its first answer has one now.
-  if (!row.chromiumAnsweredAt) await markAnswered(id).catch(() => {});
-  const v = await loadView(auth, id);
-  await recordBrowserEvent(id, 'browser.resumed', v.status);
-  return withCdp(v, await mintCdp(auth, sid, DEFAULT_CDP_TTL_S));
 }
 
 export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: boolean) {
@@ -1806,6 +2009,7 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   if (rotate) {
     // Cutting off earlier URLs never waits on Chromium: the guest is not asked.
     if (deriveStatus(row, sbx).status !== 'running') throw new BrowserError(409, 'browser_not_running', 'rotating the CDP URL needs a running browser');
+    await keepRestrictedCurrent(auth, id, sid);
     // Unexpose bumps the port's generation, which kills every earlier token.
     const del = await sbxCall(auth, 'DELETE', `/${sid}/expose/${BROWSER_PORT}`);
     if (del.status >= 400 && del.status !== 404) throw passthrough(del);
@@ -1824,6 +2028,7 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
   if (!handedOut && !['running', 'paused', 'pausing', 'resuming'].includes(status)) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${status}`);
   }
+  await keepRestrictedCurrent(auth, id, sid, status);
   return mintCdp(auth, sid, ttlS);
 }
 

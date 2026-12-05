@@ -12,7 +12,7 @@
 -- every existing browser): the create's `captcha` settings and the sha256 of the per-browser token
 -- the guest's agent presents. Expand-only.
 --
--- Numbered 0232 behind 0231 (browser profile accounts, folded beside it): renumber if another migration lands first.
+-- Numbered 0234 behind 0233 (browser profile accounts, folded beside it): renumber if another migration lands first.
 CREATE TABLE IF NOT EXISTS "browser_captcha_solves" (
 	"id" text PRIMARY KEY NOT NULL,
 	"org_id" text NOT NULL,

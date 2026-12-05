@@ -93,6 +93,7 @@ import { cdpMessage, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, t
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
+import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
@@ -3654,6 +3655,9 @@ startCompatIdleSweep(() => regionLeader.isLeader());
 // Every API process beats the compat held-socket registry from boot (compat/browsers/heldActivity.ts):
 // the idle sweep ends nothing while any live process's beat is stale.
 idleEndHold.start();
+// Sandboxes past their ttl_seconds are deleted (sandboxTtl.ts). Region leader:
+// sandboxes are regional.
+startSandboxExpirySweep(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the

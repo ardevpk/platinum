@@ -284,7 +284,9 @@ open" or "CDP detected". The browser answers the Runtime domain for your client 
 copying never happens.
 
 Create the browser with `console_events: true` when you need the page's console calls or errors,
-for example to debug a page. Pages can then tell that a client is attached. Your client's commands
+for example to debug a page. Pages can then tell that a client is attached, and a page your client
+opens with its URL in one step (CDP's `Target.createTarget` with a `url`, not `newPage()` then
+`goto()`) can run its first document before the fingerprint is in place. Your client's commands
 also reach the browser exactly as sent, so even with human-like input on a mouse event with no `force`
 reads `pressure` 0 (see [Fingerprint and proxies](browsers-identity.md#set-the-fingerprint)). The setting is fixed at
 create, kept across pause and resume, and applies to every CDP client of the browser, the
@@ -332,13 +334,19 @@ A restricted browser refuses:
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
 - The browser's own files, file uploads by path, and `file://` pages. A page can still take [files you uploaded](browsers-files.md#upload-a-file-to-a-page).
 - `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL.
+- A browser context with a proxy or network access of its own. Playwright's `browser.newContext({ proxy })` and Puppeteer's `createBrowserContext({ proxyServer })` fail. Without a proxy they work. Local network access permissions are not granted.
+- Turning certificate checks off, such as `Security.setIgnoreCertificateErrors`, and getting past a certificate warning page. A proxy or network between the browser and a site cannot read its HTTPS traffic or the cookies sent with it.
+- An intercepted `https` request sent on as `http`. Playwright's `route.continue({ url })` works within one scheme.
 - Intercepting requests for the whole browser (`Fetch.enable` on the browser target). Intercept per page, as Playwright's and Puppeteer's routes do.
 - The tab a [saved login](browsers-profiles.md#sign-in-with-a-saved-login) signs in with. A client never sees it.
 
 A refused call answers a CDP error that names the method. The connection stays open. Playwright and Puppeteer drive pages as usual.
 
+A client set to ignore certificate errors fails on a restricted browser. Turn the setting off: Playwright `ignoreHTTPSErrors`, Puppeteer `acceptInsecureCerts`, crawl4ai `ignore_https_errors`. crawl4ai turns it on by default (0.9.6), so a crawl that opens its own browser context fails until you pass `ignore_https_errors=False`.
+
 Restricted CDP does not stop a page's own script. `document.cookie` still returns the cookies that are not httpOnly. And while the agent holds the URL, it acts as the signed-in user.
 
+A restricted browser created before an update to these rules is brought up to date the next time it is resumed, or a CDP URL or live link is made for it while it runs. Its CDP connections close and Chromium restarts once, without its open tabs. Until then its earlier URLs and live links do not work, and a connection does not wake it while it is paused: resume it, then ask for a CDP URL. A failed update answers 503: ask for a CDP URL again. After three failures within an hour it answers `browser_cdp_restrict_stale`: create a new browser from the same profile. See [the errors](browsers-manage.md#errors).
 A restricted browser takes only [extensions](browsers-extensions.md#restricted-cdp-and-sealed-profiles) that read no cookie or stored data and run no code of their own inside a page.
 
 ### When a browser runs out of memory
