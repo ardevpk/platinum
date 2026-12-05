@@ -376,7 +376,8 @@ func runVoldChild() {
 		// when that is more than 64 MiB/s (vold backpressure.go bpUsable).
 		GuestDiskBps: int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
 		// A sandbox whose org has its own disk limits (vm_disklimits.go): this
-		// is the vold child, so it reads them from the jail dir.
+		// is the vold child, so it reads them from the agent's store
+		// (<data>/disk-limits/<id>.json, outside every jail).
 		GuestDiskBpsFor:  voldGuestDiskBps,
 		L1Dir:            filepath.Join(dataRoot, "vol-blocks"),
 		L1MaxBytes:       l1Fixed,

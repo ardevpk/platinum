@@ -42,6 +42,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -138,14 +139,27 @@ func readDiskLimitsFile(id string) (diskLimitOverride, bool) {
 	if p == "" || !trustedByAgent(diskLimitsDir(), true) {
 		return diskLimitOverride{}, false
 	}
-	if _, err := os.Lstat(p); err != nil {
+	// Open without following a symlink, then judge the file that was opened
+	// (fstat on the descriptor), so nothing can swap the path between the
+	// check and the read.
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("[host-agent] %s: ignoring %s: %v", id, p, err)
+		}
 		return diskLimitOverride{}, false
 	}
-	if !trustedByAgent(p, false) {
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return diskLimitOverride{}, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 || !ok || int(st.Uid) != diskLimitsOwner() {
 		log.Printf("[host-agent] %s: ignoring %s: not a regular file of the agent's, or writable by others", id, p)
 		return diskLimitOverride{}, false
 	}
-	b, err := os.ReadFile(p)
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
 	if err != nil {
 		return diskLimitOverride{}, false
 	}
