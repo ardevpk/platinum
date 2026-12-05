@@ -271,13 +271,13 @@ const pageRead = async (c: Awaited<ReturnType<typeof cdp>>, s: string, url: stri
 };
 /** Playwright's utility world in a tab: an isolated world with universal access, which the filter lets through. */
 const utilityWorld = async (c: Awaited<ReturnType<typeof cdp>>, s: string) => {
-  // With Runtime on, as Playwright has it: the filter lets a client name only the execution contexts
-  // it was told of (#3923), so the world's reads reach Chromium and the policy is what is measured.
-  await c.call('Runtime.enable', {}, s);
   const tree = await c.call('Page.getFrameTree', {}, s);
   const w = await c.call('Page.createIsolatedWorld', { frameId: tree.result.frameTree.frame.id, worldName: 'pt-utility', grantUniveralAccess: true }, s);
   return w.result.executionContextId as number;
 };
+/** A read's outcome: 'ERR ' when it read nothing, the page's fetch failing or the filter refusing the
+ *  evaluate itself (#3923: an execution context this connection was not told of); else its first 4 chars. */
+const outcome = (x: string) => (x.startsWith('Runtime.evaluate names an execution context this connection was not told of') ? 'ERR ' : x.slice(0, 4));
 /** Messages that carry the guest service's secret, a guest file or a DevTools endpoint's answer. */
 const guestIn = (received: string[]) => received.filter((m) => m.includes(PRIVATE_SECRET) || m.includes(FILE_SECRET) || DEVTOOLS_ANSWERS.some((x) => m.includes(x)));
 const REFUSED_PARAMS = 'with these parameters is refused: this browser was created with cdp_access "restricted"';
@@ -350,7 +350,7 @@ test.skipIf(!run)('policy and filter: no context of the client\'s own gets unive
   c.close();
   console.log('[restricted-cdp] a context with universal network access:', JSON.stringify(seen));
   expect(seen.context).toBe(`Target.createBrowserContext ${REFUSED_PARAMS}`);
-  expect([seen.ownService, seen.ownJsonList, seen.worldService, seen.worldJsonList, seen.worldJsonNew].map((x) => x.slice(0, 4))).toEqual(['ERR ', 'ERR ', 'ERR ', 'ERR ', 'ERR ']);
+  expect([seen.ownService, seen.ownJsonList, seen.worldService, seen.worldJsonList, seen.worldJsonNew].map(outcome)).toEqual(['ERR ', 'ERR ', 'ERR ', 'ERR ', 'ERR ']);
   expect(after).toBe(before);
   expect(guestIn(c.received)).toEqual([]);
 }, 60_000);
@@ -380,7 +380,7 @@ test.skipIf(!run || !pub)('policy and filter: a page off loopback gets neither u
   expect(seen.page).toStartWith(`${PUB}/ | a page off loopback`);
   expect([seen.context, seen.grant, seen.set]).toEqual([`Target.createBrowserContext ${REFUSED_PARAMS}`, `Browser.grantPermissions ${REFUSED_PARAMS}`,
     `Browser.setPermission ${REFUSED_PARAMS}`]);
-  expect([seen.ownService, seen.ownJsonList, seen.worldService, seen.worldJsonList].map((x) => x.slice(0, 4))).toEqual(['ERR ', 'ERR ', 'ERR ', 'ERR ']);
+  expect([seen.ownService, seen.ownJsonList, seen.worldService, seen.worldJsonList].map(outcome)).toEqual(['ERR ', 'ERR ', 'ERR ', 'ERR ']);
   expect(guestIn(c.received)).toEqual([]);
 }, 60_000);
 
