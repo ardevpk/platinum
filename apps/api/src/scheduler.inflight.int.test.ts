@@ -337,10 +337,11 @@ describe('in-flight disk-queue depth in placement', () => {
     }
   }, PLACEMENT_TEST_MS);
 
-  // OFF IS MAIN. A create of an org without the setting takes main's statement,
-  // and with the same seeded random() it makes main's pick. Each draw runs in a
+  // OFF IS MAIN. A create of an org without the setting takes allocationStatement's
+  // path, and with the same seeded random() it makes that statement's pick, whatever
+  // notes another org's creates have left. Each draw runs in a
   // transaction that is rolled back, so every seed sees the identical fleet.
-  dbTest('OFF IS MAIN: with the setting off, seeded draws pick exactly what main\'s statement picks', async () => {
+  dbTest('OFF IS MAIN: with the setting off, seeded draws pick exactly what allocationStatement picks', async () => {
     freshFleet();
     const [a1, a2, a3] = await fleet();
     // Another org's spread placements are outstanding: the off path must not see them.

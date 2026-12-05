@@ -18,7 +18,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import {
-  newBurstSpread, pickSpread, reserveHost, reserveHostStatements, settleBurstSpread, uncommittedSpawns,
+  lastSpreadHost, newBurstSpread, pickSpread, reserveHost, reserveHostStatements, settleBurstSpread, uncommittedSpawns,
   SPAWN_NOTE_MAX_MS, type BurstSpread, type SpreadCandidate,
 } from './scheduler';
 import { __setConfigValueForTest, ORG_OVERRIDE_PATCH_FIELDS, schedBurstSpreadEnabled, validateOrgOverrides } from './config';
@@ -48,9 +48,8 @@ type FakeHost = { id: string; weight: number; room: number; depth: number; kSnap
  *    its committed depth and a lottery draw (weight x random);
  *  - allocationStatement pinned to one host (`AND id = $n`): that host, if it
  *    still has room;
- *  - allocationStatement: its ORDER BY, the shallowest committed depth (plus any
- *    per-host counts the statement itself carries as unnest($a::text[], $b::text[])
- *    parameters), then the highest lottery draw.
+ *  - allocationStatement: its ORDER BY, the shallowest committed depth, then the
+ *    highest lottery draw.
  * Statements sent in the same tick are answered together, in a seeded random
  * order, and each answer applies to the fleet in that order.
  */
@@ -94,16 +93,9 @@ class FakeFleet {
     if (pinned) {
       chosen = open.find((h) => h.id === params[Number(pinned[1]) - 1]);
     } else {
-      const carried = new Map<string, number>();
-      const u = sql.match(/unnest\(\$(\d+)::text\[\], \$(\d+)::text\[\]\)/);
-      if (u) {
-        const arr = (p: unknown) => String(p).replace(/^\{|\}$/g, '').split(',').filter(Boolean).map((x) => x.replace(/^"|"$/g, ''));
-        const ids = arr(params[Number(u[1]) - 1]); const ns = arr(params[Number(u[2]) - 1]);
-        ids.forEach((id, i) => carried.set(id, Number(ns[i])));
-      }
       let bestDepth = Infinity; let bestDraw = -1;
       for (const h of open) {
-        const d = h.depth + (carried.get(h.id) ?? 0);
+        const d = h.depth;
         const draw = h.weight * this.rnd();
         if (d < bestDepth || (d === bestDepth && draw > bestDraw)) { chosen = h; bestDepth = d; bestDraw = draw; }
       }
@@ -167,17 +159,23 @@ describe('M1: creates sent together spread, though none of their host commands h
     for (const s of spreads) settleBurstSpread(s, null);
   });
 
-  test('a host that filled up since the read is skipped for the next best, and nothing is counted there', async () => {
+  test('inside a transaction a pick that lost its race takes no second host, and nothing is counted there', async () => {
     // ams-3 has room for 2. Every read of the burst saw it open; the 3rd pick
-    // there loses at the reservation and lands elsewhere.
+    // there loses at the reservation. Inside a transaction (the fake stands in
+    // for one) Postgres keeps the lost row's lock, so the create answers no host,
+    // as allocationStatement's path does, and its caller's deferred recompute
+    // retries it. Outside one it moves on: scheduler.inflight.int.test.ts.
     const hosts = prodFleet();
     hosts[2]!.room = 2;
     const spreads = Array.from({ length: 9 }, () => newBurstSpread());
-    const { picks, by } = await burst(new FakeFleet(11, hosts), 9, (i) => spreadOn(spreads[i]!));
-    expect(picks.every(Boolean)).toBe(true);
+    const fleet = new FakeFleet(11, hosts);
+    const { picks, by } = await burst(fleet, 9, (i) => spreadOn(spreads[i]!));
     expect(by['ams-3']).toBe(2);
-    expect((by['ams-1'] ?? 0) + (by['ams-2'] ?? 0)).toBe(7);
+    expect(picks.filter((p) => p === null).length).toBe(1);
+    expect((by['ams-1'] ?? 0) + (by['ams-2'] ?? 0)).toBe(6);
     expect(uncommittedSpawns(0).get('ams-3')).toBe(2);
+    // One rank read and one reservation per create, and no second reservation for the loser.
+    expect(fleet.sent.filter((s) => s.includes('WITH cand AS')).length).toBe(9);
     for (const s of spreads) settleBurstSpread(s, null);
   });
 
@@ -231,10 +229,19 @@ describe('a note lives until its create settles', () => {
     settleBurstSpread(refused, null);
     expect(uncommittedSpawns(before).get('h')).toBe(1); // only the committed one, for the early read
 
+    // A transaction that may have committed: settled as committed now.
+    const unknown = newBurstSpread();
+    const sentBefore = performance.now();
+    await reserveHost({ ...REQ, ...spreadOn(unknown) }, fleet);
+    expect(lastSpreadHost(unknown)).toBe('h');
+    settleBurstSpread(unknown, lastSpreadHost(unknown));
+    expect(uncommittedSpawns(sentBefore).get('h')).toBe(1);
+    expect(uncommittedSpawns(performance.now() + 1).get('h')).toBeUndefined();
+
     const crashed = newBurstSpread();
     await reserveHost({ ...REQ, ...spreadOn(crashed) }, fleet);
-    expect(uncommittedSpawns(commitAt + 1).get('h')).toBe(1);
-    expect(uncommittedSpawns(commitAt + 1, performance.now() + SPAWN_NOTE_MAX_MS).get('h')).toBeUndefined();
+    expect(uncommittedSpawns(performance.now() + 1).get('h')).toBe(1);
+    expect(uncommittedSpawns(performance.now() + 1, performance.now() + SPAWN_NOTE_MAX_MS).get('h')).toBeUndefined();
   });
 });
 
@@ -271,8 +278,13 @@ function seededRequests(seed: number, n: number): any[] {
   }));
 }
 
-describe('OFF IS MAIN: with the setting off, placement is exactly main\'s', () => {
-  test('the same seeded inputs send the same statements and get the same picks as main\'s path, one at a time and at once', async () => {
+// What this holds forever: with the setting off, reserveHost takes main's path,
+// not the pick: allocationStatement's statements, in main's order, with main's
+// picks, whatever notes other creates have left. That those statements render
+// byte for byte as gh/main's was measured for this change, not pinned here (a
+// golden copy would pin main's SQL for every later scheduler change).
+describe('OFF IS MAIN: with the setting off, reserveHost takes main\'s path', () => {
+  test('the same seeded inputs send main\'s statements in main\'s order and get main\'s picks, one at a time and at once', async () => {
     // Another org's spread burst leaves uncommitted notes behind: the off path must not see them.
     const other = Array.from({ length: 5 }, () => newBurstSpread());
     await burst(new FakeFleet(999, prodFleet()), 5, (i) => spreadOn(other[i]!));
@@ -406,9 +418,9 @@ test('the create path asks the org setting, passes the spread to both placements
   const terminal = src.slice(src.indexOf('let terminalGates ='), src.indexOf('const terminalPool ='));
   expect(terminal).toContain('&& !burstSpread');
   expect(src).toContain("settleBurstSpread(burstSpread, outcome?.kind === 'cold' ? outcome.placement.hostId : null);");
-  expect(src).toContain('if (!spawnTxBegan || keyOnlyTransaction) settleBurstSpread(burstSpread, null);');
+  expect(src).toContain('settleBurstSpread(burstSpread, !spawnTxBegan || keyOnlyTransaction ? null : lastSpreadHost(burstSpread));');
   const scheduler = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
-  expect(scheduler).toContain('if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx);');
+  expect(scheduler).toContain('if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);');
   // No other caller passes it.
   const callers = [...new Bun.Glob('**/*.ts').scanSync(import.meta.dir)]
     .filter((f) => !/\.test\.ts$|^test\//.test(f))

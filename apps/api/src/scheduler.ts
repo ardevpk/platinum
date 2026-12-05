@@ -1353,8 +1353,12 @@ export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, reme
 // A note lives until its create settles (settleBurstSpread): dropped when nothing
 // was committed; when the spawn transaction committed, kept only for a read sent
 // before that commit (which cannot see the host command yet). SPAWN_NOTE_MAX_MS
-// bounds a note no request settles. Notes are this process's: a burst split over
-// several control-plane processes spreads within each of them.
+// bounds a note no request settles. A read's send time is taken before it waits
+// for a connection, so a commit in that wait is counted twice for it, never
+// missed. Only the pick's own placements are noted: one made by another path
+// (scheduleOnHost, an org without the setting) or by another control-plane
+// process counts once its host command commits. A burst split over several
+// processes spreads within each of them.
 
 /** One placement made by the burst-spread pick whose host command is not committed yet. */
 export type SpawnNote = { hostId: string; at: number; committedAt: number | null };
@@ -1401,7 +1405,9 @@ export function uncommittedSpawns(sentAt: number, now = performance.now()): Map<
  * its spawn transaction committed a sandbox (and so a host command) to: that
  * note keeps counting only for reads sent before now. Every other note is
  * dropped, since nothing was committed for it. A caller that cannot tell whether
- * its transaction committed does not settle; its notes lapse.
+ * its transaction committed passes its last placement's host
+ * (lastSpreadHost): a read sent from now on sees that host command if, and only
+ * if, it was committed.
  */
 export function settleBurstSpread(spread: BurstSpread | null | undefined, committedHostId: string | null, now = performance.now()): void {
   if (!spread) return;
@@ -1412,6 +1418,10 @@ export function settleBurstSpread(spread: BurstSpread | null | undefined, commit
   }
   spread.notes.length = 0;
 }
+
+/** The host of this create's latest burst-spread placement, if any. */
+export const lastSpreadHost = (spread: BurstSpread | null | undefined): string | null =>
+  spread?.notes.length ? spread.notes[spread.notes.length - 1]!.hostId : null;
 
 /** A candidate of spreadRankStatement: allocationStatement's keys, as numbers. */
 export type SpreadCandidate = {
@@ -1443,8 +1453,14 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
   return best;
 }
 
-/** reserveHost's tiers under the burst-spread pick: rank, pick and note, reserve the pick. */
-async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: DBOrTx): Promise<{ id: string; pool: string } | undefined> {
+/**
+ * reserveHost's tiers under the burst-spread pick: rank, pick and note, reserve
+ * the pick. Outside a transaction a pick that lost its race moves on to the next
+ * best candidate. Inside one it moves on to the next pool tier, as
+ * allocationStatement's path does: Postgres keeps the row lock of a host whose
+ * re-check failed, so walking on would hold two hosts' locks to COMMIT.
+ */
+async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: DBOrTx, inTx: boolean): Promise<{ id: string; pool: string } | undefined> {
   const a = placementArgs(req);
   for (const pool of poolTiers(req)) {
     const sentAt = performance.now();
@@ -1459,6 +1475,7 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
       if (r) return { id: r.id, pool };
       // It filled up, or stopped being a candidate, since the read: nothing was placed there.
       forgetSpawn(spread, note);
+      if (inTx) break;
       left.splice(left.indexOf(pick), 1);
     }
   }
@@ -1468,7 +1485,7 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
 export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string } | null> {
   const dbOrTx = tx ?? db;
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
-    if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx);
+    if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);
     for (const { pool, statement } of reserveHostStatements(req)) {
       const [r] = await dbOrTx.execute(statement) as any[];
       if (r) return { id: r.id, pool };

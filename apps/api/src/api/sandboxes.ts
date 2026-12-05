@@ -84,7 +84,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
-  newBurstSpread, settleBurstSpread,
+  newBurstSpread, settleBurstSpread, lastSpreadHost,
   type CapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
@@ -6830,9 +6830,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // this reservation is the only allocation for. Releasing it would undercount
       // the host, which admits more than fits; keeping it overcounts until the
       // reconciler's per-cycle recompute, which is the safe direction.
-      // The burst-spread notes follow the reservation: nothing committed, dropped;
-      // a transaction that may have committed leaves them to lapse.
-      if (!spawnTxBegan || keyOnlyTransaction) settleBurstSpread(burstSpread, null);
+      // The burst-spread notes follow the reservation: nothing committed, dropped.
+      // A transaction that may have committed settles as committed now: a later
+      // read counts that host command only if it exists.
+      settleBurstSpread(burstSpread, !spawnTxBegan || keyOnlyTransaction ? null : lastSpreadHost(burstSpread));
       if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
       else if (early && !earlyKept) console.warn(`[spawn] reservation on ${early.id} kept after a spawn transaction threw; the reconciler's recompute settles it`);
     }
