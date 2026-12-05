@@ -27,6 +27,9 @@ type API struct {
 	hc     *http.Client
 	sem    chan struct{}
 	tick   *time.Ticker // one request start per tick
+	// bulk paces the block reads of large files: each moves 4 MiB, so they
+	// may start 4x as often as other calls (20/s would cap a read at 80 MiB/s).
+	bulk *time.Ticker
 	ua     string
 }
 
@@ -51,6 +54,7 @@ func NewAPI(base, key, volume string, concurrency int, ratePerSec float64) *API 
 		}},
 		sem:  make(chan struct{}, concurrency),
 		tick: time.NewTicker(time.Duration(float64(time.Second) / ratePerSec)),
+		bulk: time.NewTicker(time.Duration(float64(time.Second) / ratePerSec / 4)),
 		ua:   "ptfs/" + version,
 	}
 }
@@ -116,6 +120,10 @@ func retryable(resp *http.Response) bool {
 // non-nil response. attempts reports how many times it was sent, so a
 // caller can tell "removed by my earlier attempt" from "never there".
 func (a *API) do(ctx context.Context, method, u string, hdr http.Header, b body) (*http.Response, int, error) {
+	return a.doPaced(ctx, a.tick, method, u, hdr, b)
+}
+
+func (a *API) doPaced(ctx context.Context, tick *time.Ticker, method, u string, hdr http.Header, b body) (*http.Response, int, error) {
 	var last error
 	attempt := 0
 	for ; attempt < 6; attempt++ {
@@ -125,7 +133,7 @@ func (a *API) do(ctx context.Context, method, u string, hdr http.Header, b body)
 			return nil, attempt, ctx.Err()
 		}
 		select {
-		case <-a.tick.C:
+		case <-tick.C:
 		case <-ctx.Done():
 			<-a.sem
 			return nil, attempt, ctx.Err()
@@ -317,10 +325,12 @@ func (a *API) Read(ctx context.Context, at, path string, off, n int64) (b []byte
 		q.Set("at", at)
 	}
 	h := http.Header{}
+	tick := a.tick
 	if n > 0 {
 		h.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+n-1))
+		tick = a.bulk
 	}
-	resp, _, err := a.do(ctx, "GET", a.volPath("/files/content?"+q.Encode()), h, nil)
+	resp, _, err := a.doPaced(ctx, tick, "GET", a.volPath("/files/content?"+q.Encode()), h, nil)
 	if err != nil {
 		if codeOf(err) == "range_not_satisfiable" {
 			return nil, "", nil

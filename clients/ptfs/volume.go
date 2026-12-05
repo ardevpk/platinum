@@ -68,6 +68,8 @@ type Volume struct {
 	kickCh    chan struct{}
 	onChange  func([]Change) // a front end's cache invalidation
 
+	lastBlk atomic.Int64 // the block last read, to spot a sequential reader
+
 	Fetches   atomic.Int64 // requests for content
 	FetchedB  atomic.Int64
 	CacheHits atomic.Int64
@@ -237,9 +239,17 @@ func (v *Volume) readClean(a Attr, dest []byte, off int64) (int, error) {
 		if err := v.once(bkey, func() ([]byte, error) { return v.block(a, blk) }); err != nil {
 			return got, err
 		}
-		if next := (blk + 1) * blockSize; next < a.Size {
-			nk := fmt.Sprintf("%s.%d", key, blk+1)
-			go func() { _ = v.once(nk, func() ([]byte, error) { return v.block(a, blk+1) }) }()
+		// read ahead: one block, or four while the reads are sequential
+		ahead := int64(1)
+		if v.lastBlk.Swap(blk) == blk-1 {
+			ahead = 4
+		}
+		for nb := blk + 1; nb <= blk+ahead && nb*blockSize < a.Size; nb++ {
+			nk := fmt.Sprintf("%s.%d", key, nb)
+			if _, err := os.Stat(nk); err == nil {
+				continue
+			}
+			go func() { _ = v.once(nk, func() ([]byte, error) { return v.block(a, nb) }) }()
 		}
 		k, err := readFileAt(bkey, dest[got:], pos-blk*blockSize)
 		got += k
